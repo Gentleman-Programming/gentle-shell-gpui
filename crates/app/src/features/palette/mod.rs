@@ -42,6 +42,8 @@ pub enum PaletteAction {
     Settings,
     /// Configuration → Remote access, where machines are added.
     AddMachine,
+    /// Open the LAN intercom pairing dialog for the active local agent tab.
+    PairIntercom,
     /// Create (if missing) and open the user's `keymap.json`.
     OpenKeymap,
     /// Re-read `keymap.json` and rebind every shortcut.
@@ -284,6 +286,9 @@ pub struct PaletteInput {
     pub tab_layout: TabLayout,
     /// The browser card with the keyboard: its commands come first.
     pub browser_card: Option<BrowserCard>,
+    /// The active tab is a local agent whose Shell offers all six intercom
+    /// pairing methods.
+    pub intercom: bool,
 }
 
 #[derive(Clone)]
@@ -352,7 +357,7 @@ impl PaletteView {
             .browser_card
             .map(|card| card_rows(card, cx))
             .unwrap_or_default();
-        commands.extend(screen_rows(input.tab_layout, cx));
+        commands.extend(screen_rows(input.tab_layout, input.intercom, cx));
         commands.extend(
             input
                 .commands

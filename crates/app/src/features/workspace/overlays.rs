@@ -21,6 +21,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((Overlay::Intercom(view), _)) = &self.overlay {
+            let view = view.clone();
+            view.update(cx, |view, cx| view.shutdown(cx));
+        }
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
@@ -58,6 +62,9 @@ impl Workspace {
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
         let workspaces = self.workspace_rows();
+        let intercom = self
+            .shown_session()
+            .is_some_and(|session| session.read(cx).intercom_supported());
         let input = PaletteInput {
             tabs: self.palette_tabs(cx),
             commands,
@@ -67,6 +74,7 @@ impl Workspace {
             category,
             tab_layout: self.tab_layout,
             browser_card,
+            intercom,
         };
         let view = cx.new(|cx| PaletteView::new(input, window, cx));
         let subscription = cx.subscribe_in(
@@ -228,6 +236,7 @@ impl Workspace {
             PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.show(cx)),
             PaletteAction::Settings => self.open_settings(window, cx),
             PaletteAction::AddMachine => self.open_remote_access(window, cx),
+            PaletteAction::PairIntercom => self.open_intercom(window, cx),
             PaletteAction::OpenKeymap => self.open_keymap_file(window, cx),
             PaletteAction::ReloadKeymap => self.reload_keymap(window, cx),
             PaletteAction::Setup => self.open_onboarding(None, window, cx),
@@ -967,6 +976,30 @@ impl Workspace {
             },
         );
         self.show_overlay(Overlay::Review(view), subscription, window, cx);
+    }
+
+    /// The intercom pairing dialog, for the active local agent tab when its
+    /// Shell announces all six methods.
+    pub(super) fn open_intercom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.shown_session() else {
+            return;
+        };
+        if !session.read(cx).intercom_supported() {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        session.update(cx, |session, cx| session.open_intercom(cx));
+        let view = cx.new(|cx| IntercomView::new(session, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &IntercomEvent, window, cx| match event {
+                IntercomEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.show_overlay(Overlay::Intercom(view), subscription, window, cx);
     }
 
     /// The window's active agent tab (`active_session`) is the one the

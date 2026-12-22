@@ -43,6 +43,7 @@ fn open(cx: &mut TestAppContext, root: PathBuf) -> (Entity<PaletteView>, &mut Vi
         category: Category::Commands,
         tab_layout: TabLayout::Horizontal,
         browser_card: None,
+        intercom: false,
     };
     cx.add_window_view(|window, cx| PaletteView::new(input, window, cx))
 }

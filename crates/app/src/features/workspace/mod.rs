@@ -22,6 +22,7 @@ use crate::features::canvas::{CanvasEvent, CanvasView};
 use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::files::FileTreeView;
+use crate::features::intercom::{IntercomEvent, IntercomView};
 use crate::features::memory::{MemoryEvent, MemoryView};
 use crate::features::notices::{self, Notices};
 use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
@@ -118,6 +119,7 @@ actions!(
         BrowseTabs,
         OpenProviders,
         OpenSessions,
+        PairIntercom,
         OpenPalette,
         OpenWorkspaces,
         OpenSettings,
@@ -197,6 +199,7 @@ enum Overlay {
     Settings(Entity<SettingsView>),
     Profiles(Entity<ProfilesView>),
     Review(Entity<ReviewView>),
+    Intercom(Entity<IntercomView>),
     Onboarding(Entity<OnboardingView>),
     Welcome(Entity<WelcomeView>),
 }

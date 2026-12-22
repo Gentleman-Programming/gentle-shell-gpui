@@ -853,6 +853,10 @@ impl Workspace {
             Some((Overlay::Welcome(view), _)) => view.read(cx).usable(cx),
             _ => false,
         };
+        if let Some((Overlay::Intercom(view), _)) = &self.overlay {
+            let view = view.clone();
+            view.update(cx, |view, cx| view.shutdown(cx));
+        }
         self.overlay = None;
         if retry {
             self.retry_failed_sessions(window, cx);
@@ -880,6 +884,15 @@ impl Workspace {
     }
 
     /// ⌘, (Ctrl+, elsewhere): Configuration, or closes it when it's open.
+    pub(super) fn on_pair_intercom(
+        &mut self,
+        _: &PairIntercom,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_intercom(window, cx);
+    }
+
     pub(super) fn on_open_settings(
         &mut self,
         _: &OpenSettings,

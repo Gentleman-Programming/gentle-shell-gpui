@@ -9,6 +9,9 @@ use gentle_core::intercom::{FormError, Outcome, OutcomeKind, Termination};
 
 use crate::shared::language;
 
+mod view;
+pub use view::IntercomView;
+
 /// What the dialog asks the window to do.
 pub enum IntercomEvent {
     /// Close the screen (the ✕, a backdrop click, a result or ended Close).

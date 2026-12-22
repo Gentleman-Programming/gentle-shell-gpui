@@ -13,7 +13,7 @@ use super::{BrowserCard, CardCommand, PaletteAction, Row, TabLayout};
 
 /// The app's own rows; a row whose command has a shortcut names the keys
 /// bound to it right now (see `ui::action_keys`).
-pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
+pub(super) fn screen_rows(tab_layout: TabLayout, intercom: bool, cx: &App) -> Vec<Row> {
     let t = |key: &'static str| language::text(cx, key);
     let keyed = |detail: String, action: &dyn Action, context: Option<&str>| -> String {
         ui::with_action_keys(&detail, action, context, cx).into()
@@ -111,6 +111,20 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             t("palette.commands.add_machine_why"),
             PaletteAction::AddMachine,
         ),
+    ];
+    if intercom {
+        rows.push(row(
+            IconName::Link,
+            t("palette.commands.pair_intercom"),
+            keyed(
+                t("palette.commands.pair_intercom_why"),
+                &ws::PairIntercom,
+                None,
+            ),
+            PaletteAction::PairIntercom,
+        ));
+    }
+    rows.extend([
         row(
             IconName::Settings,
             t("palette.commands.open_keymap"),
@@ -501,7 +515,7 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             ),
             PaletteAction::FocusPrevPane,
         ),
-    ];
+    ]);
     let tabs: [&dyn Action; 9] = [
         &ws::ActivateTab1,
         &ws::ActivateTab2,
@@ -674,7 +688,7 @@ mod tests {
         title: &str,
     ) -> Option<(String, PaletteAction)> {
         cx.update(|cx| {
-            screen_rows(layout, cx)
+            screen_rows(layout, false, cx)
                 .into_iter()
                 .find(|row| row.title == title)
                 .map(|row| (row.detail, row.action))
@@ -696,6 +710,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pair_intercom_is_offered_only_when_the_tab_offers_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let row = |intercom| {
+                screen_rows(TabLayout::Horizontal, intercom, cx)
+                    .into_iter()
+                    .find(|row| row.action == PaletteAction::PairIntercom)
+                    .map(|row| (row.title, row.detail))
+            };
+            assert!(row(false).is_none());
+            assert_eq!(
+                row(true),
+                Some((
+                    "Pair for intercom".to_string(),
+                    "Show a code or type another machine's code".to_string(),
+                ))
+            );
+        });
+    }
+
+    #[gpui::test]
     fn tab_placement_command_matches_current_layout(cx: &mut TestAppContext) {
         for (current, expected_title, target, absent) in [
             (
@@ -711,7 +745,7 @@ mod tests {
                 "View: Show tabs vertically",
             ),
         ] {
-            let rows = cx.update(|cx| screen_rows(current, cx));
+            let rows = cx.update(|cx| screen_rows(current, false, cx));
             assert!(rows.iter().any(|row| {
                 row.title == expected_title && row.action == PaletteAction::SetTabLayout(target)
             }));

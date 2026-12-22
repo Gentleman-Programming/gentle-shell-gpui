@@ -473,7 +473,10 @@ impl Workspace {
     /// (`SessionView::close_agent`).
     pub(super) fn drop_pane(&mut self, id: PaneId, cx: &mut App) {
         if let Some(agent) = self.pane_agent(id, cx) {
-            agent.update(cx, |agent, cx| agent.close_agent(cx));
+            agent.update(cx, |agent, cx| {
+                agent.close_agent(cx);
+                agent.intercom_tab_closed(cx);
+            });
         }
         if let Some(pane) = self.panes.remove(&id)
             && pane.item.kind == PaneKind::Browser
