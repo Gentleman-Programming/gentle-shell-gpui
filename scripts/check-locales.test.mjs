@@ -287,10 +287,11 @@ test("the phone client asking for a phone.ui text nobody wrote fails; uiCount ne
 });
 
 test("both texts of a condition are asked for", () => {
-  const root = project({ [WEB_APP]: "ui(n === 1 ? 'a' : 'b', { n }); word(ctx, c.id === card.column ? 'c' : 'd'); word(done ? 'e' : 'f');\n" });
+  const root = project({ [WEB_APP]: "ui(n === 1 ? 'a' : 'b', { n }); word(ctx, c.id === card.column ? 'c' : 'd'); word(done ? 'e' : 'f'); ui(j.kind === 'monitor' ? 'g' : 'h'); ui(away(m.id) ? 'i' : 'j', { t }); ui('a', { x: y ? 'no' : 'nor' });\n" });
   const { code, err } = check(root);
   assert.equal(code, 1);
-  for (const name of ["a", "b", "c", "d", "e", "f"]) assert.match(err, new RegExp(`asks for \`phone\\.ui\\.${name}\``));
+  for (const name of ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]) assert.match(err, new RegExp(`asks for \`phone\\.ui\\.${name}\``));
+  assert.doesNotMatch(err, /phone\.ui\.nor?`/);
 });
 
 test("a worker whose texts can't be found fails instead of passing unchecked", () => {

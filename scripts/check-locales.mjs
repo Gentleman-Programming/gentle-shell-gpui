@@ -493,7 +493,7 @@ function phoneKeys(root) {
     const path = `${WEB}/${name}`;
     const source = readFileSync(join(root, path), "utf8");
     for (const m of source.matchAll(/\b(?:ui|word)\(\s*(?:\w+\s*,\s*)?'([a-z0-9_]+)'/g)) asked.set(m[1], path);
-    for (const m of source.matchAll(/\b(?:ui|word)\([^'"`;()]*\?\s*'([a-z0-9_]+)'\s*:\s*'([a-z0-9_]+)'/g)) {
+    for (const m of source.matchAll(/\b(?:ui|word)\(\s*(?:\w+\s*,\s*)?(?:[^'"`;(),{}]|'[^'\n]*'|\([^()]*\))*?\?\s*'([a-z0-9_]+)'\s*:\s*'([a-z0-9_]+)'/g)) {
       asked.set(m[1], path);
       asked.set(m[2], path);
     }

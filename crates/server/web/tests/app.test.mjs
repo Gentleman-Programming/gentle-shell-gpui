@@ -1934,13 +1934,19 @@ test('dates follow the language chosen, not the phone’s', async (t) => {
 
 test('a language the phone could not keep is still the one marked while it is in use', async (t) => {
   const { root, sources, go } = await phoneViews(t, 'en-x-unsaved', () => answer({}));
+  const setItem = localStorage.setItem;
   localStorage.setItem = () => { throw new Error('full'); };
   sources[0].fire('machines', []);
   go('#/settings');
+  assert.doesNotMatch(textOf(root), /couldn’t be saved/);
   assert.deepEqual(languageMarked(root), ['lang-system']);
   await languageButton(root, 'es').click();
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Ajustes');
   assert.deepEqual(languageMarked(root), ['lang-es']);
+  assert.match(textOf(root), /No se pudo guardar el idioma/);
+  localStorage.setItem = setItem;
+  await languageButton(root, 'en').click();
+  assert.doesNotMatch(textOf(root), /couldn’t be saved/);
 });
 
 test('Inbox activity supersedes the restored hint and remains visible alongside last seen when offline', async (t) => {

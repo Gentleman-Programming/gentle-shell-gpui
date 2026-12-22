@@ -105,6 +105,7 @@ export function saveLanguage(choice, storage) {
 // Reads in `choice` from now on: the catalog, `<html lang>`, the code block's
 // words and the language the service worker draws notifications in.
 let languageChoice = SYSTEM_LANGUAGE; // the one in use, kept on the phone or not
+let languageKept = true;
 function useLanguage(choice) {
   if (!catalogs) return;
   languageChoice = choice;
@@ -5233,13 +5234,13 @@ function languageSection() {
     h('div', { class: 'sgroup', role: 'radiogroup', 'aria-labelledby': 'language-h' }, options.map((code) => h('button', {
       class: 'srow', type: 'button', role: 'radio', 'aria-checked': String(code === chosen), 'data-key': `lang-${code}`,
       onclick: () => {
-        saveLanguage(code);
+        languageKept = saveLanguage(code);
         useLanguage(code);
         state.latest.clear(); // the Inbox's summaries are in the language before
         route();
       },
     }, h('b', {}, code === SYSTEM_LANGUAGE ? ui('language_system') : languageName(code)), code === chosen ? icon('check', 'go') : null))),
-    h('p', { class: 'hint' }, ui('language_hint')));
+    languageKept ? h('p', { class: 'hint' }, ui('language_hint')) : h('p', { class: 'err', role: 'alert' }, ui('language_not_kept')));
 }
 
 // The base64url `key` as the bytes `subscribe` takes.

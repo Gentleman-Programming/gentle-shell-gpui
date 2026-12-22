@@ -2511,6 +2511,7 @@
   "phone.ui.language": "Language",
   "phone.ui.language_system": "Same as this phone",
   "phone.ui.language_hint": "Saved on this phone only.",
+  "phone.ui.language_not_kept": "The language couldn’t be saved on this phone. It lasts until you close the app.",
   "phone.ui.close": "Close",
   "phone.ui.loading": "Loading…",
   "phone.ui.try_again": "Try again",
