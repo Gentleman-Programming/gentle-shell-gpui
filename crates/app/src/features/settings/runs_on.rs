@@ -81,6 +81,21 @@ pub(super) struct RunsOn {
     engram_task: Task<()>,
 }
 
+#[cfg(test)]
+impl SettingsView {
+    pub(crate) fn choose_runs_on_for_test(&mut self, choice: Backend, cx: &mut Context<Self>) {
+        self.choose_runs_on(choice, cx);
+    }
+
+    pub(crate) fn runs_on_shown_kind_for_test(&self) -> &'static str {
+        self.runs_on.kind.label_key()
+    }
+
+    pub(crate) fn runs_on_effective_choice_for_test(&self) -> Backend {
+        self.runs_on.choice.clone()
+    }
+}
+
 impl RunsOn {
     pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         let choice = backend::saved();
@@ -256,24 +271,22 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let saved_ok = match backend::save(&choice) {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
-                false
-            }
-        };
+        if let Err(err) = backend::save(&choice) {
+            eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
+            // The saved backend did not change: restore the option shown
+            // and keep the effective choice, its pending homes task and
+            // any Retry (or the Setup look that switch owes) untouched.
+            self.runs_on.kind = Kind::of(&self.runs_on.choice);
+            cx.notify();
+            return;
+        }
         self.runs_on.choice = choice.clone();
         // A Retry asked for the previous backend belongs to it: forget
         // it now that the new backend is actually saved, so the delayed
         // re-check below (which preserves Retry intent) only carries
-        // requests made for the backend now in effect. If the save
-        // failed, the saved backend is still the previous one and its
-        // Retry intent stays.
-        if saved_ok {
-            self.setup
-                .update(cx, |setup, _| setup.forget_previous_backend());
-        }
+        // requests made for the backend now in effect.
+        self.setup
+            .update(cx, |setup, _| setup.forget_previous_backend());
         self.runs_on.found = None;
         self.check_runs_on(cx);
         // The update card follows the new environment at once, without a
@@ -303,13 +316,9 @@ impl SettingsView {
                     // backend — pressing Retry would then install on the
                     // other machine than the one on screen. A Retry
                     // pressed since the switch, while homes synced,
-                    // survives this look. When the save failed, the
-                    // saved backend never changed: no look runs here, so
-                    // a Retry still pending for it keeps its course.
-                    if saved_ok {
-                        this.setup
-                            .update(cx, |setup, cx| setup.check_again_preserving_retry(cx));
-                    }
+                    // survives this look.
+                    this.setup
+                        .update(cx, |setup, cx| setup.check_again_preserving_retry(cx));
                     this.reload(cx);
                 }
             });

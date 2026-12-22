@@ -2055,6 +2055,37 @@ exec /bin/cat >/dev/null
 
     #[cfg(unix)]
     #[gpui::test]
+    fn a_rejected_runs_on_choice_keeps_the_shown_and_saved_backend(cx: &mut TestAppContext) {
+        use gentle_core::backend::Backend;
+        let (settings, mut cx) = settings_capture_window(cx);
+        // The test app has no data folder, so saving the choice fails.
+        let rejected = Backend::Command {
+            prefix: vec!["/bin/true".into()],
+        };
+        cx.update(|_, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.choose_runs_on_for_test(rejected, cx);
+            });
+        });
+        let (kind, choice) = settings.read_with(&cx, |settings, _| {
+            (
+                settings.runs_on_shown_kind_for_test(),
+                settings.runs_on_effective_choice_for_test(),
+            )
+        });
+        assert_eq!(
+            kind, "settings.general.runs_on.choice_this_computer",
+            "a rejected choice restores the shown option"
+        );
+        assert_eq!(
+            choice,
+            Backend::Local,
+            "a rejected choice keeps the effective backend"
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn hibernation_idle_timeout_configuration_follows_the_owner_relay(cx: &mut TestAppContext) {
         use gentle_core::remote_machines::{SshAddress, THIS_MACHINE};
         use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size};
