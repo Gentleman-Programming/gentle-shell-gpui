@@ -1,8 +1,10 @@
 use super::{PhoneChecks, phone_check_step, phone_outcome};
-use gpui_kit::component::button::Button;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    ClipboardItem, Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
-    Window,
+    ClipboardItem, Context, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _,
+    Render, TestAppContext, VisualTestContext, Window,
 };
 
 #[test]
@@ -75,6 +77,7 @@ const URL: &str = "https://fixture.example.ts.net/";
 struct Card {
     target: &'static str,
     checks: PhoneChecks,
+    intrinsic_reference: bool,
 }
 
 impl Render for Card {
@@ -84,11 +87,25 @@ impl Render for Card {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
             }
         });
-        phone_check_step(
-            Button::new("test-check-serve"),
-            phone_outcome(&self.checks, self.target, copy, cx),
-            cx,
-        )
+        v_flex()
+            .child(phone_check_step(
+                Button::new("test-check-serve"),
+                phone_outcome(&self.checks, self.target, copy, cx),
+                cx,
+            ))
+            .children(self.intrinsic_reference.then(|| {
+                h_flex().child(
+                    Button::new("test-intrinsic-copy")
+                        .debug_selector(|| "test-intrinsic-copy".into())
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label(crate::shared::language::text(
+                            cx,
+                            "settings.remote.web.copy_link",
+                        )),
+                )
+            }))
     }
 }
 
@@ -100,6 +117,7 @@ fn open(cx: &mut TestAppContext) -> (gpui_kit::Entity<Card>, &mut VisualTestCont
     cx.add_window_view(|_, _| Card {
         target: FIRST,
         checks: PhoneChecks::default(),
+        intrinsic_reference: false,
     })
 }
 
@@ -126,6 +144,50 @@ fn phone_access_success_renders_qr_and_copies_the_verified_url(cx: &mut TestAppC
             Some(URL.to_owned())
         );
     });
+}
+
+#[gpui::test]
+fn phone_access_copy_action_keeps_intrinsic_leading_alignment(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let (card, cx) = open(cx);
+    card.update(cx, |this, cx| {
+        this.intrinsic_reference = true;
+        let token = this.checks.start(FIRST.to_owned());
+        this.checks.complete(FIRST, token, Ok(URL.to_owned()));
+        cx.notify();
+    });
+    for width in [320., 640., 960.] {
+        let mut previous_intrinsic_width = px(0.);
+        for rem in [12.8, 16., 24.] {
+            cx.update(|window, _| window.set_rem_size(px(rem)));
+            cx.simulate_resize(size(px(width), px(900.)));
+            card.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let url = cx.debug_bounds("remote-phone-url").unwrap();
+            let action = cx.debug_bounds("remote-copy-phone-link").unwrap();
+            let intrinsic = cx.debug_bounds("test-intrinsic-copy").unwrap();
+            assert!(
+                intrinsic.size.width > previous_intrinsic_width,
+                "reference width did not grow at width={width} rem={rem}: {intrinsic:?} previous={previous_intrinsic_width:?}"
+            );
+            previous_intrinsic_width = intrinsic.size.width;
+            // The ghost button centers its content and has symmetric padding.
+            // Extra button width therefore moves the visible icon and label by
+            // half that excess, even when the button and URL origins agree.
+            let leading = action.origin.x + (action.size.width - intrinsic.size.width) / 2.;
+            assert!(
+                (leading - url.origin.x).abs() <= px(1.),
+                "copy action is not aligned at width={width} rem={rem}: url={url:?} action={action:?} intrinsic={intrinsic:?}"
+            );
+            assert!(
+                action.size.width >= intrinsic.size.width
+                    && action.origin.x >= px(0.)
+                    && action.origin.x + action.size.width <= px(width)
+                    && action.origin.y >= url.origin.y + url.size.height,
+                "copy action does not fit below URL at width={width} rem={rem}: url={url:?} action={action:?} intrinsic={intrinsic:?}"
+            );
+        }
+    }
 }
 
 #[gpui::test]

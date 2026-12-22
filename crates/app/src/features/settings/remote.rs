@@ -361,6 +361,7 @@ fn phone_outcome(
         h_flex().pt_2().gap_4().flex_wrap().children(code).child(
             v_flex()
                 .flex_1()
+                .flex_basis(rems(200. / 16.))
                 .min_w_0()
                 .child(
                     div()
@@ -369,15 +370,23 @@ fn phone_outcome(
                         .child(language::text(cx, "settings.remote.web.ready_label")),
                 )
                 .child(language::text(cx, "settings.remote.web.ready"))
-                .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
                 .child(
-                    Button::new("remote-copy-phone-link")
-                        .debug_selector(|| "remote-copy-phone-link".into())
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Copy))
-                        .label(language::text(cx, "settings.remote.web.copy_link"))
-                        .on_click(move |_, window, cx| copy(&generation, window, cx)),
+                    div()
+                        .debug_selector(|| "remote-phone-url".into())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(url.clone()),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("remote-copy-phone-link")
+                            .debug_selector(|| "remote-copy-phone-link".into())
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Copy))
+                            .label(language::text(cx, "settings.remote.web.copy_link"))
+                            .on_click(move |_, window, cx| copy(&generation, window, cx)),
+                    ),
                 ),
         ),
     )
