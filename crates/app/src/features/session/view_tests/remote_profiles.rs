@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
+use super::arrived;
 use crate::features::profiles::{ConfigSupport, ProfilesView};
 use crate::shared::language;
 
@@ -48,6 +49,8 @@ fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
 /// the tab applies.
 struct Played {
     session: Arc<RemoteSession>,
+    /// The tab's end of the connection.
+    tab: Arc<Connection>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
     _host: Connection,
@@ -62,15 +65,16 @@ impl Played {
         let port = listener.local_addr().unwrap().port();
         let tab = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (host, _) = listener.accept().unwrap();
-        let tab = Connection::plain(Stream::Tcp(tab), MACHINE.into()).unwrap();
+        let tab = Arc::new(Connection::plain(Stream::Tcp(tab), MACHINE.into()).unwrap());
         let host = Connection::plain(Stream::Tcp(host), "tab".into()).unwrap();
         let (session, items) = RemoteSession::new("7");
-        session.attach(Arc::new(tab));
+        session.attach(tab.clone());
         view.update(cx, |view, _| {
             view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
         });
         Self {
             session,
+            tab,
             items,
             host: host.incoming(),
             _host: host,
@@ -93,7 +97,7 @@ impl Played {
         loop {
             cx.run_until_parked();
             let mut moved = false;
-            while let Ok(message) = self.host.try_recv() {
+            for message in arrived(&self.tab, &self.host, deadline) {
                 moved = true;
                 for reply in answer(&message) {
                     self.session.deliver(&reply);
@@ -721,7 +725,6 @@ fn use_in_session_on_a_remote_tab_off_rpc_names_the_machine(cx: &mut TestAppCont
     let mut played = Played::attach(&view, cx);
     let refuses = Cell::new(false);
     let (screen, _) = refused_once(&view, &mut played, &refuses, cx);
-    let sent = played.sent.len();
     screen.update(cx, |screen, cx| screen.press_use_in_session(cx));
     cx.run_until_parked();
     screen.read_with(cx, |screen, cx| {
@@ -729,8 +732,8 @@ fn use_in_session_on_a_remote_tab_off_rpc_names_the_machine(cx: &mut TestAppCont
             language::text(cx, "profiles.error.remote_unserved").replace("{machine}", MACHINE);
         assert_eq!(screen.status(), Some(why.as_str()));
     });
-    assert!(played.host.try_recv().is_err(), "nothing sent");
-    assert_eq!(played.sent.len(), sent);
+    let sent = arrived(&played.tab, &played.host, Instant::now() + PLAY_DEADLINE);
+    assert_eq!(sent, Vec::<Value>::new());
 }
 
 /// Export on a remote tab opens in the home folder: that machine's Gentle

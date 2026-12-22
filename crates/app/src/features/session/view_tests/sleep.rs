@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
+use super::arrived;
 use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
 
@@ -51,10 +52,6 @@ fn pair() -> (Connection, Connection) {
         Connection::plain(Stream::Tcp(host), "tab".into()).unwrap(),
     )
 }
-
-/// The type of the message that marks how far the host has read
-/// ([`Played::arrived`]).
-const MARK: &str = "test_mark";
 
 /// What the tab sent on its session, in order.
 struct Played {
@@ -149,7 +146,7 @@ impl Played {
         loop {
             cx.run_until_parked();
             let mut moved = false;
-            for message in self.arrived(deadline) {
+            for message in arrived(&self.app, &self.host, deadline) {
                 moved = true;
                 if answering {
                     for reply in desktop_answer(&message) {
@@ -167,24 +164,6 @@ impl Played {
                 return;
             }
             assert!(Instant::now() < deadline, "the played exchange never ended");
-        }
-    }
-
-    /// Everything the tab has sent and the host had not read yet. It leaves on
-    /// a writer thread and crosses a loopback pair, so an empty channel proves
-    /// nothing: a mark sent after it on the same connection does, once read.
-    fn arrived(&self, deadline: Instant) -> Vec<Value> {
-        self.app.send(&json!({"type": MARK})).unwrap();
-        let mut messages = Vec::new();
-        loop {
-            match self.host.try_recv() {
-                Ok(message) if message["type"] == MARK => return messages,
-                Ok(message) => messages.push(message),
-                Err(_) => {
-                    assert!(Instant::now() < deadline, "the tab's messages never came");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
         }
     }
 
