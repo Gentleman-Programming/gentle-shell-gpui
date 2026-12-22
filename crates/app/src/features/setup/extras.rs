@@ -999,6 +999,7 @@ mod tests {
         fixture(&active, OLD);
         let lines = Mutex::new(Vec::new());
         let log = |line| lines.lock().unwrap().push(line);
+        let target = dunce::canonicalize(&active).unwrap();
         let lock = fs::File::options()
             .read(true)
             .share_mode(1)
@@ -1015,7 +1016,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&active).unwrap(), NEW);
         assert_eq!(fs::read_dir(&toolchain).unwrap().count(), 0);
         // No ps response: do not claim the listener is unmanaged.
-        let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, active.display());
+        let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
         assert_eq!(lines.into_inner().unwrap(), [installed, NOTICE.to_string()]);
     }
 
