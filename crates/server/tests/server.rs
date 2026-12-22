@@ -10810,6 +10810,62 @@ fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
+/// A wake whose new agent never answers the snapshot's `get_state` waits
+/// a bounded time for it, then goes on as when that read fails: the client
+/// keeps following, and the waking prompt is answered once, as the agent
+/// answered it (#1173).
+#[test]
+fn a_wake_whose_snapshot_read_stalls_answers_the_waking_request_once() {
+    let scratch = Scratch::new("hib-stall");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("stall-state"), b"").unwrap();
+
+    let prompt = |id: &str| relay::request(&session, id, json!({"type": "prompt", "message": id}));
+    client.send(&prompt("p2")).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        let answered = message["type"] == "response" && message["id"] == "p2";
+        seen.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m["type"] == "snapshot" || m["type"] == "detached"),
+        "{seen:?}"
+    );
+    // Still following: the next request is answered too, and p2 never again.
+    client.send(&prompt("p3")).unwrap();
+    let mut after = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no p3");
+        let answered = message["type"] == "response" && message["id"] == "p3";
+        after.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
 /// An attach whose `get_state` fails still shows the conversation its
 /// `get_messages` read: only a wake goes without a snapshot (#1173).
 #[test]

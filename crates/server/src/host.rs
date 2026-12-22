@@ -4622,8 +4622,20 @@ impl Forwarder {
         let mut questions: Vec<Value> = Vec::new();
         let mut conversation = None;
         let mut held = Vec::new();
+        // A wake pages with a serial drawn after the attachment's. Its client
+        // already shows a conversation and waits on the request that woke
+        // the agent: an agent that never answers the reads is waited on as
+        // long as for its conversation file, not until the backlog fills.
+        let woke = refresh != self.tag;
+        let deadline = woke.then(|| Instant::now() + FILE_DEADLINE);
         loop {
-            let mut record = self.next()?;
+            let mut record = match deadline {
+                None => self.next()?,
+                Some(deadline) => match self.next_until(deadline)? {
+                    Some(record) => record,
+                    None => return self.follow_unread(questions, held, "unanswered"),
+                },
+            };
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
@@ -4644,27 +4656,13 @@ impl Forwarder {
                 Some(_) if answers(state) => {
                     let read = record["success"] == true && record["data"].is_object();
                     let conversation = conversation.take().flatten();
-                    // A wake pages with a serial drawn after the attachment's.
-                    let woke = refresh != self.tag;
                     if woke && (conversation.is_none() || !read) {
-                        // The new agent could not be read: no made-up
-                        // snapshot replaces the conversation the client
-                        // shows. It follows the agent from here: its open
-                        // questions, then what it said, so the request that
-                        // woke it is answered once and never sent again.
                         let why = if conversation.is_none() {
-                            "get_messages"
+                            "get_messages failed"
                         } else {
-                            "get_state"
+                            "get_state failed"
                         };
-                        eprintln!(
-                            "session {}: no snapshot for a wake: {why} failed",
-                            self.session
-                        );
-                        for record in questions.into_iter().chain(held) {
-                            self.forward(record)?;
-                        }
-                        return Ok(());
+                        return self.follow_unread(questions, held, why);
                     }
                     let mut conversation = conversation.unwrap_or_default();
                     self.keep_large_images(&mut conversation);
@@ -4689,6 +4687,37 @@ impl Forwarder {
                 }
                 _ if held.len() == BACKLOG => return Err(End::Behind),
                 _ => held.push(record),
+            }
+        }
+    }
+
+    /// A woken agent could not be read for a snapshot (`why`): no made-up
+    /// snapshot replaces the conversation the client shows. It follows the
+    /// agent from here: its open questions, then what it said, so the
+    /// request that woke it is answered once and never sent again. A read's
+    /// late answer matches no request of the client's and is not sent.
+    fn follow_unread(&self, questions: Vec<Value>, held: Vec<Value>, why: &str) -> Result<(), End> {
+        eprintln!("session {}: no snapshot for a wake: {why}", self.session);
+        for record in questions.into_iter().chain(held) {
+            self.forward(record)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::next`], or none by `deadline`.
+    fn next_until(&self, deadline: Instant) -> Result<Option<Value>, End> {
+        loop {
+            if self.gate.parked() {
+                return Err(End::Parked);
+            }
+            match self.records.try_recv() {
+                Ok(record) => return Ok(Some(record)),
+                Err(async_channel::TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(WAIT_STEP);
+                }
+                Err(async_channel::TryRecvError::Empty) => return Ok(None),
+                // Says why, as a closed tap does.
+                Err(async_channel::TryRecvError::Closed) => return self.next().map(Some),
             }
         }
     }
