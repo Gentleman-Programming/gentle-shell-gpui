@@ -96,13 +96,28 @@ impl Workspace {
         Some((tab.id, self.pane_title(pane).to_string(), machine))
     }
 
-    /// Apply `answer` to every agent of the tab that needs one: leave it
-    /// running there, or end it there. Only for a close that goes ahead:
+    /// The panes of the tab whose agent needs an answer now: a later
+    /// reconnect can change that, so it is read before "Close anyway?".
+    pub(super) fn panes_needing_answer(&self, space: usize, index: usize, cx: &App) -> Vec<PaneId> {
+        let Some(tab) = self.spaces.get(space).and_then(|s| s.tabs.get(index)) else {
+            return Vec::new();
+        };
+        let mut panes = tab.leaves();
+        panes.retain(|&pane| {
+            self.pane_agent(pane, cx)
+                .is_some_and(|agent| agent.read(cx).close_needs_asking(cx))
+        });
+        panes
+    }
+
+    /// Apply `answer` to the agents of `panes` still in the tab: leave them
+    /// running there, or end them there. Only for a close that goes ahead:
     /// the agent keeps what is set here.
     pub(super) fn settle_remote_close(
         &mut self,
         space: usize,
         index: usize,
+        panes: &[PaneId],
         answer: RemoteTabClose,
         cx: &mut App,
     ) {
@@ -110,13 +125,10 @@ impl Workspace {
             return;
         };
         let leaves = tab.leaves();
-        for pane in leaves {
+        for &pane in panes.iter().filter(|pane| leaves.contains(pane)) {
             let Some(agent) = self.pane_agent(pane, cx) else {
                 continue;
             };
-            if !agent.read(cx).close_needs_asking(cx) {
-                continue;
-            }
             agent.update(cx, |agent, _| match answer {
                 RemoteTabClose::End => agent.end_on_close(),
                 RemoteTabClose::Leave => agent.leave_running(),

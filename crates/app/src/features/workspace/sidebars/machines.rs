@@ -3393,6 +3393,63 @@ mod tests {
         );
     }
 
+    /// "Leave it running" holds when the machine comes back offering the undo
+    /// window while the warning is open: it isn't asked about again by then.
+    #[gpui_kit::test]
+    fn leaving_survives_a_reconnect_that_offers_undo_during_the_warning(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-leave-reconnect-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@old").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, _before) = recorded();
+        let sessions = vec![SessionInfo::named("far", "far")];
+        let hello = pi_rpc::remote::plain::hello();
+        cx.update(|_, cx| remote::serve_machine(saved, connection, &hello, sessions, cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&pane).unwrap().item.unsaved = Some(std::rc::Rc::new(|_| true));
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        cx.update(|window, cx| window.close_dialog(cx));
+        answer_close(&workspace, &mut cx, RemoteTabClose::Leave, false);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        let (connection, received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        cx.update(|_, cx| remote::reconnect(&fingerprint, Some(connection), &hello, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "the warning was accepted"
+        );
+        // Nothing lets go of the session before the mark: it was not ended.
+        let mark = mark(&fingerprint, &mut cx);
+        assert_eq!(let_go(&received), mark);
+    }
+
     /// Cancel (also Escape) keeps the tab and sends nothing.
     #[gpui_kit::test]
     fn cancelling_the_question_keeps_the_tab(cx: &mut TestAppContext) {

@@ -1937,8 +1937,9 @@ impl Workspace {
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
+        let asking = self.panes_needing_answer(space, index, cx);
         if unsaved.is_empty() && busy.is_empty() {
-            self.settle_remote_close(space, index, answer, cx);
+            self.settle_remote_close(space, index, &asking, answer, cx);
             self.request_tab_close(space, index, window, cx);
             return;
         }
@@ -1957,7 +1958,7 @@ impl Workspace {
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
             if let Some(index) = index {
-                this.settle_remote_close(space, index, answer, cx);
+                this.settle_remote_close(space, index, &asking, answer, cx);
                 this.request_tab_close(space, index, window, cx);
             }
         };
