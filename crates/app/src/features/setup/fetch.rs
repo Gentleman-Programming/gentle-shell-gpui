@@ -648,30 +648,20 @@ fn copy_acl(original: &fs::File, copy: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
-/// Keep the installed name in place until publication, even on volumes without
-/// hard links. Never follow or truncate an existing backup entry.
-fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
-    let mut original = fs::File::open(target)?;
+/// Both the backup and the published executable must retain file-level access.
+fn copy_access(original: &fs::File, copy: &fs::File) -> io::Result<()> {
     let metadata = original.metadata()?;
-    let mut options = fs::File::options();
-    options.read(true).write(true).create_new(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0xc0040000); // + WRITE_DAC
-    let mut copy = options.open(backup)?;
-    if io::copy(&mut original, &mut copy)? != metadata.len() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt as _, fchown};
         let dst = copy.metadata()?;
         if (dst.uid(), dst.gid()) != (metadata.uid(), metadata.gid()) {
-            fchown(&copy, Some(metadata.uid()), Some(metadata.gid()))?;
+            fchown(copy, Some(metadata.uid()), Some(metadata.gid()))?;
         }
     }
     copy.set_permissions(metadata.permissions())?;
     #[cfg(any(windows, target_os = "linux"))]
-    copy_acl(&original, &copy)?;
+    copy_acl(original, copy)?;
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd as _;
@@ -684,8 +674,28 @@ fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    copy.sync_all()?;
+    Ok(())
+}
 
+/// Keep the installed name in place until publication, even on volumes without
+/// hard links. Never follow or truncate an existing backup entry.
+fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
+    let mut original = fs::File::open(target)?;
+    let len = original.metadata()?.len();
+    let mut options = fs::File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0xc0040000); // + WRITE_DAC
+    let mut copy = options.open(backup)?;
+    if io::copy(&mut original, &mut copy)? != len {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    copy_access(&original, &copy)?;
+    copy.sync_all()?;
+    verify_copy(original, copy)
+}
+
+fn verify_copy(mut original: fs::File, mut copy: fs::File) -> io::Result<()> {
     original.rewind()?;
     copy.rewind()?;
     let mut expected = [0u8; 16 * 1024];
@@ -703,6 +713,65 @@ fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
+}
+
+#[cfg(unix)]
+fn binary_id(file: &fs::File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn binary_id(file: &fs::File) -> io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the live handle and info is writable for the duration of the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+/// Keep the published handle open so a successor cannot recycle its identity.
+/// Check again after withdrawal: a rename can race the first check. Neither
+/// restoring a raced successor nor restoring the backup may overwrite a new file.
+fn rollback_binary(
+    published: &fs::File,
+    found: &Path,
+    target: &Path,
+    withdrawn: &Path,
+    backup: &Path,
+) -> io::Result<()> {
+    let check = |path: &Path| -> io::Result<()> {
+        #[cfg(windows)]
+        let metadata = plain_entry(path)?;
+        #[cfg(unix)]
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let current = fs::File::open(path)?;
+        if binary_id(&current)? != binary_id(published)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        verify_copy(fs::File::open(found)?, current)
+    };
+    if target.try_exists()? {
+        check(target)?;
+        move_without_replacing(target, withdrawn)?;
+        if let Err(error) = check(withdrawn) {
+            move_without_replacing(withdrawn, target)?;
+            return Err(error);
+        }
+    }
+    move_without_replacing(backup, target)
 }
 
 pub(super) fn upgrade_binary(
@@ -724,6 +793,17 @@ pub(super) fn upgrade_binary(
         return Err(error);
     }
     backup_binary(target, &backup).map_err(failure)?;
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // GENERIC_READ | WRITE_DAC | FILE_WRITE_ATTRIBUTES, not write access to the executable.
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x80040100);
+    }
+    let published = options.open(&next).map_err(failure)?;
+    fs::File::open(&backup)
+        .and_then(|original| copy_access(&original, &published))
+        .map_err(failure)?;
     fs::rename(&next, target).map_err(|e| {
         if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
             format!("{error}: {e}. {}", words.engram_close)
@@ -734,7 +814,7 @@ pub(super) fn upgrade_binary(
     if valid(target) {
         return Ok(());
     }
-    if let Err(e) = fs::rename(&backup, target) {
+    if let Err(e) = rollback_binary(&published, found, target, &next, &backup) {
         std::mem::forget(scratch);
         return Err(format!("{error} ({}: {e})", backup.display()));
     }
@@ -773,8 +853,12 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
     let result = copied.and_then(|()| {
         let result = fs::rename(&staged, target);
         #[cfg(windows)]
-        if result.is_err() && fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
-            // A running executable may allow moving but not replacement.
+        if result.is_err()
+            && target.ends_with("engram.exe")
+            && fs::symlink_metadata(target).is_ok_and(|m| m.is_file())
+        {
+            // Only Engram needs to replace a running daemon. Never leave a gap
+            // at the renderer's path if Setup is interrupted.
             let backup = scratch.join("previous");
             let marker = scratch.join("restore");
             let record = recovery_record(target, target, &staged)?;
@@ -829,6 +913,51 @@ fn finish_replacement(
 }
 
 /// Unlike `fs::rename`, never displace a file that appeared during the swap.
+#[cfg(unix)]
+fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char};
+    use std::os::unix::ffi::OsStrExt as _;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let status = {
+        unsafe extern "C" {
+            fn renameat2(
+                fd: i32,
+                from: *const c_char,
+                to_fd: i32,
+                to: *const c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        // SAFETY: both paths are live NUL-terminated strings.
+        unsafe {
+            renameat2(
+                AT_FDCWD,
+                from.as_ptr(),
+                AT_FDCWD,
+                to.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let status = {
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+        }
+        const RENAME_EXCL: u32 = 4;
+        // SAFETY: both paths are live NUL-terminated strings.
+        unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) }
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -1331,7 +1460,7 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn rollback_preserves_explicit_access_grants() {
+    fn upgrade_and_rollback_preserve_explicit_access_grants() {
         let dir = binary_test_dir("acl");
         let target = dir.0.join("engram.exe");
         let found = dir.0.join("download");
@@ -1379,6 +1508,42 @@ mod tests {
         assert!(published && result.is_err(), "{result:?}");
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert_eq!(acl(false), before);
+
+        upgrade_binary(&found, &target, &Words::english(), |_| true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(acl(false), before);
+    }
+
+    #[test]
+    fn failed_validation_preserves_a_concurrent_upgrade_and_reports_the_backup() {
+        let dir = binary_test_dir("concurrent");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        let successor = dir.0.join("successor");
+        fs::write(&found, b"new").unwrap();
+        for replace in [true, false] {
+            fs::write(&target, b"old").unwrap();
+            let mut backup = PathBuf::new();
+            let error = upgrade_binary(&found, &target, &Words::english(), |path| {
+                if path != target {
+                    backup = path.with_file_name("previous");
+                    return true;
+                }
+                if replace {
+                    // A different install of even the same release owns the path now.
+                    fs::write(&successor, b"new").unwrap();
+                    fs::rename(&successor, path).unwrap();
+                } else {
+                    fs::write(path, b"later").unwrap();
+                }
+                false
+            })
+            .unwrap_err();
+            let expected = if replace { "new" } else { "later" };
+            assert_eq!(fs::read(&target).unwrap(), expected.as_bytes());
+            assert!(error.contains(&backup.display().to_string()), "{error}");
+            assert_eq!(fs::read(backup).unwrap(), b"old");
+        }
     }
 
     #[test]
@@ -1503,6 +1668,30 @@ mod tests {
         let mut bytes = Vec::new();
         original.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"first");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_direct_replacement_never_moves_merman_aside() {
+        let dir = binary_test_dir("merman");
+        let found = dir.0.join("download");
+        let target = dir.0.join(merman_exe());
+        fs::write(&found, b"update").unwrap();
+        fs::write(&target, b"installed").unwrap();
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+
+        let result = place_binary(&found, &target, &Words::english());
+        fs::set_permissions(&target, permissions).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"installed");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+
+        place_binary(&found, &target, &Words::english()).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"update");
     }
 
     #[cfg(windows)]
