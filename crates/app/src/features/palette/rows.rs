@@ -16,8 +16,15 @@ use super::{
 
 impl PaletteView {
     /// Drop `folder` from the recent folders listed here and tell the
-    /// workspace to forget it; the palette stays open.
+    /// workspace to forget it; the palette stays open, on the row it was on.
     pub(super) fn forget_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let above =
+            self.rows.iter().take(self.selected).any(
+                |row| matches!(&row.action, PaletteAction::OpenFolder(known) if *known == folder),
+            );
+        if above {
+            self.selected -= 1;
+        }
         self.recent.retain(|known| *known != folder);
         self.refresh_rows(cx);
         cx.emit(PaletteEvent::Run(PaletteAction::ForgetFolder(folder)));
@@ -605,6 +612,56 @@ mod tests {
             [("beta".to_string(), PaletteAction::OpenFolder(beta))]
         );
         assert_eq!(*ran.borrow(), [PaletteAction::ForgetFolder(notes)]);
+    }
+
+    /// Issue #1574: the X of a row that isn't selected leaves the highlight on
+    /// its folder; the selected row's own X passes it to the next row, or to
+    /// the last one left.
+    #[gpui::test]
+    fn forgetting_a_recent_folder_with_the_mouse_keeps_the_highlight(cx: &mut TestAppContext) {
+        let folders = ["/x/a", "/x/b", "/x/c", "/x/d"].map(PathBuf::from);
+        let [a, b, c, d] = folders.clone();
+        let (view, cx) = open(cx, Category::Workspaces, Vec::new(), folders.to_vec());
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = ran.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        let forget = |folder: &PathBuf, cx: &mut VisualTestContext| {
+            let row = titled(&view, cx)
+                .iter()
+                .position(|(_, action)| *action == PaletteAction::OpenFolder(folder.clone()))
+                .expect("the folder's row");
+            let selector: &'static str = format!("palette-forget-{row}").leak();
+            let x = cx.debug_bounds(selector).expect("the row's X").center();
+            cx.simulate_mouse_move(x, None, gpui_kit::Modifiers::none());
+            cx.simulate_click(x, gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                ran.borrow_mut().pop(),
+                Some(PaletteAction::ForgetFolder(folder.clone()))
+            );
+        };
+        let enter = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("enter");
+            ran.borrow_mut().pop()
+        };
+
+        // Browse folders…, a, then b.
+        cx.simulate_keystrokes("down down");
+        forget(&a, cx);
+        assert_eq!(enter(cx), Some(PaletteAction::OpenFolder(b.clone())));
+        forget(&c, cx);
+        assert_eq!(enter(cx), Some(PaletteAction::OpenFolder(b.clone())));
+        forget(&b, cx);
+        assert_eq!(enter(cx), Some(PaletteAction::OpenFolder(d.clone())));
+        forget(&d, cx);
+        assert_eq!(enter(cx), Some(PaletteAction::OpenExplorer));
     }
 
     /// The query the palette's search field holds.

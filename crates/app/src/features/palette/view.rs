@@ -239,6 +239,7 @@ impl PaletteView {
             .when_some(recent_folder(&row.action), |d, folder| {
                 d.child(
                     h_flex()
+                        .debug_selector(move || format!("palette-forget-{i}"))
                         .flex_none()
                         .invisible()
                         .when(selected, |d| d.visible())
