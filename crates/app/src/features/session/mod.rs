@@ -323,8 +323,9 @@ pub struct SessionView {
     git: state::GitStatus,
     models: state::Models,
     /// The provider and model of the assistant message that last had the
-    /// model read again ([`Self::follow_answering_model`]).
-    model_reread_for: Option<events::AnsweringModel>,
+    /// model read again ([`Self::follow_answering_model`]), and that read,
+    /// alive while it is in flight ([`Self::refresh_model`]).
+    model_reread_for: Option<(events::AnsweringModel, std::rc::Weak<()>)>,
     usage: state::Usage,
     commands: Vec<(String, String)>,
     /// The prompts sent from this tab, for ↑/↓ in the composer.

@@ -12,7 +12,8 @@ fn desktop_permission_modes_round_trip() {
 #[cfg(unix)]
 mod model_refresh {
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
@@ -34,8 +35,26 @@ mod model_refresh {
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
 done"#;
 
-    /// A folder removed when the test ends, passed or not.
+    /// A folder of this test's own, removed when it ends, passed or not.
     struct Temp(PathBuf);
+
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "gs-model-refresh-{}-{:x}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            // Not `create_dir_all`: a folder already there isn't ours.
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
 
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -59,9 +78,7 @@ done"#;
         fn open(id: &str, cx: &'a mut TestAppContext) -> Self {
             // The answers come from the process's reader thread.
             cx.executor().allow_parking();
-            let dir = std::env::temp_dir().join(format!("gs-model-refresh-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let dir = Temp(dir);
+            let dir = Temp::new();
             cx.update(|cx| {
                 gpui_kit::init(cx);
                 cx.set_reduce_motion(true);
@@ -96,7 +113,9 @@ done"#;
                 dir,
             };
             tab.run_model(id);
-            tab.view.update(tab.cx, |view, cx| view.refresh_model(cx));
+            tab.view.update(tab.cx, |view, cx| {
+                view.refresh_model(cx);
+            });
             tab.settle();
             assert_eq!(tab.current(), id);
             tab
@@ -210,6 +229,44 @@ done"#;
         tab.settle();
         assert_eq!(tab.get_states(), read + 1, "a → c");
         assert_eq!(tab.current(), "c");
+        tab.close();
+    }
+
+    /// Only a read in flight holds back another: one whose answer disagreed
+    /// with the message doesn't, nor does it after the user picks a model.
+    #[gpui_kit::test]
+    fn an_answer_naming_another_model_does_not_stop_later_reads(cx: &mut TestAppContext) {
+        let mut tab = Tab::open("a", cx);
+        let read = tab.get_states();
+
+        // b answers, but the state still says a.
+        tab.message_from("b");
+        tab.settle();
+        assert_eq!(tab.get_states(), read + 1, "b, the state says a");
+        assert_eq!(tab.current(), "a");
+
+        tab.run_model("b");
+        tab.message_from("b");
+        tab.settle();
+        assert_eq!(tab.get_states(), read + 2, "b again");
+        assert_eq!(tab.current(), "b");
+
+        // The same with a, and the user picks c before a answers again.
+        tab.message_from("a");
+        tab.settle();
+        assert_eq!(tab.get_states(), read + 3, "a, the state says b");
+        assert_eq!(tab.current(), "b");
+        let c = ModelInfo::parse(&model("c")).unwrap();
+        tab.view.update(tab.cx, |view, cx| view.set_model(c, cx));
+        tab.settle();
+        tab.settle();
+        assert_eq!(tab.current(), "c");
+        let read = tab.get_states();
+        tab.run_model("a");
+        tab.message_from("a");
+        tab.settle();
+        assert_eq!(tab.get_states(), read + 1, "c → a");
+        assert_eq!(tab.current(), "a");
         tab.close();
     }
 }

@@ -35,7 +35,7 @@ pub(super) struct AnsweringModel {
 
 impl AnsweringModel {
     /// Nothing the message says tells it apart from `current`.
-    pub(super) fn is(&self, current: &ModelInfo) -> bool {
+    fn is(&self, current: &ModelInfo) -> bool {
         self.provider
             .as_ref()
             .is_none_or(|provider| *provider == current.provider)
@@ -117,7 +117,8 @@ impl SessionView {
     /// fallback calling `setModel` only records it in the session); the next
     /// assistant message names the model that answered. Another one means
     /// the model chip's state is stale, so `get_state` is read again: once,
-    /// however many messages name that model before the answer.
+    /// however many messages name that model before the answer. Whatever the
+    /// answer says, a later message from another model reads it again.
     fn follow_answering_model(&mut self, message: &Value, cx: &mut Context<Self>) {
         let Some(current) = self.models.current.as_ref() else {
             return;
@@ -128,9 +129,15 @@ impl SessionView {
         };
         if answering.is(current) {
             self.model_reread_for = None;
-        } else if self.model_reread_for.as_ref() != Some(&answering) {
-            self.model_reread_for = Some(answering);
-            self.refresh_model(cx);
+            return;
+        }
+        let in_flight = self
+            .model_reread_for
+            .as_ref()
+            .is_some_and(|(model, read)| *model == answering && read.strong_count() > 0);
+        if !in_flight {
+            let read = self.refresh_model(cx);
+            self.model_reread_for = Some((answering, read));
         }
     }
 
