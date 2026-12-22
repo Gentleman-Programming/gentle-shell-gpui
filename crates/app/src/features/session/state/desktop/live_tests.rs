@@ -233,6 +233,7 @@ impl Live {
             DesktopRoute::Review => self.desktop.review_apply(request).sends,
             DesktopRoute::Reads => self.desktop.reads_apply(request).sends,
             DesktopRoute::Voice => self.desktop.voice_apply(request).sends,
+            DesktopRoute::Intercom => self.desktop.intercom_apply(request).sends,
             DesktopRoute::Channel => self.desktop.ui(request).sends,
         };
         self.send(sends);

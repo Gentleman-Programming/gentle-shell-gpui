@@ -92,6 +92,7 @@ impl SessionView {
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
+                cx.notify();
             }
         }
     }
@@ -454,7 +455,12 @@ impl SessionView {
             _ => true,
         };
         let pending = self.desktop.session().pending().map(|(_, method)| method);
-        match route_desktop_widget(&decoded, pending) {
+        let route = if self.desktop.intercom_owns_decoded(&decoded) {
+            DesktopRoute::Intercom
+        } else {
+            route_desktop_widget(&decoded, pending)
+        };
+        match route {
             DesktopRoute::Permission => {
                 // Capture the intent before the slice consumes it, so a server
                 // `unsupported_method` can still fall back to the legacy
@@ -626,6 +632,15 @@ impl SessionView {
                 self.sync_config(cx);
                 self.sync_output(cx);
             }
+            DesktopRoute::Intercom => {
+                let applied = self.desktop.intercom_apply_decoded(decoded);
+                self.apply_intercom(applied, cx);
+                self.sync_supervision(cx);
+                self.sync_design(cx);
+                self.sync_config(cx);
+                self.sync_output(cx);
+                self.sync_voice(cx);
+            }
             DesktopRoute::Reads => {
                 let applied = self.desktop.reads_apply_decoded(decoded);
                 self.apply_reads(applied, cx);
@@ -648,6 +663,7 @@ impl SessionView {
             }
         }
         self.sync_review(cx);
+        self.sync_intercom(cx);
     }
 
     /// Seed the design canvas once the probe and any in-flight request
@@ -1096,6 +1112,7 @@ pub(in crate::features::session) enum DesktopRoute {
     Output,
     Reads,
     Voice,
+    Intercom,
     Channel,
 }
 
@@ -1174,6 +1191,16 @@ pub(in crate::features::session) fn route_desktop_widget(
                     | Some(DesktopMethod::VoiceCancel)
             ) {
                 DesktopRoute::Voice
+            } else if matches!(
+                pending,
+                Some(DesktopMethod::IntercomStatus)
+                    | Some(DesktopMethod::IntercomPairStart)
+                    | Some(DesktopMethod::IntercomPairStatus)
+                    | Some(DesktopMethod::IntercomPairDecide)
+                    | Some(DesktopMethod::IntercomLinkStart)
+                    | Some(DesktopMethod::IntercomLinkDecide)
+            ) {
+                DesktopRoute::Intercom
             } else if pending.is_some_and(desktop::reads::is_read) {
                 DesktopRoute::Reads
             } else {

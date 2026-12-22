@@ -1207,6 +1207,48 @@ mod tests {
     }
 
     #[test]
+    fn a_prefixed_session_has_its_own_request_id_space_and_refuses_foreign_answers() {
+        let mut shared = DesktopSession::new();
+        let mut confirm = DesktopSession::with_request_prefix("desktop-confirm");
+        let shared_request = shared
+            .issue(DesktopMethod::Capabilities)
+            .expect("shared issue");
+        let confirm_request = confirm
+            .issue_intercom_link_decide("link-1", IntercomDecision::Confirm)
+            .expect("confirm issue");
+        assert_eq!(shared_request.request_id(), "desktop-1");
+        assert_eq!(confirm_request.request_id(), "desktop-confirm-1");
+        assert_ne!(shared_request.request_id(), confirm_request.request_id());
+
+        // The shared request's answer is foreign to the confirm session and
+        // leaves its pending slot untouched.
+        let foreign = decode_payload(
+            &json!({
+                "schema": SCHEMA, "kind": "response", "requestId": shared_request.request_id(),
+                "ok": true, "data": {"state": "linked", "peerName": "Studio", "message": "Linked."},
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            confirm.accept_decoded(foreign.map(Some)),
+            Err(DesktopRpcError::UncorrelatedResponse { .. })
+        ));
+        assert_eq!(
+            confirm.pending().map(|(_, method)| method),
+            Some(DesktopMethod::IntercomLinkDecide)
+        );
+
+        // A reset clears the confirm slot, and ids keep advancing so an old
+        // answer can never match a new request.
+        confirm.reset();
+        assert!(confirm.pending().is_none());
+        let next = confirm
+            .issue_intercom_link_decide("link-2", IntercomDecision::Confirm)
+            .expect("next confirm");
+        assert_eq!(next.request_id(), "desktop-confirm-2");
+    }
+
+    #[test]
     fn supports_intercom_requires_all_six_methods() {
         assert!(capabilities_with(&INTERCOM_METHODS).supports_intercom());
         for missing in INTERCOM_METHODS {

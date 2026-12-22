@@ -3987,6 +3987,7 @@ impl Handoff {
 /// connection and keep it in the owner of that connection.
 #[derive(Debug)]
 pub struct DesktopSession {
+    request_prefix: String,
     next_request_id: u64,
     pending: Option<Pending>,
     last_seq: Option<u64>,
@@ -4007,7 +4008,16 @@ impl Default for DesktopSession {
 impl DesktopSession {
     /// A session whose first request id is `desktop-1`.
     pub fn new() -> Self {
+        Self::with_request_prefix("desktop")
+    }
+
+    /// A session whose request ids use `prefix` (`<prefix>-1`, `<prefix>-2`,
+    /// …), so a second correlation slot on the same channel can never collide
+    /// with the shared session's `desktop-*` ids. Foreign, late and reset
+    /// answers are refused exactly as for [`Self::new`].
+    pub fn with_request_prefix(prefix: impl Into<String>) -> Self {
         Self {
+            request_prefix: prefix.into(),
             next_request_id: 1,
             pending: None,
             last_seq: None,
@@ -4374,8 +4384,11 @@ impl DesktopSession {
                 request_id: pending.request_id.clone(),
             });
         }
-        let request =
-            DesktopRequest::build(format!("desktop-{}", self.next_request_id), method, params)?;
+        let request = DesktopRequest::build(
+            format!("{}-{}", self.request_prefix, self.next_request_id),
+            method,
+            params,
+        )?;
         self.next_request_id += 1;
         self.pending = Some(Pending {
             request_id: request.request_id().to_string(),

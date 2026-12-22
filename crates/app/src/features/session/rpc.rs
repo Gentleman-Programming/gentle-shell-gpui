@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::state::desktop::config::Applied as ConfigApplied;
 use super::state::desktop::design::Applied as DesignApplied;
+use super::state::desktop::intercom::Applied as IntercomApplied;
 use super::state::desktop::output::Applied as OutputApplied;
 use super::state::desktop::permission::Applied as PermissionApplied;
 use super::state::desktop::review::Applied as ReviewApplied;
@@ -489,6 +490,115 @@ impl SessionView {
         }
     }
 
+    /// Act on an intercom decision: send what the slice asked for and show
+    /// each background link result as a notice.
+    pub(super) fn apply_intercom(&mut self, applied: IntercomApplied, cx: &mut Context<Self>) {
+        self.send_desktop(applied.sends, cx);
+        for event in applied.events {
+            match event {
+                gentle_core::intercom::Event::OutcomeNotice(outcome) => {
+                    let message = crate::features::intercom::outcome_notice(cx, &outcome);
+                    let linked = outcome.kind == gentle_core::intercom::OutcomeKind::Linked;
+                    let note = if linked {
+                        Notification::success(message.clone())
+                    } else {
+                        Notification::warning(message.clone())
+                    };
+                    self.toast(note, cx);
+                    cx.emit(SessionEvent::Notice {
+                        level: if linked {
+                            NoticeLevel::Info
+                        } else {
+                            NoticeLevel::Warning
+                        },
+                        message,
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Send what the intercom slice owes once the channel is free.
+    pub(super) fn sync_intercom(&mut self, cx: &mut Context<Self>) {
+        if !self.asks_on_its_own() {
+            return;
+        }
+        let applied = self.desktop.intercom_pump();
+        if !applied.sends.is_empty() || !applied.events.is_empty() {
+            self.apply_intercom(applied, cx);
+        }
+    }
+
+    /// Whether this tab offers intercom pairing: a local agent tab whose
+    /// Shell announces all six methods.
+    pub(crate) fn intercom_supported(&self) -> bool {
+        !self.is_remote() && self.desktop.intercom_supported()
+    }
+
+    /// The pairing dialog's current screen.
+    pub(crate) fn intercom_screen(&self) -> &gentle_core::intercom::Screen {
+        self.desktop.intercom().screen()
+    }
+
+    /// The form fields the dialog mirrors.
+    pub(crate) fn intercom_draft(&self) -> &gentle_core::intercom::LinkDraft {
+        self.desktop.intercom().draft()
+    }
+
+    /// Changes when the machine fills or clears fields the inputs mirror.
+    pub(crate) fn intercom_draft_epoch(&self) -> u64 {
+        self.desktop.intercom().draft_epoch()
+    }
+
+    /// The tailnet devices `intercom_status` listed for the picker.
+    pub(crate) fn intercom_tailnet(&self) -> &[gentle_core::intercom::TailnetDevice] {
+        self.desktop.intercom().tailnet()
+    }
+
+    /// Open the pairing dialog on a fresh path choice.
+    pub(crate) fn open_intercom(&mut self, cx: &mut Context<Self>) {
+        self.desktop.intercom_open();
+        self.sync_intercom(cx);
+        cx.notify();
+    }
+
+    /// Close the dialog, sending the reject its step requires.
+    pub(crate) fn close_intercom(&mut self, cx: &mut Context<Self>) {
+        self.desktop.intercom_close();
+        self.sync_intercom(cx);
+        cx.notify();
+    }
+
+    /// One user action in the dialog.
+    pub(crate) fn intercom_action(
+        &mut self,
+        action: gentle_core::intercom::Action,
+        cx: &mut Context<Self>,
+    ) {
+        if self.desktop.intercom_action(action) {
+            self.sync_intercom(cx);
+            cx.notify();
+        }
+    }
+
+    /// One poll tick while the dialog is open: pair_status about once a
+    /// second, never two at once.
+    pub(crate) fn intercom_poll(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.intercom_poll_tick() {
+            self.sync_intercom(cx);
+            cx.notify();
+        }
+    }
+
+    /// The tab closed: end its pairing dialog with a short explanation.
+    pub(crate) fn intercom_tab_closed(&mut self, cx: &mut Context<Self>) {
+        self.desktop
+            .intercom_session_ended(gentle_core::intercom::Termination::TabClosed);
+        self.sync_intercom(cx);
+        cx.notify();
+    }
+
     /// Ask Gentle Shell to turn reviews on or off for `scope`. Nothing is
     /// written yet: it answers the confirmation the human sees first.
     pub(super) fn request_review_mode(
@@ -862,16 +972,17 @@ impl SessionView {
                 let applied = self.desktop.reads_expire(generation);
                 self.apply_reads(applied, cx);
             }
-            // Intercom gets its own slice later; until then the channel's
-            // expire is a neutral no-op for methods it does not own.
             DesktopMethod::IntercomStatus
             | DesktopMethod::IntercomPairStart
             | DesktopMethod::IntercomPairStatus
             | DesktopMethod::IntercomPairDecide
             | DesktopMethod::IntercomLinkStart
             | DesktopMethod::IntercomLinkDecide => {
-                let sends = self.desktop.expire(generation);
-                self.send_desktop(sends, cx);
+                let failure = gentle_core::intercom::Failure::timeout(
+                    crate::features::intercom::timeout_text(cx),
+                );
+                let applied = self.desktop.intercom_expire(generation, failure);
+                self.apply_intercom(applied, cx);
             }
             // The voice slice owns its timers: roll its request back and
             // say what happened.
@@ -891,6 +1002,7 @@ impl SessionView {
         self.sync_review(cx);
         self.sync_output(cx);
         self.sync_voice(cx);
+        self.sync_intercom(cx);
     }
 
     /// Pi answered the outer prompt: hand the disposition to the slice that
@@ -963,16 +1075,17 @@ impl SessionView {
                 let applied = self.desktop.reads_outer(generation, handled);
                 self.apply_reads(applied, cx);
             }
-            // As in `expire_desktop`: neutral until intercom has its own slice
-            // owns its outer disposition.
             DesktopMethod::IntercomStatus
             | DesktopMethod::IntercomPairStart
             | DesktopMethod::IntercomPairStatus
             | DesktopMethod::IntercomPairDecide
             | DesktopMethod::IntercomLinkStart
             | DesktopMethod::IntercomLinkDecide => {
-                let applied = self.desktop.outer(generation, handled);
-                self.apply_desktop(applied, cx);
+                let failure = gentle_core::intercom::Failure::not_handled(
+                    crate::features::intercom::not_handled_text(cx),
+                );
+                let applied = self.desktop.intercom_outer(generation, handled, failure);
+                self.apply_intercom(applied, cx);
             }
             // As in `expire_desktop`: the voice slice rolls its own request
             // back when Pi did not take the prompt.
@@ -989,6 +1102,7 @@ impl SessionView {
         self.sync_review(cx);
         self.sync_output(cx);
         self.sync_voice(cx);
+        self.sync_intercom(cx);
     }
 
     /// Pi's command list: what the `/` menu offers, and the discovery that
@@ -1691,6 +1805,7 @@ impl SessionView {
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
                 this.refresh_git(cx);
+                cx.notify();
             } else {
                 this.conversation = before;
             }
@@ -1722,6 +1837,7 @@ impl SessionView {
                 this.session_file = Some(path);
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
+                cx.notify();
             } else {
                 this.conversation = before;
             }

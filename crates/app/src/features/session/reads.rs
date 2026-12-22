@@ -80,6 +80,7 @@ impl SessionView {
             self.reset_conversation();
             self.reset_desktop_channel();
             self.refresh_state(cx);
+            cx.notify();
         }
         self.send_desktop(applied.sends, cx);
         let resync = self.desktop.flush_resync();

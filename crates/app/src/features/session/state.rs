@@ -541,6 +541,7 @@ pub(in crate::features::session) mod desktop {
     };
     use crate::shared::language;
 
+    pub(in crate::features::session) mod intercom;
     #[cfg(test)]
     mod live;
     #[cfg(test)]
@@ -735,6 +736,8 @@ pub(in crate::features::session) mod desktop {
         review: review::Review,
         /// The composer's voice dictation (`voice_*` and `voice_update`).
         voice: voice::Voice,
+        /// LAN intercom pairing (`intercom_*`).
+        intercom: intercom::Intercom,
     }
 
     impl Default for Desktop {
@@ -766,6 +769,7 @@ pub(in crate::features::session) mod desktop {
                 output: output::Output::default(),
                 review: review::Review::default(),
                 voice: voice::Voice::default(),
+                intercom: intercom::Intercom::default(),
             }
         }
 
@@ -793,6 +797,7 @@ pub(in crate::features::session) mod desktop {
             self.output.reset();
             self.review.reset();
             self.voice.reset();
+            self.intercom.reset();
         }
 
         /// The backend is ready and Pi listed (or did not list) the extension's
@@ -872,6 +877,7 @@ pub(in crate::features::session) mod desktop {
                             self.output.set_capabilities(capabilities.clone());
                             self.review.set_capabilities(capabilities.clone());
                             self.voice.set_capabilities(capabilities.clone());
+                            self.intercom.set_capabilities(capabilities.clone());
                             self.design.set_capabilities(capabilities);
                             Applied {
                                 sends: self.issue(DesktopMethod::GetSnapshot, Step::Snapshot),
@@ -1739,6 +1745,113 @@ pub(in crate::features::session) mod desktop {
             handled: bool,
         ) -> voice::Applied {
             self.voice.outer(&mut self.session, generation, handled)
+        }
+
+        /// Whether this backend announces all six intercom methods.
+        pub(in crate::features::session) fn intercom_supported(&self) -> bool {
+            self.intercom.supported()
+        }
+
+        /// Open the pairing dialog on a fresh path choice.
+        pub(in crate::features::session) fn intercom_open(&mut self) {
+            self.intercom.open();
+        }
+
+        /// Close the pairing dialog, queueing the rejects its step requires.
+        pub(in crate::features::session) fn intercom_close(&mut self) {
+            self.intercom.close();
+        }
+
+        /// End an open dialog because its session ended.
+        pub(in crate::features::session) fn intercom_session_ended(
+            &mut self,
+            reason: gentle_core::intercom::Termination,
+        ) {
+            self.intercom.session_ended(reason);
+        }
+
+        /// The intercom slice, as the dialog reads it.
+        pub(in crate::features::session) fn intercom(&self) -> &intercom::Intercom {
+            &self.intercom
+        }
+
+        /// One user action in the dialog.
+        pub(in crate::features::session) fn intercom_action(
+            &mut self,
+            action: gentle_core::intercom::Action,
+        ) -> bool {
+            self.intercom.apply(action)
+        }
+
+        /// A poll tick while the dialog is open.
+        pub(in crate::features::session) fn intercom_poll_tick(&mut self) -> bool {
+            self.intercom.poll_tick()
+        }
+
+        /// Send what the intercom slice owes once the probe has landed.
+        pub(in crate::features::session) fn intercom_pump(&mut self) -> intercom::Applied {
+            if self.step != Step::Ready || self.pending_resync {
+                return intercom::Applied::default();
+            }
+            let Desktop {
+                session, intercom, ..
+            } = self;
+            intercom.pump(session)
+        }
+
+        /// [`Self::intercom_apply_decoded`] for the raw request.
+        #[cfg(test)]
+        pub(in crate::features::session) fn intercom_apply(
+            &mut self,
+            request: &UiRequest,
+        ) -> intercom::Applied {
+            self.intercom_apply_decoded(pi_rpc::desktop_rpc::decode_widget(request))
+        }
+
+        /// Whether a decoded record belongs to intercom's long confirm or an
+        /// abandoned start, even while the shared slot holds another slice's
+        /// request.
+        pub(in crate::features::session) fn intercom_owns_decoded(
+            &self,
+            decoded: &Result<Option<DesktopRecord>, DesktopRpcError>,
+        ) -> bool {
+            self.intercom.owns_decoded(decoded)
+        }
+
+        /// One incoming UI request for the intercom slice.
+        pub(in crate::features::session) fn intercom_apply_decoded(
+            &mut self,
+            decoded: Result<Option<DesktopRecord>, DesktopRpcError>,
+        ) -> intercom::Applied {
+            let Desktop {
+                session, intercom, ..
+            } = self;
+            intercom.apply_decoded(session, decoded)
+        }
+
+        /// The pending timeout for an intercom request.
+        pub(in crate::features::session) fn intercom_expire(
+            &mut self,
+            generation: u64,
+            failure: gentle_core::intercom::Failure,
+        ) -> intercom::Applied {
+            let Desktop {
+                session, intercom, ..
+            } = self;
+            intercom.expire(session, generation, failure)
+        }
+
+        /// Pi answered the outer prompt of an intercom request.
+        pub(in crate::features::session) fn intercom_outer(
+            &mut self,
+            generation: u64,
+            handled: bool,
+            failure: gentle_core::intercom::Failure,
+        ) -> intercom::Applied {
+            let Desktop {
+                session, intercom, ..
+            } = self;
+            intercom.outer(session, generation, handled, failure)
         }
 
         /// Stop asking this backend and say why once: the channel is unusable
