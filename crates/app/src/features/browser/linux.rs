@@ -64,12 +64,19 @@ fn website_data(app: Option<PathBuf>, profile: &Profile) -> Option<PathBuf> {
 /// folder.
 fn web_context(profile: &Profile) -> wry::WebContext {
     let dir = website_data(crate::shared::data_dir::app(), profile);
-    if let Some(dir) = &dir
-        && let Err(error) = keep_cookies_private(dir)
-    {
-        eprintln!("gentle-shell-gpui: could not make the cookies file private: {error}");
-    }
-    wry::WebContext::new(dir)
+    wry::WebContext::new(dir.filter(|dir| can_keep_sign_ins(dir)))
+}
+
+/// Sign-ins are saved only where nobody else can read them; elsewhere they
+/// last until the app quits.
+fn can_keep_sign_ins(dir: &Path) -> bool {
+    keep_cookies_private(dir)
+        .inspect_err(|error| {
+            eprintln!(
+                "gentle-shell-gpui: sign-ins won't be saved, their file can't be private: {error}"
+            );
+        })
+        .is_ok()
 }
 
 /// Sign-ins are the user's alone: WebKit would create the file readable by
@@ -410,6 +417,9 @@ mod tests {
         keep_cookies_private(&dir).unwrap();
         assert_eq!(mode(&file), 0o600);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a sign-in");
+        // No private file, no saved sign-ins.
+        assert!(can_keep_sign_ins(&dir));
+        assert!(!can_keep_sign_ins(&file));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
