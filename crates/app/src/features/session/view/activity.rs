@@ -229,7 +229,7 @@ impl SessionView {
             .statuses
             .get("tps")
             .filter(|_| !collapse)
-            .and_then(|s| Some((s.clone(), tps_label(s)?)));
+            .and_then(|s| Some((s.clone(), gentle_core::tps::speed_label(s)?)));
         let statuses: Vec<(String, String)> = self
             .extension
             .statuses
@@ -1545,13 +1545,6 @@ pub(in crate::features::session) fn parse_rate_limit(message: &str) -> Option<(u
     .then(|| (percent, window.to_string()))
 }
 
-/// The speed part of a t/s meter status: `⚡ 99.4 t/s e2e · 9.0s TTFT` →
-/// `99.4 t/s e2e`. `None` when nothing is left to show.
-fn tps_label(status: &str) -> Option<String> {
-    let speed = status.split(" · ").next()?.trim_start_matches('⚡').trim();
-    (!speed.is_empty()).then(|| speed.to_string())
-}
-
 /// The t/s chip: the speed beside the activity icons; a click opens the
 /// meter's whole status line.
 fn render_tps_chip(status: String, label: String) -> AnyElement {
@@ -1584,22 +1577,7 @@ fn limit_label(window: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_label, parse_rate_limit, tps_label};
-
-    #[test]
-    fn tps_label_keeps_only_the_speed() {
-        assert_eq!(
-            tps_label("⚡ 99.4 t/s e2e · 9.0s TTFT"),
-            Some("99.4 t/s e2e".to_string())
-        );
-        assert_eq!(
-            tps_label("⚡ 84.2 t/s · 1.3s TTFT · 🧠 40%"),
-            Some("84.2 t/s".to_string())
-        );
-        assert_eq!(tps_label("84.2 t/s"), Some("84.2 t/s".to_string()));
-        assert_eq!(tps_label("⚡ "), None);
-        assert_eq!(tps_label(""), None);
-    }
+    use super::{limit_label, parse_rate_limit};
 
     #[test]
     fn rate_limit_warnings_parse() {
