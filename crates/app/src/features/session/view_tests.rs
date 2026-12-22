@@ -4429,7 +4429,7 @@ fn a_confirmed_skill_with_files_keeps_its_weight(cx: &mut TestAppContext) {
         // real shell reply does) dirties from index 0, re-deriving the
         // confirmed item at index 1 without resetting the transcript.
         let shell = view.transcript.start_shell("!build".into());
-        view.live.expect_reply(
+        let pending = view.live.expect_reply(
             "/skill:docs look\n\nAttached files:\n- a.pdf",
             Vec::new(),
             1,
@@ -4439,7 +4439,7 @@ fn a_confirmed_skill_with_files_keeps_its_weight(cx: &mut TestAppContext) {
         view.sync_view(cx);
         let first = view.list.weight(1).unwrap();
         assert!(first < 20., "{first}");
-        view.live.reply_failed();
+        view.live.reply_failed(Some(pending));
         view.transcript.finish_shell(shell, Some(0), None);
         view.sync_view(cx);
         assert_eq!(view.list.weight(1), Some(first));
@@ -4490,16 +4490,16 @@ fn confirmed_skill_rows_weigh_independent_of_body(cx: &mut TestAppContext) {
             (echo(&big), false),
         ];
         for (ix, (text, confirmed)) in rows.into_iter().enumerate() {
-            if confirmed {
+            let pending = confirmed.then(|| {
                 view.live
-                    .expect_reply("/skill:docs look", Vec::new(), ix, true);
-            }
+                    .expect_reply("/skill:docs look", Vec::new(), ix, true)
+            });
             view.transcript.apply(&serde_json::json!({
                 "type": "message_start",
                 "message": {"role": "user", "content": text},
             }));
             view.sync_view(cx);
-            view.live.reply_failed();
+            view.live.reply_failed(pending);
         }
         let weight = |ix| view.list.weight(ix).unwrap();
         assert_eq!(weight(0), weight(1));
@@ -4933,6 +4933,109 @@ fn a_visible_turn_and_an_idle_send_are_unchanged(cx: &mut TestAppContext) {
     assert!(
         prompts[1].get("streamingBehavior").is_none(),
         "an idle send stays plain: {prompts:?}"
+    );
+}
+
+/// Send now (and double Esc) asked for a plain prompt after a successful
+/// abort. If Pi has begun another turn meanwhile and refuses that prompt
+/// as busy, the refusal surfaces as an error and no steer goes out: the
+/// fresh-turn-only choice is preserved, as at the merge base.
+#[cfg(unix)]
+#[gpui::test]
+fn send_now_is_not_steered_after_a_busy_refusal(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    std::fs::write(backend.dir.join("prompt-busy"), "").unwrap();
+    view.update(cx, |view, cx| {
+        view.activity.queue = gentle_core::message_queue::parse(
+            &json!({"steering": ["change course"], "followUp": ["then sum up"]}),
+        );
+        cx.notify();
+    });
+    assert!(drawn(cx, "send-queued-now"));
+    click(cx, "send-queued-now");
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
+    // A second marker: the refusal's answer is applied by now too.
+    backend.settle(&view, cx, |_| true);
+    let prompts = logged_prompts(&backend);
+    let refusal_shown = view.read_with(cx, |view, _| {
+        view.transcript.items.iter().any(|item| {
+            matches!(item, gentle_core::transcript::Item::Notice { text, .. } if text == "Agent is already processing")
+        })
+    });
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        prompts.len(),
+        1,
+        "no steer resend of a fresh-turn-only send: {prompts:?}"
+    );
+    assert_eq!(prompts[0]["message"], "change course\n\nthen sum up");
+    assert!(
+        prompts[0].get("streamingBehavior").is_none(),
+        "the one prompt sent was the plain original: {prompts:?}"
+    );
+    assert!(refusal_shown, "the refusal is shown, not swallowed");
+}
+
+/// The steer resend of a busy-refused plain send owns that send's pending
+/// record only: a later plain send that installs its record while the
+/// (slow, failing) steer is still in flight keeps its record after the
+/// steer's failure settles, and its own success then acknowledges it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_failed_steer_resend_leaves_a_later_sends_pending_record_intact(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("prompt-busy"), "").unwrap();
+    std::fs::write(backend.dir.join("steer-fails"), "").unwrap();
+    view.update(cx, |view, cx| {
+        view.session_name = Some("title".into());
+        assert!(!view.transcript.running, "the tab has not seen a turn");
+        view.send_prompt_with("unseen turn".into(), Vec::new(), cx);
+    });
+    // Until the steer resend is logged: the fake backend then sleeps before
+    // failing it, which is the window the later send installs its record in.
+    // (No settle marker here: it would wait out the sleep.)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while logged_prompts(&backend).len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the steer resend never went out; it read {:?}",
+            backend.read()
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    view.update(cx, |view, cx| {
+        view.send_prompt_with("later".into(), Vec::new(), cx);
+        assert_eq!(
+            view.live.pending.as_ref().map(|p| p.text.as_str()),
+            Some("later"),
+            "the later send installs its own record before the steer settles"
+        );
+    });
+    // The backend reads the later plain prompt only after the steer's
+    // answer: with the busy marker gone it succeeds on its own.
+    std::fs::remove_file(backend.dir.join("prompt-busy")).unwrap();
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|kind| *kind == "prompt").count() == 3
+    });
+    backend.settle(&view, cx, |_| true);
+    let pending = view.read_with(cx, |view, _| {
+        view.live
+            .pending
+            .as_ref()
+            .map(|p| (p.text.clone(), p.acked.is_some()))
+    });
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        pending,
+        Some(("later".into(), true)),
+        "the later record survives the failed steer and is acknowledged by its own success"
     );
 }
 
@@ -6791,7 +6894,10 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 /// `clear_queue` the contents of `queue.json` beside that file (if any),
 /// `abort` fails while an `abort-fails` file is there, and a plain `prompt`
 /// (none carrying `streamingBehavior`) is refused with `Agent is already
-/// processing` while a `prompt-busy` file is there.
+/// processing` while a `prompt-busy` file is there; a prompt carrying
+/// `streamingBehavior` (a steer) fails slowly (`steer refused`, after a
+/// sleep that leaves a window for other sends) while a `steer-fails` file
+/// is there.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
@@ -6805,7 +6911,12 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
         continue
       fi
       data='{}' ;;
-    *'"type":"prompt"'*) if [ -e "${1%/*}/prompt-busy" ] && ! printf '%s' "$line" | grep -q streamingBehavior; then
+    *'"type":"prompt"'*) if [ -e "${1%/*}/steer-fails" ] && printf '%s' "$line" | grep -q streamingBehavior; then
+        sleep 2
+        printf '{"type":"response","id":"%s","success":false,"error":"steer refused"}\n' "$id"
+        continue
+      fi
+      if [ -e "${1%/*}/prompt-busy" ] && ! printf '%s' "$line" | grep -q streamingBehavior; then
         printf '{"type":"response","id":"%s","success":false,"error":"Agent is already processing"}\n' "$id"
         continue
       fi

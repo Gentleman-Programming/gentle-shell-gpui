@@ -23,6 +23,10 @@ pub(in crate::features::session) struct Live {
     /// Spans in `tools` and `thinking` still running (their labels show tenths).
     pub(super) open_spans: usize,
     pub(in crate::features::session) pending: Option<Pending>,
+    /// Generation of the pending record: each [`Pending`] takes the next
+    /// value when installed, so a completion settles only the record it
+    /// owns, never a later send's.
+    pub(super) pending_seq: u64,
     /// Live skill invocations the app confirmed against the command it sent,
     /// by transcript index. Only these collapse; see [`ConfirmedSkill`].
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
@@ -161,6 +165,8 @@ pub(in crate::features::session) struct ConfirmedSkill {
 /// too; `idle` says whether it was sent with no turn running, which is the
 /// only case a skill echo can be confirmed for.
 pub(in crate::features::session) struct Pending {
+    /// Generation from `Live::pending_seq` when installed.
+    pub(in crate::features::session) id: u64,
     pub(in crate::features::session) text: String,
     /// `text` as its bubble shows it, made when it first shows.
     pub(super) bubble: OnceCell<BubbleText>,
@@ -185,8 +191,11 @@ impl Live {
         images: Vec<Arc<Image>>,
         base: usize,
         idle: bool,
-    ) {
+    ) -> u64 {
+        self.pending_seq = self.pending_seq.wrapping_add(1);
+        let id = self.pending_seq;
         self.pending = Some(Pending {
+            id,
             text: text.trim().to_string(),
             bubble: OnceCell::new(),
             images,
@@ -196,6 +205,7 @@ impl Live {
             acked: None,
             started: false,
         });
+        id
     }
 
     /// The confirmation for item `ix`, if it still holds the confirmed echo.
@@ -210,14 +220,23 @@ impl Live {
         self.skills.get(&ix).filter(|skill| skill.echo == *text)
     }
 
-    pub(in crate::features::session) fn reply_acknowledged(&mut self) {
-        if let Some(pending) = &mut self.pending {
+    /// `owned` is the pending generation the answering send installed
+    /// ([`Self::expect_reply`]'s return; a steer resend carries its plain
+    /// send's). Only that record is acknowledged: a later send's record,
+    /// installed while this answer was in flight, is untouched, and a send
+    /// that owns no record (`None`) settles nothing.
+    pub(in crate::features::session) fn reply_acknowledged(&mut self, owned: Option<u64>) {
+        if let Some(pending) = self.pending.as_mut().filter(|p| owned == Some(p.id)) {
             pending.acked.get_or_insert_with(Instant::now);
         }
     }
 
-    pub(in crate::features::session) fn reply_failed(&mut self) {
-        self.pending = None;
+    /// The failure counterpart of [`Self::reply_acknowledged`]: only the
+    /// owned record is cleared.
+    pub(in crate::features::session) fn reply_failed(&mut self, owned: Option<u64>) {
+        if self.pending.as_ref().is_some_and(|p| owned == Some(p.id)) {
+            self.pending = None;
+        }
     }
 }
 
@@ -266,7 +285,69 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    use super::{label_stamp, ticker_needed, track};
+    use super::{Live, label_stamp, ticker_needed, track};
+
+    /// A completion settles only the pending record it owns: the steer
+    /// resend of an earlier plain send (which owns that send's record)
+    /// must not clear or acknowledge a later send's record installed while
+    /// the steer was in flight, and a completion owning no record settles
+    /// nothing. The owner's own failure still clears, its own success
+    /// still acknowledges.
+    #[test]
+    fn a_completion_settles_only_the_pending_record_it_owns() {
+        let mut live = Live::default();
+        let first = live.expect_reply("first", Vec::new(), 0, true);
+        // A later plain send installs its record before the first send's
+        // steer response arrives.
+        let second = live.expect_reply("second", Vec::new(), 0, true);
+        assert_ne!(first, second, "each send owns a distinct record");
+
+        live.reply_failed(Some(first));
+        let pending = live.pending.as_ref().expect("later record intact");
+        assert_eq!(pending.text, "second");
+        assert!(pending.acked.is_none(), "not settled by the first send");
+
+        live.reply_acknowledged(Some(first));
+        let pending = live.pending.as_ref().expect("later record intact");
+        assert!(
+            pending.acked.is_none(),
+            "not acknowledged by the first send"
+        );
+
+        // A steered send owns no record: its answer settles nothing.
+        live.reply_failed(None);
+        assert!(live.pending.is_some(), "later record survives a non-owner");
+        live.reply_acknowledged(None);
+        assert!(
+            live.pending
+                .as_ref()
+                .expect("later record intact")
+                .acked
+                .is_none(),
+            "a non-owner acknowledges nothing"
+        );
+
+        // The owner's own success acknowledges only its record.
+        live.reply_acknowledged(Some(second));
+        assert!(
+            live.pending
+                .as_ref()
+                .expect("later record intact")
+                .acked
+                .is_some(),
+            "its own answer acknowledges it"
+        );
+
+        // The owner's own failure clears only its record.
+        let third = live.expect_reply("third", Vec::new(), 0, true);
+        live.reply_failed(Some(second));
+        assert_eq!(
+            live.pending.as_ref().expect("third record intact").text,
+            "third"
+        );
+        live.reply_failed(Some(third));
+        assert!(live.pending.is_none(), "its own failure clears it");
+    }
 
     #[test]
     fn timers_stop_once_nothing_is_live() {
