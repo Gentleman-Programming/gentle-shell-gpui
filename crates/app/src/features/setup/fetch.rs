@@ -740,16 +740,14 @@ fn binary_id(file: &fs::File) -> io::Result<(u32, u32, u32)> {
 }
 
 /// Keep the published handle open so a successor cannot recycle its identity.
-/// Check again after withdrawal: a rename can race the first check. Neither
-/// restoring a raced successor nor restoring the backup may overwrite a new file.
+/// Restore by one rename under the upgrade lock, never vacating the installed path.
 fn rollback_binary(
     published: &fs::File,
     found: &Path,
-    target: &Path,
-    withdrawn: &Path,
+    path: &Path,
     backup: &Path,
 ) -> io::Result<()> {
-    let check = |path: &Path| -> io::Result<()> {
+    if path.try_exists()? || path.is_symlink() {
         #[cfg(windows)]
         let metadata = plain_entry(path)?;
         #[cfg(unix)]
@@ -761,17 +759,9 @@ fn rollback_binary(
         if binary_id(&current)? != binary_id(published)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        verify_copy(fs::File::open(found)?, current)
-    };
-    if target.try_exists()? {
-        check(target)?;
-        move_without_replacing(target, withdrawn)?;
-        if let Err(error) = check(withdrawn) {
-            move_without_replacing(withdrawn, target)?;
-            return Err(error);
-        }
+        verify_copy(fs::File::open(found)?, current)?;
     }
-    move_without_replacing(backup, target)
+    fs::rename(backup, path)
 }
 
 pub(super) fn upgrade_binary(
@@ -792,6 +782,16 @@ pub(super) fn upgrade_binary(
     if !valid(&next) {
         return Err(error);
     }
+    // A stable sibling survives replacement. Closing the handle releases the lock,
+    // including on process exit; never unlink a lock another updater could hold.
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target.with_added_extension("gentle-install.lock"))
+        .map_err(failure)?;
+    lock.try_lock().map_err(io::Error::from).map_err(failure)?;
     backup_binary(target, &backup).map_err(failure)?;
     let mut options = fs::File::options();
     options.read(true);
@@ -814,7 +814,7 @@ pub(super) fn upgrade_binary(
     if valid(target) {
         return Ok(());
     }
-    if let Err(e) = rollback_binary(&published, found, target, &next, &backup) {
+    if let Err(e) = rollback_binary(&published, found, target, &backup) {
         std::mem::forget(scratch);
         return Err(format!("{error} ({}: {e})", backup.display()));
     }
@@ -913,51 +913,6 @@ fn finish_replacement(
 }
 
 /// Unlike `fs::rename`, never displace a file that appeared during the swap.
-#[cfg(unix)]
-fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::{CString, c_char};
-    use std::os::unix::ffi::OsStrExt as _;
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    #[cfg(target_os = "linux")]
-    let status = {
-        unsafe extern "C" {
-            fn renameat2(
-                fd: i32,
-                from: *const c_char,
-                to_fd: i32,
-                to: *const c_char,
-                flags: u32,
-            ) -> i32;
-        }
-        const AT_FDCWD: i32 = -100;
-        const RENAME_NOREPLACE: u32 = 1;
-        // SAFETY: both paths are live NUL-terminated strings.
-        unsafe {
-            renameat2(
-                AT_FDCWD,
-                from.as_ptr(),
-                AT_FDCWD,
-                to.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        }
-    };
-    #[cfg(target_os = "macos")]
-    let status = {
-        unsafe extern "C" {
-            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
-        }
-        const RENAME_EXCL: u32 = 4;
-        // SAFETY: both paths are live NUL-terminated strings.
-        unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) }
-    };
-    if status != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -1515,6 +1470,38 @@ mod tests {
     }
 
     #[test]
+    fn another_upgrade_cannot_publish_during_validation_and_rollback() {
+        let dir = binary_test_dir("contention");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        let other = dir.0.join("other");
+        let words = Words::english();
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        fs::write(&other, b"later").unwrap();
+        let result = upgrade_binary(&found, &target, &words, |path| {
+            if path != target {
+                return true;
+            }
+            assert_eq!(fs::read(path).unwrap(), b"new");
+            assert!(upgrade_binary(&other, path, &words, |_| true).is_err());
+            assert_eq!(fs::read(path).unwrap(), b"new");
+            false
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            format!(
+                "{} Engram: {}",
+                words.install_cant_replace,
+                target.display()
+            )
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        upgrade_binary(&other, &target, &words, |_| true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"later");
+    }
+
+    #[test]
     fn failed_validation_preserves_a_concurrent_upgrade_and_reports_the_backup() {
         let dir = binary_test_dir("concurrent");
         let target = dir.0.join("engram.exe");
@@ -1563,7 +1550,8 @@ mod tests {
         assert!(error.contains(&target.display().to_string()), "{error}");
         assert!(!error.contains(&words.engram_close), "{error}");
         assert_eq!(fs::read(&target).unwrap(), b"old");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+        assert!(target.with_added_extension("gentle-install.lock").is_file());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
     }
 
     #[test]
