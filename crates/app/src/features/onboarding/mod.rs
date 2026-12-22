@@ -275,17 +275,24 @@ impl OnboardingView {
     /// Settings does once the new backend's homes are synced: a Retry
     /// asked for since the switch (for the new backend) survives this
     /// look, while one from before it was forgotten at the switch
-    /// ([`Self::forget_pending_retry`]).
+    /// ([`Self::forget_previous_backend`]).
     pub fn check_again_preserving_retry(&mut self, cx: &mut Context<Self>) {
         self.refresh_preserving_retry(cx);
     }
 
-    /// Drop a Retry's intent: Settings calls it when the backend
-    /// changes, so the delayed re-check for the new backend never
-    /// installs or announces on a request made for the previous one.
-    pub fn forget_pending_retry(&mut self) {
+    /// Drop everything tied to the previous backend: Settings calls it
+    /// when the backend changes (and the new one was saved). The Retry
+    /// intent, the queued installs — approved against the previous
+    /// backend's rows — and a finished install's pending announcement
+    /// go, and the in-flight look is cancelled: its results belong to
+    /// the previous backend and may never land over the rows. The
+    /// `rechecking` marker stays, so row actions remain blocked until
+    /// the new backend's look lands.
+    pub fn forget_previous_backend(&mut self) {
         self.pending_retry = None;
-        self.rechecking = None;
+        self.queue.clear();
+        self.announce = false;
+        self._probe = Task::ready(());
     }
 
     /// Gentle Shell's model registry answered which providers have

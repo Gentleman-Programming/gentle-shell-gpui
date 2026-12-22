@@ -86,16 +86,17 @@ pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
         .as_ref()
         .and_then(|v| v.home_dir.as_ref())
         .map(|dir| dir.to_string_lossy().into_owned());
-    // Only a look that found a home publishes it, and only while this is
-    // still the saved backend. Finding none may be a transient launcher
-    // failure (this look re-asks after the version cache is forgotten):
-    // publishing that would clear the override `sync_homes` just
-    // published and recorded as synced, leaving Configuration on this
-    // computer's homes while the saved distro is thought current. When
-    // there genuinely is no home, `sync_homes` already published that
-    // at the switch.
-    if home.is_some() && *choice == backend::saved() {
-        backend::use_home(choice, home.as_deref());
+    // A look may refresh the published home, never retract it: finding
+    // none may be a transient launcher failure (this look re-asks after
+    // the version cache is forgotten), and publishing that would clear
+    // the override `sync_homes` just published while still recording
+    // the distro as synced. So only a found, resolvable home is
+    // published (atomically, in `publish_found_home`), and a miss only
+    // marks the sync stale: the next `ensure_homes` re-asks and either
+    // republishes a recovered home or clears a genuinely gone one.
+    match &home {
+        Some(dir) => backend::publish_found_home(choice, dir),
+        None => backend::forget_synced_home(choice),
     }
     let read_json = |path: &str| {
         backend::read(choice, path).and_then(|text| serde_json::from_str::<Value>(&text).ok())

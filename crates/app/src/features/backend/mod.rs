@@ -60,6 +60,10 @@ pub fn saved() -> Backend {
 
 /// Save the backend new agent tabs use (`null` for this computer).
 pub fn save(choice: &Backend) -> std::io::Result<()> {
+    // Held across the write and the in-memory swap, so a home publish
+    // that checks `saved()` first cannot race a switch (see
+    // `publish_found_home`).
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let path = crate::shared::themes::store_path()
         .ok_or_else(|| std::io::Error::other("no data folder"))?;
     crate::shared::themes::write_key(&path, backend::KEY, choice.to_json().unwrap_or(Value::Null))?;
@@ -593,6 +597,45 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
         *homes_of = homes.is_some().then(|| choice.clone());
     }
     pi_rpc::use_backend_homes(homes);
+}
+
+/// Publish `home`, found by a Setup look in `choice`, as the app's home:
+/// only while `choice` is still the saved backend and the home resolves
+/// to a directory this computer can read. Holding [`SYNCING`] across
+/// the check and the publish makes the pair atomic against [`save`]
+/// (which also takes it) and against a homes sync in flight, so a look
+/// for the previous backend can never publish over the new backend's
+/// homes, and an unresolvable path never retracts a synced override.
+/// Blocking.
+pub fn publish_found_home(choice: &Backend, home: &str) {
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+    if *choice == saved() {
+        if PathBuf::from(choice.host_path(home)).is_dir() {
+            use_home(choice, Some(home));
+        } else {
+            // Found but not currently readable: arm the `ensure_homes`
+            // retry instead of leaving the synced marker (and the
+            // previous override) pinned.
+            forget_synced_home(choice);
+        }
+    }
+}
+
+/// Forget that the app's homes were pointed at `choice`, when it is
+/// still the saved backend: the next [`ensure_homes`] re-asks the
+/// launcher and republishes — a home that recovered, or none for one
+/// that is genuinely gone. A Setup look that found no home calls this
+/// instead of retracting the published override on what may be a
+/// transient miss; a look for a backend that is no longer saved (or
+/// whose sync was already superseded) leaves the marker alone.
+pub fn forget_synced_home(choice: &Backend) {
+    if *choice != saved() {
+        return;
+    }
+    let mut synced = SYNCED.lock().unwrap_or_else(|e| e.into_inner());
+    if synced.as_ref() == Some(choice) {
+        *synced = None;
+    }
 }
 
 /// Each backend's login PATH, asked once and kept.

@@ -272,7 +272,7 @@ impl SettingsView {
         // Retry intent stays.
         if saved_ok {
             self.setup
-                .update(cx, |setup, _| setup.forget_pending_retry());
+                .update(cx, |setup, _| setup.forget_previous_backend());
         }
         self.runs_on.found = None;
         self.check_runs_on(cx);
@@ -303,17 +303,13 @@ impl SettingsView {
                     // backend — pressing Retry would then install on the
                     // other machine than the one on screen. A Retry
                     // pressed since the switch, while homes synced,
-                    // survives this look when the save succeeded (one
-                    // from before was forgotten above); when it failed,
-                    // the saved backend never changed and the look keeps
-                    // its plain, Retry-dropping shape.
-                    this.setup.update(cx, |setup, cx| {
-                        if saved_ok {
-                            setup.check_again_preserving_retry(cx)
-                        } else {
-                            setup.check_again(cx)
-                        }
-                    });
+                    // survives this look. When the save failed, the
+                    // saved backend never changed: no look runs here, so
+                    // a Retry still pending for it keeps its course.
+                    if saved_ok {
+                        this.setup
+                            .update(cx, |setup, cx| setup.check_again_preserving_retry(cx));
+                    }
                     this.reload(cx);
                 }
             });

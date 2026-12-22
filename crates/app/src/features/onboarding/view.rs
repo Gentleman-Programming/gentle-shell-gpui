@@ -646,6 +646,20 @@ mod tests {
         Arc<AtomicUsize>,
         &mut VisualTestContext,
     ) {
+        open_checks_with_install(cx, initial, on_retry, false)
+    }
+
+    fn open_checks_with_install(
+        cx: &mut TestAppContext,
+        initial: Vec<Check>,
+        on_retry: Vec<Check>,
+        install_ok: bool,
+    ) -> (
+        Entity<OnboardingView>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        &mut VisualTestContext,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::shared::language::use_for_test("en", cx);
@@ -663,7 +677,11 @@ mod tests {
                 view.test_probe = Some(Arc::new(move || probe_of(on_retry.clone())));
                 view.test_install = Some(Arc::new(move |_| {
                     installs.fetch_add(1, Ordering::SeqCst);
-                    Err("still failing".into())
+                    if install_ok {
+                        Ok(())
+                    } else {
+                        Err("still failing".into())
+                    }
                 }));
                 view
             });
@@ -897,7 +915,7 @@ mod tests {
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.retry(CheckId::GentleShell, cx);
-                view.forget_pending_retry();
+                view.forget_previous_backend();
                 view.check_again_preserving_retry(cx);
             });
         });
@@ -909,6 +927,63 @@ mod tests {
             "a retry from the previous backend announces nothing"
         );
         assert_eq!(status(&view, cx), Status::Ok("found".into()));
+    }
+
+    #[gpui::test]
+    fn forgetting_the_previous_backend_cancels_the_in_flight_look(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // Settings switches backend while the previous backend's look is
+        // still running. Forgetting it must cancel that look: its results
+        // belong to the previous backend and may never land over the rows
+        // (or unlock actions on them) before the new backend's look does.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.retry(CheckId::GentleShell, cx);
+                view.forget_previous_backend();
+            });
+        });
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(announced.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            status(&view, cx),
+            Status::Failed("not found".into()),
+            "the previous backend's look never lands"
+        );
+    }
+
+    #[gpui::test]
+    fn forgetting_the_previous_backend_drops_queued_installs(cx: &mut TestAppContext) {
+        let missing = vec![
+            Status::Missing("not found".into()),
+            Status::Missing("not found".into()),
+        ];
+        let (view, installs, _announced, cx) = open_checks_with_install(
+            cx,
+            probe(missing.clone()).checks,
+            probe(missing).checks,
+            true,
+        );
+        // "Install everything" queues both rows against the current
+        // backend and starts the first. Switching backend must drop the
+        // queued remainder: it was approved for the previous backend and
+        // must not install against the successor's rows unactioned.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.install_all(cx);
+                view.forget_previous_backend();
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "only the already-running install finishes"
+        );
     }
 
     #[gpui::test]
