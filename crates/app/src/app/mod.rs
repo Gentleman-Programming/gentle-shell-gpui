@@ -156,6 +156,7 @@ pub fn run(
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
         crate::shared::terminal_shortcuts::init(cx);
+        crate::shared::alt_meta::init(cx);
         crate::features::backend::init(cx);
         crate::features::terminal::init(cx);
         workspace::last_tab::init(cx);

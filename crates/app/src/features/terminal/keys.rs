@@ -9,6 +9,8 @@
 //! Ctrl with a digit or a non-ASCII key) and everything a program that
 //! enabled the kitty flags asked for goes out as `CSI u`.
 
+use std::cell::Cell;
+
 use gpui_kit::{Action, Keystroke, actions};
 use rio_vt::ansi::KeyboardModes;
 
@@ -75,6 +77,23 @@ pub(crate) enum KeyPress {
     Release,
 }
 
+thread_local! {
+    /// "Alt / Option is Meta" (Configuration › Keyboard): on, no Alt chord
+    /// composes. Key handlers run on the main thread, where it is set.
+    static ALT_AS_META: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether Alt / Option is Meta for every key; off, the platform's compose
+/// keys (macOS Option, Windows AltGr) type their characters.
+pub(crate) fn alt_as_meta() -> bool {
+    ALT_AS_META.with(|on| on.get())
+}
+
+/// Choose it for this thread; the app's is the main thread.
+pub(crate) fn set_alt_as_meta(on: bool) {
+    ALT_AS_META.with(|flag| flag.set(on));
+}
+
 /// Whether this keystroke is ordinary text that the platform input handler
 /// will deliver (and compose) for us.
 pub(crate) fn is_text_input(ks: &Keystroke) -> bool {
@@ -92,12 +111,13 @@ pub(crate) fn is_text_input(ks: &Keystroke) -> bool {
 }
 
 /// On macOS, Option is also the layout's compose key: Option+2 types `@` and
-/// Option+Ñ composes `~` on Spanish layouts. Treat Option as Meta for every
+/// Option+Ñ composes `~` on Spanish layouts. With "Alt / Option is Meta" on,
+/// nothing composes. Otherwise treat Option as Meta for every
 /// letter (Option+B, Option+E, Shift+Option+N go to the shell as Meta, never
 /// to a dead key), and let it compose only for the other keys, when the base
 /// key is ASCII and does not compose an ASCII character.
 fn alt_composes(ks: &Keystroke) -> bool {
-    if !cfg!(target_os = "macos") || !ks.modifiers.alt {
+    if alt_as_meta() || !cfg!(target_os = "macos") || !ks.modifiers.alt {
         return false;
     }
     // Every ASCII letter is Meta, dead key or not.
@@ -136,10 +156,12 @@ fn alt_composes(ks: &Keystroke) -> bool {
 
 /// On Windows AltGr arrives as Ctrl+Alt: AltGr+2 types `@` on Spanish and
 /// German layouts. The platform flags keys whose modifiers change the
-/// character (`prefer_character_input`); those are text, not Ctrl chords.
+/// character (`prefer_character_input`); those are text, not Ctrl chords,
+/// unless Alt / Option is set to be Meta.
 pub(crate) fn altgr_composes(ks: &Keystroke, prefer_character_input: bool) -> bool {
     let m = &ks.modifiers;
-    prefer_character_input
+    !alt_as_meta()
+        && prefer_character_input
         && m.control
         && m.alt
         && !m.platform
@@ -597,7 +619,7 @@ pub(crate) fn key_to_bytes_with(
 mod tests {
     use super::{
         KeyPress, ScrollKey, altgr_composes, encode, is_interrupt, is_text_input, key_to_bytes,
-        key_to_bytes_with, scroll_key,
+        key_to_bytes_with, scroll_key, set_alt_as_meta,
     };
     use gpui_kit::{KeyBinding, KeyContext, Keystroke, Modifiers, TestAppContext};
     use rio_vt::ansi::KeyboardModes;
@@ -767,6 +789,98 @@ mod tests {
         };
         assert!(!altgr_composes(&ks("w", None, ctrl), false));
         assert!(!altgr_composes(&ks("w", None, ctrl), true));
+    }
+
+    /// "Alt / Option is Meta" on, for the test's thread, until dropped.
+    struct AltAsMetaOn;
+
+    impl AltAsMetaOn {
+        fn new() -> Self {
+            set_alt_as_meta(true);
+            Self
+        }
+    }
+
+    impl Drop for AltAsMetaOn {
+        fn drop(&mut self) {
+            set_alt_as_meta(false);
+        }
+    }
+
+    /// Configuration › Keyboard › "Alt / Option is Meta": on, no Alt chord
+    /// composes on any system, so macOS Option+2 and Windows AltGr+2 reach
+    /// the shell as Meta+2 instead of typing `@`. Off (the default), the
+    /// platform's compose keys type; Alt is Meta everywhere else.
+    #[test]
+    fn alt_as_meta_turns_off_the_compose_keys() {
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let altgr = ks("2", Some("@"), ctrl_alt);
+        let option = ks("2", Some("@"), alt());
+        assert!(altgr_composes(&altgr, true), "off: Windows AltGr types");
+        if cfg!(target_os = "macos") {
+            assert!(is_text_input(&option), "off: Option composes on macOS");
+            assert_eq!(bytes(&option), b"@");
+        }
+        let _on = AltAsMetaOn::new();
+        assert!(!altgr_composes(&altgr, true), "on: AltGr is Meta");
+        assert_eq!(bytes(&altgr), b"\x1b\0");
+        assert!(!is_text_input(&option), "on: Option is Meta");
+        assert_eq!(bytes(&option), b"\x1b2");
+        // No Meta form for a non-ASCII base key: the CSI u form, never a
+        // composed character.
+        let n = ks("ñ", Some("~"), alt());
+        assert!(!is_text_input(&n));
+        assert_eq!(key_to_bytes(&n, false), None);
+        let asked = KeyboardModes::DISAMBIGUATE_ESC_CODES;
+        assert_eq!(
+            encode(&n, false, asked, KeyPress::Down),
+            "\x1b[241;3u".as_bytes()
+        );
+        // An Alt chord that already was Meta is the same.
+        assert_eq!(bytes(&ks("b", Some("∫"), alt())), b"\x1bb");
+    }
+
+    /// With "Alt / Option is Meta" on, the Meta chords keep their forms: the
+    /// legacy one, the `CSI u` one a program asked for, and the control
+    /// byte with Meta. "Every key as escape codes" gives the same bytes on
+    /// and off.
+    #[test]
+    fn alt_as_meta_keeps_the_meta_chords_forms() {
+        let shift_alt = Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let two = ks("2", Some("@"), shift_alt);
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        let asked = KeyboardModes::DISAMBIGUATE_ESC_CODES;
+        let off = encode(&two, false, all, KeyPress::Down);
+        {
+            let _on = AltAsMetaOn::new();
+            assert_eq!(bytes(&two), b"\x1b2");
+            assert_eq!(key_to_bytes_with(&two, false, true).unwrap(), b"\x1b[50;4u");
+            assert_eq!(
+                key_to_bytes_with(&ks("2", Some("@"), ctrl_alt), false, true).unwrap(),
+                b"\x1b[50;7u"
+            );
+            assert_eq!(bytes(&ks("q", None, ctrl_alt)), b"\x1b\x11");
+            assert_eq!(
+                encode(&ks("2", Some("@"), ctrl_alt), false, asked, KeyPress::Down),
+                b"\x1b[50;7u"
+            );
+            assert_eq!(encode(&two, false, all, KeyPress::Down), off);
+        }
+        assert_eq!(off, b"\x1b[50;4u");
+        assert_eq!(encode(&two, false, all, KeyPress::Down), off);
     }
 
     fn ks(key: &str, key_char: Option<&str>, mods: Modifiers) -> Keystroke {
@@ -1034,6 +1148,45 @@ mod tests {
                 "{contexts:?}"
             );
         }
+    }
+
+    /// Configuration › Keyboard › Shortcuts, "In terminal" on, writes a plain
+    /// entry for each key of the action; a context-less entry keeps its action
+    /// inside a terminal under Terminal first, on every system, focused or a
+    /// pane that owns the keys. With the defaults alone the chord is the
+    /// shell's.
+    #[gpui::test]
+    fn the_in_terminal_toggles_entries_keep_an_action_inside_a_terminal(cx: &mut TestAppContext) {
+        let chord = if cfg!(target_os = "macos") {
+            "cmd-shift-t"
+        } else {
+            "ctrl-shift-t"
+        };
+        cx.update(gpui_kit::init);
+        let user = gentle_core::keymap::parse(&format!(
+            r#"{{"bindings":[{{"keys":"{chord}","action":"gentle::NewTerminalTab"}}]}}"#
+        ));
+        let terminal = &[
+            &["GentleWorkspace", "Terminal"][..],
+            &["GentleWorkspace", "terminal_pane"][..],
+        ];
+        cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+        for contexts in terminal {
+            assert_eq!(route(cx, chord, contexts), None, "defaults in {contexts:?}");
+        }
+        let messages = cx.update(|cx| crate::app::bind_keys_from(user, cx));
+        assert!(messages.is_empty(), "{messages:?}");
+        for contexts in terminal {
+            assert_eq!(
+                route(cx, chord, contexts),
+                Some("gentle::NewTerminalTab"),
+                "{contexts:?}"
+            );
+        }
+        assert_eq!(
+            route(cx, chord, &["GentleWorkspace"]),
+            Some("gentle::NewTerminalTab")
+        );
     }
 
     /// The action a sequence routes to with `contexts` applying, if any.

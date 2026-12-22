@@ -1,5 +1,6 @@
 //! UI pieces and state shared by several features, with no feature logic of their own.
 
+pub mod alt_meta;
 pub mod assets;
 pub mod backdrop;
 pub mod banner;

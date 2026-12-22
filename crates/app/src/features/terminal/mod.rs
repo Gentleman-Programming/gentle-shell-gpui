@@ -13,7 +13,9 @@ mod links;
 mod mouse;
 mod paste;
 
-pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
+#[cfg(test)]
+pub(crate) use keys::alt_as_meta;
+pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, set_alt_as_meta, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
@@ -5102,6 +5104,95 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// "Alt / Option is Meta" on, for the test's thread, until dropped
+    /// (the drop resets the thread's flag; the test's app goes with the test).
+    struct AltAsMetaOn;
+
+    impl AltAsMetaOn {
+        fn new(cx: &mut gpui::VisualTestContext) -> Self {
+            cx.update(|_, cx| crate::shared::alt_meta::set_for_test(true, cx));
+            Self
+        }
+    }
+
+    impl Drop for AltAsMetaOn {
+        fn drop(&mut self) {
+            super::set_alt_as_meta(false);
+        }
+    }
+
+    /// Focus the pane, drain what starting it typed, and return Alt+2 as
+    /// the platform reports it on a Spanish layout (`@`).
+    fn focused_alt_two(
+        cx: &mut gpui::VisualTestContext,
+        host: &gpui_kit::Entity<DropHost>,
+        rx: &channel::Receiver<rio_vt::event::Msg>,
+    ) -> gpui_kit::Keystroke {
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(rx);
+        gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "2".into(),
+            key_char: Some("@".into()),
+        }
+    }
+
+    /// Configuration › Keyboard › "Alt / Option is Meta" in a focused
+    /// terminal: off, macOS text input delivers Option+2 as `@`; on, the
+    /// pane sends Meta+2 itself and nothing is typed; off again, `@`.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn alt_as_meta_changes_what_an_option_chord_sends_to_the_pty(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        let option_two = focused_alt_two(cx, &host, &rx);
+        cx.update(|window, cx| window.dispatch_keystroke(option_two.clone(), cx));
+        assert_eq!(typed_bytes(&rx), b"@", "off: Option composes");
+        {
+            let _on = AltAsMetaOn::new(cx);
+            cx.update(|window, cx| window.dispatch_keystroke(option_two.clone(), cx));
+            assert_eq!(typed_bytes(&rx), b"\x1b2", "on: Option is Meta");
+        }
+        cx.update(|window, cx| window.dispatch_keystroke(option_two, cx));
+        assert_eq!(typed_bytes(&rx), b"@", "off again: Option composes");
+    }
+
+    /// The same setting on Windows, where AltGr arrives as Ctrl+Alt with
+    /// the platform's character flag: off, the chord is text and the pane
+    /// types nothing itself; on, it is Meta of Ctrl+2.
+    #[cfg(windows)]
+    #[gpui::test]
+    fn alt_as_meta_sends_an_altgr_chord_to_the_pty_as_meta(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        focused_alt_two(cx, &host, &rx);
+        let altgr_two = gpui_kit::KeyDownEvent {
+            keystroke: gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                key: "2".into(),
+                key_char: Some("@".into()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        };
+        cx.simulate_event(altgr_two.clone());
+        assert_eq!(typed_bytes(&rx), b"", "off: AltGr is text");
+        {
+            let _on = AltAsMetaOn::new(cx);
+            cx.simulate_event(altgr_two);
+            assert_eq!(typed_bytes(&rx), b"\x1b\x00", "on: AltGr is Meta");
+        }
     }
 
     /// A row dragged from the Files panel onto a local pane types its path

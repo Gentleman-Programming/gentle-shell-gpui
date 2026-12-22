@@ -5,13 +5,13 @@ use crate::shared::button::ActionButton;
 use gentle_core::keymap::{self as core_keymap, ActionRow, Edit, Source};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::layout::{Tone, actions, note, row, section, section_described, setting, switch};
 use super::{SettingsEvent, SettingsView};
-use crate::shared::{command_key, keymap, language, terminal_shortcuts, ui, vim_keys};
+use crate::shared::{alt_meta, command_key, keymap, language, terminal_shortcuts, ui, vim_keys};
 use gentle_core::command_key::{CommandKey, Desktop};
 use gentle_core::terminal_shortcuts::Policy;
 
@@ -245,6 +245,15 @@ impl SettingsView {
             language::text(cx, "settings.keyboard.section"),
         )
         .child(terminal_shortcuts_setting(cx))
+        .child(setting(
+            language::text(cx, "settings.keyboard.alt_meta"),
+            Some(language::text(cx, "settings.keyboard.alt_meta_hint").into()),
+            switch(
+                "alt-as-meta",
+                alt_meta::enabled(cx),
+                cx.listener(|_, on: &bool, _, cx| alt_meta::set_enabled(*on, cx)),
+            ),
+        ))
         // Linux only: ⌘ on a Mac, and Windows keeps Win with any letter or
         // digit for itself, so there the app's shortcuts stay on Ctrl.
         .when(
@@ -549,6 +558,48 @@ impl SettingsView {
                     .justify_end()
                     .gap_1()
                     .children(keys),
+            )
+            // On: the action keeps running inside a terminal (its keys are
+            // written as context-less entries). Nothing to write with no keys.
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(
+                                cx,
+                                "settings.keyboard.shortcuts.in_terminal",
+                            )),
+                    )
+                    .when(!bound, |r| {
+                        r.child(
+                            div()
+                                .text_xs()
+                                .text_color(ui::faint())
+                                .child(language::text(
+                                    cx,
+                                    "settings.keyboard.shortcuts.in_terminal_no_keys",
+                                )),
+                        )
+                    })
+                    .child(
+                        switch(
+                            id("in-terminal"),
+                            row.in_terminal,
+                            cx.listener({
+                                let action = row.action.clone();
+                                move |this, on: &bool, _, cx| {
+                                    cx.stop_propagation();
+                                    this.save_keymap_edit(&action, Edit::InTerminal(*on), cx);
+                                }
+                            }),
+                        )
+                        .disabled(!bound),
+                    ),
             )
             .child(
                 h_flex()
