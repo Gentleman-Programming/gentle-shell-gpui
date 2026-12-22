@@ -117,6 +117,14 @@ test('Approve and Deny say what happened in the same language', async () => {
   const refused = worker({ remembered: 'es', answer: { ok: false, status: 403, body: { error: 'that question was answered' } } });
   await refused.click('approve', waiting);
   assert.equal(refused.shown[0].body, 'Sin responder: that question was answered. Ábrela para responder.');
+  // `$&` and the like in the host's words are no replacement patterns.
+  const odd = worker({ remembered: 'es', answer: { ok: false, status: 502, body: { error: "cost $& or $' more" } } });
+  await odd.click('approve', waiting);
+  assert.equal(odd.shown[0].body, "Sin responder: cost $& or $' more. Ábrela para responder.");
+  // What the host says of a notification that came too late (`hub.rs` `approve`).
+  const late = worker({ remembered: 'es', answer: { ok: false, status: 409, body: { error: 'that question was answered or replaced; open the session' } } });
+  await late.click('approve', waiting);
+  assert.equal(late.shown[0].body, 'Sin responder: esa pregunta ya se respondió o se reemplazó. Ábrela para responder.');
   const english = worker({ answer: new Error('offline') });
   await english.click('deny', waiting);
   assert.equal(english.shown[0].body, 'Not answered: the host could not be reached. Open it to answer.');
@@ -127,6 +135,15 @@ test('an answer is sent without waiting for the language', async () => {
   sw.click('approve', waiting);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(sw.sent, [{ machine: 'm', session: 's', id: 'q1', confirmed: true }]);
+});
+
+test('a cache that never answers keeps no notification from showing', async () => {
+  const sw = worker({ stuck: true, languages: ['es-MX'] });
+  await Promise.race([
+    Promise.all([sw.push(waiting), sw.click('approve', waiting)]),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+  assert.deepEqual(sw.shown.map((n) => n.body), ['Te necesita · mac', 'Aprobado']);
 });
 
 test('the page leaves its language where the worker reads it', async () => {

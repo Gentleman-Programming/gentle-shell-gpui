@@ -2801,6 +2801,7 @@
   "phone.ui.push_test": "Las notificaciones funcionan en este teléfono.",
   "phone.ui.push_unreachable": "no se pudo conectar con el anfitrión",
   "phone.ui.push_not_answered": "Sin responder: {error}. Ábrela para responder.",
+  "phone.ui.push_question_gone": "esa pregunta ya se respondió o se reemplazó",
   "phone.ui.kind_diagram": "Diagrama",
   "phone.ui.kind_sequence": "Diagrama de secuencia",
   "phone.ui.kind_erd": "Modelo de datos",

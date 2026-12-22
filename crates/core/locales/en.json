@@ -2801,6 +2801,7 @@
   "phone.ui.push_test": "Notifications work on this phone.",
   "phone.ui.push_unreachable": "the host could not be reached",
   "phone.ui.push_not_answered": "Not answered: {error}. Open it to answer.",
+  "phone.ui.push_question_gone": "that question was already answered or replaced",
   "phone.ui.kind_diagram": "Diagram",
   "phone.ui.kind_sequence": "Sequence diagram",
   "phone.ui.kind_erd": "Data model",

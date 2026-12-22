@@ -84,6 +84,7 @@ const TEXTS = {
     denied: 'Denied',
     push_unreachable: 'the host could not be reached',
     push_not_answered: 'Not answered: {error}. Open it to answer.',
+    push_question_gone: 'that question was already answered or replaced',
   },
   es: {
     push_waiting: 'Te necesita',
@@ -96,19 +97,20 @@ const TEXTS = {
     denied: 'Denegado',
     push_unreachable: 'no se pudo conectar con el anfitrión',
     push_not_answered: 'Sin responder: {error}. Ábrela para responder.',
+    push_question_gone: 'esa pregunta ya se respondió o se reemplazó',
   },
 };
 
 // The texts to draw with: the language the page left, else the first of the
-// phone's languages that has texts here, else English.
+// phone's languages that has texts here, else English. No notification waits
+// more than a second for it.
 async function texts() {
-  let code = '';
-  try {
+  const left = async () => {
     const kept = await (await caches.open(LANGUAGE_CACHE)).match(new URL('language', scope).href);
-    code = kept ? (await kept.text()).trim() : '';
-  } catch {
-    // No cache to read: follow the phone.
-  }
+    return kept ? (await kept.text()).trim() : '';
+  };
+  // No cache to read: follow the phone.
+  let code = await Promise.race([left().catch(() => ''), new Promise((resolve) => setTimeout(resolve, 1000, ''))]);
   if (!Object.hasOwn(TEXTS, code)) {
     const phone = (self.navigator?.languages || []).map((tag) => String(tag).toLowerCase().split(/[-_]/)[0]);
     code = phone.find((primary) => Object.hasOwn(TEXTS, primary)) || 'en';
@@ -126,6 +128,9 @@ function localBody(data, words) {
   const said = TEXTS.en[name];
   return said && body.startsWith(said) ? words[name] + body.slice(said.length) : body;
 }
+
+// The host's words for an answer that came too late (`hub.rs` `approve`).
+const QUESTION_GONE = 'that question was answered or replaced; open the session';
 
 const sessionUrl = (data) => new URL(`./#/s/${encodeURIComponent(data.machine)}/${encodeURIComponent(data.session)}`, scope).href;
 
@@ -181,8 +186,9 @@ self.addEventListener('notificationclick', (event) => {
       // Read after the answer is sent: nothing may hold it back.
       const words = await texts();
       if (unreachable) failed = words.push_unreachable;
+      else if (failed === QUESTION_GONE) failed = words.push_question_gone;
       await self.registration.showNotification(data.title || 'Gentle Shell', {
-        body: failed ? words.push_not_answered.replace('{error}', failed) : event.action === 'approve' ? words.approved : words.denied,
+        body: failed ? words.push_not_answered.replace('{error}', () => failed) : event.action === 'approve' ? words.approved : words.denied,
         tag: `${data.machine}\n${data.session}`,
         icon: new URL('icon-192.png', scope).href,
         badge: new URL('badge.png', scope).href,
