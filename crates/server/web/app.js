@@ -66,19 +66,21 @@ export function pickLanguage(choice, languages, available) {
 }
 
 // The choice this phone keeps; storage that is missing or blocked follows the phone.
-export function savedLanguage(storage = globalThis.localStorage) {
+// Where the browser blocks it, reading `localStorage` itself throws.
+export function savedLanguage(storage) {
   try {
-    return storage?.getItem(LANGUAGE_KEY) || SYSTEM_LANGUAGE;
+    return (storage ?? globalThis.localStorage)?.getItem(LANGUAGE_KEY) || SYSTEM_LANGUAGE;
   } catch {
     return SYSTEM_LANGUAGE;
   }
 }
 
 // Keeps `choice` on this phone (`system` forgets it). False when the phone won't.
-export function saveLanguage(choice, storage = globalThis.localStorage) {
+export function saveLanguage(choice, storage) {
   try {
-    if (choice === SYSTEM_LANGUAGE) storage.removeItem(LANGUAGE_KEY);
-    else storage.setItem(LANGUAGE_KEY, choice);
+    const kept = storage ?? globalThis.localStorage;
+    if (choice === SYSTEM_LANGUAGE) kept.removeItem(LANGUAGE_KEY);
+    else kept.setItem(LANGUAGE_KEY, choice);
     return true;
   } catch {
     return false;
@@ -128,6 +130,7 @@ const SERVER_ERRORS = [
   [/^the connection to the machine closed$/, () => ui('server_connection_closed')],
   [/^the session's agent restarted$/, () => ui('server_agent_restarted')],
   [/^the session's agent stopped$/, () => ui('server_agent_stopped')],
+  [/^that session's agent stopped: ([^]+)$/, (m) => ui('server_agent_stopped_why', { reason: serverError(m[1]) })],
   [/^the agent exited with code (-?\d+)$/, (m) => ui('server_agent_exited', { code: m[1] })],
   [/^the agent was stopped by a signal$/, () => ui('server_agent_signal')],
   [/^the agent's output ended$/, () => ui('server_agent_output')],
@@ -804,7 +807,7 @@ function stateMark(group, off) {
 }
 
 function actionLine(machine, session) {
-  if (session.state === 'error' && session.error) return firstLine(session.error, 160);
+  if (session.state === 'error' && session.error) return firstLine(serverError(session.error), 160);
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
   if (session.state === 'idle' && session.restored) return ui('state_restored');
@@ -815,7 +818,8 @@ function actionLine(machine, session) {
 // 3 · Conversation
 
 const TOOL_TITLES = { bash: 'tool_name_bash', edit: 'tool_name_edit', write: 'tool_name_write', read: 'tool_name_read', grep: 'tool_name_grep', find: 'tool_name_find', ls: 'tool_name_ls', todo: 'tool_name_todo' };
-const AGENT_STATES = { queued: 'agent_state_queued', waiting: 'agent_state_waiting', completed: 'agent_state_completed', cancelled: 'agent_state_cancelled', running: 'helper_working' };
+const AGENT_STATES = { queued: 'agent_state_queued', waiting: 'agent_state_waiting', completed: 'agent_state_completed', cancelled: 'agent_state_cancelled', timed_out: 'agent_state_timed_out', failed: 'status_failed', running: 'helper_working' };
+const agentState = (status) => Object.hasOwn(AGENT_STATES, status) ? ui(AGENT_STATES[status]) : String(status ?? '').replace(/_/g, ' ');
 const USAGE_WINDOWS = { week: 'usage_window_week', '7d': 'usage_window_week', '5h': 'usage_window_five_hours' };
 const TOOL_VERBS = { bash: 'verb_bash', edit: 'verb_edit', write: 'verb_write', read: 'verb_read', grep: 'verb_grep', find: 'verb_find', ls: 'verb_ls' };
 const TOOL_STATUS = { running: 'status_running', done: 'status_done', failed: 'status_failed' };
@@ -1121,7 +1125,7 @@ export function customLook(kind, details) {
     case 'gentle-agents.result': {
       const a = d.gentleAgents || {};
       const status = typeof a.status === 'string' ? a.status : '';
-      return { title: a.agent || ui('custom_agent_answer'), badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
+      return { title: a.agent || ui('custom_agent_answer'), badge: agentState(status), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
     }
     case 'gentle-agents.message':
     case 'gentle-agents.orchestrator-message': {
@@ -2534,7 +2538,7 @@ export function conversation(machineId, sessionId) {
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
           const live = isLiveAgent(a);
           return h('li', { class: live ? 'live' : '' },
-            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, Object.hasOwn(AGENT_STATES, a.status) ? ui(AGENT_STATES[a.status]) : a.status)),
+            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, agentState(a.status))),
             h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? ui('agent_running', { tool: a.activeTool }) : ''].filter(Boolean).join(' · ')),
             h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? uiCount('agent_turns', a.turns) : '', a.toolCalls != null ? uiCount('agent_tools', a.toolCalls) : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
             live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {

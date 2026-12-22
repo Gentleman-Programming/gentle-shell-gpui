@@ -15,14 +15,16 @@ const SCOPE = 'https://phone.example.test/prefix/';
 
 // The worker with a phone around it: `remembered` is the language the page
 // left for it, `languages` what the phone prefers, `answer` the host's reply
-// to Approve or Deny (an Error when it can't be reached).
-function worker({ remembered, languages = ['en-US'], answer = { ok: true, body: {} } } = {}) {
+// to Approve or Deny (an Error when it can't be reached), `stuck` a cache that
+// never answers.
+function worker({ remembered, languages = ['en-US'], answer = { ok: true, body: {} }, stuck = false } = {}) {
   const handlers = {};
   const shown = [];
+  const sent = [];
   const stored = new Map();
   if (remembered) stored.set(`${LANGUAGE_CACHE}\n${new URL(LANGUAGE_KEY, SCOPE).href}`, remembered);
   const caches = {
-    open: async (name) => ({
+    open: async (name) => stuck ? new Promise(() => {}) : ({
       match: async (key) => {
         const text = stored.get(`${name}\n${new URL(key, SCOPE).href}`);
         return text === undefined ? undefined : { text: async () => text };
@@ -40,7 +42,8 @@ function worker({ remembered, languages = ['en-US'], answer = { ok: true, body: 
     clients: { matchAll: async () => [], claim: async () => {}, openWindow: async () => {} },
     skipWaiting: async () => {},
   };
-  const fetch = async () => {
+  const fetch = async (_url, options) => {
+    sent.push(JSON.parse(options.body));
     if (answer instanceof Error) throw answer;
     return { ok: answer.ok, status: answer.status || 200, json: async () => answer.body };
   };
@@ -52,6 +55,7 @@ function worker({ remembered, languages = ['en-US'], answer = { ok: true, body: 
   };
   return {
     shown,
+    sent,
     push: (data) => fire('push', { data: { json: () => data, text: () => JSON.stringify(data) } }),
     click: (action, data) => fire('notificationclick', { action, notification: { data, close() {} } }),
   };
@@ -116,6 +120,13 @@ test('Approve and Deny say what happened in the same language', async () => {
   const english = worker({ answer: new Error('offline') });
   await english.click('deny', waiting);
   assert.equal(english.shown[0].body, 'Not answered: the host could not be reached. Open it to answer.');
+});
+
+test('an answer is sent without waiting for the language', async () => {
+  const sw = worker({ stuck: true });
+  sw.click('approve', waiting);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(sw.sent, [{ machine: 'm', session: 's', id: 'q1', confirmed: true }]);
 });
 
 test('the page leaves its language where the worker reads it', async () => {

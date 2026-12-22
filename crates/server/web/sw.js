@@ -165,8 +165,8 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   if ((event.action === 'approve' || event.action === 'deny') && data.machine && data.session && data.question) {
     event.waitUntil((async () => {
-      const words = await texts();
       let failed = '';
+      let unreachable = false;
       try {
         const response = await fetch(new URL('api/approve', scope), {
           method: 'POST',
@@ -176,8 +176,11 @@ self.addEventListener('notificationclick', (event) => {
         const answer = await response.json().catch(() => ({}));
         if (!response.ok || answer.error) failed = answer.error || `${response.status}`;
       } catch {
-        failed = words.push_unreachable;
+        unreachable = true;
       }
+      // Read after the answer is sent: nothing may hold it back.
+      const words = await texts();
+      if (unreachable) failed = words.push_unreachable;
       await self.registration.showNotification(data.title || 'Gentle Shell', {
         body: failed ? words.push_not_answered.replace('{error}', failed) : event.action === 'approve' ? words.approved : words.denied,
         tag: `${data.machine}\n${data.session}`,

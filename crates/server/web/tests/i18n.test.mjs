@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-  useTexts, pickLanguage, savedLanguage, saveLanguage, serverError, toolResult, profilesOf, ago,
+  useTexts, customLook, pickLanguage, savedLanguage, saveLanguage, serverError, toolResult, profilesOf, ago,
   LANGUAGE_KEY, SYSTEM_LANGUAGE,
 } from '../app.js';
 
@@ -47,6 +47,16 @@ test('the choice is kept on the phone; forgetting it or blocked storage follows 
   assert.equal(saveLanguage('es', locked), false);
   assert.equal(savedLanguage(locked), SYSTEM_LANGUAGE);
   assert.equal(savedLanguage(undefined), SYSTEM_LANGUAGE);
+  // Chrome with site data blocked: reading the property itself throws.
+  const own = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('denied'); } });
+  try {
+    assert.equal(savedLanguage(), SYSTEM_LANGUAGE);
+    assert.equal(saveLanguage('es'), false);
+  } finally {
+    if (own) Object.defineProperty(globalThis, 'localStorage', own);
+    else delete globalThis.localStorage;
+  }
 });
 
 test('counts take the one or many form, with their placeholders, in both languages', () => {
@@ -74,10 +84,20 @@ test('known server-made messages read in the phone\'s language; any other is sho
   assert.equal(serverError("that machine's server is too old to restart a session only while it is idle; update it"), 'El servidor de esa máquina es muy antiguo para esto. Actualízalo.');
   assert.equal(serverError('its machine did not say its folder and conversation, so it was not restarted'), 'La máquina no indicó la carpeta y la conversación de la sesión, así que no se reinició.');
   assert.equal(serverError('the agent exited with code 137'), 'el agente terminó con el código 137');
+  assert.equal(serverError("that session's agent stopped: the agent exited with code 3"), 'El agente de esa sesión se detuvo: el agente terminó con el código 3');
   assert.equal(serverError('the provider is overloaded'), 'the provider is overloaded');
   assert.equal(serverError(undefined), '');
   useTexts(english);
   assert.equal(serverError('mac did not send the session'), 'mac didn’t send the session.');
+});
+
+test('a subagent\'s known states read in the phone\'s language; any other is shown as received', () => {
+  const badge = (status) => customLook('gentle-agents.result', { gentleAgents: { status } }).badge;
+  useTexts(spanish);
+  assert.deepEqual(['completed', 'failed', 'cancelled', 'timed_out'].map(badge), ['completado', 'falló', 'cancelado', 'tiempo agotado']);
+  assert.equal(badge('on_hold'), 'on hold');
+  assert.equal(badge(undefined), '');
+  useTexts(english);
 });
 
 test('a value that looks like a replacement pattern is shown as typed', () => {
