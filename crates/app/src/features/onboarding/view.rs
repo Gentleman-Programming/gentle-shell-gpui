@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use super::checks::{Tone, all_set, install_plan, is_ok, log_text, required_ok, status_text, tone};
 use super::{Mode, OnboardingEvent, OnboardingView};
-use crate::features::setup::{Check, Fix, Need, Status};
+use crate::features::setup::{Check, CheckId, Fix, Need, Status};
 use crate::shared::banner::pixel_rose;
 use crate::shared::language;
 use crate::shared::ui;
@@ -203,19 +203,34 @@ impl OnboardingView {
     }
 
     /// `check`'s install output and its failure, while it installs (until
-    /// the look after it lands) or after it failed; `None` otherwise.
+    /// the look after it lands) or after it failed. Engram's restart
+    /// warning outlives its log when another install takes over.
     /// Running, it shows the tail (`lines` at most); failed, all of it,
     /// scrolled to the end, with "Copy log". Lines wrap: an error's cause
     /// often sits at the end of a long one.
     pub(super) fn render_log(&self, check: &Check, lines: usize, cx: &App) -> Option<Div> {
+        let warning = self
+            .engram_restart_warning
+            .as_ref()
+            .filter(|_| check.id == CheckId::Engram);
+        if self.log_for != Some(check.id) {
+            return warning.map(|message| {
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(ui::warning())
+                    .child(message.clone())
+            });
+        }
         let mine = self.in_progress(check.id);
         let failure = self
             .failure
             .as_ref()
             .filter(|(failed, _)| *failed == check.id)
-            .map(|(_, message)| message.clone());
-        let show_log = self.log_for == Some(check.id) && (mine || failure.is_some());
-        show_log.then(|| {
+            .map(|(_, message)| message.clone())
+            .or_else(|| warning.cloned());
+        (mine || failure.is_some()).then(|| {
             let start = if failure.is_some() {
                 0
             } else {
@@ -556,7 +571,7 @@ impl Render for OnboardingView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -580,7 +595,7 @@ mod tests {
         }
     }
 
-    fn check(id: CheckId, status: Status) -> Check {
+    pub(in crate::features::onboarding) fn check(id: CheckId, status: Status) -> Check {
         Check {
             id,
             title: "setup.check.gentle_shell.title",
@@ -617,7 +632,7 @@ mod tests {
         });
     }
 
-    fn settle(cx: &mut VisualTestContext) {
+    pub(in crate::features::onboarding) fn settle(cx: &mut VisualTestContext) {
         for _ in 0..4 {
             draw(cx);
         }
@@ -636,7 +651,7 @@ mod tests {
         open_checks(cx, probe(initial).checks, probe(on_retry).checks)
     }
 
-    fn open_checks(
+    pub(in crate::features::onboarding) fn open_checks(
         cx: &mut TestAppContext,
         initial: Vec<Check>,
         on_retry: Vec<Check>,
