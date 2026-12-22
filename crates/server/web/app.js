@@ -33,7 +33,7 @@ function ui(name, vars = {}) {
 // A count's words: the catalog's `<name>_one` for one, `<name>_many` for any
 // other, as `need_one` and `need_many`; `{n}` is the count.
 function uiCount(name, n, vars = {}) {
-  return ui(`${name}_${n === 1 ? 'one' : 'many'}`, { n: Number(n).toLocaleString(botLang), ...vars });
+  return ui(`${name}_${n === 1 ? 'one' : 'many'}`, { n: Number(n).toLocaleString(locale), ...vars });
 }
 
 // The catalogs the host put in the page, by language; null in an older shell
@@ -45,6 +45,7 @@ const catalogs = (() => {
 // The language the catalog answers in; screens in it say so (`lang`), so a
 // screen reader pronounces them right.
 let botLang = 'en';
+let locale = 'en'; // the same language, in the phone's region: dates and numbers
 let botTexts = null;
 
 // The language this phone reads in, as chosen in Settings and kept on it:
@@ -63,6 +64,20 @@ export function pickLanguage(choice, languages, available) {
     if (available.includes(code)) return code;
   }
   return 'en';
+}
+
+// The phone's own tag of the language `code` (`es-MX` for `es`), which says how
+// its region writes dates and numbers; `code` when it lists none well formed.
+export function pickLocale(code, languages) {
+  for (const tag of Array.isArray(languages) ? languages : []) {
+    try {
+      const [known] = Intl.getCanonicalLocales(String(tag).replace(/_/g, '-'));
+      if (known.split('-')[0] === code) return known;
+    } catch {
+      // Not a language tag.
+    }
+  }
+  return code;
 }
 
 // The choice this phone keeps; storage that is missing or blocked follows the phone.
@@ -95,6 +110,7 @@ function useLanguage(choice) {
   languageChoice = choice;
   const phone = navigator.languages?.length ? navigator.languages : [navigator.language];
   botLang = pickLanguage(choice, phone, Object.keys(catalogs));
+  locale = pickLocale(botLang, phone);
   botTexts = { ...catalogs.en, ...catalogs[botLang] };
   document.documentElement.lang = botLang;
   setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
@@ -197,9 +213,9 @@ export function ago(ms) {
 function clock(ms) {
   if (!validTime(ms)) return unknownTime();
   const at = new Date(ms);
-  const time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = at.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
   if (at.toDateString() === new Date().toDateString()) return time;
-  return `${at.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+  return `${at.toLocaleDateString(locale, { month: 'short', day: 'numeric' })} ${time}`;
 }
 
 function elapsed(ms) {
@@ -623,7 +639,7 @@ const isLiveJob = (j) => /run/i.test(String(j?.status || ''));
 
 const percentText = (p) => (typeof p === 'number' && Number.isFinite(p) ? `${Math.round(p)}%` : '—');
 const money = (n) => (typeof n === 'number' && Number.isFinite(n) ? `$${n.toFixed(n < 1 ? 3 : 2)}` : '');
-const count = (n) => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '—');
+const count = (n) => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString(locale) : '—');
 
 // ---------------------------------------------------------------------------
 // Router
@@ -1857,7 +1873,7 @@ export function toolResult(tool) {
     const code = tool.kind === 'shell'
       ? tool.exitCode
       : /(?:exited with code|exit code|exit status)\s*:?\s*(-?\d+)/i.exec(output)?.[1];
-    const testText = tests ? ui('tool_tests', { passed: tests.passed.toLocaleString(botLang), failed: tests.failed.toLocaleString(botLang) }) : '';
+    const testText = tests ? ui('tool_tests', { passed: tests.passed.toLocaleString(locale), failed: tests.failed.toLocaleString(locale) }) : '';
     if (failed || (code != null && Number(code) !== 0)) {
       return { text: [code != null ? ui('exit_code', { code }) : ui('tool_failed'), testText].filter(Boolean).join(' · '), tone: 'bad' };
     }
@@ -1867,7 +1883,7 @@ export function toolResult(tool) {
   if (failed) return { text: clip(lines[0] || ui('tool_failed'), 160), tone: 'bad' };
   if (tool.name === 'edit' && typeof tool.details?.diff === 'string') {
     const [added, removed] = diffCounts(tool.details.diff);
-    return { text: uiCount('tool_added', added, { removed: removed.toLocaleString(botLang) }) };
+    return { text: uiCount('tool_added', added, { removed: removed.toLocaleString(locale) }) };
   }
   if (tool.name === 'write' && typeof tool.args?.content === 'string') {
     return { text: uiCount('tool_wrote', tool.args.content.split('\n').length) };
@@ -1957,7 +1973,7 @@ function outputBlock(output) {
   let note = null;
   if (total > OUTPUT_LINES) {
     lines = lines.slice(-OUTPUT_LINES);
-    note = h('p', { class: 'line' }, ui('output_last', { shown: OUTPUT_LINES, total: total.toLocaleString(botLang) }));
+    note = h('p', { class: 'line' }, ui('output_last', { shown: OUTPUT_LINES, total: total.toLocaleString(locale) }));
   }
   return [note, h('pre', { 'aria-label': ui('output') }, lines.join('\n'))];
 }
@@ -2100,7 +2116,7 @@ function customRow(item, expanded, reveal) {
     const lines = String(item.text).replace(/\n+$/, '').split('\n');
     const shown = look.body === 'tail' ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
     detail.replaceChildren(
-      lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, ui(look.body === 'tail' ? 'custom_last_lines' : 'custom_first_lines', { shown: OUTPUT_LINES, total: lines.length.toLocaleString(botLang) })) : null,
+      lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, ui(look.body === 'tail' ? 'custom_last_lines' : 'custom_first_lines', { shown: OUTPUT_LINES, total: lines.length.toLocaleString(locale) })) : null,
       h('pre', {}, shown.join('\n')));
   }
   const row = h('div', { class: 'tool custom' }, button, detail);
@@ -2524,6 +2540,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
+      locale,
       send: async (changes, summary, spec) => {
         // The surface on screen may be another conversation's by now.
         if (c.switching || c.replaced) throw new Error(ui('switching'));

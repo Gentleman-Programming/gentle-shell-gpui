@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-  useTexts, customLook, pickLanguage, savedLanguage, saveLanguage, serverError, toolResult, profilesOf, ago,
+  useTexts, customLook, pickLanguage, pickLocale, savedLanguage, saveLanguage, serverError, toolResult, profilesOf, ago,
   LANGUAGE_KEY, SYSTEM_LANGUAGE,
 } from '../app.js';
 
@@ -110,4 +110,12 @@ test('a value that names another placeholder is shown as typed', () => {
   useTexts(english);
   const { failed } = profilesOf({ name: '{message}', host: false });
   assert.equal(failed('no answer'), english['phone.ui.profiles_failed_on'].replace('{message}', 'no answer').replace('{machine}', '{message}'));
+});
+
+test('dates and numbers keep the region of a phone that reads in that language', () => {
+  assert.equal(pickLocale('es', ['es-MX', 'en-US']), 'es-MX');
+  assert.equal((1234.5).toLocaleString(pickLocale('es', ['en-US', 'es_MX'])), '1,234.5');
+  assert.equal(pickLocale('es', ['en-US']), 'es');
+  assert.equal(pickLocale('es', ['', null, 'es-not_a_language_tag', 'es-AR']), 'es-AR');
+  assert.equal(pickLocale('en', undefined), 'en');
 });

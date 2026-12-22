@@ -183,13 +183,20 @@ test('every surface kind draws without throwing', (t) => {
     html: { html: '<b>hi</b>' },
   };
   for (const [kind, spec] of Object.entries(specs)) {
-    const card = surface({ id: kind, version: 1, kind, title: kind, spec }, { send: async () => {}, expand() {} });
+    const card = surface({ id: kind, version: 1, kind, title: kind, spec }, { ui: words('en'), send: async () => {}, expand() {} });
     assert.equal(card.tagName, 'FIGURE', kind);
-    assert.ok(!card.textContent.includes('could not be drawn'), `${kind} drew`);
+    assert.ok(!card.textContent.includes(words('en')('surface_failed')), `${kind} drew`);
   }
   for (const type of ['line', 'area', 'pie', 'donut', 'scatter']) {
     surface({ id: type, version: 1, kind: 'chart', spec: { type, labels: ['a'], series: [{ name: 's', values: [3], points: [[1, 2]] }] } });
   }
+});
+
+test('a timeline writes its dates in the reader’s language', (t) => {
+  withDom(t);
+  const snap = { id: 't', version: 1, kind: 'timeline', spec: { tasks: [{ id: 'a', label: 'A', start: '2026-01-01', end: '2026-01-03' }] } };
+  assert.match(surface(snap, { ui: words('es'), locale: 'es-MX' }).textContent, /1 ene/);
+  assert.match(surface(snap, { ui: words('en'), locale: 'en-US' }).textContent, /Jan 1/);
 });
 
 test('the transcript draws a surface once, at its first call, with its latest version', (t) => {

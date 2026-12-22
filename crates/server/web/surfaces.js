@@ -490,7 +490,7 @@ function timelineView(spec, ctx = {}) {
   const max = Math.max(...rows.map((r) => r.end)) + DAY;
   const span = max - min;
   const pct = (t) => `${((t - min) / span) * 100}%`;
-  const fmt = (t) => new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const fmt = (t) => new Date(t).toLocaleDateString(ctx.locale, { month: 'short', day: 'numeric', timeZone: 'UTC' });
   const groups = [...new Set(rows.map((r) => r.group))];
   return h('div', { class: 'timeline' },
     h('div', { class: 'tl-scale' }, h('span', {}, fmt(min)), h('span', {}, fmt(max - DAY))),

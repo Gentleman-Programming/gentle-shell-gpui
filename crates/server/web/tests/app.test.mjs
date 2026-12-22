@@ -1921,6 +1921,17 @@ test('changing the language keeps no Inbox summary in the previous one', async (
   assert.deepEqual(ofClass(row(), 'ca').map(textOf), []);
 });
 
+test('dates follow the language chosen, not the phone’s', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-dates', () => answer({}));
+  sources[0].fire('machines', [{ ...studio([{ id: 'far', state: 'idle', title: 'Far' }]), status: 'unreachable', lastSeen: Date.UTC(2025, 0, 15, 12) }]);
+  const seen = () => byTag(ofClass(linkByHref(root, '#/s/m/far'), 'session-activity')[0], 'SMALL').map(textOf).join(' ');
+  assert.match(seen(), /Jan 15/);
+  go('#/settings');
+  await languageButton(root, 'es').click();
+  go('#/');
+  assert.match(seen(), /15 ene/);
+});
+
 test('a language the phone could not keep is still the one marked while it is in use', async (t) => {
   const { root, sources, go } = await phoneViews(t, 'en-x-unsaved', () => answer({}));
   localStorage.setItem = () => { throw new Error('full'); };
