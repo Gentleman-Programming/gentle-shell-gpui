@@ -1064,7 +1064,10 @@ mod tests {
         // (its default port said or not): the merge returns it once.
         let local = machine("devbox", "devbox", "tailscale://devbox");
         let host = machine("devbox", "devbox", "tailscale://devbox:47471");
-        assert_eq!(merge_shared(&[], &[local.clone()], &[host]).len(), 1);
+        assert_eq!(
+            merge_shared(&[], &[local.clone()], &[host.clone()]).len(),
+            1
+        );
         assert!(same_machine(&local, &host));
         assert!(!same_machine(
             &local,
