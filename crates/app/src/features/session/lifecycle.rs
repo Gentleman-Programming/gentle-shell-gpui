@@ -486,6 +486,9 @@ impl SessionView {
         self.activity.jobs.clear();
         self.activity.job_commands.clear();
         self.activity.phase = None;
+        self.activity.turn_end.cancel();
+        // What the server listed was of the backend that is gone.
+        self.activity.remote_turn = Default::default();
         self.todo.apply(Vec::new());
         self.session_name = None;
         self.title = None;
@@ -911,6 +914,13 @@ impl SessionView {
         }
     }
 
+    /// The person replaced the conversation (a new, resumed or forked one):
+    /// forget it, and the end of it still waiting to be told.
+    pub(super) fn replace_conversation(&mut self) {
+        self.reset_conversation();
+        self.activity.remote_turn.replaced();
+    }
+
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.history.clear();
@@ -921,6 +931,7 @@ impl SessionView {
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();
         self.activity.phase = None;
+        self.activity.turn_end.cancel();
         self.session_name = None;
         self.restored_title = None;
         self.activity.agents = None;
