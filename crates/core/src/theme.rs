@@ -421,7 +421,6 @@ pub fn is_theme_file(path: &Path, source: Source) -> bool {
         .is_some_and(|x| x == "json" || (source == Source::App && x == SHARE_EXTENSION))
 }
 
-/// The `theme` choice in a settings file's JSON: trimmed, and only when it
 /// Themes sorted by name, lowercase: how both folder readers (the app's and
 /// the server's) present what they read. The reading stays at the edges.
 pub fn by_name<Background>(mut themes: Vec<Theme<Background>>) -> Vec<Theme<Background>> {
@@ -450,6 +449,7 @@ pub fn css_roles<Background>(theme: &Theme<Background>) -> [(&'static str, u32);
     ]
 }
 
+/// The `theme` choice in a settings file's JSON: trimmed, and only when it
 /// names something.
 pub fn chosen_name(settings: &Value) -> Option<String> {
     let name = settings.get("theme")?.as_str()?.trim();
