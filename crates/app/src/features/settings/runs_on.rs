@@ -259,14 +259,7 @@ impl SettingsView {
         if let Err(err) = backend::save(&choice) {
             eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
         }
-        self.runs_on.choice = choice;
-        // The Setup checklist embedded in Settings was probed for the
-        // previous backend. Re-check it for the new one now: otherwise its
-        // rows keep showing the old machine (e.g. "This computer", with
-        // the local Windows install found or missing) while Retry/install
-        // already act on the newly saved backend, so pressing Retry ends
-        // up installing on the other machine than the one on screen.
-        self.setup.update(cx, |setup, cx| setup.check_again(cx));
+        self.runs_on.choice = choice.clone();
         self.runs_on.found = None;
         self.check_runs_on(cx);
         // The update card follows the new environment at once, without a
@@ -278,7 +271,27 @@ impl SettingsView {
             cx.background_executor()
                 .spawn(async { backend::sync_homes() })
                 .await;
-            let _ = this.update(cx, |this, cx| this.reload(cx));
+            let _ = this.update(cx, |this, cx| {
+                // Only if this switch is still the saved one: a newer
+                // switch supersedes this homes task, and neither its
+                // reload nor its Setup look may land behind it.
+                if this.runs_on.choice == choice {
+                    // The Setup checklist embedded in Settings was probed
+                    // for the previous backend. Look again for the new
+                    // one, now that `sync_homes` has pointed the app at
+                    // its homes: looking first can read the previous
+                    // backend's homes (the provider check reads its
+                    // `auth.json`/`models.json` there), and nothing after
+                    // this re-runs the look, so its rows would keep
+                    // showing the old machine (e.g. "This computer", with
+                    // the local Windows install found or missing) while
+                    // Retry/install already act on the newly saved
+                    // backend — pressing Retry would then install on the
+                    // other machine than the one on screen.
+                    this.setup.update(cx, |setup, cx| setup.check_again(cx));
+                    this.reload(cx);
+                }
+            });
         });
         cx.notify();
     }
