@@ -201,11 +201,9 @@ impl Workspace {
             return;
         };
         let id = space.id;
-        let name = space.name.clone();
         let tab = |kind: PaneKind| -> AddMenuAction {
-            let name = name.clone();
             Rc::new(move |this, window, cx| {
-                if let Some(index) = this.spaces.iter().position(|space| space.name == name) {
+                if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
                     this.open_workspace_tab(index, kind, window, cx);
                 }
             })
@@ -1548,5 +1546,61 @@ mod tests {
             })
         });
         ws.read_with(&cx, |ws, _| assert!(ws.group_rename.is_none()));
+    }
+
+    /// A rename while the `+` menu is open (a paired phone's) neither loses
+    /// its workspace nor hands the tab to another that took the old name.
+    #[::gpui::test]
+    fn add_menu_opens_in_its_workspace_after_a_rename(cx: &mut TestAppContext) {
+        use super::super::{
+            last_tab::tests::tracked_panes, render::tests::drawn_workspaces,
+            tab_panel::tests::space_with,
+        };
+
+        let spaces = vec![space_with("A", &[]), space_with("B", &[])];
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        tracked_panes(&mut cx);
+        cx.update(|_, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        for (opened, keys, expected) in [
+            (1, "down down enter", PaneKind::Terminal),
+            (2, "down enter", PaneKind::Agent),
+        ] {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.rename_workspace(0, "A".into(), cx);
+                    let at = gpui_kit::point(gpui_kit::px(10.), gpui_kit::px(10.));
+                    ws.open_workspace_add_menu(0, at, window, cx);
+                    ws.rename_workspace(0, "C".into(), cx);
+                    ws.rename_workspace(1, "A".into(), cx);
+                })
+            });
+            draw(&mut cx);
+            assert!(ws.read_with(&cx, |ws, _| ws.menu_open("workspace-add-menu")));
+            cx.simulate_keystrokes(keys);
+            draw(&mut cx);
+            cx.update(|_, cx| {
+                ws.update(cx, |ws, cx| {
+                    assert_eq!(ws.spaces[0].name, "C");
+                    assert_eq!(ws.spaces[1].name, "A");
+                    assert_eq!(ws.current, 0);
+                    assert_eq!(ws.spaces[0].tabs.len(), opened);
+                    assert!(ws.spaces[1].tabs.is_empty());
+                    let pane = ws.spaces[0].tabs.last().unwrap().leaves()[0];
+                    assert_eq!(ws.panes[&pane].item.kind, expected);
+                    // Free the old name for the next menu.
+                    ws.rename_workspace(1, "B".into(), cx);
+                })
+            });
+        }
     }
 }
