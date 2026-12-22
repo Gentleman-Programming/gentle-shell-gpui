@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 
 use super::finite;
-use super::time::{DAY, HOUR, MINUTE, WEEK, clock, local_day, parse_iso_ms};
+use super::time::{DAY, HOUR, MINUTE, WEEK, clock, day_label, local_day, parse_iso_ms};
 
 pub const CODEX_PROVIDER: &str = "openai-codex";
 pub const OPENAI_PROVIDER: &str = "openai";
@@ -266,7 +266,17 @@ pub fn scope_usage(scope: &[String], usages: &[ProviderUsage]) -> Vec<ScopeUsage
 /// above its weekly one while the trigger still shows the most-used window.
 /// Windows without a declared length (NaN's billing-period allowance has no
 /// label, and its `window_seconds` count down to the reset) go last.
-pub fn windows_by_length(limits: &[UsageLimit]) -> Vec<UsageWindow> {
+/// One window paired with the limit that owns it: the model id, or `credits`
+/// for NaN's account balance. The window alone cannot name the row because
+/// NaN's billing-period windows carry no label of their own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedWindow {
+    pub name: String,
+    pub window: UsageWindow,
+}
+
+/// The windows of every limit, shortest first, each keeping its limit's name.
+pub fn named_windows_by_length(limits: &[UsageLimit]) -> Vec<NamedWindow> {
     let length = |window: &UsageWindow| {
         if window.window_seconds > 0.0 && !window.label.is_empty() {
             Some(window.window_seconds)
@@ -274,19 +284,44 @@ pub fn windows_by_length(limits: &[UsageLimit]) -> Vec<UsageWindow> {
             None
         }
     };
-    let mut windows: Vec<UsageWindow> = limits
+    let mut windows: Vec<NamedWindow> = limits
         .iter()
-        .flat_map(|limit| limit.windows.iter().cloned())
+        .flat_map(|limit| {
+            limit.windows.iter().cloned().map(|window| NamedWindow {
+                name: limit.name.clone(),
+                window,
+            })
+        })
         .collect();
     // `sort_by` is stable, so ties and the unknown tail keep the payload's
     // order.
-    windows.sort_by(|a, b| match (length(a), length(b)) {
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(a), Some(b)) => a.total_cmp(&b),
-        (None, None) => std::cmp::Ordering::Equal,
-    });
+    windows.sort_by(
+        |left, right| match (length(&left.window), length(&right.window)) {
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+    );
     windows
+}
+
+pub fn windows_by_length(limits: &[UsageLimit]) -> Vec<UsageWindow> {
+    named_windows_by_length(limits)
+        .into_iter()
+        .map(|named| named.window)
+        .collect()
+}
+
+/// A row label for a window whose limit names the meter. A window that carries
+/// its own label keeps the friendly wording; the unlabeled billing-period
+/// window (NaN's credit balance and one row per model) takes the limit name,
+/// which is what tells the rows apart.
+pub fn window_row_label(limit_name: &str, window: &UsageWindow) -> String {
+    if window.label.is_empty() && !limit_name.is_empty() {
+        return limit_name.to_string();
+    }
+    window_display_label(window)
 }
 
 /// A window's row label: friendly for the two windows a plan cares about —
@@ -314,20 +349,26 @@ pub fn window_display_label(window: &UsageWindow) -> String {
 
 /// When this window resets, in the reader's local clock (`offset_secs` from
 /// UTC): a reset later the same local day reads "resets at 5:30 p.m.", a
-/// later day reads "resets Sun 6:00 a.m.", and a past or unknown reset says
-/// nothing.
+/// later day reads "resets Fri Nov 7, 6:00 a.m.", and a past or unknown reset
+/// says nothing.
 pub fn reset_clock_label(reset_at: Option<i64>, now: i64, offset_secs: i64) -> String {
     let Some(reset_at) = reset_at.filter(|at| *at > now) else {
         return String::new();
     };
     let clock = |ms: i64| clock(ms, offset_secs);
-    if local_day(reset_at, offset_secs) == local_day(now, offset_secs) {
+    let reset_day = local_day(reset_at, offset_secs);
+    if reset_day == local_day(now, offset_secs) {
         format!("resets at {}", clock(reset_at))
     } else {
         const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         // 1970-01-01 (day 0) was a Thursday, four days into the table.
-        let weekday = (local_day(reset_at, offset_secs) + 4).rem_euclid(7) as usize;
-        format!("resets {} {}", WEEKDAYS[weekday], clock(reset_at))
+        let weekday = (reset_day + 4).rem_euclid(7) as usize;
+        format!(
+            "resets {} {}, {}",
+            WEEKDAYS[weekday],
+            day_label(reset_day),
+            clock(reset_at)
+        )
     }
 }
 
@@ -597,9 +638,9 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 mod tests {
     use super::{
         LimitTone, ProviderUsage, UsageLimit, UsageWindow, group_usage_limits,
-        humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota, provider_alias,
-        reset_clock_label, same_subscription, scope_usage, usage_scope, window_display_label,
-        windows_by_length, windows_most_used,
+        humanize_provider_id, limit_tone, named_windows_by_length, parse_codex_usage,
+        parse_nan_quota, provider_alias, reset_clock_label, same_subscription, scope_usage,
+        usage_scope, window_display_label, window_row_label, windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
     use serde_json::Value;
@@ -670,14 +711,14 @@ mod tests {
             reset_clock_label(Some(now + 7 * HOUR * 1000), now, 0),
             "resets at 5:30 p.m."
         );
-        // A later day: short weekday first.
+        // A later day: weekday, month and day, then the clock.
         assert_eq!(
             reset_clock_label(
                 Some(now + DAY * 1000 - (4 * HOUR + 30 * MINUTE) * 1000),
                 now,
                 0
             ),
-            "resets Fri 6:00 a.m."
+            "resets Fri Nov 7, 6:00 a.m."
         );
         // Midnight reads as 12 a.m., noon as 12 p.m.
         assert_eq!(
@@ -686,7 +727,7 @@ mod tests {
                 now,
                 0
             ),
-            "resets Sat 12:00 a.m."
+            "resets Sat Nov 8, 12:00 a.m."
         );
         assert_eq!(
             reset_clock_label(Some(now + 2 * HOUR * 1000), now, 0),
@@ -707,7 +748,7 @@ mod tests {
         let utc_now = day * DAY * 1000 + 3 * HOUR * 1000; // local 22:00 the day before
         assert_eq!(
             reset_clock_label(Some(day * DAY * 1000 + 9 * HOUR * 1000), utc_now, offset),
-            "resets Thu 4:00 a.m."
+            "resets Thu Nov 6, 4:00 a.m."
         );
     }
 
@@ -775,6 +816,42 @@ mod tests {
             .collect();
         assert_eq!(ordered, ["4h", "1d", ""], "unknown lengths last");
         assert!(windows_by_length(&[]).is_empty());
+    }
+
+    #[test]
+    fn named_windows_keep_the_limit_that_owns_them() {
+        let limits = vec![
+            UsageLimit {
+                name: "credits".into(),
+                windows: vec![window("", 0.0)],
+                limit_reached: false,
+            },
+            UsageLimit {
+                name: "glm5.3".into(),
+                windows: vec![window_len("4h", 30.0, 4.0 * HOUR as f64)],
+                limit_reached: false,
+            },
+        ];
+        let named = named_windows_by_length(&limits);
+        assert_eq!(
+            named.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            ["glm5.3", "credits"]
+        );
+        assert_eq!(named[1].window.label, "");
+    }
+
+    #[test]
+    fn a_period_window_takes_the_limit_name_when_it_has_no_label() {
+        assert_eq!(window_row_label("credits", &window("", 0.0)), "credits");
+        assert_eq!(
+            window_row_label("deepseek-v4-pro", &window("", 0.0)),
+            "deepseek-v4-pro"
+        );
+        assert_eq!(
+            window_row_label("claude", &window("5h", 0.0)),
+            "5-hour limit"
+        );
+        assert_eq!(window_row_label("", &window("", 0.0)), "period");
     }
 
     #[test]
