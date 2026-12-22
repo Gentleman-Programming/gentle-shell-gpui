@@ -3778,7 +3778,8 @@ fn execs_run_side_by_side_while_the_connection_keeps_answering() {
                 "-c",
                 "while [ ! -f go ]; do sleep 0.05; done; echo one",
             ],
-            json!({"timeoutMs": 15000}),
+            // Longer than the waits below, which would otherwise read its timeout.
+            json!({"timeoutMs": 120_000}),
         ))
         .unwrap();
     client.send(&json!({"type": "list"})).unwrap();

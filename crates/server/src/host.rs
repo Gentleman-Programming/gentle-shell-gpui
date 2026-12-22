@@ -5174,6 +5174,21 @@ mod tests {
 
     #[test]
     fn ownership_outlives_server_references() {
+        // Alone in its own process: one that another test starts holds a copy
+        // of the lock file until its `exec`.
+        const ALONE: &str = "GSS_TEST_OWNERSHIP_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::ownership_outlives_server_references",
+                ])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("gss-arc-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = std::fs::OpenOptions::new()
@@ -5198,13 +5213,7 @@ mod tests {
             .unwrap();
         assert!(contender.try_lock().is_err());
         drop(worker);
-        // A process another test starts at that moment holds a copy of the
-        // lock file until its `exec`.
-        let until = Instant::now() + Duration::from_secs(10);
-        while contender.try_lock().is_err() {
-            assert!(Instant::now() < until, "the lock outlived the server");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        contender.try_lock().unwrap();
         drop(contender);
         std::fs::remove_dir_all(dir).unwrap();
     }
