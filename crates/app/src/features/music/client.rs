@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use gentle_core::backend::Backend;
 use gentle_core::music::{self, MusicState};
 
 /// Why a request didn't get an answer.
@@ -38,15 +39,24 @@ pub fn args(action: &str, value: Option<&str>, shell: Option<&Path>) -> Vec<OsSt
     out
 }
 
-/// One ctl request against `program`, bounded by `timeout`.
+/// One ctl request against `program` in `backend` (`None`: this computer),
+/// bounded by `timeout`.
 pub fn run(
     program: &Path,
+    backend: Option<&Backend>,
     action: &str,
     value: Option<&str>,
     shell: Option<&Path>,
     timeout: Duration,
 ) -> Result<Option<MusicState>, Error> {
-    run_with(program, action, value, shell, timeout, spawn)
+    run_with(
+        program,
+        action,
+        value,
+        shell,
+        timeout,
+        |program: &Path, args: &[OsString], timeout| spawn(program, backend, args, timeout),
+    )
 }
 
 /// What the process runner reports back.
@@ -57,10 +67,15 @@ struct Output {
     stderr: Vec<u8>,
 }
 
-/// Run `program args…` with the app's combined PATH, reading both pipes to
-/// the end and killing the child past `timeout`.
-fn spawn(program: &Path, args: &[OsString], timeout: Duration) -> Result<Output, String> {
-    let mut child = crate::features::setup::music::player_command(program)
+/// Run `program args…` in `backend`, here with the app's combined PATH,
+/// reading both pipes to the end and killing the child past `timeout`.
+fn spawn(
+    program: &Path,
+    backend: Option<&Backend>,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut child = crate::features::setup::music::player_command_in(program, backend)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -92,17 +107,15 @@ fn spawn(program: &Path, args: &[OsString], timeout: Duration) -> Result<Output,
     })
 }
 
-/// The process runner, injectable so tests can drive [`run_with`] without a
-/// real player, socket or network.
-type Runner = fn(&Path, &[OsString], Duration) -> Result<Output, String>;
-
+/// The process runner (`runner`) is injectable so tests can drive it
+/// without a real player, socket or network.
 fn run_with(
     program: &Path,
     action: &str,
     value: Option<&str>,
     shell: Option<&Path>,
     timeout: Duration,
-    runner: Runner,
+    runner: impl FnOnce(&Path, &[OsString], Duration) -> Result<Output, String>,
 ) -> Result<Option<MusicState>, Error> {
     let args = args(action, value, shell);
     let output = runner(program, &args, timeout).map_err(Error::Failed)?;

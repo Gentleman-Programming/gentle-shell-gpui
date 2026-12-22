@@ -32,8 +32,14 @@ pub fn supported() -> bool {
 /// `player` ready to take its arguments: in the backend agents run in,
 /// else here with the app's combined PATH.
 pub fn player_command(player: &Path) -> Command {
-    if let Some(choice) = super::remote::backend()
-        && let Some(command) = backend::in_root(&choice, &[&player.to_string_lossy()])
+    player_command_in(player, super::remote::backend().as_ref())
+}
+
+/// [`player_command`] in `choice` (`None`: this computer), whatever the
+/// saved backend is now: a request keeps the backend its job started in.
+pub fn player_command_in(player: &Path, choice: Option<&Backend>) -> Command {
+    if let Some(choice) = choice
+        && let Some(command) = backend::in_root(choice, &[&player.to_string_lossy()])
     {
         return command;
     }
@@ -64,8 +70,18 @@ fn app_player() -> Option<PathBuf> {
 /// the one Gentle Shell's bundled install put in `~/.gentle-shell/music`;
 /// in the backend agents run in, when there is one.
 pub fn player() -> Option<PathBuf> {
-    if let Some(choice) = super::remote::backend() {
-        return remote_player(&choice);
+    player_in(player_backend().as_ref())
+}
+
+/// The backend the player runs in now (`None`: this computer).
+pub fn player_backend() -> Option<Backend> {
+    super::remote::backend()
+}
+
+/// [`player`] in `choice` (`None`: this computer).
+pub fn player_in(choice: Option<&Backend>) -> Option<PathBuf> {
+    if let Some(choice) = choice {
+        return remote_player(choice);
     }
     pick_player(
         app_player(),

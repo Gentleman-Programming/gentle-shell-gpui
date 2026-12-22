@@ -10,6 +10,9 @@
 # `cargo build --profile dist --target <target-triple>` (the shipping profile),
 # and GENTLE_SERVER_BIN=<path> for the gentle-shell-server it carries (the
 # server this machine's agents run in, so they outlive the app).
+# GENTLE_SHELL_DIR=<path> ships an already-built shell/ (packaging/shell/build.sh,
+# on a Mac of the target's architecture) in Contents/Resources instead of
+# building it into dist/shell-<target-triple>/.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -44,6 +47,14 @@ else
   server="target/$target/dist/gentle-shell-server"
 fi
 [[ -x "$server" ]] || { echo "missing server: $server" >&2; exit 1; }
+if [[ -n "${GENTLE_SHELL_DIR:-}" ]]; then
+  shell="$GENTLE_SHELL_DIR"
+else
+  rm -rf "dist/shell-$target"
+  shell="$(packaging/shell/build.sh "$target" "dist/shell-$target")"
+fi
+[[ -x "$shell/node/bin/node" && -f "$shell/node_modules/gentle-pi/bin/gentle-shell.mjs" && -f "$shell/payload.json" ]] \
+  || { echo "incomplete shell payload: $shell${GENTLE_SHELL_DIR:+ (from GENTLE_SHELL_DIR)}" >&2; exit 1; }
 
 app="dist/Gentle Shell.app"
 rm -rf "$app"
@@ -55,6 +66,9 @@ sed -e "s/@VERSION@/$version/g" -e "s/@MIN_MACOS@/$min_macos/g" \
   packaging/macos/Info.plist > "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+# The embedded Gentle Shell (crates/pi-rpc/src/embedded.rs), before signing so
+# its Node, gentle-ai and native addons are inside the seal.
+ditto --norsrc --noextattr --noacl "$shell" "$app/Contents/Resources/shell"
 
 # Stray xattrs (quarantine, Finder info) would break the signature seal.
 xattr -cr "$app"

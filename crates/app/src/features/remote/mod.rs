@@ -316,6 +316,13 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
             "GENTLE_SHELL_SERVER_DIR".to_string(),
             dir.join("server").into_os_string(),
         ));
+        // Resolved once against the app's launch folder: the server starts
+        // in another working directory, where a relative override would
+        // name a different folder.
+        env.push((
+            "GENTLE_SHELL_GPUI_DATA_DIR".to_string(),
+            dir.into_os_string(),
+        ));
     }
     Ok((program, env))
 }

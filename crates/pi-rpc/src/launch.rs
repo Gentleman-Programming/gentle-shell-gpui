@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::embedded::EmbeddedInstall;
 use crate::file_cache::Stamp;
 
 /// A `Command` for a background child of this GUI app.
@@ -163,6 +164,14 @@ impl LaunchSpec {
         self.bundled.as_ref().is_some_and(|bundled| bundled.managed)
     }
 
+    /// The Gentle Shell shipped inside the app (`shell/`), which the app's
+    /// own updater replaces: no `gentle-shell upgrade` against it.
+    pub fn embedded(&self) -> bool {
+        self.bundled
+            .as_ref()
+            .is_some_and(|bundled| bundled.embedded)
+    }
+
     /// Whether a failed launcher must be repaired by its own installer.
     pub fn requires_installer_repair(&self) -> bool {
         self.bundled.is_some() || protected_launcher(&self.launcher, &Installs::here().candidates())
@@ -202,7 +211,8 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 
 /// Resolve `gentle-shell` and build the RPC launch for `cwd`.
 ///
-/// Order: `$GENTLE_SHELL_BIN`, then an install in its own folder
+/// Order: `$GENTLE_SHELL_BIN`, then the Gentle Shell shipped inside the app
+/// (`crate::embedded`), then an install in its own folder
 /// ([`bundled_launcher`]), then `gentle-shell` on the PATH, then gentle-ai's
 /// Unix managed install ([`pick_launcher`]). GUI launches
 /// (Finder, a desktop entry) inherit a minimal PATH without the user's Node
@@ -242,6 +252,15 @@ impl LaunchOptions {
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
     let path = || search_path_with(&options.extra_path);
+    if let Some(install) = chosen_embedded_install() {
+        return Ok(embedded_spec(
+            &install,
+            cwd,
+            path(),
+            options.system_prompt.as_deref(),
+            &options.extensions,
+        ));
+    }
     let launcher = pick_launcher(&Installs::here(), shell_bin(), || {
         find_on_path_in(path, |path| {
             which::which_in("gentle-shell", Some(path), cwd).ok()
@@ -339,19 +358,7 @@ fn launch_spec(
         None => extra_args(),
     };
     args.extend(["--mode".to_string(), "rpc".to_string()]);
-    // The host's own instructions (how to open pages and devices in the
-    // app), as a file: arguments through Windows' `.cmd` launcher mangle
-    // quotes, `%` and newlines.
-    if let Some(file) = prompt {
-        args.push("--append-system-prompt".to_string());
-        args.push(file.to_string_lossy().into_owned());
-    }
-    // The host's Pi extensions (the generative UI tool); the launcher passes
-    // `--extension` through to Pi.
-    for file in extensions {
-        args.push("--extension".to_string());
-        args.push(file.to_string_lossy().into_owned());
-    }
+    args.extend(host_args(prompt, extensions));
     // Turns on ask_user_question dialogs and live helper activity for
     // interactive RPC hosts (gentle-shell docs: "Interactive RPC hosts").
     let mut env: Vec<(String, OsString)> =
@@ -369,6 +376,7 @@ fn launch_spec(
                     node: managed.node(),
                     package: managed.package(),
                     managed: true,
+                    embedded: false,
                 }),
             }
         }
@@ -384,6 +392,81 @@ fn launch_spec(
             }
         }
     }
+}
+
+/// The host's own instructions (how to open pages and devices in the app),
+/// as a file: arguments through Windows' `.cmd` launcher mangle quotes, `%`
+/// and newlines. Then the host's Pi extensions (the generative UI tool); the
+/// launcher passes `--extension` through to Pi.
+fn host_args(prompt: Option<&Path>, extensions: &[PathBuf]) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(file) = prompt {
+        args.push("--append-system-prompt".to_string());
+        args.push(file.to_string_lossy().into_owned());
+    }
+    for file in extensions {
+        args.push("--extension".to_string());
+        args.push(file.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// The RPC launch of the Gentle Shell shipped inside the app: its Node runs
+/// its `gentle-shell.mjs` in its own homes. `GENTLE_SHELL_ARGS` doesn't
+/// apply: `GENTLE_SHELL_BIN` is the only way around it.
+fn embedded_spec(
+    install: &EmbeddedInstall,
+    cwd: &Path,
+    path: OsString,
+    prompt: Option<&Path>,
+    extensions: &[PathBuf],
+) -> LaunchSpec {
+    let mut args = vec![
+        install.cli().to_string_lossy().into_owned(),
+        "--mode".to_string(),
+        "rpc".to_string(),
+    ];
+    args.extend(host_args(prompt, extensions));
+    let mut env: Vec<(String, OsString)> =
+        vec![("GENTLE_SHELL_INTERACTIVE_HOST".into(), "1".into())];
+    env.extend(install.env(&path));
+    LaunchSpec {
+        program: install.node(),
+        args,
+        cwd: cwd.to_path_buf(),
+        env,
+        launcher: install.cli(),
+        bundled: Some(BundledInstall {
+            node: install.node(),
+            package: install.package(),
+            managed: false,
+            embedded: true,
+        }),
+    }
+}
+
+/// The `embedded` install unless `bin` (`$GENTLE_SHELL_BIN`, [`shell_bin`])
+/// overrides it (S2): then the embedded Shell is not even looked for.
+fn embedded_unless(
+    bin: Option<&Path>,
+    embedded: impl FnOnce() -> Option<EmbeddedInstall>,
+) -> Option<EmbeddedInstall> {
+    match bin {
+        Some(_) => None,
+        None => embedded(),
+    }
+}
+
+/// The embedded install, when it is the one chosen: the homes and the
+/// launcher config follow it.
+pub(crate) fn chosen_embedded_install() -> Option<EmbeddedInstall> {
+    embedded_unless(shell_bin().as_deref(), crate::embedded::install)
+}
+
+/// The `shell/` folder of the Gentle Shell shipped inside the app when it
+/// is the one chosen, which the app's updater replaces with the app.
+pub fn embedded_install_root() -> Option<PathBuf> {
+    chosen_embedded_install().map(|install| install.root())
 }
 
 /// `$GENTLE_SHELL_BIN`, when set and not empty.
@@ -433,6 +516,26 @@ fn pick_managed_install(
 /// gentle-ai's managed install, when it is the launcher a launch runs: the
 /// homes and the launcher config follow it.
 pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
+    managed_unless_embedded(chosen_embedded_install(), previous_managed_install)
+}
+
+/// `previous` (the managed install the launch would run without the
+/// embedded Gentle Shell), unless `embedded` is the one that runs.
+fn managed_unless_embedded(
+    embedded: Option<EmbeddedInstall>,
+    previous: impl FnOnce() -> Option<ManagedInstall>,
+) -> Option<ManagedInstall> {
+    match embedded {
+        Some(_) => None,
+        None => previous(),
+    }
+}
+
+/// gentle-ai's managed install the app would choose without the embedded
+/// Gentle Shell: where the home it used before comes from
+/// ([`crate::home::previous_layout`]). The embedded Gentle Shell is never
+/// consulted.
+pub(crate) fn previous_managed_install() -> Option<ManagedInstall> {
     let installs = Installs::here();
     pick_managed_install(&installs, shell_bin(), || {
         find_on_path(|path| which::which_in("gentle-shell", Some(path), &installs.home).ok())
@@ -801,6 +904,8 @@ pub struct BundledInstall {
     pub package: PathBuf,
     /// gentle-ai's managed install ([`LaunchSpec::managed_by_gentle_ai`]).
     pub managed: bool,
+    /// The app's own `shell/` ([`LaunchSpec::embedded`]).
+    pub embedded: bool,
 }
 
 /// `launcher` as Gentle Shell's self-contained install (4.7) lays it out:
@@ -831,6 +936,7 @@ pub fn bundled_install(launcher: &Path) -> Option<BundledInstall> {
         node,
         package,
         managed: false,
+        embedded: false,
     })
 }
 
@@ -1932,7 +2038,7 @@ fn go_bin_dir(gobin: Option<OsString>, gopath: Option<OsString>, home: &Path) ->
 }
 
 /// `dirs` in order, each once, as one PATH value.
-fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
+pub(crate) fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
     let mut unique: Vec<PathBuf> = Vec::new();
     for dir in dirs {
         if !unique.contains(&dir) {
@@ -2830,6 +2936,49 @@ mod managed_tests {
         assert_eq!(
             supervisor_root(r#""C:\i\supervisor.exe" shell launch "C:\i" gentle-shell %*"#),
             Some(PathBuf::from(r"C:\i"))
+        );
+    }
+
+    /// The home a migration copies from is the managed install's, exactly as
+    /// the app resolved it before the embedded Gentle Shell existed
+    /// (`pick_managed_install`): its folders as gentle-ai lays them out,
+    /// whatever payload ships beside the app now.
+    #[test]
+    fn the_previous_home_is_the_one_chosen_without_a_payload() {
+        let layout = layout("previous");
+        let installs = Installs {
+            home: layout.dir.join("home"),
+            local_app_data: Some(layout.dir.clone()),
+            windows: true,
+        };
+        let payload = crate::embedded::EmbeddedInstall::new(
+            layout.dir.join("app").join("shell"),
+            layout.dir.join("app").join("shell").join("node"),
+            layout.dir.join("data").join("shell"),
+        );
+        let nothing = || None::<PathBuf>;
+        let previous = || pick_managed_install(&installs, None, nothing);
+        // With the payload the app runs it, yet the previous home stays.
+        assert_eq!(
+            managed_unless_embedded(Some(payload.clone()), previous),
+            None
+        );
+        assert_eq!(managed_unless_embedded(None, previous), previous());
+        // `$GENTLE_SHELL_BIN` skips the payload altogether.
+        let bin = layout.root.join("bin").join("gentle-shell.cmd");
+        let unreached = || -> Option<EmbeddedInstall> { panic!("not consulted") };
+        assert_eq!(embedded_unless(Some(&bin), unreached), None);
+        assert_eq!(
+            embedded_unless(None, || Some(payload.clone())),
+            Some(payload)
+        );
+        let previous = previous().unwrap();
+        let homes = previous.homes();
+        assert_eq!(homes.agent, layout.root.join("agent"));
+        assert_eq!(homes.config, layout.root.join("config"));
+        assert_eq!(
+            previous.config_file(),
+            layout.root.join("config").join("gentle-shell.json")
         );
     }
 
@@ -3896,5 +4045,132 @@ mod managed_tests {
         );
         assert_eq!(reg_value("    Path    REG_DWORD    0x1\r\n", "Path"), None);
         assert_eq!(expand_vars("50% off", lookup), "50% off");
+    }
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+
+    fn embedded(root: &str) -> EmbeddedInstall {
+        EmbeddedInstall::new(
+            PathBuf::from(root),
+            PathBuf::from(root).join("node").join("bin").join("node"),
+            PathBuf::from("/data/gentle-shell-gpui/shell"),
+        )
+    }
+
+    fn env_of<'a>(spec: &'a LaunchSpec, key: &str) -> Option<&'a OsStr> {
+        spec.env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.as_os_str())
+    }
+
+    /// S2: `GENTLE_SHELL_BIN` is the only override of the embedded Shell
+    /// (an empty one is none, [`shell_bin`]); S6: without a payload the
+    /// order is as before ([`pick_launcher`]).
+    #[test]
+    fn gentle_shell_bin_wins_then_the_embedded_shell_then_its_own_folder() {
+        let bin = PathBuf::from("/dev/gentle-shell");
+        let unreached = || -> Option<EmbeddedInstall> { panic!("not consulted") };
+        assert_eq!(embedded_unless(Some(&bin), unreached), None);
+        assert_eq!(
+            embedded_unless(None, || Some(embedded("/app/shell"))),
+            Some(embedded("/app/shell"))
+        );
+        assert_eq!(embedded_unless(None, || None), None);
+    }
+
+    #[test]
+    fn the_embedded_shell_runs_its_own_node_in_its_own_homes() {
+        let install = embedded("/app/shell");
+        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        let prompt = PathBuf::from("/data/agent-instructions.md");
+        let extension = PathBuf::from("/data/gentle-ui.ts");
+        let spec = embedded_spec(
+            &install,
+            Path::new("/work"),
+            inherited,
+            Some(&prompt),
+            std::slice::from_ref(&extension),
+        );
+        let cli = install.cli();
+        assert_eq!(spec.program, install.node());
+        assert_eq!(
+            spec.args,
+            [
+                cli.to_string_lossy().into_owned(),
+                "--mode".to_string(),
+                "rpc".to_string(),
+                "--append-system-prompt".to_string(),
+                prompt.to_string_lossy().into_owned(),
+                "--extension".to_string(),
+                extension.to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(spec.cwd, PathBuf::from("/work"));
+        assert_eq!(spec.launcher, cli);
+        assert!(spec.embedded());
+        assert!(!spec.managed_by_gentle_ai());
+        let bundled = spec.bundled.clone().unwrap();
+        assert_eq!(bundled.node, install.node());
+        assert_eq!(bundled.package, install.package());
+        assert_eq!(
+            env_of(&spec, "GENTLE_SHELL_INTERACTIVE_HOST"),
+            Some(OsStr::new("1"))
+        );
+        let homes = install.homes();
+        for key in [
+            "GENTLE_SHELL_HOME",
+            "PI_CODING_AGENT_DIR",
+            "GENTLE_PI_AGENT_HOME",
+        ] {
+            assert_eq!(env_of(&spec, key), Some(homes.agent.as_os_str()), "{key}");
+        }
+        assert_eq!(
+            env_of(&spec, "GENTLE_PI_CONFIG_HOME"),
+            Some(homes.config.as_os_str())
+        );
+        assert_eq!(
+            env_of(&spec, "GENTLE_SHELL_CONFIG"),
+            Some(install.config_file().as_os_str())
+        );
+        // The app's PATH first, then its Node, then its global npm commands.
+        // (npm puts global commands in the prefix itself on Windows.)
+        let path: Vec<PathBuf> = std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
+        let global = PathBuf::from("/data/gentle-shell-gpui/shell/npm-global");
+        let global_bin = if cfg!(windows) {
+            global
+        } else {
+            global.join("bin")
+        };
+        assert_eq!(
+            path,
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/app/shell/node/bin"),
+                global_bin
+            ]
+        );
+        // Launcher subcommands reach the launcher, not Pi.
+        let version = spec.launcher_command(["--version"]);
+        assert_eq!(version.get_program(), install.node().as_os_str());
+        let args: Vec<&OsStr> = version.get_args().collect();
+        assert_eq!(args, [cli.as_os_str(), OsStr::new("--version")]);
+    }
+
+    /// S6: an install found without the embedded Shell is not flagged as it.
+    #[test]
+    fn other_launches_are_not_the_embedded_shell() {
+        let spec = launch_spec(
+            PathBuf::from("/usr/bin/gentle-shell"),
+            Path::new("/work"),
+            OsString::new(),
+            None,
+            &[],
+        );
+        assert!(!spec.embedded());
+        assert!(spec.bundled.is_none());
     }
 }

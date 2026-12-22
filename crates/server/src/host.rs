@@ -169,6 +169,17 @@ const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its prov
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Runs `cleanup` (at startup, `pi_rpc::remove_stale_payloads`: the
+/// embedded Gentle Shell payloads this version no longer runs) on a thread
+/// of its own, so startup never waits for it or fails with it.
+fn remove_old_payloads(
+    cleanup: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("payload-cleanup".into())
+        .spawn(cleanup)
+}
+
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT_FILE: &str = "idle-timeout.json";
@@ -276,6 +287,20 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         crate::VERSION,
         listener.describe()
     );
+    // The previous server has stopped: the payloads only it ran can go.
+    let _ = remove_old_payloads(pi_rpc::remove_stale_payloads);
+    // The embedded Gentle Shell's home gets the previous one's sign-ins,
+    // conversations and settings before any agent starts in it (once; the
+    // app does the same at its start, and the two wait for each other up
+    // to a bound; entries it can't copy are printed and skipped).
+    match pi_rpc::migrate_embedded_home() {
+        Ok(migration) if !migration.copied.is_empty() => eprintln!(
+            "copied {} files from the previous Gentle Shell home",
+            migration.copied.len()
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!("could not copy the previous Gentle Shell home: {error}"),
+    }
     // Without them it still serves everything else, and says it has none.
     #[cfg(unix)]
     let terminals = crate::terminal::Terminals::start()
@@ -1313,11 +1338,22 @@ impl Server {
         for entry in saved {
             let cwd = PathBuf::from(&entry.cwd);
             // Ordinary sessions can start afresh. Bot sessions must resume
-            // their own conversation.
+            // their own conversation: one saved before the embedded Gentle
+            // Shell's home was filled resumes from its copy there, which is
+            // what the checks below (this account's sessions folder) and
+            // its start see (an ordinary session's is mapped as it spawns).
             let resume = entry
                 .session_file
                 .clone()
-                .filter(|file| entry.bot_id.is_some() || Path::new(file).is_file());
+                .map(|file| match entry.bot_id {
+                    Some(_) => pi_rpc::migrated_session(Path::new(&file))
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => file,
+                })
+                .filter(|file| {
+                    entry.bot_id.is_some() || resumable(Path::new(file), pi_rpc::migrated_session)
+                });
             let started = if entry.bot_id.is_some() && resume.is_none() {
                 Err(
                     "the bot conversation file is unavailable; assignment input was not replayed"
@@ -3738,8 +3774,12 @@ impl Server {
         .map_err(|err| format!("{err:#}"))?;
         Self::apply_agent_env(&mut spec.env, launch);
         if let Some(file) = resume {
+            // A conversation saved before the embedded Gentle Shell's home
+            // was filled resumes from its copy there (after the migration,
+            // which this waits for or runs when still pending).
+            let file = pi_rpc::migrated_session(std::path::Path::new(file));
             spec.args.push("--session".into());
-            spec.args.push(file.to_string());
+            spec.args.push(file.to_string_lossy().into_owned());
         }
         PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
     }
@@ -4672,9 +4712,57 @@ fn is_question(record: &Value) -> bool {
             .is_ok_and(|request| request.method.is_dialog())
 }
 
+/// Whether an ordinary session's saved conversation `file` can be resumed:
+/// it is there, or (removed since the migration) its copy in the embedded
+/// Gentle Shell's home is, which `mapped` ([`pi_rpc::migrated_session`])
+/// finds and the start resumes. Mapped only when `file` is gone, so a
+/// restore never waits for the migration otherwise.
+fn resumable(file: &Path, mapped: impl FnOnce(&Path) -> PathBuf) -> bool {
+    file.is_file() || mapped(file).is_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CodeRabbit r2: an ordinary session whose conversation was removed
+    /// after the migration still resumes from its copy; one with neither
+    /// starts afresh as before, and a file that is there is never mapped.
+    #[test]
+    fn a_removed_conversation_with_a_migrated_copy_still_resumes() {
+        let dir = std::env::temp_dir().join(format!("host-resumable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.jsonl");
+        let copy = dir.join("copy.jsonl");
+        std::fs::write(&copy, "{}\n").unwrap();
+        assert!(resumable(&old, |_| copy.clone()));
+        assert!(!resumable(&old, Path::to_path_buf));
+        std::fs::write(&old, "{}\n").unwrap();
+        assert!(resumable(&old, |_| panic!("not mapped")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S11: the old payloads' cleanup runs beside startup, on its own
+    /// thread; here a stand-in removes a folder in a scratch directory,
+    /// never anything beside the test binary.
+    #[test]
+    fn the_old_payloads_are_removed_off_the_startup_path() {
+        let dir = std::env::temp_dir().join(format!("gs-server-cleanup-{}", std::process::id()));
+        let old = dir.join("shell-0.0.1");
+        std::fs::create_dir_all(old.join("node")).unwrap();
+        let cleanup = remove_old_payloads({
+            let old = old.clone();
+            move || {
+                let _ = std::fs::remove_dir_all(&old);
+            }
+        })
+        .expect("a thread");
+        assert_eq!(cleanup.thread().name(), Some("payload-cleanup"));
+        cleanup.join().expect("no panic");
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {
