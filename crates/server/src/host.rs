@@ -5198,7 +5198,13 @@ mod tests {
             .unwrap();
         assert!(contender.try_lock().is_err());
         drop(worker);
-        contender.try_lock().unwrap();
+        // A process another test starts at that moment holds a copy of the
+        // lock file until its `exec`.
+        let until = Instant::now() + Duration::from_secs(10);
+        while contender.try_lock().is_err() {
+            assert!(Instant::now() < until, "the lock outlived the server");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(contender);
         std::fs::remove_dir_all(dir).unwrap();
     }
