@@ -127,11 +127,15 @@ impl Workspace {
         if matches.next().is_some() || self.workspace_name_taken(&request.new_name, Some(index)) {
             return Conflict;
         }
-        // Committing an open name field would undo this rename.
-        if self
-            .workspace_rename
-            .as_ref()
-            .is_some_and(|edit| edit.index == index && !edit.project_group)
+        // Committing an open name field, the switcher's included, would undo
+        // this rename.
+        let in_switcher = matches!(&self.overlay, Some((Overlay::Palette(view), _))
+            if view.read(cx).renaming_workspace() == Some(index));
+        if in_switcher
+            || self
+                .workspace_rename
+                .as_ref()
+                .is_some_and(|edit| edit.index == index && !edit.project_group)
         {
             return Conflict;
         }
@@ -309,8 +313,8 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Create, CreateOutcome, Output, PaneKind, PaneTree, Rename, RenameOutcome,
-        SessionView, Space, protocol, workspaces,
+        Category, Command, Create, CreateOutcome, Output, Overlay, PaneKind, PaneTree, Rename,
+        RenameOutcome, SessionView, Space, protocol, workspaces,
     };
     use crate::features::workspace::menu::WorkspaceMenuSource;
     use gpui_kit::{AppContext as _, TestAppContext};
@@ -788,6 +792,63 @@ mod tests {
             ws.workspace_rename.as_mut().unwrap().project_group = true;
             assert_eq!(
                 ws.guarded_workspace_rename(request("Typed", "After"), cx),
+                RenameOutcome::Renamed
+            );
+            assert_eq!(ws.spaces[0].name, "After");
+        });
+    }
+
+    #[gpui::test]
+    fn guarded_workspace_rename_refuses_while_the_switcher_edits_that_name(
+        cx: &mut TestAppContext,
+    ) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_rename_refuses_while_the_switcher_edits_that_name",
+        ) {
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        let spaces = vec![
+            Space::new("Before".into(), root.clone()),
+            Space::new("Other".into(), root.clone()),
+        ];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            let request = |name: &str, new_name: &str| Rename {
+                name: name.into(),
+                root: root.to_str().unwrap().into(),
+                new_name: new_name.into(),
+            };
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            let before = std::fs::read_to_string(&file).unwrap();
+
+            ws.open_palette(Category::Workspaces, window, cx);
+            let Some((Overlay::Palette(switcher), _)) = &ws.overlay else {
+                panic!("the switcher is open");
+            };
+            let switcher = switcher.clone();
+            switcher.update(cx, |view, cx| view.start_rename(0, window, cx));
+            assert_eq!(
+                ws.guarded_workspace_rename(request("Before", "After"), cx),
+                RenameOutcome::Conflict
+            );
+            assert_eq!(ws.spaces[0].name, "Before");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+            // Another workspace's name is not the one being edited.
+            assert_eq!(
+                ws.guarded_workspace_rename(request("Other", "Renamed"), cx),
+                RenameOutcome::Renamed
+            );
+            assert_eq!(ws.spaces[1].name, "Renamed");
+
+            // The switcher open without a field doesn't hold the name.
+            ws.close_overlay(window, cx);
+            ws.open_palette(Category::Workspaces, window, cx);
+            assert_eq!(
+                ws.guarded_workspace_rename(request("Before", "After"), cx),
                 RenameOutcome::Renamed
             );
             assert_eq!(ws.spaces[0].name, "After");

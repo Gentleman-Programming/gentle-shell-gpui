@@ -432,6 +432,11 @@ impl PaletteView {
         self.category
     }
 
+    /// The workspace whose name is being edited in its row.
+    pub fn renaming_workspace(&self) -> Option<usize> {
+        self.renaming.as_ref().map(|(index, _)| *index)
+    }
+
     pub fn set_category(
         &mut self,
         category: Category,
