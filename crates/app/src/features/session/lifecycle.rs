@@ -60,6 +60,24 @@ fn memory_status_active(statuses: &std::collections::BTreeMap<String, String>) -
     statuses.get("engram").is_some() && !memory_disabled(statuses)
 }
 
+/// The disabled-memory status a manual `/reload` reports instead of
+/// restarting: this tab follows a served session (`has_served`) it did
+/// not start (`!engram_owned`), and that session's stored `engram`
+/// status says its memory tools are disabled. Recovery belongs to the
+/// tab that started the backend (its watcher reloads it once Engram
+/// answers); a follower surfaces the disabled state as-is. A follower
+/// whose memory reports ready keeps the manual reload it asked for.
+fn follower_disabled_status(
+    engram_owned: bool,
+    has_served: bool,
+    statuses: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if engram_owned || !has_served || !memory_disabled(statuses) {
+        return None;
+    }
+    statuses.get("engram").cloned()
+}
+
 /// The endpoint a watcher probe uses when this tab's server reported
 /// one for its session: the endpoint the agent actually resolves from
 /// the environment it inherited there, trimmed as the probe trims it.
@@ -371,7 +389,18 @@ impl SessionView {
 
     /// `/reload`: a fresh backend on the same conversation (picks up new
     /// extensions and settings); mid-turn it waits for the turn to end.
+    /// A follower tab whose memory reports disabled does not restart the
+    /// shared backend another tab started: it reports that status
+    /// instead (see [`follower_disabled_status`]).
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(status) = follower_disabled_status(
+            self.backend.engram_owned,
+            self.served.is_some(),
+            &self.extension.statuses,
+        ) {
+            self.note(status, cx);
+            return;
+        }
         if self.transcript.running || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
@@ -1652,6 +1681,79 @@ mod tests {
         assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
         assert_eq!(starts.get(), 1, "a follower must not restart shared Pi");
+    }
+
+    /// Composer `/reload` on the tab that started its backend reaches
+    /// `reload()` and restarts it, even while memory reports disabled:
+    /// the fresh backend is this tab's own to start.
+    #[gpui::test]
+    fn composer_reload_restarts_an_owned_tab(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        mark_ready(&view, cx);
+        set_engram_status(&view, cx, "\u{1f9e0} memory disabled");
+        view.update(cx, |view, cx| view.run_prompt("/reload".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            2,
+            "composer /reload must restart an owned tab"
+        );
+    }
+
+    /// Composer `/reload` on a follower tab (this tab attaches to a
+    /// served session another tab started) whose memory reports
+    /// disabled: no restart of the shared Pi, and the disabled status
+    /// is reported in the conversation instead.
+    #[gpui::test]
+    fn composer_reload_reports_memory_disabled_in_a_follower_tab(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update(cx, |view, _| {
+            view.attach_served = true;
+            view.served = Some("s1".into());
+        });
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        mark_ready(&view, cx);
+        set_engram_status(&view, cx, "\u{1f9e0} memory disabled");
+        view.update(cx, |view, cx| view.run_prompt("/reload".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "a follower must not restart shared Pi");
+        view.read_with(cx, |view, _| {
+            assert!(!view.backend.restart_pending);
+            assert!(matches!(
+                view.transcript.items.last(),
+                Some(gentle_core::transcript::Item::Notice { text, .. })
+                    if text == "\u{1f9e0} memory disabled"
+            ));
+        });
+    }
+
+    /// Composer `/reload` on a follower tab whose memory reports ready
+    /// keeps its previous effect: an explicit manual reload restarts,
+    /// as a terminal `/reload` on that session would. Only the
+    /// disabled-memory follower above reports instead of restarting.
+    #[gpui::test]
+    fn composer_reload_still_restarts_a_follower_tab_with_memory_ready(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update(cx, |view, _| {
+            view.attach_served = true;
+            view.served = Some("s1".into());
+        });
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        mark_ready(&view, cx);
+        set_engram_status(&view, cx, "\u{1f9e0} shop \u{00b7} ready");
+        view.update(cx, |view, cx| view.run_prompt("/reload".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            2,
+            "a ready follower's manual /reload still restarts"
+        );
     }
 
     /// A probe answer landing after the backend stopped is rejected: no
