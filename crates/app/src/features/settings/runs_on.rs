@@ -256,15 +256,24 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        if let Err(err) = backend::save(&choice) {
-            eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
-        }
+        let saved_ok = match backend::save(&choice) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
+                false
+            }
+        };
         self.runs_on.choice = choice.clone();
         // A Retry asked for the previous backend belongs to it: forget
-        // it now, so the delayed re-check below (which preserves Retry
-        // intent) only carries requests made for the new backend.
-        self.setup
-            .update(cx, |setup, _| setup.forget_pending_retry());
+        // it now that the new backend is actually saved, so the delayed
+        // re-check below (which preserves Retry intent) only carries
+        // requests made for the backend now in effect. If the save
+        // failed, the saved backend is still the previous one and its
+        // Retry intent stays.
+        if saved_ok {
+            self.setup
+                .update(cx, |setup, _| setup.forget_pending_retry());
+        }
         self.runs_on.found = None;
         self.check_runs_on(cx);
         // The update card follows the new environment at once, without a
@@ -294,10 +303,17 @@ impl SettingsView {
                     // backend — pressing Retry would then install on the
                     // other machine than the one on screen. A Retry
                     // pressed since the switch, while homes synced,
-                    // survives this look; one from before was forgotten
-                    // above.
-                    this.setup
-                        .update(cx, |setup, cx| setup.check_again_preserving_retry(cx));
+                    // survives this look when the save succeeded (one
+                    // from before was forgotten above); when it failed,
+                    // the saved backend never changed and the look keeps
+                    // its plain, Retry-dropping shape.
+                    this.setup.update(cx, |setup, cx| {
+                        if saved_ok {
+                            setup.check_again_preserving_retry(cx)
+                        } else {
+                            setup.check_again(cx)
+                        }
+                    });
                     this.reload(cx);
                 }
             });
