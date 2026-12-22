@@ -67,6 +67,21 @@ fn memory_status_active(statuses: &std::collections::BTreeMap<String, String>) -
 /// tab that started the backend (its watcher reloads it once Engram
 /// answers); a follower surfaces the disabled state as-is. A follower
 /// whose memory reports ready keeps the manual reload it asked for.
+/// Whether this tab owns the backend a launch actually opened: a
+/// restart it asked for (`!attach_served`) owns either way, and so does
+/// the fallback that opens a new backend when the followed session is
+/// gone at launch (`start_here` answers a fresh id, not the prior
+/// served one) — that backend is this tab's own to watch and reload.
+/// Only attaching to the very session that was followed
+/// (`attach_served` and the same id back) stays a follower's backend.
+fn engram_owned_after_launch(
+    attach_served: bool,
+    prior_served: Option<&str>,
+    launched_id: &str,
+) -> bool {
+    !attach_served || prior_served != Some(launched_id)
+}
+
 fn follower_disabled_status(
     engram_owned: bool,
     has_served: bool,
@@ -455,13 +470,24 @@ impl SessionView {
         if self.asleep {
             return EngramProbe::Wait;
         }
+        // Starting first: this watcher starts before the session opens,
+        // so a tab that does not own the backend (yet) or whose
+        // not-yet-reported endpoint would fail the loopback gate must
+        // wait for the start to settle instead of stopping for good
+        // before the server's report can land and be rechecked.
+        if matches!(self.backend.status, BackendStatus::Starting) {
+            return EngramProbe::Wait;
+        }
         // Only the tab that started this backend may auto-reload it; a
         // follower surfaces the disabled status as-is instead of seizing
         // a shared Pi. Same for an off-loopback endpoint: no background
         // request was ever authorized there. The endpoint probed is the
         // one the server reported for this session when it reported
         // one, else this desktop's environment-derived one; either is
-        // gated on loopback before any background request.
+        // gated on loopback before any background request. A reported
+        // endpoint is probed through the session's own server (its own
+        // token and environment) when it can be asked, keeping this
+        // desktop's token only for the no-report fallback.
         let reported = self.reported_engram_endpoint(cx);
         let may_probe = match &reported {
             Some(url) => crate::features::memory::client::endpoint_url_is_loopback(url),
@@ -478,13 +504,22 @@ impl SessionView {
                 {
                     EngramProbe::Stop
                 } else {
+                    let server = match &reported {
+                        Some(_) => self.served.as_deref().and_then(|served| {
+                            crate::features::remote::served_engram_folder(served, cx)
+                        }),
+                        None => None,
+                    };
                     EngramProbe::Probe(
-                        crate::features::backend::Folder::here(self.cwd.clone()),
+                        crate::features::memory::client::probe_folder_for(
+                            reported.as_deref(),
+                            server,
+                            crate::features::backend::Folder::here(self.cwd.clone()),
+                        ),
                         reported,
                     )
                 }
             }
-            BackendStatus::Starting => EngramProbe::Wait,
             _ => EngramProbe::Stop,
         }
     }
@@ -540,6 +575,12 @@ impl SessionView {
             self.backend.engram_restart_pending = false;
             self.reload(cx);
             return false;
+        }
+        // An unreachable answer cancels a deferred recovery: the settle
+        // check that executes it never re-probes, and a later reachable
+        // answer re-arms it while the watcher keeps watching.
+        if !reachable {
+            self.backend.engram_restart_pending = false;
         }
         let settled = self.backend.engram_probed
             && !self.backend.engram_down_at_start
@@ -950,8 +991,14 @@ impl SessionView {
                             return;
                         }
                     };
+                    // Ownership from the launch that ran: attaching to
+                    // the followed session stays a follower's, but the
+                    // fallback that opened a new backend here (the
+                    // followed session gone at launch) is this tab's own.
+                    let owned = engram_owned_after_launch(attach, served.as_deref(), &id);
                     let followed = this.update(cx, |this, cx| {
                         this.served = Some(id.clone());
+                        this.backend.engram_owned = owned;
                         crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
                                 machine: gentle_core::remote_machines::THIS_MACHINE.into(),
@@ -1756,6 +1803,21 @@ mod tests {
         );
     }
 
+    /// Ownership follows the launch that actually ran: attaching to the
+    /// followed session keeps it a follower's, but the fallback that
+    /// opens a new backend (the followed session gone at launch) is
+    /// this tab's own, so its watcher probes it. A restart this tab
+    /// asked for (`attach` false) owns either way.
+    #[test]
+    fn engram_ownership_follows_the_launch_that_ran() {
+        use super::engram_owned_after_launch;
+        assert!(!engram_owned_after_launch(true, Some("s1"), "s1"));
+        assert!(engram_owned_after_launch(true, Some("s1"), "here-3"));
+        assert!(engram_owned_after_launch(false, Some("s1"), "s1"));
+        assert!(engram_owned_after_launch(false, None, "here-1"));
+        assert!(engram_owned_after_launch(true, None, "here-1"));
+    }
+
     /// A probe answer landing after the backend stopped is rejected: no
     /// seeding, no reload of the stopped backend.
     #[gpui::test]
@@ -1770,6 +1832,66 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(starts.get(), 1);
         view.read_with(cx, |view, _| assert!(!view.backend.engram_probed));
+    }
+
+    /// A backend still starting waits (instead of a permanent stop) even
+    /// when this tab does not own it yet: the watcher starts before the
+    /// session opens, and its server report — which decides ownership
+    /// and the probe endpoint — can land only while it starts. A
+    /// follower then still stops once ready; starting never probes.
+    #[gpui::test]
+    fn engram_starting_backend_waits_before_ownership_stops_the_watcher(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _starts) = inert_tab(cx);
+        view.update(cx, |view, _| view.attach_served = true);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        let input = view.read_with(cx, |view, cx| view.engram_probe_input(cx));
+        assert!(
+            matches!(input, super::EngramProbe::Wait),
+            "a starting backend must wait, not stop the watcher"
+        );
+    }
+
+    /// A deferred automatic recovery (reachable probe blocked by a
+    /// running turn) does not survive a later unreachable probe: the
+    /// settle check must not restart while Engram is still down. A later
+    /// reachable probe re-arms it.
+    #[gpui::test]
+    fn engram_failed_probe_clears_a_deferred_restart(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false), "seeds down-at-start");
+        view.update(cx, |view, _| view.transcript.running = true);
+        assert!(apply_probe(&view, cx, true), "blocked: keep watching");
+        view.read_with(cx, |view, _| assert!(view.backend.engram_restart_pending));
+        assert!(apply_probe(&view, cx, false), "still down: keep watching");
+        view.read_with(cx, |view, _| assert!(!view.backend.engram_restart_pending));
+        view.update(cx, |view, _| view.transcript.running = false);
+        view.read_with(cx, |view, _| assert!(!view.engram_pending_may_restart()));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "still down must not restart at settle");
+    }
+
+    /// A pending automatic recovery does not survive the backend's exit:
+    /// the batch that delivers the exit must not restart a backend the
+    /// person (or the crash) stopped; it waits for a user Restart.
+    #[gpui::test]
+    fn engram_exit_clears_pending_recovery_without_restarting(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        view.update(cx, |view, _| {
+            view.backend.engram_down_at_start = true;
+            view.backend.engram_restart_pending = true;
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Exited(None)], window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "an exited backend must not auto-restart");
+        view.read_with(cx, |view, _| assert!(!view.backend.engram_restart_pending));
     }
 
     /// Asleep, or first snapshot still pending: the answer is deferred

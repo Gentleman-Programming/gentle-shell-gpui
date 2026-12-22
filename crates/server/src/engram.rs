@@ -18,9 +18,29 @@ const ANSWER_LIMIT: usize = wire::EXEC_OUTPUT_LIMIT;
 
 /// The endpoint this machine's agents resolve Engram at, from the
 /// environment they inherit: reported per session (`engramUrl`) so a
-/// watching desktop probes the agent's true endpoint.
+/// watching desktop probes the agent's true endpoint. Never with URL
+/// credentials: the session list reaches every admitted client, owners
+/// and tailnet non-owners alike, so any `user:pass@` userinfo in
+/// `ENGRAM_URL` stays on this server (its own reads use [`base_url`]
+/// unchanged) and only scheme, host, port and path are reported.
 pub(crate) fn endpoint() -> String {
-    base_url()
+    without_userinfo(&base_url())
+}
+
+/// `url` with any userinfo (`user:pass@`) in its authority removed; the
+/// scheme, host, port, path and query are kept. The authority ends at
+/// the first `/`, `?` or `#`, so an `@` in the path is not userinfo. A
+/// URL without `://`, or an authority without `@`, is unchanged.
+fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!("{scheme}://{}{tail}", &authority[at + 1..])
 }
 
 /// Where this machine's Engram listens, from the server's environment.
@@ -111,5 +131,67 @@ fn why(error: &ureq::Error, secure: bool) -> String {
             "could not make a secure (TLS) connection to Engram on this machine".into()
         }
         _ => "could not reach Engram on this machine".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Set in the copy of the test binary a test runs apart in, the only
+    /// one that sets `ENGRAM_URL` (the environment is shared per process).
+    const CHILD: &str = "GSS_TEST_ENGRAM_CHILD";
+
+    /// The per-session reported endpoint broadcast in the session list
+    /// carries no URL credentials: `ENGRAM_URL`'s userinfo stays on this
+    /// server (its own reads still use it via `base_url`), while every
+    /// client — owner or not — receives only scheme, host, port and path.
+    #[test]
+    fn reported_endpoint_carries_no_url_credentials() {
+        const TEST: &str = "engram::tests::reported_endpoint_carries_no_url_credentials";
+        if std::env::var_os(CHILD).is_some() {
+            let reported = super::endpoint();
+            assert_eq!(reported, "http://127.0.0.1:7437/base");
+            assert!(!reported.contains('@'), "credentials must not be reported");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("ENGRAM_URL", "http://user:secret@127.0.0.1:7437/base")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Userinfo comes out of the authority only: host, port, path and
+    /// query survive; an `@` past the authority is path text, not
+    /// credentials; no authority, no change.
+    #[test]
+    fn without_userinfo_strips_only_the_authority() {
+        use super::without_userinfo;
+        for (url, expected) in [
+            (
+                "http://user:secret@127.0.0.1:7437/base",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://user@127.0.0.1:7437", "http://127.0.0.1:7437"),
+            (
+                "https://user:secret@[::1]:7437/x?q=1",
+                "https://[::1]:7437/x?q=1",
+            ),
+            ("http://127.0.0.1:7437", "http://127.0.0.1:7437"),
+            (
+                "http://127.0.0.1:7437/@weird",
+                "http://127.0.0.1:7437/@weird",
+            ),
+            ("not a url", "not a url"),
+            ("", ""),
+        ] {
+            assert_eq!(without_userinfo(url), expected, "{url}");
+        }
     }
 }

@@ -208,6 +208,25 @@ pub(crate) fn reachable_at(folder: &Folder, endpoint: Option<&str>) -> bool {
     .is_ok()
 }
 
+/// The folder a watcher probe asks at `reported`: the session's own
+/// server folder when the server reported its endpoint and can be asked
+/// (`server`), so the probe goes through the server — which reads its
+/// Engram with its own environment and token — instead of straight to
+/// the reported address with this desktop's possibly different token.
+/// Otherwise `local` (this desktop, its environment-derived endpoint
+/// and token): the older-server fallback. The loopback gate on
+/// `reported` still applies in [`reachable_at`] either way.
+pub(crate) fn probe_folder_for(
+    reported: Option<&str>,
+    server: Option<Folder>,
+    local: Folder,
+) -> Folder {
+    match (reported, server) {
+        (Some(_), Some(folder)) => folder,
+        _ => local,
+    }
+}
+
 /// The `shown` newest observations for an empty search, else `/search`'s best
 /// matches, and whether Engram holds more to browse. Neither route takes an
 /// offset; `/search` also stops at Engram's result cap, so only the empty
@@ -446,6 +465,64 @@ mod tests {
         }
         // This process's ENGRAM_URL (the desktop env) names nothing.
         run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
+    /// A runner over a loopback TCP pair whose server answers every
+    /// Engram read with `{"project":"shop"}` (its own environment's
+    /// Engram, its own token — never this desktop's).
+    fn answering_machine() -> crate::features::remote::Runner {
+        use pi_rpc::remote::{Connection, Stream};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        let ours = Connection::plain(Stream::Tcp(ours), "studio".into()).unwrap();
+        let theirs = Connection::plain(Stream::Tcp(theirs), "app".into()).unwrap();
+        std::thread::spawn(move || {
+            let incoming = theirs.incoming();
+            while let Ok(message) = incoming.recv_blocking() {
+                let id = message["id"].clone();
+                let reply = serde_json::json!({
+                    "type": "engram_result",
+                    "id": id,
+                    "status": 200,
+                    "body": {"project": "shop"},
+                });
+                let _ = theirs.send(&reply);
+            }
+        });
+        crate::features::remote::Runner::over("studio", ours)
+    }
+
+    /// A server-reported endpoint is probed through that server (its own
+    /// token/environment), not straight from this desktop with the
+    /// desktop's `ENGRAM_HTTP_TOKEN`: the reported loopback address
+    /// here answers nothing directly, yet the probe is reachable
+    /// because the fake server answers for its own Engram. Without a
+    /// report (older server) or without a server folder, the desktop
+    /// folder — and its token — stays the fallback.
+    #[test]
+    fn reported_endpoint_probes_through_the_server_not_the_desktop_token() {
+        let server_folder = Folder::on(answering_machine(), "/home/me/app");
+        let local = Folder::here(std::env::temp_dir());
+        let reported = "http://127.0.0.1:9";
+        let chosen =
+            super::probe_folder_for(Some(reported), Some(server_folder.clone()), local.clone());
+        assert!(
+            chosen.is_remote(),
+            "reported endpoint must probe via the server"
+        );
+        assert!(
+            super::reachable_at(&chosen, Some(reported)),
+            "the server's own answer counts as reachable"
+        );
+        assert!(
+            !super::probe_folder_for(None, Some(server_folder.clone()), local.clone()).is_remote(),
+            "no report: desktop fallback"
+        );
+        assert!(
+            !super::probe_folder_for(Some(reported), None, local.clone()).is_remote(),
+            "report without a server folder: desktop fallback"
+        );
     }
 
     /// The automatic watcher only ever probes a loopback endpoint: an

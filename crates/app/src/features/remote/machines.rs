@@ -2999,6 +2999,27 @@ pub fn engram_folder(at: &SessionRef, cx: &App) -> Option<crate::features::backe
     listed_folder(at, |machine| machine.engram, cx)
 }
 
+/// Where a local tab's Engram watcher probes for its served session
+/// `served` on this machine: that session's folder on this machine
+/// ([`Folder::on`]), so the probe goes through this machine's own
+/// server — which reads its Engram with its own environment and token
+/// — when that server says it reads Engram and listed the session;
+/// `None` otherwise (an older server, or the session not listed yet),
+/// and the watcher keeps its desktop-environment fallback. The same
+/// [`listed_folder`] rule Memory uses for a followed remote session.
+pub fn served_engram_folder(served: &str, cx: &App) -> Option<crate::features::backend::Folder> {
+    listed_folder(
+        &SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: served.to_string(),
+            title: String::new(),
+        },
+        |machine| machine.engram,
+        cx,
+    )
+}
+
 /// Where Files lists for a tab following `at`: its session's folder on
 /// that machine, whose server lists and reads its files, read-only, when
 /// that server says it does and listed the folder; `None` otherwise, and
