@@ -5235,16 +5235,18 @@ fn ntfy_watched_session(name: &str) -> (Scratch, Connection, String, std::net::T
     let session = open_for_sweep(&client, &project);
     attach_for_sweep(&client, &session);
     // The notifier samples on a thread of its own: once it told of a question,
-    // it follows this session.
-    let ask = json!({"type": "ask", "tag": "q1"});
-    sent(&client, &session, "ask", ask, "waiting");
-    assert!(
-        told_within(&listener, Duration::from_secs(10)),
-        "no notifier"
-    );
-    let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
-    client.send(&answer).unwrap();
-    listed_as(&client, "idle");
+    // it follows this session. One asked before its first sample is not told,
+    // so ask again.
+    let told = (0..5).any(|_| {
+        let ask = json!({"type": "ask", "tag": "q1"});
+        sent(&client, &session, "ask", ask, "waiting");
+        let told = told_within(&listener, Duration::from_secs(5));
+        let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+        client.send(&answer).unwrap();
+        listed_as(&client, "idle");
+        told
+    });
+    assert!(told, "no notifier");
     (scratch, client, session, listener)
 }
 

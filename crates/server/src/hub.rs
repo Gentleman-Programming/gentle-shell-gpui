@@ -170,12 +170,13 @@ impl Seen {
                 .find(|old| old.id == session.id)
                 .is_some_and(|old| activity(old) == activity(session));
             // The server's own number when it sends one: it saw every
-            // change. An older server's sessions are numbered here.
+            // change. An older server's sessions are numbered here, anew
+            // after a lost connection: what they did meanwhile is unknown.
             let number =
                 session
                     .generation
                     .unwrap_or_else(|| match self.generations.get(&session.id) {
-                        Some(number) if unchanged => *number,
+                        Some(number) if unchanged && self.current => *number,
                         _ => revision(),
                     });
             generations.insert(session.id.clone(), number);
@@ -1412,9 +1413,16 @@ mod tests {
         seen.listed(vec![session("a", Activity::Idle)]);
         let back = generation(&seen);
         assert!(back > idle);
+        // Listed again after its connection was lost: what it did meanwhile
+        // was not seen.
+        seen.lost(2);
+        seen.connected(3, None);
+        seen.listed(vec![session("a", Activity::Idle)]);
+        let again = generation(&seen);
+        assert!(again > back);
         let mut other = Seen::new();
         other.listed(vec![session("a", Activity::Idle)]);
-        assert!(generation(&other) > back);
+        assert!(generation(&other) > again);
     }
 
     #[test]
