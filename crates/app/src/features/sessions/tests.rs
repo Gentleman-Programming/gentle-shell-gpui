@@ -938,7 +938,15 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
     let exited = exited_process();
     std::fs::write(feeds.join("abc.json"), snapshot("abc", exited.id())).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &agent, true), None);
+    // Windows lists a process for a moment after it exited.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while delete_blocker(&session, &[], &agent, true).is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an exited process still blocks the delete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     drop(exited);
     assert_eq!(
         delete_blocker(&session, &[], &agent, false),
