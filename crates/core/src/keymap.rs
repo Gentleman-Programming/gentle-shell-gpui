@@ -910,7 +910,23 @@ pub fn edit(
         }
         Edit::Change(keys) => {
             let kept = |d: &DefaultKey| same_keys(&d.keys, keys) && d.context == context;
-            for d in defaults.iter().filter(|d| d.action == action && !kept(d)) {
+            // A global default another action also binds in a context (ctrl-t:
+            // a new tab, and in the composer the thinking blocks) stays as it is:
+            // a global null would take the other action down with it, and GPUI
+            // already prefers the deeper binding there.
+            let shared = |d: &DefaultKey| {
+                d.context.is_none()
+                    && defaults.iter().any(|other| {
+                        other.context.is_some()
+                            && other.action != action
+                            && same_keys(&other.keys, &d.keys)
+                            && !parsed.bindings.iter().any(|entry| takes(entry, other))
+                    })
+            };
+            for d in defaults
+                .iter()
+                .filter(|d| d.action == action && !kept(d) && !shared(d))
+            {
                 unbind(&d.keys, &d.context, &mut add);
             }
             if !defaults.iter().any(|d| d.action == action && kept(d)) {
@@ -1458,6 +1474,78 @@ fn describe_bound<'a>(bound: impl Iterator<Item = &'a DefaultKey>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_rebinding_preserves_contextual_defaults_and_reset() {
+        let defaults = vec![
+            DefaultKey {
+                keys: "ctrl-t".into(),
+                action: "gentle::NewTab".into(),
+                context: None,
+            },
+            DefaultKey {
+                keys: "ctrl-t".into(),
+                action: "session::ToggleThinking".into(),
+                context: Some("GentleSession".into()),
+            },
+        ];
+        let actions = defaults
+            .iter()
+            .map(|d| d.action.clone())
+            .collect::<Vec<_>>();
+        let file = edit(
+            "",
+            "gentle::NewTab",
+            &Edit::Change("ctrl-l".into()),
+            &defaults,
+        )
+        .unwrap();
+        let parsed = parse(&file);
+        let shown = rows(&actions, &defaults, &parsed.bindings);
+        let thinking = shown
+            .iter()
+            .find(|r| r.action == "session::ToggleThinking")
+            .unwrap();
+        assert!(thinking.keys.iter().any(|k| k.keys == "ctrl-t"));
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "gentle::NewTab")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-l"),
+            "the new keys run the action"
+        );
+        assert!(
+            parsed.bindings.iter().all(|b| b.action.is_some()),
+            "a default another action shares in a context is not nulled: {file}"
+        );
+        assert!(parse(&file).errors.is_empty(), "{file}");
+        let reset = edit(&file, "gentle::NewTab", &Edit::Reset, &defaults).unwrap();
+        let shown = rows(&actions, &defaults, &parse(&reset).bindings);
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "gentle::NewTab")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-t")
+        );
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "session::ToggleThinking")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-t")
+        );
+        let deliberate = parse(r#"{"bindings":[{"keys":"ctrl-t","action":null}]}"#);
+        let shown = rows(&actions, &defaults, &deliberate.bindings);
+        assert!(shown.iter().all(|r| r.keys.is_empty()));
+    }
 
     fn b(index: usize, keys: &str, action: Option<&str>, context: Option<&str>) -> Binding {
         Binding {

@@ -966,6 +966,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shortcut_rebinding_keeps_composer_thinking_dispatch(cx: &mut TestAppContext) {
+        use gentle_core::keymap::{self, DefaultKey, Edit};
+
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let mut defaults = cx.update(|_, cx| crate::app::live_keymap(cx).defaults);
+        defaults.retain(|d| d.action != "gentle::NewTab");
+        defaults.push(DefaultKey {
+            keys: "ctrl-t".into(),
+            action: "gentle::NewTab".into(),
+            context: None,
+        });
+        let tabs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let opened = tabs.clone();
+        cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::features::workspace::NewTab, _| {
+                opened.set(opened.get() + 1)
+            });
+        });
+        let bind = |file: &str, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| crate::app::bind_keys_from(keymap::parse(file), cx));
+        };
+        let file = keymap::edit(
+            "",
+            "gentle::NewTab",
+            &Edit::Change("ctrl-l".into()),
+            &defaults,
+        )
+        .unwrap();
+        bind(&file, cx);
+        conversation(&view, cx, vec![thought("plan", "first")]);
+        type_now(&view, cx, "draft", 5);
+        press(cx, "ctrl-t");
+        assert_eq!(view.read_with(cx, |view, _| view.expanded.len()), 1);
+        assert_eq!(tabs.get(), 0, "no tab from the composer");
+        press(cx, "ctrl-l");
+        assert_eq!(tabs.get(), 1, "the new keys open a tab");
+
+        unfocus_composer(&view, cx);
+        press(cx, "ctrl-t");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.expanded.len()),
+            1,
+            "ctrl-t stays with the other field"
+        );
+        assert_eq!(tabs.get(), 1, "and opens no tab from the other field");
+
+        let reset = keymap::edit(&file, "gentle::NewTab", &Edit::Reset, &defaults).unwrap();
+        bind(&reset, cx);
+        type_now(&view, cx, "draft", 5);
+        press(cx, "ctrl-l");
+        assert_eq!(tabs.get(), 1, "reset takes the new keys back");
+        press(cx, "ctrl-t");
+        assert_eq!(view.read_with(cx, |view, _| view.expanded.len()), 0);
+        press(cx, "ctrl-t");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.expanded.len()),
+            1,
+            "reset keeps ctrl-t on thinking"
+        );
+    }
+
+    #[gpui::test]
     fn ctrl_t_expands_then_folds_every_thinking_block(cx: &mut TestAppContext) {
         let dir = folder("thinking");
         let (view, cx) = tab(cx, dir);
