@@ -1159,6 +1159,11 @@ pub(in crate::features::session) mod desktop {
             self.subscription.refresh(&mut self.session)
         }
 
+        /// Ask again for the whole-account subscription usage when idle.
+        pub(in crate::features::session) fn subscription_reask(&mut self) -> subscription::Applied {
+            self.subscription.reask(&mut self.session)
+        }
+
         /// [`Self::subscription_apply_decoded`] for the raw request.
         #[cfg(test)]
         pub(in crate::features::session) fn subscription_apply(
@@ -3238,6 +3243,24 @@ pub(in crate::features::session) mod desktop {
                     return Applied::default();
                 }
                 self.seeded = true;
+                self.get(session)
+            }
+
+            /// Ask again for the whole-account snapshot (a window it holds
+            /// has reset): the seed when there was none yet, then
+            /// `get_subscription_usage`, but only with nothing in flight, so it
+            /// never doubles a pending get/refresh nor jumps another slice's
+            /// request.
+            pub(in crate::features::session) fn reask(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if !self.seeded {
+                    return self.seed(session);
+                }
+                if self.pending || session.pending().is_some() {
+                    return Applied::default();
+                }
                 self.get(session)
             }
 
@@ -6515,6 +6538,53 @@ mod tests {
         let payload: Value = serde_json::from_str(refreshed.sends[0].request.payload()).unwrap();
         assert_eq!(payload["method"], "refresh_subscription_usage");
         assert_eq!(payload["params"], json!({}));
+    }
+
+    #[test]
+    fn subscription_reask_gets_again_only_when_idle() {
+        let (mut subscription, mut session) = subscription_ready(&["rate_limit"]);
+
+        // Never seeded: the ask is the seed.
+        let seeded = subscription.reask(&mut session);
+        assert_eq!(seeded.sends.len(), 1);
+        assert_eq!(
+            seeded.sends[0].request.method(),
+            DesktopMethod::GetSubscriptionUsage
+        );
+        // Its own request in flight: nothing more, and nothing to report.
+        let waiting = subscription.reask(&mut session);
+        assert!(waiting.sends.is_empty() && waiting.report.is_none());
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, json!([]))),
+        );
+
+        // Seeded and idle: another get, unlike a second seed.
+        assert!(subscription.seed(&mut session).sends.is_empty());
+        let again = subscription.reask(&mut session);
+        assert_eq!(again.sends.len(), 1);
+        assert_eq!(
+            again.sends[0].request.method(),
+            DesktopMethod::GetSubscriptionUsage
+        );
+        let id = again.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, json!([]))),
+        );
+
+        // Another slice's request in flight waits too.
+        let _probe = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        let waiting = subscription.reask(&mut session);
+        assert!(waiting.sends.is_empty() && waiting.report.is_none());
+
+        // A Shell without the method settles the ask with a report.
+        let mut legacy = Subscription::new();
+        legacy.set_capabilities(supervision_capabilities(&[], &[]));
+        let refused = legacy.reask(&mut DesktopSession::new());
+        assert!(refused.sends.is_empty());
+        assert_eq!(refused.report, Some(SubscriptionReport::Unsupported));
     }
 
     #[test]

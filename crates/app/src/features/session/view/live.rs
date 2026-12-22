@@ -225,6 +225,12 @@ impl Live {
 pub(in crate::features::session) struct RateLimit {
     pub(in crate::features::session) percent: u32,
     pub(in crate::features::session) text: String,
+    /// When the notice arrived (Unix milliseconds): a structured snapshot
+    /// fetched later may say the window is over.
+    pub(in crate::features::session) received_at: i64,
+    /// When the notice says its window resets (`… — resets at <time>`), if
+    /// it says so: past it, the notice is no longer shown.
+    pub(in crate::features::session) reset_at: Option<i64>,
 }
 
 /// Open or close `key`'s span; returns the change in open spans.
