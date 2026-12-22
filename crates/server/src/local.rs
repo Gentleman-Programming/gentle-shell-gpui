@@ -142,7 +142,14 @@ impl Drop for Listener {
 
 /// Refuse an endpoint still served by another server (locked or pre-lock).
 pub fn ensure_available(paths: &Paths) -> Result<()> {
-    if lock_held(paths) || answers(paths) {
+    ensure_available_within(paths, PROBE_DEADLINE)
+}
+
+fn ensure_available_within(paths: &Paths, budget: Duration) -> Result<()> {
+    // A full Unix accept queue can belong to a live pre-lock server. A connect
+    // timeout is not permission to unlink its socket, and a connect that took
+    // most of the budget still gives hello the full budget, as before.
+    if lock_held(paths) || probe(paths, budget, false).unwrap_or(true) {
         bail!("a server already listens at {}", paths.endpoint.display());
     }
     Ok(())
@@ -244,6 +251,114 @@ pub fn bind_in_progress(paths: &Paths) -> bool {
     file_lock_held(&paths.bind_lock()) || file_lock_held(&paths.state_lock())
 }
 
+#[cfg(unix)]
+fn connect_for_probe(path: &Path, deadline: std::time::Instant) -> std::io::Result<LocalStream> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "socket path contains interior NUL",
+        ));
+    }
+    // SAFETY: `libc::sockaddr_un` is a C POD struct where all-zero is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "socket path is too long",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+    // SAFETY: `socket` creates a new AF_UNIX stream descriptor; checked for `< 0` below.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+    if raw_fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a freshly created, unowned valid file descriptor.
+    let stream = unsafe { LocalStream::from_raw_fd(raw_fd) };
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: reading FD flags on our owned open descriptor.
+        let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+        if fd_flags < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: setting FD_CLOEXEC on our owned open descriptor.
+        if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(Error::last_os_error());
+        }
+    }
+    stream.set_nonblocking(true)?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| Error::from(ErrorKind::TimedOut))
+    };
+    loop {
+        remaining()?;
+        // SAFETY: stream owns raw_fd and addr_len covers the initialized address.
+        let rc = unsafe { libc::connect(raw_fd, (&raw const addr).cast(), addr_len) };
+        if rc == 0 {
+            break;
+        }
+        let err = Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EISCONN) => break,
+            Some(libc::EINTR) => continue,
+            Some(libc::EINPROGRESS | libc::EALREADY) => {
+                let mut poll = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                loop {
+                    // The probe budget is capped at three seconds.
+                    let ms = remaining()?.as_millis().max(1) as i32;
+                    // SAFETY: poll points to one initialized pollfd for this stream.
+                    let ready = unsafe { libc::poll(&raw mut poll, 1, ms) };
+                    if ready > 0 {
+                        if let Some(err) = stream.take_error()? {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                    if ready < 0 {
+                        let err = Error::last_os_error();
+                        if err.kind() != ErrorKind::Interrupted {
+                            return Err(err);
+                        }
+                    }
+                }
+                break;
+            }
+            // Linux returns EAGAIN rather than EINPROGRESS for a full Unix
+            // accept queue. Retry only while the original budget remains.
+            _ if err.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(remaining()?.min(Duration::from_millis(5)));
+            }
+            _ => return Err(err),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'
 /// endpoint. A bare TCP connect is not enough on Windows: after a server
 /// exits leaving `server.port` behind, an unrelated process can reuse that
@@ -255,17 +370,42 @@ pub fn answers(paths: &Paths) -> bool {
 /// Like [`answers`], bounded to `deadline` (capped at [`PROBE_DEADLINE`]).
 /// Returns `false` immediately when `deadline` is zero.
 pub fn answers_within(paths: &Paths, deadline: Duration) -> bool {
-    let budget = deadline.min(PROBE_DEADLINE);
+    probe(paths, deadline.min(PROBE_DEADLINE), true).unwrap_or(false)
+}
+
+/// None means the Unix probe ran out of time before it could send hello.
+/// With `shared`, connecting and hello share one deadline; otherwise each gets
+/// the whole budget.
+fn probe(paths: &Paths, budget: Duration, shared: bool) -> Option<bool> {
     if budget.is_zero() {
-        return false;
+        return Some(false);
     }
+    #[cfg(unix)]
+    let deadline = std::time::Instant::now() + budget;
+    #[cfg(unix)]
+    let stream = match connect_for_probe(&paths.endpoint, deadline) {
+        Ok(stream) => stream,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => return None,
+        Err(_) => return Some(false),
+    };
+    #[cfg(not(unix))]
     let Ok(stream) = connect(paths) else {
-        return false;
+        return Some(false);
     };
     let Ok(connection) = Connection::plain(relay_stream(stream), "local".into()) else {
-        return false;
+        return Some(false);
     };
-    matches!(plain::greet(&connection, budget), Ok(Some(_)))
+    #[cfg(unix)]
+    let budget = if shared {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())?
+    } else {
+        budget
+    };
+    #[cfg(not(unix))]
+    let _ = shared;
+    Some(matches!(plain::greet(&connection, budget), Ok(Some(_))))
 }
 
 /// The relay's stream over a local connection.
@@ -361,6 +501,137 @@ fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    fn probe_paths() -> Paths {
+        use std::os::unix::net::SocketAddr;
+
+        let name = format!("gss-probe-{}", &token().unwrap()[..16]);
+        let mut dir = std::env::temp_dir().join(&name);
+        if SocketAddr::from_pathname(Paths::in_dir(&dir).endpoint).is_err() {
+            dir = Path::new("/tmp").join(name);
+        }
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        paths
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_probe_still_accepts_a_valid_hello() {
+        use std::io::{BufRead as _, BufReader};
+        let paths = probe_paths();
+        let listener = std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap();
+        assert!(!answers_within(&paths, Duration::ZERO));
+        std::thread::scope(|scope| {
+            let probe = scope.spawn(|| answers(&paths));
+            listener.set_nonblocking(true).unwrap();
+            let until = std::time::Instant::now() + PROBE_DEADLINE;
+            let mut client = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::yield_now()
+                    }
+                    Err(err) => panic!("expected a probe connection: {err}"),
+                }
+            };
+            client.set_nonblocking(false).unwrap();
+            client.set_read_timeout(Some(PROBE_DEADLINE)).unwrap();
+            let line = BufReader::new(&client).lines().next().unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+                "hello"
+            );
+            writeln!(client, "{}", plain::hello()).unwrap();
+            assert!(probe.join().unwrap());
+        });
+        drop(listener);
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_unix_socket_is_replaced_and_a_missing_endpoint_answers_fast() {
+        let paths = probe_paths();
+        let started = std::time::Instant::now();
+        assert!(!answers(&paths), "missing endpoint");
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        drop(std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap());
+        assert!(paths.endpoint.exists());
+        let started = std::time::Instant::now();
+        assert!(!answers(&paths), "a refused socket file is not a server");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(ensure_available(&paths).is_ok(), "a stale socket is free");
+        drop(Listener::bind(&paths).expect("bind replaces a stale socket"));
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_hello_after_a_delayed_connect_keeps_a_legacy_socket() {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::fd::AsRawFd as _;
+
+        let paths = probe_paths();
+        let listener = std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap();
+        // SAFETY: the listener owns a live socket for the duration of listen.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let queued = connect(&paths).unwrap();
+        let server = std::thread::spawn(move || {
+            // Free the queue late, then answer after the shared budget is gone.
+            std::thread::sleep(Duration::from_millis(300));
+            drop(listener.accept().unwrap().0);
+            let (mut client, _) = listener.accept().unwrap();
+            BufReader::new(&client).lines().next().unwrap().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = writeln!(client, "{}", plain::hello());
+        });
+        let result = ensure_available_within(&paths, Duration::from_millis(400));
+        drop(queued);
+        server.join().unwrap();
+        assert!(result.is_err(), "a late hello must keep the legacy socket");
+        assert!(paths.endpoint.exists());
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn answers_within_bounds_connect_when_the_unix_backlog_is_full() {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::mpsc;
+
+        let paths = probe_paths();
+        let dir = paths.dir.clone();
+        let listener = std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap();
+        // Linux allows one pending connection with backlog zero.
+        // SAFETY: the listener owns a live socket for the duration of listen.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let queued = connect(&paths).unwrap();
+
+        // Always close the listener before joining, even if connect blocked.
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(answers_within(&paths, Duration::from_millis(80)));
+            let _ = tx.send(ensure_available(&paths).is_ok());
+        });
+        let result = rx.recv_timeout(Duration::from_millis(750));
+        let available = rx.recv_timeout(PROBE_DEADLINE + Duration::from_secs(1));
+        drop(listener);
+        drop(queued);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, Ok(false), "probe blocked on a full accept queue");
+        assert_eq!(
+            available,
+            Ok(false),
+            "a saturated legacy socket is not stale"
+        );
+    }
 
     #[test]
     fn only_the_right_token_opens_the_door() {
