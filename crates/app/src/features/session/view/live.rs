@@ -27,7 +27,7 @@ pub(in crate::features::session) struct Live {
     /// by transcript index. Only these collapse; see [`ConfirmedSkill`].
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
     /// Keyboard highlight of the front dialog, by dialog id.
-    pub(super) dialog_cursor: Option<(String, usize)>,
+    pub(in crate::features::session) dialog_cursor: Option<(String, usize)>,
     pub(in crate::features::session) model_picker: bool,
     pub(in crate::features::session) history_picker: bool,
     pub(in crate::features::session) history_cursor: usize,

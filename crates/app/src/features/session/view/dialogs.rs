@@ -56,6 +56,26 @@ impl SessionView {
             return;
         }
         let key = event.keystroke.key.as_str();
+        if self.extension.active_review().is_some() {
+            let action = match key {
+                "enter" if !m.shift => Some(0),
+                "left" if !m.shift => Some(1),
+                "tab" if m.shift => Some(1),
+                _ => None,
+            };
+            match action {
+                Some(0) => {
+                    cx.stop_propagation();
+                    self.send_review(window, cx);
+                }
+                Some(1) => {
+                    cx.stop_propagation();
+                    self.change_last_answer(window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
         let cursor = self.dialog_cursor();
         let Some(dialog) = self.extension.dialogs.front() else {
             return;
@@ -97,6 +117,9 @@ impl SessionView {
     }
 
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(review) = self.extension.active_review() {
+            return Some(self.render_questionnaire_review(review, cx));
+        }
         let dialog = self.extension.dialogs.front()?;
         let cursor = self.dialog_cursor();
         let request = language::text(cx, "session.dialogs.extension_request");
@@ -180,7 +203,7 @@ impl SessionView {
                         Some(KeyAction::Answer(UiAnswer::Cancelled)),
                     ),
                 ];
-                let multi = options.iter().any(|o| checkbox_option(o).is_some());
+                let multi = options.iter().any(|o| questionnaire::checkbox(o).is_some());
                 let mut rows = v_flex().w_full().gap_0p5();
                 let mut actions = h_flex().gap_2().justify_end();
                 let mut primary_used = false;
@@ -190,7 +213,7 @@ impl SessionView {
                         this.answer_dialog(UiAnswer::Value(value.clone()), window, cx)
                     });
                     let selected = i == cursor;
-                    let checkbox = checkbox_option(option);
+                    let checkbox = questionnaire::checkbox(option);
                     if multi && checkbox.is_none() {
                         // `Done` and friends of a multi-select are actions, not rows.
                         let primary = !primary_used;
@@ -534,19 +557,6 @@ pub(super) fn checkbox_box(checked: bool) -> Div {
         })
 }
 
-/// `ask_user_question` multi-select rows: `[x] label` / `[ ] label`.
-fn checkbox_option(option: &str) -> Option<(bool, &str)> {
-    [
-        ("[x] ", true),
-        ("[X] ", true),
-        ("[ ] ", false),
-        ("☑ ", true),
-        ("☐ ", false),
-    ]
-    .into_iter()
-    .find_map(|(prefix, checked)| option.strip_prefix(prefix).map(|rest| (checked, rest)))
-}
-
 /// `Persona (current: gentleman)` → (`Persona`, `gentleman`).
 fn split_current(title: &str) -> (&str, Option<&str>) {
     if let Some(start) = title.rfind("(current: ")
@@ -562,7 +572,7 @@ fn split_current(title: &str) -> (&str, Option<&str>) {
 }
 
 fn option_matches(option: &str, current: &str) -> bool {
-    let option = checkbox_option(option)
+    let option = questionnaire::checkbox(option)
         .map_or(option, |(_, rest)| rest)
         .trim();
     option.eq_ignore_ascii_case(current)
@@ -623,7 +633,7 @@ fn review_labels(
 
 #[cfg(test)]
 mod tests {
-    use super::{checkbox_option, language, option_matches, review_labels, split_current};
+    use super::{language, option_matches, review_labels, split_current};
     use gpui_kit::TestAppContext;
 
     #[gpui::test]
@@ -683,12 +693,5 @@ mod tests {
         assert!(option_matches("gentleman", "gentleman"));
         assert!(option_matches("Gentleman — formal", "gentleman"));
         assert!(!option_matches("gentlemanly", "gentleman"));
-    }
-
-    #[test]
-    fn multi_select_options_are_checkboxes() {
-        assert_eq!(checkbox_option("[x] Rust"), Some((true, "Rust")));
-        assert_eq!(checkbox_option("[ ] Go"), Some((false, "Go")));
-        assert_eq!(checkbox_option("Done"), None);
     }
 }

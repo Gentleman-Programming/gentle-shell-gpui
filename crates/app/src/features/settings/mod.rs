@@ -39,6 +39,7 @@ mod notifications;
 mod packages;
 mod pages;
 mod previews;
+mod questionnaire_review;
 mod reading_desk;
 mod remote;
 mod runs_on;

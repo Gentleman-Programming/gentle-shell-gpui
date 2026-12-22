@@ -480,6 +480,8 @@ impl SessionView {
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
+        self.extension.review = None;
+        self.extension.answers = Default::default();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;

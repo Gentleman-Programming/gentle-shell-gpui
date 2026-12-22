@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::view;
 use crate::features::git::Observation;
+use gentle_core::questionnaire;
 use gentle_core::tools::TodoTask;
 
 /// Thinking levels a reasoning model has before the backend lists its own
@@ -371,15 +372,38 @@ pub(super) struct Dialog {
     pub(super) method: UiMethod,
 }
 
+/// A questionnaire's last answer held back so its summary can be reviewed
+/// before it reaches the agent.
+pub(super) struct Review {
+    pub(super) dialog_id: String,
+    pub(super) answer: UiAnswer,
+    pub(super) rows: Vec<questionnaire::Row>,
+    pub(super) offer_opt_out: bool,
+    pub(super) opted_out: bool,
+}
+
 /// What extensions put on screen through UI requests.
 #[derive(Default)]
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
+    /// The answers read from a questionnaire's dialogs so far.
+    pub(super) answers: questionnaire::Answers,
+    /// The review card shown in place of its held dialog while it is the front.
+    pub(super) review: Option<Review>,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
     pub(super) rate_limits: BTreeMap<String, view::RateLimit>,
+}
+
+impl ExtensionUi {
+    /// The active review, only while its held dialog is still the front one.
+    pub(super) fn active_review(&self) -> Option<&Review> {
+        let review = self.review.as_ref()?;
+        let front = self.dialogs.front()?;
+        (front.id == review.dialog_id).then_some(review)
+    }
 }
 
 /// What the agent is doing besides the conversation: its phase, queued

@@ -153,6 +153,7 @@ pub fn run(
         crate::shared::language::init(cx);
         crate::features::session::todo_style::init(cx);
         crate::features::session::thinking_view::init(cx);
+        crate::features::session::questionnaire_review::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
         crate::features::backend::init(cx);

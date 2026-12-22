@@ -281,6 +281,12 @@ Under the slider, **Thinking in the chat** shows or hides the model's thinking i
 
 ---
 
+### Agent questions — Review answers before sending
+
+With a Gentle Shell whose session feed reports the pending `ask_user_question` questionnaire, its Select, multi-select and input dialogs show "Question N of M" and the headers as steps. For two or more questions, **Configuration → Appearance → Workspace → Review answers before sending** (the default; saved as `reviewQuestionnaires` in the app's `settings.json`) holds the last answer and shows **Review your answers**: every question with its answer, **Send** (Enter), **Change last answer** (← or Shift+Tab) and **Cancel** (Esc). A single question, or the switch off, sends the answer at once. The first time the card appears it also offers **Don't show this review again** (`questionnaireReviewOptOutSeen`, written once), which turns the preference off. Changing the switch never changes a review already on screen: it applies to the next last answer. If the held dialog changes or the agent stops, the review closes and the app behaves as before.
+
+---
+
 ### Attachments — Files, images and long pastes
 
 Attach files and images with 📎, by pasting (screenshots or copied files), by dragging them from the sidebar's file tree, or by dropping them anywhere on the agent tab: while a file is dragged over it, the tab veils itself (inbox icon and "Drop files here"). Images go to the agent with the prompt: PNG, JPEG, GIF and WebP as they are; BMP and TIFF (what Windows' Snipping Tool and Print Screen copy) are converted to PNG. Any other file goes by path, and the agent reads it with its own tools. Folders are refused.

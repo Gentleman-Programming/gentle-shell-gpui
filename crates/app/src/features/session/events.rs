@@ -10,13 +10,15 @@ use pi_rpc::desktop_rpc::{DesktopMethod, DesktopRecord, DesktopRpcError, decode_
 use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::Value;
 
+use super::questionnaire_review;
 use super::state::desktop;
-use super::state::{BackendStatus, Dialog, TurnActivity};
+use super::state::{BackendStatus, Dialog, Review, TurnActivity};
 use super::{SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
 use crate::features::git;
 use crate::shared::language;
+use gentle_core::questionnaire;
 use gentle_core::tools;
 use gentle_core::transcript::{self, NoticeLevel};
 use gentle_core::web;
@@ -88,6 +90,8 @@ impl SessionView {
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
+                self.extension.review = None;
+                self.extension.answers = questionnaire::Answers::default();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
@@ -167,6 +171,7 @@ impl SessionView {
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
                     self.extension.dialogs.remove(index);
                     if index == 0 {
+                        self.extension.review = None;
                         self.prepare_dialog(window, cx);
                     }
                 }
@@ -281,7 +286,11 @@ impl SessionView {
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         let open = this.extension.dialogs.len();
+                        let was_front = this.extension.dialogs.front().is_some_and(|d| d.id == id);
                         this.extension.dialogs.retain(|d| d.id != id);
+                        if was_front {
+                            this.extension.review = None;
+                        }
                         // Unanswered: Pi resolved it, and the devices hear so.
                         if this.extension.dialogs.len() < open
                             && let Some(link) = this.link()
@@ -740,9 +749,16 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if index == 0 && self.hold_last_answer(&answer, window, cx) {
+            cx.notify();
+            return;
+        }
         let Some(dialog) = self.extension.dialogs.remove(index) else {
             return;
         };
+        if index == 0 {
+            self.extension.review = None;
+        }
         if let Some(link) = self.link()
             && let Err(error) = link.respond_ui(&dialog.id, answer)
         {
@@ -753,6 +769,154 @@ impl SessionView {
             self.prepare_dialog(window, cx);
         }
         self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Record a questionnaire answer read from its dialog. When it commits
+    /// the last question and the review preference is on, hold it for review
+    /// instead of answering the dialog.
+    fn hold_last_answer(
+        &mut self,
+        answer: &UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let UiAnswer::Value(value) = answer else {
+            return false;
+        };
+        let Some(dialog) = self.extension.dialogs.front() else {
+            return false;
+        };
+        let (dialog_id, title, options) = match &dialog.method {
+            UiMethod::Select { title, options } => {
+                (dialog.id.clone(), title.clone(), Some(options.clone()))
+            }
+            UiMethod::Input { title, .. } => (dialog.id.clone(), title.clone(), None),
+            _ => return false,
+        };
+        let Some((key, questions)) = self
+            .desktop
+            .sections()
+            .questionnaire()
+            .map(|questionnaire| {
+                let key = format!(
+                    "{}:{}",
+                    questionnaire.tool_call_id.as_deref().unwrap_or_default(),
+                    questionnaire.opened_at
+                );
+                let questions: Vec<(Option<String>, String)> = questionnaire
+                    .questions
+                    .iter()
+                    .map(|question| (question.header.clone(), question.question.clone()))
+                    .collect();
+                (key, questions)
+            })
+        else {
+            return false;
+        };
+        let Some(step) = questionnaire::step(
+            &title,
+            questions
+                .iter()
+                .map(|(header, question)| (header.as_deref(), question.as_str())),
+        ) else {
+            return false;
+        };
+        self.extension.answers.follow(&key, questions.len());
+        let committed = match options {
+            Some(options) => self.extension.answers.select(step, &options, value),
+            None => self.extension.answers.input(step, value),
+        };
+        if committed.is_none() {
+            return false;
+        }
+        let last = step.index + 1 == step.total;
+        if !last || !questionnaire_review::enabled(cx) {
+            return false;
+        }
+        let Some(rows) = self.extension.answers.summary(
+            questions
+                .iter()
+                .map(|(header, question)| (header.as_deref(), question.as_str())),
+        ) else {
+            return false;
+        };
+        let offer_opt_out = !questionnaire_review::opt_out_seen(cx);
+        if offer_opt_out {
+            questionnaire_review::mark_opt_out_seen(cx);
+        }
+        self.extension.review = Some(Review {
+            dialog_id,
+            answer: answer.clone(),
+            rows,
+            offer_opt_out,
+            opted_out: false,
+        });
+        let target = self.keyboard_target(cx);
+        window.focus(&target, cx);
+        true
+    }
+
+    /// Send the held last answer of the active review and close it.
+    pub(crate) fn send_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = self.extension.review.take() else {
+            return;
+        };
+        let Some(front) = self.extension.dialogs.front() else {
+            cx.notify();
+            return;
+        };
+        if front.id != review.dialog_id || !dialog_accepts(&front.method, &review.answer) {
+            cx.notify();
+            return;
+        }
+        let Some(dialog) = self.extension.dialogs.pop_front() else {
+            return;
+        };
+        if let Some(link) = self.link()
+            && let Err(error) = link.respond_ui(&dialog.id, review.answer)
+        {
+            self.transcript
+                .notice(NoticeLevel::Error, format!("{error:#}"));
+        }
+        self.prepare_dialog(window, cx);
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Close the active review and show the held last question again.
+    pub(crate) fn change_last_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension.review.take().is_none() {
+            return;
+        }
+        if let Some(dialog) = self.extension.dialogs.front()
+            && self
+                .live
+                .dialog_cursor
+                .as_ref()
+                .is_some_and(|(id, _)| id == &dialog.id)
+        {
+            self.live.dialog_cursor = None;
+        }
+        self.prepare_dialog(window, cx);
+        let target = self.keyboard_target(cx);
+        window.focus(&target, cx);
+        cx.notify();
+    }
+
+    /// Turn the review preference off from the active review's one-time link.
+    pub(crate) fn opt_out_review(&mut self, cx: &mut Context<Self>) {
+        let active = self
+            .extension
+            .active_review()
+            .is_some_and(|review| review.offer_opt_out && !review.opted_out);
+        if !active {
+            return;
+        }
+        if let Some(review) = self.extension.review.as_mut() {
+            review.opted_out = true;
+        }
+        questionnaire_review::set_enabled(false, cx);
         cx.notify();
     }
 
@@ -1077,6 +1241,18 @@ pub(in crate::features::session) enum DesktopRoute {
     Channel,
 }
 
+/// Whether the live dialog still offers `answer` (S6: never send a value it
+/// no longer offers).
+fn dialog_accepts(method: &UiMethod, answer: &UiAnswer) -> bool {
+    match (method, answer) {
+        (UiMethod::Select { options, .. }, UiAnswer::Value(value)) => {
+            options.iter().any(|option| option == value)
+        }
+        (UiMethod::Input { .. }, UiAnswer::Value(_)) => true,
+        _ => false,
+    }
+}
+
 /// Where a `notify` message's URL goes.
 #[derive(Debug, PartialEq, Eq)]
 enum NotifyTarget {
@@ -1346,12 +1522,13 @@ mod tests {
     use std::time::Duration;
 
     use pi_rpc::desktop_rpc::{DesktopMethod, SCHEMA, WIDGET_KEY, decode_widget};
-    use pi_rpc::{UiMethod, UiRequest};
+    use pi_rpc::{UiAnswer, UiMethod, UiRequest};
     use serde_json::{Value, json};
 
     use super::{
-        DesktopRoute, GIT_REFRESH_INTERVAL, NotifyTarget, design_canvas, git_refresh_wait,
-        notice_level, notify_target, route_desktop_widget, tool_design_canvas, tool_output,
+        DesktopRoute, GIT_REFRESH_INTERVAL, NotifyTarget, design_canvas, dialog_accepts,
+        git_refresh_wait, notice_level, notify_target, route_desktop_widget, tool_design_canvas,
+        tool_output,
     };
     use crate::features::browser::CanvasNotice;
     use crate::features::session::state::TurnActivity;
@@ -1372,6 +1549,26 @@ mod tests {
         // Request 3 finishes after 4 has been displayed.
         assert!(!git.accept_completion(3));
         assert!(git.accept_completion(5));
+    }
+
+    #[test]
+    fn a_held_answer_is_only_sent_when_the_dialog_still_offers_it() {
+        let select = UiMethod::Select {
+            title: "Pick".into(),
+            options: vec!["A".into(), "B".into()],
+        };
+        assert!(dialog_accepts(&select, &UiAnswer::Value("A".into())));
+        assert!(!dialog_accepts(&select, &UiAnswer::Value("C".into())));
+        let input = UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        };
+        assert!(dialog_accepts(&input, &UiAnswer::Value("typed".into())));
+        let confirm = UiMethod::Confirm {
+            title: "Go?".into(),
+            message: String::new(),
+        };
+        assert!(!dialog_accepts(&confirm, &UiAnswer::Value("A".into())));
     }
 
     #[test]

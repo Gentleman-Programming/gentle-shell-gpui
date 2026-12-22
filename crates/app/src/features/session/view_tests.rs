@@ -6821,6 +6821,577 @@ fn show_select(
     cx.run_until_parked();
 }
 
+const REVIEW_QUESTIONS: [(&str, &str); 2] =
+    [("Language", "Which language?"), ("Tools", "Which tools?")];
+
+fn questionnaire_pending(questions: &[(&str, &str)], tool: &str, opened: &str) -> Value {
+    let items: Vec<Value> = questions
+        .iter()
+        .map(|(header, question)| {
+            json!({
+                "question": question,
+                "header": header,
+                "options": [{"label": "A", "description": null}],
+                "multi": false,
+                "custom": true,
+            })
+        })
+        .collect();
+    let first = questions.first().copied().unwrap_or(("", ""));
+    json!({
+        "kind": "questionnaire",
+        "tool": "ask_user_question",
+        "toolCallId": tool,
+        "question": first.1,
+        "header": first.0,
+        "options": [],
+        "multi": false,
+        "custom": false,
+        "questions": items,
+        "promptKind": null,
+        "terminalOnly": false,
+        "openedAt": opened,
+    })
+}
+
+/// The session feed's `pendingQuestion` section, driven as Gentle Shell sends it.
+struct Feed {
+    sequence: u64,
+    started: bool,
+}
+
+impl Feed {
+    fn new() -> Self {
+        Self {
+            sequence: 0,
+            started: false,
+        }
+    }
+
+    fn pending(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext, pending: Value) {
+        view.update(cx, |view, cx| {
+            if !self.started {
+                self.started = true;
+                let probe = view.desktop.ready(true).sends.remove(0);
+                let snapshot = view
+                    .desktop
+                    .ui(&response(
+                        probe.request.request_id(),
+                        json!({
+                            "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                            "methods": ["capabilities", "get_snapshot"], "events": ["session_snapshot"],
+                        }),
+                    ))
+                    .sends
+                    .remove(0);
+                self.sequence = 1;
+                view.desktop.ui(&response(
+                    snapshot.request.request_id(),
+                    json!({
+                        "schema": SCHEMA,
+                        "sequence": self.sequence,
+                        "state": {"session": {"pendingQuestion": pending}},
+                    }),
+                ));
+            } else {
+                self.sequence += 1;
+                view.desktop.ui(&widget(json!({
+                    "schema": SCHEMA,
+                    "kind": "event",
+                    "seq": self.sequence,
+                    "event": "session_snapshot",
+                    "data": {"sections": {"pendingQuestion": pending}},
+                })));
+            }
+            view.sync_sections(cx);
+        });
+        cx.run_until_parked();
+    }
+}
+
+fn ask_question(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: &str,
+    header: &str,
+    question: &str,
+    options: &[&str],
+) {
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: id.into(),
+                timeout: None,
+                method: UiMethod::Select {
+                    title: format!("{header}: {question}"),
+                    options: options.iter().map(|s| (*s).into()).collect(),
+                },
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+fn focus_front_dialog(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        let target = view.keyboard_target(cx);
+        window.focus(&target, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn answer_first_question(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    ask_question(
+        view,
+        cx,
+        "q1",
+        "Language",
+        "Which language?",
+        &["Rust", "Go", "Type something."],
+    );
+    focus_front_dialog(view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+}
+
+fn answer_last_question_holding(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    ask_question(
+        view,
+        cx,
+        "q2",
+        "Tools",
+        "Which tools?",
+        &["Git", "Make", "Type something."],
+    );
+    focus_front_dialog(view, cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(drawn(cx, "questionnaire-review"));
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+}
+
+#[gpui::test]
+fn the_last_question_opens_the_review_instead_of_sending(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    assert!(
+        !drawn(cx, "dialog-option-0"),
+        "the review replaces the held dialog"
+    );
+}
+
+#[gpui::test]
+fn enter_sends_the_held_answer(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "questionnaire-review"));
+}
+
+#[gpui::test]
+fn change_last_answer_shows_the_question_again(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert!(!drawn(cx, "questionnaire-review"));
+    assert!(
+        drawn(cx, "dialog-option-0"),
+        "the last question shows again"
+    );
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+    // Answering it again returns to the review; Shift+Tab changes it too.
+    focus_front_dialog(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(drawn(cx, "questionnaire-review"));
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert!(!drawn(cx, "questionnaire-review"));
+    assert!(drawn(cx, "dialog-option-0"));
+    click(cx, "dialog-option-0");
+    assert!(drawn(cx, "questionnaire-review"));
+    click(cx, "review-send");
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+}
+
+#[gpui::test]
+fn escape_cancels_the_held_questionnaire(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "escape",
+            super::Abort,
+            Some(super::CONTEXT),
+        )]);
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "questionnaire-review"));
+}
+
+#[gpui::test]
+fn cancel_button_cancels_the_held_questionnaire(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    click(cx, "dialog-cancel");
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "questionnaire-review"));
+}
+
+#[gpui::test]
+fn preference_off_sends_the_last_answer_at_once(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(false, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    ask_question(
+        &view,
+        cx,
+        "q2",
+        "Tools",
+        "Which tools?",
+        &["Git", "Make", "Type something."],
+    );
+    focus_front_dialog(&view, cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "questionnaire-review"));
+}
+
+#[gpui::test]
+fn a_single_question_sends_at_once(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(
+            &[("Language", "Which language?")],
+            "call-1",
+            "2026-01-01T00:00:00Z",
+        ),
+    );
+    ask_question(
+        &view,
+        cx,
+        "q1",
+        "Language",
+        "Which language?",
+        &["Rust", "Go", "Type something."],
+    );
+    focus_front_dialog(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "questionnaire-review"));
+}
+
+#[gpui::test]
+fn the_opt_out_shows_once_and_turns_the_preference_off(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(false, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    assert!(drawn(cx, "review-opt-out"));
+    click(cx, "review-opt-out");
+    assert!(!drawn(cx, "review-opt-out"));
+    assert!(drawn(cx, "review-turned-off"));
+    cx.update(|_, cx| assert!(!super::questionnaire_review::enabled(cx)));
+    assert!(
+        view.read_with(cx, |view, _| view.needs_you()),
+        "the held answer still waits"
+    );
+    click(cx, "review-send");
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+
+    cx.update(|_, cx| super::questionnaire_review::set_test_enabled(true, cx));
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-2", "2026-01-01T00:00:02Z"),
+    );
+    ask_question(
+        &view,
+        cx,
+        "q3",
+        "Language",
+        "Which language?",
+        &["Rust", "Go", "Type something."],
+    );
+    focus_front_dialog(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    ask_question(
+        &view,
+        cx,
+        "q4",
+        "Tools",
+        "Which tools?",
+        &["Git", "Make", "Type something."],
+    );
+    focus_front_dialog(&view, cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(drawn(cx, "questionnaire-review"));
+    assert!(!drawn(cx, "review-opt-out"), "offered only the first time");
+    assert!(!drawn(cx, "review-turned-off"));
+}
+
+#[gpui::test]
+fn the_review_card_is_named_for_screen_readers(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(false, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    assert!(drawn(cx, "review-opt-out"));
+    cx.simulate_accessibility_activation();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    let tree: Value = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .expect("an accessibility tree");
+    let (send, change, cancel, opt_out, cancel_hint, title) = cx.update(|_, cx| {
+        let text = |key| crate::shared::language::text(cx, key);
+        (
+            text("session.dialogs.review_send"),
+            text("session.dialogs.review_change"),
+            text("session.dialogs.cancel"),
+            text("session.dialogs.review_opt_out"),
+            text("session.dialogs.hint_cancel"),
+            text("session.dialogs.review_title"),
+        )
+    });
+    let nodes = tree["nodes"].as_object().expect("nodes");
+    let buttons: Vec<&Value> = nodes
+        .values()
+        .filter(|node| node["aria"]["role"] == "Button")
+        .collect();
+    let named = |label: &str| {
+        buttons.iter().any(|node| {
+            node["aria"]["label"] == label
+                && node["aria"]["on_action"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|action| action == "Click"))
+        })
+    };
+    for (label, what) in [
+        (send.as_str(), "Send"),
+        (change.as_str(), "Change last answer"),
+        (cancel.as_str(), "Cancel"),
+        (opt_out.as_str(), "opt-out"),
+        (cancel_hint.as_str(), "cancel key cap"),
+    ] {
+        assert!(named(label), "no clickable button named {what}: {tree}");
+    }
+    for (label, what) in [
+        (send.as_str(), "Send"),
+        (change.as_str(), "Change last answer"),
+    ] {
+        let count = buttons
+            .iter()
+            .filter(|node| node["aria"]["label"] == label)
+            .count();
+        assert!(count >= 2, "{what} button and key cap both named: {tree}");
+    }
+    assert!(
+        tree["nodes"]
+            .as_object()
+            .expect("nodes")
+            .values()
+            .any(|node| node["aria"]["role"] == "Group" && node["aria"]["label"] == title),
+        "the review rows are a named group: {tree}"
+    );
+}
+
+#[gpui::test]
+fn a_held_review_closes_when_its_dialog_is_resolved(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    answer_last_question_holding(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": pi_rpc::remote::RESOLVED,
+                "id": "q2",
+            }))],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "questionnaire-review"));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn the_held_answer_reaches_the_backend_only_when_sent(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::questionnaire_review::set_test_enabled(true, cx);
+        super::questionnaire_review::set_test_opt_out_seen(true, cx);
+    });
+    let backend = Backend::start(&view, cx);
+    let mut feed = Feed::new();
+    feed.pending(
+        &view,
+        cx,
+        questionnaire_pending(&REVIEW_QUESTIONS, "call-1", "2026-01-01T00:00:00Z"),
+    );
+    answer_first_question(&view, cx);
+    backend.settle(&view, cx, |read| {
+        read.iter()
+            .filter(|kind| *kind == "extension_ui_response")
+            .count()
+            >= 1
+    });
+    let replies = || -> Vec<Value> {
+        std::fs::read_to_string(&backend.log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|record| record["type"] == "extension_ui_response")
+            .collect()
+    };
+    assert_eq!(
+        replies(),
+        vec![json!({"type":"extension_ui_response","id":"q1","value":"Rust"})]
+    );
+
+    answer_last_question_holding(&view, cx);
+    let before_send = backend.settle(&view, cx, |_| true);
+    assert_eq!(
+        before_send
+            .iter()
+            .filter(|kind| *kind == "extension_ui_response")
+            .count(),
+        1,
+        "the last answer is held, not sent"
+    );
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    backend.settle(&view, cx, |read| {
+        read.iter()
+            .filter(|kind| *kind == "extension_ui_response")
+            .count()
+            >= 2
+    });
+    assert_eq!(
+        replies(),
+        vec![
+            json!({"type":"extension_ui_response","id":"q1","value":"Rust"}),
+            json!({"type":"extension_ui_response","id":"q2","value":"Make"}),
+        ]
+    );
+    backend.stop(&view, cx);
+}
+
 #[gpui::test]
 fn extension_select_short_fits_without_scrolling(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
