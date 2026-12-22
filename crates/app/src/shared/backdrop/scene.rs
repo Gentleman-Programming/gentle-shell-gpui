@@ -797,12 +797,12 @@ mod tests {
         }
     }
 
-    // A chance match must not slow the rain to Fluid's keyframe rate:
+    // A chance match must not slow the rain to Smooth's keyframe rate:
     // the next drops or cells won't necessarily be the same ones.
     fn check_rain_cadence(name: &str) {
         let code = super::super::builtin_scene(name).unwrap();
         let engine = Engine::new(code, COLORS, 22.).unwrap();
-        let motion = super::super::Motion::Fluid;
+        let motion = super::super::Motion::Smooth;
         let normal = motion.tween(true, None).unwrap();
         assert_eq!(motion.tween(false, Some(code)), Some(normal));
         let policy = motion.tween(true, Some(code));
@@ -1425,7 +1425,7 @@ mod tests {
 
     #[test]
     fn focusing_rain_before_the_gap_ends_hands_the_frame_back_to_the_window_once() {
-        let motion = super::super::Motion::Fluid;
+        let motion = super::super::Motion::Smooth;
         let rain = super::super::builtin_scene("context-rain").unwrap();
         let tween = |active| motion.tween(active, Some(rain)).map(|(_, pace)| pace);
         // A matching pair starts the inactive window's tween clock. The
