@@ -51,27 +51,25 @@ pub fn set_choice(choice: RemoteTabClose, cx: &mut App) {
 
 impl Workspace {
     /// Before closing tab `index`: ask how to close an agent that its
-    /// machine wouldn't close on its own, or apply the remembered answer.
-    /// True when a question was opened and the close waits for it.
+    /// machine wouldn't close on its own, or take the remembered answer.
+    /// `None` when a question was opened and the close waits for it; else
+    /// the answer to close with (`Ask` when no agent needs one).
     pub(super) fn ask_remote_close(
         &mut self,
         space: usize,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<RemoteTabClose> {
         let Some((id, title, machine)) = self.remote_close_question(space, index, cx) else {
-            return false;
+            return Some(RemoteTabClose::Ask);
         };
         match choice(cx) {
             RemoteTabClose::Ask => {
                 self.ask_remote_close_question(space, id, title, machine, window, cx);
-                true
+                None
             }
-            answer => {
-                self.settle_remote_close(space, index, answer, cx);
-                false
-            }
+            answer => Some(answer),
         }
     }
 
@@ -99,8 +97,9 @@ impl Workspace {
     }
 
     /// Apply `answer` to every agent of the tab that needs one: leave it
-    /// running there, or end it there.
-    fn settle_remote_close(
+    /// running there, or end it there. Only for a close that goes ahead:
+    /// the agent keeps what is set here.
+    pub(super) fn settle_remote_close(
         &mut self,
         space: usize,
         index: usize,
@@ -126,8 +125,8 @@ impl Workspace {
         }
     }
 
-    /// The person answered the question: remember it when asked, apply it,
-    /// and go on closing the tab.
+    /// The person answered the question: remember it when asked, and go on
+    /// closing the tab with it.
     pub(super) fn answer_remote_tab_close(
         &mut self,
         space: usize,
@@ -147,11 +146,7 @@ impl Workspace {
         else {
             return;
         };
-        self.settle_remote_close(space, index, answer, cx);
-        let leaves = self.spaces[space].tabs[index].leaves();
-        let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        self.close_tab_after_checks(space, index, answer, window, cx);
     }
 
     /// "Close “<tab>”?" over the workspace: leave the agent running on its
