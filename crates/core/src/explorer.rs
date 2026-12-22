@@ -13,6 +13,43 @@ pub struct Entry {
     pub is_dir: bool,
 }
 
+/// One literal child name, never a path. Windows also rejects device names
+/// and aliases that Win32 normalizes or interprets as alternate streams.
+pub fn valid_folder_name(name: &str, windows: bool) -> bool {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.chars().any(|c| matches!(c, '/' | '\\' | '\0'))
+    {
+        return false;
+    }
+    if windows {
+        if name.ends_with(['.', ' ']) || name.chars().any(|c| c < ' ' || ":*?\"<>|".contains(c)) {
+            return false;
+        }
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(*prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        }) {
+            return false;
+        }
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
 /// The entries to show for `filter`: folders first, then files, each by name
 /// (case-insensitive) while nothing is typed, or by fuzzy score otherwise.
 /// Dotfiles stay hidden unless the filter itself starts with a dot.
@@ -229,6 +266,22 @@ mod tests {
                 crumb("me", "/home/me")
             ]
         );
+    }
+
+    #[test]
+    fn folder_names_are_single_children_with_windows_aliases_rejected() {
+        for name in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(!super::valid_folder_name(name, false), "{name:?}");
+            assert!(!super::valid_folder_name(name, true), "{name:?}");
+        }
+        for name in ["CON", "LPT1.txt", "bad:name", "trailing.", "trailing "] {
+            assert!(!super::valid_folder_name(name, true), "{name:?}");
+            assert!(super::valid_folder_name(name, false), "{name:?}");
+        }
+        for name in ["created", "taken-new", "My folder", "carpeta-ñ"] {
+            assert!(super::valid_folder_name(name, false), "{name:?}");
+            assert!(super::valid_folder_name(name, true), "{name:?}");
+        }
     }
 
     fn entry(name: &str, is_dir: bool) -> Entry {
