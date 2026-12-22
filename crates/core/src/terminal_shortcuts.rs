@@ -1,47 +1,22 @@
 //! "Shortcuts in terminal": whether a focused terminal keeps every app
-//! shortcut from its shell (Terminal first, the default), as in any other
-//! terminal, or the app's shortcuts win there (App first) except the chords
-//! a shell or a TUI program relies on. The person's choice in
-//! Configuration › Keyboard, saved in the app's `settings.json`
-//! ([`SETTINGS_KEY`]).
-
-use serde_json::Value;
-
-/// Key of the app's `settings.json`.
-pub const SETTINGS_KEY: &str = "terminalShortcutPolicy";
+//! shortcut from its shell (Terminal first), as in any other terminal, or
+//! the app's shortcuts win there (App first, the default) except the chords
+//! a shell or TUI program relies on. The person's choice in Configuration >
+//! Keyboard or on the title bar's chip, for the current run only: it is not
+//! saved, so every start is App first.
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Policy {
     /// The shell of a focused terminal gets every app shortcut.
-    #[default]
     TerminalFirst,
     /// The app's shortcuts run in a focused terminal, except
     /// [`TERMINAL_KEEPS`].
+    #[default]
     AppFirst,
 }
 
 impl Policy {
     pub const ALL: [Policy; 2] = [Policy::TerminalFirst, Policy::AppFirst];
-
-    /// What the settings file calls it.
-    pub fn id(self) -> &'static str {
-        match self {
-            Policy::TerminalFirst => "terminal-first",
-            Policy::AppFirst => "app-first",
-        }
-    }
-
-    /// Terminal first unless the file says `"app-first"`.
-    pub fn from_json(value: &Value) -> Self {
-        match value.as_str() {
-            Some("app-first") => Policy::AppFirst,
-            _ => Policy::TerminalFirst,
-        }
-    }
-
-    pub fn to_json(self) -> Value {
-        Value::from(self.id())
-    }
 }
 
 /// Global chords off macOS that a terminal receives even with App first:
@@ -83,26 +58,13 @@ pub fn covers(keys: &str, policy: Policy, macos: bool, leader: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
+    /// Every start is App first.
     #[test]
-    fn the_setting_defaults_to_terminal_first_and_round_trips() {
-        assert_eq!(Policy::default(), Policy::TerminalFirst);
-        for policy in Policy::ALL {
-            assert_eq!(Policy::from_json(&policy.to_json()), policy, "{policy:?}");
-        }
-        for odd in [
-            Value::Null,
-            json!({}),
-            json!(true),
-            json!("terminal"),
-            json!("TerminalFirst"),
-        ] {
-            assert_eq!(Policy::from_json(&odd), Policy::TerminalFirst, "{odd}");
-        }
-        assert_eq!(SETTINGS_KEY, "terminalShortcutPolicy");
-        assert_eq!(Policy::AppFirst.to_json(), json!("app-first"));
-        assert_eq!(Policy::TerminalFirst.to_json(), json!("terminal-first"));
+    fn the_policy_defaults_to_app_first() {
+        assert_eq!(Policy::default(), Policy::AppFirst);
+        assert!(Policy::ALL.contains(&Policy::AppFirst));
+        assert!(Policy::ALL.contains(&Policy::TerminalFirst));
     }
 
     #[test]

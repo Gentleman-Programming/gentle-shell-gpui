@@ -3481,6 +3481,10 @@ exec /bin/cat >/dev/null
         cx.update(|window, cx| {
             crate::platform::shims::install();
             crate::app::integration::register(cx);
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            );
             crate::app::bind_keys(cx);
             ws.update(cx, |ws, cx| {
                 ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)

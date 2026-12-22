@@ -985,13 +985,20 @@ mod tests {
         assert!(!is_interrupt(&ks("c", Some("c"), none())));
     }
 
-    /// An app shortcut is the shell's inside a focused terminal: the pane
+    /// Under Terminal first an app shortcut is the shell's inside a focused
+    /// terminal: the pane
     /// covers every context-less binding with a no-op that outranks it there.
     /// The pane's own keys still run, and a `keymap.json` entry binding the
     /// keys again (bound later) keeps its action.
     #[gpui::test]
     fn an_app_shortcut_in_a_focused_terminal_is_the_shells(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            )
+        });
         cx.update(|cx| cx.bind_keys([KeyBinding::new("cmd-shift-j", super::Copy, None)]));
         cx.update(crate::features::terminal::bind_keys);
         assert_eq!(route(cx, "cmd-shift-j", &["Root"]), Some("terminal::Copy"));
@@ -1046,13 +1053,20 @@ mod tests {
         );
     }
 
-    /// A binding made for the workspace's own context is covered like a
+    /// Under Terminal first a binding made for the workspace's own context is
+    /// covered like a
     /// context-less one, where a terminal owns the keys: in a focused
     /// terminal, and in a terminal pane whose workspace frame has the keyboard
     /// (`terminal_pane`). Alone in the workspace both still run.
     #[gpui::test]
     fn a_workspace_shortcut_is_covered_where_a_terminal_owns_the_keys(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            )
+        });
         cx.update(|cx| {
             cx.bind_keys([
                 KeyBinding::new("cmd-shift-u", super::Copy, Some("GentleWorkspace")),
@@ -1088,12 +1102,19 @@ mod tests {
         );
     }
 
-    /// The Shift chords of the app (new terminal tab, close tab) are covered
+    /// Under Terminal first the Shift chords of the app (new terminal tab,
+    /// close tab) are covered
     /// like every other context-less binding in a focused terminal: the shell
     /// gets them on every platform, with the key of the platform.
     #[gpui::test]
     fn shift_chords_in_a_focused_terminal_are_the_shells(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            )
+        });
         cx.update(crate::app::bind_app_shortcuts);
         cx.update(crate::features::terminal::bind_keys);
         let (new_terminal_tab, close_tab) = if cfg!(target_os = "macos") {
@@ -1127,7 +1148,7 @@ mod tests {
     fn app_first_leaves_the_app_shortcuts_bound_in_a_terminal(cx: &mut TestAppContext) {
         use gentle_core::terminal_shortcuts::Policy;
         cx.update(gpui_kit::init);
-        cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(Policy::AppFirst, cx));
+        cx.update(|cx| crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx));
         let (new_terminal_tab, close_tab) = if cfg!(target_os = "macos") {
             ("cmd-shift-t", "cmd-shift-w")
         } else {
@@ -1150,7 +1171,8 @@ mod tests {
         }
     }
 
-    /// Configuration › Keyboard › Shortcuts, "In terminal" on, writes a plain
+    /// Configuration › Keyboard › Shortcuts, "In terminal" on, under Terminal
+    /// first writes a plain
     /// entry for each key of the action; a context-less entry keeps its action
     /// inside a terminal under Terminal first, on every system, focused or a
     /// pane that owns the keys. With the defaults alone the chord is the
@@ -1163,6 +1185,12 @@ mod tests {
             "ctrl-shift-t"
         };
         cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            )
+        });
         let user = gentle_core::keymap::parse(&format!(
             r#"{{"bindings":[{{"keys":"{chord}","action":"gentle::NewTerminalTab"}}]}}"#
         ));
@@ -1214,7 +1242,7 @@ mod tests {
         use gentle_core::terminal_shortcuts::Policy;
         cx.update(gpui_kit::init);
         for policy in Policy::ALL {
-            cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(policy, cx));
+            cx.update(|cx| crate::shared::terminal_shortcuts::set(policy, cx));
             for contexts in [
                 &["GentleWorkspace", "Terminal"][..],
                 &["GentleWorkspace", "terminal_pane"][..],
@@ -1240,7 +1268,7 @@ mod tests {
     fn app_first_keeps_the_shell_its_control_chords_off_macos(cx: &mut TestAppContext) {
         use gentle_core::terminal_shortcuts::Policy;
         cx.update(gpui_kit::init);
-        cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(Policy::AppFirst, cx));
+        cx.update(|cx| crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx));
         let terminal = &["GentleWorkspace", "Terminal"][..];
         if cfg!(target_os = "macos") {
             for (key, action) in [
@@ -1273,7 +1301,7 @@ mod tests {
         use gentle_core::terminal_shortcuts::Policy;
         cx.update(gpui_kit::init);
         for policy in Policy::ALL {
-            cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(policy, cx));
+            cx.update(|cx| crate::shared::terminal_shortcuts::set(policy, cx));
             let (copy, paste) = if cfg!(target_os = "macos") {
                 ("cmd-c", "cmd-v")
             } else {

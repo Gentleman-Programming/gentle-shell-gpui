@@ -1532,6 +1532,12 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
 
         cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            )
+        });
         let messages = cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
         assert!(messages.is_empty(), "{messages:?}");
         let mac = cfg!(target_os = "macos");

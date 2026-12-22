@@ -2388,9 +2388,7 @@ mod tests {
                     .count()
             })
         };
-        cx.update(|_, cx| {
-            crate::shared::terminal_shortcuts::set_for_test(Policy::TerminalFirst, cx)
-        });
+        cx.update(|_, cx| crate::shared::terminal_shortcuts::set(Policy::TerminalFirst, cx));
         // The terminal owns the keys: give it focus and make sure of it.
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
@@ -2410,7 +2408,7 @@ mod tests {
         );
         assert_eq!(notes(&mut cx), 0);
         cx.update(|_, cx| {
-            crate::shared::terminal_shortcuts::set_for_test(Policy::AppFirst, cx);
+            crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx);
             crate::shared::terminal_shortcuts::reset_capture();
         });
         draw(&mut cx);

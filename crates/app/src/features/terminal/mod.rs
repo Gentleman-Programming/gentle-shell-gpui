@@ -5036,7 +5036,7 @@ mod tests {
         });
         let _ = typed_bytes(&rx);
         for policy in Policy::ALL {
-            cx.update(|_, cx| crate::shared::terminal_shortcuts::set_for_test(policy, cx));
+            cx.update(|_, cx| crate::shared::terminal_shortcuts::set(policy, cx));
             cx.simulate_keystrokes("escape");
             let typed = typed_bytes(&rx);
             assert_eq!(typed.first(), Some(&0x1b), "{policy:?}: {typed:?}");
