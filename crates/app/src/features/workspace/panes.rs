@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shared::language;
+use gentle_core::pane_split::SplitPlan;
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
@@ -146,6 +147,31 @@ impl Workspace {
                 .terminal_view()
                 .and_then(|view| view.read(cx).shell_cwd())
                 .unwrap_or_else(|| pane.cwd.clone()),
+        }
+    }
+
+    /// What `pane` is, as far as what a split beside it opens goes
+    /// ([`gentle_core::pane_split::plan`]).
+    fn split_facts(&self, pane: &Pane, cx: &App) -> gentle_core::pane_split::SplitFacts {
+        use crate::features::remote;
+        use gentle_core::pane_split::{RemoteSession, SplitFacts};
+        SplitFacts {
+            kind: split_kind(pane.item.kind),
+            cwd: self.pane_cwd(pane, cx),
+            file: pane.path.clone(),
+            remote_terminal: pane
+                .terminal_view()
+                .is_some_and(|view| view.read(cx).is_remote()),
+            remote_file: pane.machine_folder(cx).is_some(),
+            remote_session: pane.session.as_ref().and_then(|session| {
+                let session = session.read(cx);
+                let at = session.remote_session()?;
+                Some(RemoteSession {
+                    machine: at.machine.clone(),
+                    folder: remote::session_cwd(at, cx)
+                        .map(|cwd| cwd.to_string_lossy().into_owned()),
+                })
+            }),
         }
     }
 
@@ -786,15 +812,10 @@ impl Workspace {
             let Some(at) = session.read(cx).remote_session() else {
                 return Some(None);
             };
-            let start =
-                remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|machine| {
-                    machine
-                        .sessions
-                        .iter()
-                        .find(|session| session.id == at.session)
-                        .and_then(|session| session.cwd.clone())
-                        .unwrap_or_else(home)
-                });
+            let start = remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|_| {
+                remote::session_cwd(at, cx)
+                    .map_or_else(home, |cwd| cwd.to_string_lossy().into_owned())
+            });
             return Some(Some((at.machine.clone(), start)));
         }
         let relay = pane.terminal_view();
@@ -1179,8 +1200,11 @@ impl Workspace {
     }
 
     /// Split the focused pane: with `what`, that kind and target; otherwise
-    /// the focused pane's kind in its folder (or on its file). `before`
-    /// places the new pane before the focused one (left or above).
+    /// what [`gentle_core::pane_split::plan`] says the focused pane splits
+    /// into: its own kind in its folder (or on its file) here, a new agent
+    /// session on the machine whose session it follows — never one of this
+    /// computer's — and nothing for another machine's terminal or file.
+    /// `before` places the new pane before the focused one (left or above).
     pub(super) fn split(
         &mut self,
         axis: SplitAxis,
@@ -1203,42 +1227,111 @@ impl Workspace {
         let (kind, target) = match what {
             Some(what) => what,
             None => {
-                let pane = &self.panes[&focused];
-                // The relay terminal's workspace folder is only for tab
-                // placement; another machine's diff has no file here.
-                if pane
-                    .terminal_view()
-                    .is_some_and(|view| view.read(cx).is_remote())
-                    || pane.machine_folder(cx).is_some()
-                {
+                let Some(pane) = self.panes.get(&focused) else {
                     return;
+                };
+                match gentle_core::pane_split::plan(&self.split_facts(pane, cx)) {
+                    SplitPlan::Nothing => return,
+                    SplitPlan::Remote { machine, folder } => {
+                        self.open_remote_agent_beside(
+                            &machine,
+                            &folder,
+                            SplitPlace {
+                                pane: focused,
+                                axis,
+                                before,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    SplitPlan::Local { kind, target } => (pane_kind(kind), target),
                 }
-                // Browser pages aren't created by duplicating an existing stage.
-                let kind = if pane.item.kind == PaneKind::Browser {
-                    PaneKind::Agent
-                } else {
-                    pane.item.kind
-                };
-                let target = match (kind, &pane.path) {
-                    (PaneKind::File, Some(path)) => path.clone(),
-                    _ => self.pane_cwd(pane, cx),
-                };
-                (kind, target)
             }
         };
         let Some(pane) = self.new_pane(kind, target, None, None, window, cx) else {
             return;
         };
-        let room = self
-            .pane_sizes(window)
-            .into_iter()
-            .find(|(id, ..)| *id == focused)
-            .is_none_or(|(_, w, h)| fits_split(axis, w, h));
-        if !room {
+        if !self.has_split_room(focused, axis, window) {
             self.push_pane_tab(pane, window, cx);
             return;
         }
         self.split_built_pane(focused, pane, axis, before, window, cx);
+    }
+
+    /// Whether pane `pane` of the shown tab can be split along `axis` and
+    /// leave each side usable.
+    fn has_split_room(&self, pane: PaneId, axis: SplitAxis, window: &Window) -> bool {
+        self.tab().is_some_and(|tab| tab.state.contains(&pane))
+            && self
+                .pane_sizes(window)
+                .into_iter()
+                .find(|(id, ..)| *id == pane)
+                .is_none_or(|(_, w, h)| fits_split(axis, w, h))
+    }
+
+    /// A new agent session on the machine whose key is `machine`, in
+    /// `folder` there, `place`d in the shown tab (or a tab of its own when
+    /// that pane is gone or has no room): its machine starts it and answers
+    /// with the session the new pane follows, or with why it couldn't,
+    /// which shows.
+    fn open_remote_agent_beside(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote;
+        let answer = remote::start_session(machine, folder, cx);
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = match answer {
+                Ok(answer) => answer
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(remote::NOT_CONNECTED.to_string())),
+                Err(why) => Err(why),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(session) => this.show_remote_agent(&machine, &session, place, window, cx),
+                Err(why) => window.push_notification(Notification::warning(why), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A pane of the shown workspace following the session `session` of the
+    /// machine whose key is `machine`: `place`d beside a pane of the shown
+    /// tab while that pane is there and there is room, else as a tab of its
+    /// own. Its machine gone meanwhile says why instead.
+    fn show_remote_agent(
+        &mut self,
+        machine: &str,
+        session: &str,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = match crate::features::remote::session_ref(machine, session, cx) {
+            Ok(at) => at,
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        // The tab's own folder here: the new pane's session runs on its own
+        // machine, in the folder asked for there.
+        let cwd = self.root();
+        let session = cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx));
+        let pane = self.agent_pane(session, cwd, None, window, cx);
+        if self.has_split_room(place.pane, place.axis, window) {
+            self.split_built_pane(place.pane, pane, place.axis, place.before, window, cx);
+        } else {
+            self.push_pane_tab(pane, window, cx);
+        }
     }
 
     pub(super) fn split_built_pane(
@@ -2120,6 +2213,43 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+}
+
+/// Where a split puts the pane it opens: beside `pane` of the shown tab
+/// along `axis`, before it when `before`.
+#[derive(Clone, Copy)]
+struct SplitPlace {
+    pane: PaneId,
+    axis: SplitAxis,
+    before: bool,
+}
+
+/// `kind` as a split's rule ([`gentle_core::pane_split`]) names it.
+fn split_kind(kind: PaneKind) -> gentle_core::pane_split::SplitKind {
+    use gentle_core::pane_split::SplitKind;
+    match kind {
+        PaneKind::Agent => SplitKind::Agent,
+        PaneKind::Browser => SplitKind::Browser,
+        PaneKind::Terminal => SplitKind::Terminal,
+        PaneKind::File => SplitKind::File,
+        PaneKind::History => SplitKind::History,
+        PaneKind::Canvas => SplitKind::Canvas,
+        PaneKind::Tower => SplitKind::Tower,
+    }
+}
+
+/// The pane kind a split's rule ([`gentle_core::pane_split`]) opens here.
+fn pane_kind(kind: gentle_core::pane_split::SplitKind) -> PaneKind {
+    use gentle_core::pane_split::SplitKind;
+    match kind {
+        SplitKind::Agent => PaneKind::Agent,
+        SplitKind::Browser => PaneKind::Browser,
+        SplitKind::Terminal => PaneKind::Terminal,
+        SplitKind::File => PaneKind::File,
+        SplitKind::History => PaneKind::History,
+        SplitKind::Canvas => PaneKind::Canvas,
+        SplitKind::Tower => PaneKind::Tower,
     }
 }
 
