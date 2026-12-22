@@ -535,15 +535,6 @@ impl SettingsView {
                     .flex_none()
                     .gap_1p5()
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(language::text(
-                                cx,
-                                "settings.keyboard.shortcuts.in_terminal",
-                            )),
-                    )
                     .when(!bound, |r| {
                         r.child(
                             div()
@@ -555,6 +546,15 @@ impl SettingsView {
                                 )),
                         )
                     })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(
+                                cx,
+                                "settings.keyboard.shortcuts.in_terminal",
+                            )),
+                    )
                     .child(
                         switch(
                             id("in-terminal"),
