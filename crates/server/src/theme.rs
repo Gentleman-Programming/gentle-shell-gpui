@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gentle_core::theme::{
-    Source, builtin_themes, catalog, chosen_name, embedded_gentle, example_themes, is_theme_file,
-    parse_pi_theme, pick_default,
+    Source, builtin_themes, by_name, chosen_name, css_roles, embedded_gentle, example_themes,
+    is_theme_file, parse_pi_theme, pick_default, standard_catalog,
 };
 
 use pi_rpc::remote::relay::THEME_NAME_LIMIT;
@@ -49,17 +49,17 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut themes: Vec<Theme> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| is_theme_file(path, source))
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            parse_pi_theme(&text, source, Some(&path), scene::parse)
-        })
-        .collect();
-    themes.sort_by_key(|theme| theme.name.to_lowercase());
-    themes
+    by_name(
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_theme_file(path, source))
+            .filter_map(|path| {
+                let text = std::fs::read_to_string(&path).ok()?;
+                parse_pi_theme(&text, source, Some(&path), scene::parse)
+            })
+            .collect(),
+    )
 }
 
 /// The installed `gentle-pi`'s root, resolved once: finding the launcher can
@@ -90,14 +90,7 @@ fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> 
     if let Some(dir) = app_dir {
         user.extend(read_theme_dir(&dir.join("themes"), Source::App));
     }
-    let catalog = catalog(
-        embedded_gentle(),
-        gentle,
-        user.into_iter()
-            .chain(example_themes(scene::parse))
-            .chain(builtin_themes())
-            .collect(),
-    );
+    let catalog = standard_catalog(gentle, user, example_themes(scene::parse));
     catalog[pick_default(&catalog, persisted.as_deref(), pi.as_deref())].clone()
 }
 
@@ -181,20 +174,15 @@ fn vars_of(theme: &Theme) -> serde_json::Value {
     let hex = |color: u32| format!("#{color:06x}");
     // No longer than another host takes it (`relay::parse_theme`).
     let name = &theme.name[..theme.name.floor_char_boundary(THEME_NAME_LIMIT)];
+    // The role names come from core, the one place they are spelled.
+    let vars: serde_json::Map<String, serde_json::Value> = css_roles(theme)
+        .into_iter()
+        .map(|(role, color)| (role.to_string(), serde_json::Value::String(hex(color))))
+        .collect();
     let mut vars = serde_json::json!({
         "name": name,
         "light": theme.light,
-        "vars": {
-            "bg": hex(theme.bg),
-            "fg": hex(theme.fg),
-            "muted": hex(theme.muted),
-            "petal": hex(theme.accent),
-            "raised": hex(theme.raised),
-            "warning": hex(theme.warning),
-            "success": hex(theme.success),
-            "info": hex(theme.info),
-            "error": hex(theme.danger),
-        }
+        "vars": vars,
     });
     if let Some(scene) = &theme.background {
         vars["scene"] = scene.data();
