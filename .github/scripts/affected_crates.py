@@ -58,8 +58,11 @@ def workspace() -> tuple[dict[str, str], dict[str, set[str]]]:
     dependents: dict[str, set[str]] = {name: set() for name in folders.values()}
     for package in metadata["packages"]:
         for dependency in package["dependencies"]:
-            if path := dependency.get("path"):
-                dependents[folders[Path(path)]].add(package["name"])
+            # Only our crates: a change to a path outside them (`vendor/`) tests
+            # everything anyway.
+            path = dependency.get("path")
+            if path and (name := folders.get(Path(path))):
+                dependents[name].add(package["name"])
     names = {folder.relative_to(root).as_posix() + "/": name for folder, name in folders.items()}
     return names, dependents
 
