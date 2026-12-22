@@ -1129,6 +1129,7 @@ pub(in crate::features::session) fn route_desktop_widget(
                 Some(DesktopMethod::GetConfig)
                     | Some(DesktopMethod::SetConfig)
                     | Some(DesktopMethod::ApplyProfile)
+                    | Some(DesktopMethod::SaveProfile)
                     | Some(DesktopMethod::GetProfileBinding)
                     | Some(DesktopMethod::ClearProfileBinding)
             ) {
@@ -1795,6 +1796,10 @@ mod tests {
         }))));
         assert!(matches!(
             route_desktop_widget(&decode_widget(&answer), Some(DesktopMethod::ApplyProfile)),
+            DesktopRoute::Config
+        ));
+        assert!(matches!(
+            route_desktop_widget(&decode_widget(&answer), Some(DesktopMethod::SaveProfile)),
             DesktopRoute::Config
         ));
         let applied = |event: &str| {

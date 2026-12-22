@@ -19,20 +19,20 @@ use pi_rpc::desktop_rpc::{
     PackageUpdateState, PendingQuestionKind, PermissionMode, PermissionModeChanged,
     PermissionModeState, PersonaMode, PiUpdate, PinSource, PolicyFile, ProfileApplied,
     ProfileApplyErrorCode, ProfileApplyMode, ProfileBinding, ProfileBindingChanged,
-    ProfileBindingKind, ProfileBindingOrigin, ProfileConfirmation, ProfileFallbacksData,
-    ProfileNote, ProfileNoteLevel, ProfilesData, ProviderAuth, ProviderUsage, RateLimitEvent,
-    RateLimitSource, ReviewConfirmation, ReviewEffective, ReviewMode, ReviewScope, ReviewScopes,
-    ReviewSetting, ReviewSource, RoutingState, SCHEMA, SessionActivity, SessionChangedFile,
-    SessionChanges, SessionChangesSummary, SessionCommand, SessionEntry, SessionJobs, SessionList,
-    SessionPermission, SessionProject, SessionSection, SessionTodo, SessionTodoItem,
-    SessionTodoProgress, SessionWorktree, SessionsScope, SetBackgroundSubagentsOutcome,
-    SetConfigResult, SetPermissionModeResult, SetReviewModeOutcome, ShellChannel, ShellUpdate,
-    StatsRange, StatsScope, StatusSeverity, SubagentThread, SwitchSessionResult, Telemetry,
-    TelemetryToggle, ThreadItem, UpdateState, UsageLimit, UsageLimitScope, UsageRefresh,
-    UsageResetAt, UsageStatsDay, UsageStatsModel, UsageStatsProvider, UsageStatsTotals,
-    UsageStatsTruncated, UsageStatus, UsageWindow, VoiceDownload, VoiceInstallResult,
-    VoiceOkResult, VoiceStatus, VoiceTranscript, VoiceUpdate, WIDGET_KEY, decode_payload,
-    decode_widget,
+    ProfileBindingKind, ProfileBindingOrigin, ProfileConfirmation, ProfileDraftSave,
+    ProfileFallbacksData, ProfileNote, ProfileNoteLevel, ProfilesData, ProviderAuth, ProviderUsage,
+    RateLimitEvent, RateLimitSource, ReviewConfirmation, ReviewEffective, ReviewMode, ReviewScope,
+    ReviewScopes, ReviewSetting, ReviewSource, RoutingState, SCHEMA, SaveProfileResult,
+    SaveProfileStatus, SessionActivity, SessionChangedFile, SessionChanges, SessionChangesSummary,
+    SessionCommand, SessionEntry, SessionJobs, SessionList, SessionPermission, SessionProject,
+    SessionSection, SessionTodo, SessionTodoItem, SessionTodoProgress, SessionWorktree,
+    SessionsScope, SetBackgroundSubagentsOutcome, SetConfigResult, SetPermissionModeResult,
+    SetReviewModeOutcome, ShellChannel, ShellUpdate, StatsRange, StatsScope, StatusSeverity,
+    SubagentThread, SwitchSessionResult, Telemetry, TelemetryToggle, ThreadItem, UpdateState,
+    UsageLimit, UsageLimitScope, UsageRefresh, UsageResetAt, UsageStatsDay, UsageStatsModel,
+    UsageStatsProvider, UsageStatsTotals, UsageStatsTruncated, UsageStatus, UsageWindow,
+    VoiceDownload, VoiceInstallResult, VoiceOkResult, VoiceStatus, VoiceTranscript, VoiceUpdate,
+    WIDGET_KEY, decode_payload, decode_widget,
 };
 use pi_rpc::{Response, UiMethod, UiRequest};
 use serde_json::{Value, json};
@@ -4917,6 +4917,230 @@ fn apply_profile_uses_the_exact_wire_names() {
 }
 
 #[test]
+fn apply_profile_without_a_draft_keeps_the_existing_params_unchanged() {
+    assert_eq!(
+        DesktopRequest::apply_profile("desktop-62", "team", ProfileApplyMode::Default, None)
+            .unwrap()
+            .payload(),
+        format!(
+            r#"{{"schema":"{SCHEMA}","requestId":"desktop-62","method":"apply_profile","params":{{"profile":"team","mode":"default"}}}}"#
+        )
+    );
+    let mut session = DesktopSession::new();
+    let request = session
+        .issue_apply_profile("team", ProfileApplyMode::Session, None)
+        .unwrap();
+    assert_eq!(
+        request.payload(),
+        request_payload(
+            "desktop-1",
+            "apply_profile",
+            json!({ "profile": "team", "mode": "session" }),
+        )
+    );
+}
+
+#[test]
+fn apply_profile_with_draft_sends_draft_base_save_and_confirmation() {
+    let draft = json!({ "config": { "worker": { "model": "openai/beta" } } });
+    let base = json!({ "config": { "worker": { "model": "openai/alpha" } } });
+    let request = DesktopRequest::apply_profile_with_draft(
+        "desktop-64",
+        "team",
+        ProfileApplyMode::Default,
+        &draft,
+        &base,
+        Some(ProfileDraftSave::Draft),
+        None,
+    )
+    .unwrap();
+    assert_eq!(request.method(), DesktopMethod::ApplyProfile);
+    assert_eq!(
+        request.payload(),
+        request_payload(
+            "desktop-64",
+            "apply_profile",
+            json!({
+                "profile": "team",
+                "mode": "default",
+                "draft": draft.clone(),
+                "base": base.clone(),
+                "save": "draft",
+            }),
+        )
+    );
+    let saved = DesktopRequest::apply_profile_with_draft(
+        "desktop-65",
+        "team",
+        ProfileApplyMode::Default,
+        &draft,
+        &base,
+        Some(ProfileDraftSave::Saved),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        saved.payload(),
+        request_payload(
+            "desktop-65",
+            "apply_profile",
+            json!({
+                "profile": "team",
+                "mode": "default",
+                "draft": draft.clone(),
+                "base": base.clone(),
+                "save": "saved",
+            }),
+        )
+    );
+    let session = DesktopRequest::apply_profile_with_draft(
+        "desktop-66",
+        "team",
+        ProfileApplyMode::Session,
+        &draft,
+        &Value::Null,
+        None,
+        Some("9b07"),
+    )
+    .unwrap();
+    assert_eq!(
+        session.payload(),
+        request_payload(
+            "desktop-66",
+            "apply_profile",
+            json!({
+                "profile": "team",
+                "mode": "session",
+                "draft": draft,
+                "base": null,
+                "confirmation": "9b07",
+            }),
+        )
+    );
+}
+
+#[test]
+fn apply_profile_with_draft_passes_the_definition_through_unvalidated() {
+    let draft = json!({ "config": "not a routing map", "extra": [1, 2, 3] });
+    let base = json!({ "not": "a definition" });
+    let request = DesktopRequest::apply_profile_with_draft(
+        "desktop-1",
+        "team",
+        ProfileApplyMode::Default,
+        &draft,
+        &base,
+        Some(ProfileDraftSave::Saved),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        request.payload(),
+        request_payload(
+            "desktop-1",
+            "apply_profile",
+            json!({
+                "profile": "team",
+                "mode": "default",
+                "draft": draft,
+                "base": base,
+                "save": "saved",
+            }),
+        )
+    );
+}
+
+#[test]
+fn apply_profile_with_draft_enforces_save_and_limits() {
+    let draft = json!({ "config": {} });
+    let base = Value::Null;
+    let long = "p".repeat(129);
+    for profile in ["", long.as_str()] {
+        assert!(matches!(
+            DesktopRequest::apply_profile_with_draft(
+                "desktop-1",
+                profile,
+                ProfileApplyMode::Default,
+                &draft,
+                &base,
+                Some(ProfileDraftSave::Draft),
+                None,
+            ),
+            Err(DesktopRpcError::InvalidProfileName)
+        ));
+    }
+    assert!(matches!(
+        DesktopRequest::apply_profile_with_draft(
+            "desktop-1",
+            "team",
+            ProfileApplyMode::Default,
+            &draft,
+            &base,
+            None,
+            None,
+        ),
+        Err(DesktopRpcError::MissingProfileDraftSave)
+    ));
+    assert!(matches!(
+        DesktopRequest::apply_profile_with_draft(
+            "desktop-1",
+            "team",
+            ProfileApplyMode::Session,
+            &draft,
+            &base,
+            Some(ProfileDraftSave::Draft),
+            None,
+        ),
+        Err(DesktopRpcError::ProfileDraftSaveNotAllowed(
+            ProfileApplyMode::Session
+        ))
+    ));
+    for token in ["", long.as_str()] {
+        assert!(matches!(
+            DesktopRequest::apply_profile_with_draft(
+                "desktop-1",
+                "team",
+                ProfileApplyMode::Default,
+                &draft,
+                &base,
+                Some(ProfileDraftSave::Saved),
+                Some(token),
+            ),
+            Err(DesktopRpcError::InvalidConfirmationToken)
+        ));
+    }
+    let mut session = DesktopSession::new();
+    assert!(matches!(
+        session.issue_apply_profile_draft(
+            "team",
+            ProfileApplyMode::Default,
+            &draft,
+            &base,
+            None,
+            None,
+        ),
+        Err(DesktopRpcError::MissingProfileDraftSave)
+    ));
+    // A refused request never occupies the session.
+    assert!(session.pending().is_none());
+    let request = session
+        .issue_apply_profile_draft("team", ProfileApplyMode::Session, &draft, &base, None, None)
+        .unwrap();
+    assert_eq!(
+        request.payload(),
+        request_payload(
+            "desktop-1",
+            "apply_profile",
+            json!({
+                "profile": "team",
+                "mode": "session",
+                "draft": draft,
+                "base": null,
+            }),
+        )
+    );
+}
+
+#[test]
 fn apply_profile_sends_exactly_profile_mode_and_an_optional_confirmation() {
     let first =
         DesktopRequest::apply_profile("desktop-62", "team", ProfileApplyMode::Default, None)
@@ -5084,6 +5308,282 @@ fn apply_profile_decodes_applied_and_not_applied_with_their_notes() {
     assert_eq!(
         ProfileNoteLevel::ALL.map(ProfileNoteLevel::as_str),
         ["info", "warning", "error"]
+    );
+}
+
+#[test]
+fn apply_profile_decodes_stale_with_its_notes() {
+    let stale = apply_response(json!({
+        "profile": "team",
+        "mode": "default",
+        "status": "stale",
+        "notes": [{ "level": "warning", "text": "Profile \"team\" changed since it was read." }],
+    }))
+    .apply_profile()
+    .unwrap();
+    assert_eq!(
+        stale.outcome,
+        ApplyProfileOutcome::Stale(vec![ProfileNote {
+            level: ProfileNoteLevel::Warning,
+            text: "Profile \"team\" changed since it was read.".into(),
+        }])
+    );
+    let quiet = apply_response(json!({
+        "profile": "team",
+        "mode": "session",
+        "status": "stale",
+        "notes": [],
+    }))
+    .apply_profile()
+    .unwrap();
+    assert_eq!(quiet.outcome, ApplyProfileOutcome::Stale(vec![]));
+}
+
+#[test]
+fn save_profile_uses_the_exact_wire_name() {
+    assert_eq!(DesktopMethod::SaveProfile.as_str(), "save_profile");
+    assert_eq!(
+        DesktopMethod::parse("save_profile").unwrap(),
+        DesktopMethod::SaveProfile
+    );
+    assert_eq!(
+        ProfileDraftSave::ALL.map(ProfileDraftSave::as_str),
+        ["draft", "saved"]
+    );
+    for save in ProfileDraftSave::ALL {
+        assert_eq!(save.as_str().parse::<ProfileDraftSave>().unwrap(), save);
+        assert_eq!(save.to_string(), save.as_str());
+    }
+    for unknown in ["", "Draft", "save"] {
+        assert!(matches!(
+            unknown.parse::<ProfileDraftSave>(),
+            Err(DesktopRpcError::InvalidProfileDraftSave(got)) if got == unknown
+        ));
+    }
+}
+
+#[test]
+fn save_profile_sends_exactly_profile_draft_base_and_confirmation() {
+    let draft = json!({ "config": { "worker": { "model": "openai/beta" } } });
+    let base = json!({ "config": { "worker": { "model": "openai/alpha" } } });
+    let first = DesktopRequest::save_profile("desktop-65", "team", &draft, &base, None).unwrap();
+    assert_eq!(first.method(), DesktopMethod::SaveProfile);
+    assert_eq!(
+        first.payload(),
+        request_payload(
+            "desktop-65",
+            "save_profile",
+            json!({ "profile": "team", "draft": draft.clone(), "base": base.clone() }),
+        )
+    );
+    let approved =
+        DesktopRequest::save_profile("desktop-66", "team", &draft, &Value::Null, Some("9b07"))
+            .unwrap();
+    assert_eq!(
+        approved.payload(),
+        request_payload(
+            "desktop-66",
+            "save_profile",
+            json!({
+                "profile": "team",
+                "draft": draft,
+                "base": null,
+                "confirmation": "9b07",
+            }),
+        )
+    );
+    let mut session = DesktopSession::new();
+    let issued = session
+        .issue_save_profile("team", &draft, &base, None)
+        .unwrap();
+    assert_eq!(issued.request_id(), "desktop-1");
+    assert_eq!(
+        session.pending(),
+        Some(("desktop-1", DesktopMethod::SaveProfile))
+    );
+}
+
+#[test]
+fn save_profile_rejects_unusable_names_and_tokens_before_sending() {
+    let draft = json!({ "config": {} });
+    let base = Value::Null;
+    let long = "p".repeat(129);
+    for profile in ["", long.as_str()] {
+        assert!(matches!(
+            DesktopRequest::save_profile("desktop-1", profile, &draft, &base, None),
+            Err(DesktopRpcError::InvalidProfileName)
+        ));
+    }
+    for token in ["", long.as_str()] {
+        assert!(matches!(
+            DesktopRequest::save_profile("desktop-1", "team", &draft, &base, Some(token)),
+            Err(DesktopRpcError::InvalidConfirmationToken)
+        ));
+    }
+    let mut session = DesktopSession::new();
+    assert!(matches!(
+        session.issue_save_profile("", &draft, &base, None),
+        Err(DesktopRpcError::InvalidProfileName)
+    ));
+    assert!(session.pending().is_none());
+}
+
+#[test]
+fn save_profile_decodes_saved_stale_and_not_saved_with_optional_confirmation() {
+    let saved = apply_response(json!({
+        "profile": "team",
+        "status": "saved",
+        "notes": [{
+            "level": "info",
+            "text": "Saved \"team\". The global routing was not refreshed; Make default refreshes it.",
+        }],
+        "confirmation": {
+            "title": "Apply profile \"team\"?",
+            "message": "Profile \"team\" has agent routing entries. Continue?",
+            "token": "9b07",
+        },
+    }))
+    .save_profile()
+    .unwrap();
+    assert_eq!(
+        saved,
+        SaveProfileResult {
+            profile: "team".into(),
+            status: SaveProfileStatus::Saved,
+            notes: vec![ProfileNote {
+                level: ProfileNoteLevel::Info,
+                text: "Saved \"team\". The global routing was not refreshed; Make default refreshes it."
+                    .into(),
+            }],
+            confirmation: Some(ProfileConfirmation {
+                title: "Apply profile \"team\"?".into(),
+                message: "Profile \"team\" has agent routing entries. Continue?".into(),
+                token: "9b07".into(),
+            }),
+        }
+    );
+    let stale = apply_response(json!({
+        "profile": "team",
+        "status": "stale",
+        "notes": [{ "level": "warning", "text": "Profile changed since it was read." }],
+    }))
+    .save_profile()
+    .unwrap();
+    assert_eq!(stale.status, SaveProfileStatus::Stale);
+    assert_eq!(stale.confirmation, None);
+    let not_saved = apply_response(json!({
+        "profile": "team",
+        "status": "not_saved",
+        "notes": [{ "level": "error", "text": "profiles.json is invalid." }],
+    }))
+    .save_profile()
+    .unwrap();
+    assert_eq!(not_saved.status, SaveProfileStatus::NotSaved);
+    assert_eq!(
+        SaveProfileStatus::ALL.map(SaveProfileStatus::as_str),
+        ["saved", "stale", "not_saved"]
+    );
+    for status in SaveProfileStatus::ALL {
+        assert_eq!(
+            status.as_str().parse::<SaveProfileStatus>().unwrap(),
+            status
+        );
+        assert_eq!(status.to_string(), status.as_str());
+    }
+}
+
+#[test]
+fn save_profile_rejects_answers_outside_the_contract() {
+    let saved = json!({ "profile": "team", "status": "saved", "notes": [] });
+    let with = |base: &Value, key: &str, value: Value| {
+        let mut data = base.clone();
+        data[key] = value;
+        data
+    };
+    let without = |base: &Value, key: &str| {
+        let mut data = base.clone();
+        data.as_object_mut().unwrap().remove(key);
+        data
+    };
+    let cases: Vec<(&str, Value)> = vec![
+        ("missing profile", without(&saved, "profile")),
+        ("empty profile", with(&saved, "profile", json!(""))),
+        ("unknown status", with(&saved, "status", json!("done"))),
+        ("missing notes", without(&saved, "notes")),
+        ("notes not an array", with(&saved, "notes", json!("ok"))),
+        (
+            "unknown note level",
+            with(&saved, "notes", json!([{ "level": "debug", "text": "x" }])),
+        ),
+        (
+            "confirmation without token",
+            with(
+                &saved,
+                "confirmation",
+                json!({ "title": "t", "message": "m" }),
+            ),
+        ),
+        (
+            "confirmation not an object",
+            with(&saved, "confirmation", json!("9b07")),
+        ),
+    ];
+    for (label, data) in cases {
+        assert!(
+            apply_response(data.clone()).save_profile().is_err(),
+            "{label}: {data} must not decode as a save_profile answer"
+        );
+    }
+    assert!(matches!(
+        apply_response(with(&saved, "status", json!("done"))).save_profile(),
+        Err(DesktopRpcError::InvalidSaveProfileStatus(got)) if got == "done"
+    ));
+}
+
+#[test]
+fn save_profile_failures_map_profile_apply_busy() {
+    for (code, expected) in [
+        (
+            "profile_apply_busy",
+            ProfileApplyErrorCode::ProfileApplyBusy,
+        ),
+        (
+            "profiles_unavailable",
+            ProfileApplyErrorCode::ProfilesUnavailable,
+        ),
+    ] {
+        let response = record_response(
+            decode_widget(&widget(&error_line("desktop-1", code, "nope")))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            response.error().unwrap().profile_apply_error(),
+            Some(expected)
+        );
+        assert!(matches!(
+            response.save_profile(),
+            Err(DesktopRpcError::RemoteError(info)) if info.code == code
+        ));
+    }
+}
+
+#[test]
+fn capabilities_gate_profile_drafts_on_save_profile() {
+    let capable = capabilities_of(
+        &["capabilities", "apply_profile", "save_profile"],
+        &["profile_applied"],
+    );
+    assert!(capable.supports(DesktopMethod::SaveProfile));
+    assert!(capable.supports_profile_draft());
+    assert_eq!(capable.require(DesktopMethod::SaveProfile), Ok(()));
+
+    let older = capabilities_of(&["capabilities", "apply_profile"], &["profile_applied"]);
+    assert!(!older.supports(DesktopMethod::SaveProfile));
+    assert!(!older.supports_profile_draft());
+    assert_eq!(
+        older.require(DesktopMethod::SaveProfile),
+        Err(DesktopRpcError::NotAdvertised(DesktopMethod::SaveProfile))
     );
 }
 
@@ -5366,7 +5866,7 @@ fn capabilities_expose_the_profile_apply_method_and_event() {
 
 /// The `capabilities` methods of Gentle Shell 5.0.0 plus the telemetry and
 /// voice slices of upstream main, as the spec and a live backend list them.
-const MAIN_METHODS: [&str; 39] = [
+const MAIN_METHODS: [&str; 40] = [
     "capabilities",
     "get_snapshot",
     "get_config",
@@ -5385,6 +5885,7 @@ const MAIN_METHODS: [&str; 39] = [
     "voice_stop",
     "voice_cancel",
     "apply_profile",
+    "save_profile",
     "list_subagents",
     "cancel_subagent",
     "get_subagent_thread",
@@ -5446,8 +5947,9 @@ const RELEASE_4_8_EVENTS: [&str; 7] = [
     "profile_applied",
     "agents_update",
 ];
-const NEW_METHODS: [DesktopMethod; 25] = [
+const NEW_METHODS: [DesktopMethod; 26] = [
     DesktopMethod::GetJobOutput,
+    DesktopMethod::SaveProfile,
     DesktopMethod::VoiceStatus,
     DesktopMethod::VoiceInstall,
     DesktopMethod::VoiceStart,
@@ -5625,6 +6127,7 @@ fn default_orchestrator_route_is_only_a_set_model() {
 fn new_methods_with_required_params_only_come_from_their_typed_requests() {
     for method in [
         DesktopMethod::GetJobOutput,
+        DesktopMethod::SaveProfile,
         DesktopMethod::GetSubagentThread,
         DesktopMethod::SwitchSession,
         DesktopMethod::GetChangeDiff,

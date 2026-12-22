@@ -26,6 +26,7 @@ use super::state::{BackendStatus, Link, ModelInfo, Preload, Preloaded, Provision
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
+    ProfileSave,
 };
 use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
@@ -568,6 +569,26 @@ impl SessionView {
         Ok(ticket)
     }
 
+    /// Whether this tab's Gentle Shell accepts profile drafts and
+    /// `save_profile`; otherwise the Profiles screen saves through
+    /// `set_config` as before.
+    pub(crate) fn profile_draft_supported(&self) -> bool {
+        matches!(self.backend.status, BackendStatus::Ready(_))
+            && self.desktop.profile_draft_supported()
+    }
+
+    /// Ask Gentle Shell to save one profile; the answer arrives as an outcome
+    /// for the returned ticket.
+    pub(crate) fn config_save_profile(
+        &mut self,
+        request: ProfileSave,
+        cx: &mut Context<Self>,
+    ) -> Result<ConfigTicket, ConfigFailure> {
+        let ticket = self.desktop.config_save_profile(request)?;
+        self.sync_config(cx);
+        Ok(ticket)
+    }
+
     /// The profile this session is bound to: Gentle Shell's own
     /// `get_profile_binding` answer (an explicit binding) where it offers
     /// that read; otherwise what its `apply_profile` reported, or what the
@@ -818,6 +839,7 @@ impl SessionView {
             DesktopMethod::GetConfig
             | DesktopMethod::SetConfig
             | DesktopMethod::ApplyProfile
+            | DesktopMethod::SaveProfile
             | DesktopMethod::GetProfileBinding
             | DesktopMethod::ClearProfileBinding => {
                 let applied = self.desktop.config_expire(generation);
@@ -908,6 +930,7 @@ impl SessionView {
             DesktopMethod::GetConfig
             | DesktopMethod::SetConfig
             | DesktopMethod::ApplyProfile
+            | DesktopMethod::SaveProfile
             | DesktopMethod::GetProfileBinding
             | DesktopMethod::ClearProfileBinding => {
                 let applied = self.desktop.config_outer(generation, handled);

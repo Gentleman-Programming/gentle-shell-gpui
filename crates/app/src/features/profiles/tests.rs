@@ -5,17 +5,17 @@ use std::fs;
 use std::path::PathBuf;
 
 use gentle_core::profiles::{
-    AccountsProblem, AgentSource, OrchestratorMode, PinRead, PinStatus, RouteEntry, Routing,
-    assignment_names, assignment_names_of, bootstrap_profiles, create_profile, delete_profile,
-    evaluate_pin, serialize_profiles, set_controlled_engineering, set_orchestrator_mode,
-    update_frontmatter_routing, update_profile,
+    AccountsProblem, AgentSource, OrchestratorMode, PinRead, PinStatus, ProfilesFile, RouteEntry,
+    Routing, assignment_names, assignment_names_of, bootstrap_profiles, create_profile,
+    delete_profile, evaluate_pin, serialize_profiles, set_controlled_engineering,
+    set_orchestrator_mode, update_frontmatter_routing, update_profile,
 };
 use pi_rpc::desktop_rpc::{
     AgentDefinitions, ApplyProfileOutcome, ApplyProfileResult, ConfigErrorCode, ConfigLayer,
     ConfigLayerSource, ConfigScope, ConfigState, ConfigStatus, ConfigStore, ConfigWrite,
     ConfigWriteTarget, ConfigWriteTargetState, DefaultOrchestrator, PinSource,
-    ProfileApplyErrorCode, ProfileApplyMode, ProfileConfirmation, ProfileNote, ProfileNoteLevel,
-    SetConfigResult,
+    ProfileApplyErrorCode, ProfileApplyMode, ProfileConfirmation, ProfileDraftSave, ProfileNote,
+    ProfileNoteLevel, SaveProfileResult, SaveProfileStatus, SetConfigResult,
 };
 use serde_json::{Value, json};
 
@@ -26,7 +26,8 @@ use super::apply::{
 };
 use super::env::{
     ApplyAnswer, ConfigChange, ConfigFailure, ConfigOutcome, ConfigPort, ConfigTicket, Env, Landed,
-    ProfileApply, Remote, SCREEN_STORES, discover_agents, uncovered_agents,
+    ProfileApply, ProfileDraft, ProfileSave, Remote, SCREEN_STORES, SaveAnswer, discover_agents,
+    uncovered_agents,
 };
 use super::files::{
     DiskWriteError, ProfileEdit, RpcLoad, StoreRead, fallbacks_write, files_job_start,
@@ -392,6 +393,7 @@ struct FakePort {
     gets: Vec<(ConfigTicket, ConfigStore)>,
     sets: Vec<(ConfigTicket, ConfigWrite, String)>,
     applies: Vec<(ConfigTicket, ProfileApply)>,
+    saves: Vec<(ConfigTicket, ProfileSave)>,
     refuse: Option<ConfigFailure>,
 }
 
@@ -424,6 +426,15 @@ impl ConfigPort for FakePort {
         }
         self.next += 1;
         self.applies.push((self.next, request));
+        Ok(self.next)
+    }
+
+    fn save(&mut self, request: ProfileSave) -> Result<ConfigTicket, ConfigFailure> {
+        if let Some(failure) = self.refuse.clone() {
+            return Err(failure);
+        }
+        self.next += 1;
+        self.saves.push((self.next, request));
         Ok(self.next)
     }
 }
@@ -1373,14 +1384,14 @@ fn shell_confirmation_is_shown_exactly_and_resent_only_with_its_token() {
         message,
         "Applying it will replace global routing.\nworker: anthropic/opus (added). Continue?"
     );
-    assert_eq!(retry, first.confirmed("t1"));
+    assert_eq!(*retry, first.confirmed("t1"));
     // Asking writes nothing and sends nothing more by itself.
     assert_eq!(port.applies.len(), 1);
     assert!(port.sets.is_empty());
     assert!(!remote.applying(), "the card is not a lock on the screen");
 
     // The human's Apply resends the same request with the token.
-    remote.apply(&mut port, retry).unwrap();
+    remote.apply(&mut port, *retry).unwrap();
     assert_eq!(port.applies.len(), 2);
     let resent = &port.applies[1].1;
     assert_eq!(resent.profile, "deep");
@@ -1491,6 +1502,393 @@ fn not_applied_and_session_answers_carry_their_notes() {
         }
     );
     // `session` binds the profile without writing a store from here.
+    assert!(port.sets.is_empty());
+}
+
+#[test]
+fn a_stale_draft_answer_is_not_applied_and_keeps_its_notes() {
+    let mut port = FakePort::default();
+    let mut remote = opened(&mut port);
+    remote
+        .apply(
+            &mut port,
+            ProfileApply::new("deep", ProfileApplyMode::Default),
+        )
+        .unwrap();
+    let notes = vec![ProfileNote {
+        level: ProfileNoteLevel::Warning,
+        text: "\"deep\" was changed in another session.".into(),
+    }];
+    assert_eq!(
+        answer(
+            &mut remote,
+            &mut port,
+            ConfigOutcome::Applied(apply_result(
+                ProfileApplyMode::Default,
+                ApplyProfileOutcome::Stale(notes.clone()),
+            )),
+        ),
+        ApplyAnswer::Stale { notes }
+    );
+    assert!(port.sets.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Drafts and `save_profile`: the screen's unsaved edits through Gentle Shell
+// ---------------------------------------------------------------------------
+
+/// A store holding `deep` with the routing and workflow it was saved with.
+fn stored_profile(model: &str, mode: OrchestratorMode, controlled: bool) -> ProfilesFile {
+    let mut routing = Routing::default();
+    routing.set("worker", entry(Some(model), None, None));
+    let file = create_profile(&ProfilesFile::default(), "deep", routing).unwrap();
+    let file = set_orchestrator_mode(&file, "deep", mode).unwrap();
+    set_controlled_engineering(&file, "deep", controlled).unwrap()
+}
+
+/// The shown profile's routing with its worker moved to `openai/beta`.
+fn edited_worker(file: &ProfilesFile) -> Routing {
+    let mut edited = file.get("deep").unwrap().clone();
+    edited.set("worker", entry(Some("openai/beta"), None, None));
+    edited
+}
+
+#[test]
+fn a_draft_carries_its_edits_and_a_base_the_saved_definition() {
+    let file = stored_profile("openai/alpha", OrchestratorMode::FullDelegation, true);
+    // Nothing but the routing changed: both options are omitted, so Gentle
+    // Shell keeps the stored ones (`full-delegation`, Controlled Engineering
+    // on).
+    let draft = ProfileDraft::edits(
+        &file,
+        "deep",
+        &edited_worker(&file),
+        OrchestratorMode::FullDelegation,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        draft.draft,
+        json!({"config": {"worker": {"model": "openai/beta"}}})
+    );
+    // `base` is the saved definition the screen read: its routing and the
+    // workflow options that are not the profile's defaults.
+    assert_eq!(
+        draft.base,
+        json!({
+            "config": {"worker": {"model": "openai/alpha"}},
+            "orchestratorMode": "full-delegation",
+            "controlledEngineering": true,
+        })
+    );
+    // An edited option is sent, even back to its default.
+    let edited_options = ProfileDraft::edits(
+        &file,
+        "deep",
+        file.get("deep").unwrap(),
+        OrchestratorMode::Organic,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        edited_options.draft,
+        json!({
+            "config": {"worker": {"model": "openai/alpha"}},
+            "orchestratorMode": "organic",
+            "controlledEngineering": false,
+        })
+    );
+    // A profile stored with the defaults has neither option in its base and a
+    // profile the screen did not read has no base at all.
+    let plain = stored_profile("openai/alpha", OrchestratorMode::Organic, false);
+    assert_eq!(
+        ProfileDraft::edits(
+            &plain,
+            "deep",
+            &edited_worker(&plain),
+            OrchestratorMode::Organic,
+            false,
+        )
+        .unwrap()
+        .base,
+        json!({"config": {"worker": {"model": "openai/alpha"}}})
+    );
+    assert_eq!(
+        ProfileDraft::edits(
+            &file,
+            "missing",
+            &edited_worker(&file),
+            OrchestratorMode::Organic,
+            false,
+        )
+        .unwrap()
+        .base,
+        Value::Null
+    );
+    // Nothing edited is no draft.
+    let shown = plain.get("deep").unwrap().clone();
+    assert_eq!(
+        ProfileDraft::edits(&plain, "deep", &shown, OrchestratorMode::Organic, false),
+        None
+    );
+}
+
+#[test]
+fn a_use_with_unsaved_edits_sends_a_session_draft_and_writes_nothing() {
+    let file = stored_profile("openai/alpha", OrchestratorMode::FullDelegation, true);
+    let draft = ProfileDraft::edits(
+        &file,
+        "deep",
+        &edited_worker(&file),
+        OrchestratorMode::FullDelegation,
+        true,
+    )
+    .unwrap();
+    let request = draft.use_in_session("deep");
+    assert_eq!(
+        request,
+        ProfileApply::drafted(
+            "deep",
+            ProfileApplyMode::Session,
+            json!({"config": {"worker": {"model": "openai/beta"}}}),
+            json!({
+                "config": {"worker": {"model": "openai/alpha"}},
+                "orchestratorMode": "full-delegation",
+                "controlledEngineering": true,
+            }),
+            None,
+        )
+    );
+    assert_eq!(request.save, None, "session mode never carries a save");
+    let mut port = FakePort::default();
+    let mut remote = opened(&mut port);
+    remote.apply(&mut port, request.clone()).unwrap();
+    assert_eq!(port.applies.last().unwrap().1, request);
+    assert!(port.sets.is_empty(), "profiles.json is not written first");
+    assert!(port.saves.is_empty());
+}
+
+#[test]
+fn making_default_with_unsaved_edits_sends_the_save_choice_or_the_saved_version() {
+    let file = stored_profile("openai/alpha", OrchestratorMode::Organic, false);
+    let draft = ProfileDraft::edits(
+        &file,
+        "deep",
+        &edited_worker(&file),
+        OrchestratorMode::Organic,
+        false,
+    )
+    .unwrap();
+    for (save, name) in [
+        (ProfileDraftSave::Draft, "draft"),
+        (ProfileDraftSave::Saved, "saved"),
+    ] {
+        let request = draft.make_default("deep", save);
+        assert_eq!(request.profile, "deep");
+        assert_eq!(request.mode, ProfileApplyMode::Default);
+        assert_eq!(request.save.map(ProfileDraftSave::as_str), Some(name));
+        assert_eq!(
+            request.draft,
+            Some(json!({"config": {"worker": {"model": "openai/beta"}}}))
+        );
+        assert_eq!(
+            request.base,
+            Some(json!({"config": {"worker": {"model": "openai/alpha"}}}))
+        );
+        let mut port = FakePort::default();
+        let mut remote = opened(&mut port);
+        remote.apply(&mut port, request.clone()).unwrap();
+        assert_eq!(port.applies.last().unwrap().1, request);
+        assert!(
+            port.sets.is_empty(),
+            "Gentle Shell saves the draft, not the screen"
+        );
+    }
+}
+
+fn save_result(
+    status: SaveProfileStatus,
+    notes: Vec<ProfileNote>,
+    confirmation: Option<(&str, &str, &str)>,
+) -> SaveProfileResult {
+    SaveProfileResult {
+        profile: "deep".into(),
+        status,
+        notes,
+        confirmation: confirmation.map(|(title, message, token)| ProfileConfirmation {
+            title: title.into(),
+            message: message.into(),
+            token: token.into(),
+        }),
+    }
+}
+
+/// Land the open save and turn Gentle Shell's answer into the screen's next
+/// step.
+fn save_answer(
+    remote: &mut Remote<&'static str>,
+    port: &mut FakePort,
+    outcome: ConfigOutcome,
+) -> SaveAnswer {
+    let (ticket, request) = port.saves.last().unwrap().clone();
+    match remote.land(port, ticket, outcome) {
+        Landed::Saved(landed, result) => {
+            assert_eq!(landed, request, "the answer is for the save sent");
+            SaveAnswer::new(&landed, result)
+        }
+        _ => panic!("a save answer lands as a save"),
+    }
+}
+
+#[test]
+fn a_save_goes_through_save_profile_and_its_refresh_is_resent_with_its_token() {
+    let file = stored_profile("openai/alpha", OrchestratorMode::FullDelegation, true);
+    let draft = ProfileDraft::edits(
+        &file,
+        "deep",
+        &edited_worker(&file),
+        OrchestratorMode::FullDelegation,
+        true,
+    )
+    .unwrap();
+    let request = draft.save("deep");
+    assert_eq!(
+        request,
+        ProfileSave::new(
+            "deep",
+            json!({"config": {"worker": {"model": "openai/beta"}}}),
+            json!({
+                "config": {"worker": {"model": "openai/alpha"}},
+                "orchestratorMode": "full-delegation",
+                "controlledEngineering": true,
+            }),
+        )
+    );
+    let mut port = FakePort::default();
+    let mut remote = opened(&mut port);
+    remote.save(&mut port, request.clone()).unwrap();
+    assert_eq!(port.saves.last().unwrap().1, request);
+    assert!(
+        port.sets.is_empty(),
+        "the Shell writes profiles.json, not the screen"
+    );
+
+    // The current default: saved, and Gentle Shell offers the routing refresh.
+    let notes = vec![ProfileNote {
+        level: ProfileNoteLevel::Info,
+        text: "Saved \"deep\". The global routing was not refreshed; Make default refreshes it."
+            .into(),
+    }];
+    let ask = save_answer(
+        &mut remote,
+        &mut port,
+        ConfigOutcome::Saved(save_result(
+            SaveProfileStatus::Saved,
+            notes.clone(),
+            Some((
+                "Apply profile \"deep\"?",
+                "Applying it will replace global routing. Continue?",
+                "t1",
+            )),
+        )),
+    );
+    let SaveAnswer::Refresh {
+        notes: shown,
+        title,
+        message,
+        retry,
+    } = ask
+    else {
+        panic!("Gentle Shell asked about the refresh")
+    };
+    assert_eq!(shown, notes);
+    assert_eq!(title, "Apply profile \"deep\"?");
+    assert_eq!(
+        message,
+        "Applying it will replace global routing. Continue?"
+    );
+    // Approving resends the same draft, `base` moved to the definition just
+    // saved (the draft with the options it left unchanged), and the token.
+    assert_eq!(
+        *retry,
+        request.confirmed(
+            "t1",
+            json!({
+                "config": {"worker": {"model": "openai/beta"}},
+                "orchestratorMode": "full-delegation",
+                "controlledEngineering": true,
+            }),
+        )
+    );
+    // Declining sends nothing more: the save stays.
+    assert_eq!(port.saves.len(), 1);
+    // The human's Apply resends it.
+    remote.save(&mut port, (*retry).clone()).unwrap();
+    assert_eq!(port.saves.last().unwrap().1, *retry);
+    let done = vec![ProfileNote {
+        level: ProfileNoteLevel::Info,
+        text: "Saved \"deep\". New sessions use the updated default.".into(),
+    }];
+    assert_eq!(
+        save_answer(
+            &mut remote,
+            &mut port,
+            ConfigOutcome::Saved(save_result(SaveProfileStatus::Saved, done.clone(), None,)),
+        ),
+        SaveAnswer::Saved(done)
+    );
+    assert!(port.sets.is_empty());
+}
+
+#[test]
+fn a_stale_save_answer_is_not_saved_and_keeps_its_notes() {
+    let mut port = FakePort::default();
+    let mut remote = opened(&mut port);
+    remote
+        .save(
+            &mut port,
+            ProfileSave::new(
+                "deep",
+                json!({"config": {}}),
+                json!({"config": {"worker": {"model": "openai/alpha"}}}),
+            ),
+        )
+        .unwrap();
+    let notes = vec![ProfileNote {
+        level: ProfileNoteLevel::Warning,
+        text: "\"deep\" was changed in another session.".into(),
+    }];
+    assert_eq!(
+        save_answer(
+            &mut remote,
+            &mut port,
+            ConfigOutcome::Saved(save_result(SaveProfileStatus::Stale, notes.clone(), None,)),
+        ),
+        SaveAnswer::Stale(notes.clone())
+    );
+    assert!(port.sets.is_empty(), "the Shell wrote nothing");
+    remote
+        .save(
+            &mut port,
+            ProfileSave::new(
+                "deep",
+                json!({"config": {}}),
+                json!({"config": {"worker": {"model": "openai/alpha"}}}),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        save_answer(
+            &mut remote,
+            &mut port,
+            ConfigOutcome::Saved(save_result(
+                SaveProfileStatus::NotSaved,
+                notes.clone(),
+                None,
+            )),
+        ),
+        SaveAnswer::NotSaved(notes)
+    );
     assert!(port.sets.is_empty());
 }
 
