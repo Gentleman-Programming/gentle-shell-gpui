@@ -1,8 +1,8 @@
 use super::{
-    Field, RemoteHost, apply_valid_remote_draft, dispatch_host_switch, switch_host, validation_key,
-    validation_text,
+    Field, RemoteHost, apply_valid_remote_draft, dispatch_host_switch, dispatch_remote_draft,
+    subscribe_remote_drafts, switch_host, validation_key, validation_text,
 };
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     TestAppContext, Window, div,
@@ -42,37 +42,37 @@ struct BlurFixture {
     refused: [Option<&'static str>; 3],
     saved: RemoteHost,
     sent: Vec<RemoteHost>,
-    blurs: usize,
+    blurs: [usize; 3],
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
 impl Render for BlurFixture {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         gpui_kit::component::v_flex().children(self.inputs.iter().enumerate().map(|(i, input)| {
             div()
                 .debug_selector(move || format!("blur-input-{i}"))
                 .child(Input::new(input))
+                .children(
+                    self.refused[i].map(|reason| super::error_notice(validation_text(cx, reason))),
+                )
         }))
     }
 }
 
 impl BlurFixture {
     fn on_blur(&mut self, field: Field, cx: &mut Context<Self>) {
-        self.blurs += 1;
-        let drafts = self
-            .inputs
-            .each_ref()
-            .map(|input| input.read(cx).value().to_string());
-        let (applied, reason) = apply_valid_remote_draft(
+        self.blurs[field.index()] += 1;
+        dispatch_remote_draft(
             self.saved.clone(),
-            field,
-            drafts.each_ref().map(String::as_str),
+            &self.inputs,
+            &mut self.refused,
+            cx,
+            |setting, _| {
+                self.saved = setting.clone();
+                self.sent.push(setting);
+            },
         );
-        self.refused[field.index()] = reason;
-        if let Some(setting) = applied {
-            self.saved = setting.clone();
-            self.sent.push(setting);
-        }
+        cx.notify();
     }
     fn switch(&mut self, enabled: bool, cx: &mut App) {
         dispatch_host_switch(
@@ -100,26 +100,13 @@ fn blur_before_rejected_switch_never_dispatches(cx: &mut TestAppContext) {
                 input
             })
         });
-        let subscriptions = Field::ALL
-            .into_iter()
-            .zip(&inputs)
-            .map(|(field, input)| {
-                cx.subscribe(
-                    input,
-                    move |this: &mut BlurFixture, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Blur) {
-                            this.on_blur(field, cx);
-                        }
-                    },
-                )
-            })
-            .collect();
+        let subscriptions = subscribe_remote_drafts(&inputs, cx, BlurFixture::on_blur);
         BlurFixture {
             inputs,
             refused: [None; 3],
             saved: RemoteHost::off("fixture.local"),
             sent: Vec::new(),
-            blurs: 0,
+            blurs: [0; 3],
             _subscriptions: subscriptions,
         }
     });
@@ -142,7 +129,7 @@ fn blur_before_rejected_switch_never_dispatches(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |this, cx| {
         assert!(
-            this.blurs > 0,
+            this.blurs.iter().sum::<usize>() > 0,
             "fixture must deliver a real InputEvent::Blur"
         );
         this.switch(true, cx);
@@ -154,17 +141,164 @@ fn blur_before_rejected_switch_never_dispatches(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn valid_trigger_shows_other_invalid_draft_refusal_on_enter_and_blur(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::shared::language::use_for_test("es", cx);
+    });
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let inputs = ["0.0.0.0", "47470", "fixture.local"].map(|text| {
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_value(text, window, cx);
+                input
+            })
+        });
+        let subscriptions = subscribe_remote_drafts(&inputs, cx, BlurFixture::on_blur);
+        BlurFixture {
+            inputs,
+            refused: [None; 3],
+            saved: RemoteHost::off("fixture.local"),
+            sent: Vec::new(),
+            blurs: [0; 3],
+            _subscriptions: subscriptions,
+        }
+    });
+    view.update_in(cx, |_, window, _| window.activate_window());
+    cx.run_until_parked();
+    for enter in [true, false] {
+        for (bad_index, bad) in [(0, "bad"), (1, "0"), (2, " ")] {
+            let trigger = (bad_index + 1) % 3;
+            view.update_in(cx, |this, window, cx| {
+                for (input, text) in this
+                    .inputs
+                    .iter()
+                    .zip(["0.0.0.0", "47470", "fixture.local"])
+                {
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                }
+                this.inputs[bad_index].update(cx, |input, cx| input.set_value(bad, window, cx));
+                this.refused = [None; 3];
+                this.blurs = [0; 3];
+                cx.notify();
+            });
+            cx.run_until_parked();
+            view.update_in(cx, |this, window, cx| {
+                this.inputs[trigger].update(cx, |input, cx| input.focus(window, cx));
+            });
+            cx.run_until_parked();
+            view.update(cx, |this, _| {
+                this.refused = [None; 3];
+                this.blurs = [0; 3];
+            });
+            if enter {
+                cx.simulate_keystrokes("enter");
+            } else {
+                view.update_in(cx, |this, window, cx| {
+                    this.inputs[bad_index].update(cx, |input, cx| input.focus(window, cx));
+                });
+            }
+            cx.run_until_parked();
+            view.update(cx, |this, cx| {
+                assert!(
+                    this.blurs[trigger] > 0,
+                    "{} trigger {trigger}, invalid {bad_index}: subscription counts {:?}",
+                    if enter { "Enter" } else { "Blur" },
+                    this.blurs
+                );
+                assert!(this.sent.is_empty());
+                assert_eq!(this.saved, RemoteHost::off("fixture.local"));
+                let reason = this.refused[bad_index].expect("invalid field must show refusal");
+                assert_ne!(
+                    validation_text(cx, reason),
+                    reason,
+                    "refusal must be localized"
+                );
+            });
+        }
+    }
+    for enter in [true, false] {
+        view.update_in(cx, |this, window, cx| {
+            for (input, text) in this.inputs.iter().zip(["127.0.0.1", "0", " "]) {
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+            this.sent.clear();
+            this.saved = RemoteHost::off("fixture.local");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, cx| {
+            this.inputs[0].update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |this, _| this.blurs = [0; 3]);
+        if enter {
+            cx.simulate_keystrokes("enter");
+        } else {
+            view.update_in(cx, |this, window, cx| {
+                this.inputs[1].update(cx, |input, cx| input.focus(window, cx));
+            });
+        }
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert!(
+                this.blurs[0] > 0,
+                "{} trigger 0, fields 1 and 2: subscription counts {:?}",
+                if enter { "Enter" } else { "Blur" },
+                this.blurs
+            );
+            assert_eq!(
+                this.refused.map(|error| error.is_some()),
+                [false, true, true]
+            );
+            assert!(this.sent.is_empty());
+            assert_eq!(this.saved, RemoteHost::off("fixture.local"));
+        });
+        view.update_in(cx, |this, window, cx| {
+            this.inputs[1].update(cx, |input, cx| input.set_value("1234", window, cx));
+            this.inputs[2].update(cx, |input, cx| input.set_value("updated.local", window, cx));
+        });
+        view.update_in(cx, |this, window, cx| {
+            this.inputs[0].update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            this.sent.clear();
+            this.blurs = [0; 3];
+        });
+        if enter {
+            cx.simulate_keystrokes("enter");
+        } else {
+            view.update_in(cx, |this, window, cx| {
+                this.inputs[1].update(cx, |input, cx| input.focus(window, cx));
+            });
+        }
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert!(
+                this.blurs[0] > 0,
+                "{} trigger 0, fields 1 and 2: subscription counts {:?}",
+                if enter { "Enter" } else { "Blur" },
+                this.blurs
+            );
+            assert_eq!(this.refused, [None; 3]);
+            assert_eq!(this.sent.len(), 1);
+            assert_eq!(this.saved.listen.to_string(), "127.0.0.1");
+            assert_eq!(this.saved.port, 1234);
+            assert_eq!(this.saved.reach, "updated.local");
+            assert!(!this.saved.enabled);
+        });
+    }
+}
+
 #[test]
 fn correcting_invalid_draft_applies_all_pending_valid_edits() {
     let saved = RemoteHost::off("fixture.local");
-    let (rejected, _) = apply_valid_remote_draft(
-        saved.clone(),
-        Field::Address,
-        ["127.0.0.1", "0", "fixture.local"],
-    );
+    let (rejected, _) =
+        apply_valid_remote_draft(saved.clone(), ["127.0.0.1", "0", "fixture.local"]);
     assert!(rejected.is_none());
-    let (applied, _) =
-        apply_valid_remote_draft(saved, Field::Port, ["127.0.0.1", "1234", "fixture.local"]);
+    let (applied, _) = apply_valid_remote_draft(saved, ["127.0.0.1", "1234", "fixture.local"]);
     let applied = applied.unwrap();
     assert_eq!(applied.listen.to_string(), "127.0.0.1");
     assert_eq!(applied.port, 1234);
@@ -173,9 +307,8 @@ fn correcting_invalid_draft_applies_all_pending_valid_edits() {
 #[test]
 fn valid_field_is_applied_when_all_drafts_are_valid() {
     let saved = RemoteHost::off("fixture.local");
-    let (applied, error) =
-        apply_valid_remote_draft(saved, Field::Port, ["0.0.0.0", "1234", "fixture.local"]);
-    assert!(error.is_none());
+    let (applied, error) = apply_valid_remote_draft(saved, ["0.0.0.0", "1234", "fixture.local"]);
+    assert_eq!(error, [None; 3]);
     assert_eq!(applied.unwrap().port, 1234);
 }
 

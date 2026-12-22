@@ -132,15 +132,56 @@ fn dispatch_host_switch(
 
 fn apply_valid_remote_draft(
     setting: RemoteHost,
-    field: Field,
     drafts: [&str; 3],
-) -> (Option<RemoteHost>, Option<&'static str>) {
-    let applied = field.apply(setting.clone(), drafts[field.index()]);
-    let reason = applied.as_ref().err().copied();
-    let complete = Field::ALL.into_iter().try_fold(setting, |current, each| {
-        each.apply(current, drafts[each.index()])
-    });
-    (complete.ok(), reason)
+) -> (Option<RemoteHost>, [Option<&'static str>; 3]) {
+    let mut candidate = setting;
+    let mut errors = [None; 3];
+    for field in Field::ALL {
+        match field.apply(candidate.clone(), drafts[field.index()]) {
+            Ok(updated) => candidate = updated,
+            Err(reason) => errors[field.index()] = Some(reason),
+        }
+    }
+    (
+        errors.iter().all(Option::is_none).then_some(candidate),
+        errors,
+    )
+}
+
+fn subscribe_remote_drafts<T: 'static>(
+    inputs: &[Entity<InputState>; 3],
+    cx: &mut Context<T>,
+    handler: fn(&mut T, Field, &mut Context<T>),
+) -> Vec<Subscription> {
+    Field::ALL
+        .into_iter()
+        .zip(inputs)
+        .map(|(field, input)| {
+            cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    handler(this, field, cx);
+                }
+            })
+        })
+        .collect()
+}
+
+fn dispatch_remote_draft(
+    setting: RemoteHost,
+    inputs: &[Entity<InputState>; 3],
+    refused: &mut [Option<&'static str>; 3],
+    cx: &mut App,
+    dispatch: impl FnOnce(RemoteHost, &mut App),
+) {
+    let drafts = inputs
+        .each_ref()
+        .map(|input| input.read(cx).value().to_string());
+    let (applied, errors) =
+        apply_valid_remote_draft(setting, drafts.each_ref().map(String::as_str));
+    *refused = errors;
+    if let Some(setting) = applied {
+        dispatch(setting, cx);
+    }
 }
 
 fn validation_key(reason: &str) -> Option<&'static str> {
@@ -391,18 +432,8 @@ impl RemoteUi {
                 state
             })
         });
-        let mut subscriptions: Vec<Subscription> = Field::ALL
-            .iter()
-            .zip(&inputs)
-            .map(|(field, input)| {
-                let field = *field;
-                cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        this.apply_remote_field(field, cx);
-                    }
-                })
-            })
-            .collect();
+        let mut subscriptions =
+            subscribe_remote_drafts(&inputs, cx, SettingsView::apply_remote_field);
         let machine_add = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(
                 cx,
@@ -596,23 +627,18 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Take what was typed in `field`: a valid value is saved and applied,
-    /// an invalid one is refused with the reason and changes nothing.
-    fn apply_remote_field(&mut self, field: Field, cx: &mut Context<Self>) {
+    /// Apply all valid drafts together, or show each refusal without saving.
+    fn apply_remote_field(&mut self, _field: Field, cx: &mut Context<Self>) {
         let Some(setting) = remote::get(cx).map(|remote| remote.setting().clone()) else {
             return;
         };
-        let drafts = self
-            .remote
-            .inputs
-            .each_ref()
-            .map(|input| input.read(cx).value().to_string());
-        let (applied, reason) =
-            apply_valid_remote_draft(setting, field, drafts.each_ref().map(String::as_str));
-        self.remote.refused[field.index()] = reason;
-        if let Some(setting) = applied {
-            remote::set(setting, cx);
-        }
+        dispatch_remote_draft(
+            setting,
+            &self.remote.inputs,
+            &mut self.remote.refused,
+            cx,
+            remote::set,
+        );
         cx.notify();
     }
 
