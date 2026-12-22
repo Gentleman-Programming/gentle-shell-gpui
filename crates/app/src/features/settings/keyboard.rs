@@ -35,6 +35,9 @@ struct Capture {
     keys: Option<String>,
     /// What those keys run now, when something else does.
     conflict: Option<String>,
+    /// The leader key itself, not an action: one keystroke, written as the
+    /// file's `leader`.
+    leader: bool,
 }
 
 impl KeymapUi {
@@ -157,16 +160,34 @@ impl SettingsView {
         let leader = crate::app::leader(cx);
         let live = crate::app::live_keymap(cx);
         if let Some(capture) = self.keymap.capture.as_mut() {
-            let keys =
-                core_keymap::capture_next(capture.keys.as_deref(), &stroke, leader.as_deref());
-            capture.conflict = core_keymap::conflict(
-                &capture.action,
-                &keys,
-                capture.context.as_deref(),
-                &live.defaults,
-                &live.user,
-            );
-            capture.keys = Some(keys);
+            let bound: Vec<_> = live
+                .defaults
+                .iter()
+                .cloned()
+                .chain(live.user.iter().filter_map(|u| {
+                    Some(core_keymap::DefaultKey {
+                        keys: u.keys.clone(),
+                        action: u.action.clone()?,
+                        context: u.context.clone(),
+                    })
+                }))
+                .collect();
+            if capture.leader {
+                capture.conflict =
+                    core_keymap::leader_warning(&stroke, &bound).map(|i| i.describe());
+                capture.keys = Some(stroke);
+            } else {
+                let keys =
+                    core_keymap::capture_next(capture.keys.as_deref(), &stroke, leader.as_deref());
+                capture.conflict = core_keymap::conflict(
+                    &capture.action,
+                    &keys,
+                    capture.context.as_deref(),
+                    &live.defaults,
+                    &live.user,
+                );
+                capture.keys = Some(keys);
+            }
         }
         cx.notify();
         true
@@ -180,7 +201,45 @@ impl SettingsView {
             context: row.context.clone(),
             keys: None,
             conflict: None,
+            leader: false,
         });
+        cx.notify();
+    }
+
+    /// "Change" waiting for the new leader key.
+    fn start_leader_capture(&mut self, cx: &mut Context<SettingsView>) {
+        self.keymap.error = None;
+        self.keymap.capture = Some(Capture {
+            action: String::new(),
+            label: language::text(cx, "settings.keyboard.shortcuts.leader_key"),
+            context: None,
+            keys: None,
+            conflict: None,
+            leader: true,
+        });
+        cx.notify();
+    }
+
+    /// Writes `leader` as the file's leader key and reloads the keymap.
+    fn save_leader(&mut self, leader: &str, cx: &mut Context<Self>) {
+        let current = crate::app::leader(cx);
+        let saved = keymap::edit(
+            || crate::app::keymap_template(&current, cx),
+            |text| core_keymap::edit_leader(text, leader),
+        );
+        self.finish_edit(saved, cx);
+    }
+
+    /// A save's outcome: a reload when it worked, the reason when not.
+    fn finish_edit(&mut self, saved: Result<(), String>, cx: &mut Context<Self>) {
+        match saved {
+            Ok(()) => {
+                self.keymap.error = None;
+                self.keymap.capture = None;
+                cx.emit(SettingsEvent::ReloadKeymap);
+            }
+            Err(e) => self.keymap.error = Some(e),
+        }
         cx.notify();
     }
 
@@ -194,15 +253,7 @@ impl SettingsView {
             || crate::app::keymap_template(&leader, cx),
             |text| core_keymap::edit(text, action, &edit, &live.defaults),
         );
-        match saved {
-            Ok(()) => {
-                self.keymap.error = None;
-                self.keymap.capture = None;
-                cx.emit(SettingsEvent::ReloadKeymap);
-            }
-            Err(e) => self.keymap.error = Some(e),
-        }
-        cx.notify();
+        self.finish_edit(saved, cx);
     }
 
     pub(super) fn keyboard_section(&self, cx: &mut Context<Self>) -> Div {
@@ -313,7 +364,7 @@ impl SettingsView {
                 language::text(cx, "settings.keyboard.no_match"),
             )));
         }
-        let mut list = v_flex().pt_2();
+        let mut list = v_flex().pt_2().child(self.leader_row(cx));
         for row in rows {
             let under = capture.filter(|c| c.action == row.action);
             list = list.child(self.shortcut_row(row, cx));
@@ -327,6 +378,7 @@ impl SettingsView {
     fn capture_panel(&self, capture: &Capture, cx: &mut Context<Self>) -> Div {
         let keys = capture.keys.clone();
         let action = capture.action.clone();
+        let capture_leader = capture.leader;
         v_flex()
             .debug_selector(|| "shortcut-capture".into())
             .mt_2()
@@ -374,17 +426,107 @@ impl SettingsView {
                     .child(div().flex_1())
                     .child(
                         ActionButton::new("shortcut-capture-save")
+                            .debug_selector(|| "shortcut-capture-save".into())
                             .primary()
                             .small()
                             .label(language::text(cx, "settings.keyboard.shortcuts.save"))
                             .disabled(keys.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(keys) = keys.clone() {
+                                if capture_leader {
+                                    if let Some(keys) = keys.clone() {
+                                        this.save_leader(&keys, cx);
+                                    }
+                                } else if let Some(keys) = keys.clone() {
                                     this.save_keymap_edit(&action, Edit::Change(keys), cx);
                                 }
                             })),
                     ),
             )
+    }
+
+    /// The leader key above the shortcuts: what it is now, a change that
+    /// waits for one keystroke, and the way back to the default.
+    fn leader_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let leader = crate::app::leader(cx);
+        let default = leader.as_deref() == Some(core_keymap::DEFAULT_LEADER);
+        h_flex()
+            .id("shortcut-leader-row")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "settings.keyboard.shortcuts.leader_key"))
+            .debug_selector(|| "shortcut-row-leader".into())
+            .px_3()
+            .py_2()
+            .gap_4()
+            .items_center()
+            .rounded_lg()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.start_leader_capture(cx)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(ui::fg())
+                            .child(language::text(cx, "settings.keyboard.shortcuts.leader_key")),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(
+                                cx,
+                                "settings.keyboard.shortcuts.leader_hint",
+                            )),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_end()
+                    .child(ui::kbd(display_keys(leader.as_deref().unwrap_or("")))),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .child(
+                        ActionButton::new("shortcut-leader-change")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Pencil))
+                            .tooltip(language::text(cx, "settings.keyboard.shortcuts.change"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.start_leader_capture(cx);
+                            })),
+                    )
+                    .child(
+                        ActionButton::new("shortcut-leader-reset")
+                            .debug_selector(|| "shortcut-leader-reset".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Undo2))
+                            .disabled(default)
+                            .tooltip(language::text(
+                                cx,
+                                "settings.keyboard.shortcuts.leader_reset",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.save_leader(core_keymap::DEFAULT_LEADER, cx);
+                            })),
+                    ),
+            )
+            .test_support()
     }
 
     fn shortcut_row(&self, row: ActionRow, cx: &mut Context<Self>) -> impl IntoElement {
@@ -715,5 +857,90 @@ mod capture_tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("floating-terminal").is_none());
+    }
+
+    /// Changing the leader from the Shortcuts page writes it to keymap.json
+    /// only on Save, and every place that shows the leader follows: the row
+    /// above the shortcuts, a leader-prefixed shortcut's keys, the app's
+    /// leader.
+    #[gpui::test]
+    fn changing_the_leader_key_reaches_every_shortcut(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        const NAME: &str = "features::settings::keyboard::capture_tests::changing_the_leader_key_reaches_every_shortcut";
+        if isolated_with_shell(NAME, false) {
+            return;
+        }
+        let path = crate::shared::keymap::path().unwrap();
+        assert!(!path.exists(), "an isolated copy starts without a keymap");
+        let (settings, mut cx) = settings_capture_window(cx);
+        let shown = |cx: &VisualTestContext| {
+            settings.read_with(cx, |s, _| {
+                s.keymap.capture.as_ref().and_then(|c| c.keys.clone())
+            })
+        };
+        let compact_sidebar_keys = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let live = crate::app::live_keymap(cx);
+                core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::ToggleCompactSidebar")
+                    .unwrap()
+                    .keys
+                    .into_iter()
+                    .map(|key| key.keys)
+                    .collect::<Vec<String>>()
+            })
+        };
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                this.start_leader_capture(cx); // Keyboard → Shortcuts → the leader's Change
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            compact_sidebar_keys(&mut cx)
+                .iter()
+                .any(|k| k.starts_with("ctrl-space")),
+            "the default leader"
+        );
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(shown(&cx).as_deref(), Some("ctrl-tab"));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!path.exists(), "no leader saved without Save");
+        let save = cx.debug_bounds("shortcut-capture-save").unwrap().center();
+        cx.simulate_click(save, Modifiers::none());
+        cx.run_until_parked();
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(file.contains("\"leader\": \"ctrl-tab\""), "{file}");
+        assert_eq!(
+            cx.update(|_, cx| crate::app::leader(cx)).as_deref(),
+            Some("ctrl-tab")
+        );
+        let keys = compact_sidebar_keys(&mut cx);
+        assert!(
+            keys.iter().any(|k| k.starts_with("ctrl-tab")),
+            "the shortcuts list follows: {keys:?}"
+        );
+        assert!(keys.iter().all(|k| !k.starts_with("ctrl-space")));
+
+        // The way back.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let reset = cx.debug_bounds("shortcut-leader-reset").unwrap().center();
+        cx.simulate_click(reset, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::app::leader(cx)).as_deref(),
+            Some(core_keymap::DEFAULT_LEADER)
+        );
+        assert!(
+            compact_sidebar_keys(&mut cx)
+                .iter()
+                .any(|k| k.starts_with("ctrl-space"))
+        );
     }
 }
