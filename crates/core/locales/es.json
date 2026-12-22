@@ -348,7 +348,7 @@
   "settings.keyboard.shortcuts.reset_tooltip": "Volver a las teclas predeterminadas",
   "settings.keyboard.shortcuts.unbind": "Desasignar",
   "settings.keyboard.shortcuts.unbind_tooltip": "Ninguna tecla lo ejecuta",
-  "settings.keyboard.shortcuts.in_terminal": "En la terminal",
+  "settings.keyboard.shortcuts.in_terminal": "Siempre en la terminal",
   "settings.keyboard.shortcuts.in_terminal_no_keys": "Asigna teclas para mantenerla en una terminal.",
   "settings.notifications.section": "Notificaciones",
   "settings.notifications.file": "Archivo",

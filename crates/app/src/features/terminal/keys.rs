@@ -1234,14 +1234,18 @@ mod tests {
         route.first().map(|binding| binding.action().name())
     }
 
-    /// The leader never starts in a terminal, whatever the policy: a binding
-    /// that starts with the leader prefix is covered there under App first
-    /// too, so its keys reach the shell.
+    /// The leader starts in a terminal with App first (its sequences run
+    /// the app's command there) and never with Terminal first (they are
+    /// covered, so their keys reach the shell), in a focused terminal and in
+    /// a terminal pane that owns the keys alike.
     #[gpui::test]
-    fn the_leader_never_starts_in_a_terminal_whatever_the_policy(cx: &mut TestAppContext) {
+    fn the_leader_starts_in_a_terminal_only_with_app_first(cx: &mut TestAppContext) {
         use gentle_core::terminal_shortcuts::Policy;
         cx.update(gpui_kit::init);
-        for policy in Policy::ALL {
+        for (policy, in_terminal) in [
+            (Policy::AppFirst, Some("gentle::FocusPaneLeft")),
+            (Policy::TerminalFirst, None),
+        ] {
             cx.update(|cx| crate::shared::terminal_shortcuts::set(policy, cx));
             for contexts in [
                 &["GentleWorkspace", "Terminal"][..],
@@ -1249,7 +1253,7 @@ mod tests {
             ] {
                 assert_eq!(
                     route_sequence(cx, &["ctrl-space", "h"], contexts),
-                    None,
+                    in_terminal,
                     "{policy:?} {contexts:?}"
                 );
             }

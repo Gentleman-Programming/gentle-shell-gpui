@@ -630,8 +630,9 @@ pub(crate) fn bind_keys(cx: &mut App) -> Vec<String> {
 /// a crash at launch. With Shortcuts in terminal set to App first
 /// (`shared::terminal_shortcuts`) the cover is made for the chords of
 /// `gentle_core::terminal_shortcuts::TERMINAL_KEEPS` only, off macOS, and
-/// for the leader's sequences always, so every other app shortcut runs in a
-/// focused terminal while the leader still never starts there.
+/// for the leader's sequences never, so every other app shortcut runs in a
+/// focused terminal and the leader starts there; with all keys on the
+/// leader's sequences are covered like every other.
 fn take_app_shortcuts(cx: &mut App) -> Vec<String> {
     use std::rc::Rc;
 

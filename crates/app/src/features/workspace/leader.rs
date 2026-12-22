@@ -2,11 +2,11 @@
 //! whatever view had focus (composer, Files, Changes, the canvas), so a lone
 //! ⌃Space waits for the next key instead of timing out into that view. The
 //! leader wins over a key of the focused view with the same keys (text
-//! fields bind `ctrl-a`); pressing it twice runs that key's action. It does
-//! not start while the active pane is a terminal: every key there, the
-//! leader's and the app's shortcuts with it, goes to the shell, until a
-//! `keymap.json` entry binds those keys again (that keymap is what
-//! `leader_twice_in_a_terminal_sends_the_leader_keystroke` describes).
+//! fields bind `ctrl-a`); pressing it twice runs that key's action. It
+//! starts in a terminal whose pane keeps the app's shortcuts (all keys off):
+//! a sequence runs the app's command, and the leader twice sends the shell
+//! the keystroke. With all keys on every key there, the leader's included,
+//! goes to the shell.
 //! Esc cancels and gives focus back exactly as it was.
 
 use super::*;
@@ -96,7 +96,7 @@ impl LeaderSelection {
 }
 
 impl Workspace {
-    /// With Shortcuts in terminal set to App first, a key pressed while a
+    /// With all keys off (the pane keeps the app's shortcuts), a key pressed while a
     /// terminal has the keyboard (the active pane's shell, or the floating
     /// shell shown) that is the first of an app binding the terminal does
     /// not cover: noted once a run, before GPUI runs the binding. Observing
@@ -247,8 +247,11 @@ impl Workspace {
             || self.pane_mode
             || self.overlay.is_some()
             || self.floating_terminal_visible()
-            // The shell of the active pane takes the leader keystroke itself.
-            || self.terminal_owns_keys()
+            // With all keys on, the shell of the active pane takes the leader
+            // keystroke itself.
+            || (self.terminal_owns_keys()
+                && self.terminal_pane_policy()
+                    == gentle_core::terminal_shortcuts::Policy::TerminalFirst)
             || window.has_pending_keystrokes()
         {
             return false;
@@ -297,15 +300,12 @@ mod tests {
         assert_eq!(action.name(), crate::features::workspace::FocusFiles.name());
     }
 
-    /// With the default keymap the leader does not start from a focused
-    /// terminal: the cover the terminal puts over the app's shortcuts covers
-    /// its sequences too, so the prefix alone is neither pending nor routed,
-    /// and the keystroke goes to the shell. Alone in the workspace it still
-    /// starts.
+    /// With App first (the default) the leader starts from a focused
+    /// terminal: nothing covers its sequences there, so the prefix alone
+    /// waits. With Terminal first the cover takes them, so the prefix alone
+    /// is neither pending nor routed, and the keystroke goes to the shell.
     #[gpui::test]
-    fn the_leader_does_not_start_in_a_focused_terminal_with_the_default_keymap(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_leader_starts_in_a_focused_terminal_unless_all_keys_go_to_it(cx: &mut TestAppContext) {
         use crate::features::terminal::KEY_CONTEXT;
         use gpui_kit::KeyContext;
 
@@ -322,15 +322,44 @@ mod tests {
             let (bindings, pending) =
                 map.bindings_for_input(std::slice::from_ref(&prefix), &terminal);
             assert!(
+                bindings.is_empty() && pending,
+                "with App first the leader alone must wait in a terminal: {bindings:?} {pending}"
+            );
+            assert!(
+                LeaderSelection::start(&prefix, DEFAULT_LEADER, terminal.clone(), &map).is_some(),
+                "the leader starts in a focused terminal with App first"
+            );
+        });
+
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            );
+        });
+        let messages =
+            cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+        assert!(messages.is_empty(), "{messages:?}");
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let map = keymap.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(&prefix), &terminal);
+            assert!(
                 bindings.is_empty() && !pending,
-                "the leader alone must reach the shell in a terminal, not wait or run"
+                "with Terminal first the leader alone must reach the shell, not wait or run"
             );
             assert!(
                 LeaderSelection::start(&prefix, DEFAULT_LEADER, terminal, &map).is_none(),
-                "the leader must not start in a focused terminal"
+                "the leader must not start in a focused terminal with Terminal first"
             );
+        });
 
-            let alone = vec![workspace];
+        // Alone in the workspace it always starts.
+        let alone = vec![workspace];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let map = keymap.borrow();
             let (bindings, pending) = map.bindings_for_input(std::slice::from_ref(&prefix), &alone);
             assert!(bindings.is_empty(), "the leader alone runs nothing yet");
             assert!(

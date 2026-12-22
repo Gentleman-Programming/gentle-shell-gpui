@@ -1446,9 +1446,12 @@ mod tests {
             let runs: Vec<String> = route.iter().map(|b| b.action().name().into()).collect();
             (bound, runs, pending)
         });
-        // One binding; in a focused terminal the pane's no-op of the same keys
-        // takes it, so nothing runs there.
-        assert_eq!((bound, runs, pending), (1, Vec::<String>::new(), false));
+        // One binding, and in a focused terminal with all keys off (the
+        // default) the leader's sequence runs it there too.
+        assert_eq!(
+            (bound, runs, pending),
+            (1, vec!["gentle::ToggleCompactSidebar".to_string()], false)
+        );
 
         let user = keymap::parse(
             r#"{"bindings":[{"keys":"ctrl-alt-b","action":"gentle::ToggleCompactSidebar"}]}"#,

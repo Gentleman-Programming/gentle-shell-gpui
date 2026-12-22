@@ -348,7 +348,7 @@
   "settings.keyboard.shortcuts.reset_tooltip": "Back to the default keys",
   "settings.keyboard.shortcuts.unbind": "Unbind",
   "settings.keyboard.shortcuts.unbind_tooltip": "No keys run it",
-  "settings.keyboard.shortcuts.in_terminal": "In terminal",
+  "settings.keyboard.shortcuts.in_terminal": "Always in terminal",
   "settings.keyboard.shortcuts.in_terminal_no_keys": "Bind keys to keep it in a terminal.",
   "settings.notifications.section": "Notifications",
   "settings.notifications.file": "File",

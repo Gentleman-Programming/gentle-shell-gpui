@@ -2432,6 +2432,38 @@ mod tests {
         cx.simulate_keystrokes(chord);
         assert_eq!(panes(&cx), before + 2);
         assert_eq!(notes(&mut cx), 1, "once a run is enough");
+
+        // With all keys off the leader starts in that terminal, and pressed
+        // twice it sends the shell NUL (the interceptor's step is called by
+        // hand here: the test window installs none).
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+            let _ = window.draw(cx);
+        });
+        let typed = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.panes[&ws.focused_pane().unwrap()]
+                    .terminal_view()
+                    .unwrap()
+                    .read(cx)
+                    .typed()
+            })
+        };
+        let start = typed(&mut cx).len();
+        let leader = gpui_kit::Keystroke::parse("ctrl-space").unwrap();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.leader_key(&leader, window, cx);
+                assert!(
+                    ws.leader.is_some(),
+                    "the leader starts in a terminal with all keys off"
+                );
+                ws.leader_key(&leader, window, cx);
+                assert!(ws.leader.is_none(), "the leader twice ends the guide");
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(typed(&mut cx)[start..], [0u8], "the leader twice is NUL");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

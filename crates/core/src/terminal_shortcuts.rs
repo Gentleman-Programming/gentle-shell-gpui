@@ -31,9 +31,9 @@ pub const TERMINAL_KEEPS: [&str; 26] = [
 ];
 
 /// Whether a terminal covers an app binding with `keys` (as the keymap
-/// spells them) under `policy`: always a binding that starts with the
-/// leader prefix (`leader`), so the leader never starts in a terminal;
-/// with Terminal first always; with App first only off macOS, and only a
+/// spells them) under `policy`: with Terminal first always, a binding that
+/// starts with the leader prefix (`leader`) included, so the leader never
+/// starts there; with App first only off macOS, and only a
 /// chord of [`TERMINAL_KEEPS`] (the app's chords there are ⌘ chords, which
 /// no shell or TUI uses, so on macOS nothing else is covered). The keys are
 /// the bound ones: on Linux with the command key Super, a chord written with
@@ -42,7 +42,7 @@ pub fn covers(keys: &str, policy: Policy, macos: bool, leader: Option<&str>) -> 
     let mut strokes = keys.split_whitespace();
     let first = strokes.next().unwrap_or(keys);
     if leader.is_some_and(|prefix| crate::keymap::same_keys(first, prefix)) {
-        return true;
+        return policy == Policy::TerminalFirst;
     }
     match policy {
         Policy::TerminalFirst => true,
@@ -99,30 +99,37 @@ mod tests {
         assert!(covers("ctrl-k x", Policy::AppFirst, false, None));
     }
 
-    /// The leader never starts in a terminal: a binding whose first keystroke
-    /// is the leader prefix is covered with either policy and on every
-    /// system; a later keystroke that equals the prefix does not count.
+    /// The leader starts in a terminal with App first (its sequences are
+    /// the app's there, and ⌃Space ⌃Space still sends the shell NUL) and
+    /// never with Terminal first: a binding whose first keystroke is the
+    /// leader prefix is covered then, on every system; a later keystroke
+    /// that equals the prefix does not count.
     #[test]
-    fn a_leader_sequence_is_always_covered() {
-        for policy in Policy::ALL {
-            for macos in [true, false] {
-                for keys in ["ctrl-space h", "ctrl-space ctrl-space"] {
-                    assert!(covers(keys, policy, macos, Some("ctrl-space")), "{keys}");
-                }
-                // Under App first the same chords are not covered.
-                assert!(!covers(
-                    "cmd-shift-t",
-                    Policy::AppFirst,
-                    macos,
-                    Some("ctrl-space")
-                ));
-                assert!(!covers(
-                    "cmd-shift-t ctrl-space",
-                    Policy::AppFirst,
-                    macos,
-                    Some("ctrl-space")
-                ));
+    fn a_leader_sequence_is_covered_only_with_terminal_first() {
+        for macos in [true, false] {
+            for keys in ["ctrl-space h", "ctrl-space ctrl-space"] {
+                assert!(
+                    covers(keys, Policy::TerminalFirst, macos, Some("ctrl-space")),
+                    "{keys}"
+                );
+                assert!(
+                    !covers(keys, Policy::AppFirst, macos, Some("ctrl-space")),
+                    "{keys}"
+                );
             }
+            // Under App first the same chords are not covered.
+            assert!(!covers(
+                "cmd-shift-t",
+                Policy::AppFirst,
+                macos,
+                Some("ctrl-space")
+            ));
+            assert!(!covers(
+                "cmd-shift-t ctrl-space",
+                Policy::AppFirst,
+                macos,
+                Some("ctrl-space")
+            ));
         }
         // No leader ("leader": null): nothing changes.
         assert!(!covers("ctrl-space h", Policy::AppFirst, true, None));
