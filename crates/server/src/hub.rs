@@ -124,6 +124,8 @@ struct Seen {
     os: Option<String>,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
+    /// Whether it listed them since it last connected.
+    current: bool,
     /// A number for each listed session's activity, new each time it changes
     /// or the session is listed again after being gone ([`revision`]): lists
     /// arrive one by one, the phone feed's signal may not.
@@ -144,6 +146,7 @@ impl Seen {
             last_seen: None,
             os: None,
             sessions: Vec::new(),
+            current: false,
             generations: std::collections::HashMap::new(),
         }
     }
@@ -179,6 +182,7 @@ impl Seen {
         }
         self.generations = generations;
         self.sessions = sessions;
+        self.current = true;
     }
 
     /// Its connection is gone, or reaching it failed: what it said last
@@ -188,6 +192,7 @@ impl Seen {
             self.last_seen = Some(now);
         }
         self.status = Status::Unreachable;
+        self.current = false;
     }
 
     /// The phone's entry for it (`/api/events`).
@@ -225,6 +230,7 @@ impl Seen {
             "host": host,
             "status": self.status.as_str(),
             "lastSeen": self.last_seen,
+            "current": self.current,
             "sessions": sessions,
         })
     }
@@ -1451,6 +1457,7 @@ mod tests {
         ]);
         let entry = seen.to_json("ssh://me@box", "box", false);
         assert_eq!(entry["status"], "connected");
+        assert_eq!(entry["current"], true);
         assert_eq!(entry["os"], "linux");
         assert_eq!(entry["sessions"][0]["state"], "working");
         // A session closed with undo is out of every list a person sees.
@@ -1475,9 +1482,10 @@ mod tests {
         seen.lost(9_000);
         assert_eq!(seen.to_json("x", "x", false)["lastSeen"], 5_000);
 
-        // Back: as it says now.
+        // Back: as last known, until it lists them again.
         seen.connected(10_000, None);
         let entry = seen.to_json("x", "x", false);
+        assert_eq!(entry["current"], false);
         assert_eq!(
             (&entry["status"], &entry["lastSeen"], &entry["os"]),
             (&json!("connected"), &json!(10_000), &json!("linux"))

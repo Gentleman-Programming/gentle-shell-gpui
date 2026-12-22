@@ -5234,6 +5234,17 @@ fn ntfy_watched_session(name: &str) -> (Scratch, Connection, String, std::net::T
     let project = scratch.0.join("project");
     let session = open_for_sweep(&client, &project);
     attach_for_sweep(&client, &session);
+    // The notifier samples on a thread of its own: once it told of a question,
+    // it follows this session.
+    let ask = json!({"type": "ask", "tag": "q1"});
+    sent(&client, &session, "ask", ask, "waiting");
+    assert!(
+        told_within(&listener, Duration::from_secs(10)),
+        "no notifier"
+    );
+    let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    listed_as(&client, "idle");
     (scratch, client, session, listener)
 }
 
