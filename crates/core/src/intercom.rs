@@ -434,6 +434,7 @@ pub struct Intercom {
     screen: Screen,
     show_address: String,
     draft: LinkDraft,
+    name_from_device: bool,
     draft_epoch: u64,
     tailnet: Vec<TailnetDevice>,
     status_requested: bool,
@@ -463,6 +464,7 @@ impl Intercom {
             screen: Screen::Closed,
             show_address: String::new(),
             draft: LinkDraft::default(),
+            name_from_device: false,
             draft_epoch: 0,
             tailnet: Vec::new(),
             status_requested: false,
@@ -482,6 +484,7 @@ impl Intercom {
         self.generation += 1;
         self.show_address.clear();
         self.draft = LinkDraft::default();
+        self.name_from_device = false;
         self.draft_epoch += 1;
         self.tailnet.clear();
         self.status_requested = false;
@@ -514,9 +517,13 @@ impl Intercom {
         match &self.screen {
             Screen::ShowCode(data) if !data.state.is_end() => match in_flight_same {
                 Some(Kind::PairStart) | Some(Kind::PairDecide(_)) => {}
+                _ if data.deciding == Some(Decision::Reject) => {}
                 _ => reject_pair = Some(data.pairing.pairing_id.clone()),
             },
-            Screen::LinkWords(data) if !matches!(in_flight_same, Some(Kind::LinkDecide(_))) => {
+            Screen::LinkWords(data)
+                if !matches!(in_flight_same, Some(Kind::LinkDecide(_)))
+                    && data.deciding != Some(Decision::Reject) =>
+            {
                 reject_link = Some(data.link_id.clone());
             }
             _ => {}
@@ -691,6 +698,12 @@ impl Intercom {
                 self.draft.address = device.address;
                 if (1..=MAX_NAME_UNITS).contains(&device.name.encode_utf16().count()) {
                     self.draft.name = device.name;
+                    self.name_from_device = true;
+                } else {
+                    if self.name_from_device {
+                        self.draft.name.clear();
+                    }
+                    self.name_from_device = false;
                 }
                 if self.draft.port.trim().is_empty() {
                     self.draft.port = DEFAULT_PORT.to_string();
@@ -816,6 +829,9 @@ impl Intercom {
     fn set_link_field(&mut self, field: Field, value: String) -> bool {
         if !matches!(self.screen, Screen::TypeForm { .. }) {
             return false;
+        }
+        if matches!(field, Field::Name) {
+            self.name_from_device = false;
         }
         let slot = match field {
             Field::Address => &mut self.draft.address,
@@ -1259,15 +1275,14 @@ impl Intercom {
             },
         };
         self.events.push(Event::OutcomeNotice(outcome.clone()));
-        if !current {
+        if current && matches!(self.screen, Screen::LinkWaiting { .. }) {
+            self.screen = Screen::ShowResult(outcome);
             return;
         }
-        match &mut self.screen {
-            Screen::LinkWaiting { .. } => self.screen = Screen::ShowResult(outcome),
-            Screen::TypeForm { error } if matches!(error, Some(FormError::LinkWaiting)) => {
-                *error = None;
-            }
-            _ => {}
+        if let Screen::TypeForm { error } = &mut self.screen
+            && matches!(error, Some(FormError::LinkWaiting))
+        {
+            *error = None;
         }
     }
 
@@ -2717,6 +2732,126 @@ mod tests {
         let _ = missing.next_command().expect("pair_decide");
         missing.on_pair_decide(Err(failure(ErrorKind::PairingNotFound)));
         assert!(missing.next_command().is_none());
+    }
+
+    #[test]
+    fn closing_after_no_while_its_reject_is_queued_sends_one_reject() {
+        let mut pair = confirming_machine();
+        pair.apply(Action::PairNo);
+        pair.close();
+        assert!(matches!(
+            pair.next_command(),
+            Some(Command::PairDecide { pairing_id, decision: Decision::Reject })
+                if pairing_id == "pair-1"
+        ));
+        pair.on_pair_decide(Ok(PairStatusInfo {
+            state: PairState::Rejected,
+            ..confirming(&["a"])
+        }));
+        assert!(pair.next_command().is_none(), "one pair reject");
+
+        let mut link = open();
+        link.apply(Action::TypeCode);
+        let _ = link.next_command().expect("status");
+        link.on_status(Ok(StatusInfo::default()));
+        link.apply(Action::SetLinkAddress("studio.local".into()));
+        link.apply(Action::SetLinkCode("K7Q2".into()));
+        link.apply(Action::StartLink);
+        let _ = link.next_command().expect("link_start");
+        link.on_link_start(Ok(LinkStartInfo {
+            link_id: "link-1".into(),
+            words: vec!["amber".into(), "river".into(), "stone".into()],
+            peer_name: "Studio".into(),
+        }));
+        link.apply(Action::LinkNo);
+        link.close();
+        assert!(matches!(
+            link.next_command(),
+            Some(Command::LinkDecide { link_id, decision: Decision::Reject })
+                if link_id == "link-1"
+        ));
+        link.on_link_decide(Ok(LinkDecideInfo {
+            state: PairState::Rejected,
+            peer_name: "Studio".into(),
+            replaced: None,
+            message: "No.".into(),
+        }));
+        assert!(link.next_command().is_none(), "one link reject");
+    }
+
+    #[test]
+    fn a_reopened_dialog_clears_a_stale_link_waiting_error() {
+        let mut m = open();
+        m.apply(Action::TypeCode);
+        let _ = m.next_command().expect("status");
+        m.on_status(Ok(StatusInfo::default()));
+        m.apply(Action::SetLinkAddress("studio.local".into()));
+        m.apply(Action::SetLinkCode("K7Q2".into()));
+        m.apply(Action::StartLink);
+        let _ = m.next_command().expect("link_start");
+        m.on_link_start(Ok(LinkStartInfo {
+            link_id: "link-1".into(),
+            words: vec!["amber".into(), "river".into(), "stone".into()],
+            peer_name: "Studio".into(),
+        }));
+        m.apply(Action::LinkYes);
+        let _ = m.next_long_command().expect("long confirm");
+        m.close();
+        m.open();
+        m.apply(Action::TypeCode);
+        assert!(matches!(
+            m.screen(),
+            Screen::TypeForm {
+                error: Some(FormError::LinkWaiting)
+            }
+        ));
+        m.on_link_confirm(Ok(linked("Studio", None, "Linked.")));
+        assert!(
+            matches!(m.screen(), Screen::TypeForm { error: None }),
+            "got {:?}",
+            m.screen()
+        );
+    }
+
+    #[test]
+    fn picking_a_device_clears_only_name_it_prefilled() {
+        let mut m = open();
+        m.apply(Action::TypeCode);
+        let _ = m.next_command().expect("status");
+        m.on_status(Ok(StatusInfo {
+            tailnet: vec![
+                TailnetDevice {
+                    name: "Studio".into(),
+                    address: "100.64.0.2".into(),
+                },
+                TailnetDevice {
+                    name: String::new(),
+                    address: "100.64.0.3".into(),
+                },
+                TailnetDevice {
+                    name: "x".repeat(MAX_NAME_UNITS + 1),
+                    address: "100.64.0.4".into(),
+                },
+            ],
+        }));
+        m.apply(Action::SelectTailnetDevice(0));
+        assert_eq!(m.draft().name, "Studio");
+        m.apply(Action::SelectTailnetDevice(1));
+        assert_eq!(
+            m.draft().name,
+            "",
+            "empty second device clears prefilled name"
+        );
+        m.apply(Action::SelectTailnetDevice(0));
+        m.apply(Action::SelectTailnetDevice(2));
+        assert_eq!(
+            m.draft().name,
+            "",
+            "overlong second device clears prefilled name"
+        );
+        m.apply(Action::SetLinkName("Careful".into()));
+        m.apply(Action::SelectTailnetDevice(1));
+        assert_eq!(m.draft().name, "Careful", "typed name is kept");
     }
 
     #[test]
