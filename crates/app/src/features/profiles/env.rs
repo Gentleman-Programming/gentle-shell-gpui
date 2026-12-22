@@ -526,7 +526,7 @@ impl ProfileDraft {
 /// The saved definition the screen last read for `name`: its routing, plus
 /// the workflow options that are not the profile's defaults (`organic`, off
 /// are omitted). `null` when the store has no such profile.
-fn base_definition(file: &ProfilesFile, name: &str) -> Value {
+pub(super) fn base_definition(file: &ProfilesFile, name: &str) -> Value {
     let Some(routing) = file.get(name) else {
         return Value::Null;
     };
@@ -542,22 +542,6 @@ fn base_definition(file: &ProfilesFile, name: &str) -> Value {
         base.insert("controlledEngineering".into(), json!(true));
     }
     Value::Object(base)
-}
-
-/// The definition a save just wrote: the draft's routing and options, with an
-/// option the draft omitted (unchanged) taken from `base`. This is the `base`
-/// an approved routing refresh resends.
-pub(crate) fn saved_definition(draft: &Value, base: &Value) -> Value {
-    let mut saved = Map::new();
-    if let Some(config) = draft.get("config") {
-        saved.insert("config".into(), config.clone());
-    }
-    for option in ["orchestratorMode", "controlledEngineering"] {
-        if let Some(value) = draft.get(option).or_else(|| base.get(option)) {
-            saved.insert(option.into(), value.clone());
-        }
-    }
-    Value::Object(saved)
 }
 
 /// What the screen does with Gentle Shell's answer to an apply.
@@ -610,13 +594,14 @@ impl ApplyAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SaveAnswer {
     /// Saved, and Gentle Shell offers the guarded global apply that brings
-    /// the routing in line: show its dialog exactly. Approving resends
-    /// `retry`; declining sends nothing and the save stays.
+    /// the routing in line: show its dialog exactly. Approving resends the
+    /// request with `token` and `base` set to the definition the screen
+    /// adopted; declining sends nothing and the save stays.
     Refresh {
         notes: Vec<ProfileNote>,
         title: String,
         message: String,
-        retry: Box<ProfileSave>,
+        token: String,
     },
     /// Saved; the notes are the screen's notices.
     Saved(Vec<ProfileNote>),
@@ -629,19 +614,14 @@ pub(super) enum SaveAnswer {
 }
 
 impl SaveAnswer {
-    pub(super) fn new(request: &ProfileSave, result: SaveProfileResult) -> Self {
+    pub(super) fn new(result: SaveProfileResult) -> Self {
         match result.status {
             SaveProfileStatus::Saved => match result.confirmation {
-                // Approving resends the same draft against the definition that
-                // was just saved, with the token.
                 Some(confirmation) => Self::Refresh {
                     notes: result.notes,
                     title: confirmation.title,
                     message: confirmation.message,
-                    retry: Box::new(request.confirmed(
-                        confirmation.token,
-                        saved_definition(&request.draft, &request.base),
-                    )),
+                    token: confirmation.token,
                 },
                 None => Self::Saved(result.notes),
             },

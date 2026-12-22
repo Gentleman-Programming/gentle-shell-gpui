@@ -1734,7 +1734,7 @@ fn save_answer(
     match remote.land(port, ticket, outcome) {
         Landed::Saved(landed, result) => {
             assert_eq!(landed, request, "the answer is for the save sent");
-            SaveAnswer::new(&landed, result)
+            SaveAnswer::new(result)
         }
         _ => panic!("a save answer lands as a save"),
     }
@@ -1796,7 +1796,7 @@ fn a_save_goes_through_save_profile_and_its_refresh_is_resent_with_its_token() {
         notes: shown,
         title,
         message,
-        retry,
+        token,
     } = ask
     else {
         panic!("Gentle Shell asked about the refresh")
@@ -1807,24 +1807,22 @@ fn a_save_goes_through_save_profile_and_its_refresh_is_resent_with_its_token() {
         message,
         "Applying it will replace global routing. Continue?"
     );
-    // Approving resends the same draft, `base` moved to the definition just
-    // saved (the draft with the options it left unchanged), and the token.
-    assert_eq!(
-        *retry,
-        request.confirmed(
-            "t1",
-            json!({
-                "config": {"worker": {"model": "openai/beta"}},
-                "orchestratorMode": "full-delegation",
-                "controlledEngineering": true,
-            }),
-        )
+    assert_eq!(token, "t1");
+    // The screen adopts the save, then the human's Apply resends the same
+    // draft, `base` moved to the definition adopted, with the token.
+    let retry = request.confirmed(
+        "t1",
+        json!({
+            "config": {"worker": {"model": "openai/beta"}},
+            "orchestratorMode": "full-delegation",
+            "controlledEngineering": true,
+        }),
     );
     // Declining sends nothing more: the save stays.
     assert_eq!(port.saves.len(), 1);
     // The human's Apply resends it.
-    remote.save(&mut port, (*retry).clone()).unwrap();
-    assert_eq!(port.saves.last().unwrap().1, *retry);
+    remote.save(&mut port, retry.clone()).unwrap();
+    assert_eq!(port.saves.last().unwrap().1, retry);
     let done = vec![ProfileNote {
         level: ProfileNoteLevel::Info,
         text: "Saved \"deep\". New sessions use the updated default.".into(),

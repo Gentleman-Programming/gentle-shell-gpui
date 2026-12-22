@@ -20,7 +20,10 @@ use pi_rpc::desktop_rpc::{
 };
 
 use super::apply::{DefaultPlan, MakeDefaultOutcome, make_default, plan_make_default};
-use super::env::{ApplyAnswer, ConfigOutcome, ProfileApply, ProfileDraft, ProfileSave, SaveAnswer};
+use super::env::{
+    ApplyAnswer, ConfigOutcome, ProfileApply, ProfileDraft, ProfileSave, SaveAnswer,
+    base_definition,
+};
 use super::files::{
     DiskWriteError, ProfileEdit, apply_profile_edit, fallbacks_write, files_job_start,
     follow_fallbacks, profiles_write, read_orchestrator_settings, update_profiles_on_disk,
@@ -618,20 +621,26 @@ impl ProfilesView {
         cx: &mut Context<Self>,
     ) {
         let name = request.profile.clone();
-        match SaveAnswer::new(&request, result) {
+        match SaveAnswer::new(result) {
             SaveAnswer::Refresh {
                 notes,
                 title,
                 message,
-                retry,
+                token,
             } => {
-                self.adopt_saved(cx);
-                self.say(notes_text_or_saved(&notes, &name, cx), Tone::Good);
-                self.confirm = Some(Confirm::SaveProfile {
-                    title,
-                    message,
-                    retry: *retry,
-                });
+                // The refresh resends the save against the definition the
+                // screen adopted; a save it could not adopt offers no refresh.
+                if self.adopt_saved(cx) {
+                    let retry = request.confirmed(token, base_definition(&self.file, &name));
+                    self.say(notes_text_or_saved(&notes, &name, cx), Tone::Good);
+                    self.confirm = Some(Confirm::SaveProfile {
+                        title,
+                        message,
+                        retry,
+                    });
+                } else {
+                    self.say(notes_text_or_saved(&notes, &name, cx), Tone::Good);
+                }
             }
             SaveAnswer::Saved(notes) => {
                 self.adopt_saved(cx);
@@ -661,18 +670,30 @@ impl ProfilesView {
         cx.notify();
     }
 
-    /// The Shell saved the shown profile's edits: the screen's saved state is
-    /// the draft now, and the stores are read again so the next `base` is what
-    /// the Shell holds.
-    fn adopt_saved(&mut self, cx: &mut Context<Self>) {
-        if let Ok(Some((_, next))) = self.saved_draft() {
-            self.file = next;
+    /// The Shell saved the shown profile's edits: when the screen can write
+    /// that definition itself, its saved state is the draft now. The stores
+    /// are read again either way, so the next `base` is what the Shell holds.
+    fn adopt_saved(&mut self, cx: &mut Context<Self>) -> bool {
+        let adopted = match self.saved_draft() {
+            Ok(Some((_, next))) => {
+                self.file = next;
+                true
+            }
+            // The store already holds the draft.
+            Ok(None) => true,
+            // Gentle Shell saved a definition this screen cannot write: keep
+            // the edits unsaved, on the base it read, until the stores are
+            // read again.
+            Err(_) => false,
+        };
+        if adopted {
+            self.stored = self.draft.clone();
+            self.stored_mode = self.draft_mode;
+            self.stored_controlled = self.draft_controlled;
         }
-        self.stored = self.draft.clone();
-        self.stored_mode = self.draft_mode;
-        self.stored_controlled = self.draft_controlled;
         self.reread(&APPLIED_STORES, cx);
         cx.emit(ProfilesEvent::Changed);
+        adopted
     }
 
     /// The screen's notice that the `profiles` store moved since Profiles read
