@@ -1330,15 +1330,15 @@ mod tests {
         }
     }
 
-    /// `docs/keymap-orca.json` keeps the app commands Orca keeps inside a
-    /// terminal bound there too, with the existing keymap entries: every
+    /// `docs/keymap-example.json` keeps the app commands a terminal should
+    /// keep the app's own bound there too, with the existing keymap entries: every
     /// entry parses without a message and runs its action in a focused
     /// terminal and in a terminal pane that owns the keys.
     #[gpui::test]
-    fn the_orca_keymap_keeps_its_commands_inside_a_terminal(cx: &mut TestAppContext) {
+    fn the_example_keymap_keeps_its_commands_inside_a_terminal(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let user =
-            gentle_core::keymap::parse(include_str!("../../../../../docs/keymap-orca.json",));
+            gentle_core::keymap::parse(include_str!("../../../../../docs/keymap-example.json",));
         assert!(user.errors.is_empty(), "{:?}", user.errors);
         let entries: Vec<(&'static str, &'static str)> = user
             .bindings
