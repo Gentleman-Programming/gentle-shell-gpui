@@ -26,8 +26,8 @@ pub fn owners(folder: &str, roots: &[&str]) -> Vec<usize> {
         .collect()
 }
 
-/// One spelling per folder: [`paths::normalize`], a drive path in lower
-/// case, and both WSL share names as one with the distro in lower case (the
+/// One spelling per folder: [`paths::normalize`], a drive path and a
+/// network share in lower case, and both WSL share names as one with the distro in lower case (the
 /// Linux path under it keeps its case).
 fn comparable(path: &str) -> String {
     let path = paths::normalize(path);
@@ -38,6 +38,7 @@ fn comparable(path: &str) -> String {
         return format!("//wsl/{}{rest}", distro.to_ascii_lowercase());
     }
     match path.as_bytes() {
+        [b'/', b'/', ..] => path.to_ascii_lowercase(),
         [drive, b':', ..] if drive.is_ascii_alphabetic() => path.to_ascii_lowercase(),
         _ => path,
     }
@@ -84,6 +85,10 @@ mod tests {
         }
         assert!(owners(r"C:\Work\Apps", &roots).is_empty());
         assert_eq!(owners(r"\\?\UNC\server\share\p", &[r"\\server\share"]), [0]);
+        assert_eq!(
+            owners(r"\\SERVER\Share\App\src", &[r"\\server\share\app"]),
+            [0]
+        );
     }
 
     #[test]

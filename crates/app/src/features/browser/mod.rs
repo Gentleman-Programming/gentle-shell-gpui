@@ -937,6 +937,11 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn repository(&self) -> Option<&str> {
+        self.repository.as_deref()
+    }
+
     pub fn set_repository(&mut self, repository: Option<String>) {
         self.repository = repository;
     }

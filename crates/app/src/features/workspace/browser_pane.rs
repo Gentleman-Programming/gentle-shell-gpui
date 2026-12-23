@@ -52,6 +52,7 @@ impl Workspace {
         let Some(pane) = panel.read(cx).pane() else {
             return;
         };
+        self.keep_pane_space(panel, pane);
         panel.update(cx, |p, cx| p.set_pane(None, cx));
         let Some((space, index)) = self.pane_location(pane) else {
             return;

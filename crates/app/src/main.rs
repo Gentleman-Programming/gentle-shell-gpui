@@ -204,5 +204,5 @@ fn main() {
             eprintln!("Could not copy Gentle Shell's settings to its new folder: {error}")
         }
     }
-    app::run(folder, prompt, url, requests);
+    app::run(folder, prompt, url, request.from, requests);
 }

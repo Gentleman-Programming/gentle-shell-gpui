@@ -122,6 +122,20 @@ fn address(url: &str) -> String {
         .to_string()
 }
 
+/// How long a page waits for its caller's folder to be resolved.
+const FOLDER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The ids of the `spaces` holding `folder`, every path read with `path`.
+fn owners(folder: &Path, spaces: &[(u64, PathBuf)], path: impl Fn(&Path) -> PathBuf) -> Vec<u64> {
+    let text = |at: &Path| path(at).to_string_lossy().into_owned();
+    let roots: Vec<String> = spaces.iter().map(|(_, root)| text(root)).collect();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    page_owner::owners(&text(folder), &roots)
+        .into_iter()
+        .map(|index| spaces[index].0)
+        .collect()
+}
+
 impl Workspace {
     // ── Which workspace each page is from ───────────────────────────────────
 
@@ -130,28 +144,43 @@ impl Workspace {
             .map(|(space, _)| self.spaces[space].id)
     }
 
-    /// The workspaces a command run in `folder` belongs to.
-    fn spaces_at(&self, folder: Option<&Path>) -> Vec<u64> {
-        let Some(folder) = folder else {
-            return Vec::new();
+    /// Run `then` with the workspaces a command run in `from` belongs to.
+    /// Following links reads the disk, so that happens off the window's
+    /// thread, and a folder that doesn't answer (a lost network drive) only
+    /// delays the page by [`FOLDER_WAIT`]: the paths are then taken as
+    /// written.
+    fn with_owners(
+        &mut self,
+        from: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<u64>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(from) = from else {
+            return then(self, Vec::new(), window, cx);
         };
-        // A command reports where a link leads, a workspace may be the link.
-        let resolved = |path: &Path| {
-            dunce::canonicalize(path)
-                .unwrap_or_else(|_| path.to_path_buf())
-                .to_string_lossy()
-                .into_owned()
-        };
-        let roots: Vec<_> = self
+        let spaces: Vec<(u64, PathBuf)> = self
             .spaces
             .iter()
-            .map(|space| resolved(&space.root))
+            .map(|space| (space.id, space.root.clone()))
             .collect();
-        let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
-        page_owner::owners(&resolved(folder), &roots)
-            .into_iter()
-            .map(|index| self.spaces[index].id)
-            .collect()
+        let written = owners(&from, &spaces, Path::to_path_buf);
+        // A command reports where a link leads, a workspace may be the link.
+        let resolved = cx.background_executor().spawn(async move {
+            owners(&from, &spaces, |path| {
+                dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            })
+        });
+        let timer = cx.background_executor().timer(FOLDER_WAIT);
+        cx.spawn_in(window, async move |this, cx| {
+            let owners = smol::future::or(resolved, async {
+                timer.await;
+                written
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| then(this, owners, window, cx));
+        })
+        .detach();
     }
 
     /// The open workspaces a page is from: the one holding its pane, else
@@ -187,16 +216,34 @@ impl Workspace {
         self.sync_page_scope(window, cx);
     }
 
-    /// The card showing `url` also belongs to the workspaces holding `from`.
-    pub(super) fn claim_page(
+    /// A page `gentle-open` asked for from the folder `from`. Opened outside
+    /// the app it touches no card, so none changes workspace.
+    pub(super) fn open_caller_page(
         &mut self,
-        url: &str,
-        from: Option<&Path>,
+        url: String,
+        from: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, _)) = self.stage_for(url, cx) {
-            self.claim_stage(id, self.spaces_at(from), window, cx);
+        self.with_owners(from, window, cx, move |this, owners, window, cx| {
+            let outside = external::agent_pages(cx).outside();
+            this.open_agent_page(url.clone(), None, false, window, cx);
+            if !outside && let Some((id, _)) = this.stage_for(&url, cx) {
+                this.claim_stage(id, owners, window, cx);
+            }
+        });
+    }
+
+    /// Before a page leaves its pane: it stays in that pane's workspace,
+    /// where the pane may have been moved to.
+    pub(super) fn keep_pane_space(&mut self, panel: &Entity<BrowserPanel>, pane: PaneId) {
+        let Some(space) = self.space_of(pane) else {
+            return;
+        };
+        if let Some(stage) = self.stages.iter_mut().find(|stage| stage.panel == *panel)
+            && !stage.spaces.contains(&space)
+        {
+            stage.spaces.push(space);
         }
     }
 
@@ -750,78 +797,15 @@ impl Workspace {
                     let _ = reply.send(answer);
                     return;
                 }
-                let profile = profile.as_deref().map(Profile::parse);
-                let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
-                // No page by that name, but one already shows the URL (the
-                // design canvas, a `gentle-open` page): the agent takes that
-                // card instead of opening a second one on the same page.
-                let same = match (&found, &url) {
-                    (None, Some(url)) => self.stage_for(url, cx),
-                    _ => None,
+                let page = DrivenPage {
+                    name,
+                    url,
+                    profile: profile.as_deref().map(Profile::parse),
+                    show,
                 };
-                let (id, panel) = match (found, same) {
-                    (Some((id, panel)), _) => {
-                        panel.update(cx, |panel, cx| {
-                            if let Some(profile) = profile {
-                                panel.set_profile(profile, cx);
-                            }
-                            panel.set_driven(true, cx);
-                            if let Some(url) = url
-                                && !same_page(panel.url(), &url)
-                            {
-                                panel.navigate(url, None, cx);
-                            }
-                        });
-                        (id, panel)
-                    }
-                    (None, Some((id, panel))) => {
-                        panel.update(cx, |panel, cx| {
-                            // A card another agent named keeps its name;
-                            // the answer's `tab` says which it is.
-                            if panel.name().is_none() {
-                                panel.set_name(name.clone(), cx);
-                            }
-                            if let Some(profile) = profile {
-                                panel.set_profile(profile, cx);
-                            }
-                            panel.set_driven(true, cx);
-                        });
-                        (id, panel)
-                    }
-                    (None, None) => {
-                        let Some(url) = url else {
-                            let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
-                            return;
-                        };
-                        let root = self.root().display().to_string();
-                        let panel = cx.new(|cx| {
-                            let mut panel = BrowserPanel::new(url, None, cx);
-                            panel.set_name(name.clone(), cx);
-                            panel.set_repository(Some(root));
-                            panel.set_profile(profile.unwrap_or(Profile::Agent), cx);
-                            panel.set_driven(true, cx);
-                            panel
-                        });
-                        let id = self.next_stage;
-                        self.add_stage(panel.clone(), None, false, window, cx);
-                        (id, panel)
-                    }
-                };
-                self.claim_stage(id, self.spaces_at(from.as_deref()), window, cx);
-                if show {
-                    self.set_stage_shown(id, true, window, cx);
-                }
-                let tab = self.tab_label(id, cx);
-                let surface = panel.read(cx).surface().clone();
-                cx.spawn_in(window, async move |_, cx| {
-                    let mut answer =
-                        crate::features::browser::automation::opened(surface, cx).await;
-                    if let Some(state) = answer.get_mut("ok") {
-                        state["tab"] = json!(tab);
-                    }
-                    let _ = reply.send(answer);
-                })
-                .detach();
+                self.with_owners(from, window, cx, move |this, owners, window, cx| {
+                    this.open_driven(page, owners, reply, window, cx)
+                });
             }
             other => {
                 let tab = other.tab().unwrap_or_default().to_string();
@@ -876,6 +860,107 @@ impl Workspace {
         }
     }
 
+    /// `gentle-browser open`, for the workspaces `owners`.
+    fn open_driven(
+        &mut self,
+        page: DrivenPage,
+        owners: Vec<u64>,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::browser::{Profile, error};
+        use serde_json::json;
+        let DrivenPage {
+            name,
+            url,
+            profile,
+            show,
+        } = page;
+        let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
+        // No page by that name, but one already shows the URL (the
+        // design canvas, a `gentle-open` page): the agent takes that
+        // card instead of opening a second one on the same page.
+        let same = match (&found, &url) {
+            (None, Some(url)) => self.stage_for(url, cx),
+            _ => None,
+        };
+        let (id, panel) = match (found, same) {
+            (Some((id, panel)), _) => {
+                panel.update(cx, |panel, cx| {
+                    if let Some(profile) = profile {
+                        panel.set_profile(profile, cx);
+                    }
+                    panel.set_driven(true, cx);
+                    if let Some(url) = url
+                        && !same_page(panel.url(), &url)
+                    {
+                        panel.navigate(url, None, cx);
+                    }
+                });
+                (id, panel)
+            }
+            (None, Some((id, panel))) => {
+                panel.update(cx, |panel, cx| {
+                    // A card another agent named keeps its name;
+                    // the answer's `tab` says which it is.
+                    if panel.name().is_none() {
+                        panel.set_name(name.clone(), cx);
+                    }
+                    if let Some(profile) = profile {
+                        panel.set_profile(profile, cx);
+                    }
+                    panel.set_driven(true, cx);
+                });
+                (id, panel)
+            }
+            (None, None) => {
+                let Some(url) = url else {
+                    let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
+                    return;
+                };
+                // Its Repository profile is its own workspace's folder.
+                let root = self
+                    .spaces
+                    .iter()
+                    .find(|space| owners.contains(&space.id))
+                    .map_or_else(|| self.root(), |space| space.root.clone())
+                    .display()
+                    .to_string();
+                let panel = cx.new(|cx| {
+                    let mut panel = BrowserPanel::new(url, None, cx);
+                    panel.set_name(name.clone(), cx);
+                    panel.set_repository(Some(root));
+                    panel.set_profile(profile.unwrap_or(Profile::Agent), cx);
+                    panel.set_driven(true, cx);
+                    panel
+                });
+                let id = self.next_stage;
+                self.add_stage(panel.clone(), None, false, window, cx);
+                (id, panel)
+            }
+        };
+        self.claim_stage(id, owners, window, cx);
+        if show {
+            self.set_stage_shown(id, true, window, cx);
+        }
+        let tab = self.tab_label(id, cx);
+        let shown = self
+            .stages
+            .iter()
+            .any(|stage| stage.id == id && stage.in_view());
+        let surface = panel.read(cx).surface().clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let mut answer = crate::features::browser::automation::opened(surface, cx).await;
+            if let Some(state) = answer.get_mut("ok") {
+                state["tab"] = json!(tab);
+                state["shown"] = json!(shown);
+            }
+            let _ = reply.send(answer);
+        })
+        .detach();
+    }
+
     /// A page by the name it was opened with, or its number in `tabs`.
     fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         let tab = tab.trim();
@@ -910,7 +995,7 @@ impl Workspace {
                     "tab": self.tab_label(stage.id, cx),
                     "url": panel.url(),
                     "title": panel.title(cx),
-                    "shown": stage.shown,
+                    "shown": stage.in_view(),
                     "driven": panel.is_driven(),
                     "profile": panel.profile(cx).key(),
                 })
@@ -1559,6 +1644,14 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+}
+
+/// The page a `gentle-browser open` asks for.
+struct DrivenPage {
+    name: Option<String>,
+    url: Option<String>,
+    profile: Option<gentle_core::browser::Profile>,
+    show: bool,
 }
 
 /// What the tray shows for one stage, captured when the window draws.
@@ -4198,6 +4291,91 @@ mod tests {
         assert_eq!(rows(&ws, &mut cx), []);
         switch(&ws, &mut cx, 1);
         assert_eq!(rows(&ws, &mut cx), [row(1, "localhost:3000/")]);
+    }
+
+    /// A page docked again stays in the workspace its pane was moved to.
+    #[gpui::test]
+    fn a_page_docked_from_a_moved_pane_stays_where_it_is(cx: &mut TestAppContext) {
+        if scoped("a_page_docked_from_a_moved_pane_stays_where_it_is") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            w.promote_browser(&panel, window, cx);
+            let tab = w.tab().unwrap().id;
+            w.move_tab_to_workspace(tab, 1, window, cx);
+        });
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            let panel = w.stages[0].panel.clone();
+            assert!(panel.read(cx).pane().is_some());
+            w.detach_browser(&panel, window, cx);
+        });
+        assert!(drawn(&ws, &mut cx, 0));
+        // The workspace that opened it keeps it too.
+        switch(&ws, &mut cx, 0);
+        assert!(drawn(&ws, &mut cx, 0));
+    }
+
+    /// Pages opening in the user's browser touch no card, so none changes
+    /// workspace.
+    #[gpui::test]
+    fn a_page_opened_outside_leaves_the_card_where_it_was(cx: &mut TestAppContext) {
+        if scoped("a_page_opened_outside_leaves_the_card_where_it_was") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(&inside).unwrap();
+        act(&ws, &mut cx, |w, window, cx| {
+            w.spaces[1].root = inside.clone();
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            let request = crate::platform::instance::OpenRequest {
+                url: Some(DEV.into()),
+                from: Some(inside.clone()),
+                ..Default::default()
+            };
+            w.open_request(request, window, cx);
+        });
+        switch(&ws, &mut cx, 1);
+        assert_eq!(rows(&ws, &mut cx), []);
+    }
+
+    /// An agent's page is its own workspace's, whichever one is shown: its
+    /// Repository profile too, and `tabs` says it is out of view.
+    #[gpui::test]
+    fn a_page_opened_for_another_workspace_uses_its_folder_and_says_it_is_not_shown(
+        cx: &mut TestAppContext,
+    ) {
+        if scoped("a_page_opened_for_another_workspace_uses_its_folder_and_says_it_is_not_shown") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(&inside).unwrap();
+        act(&ws, &mut cx, |w, _, _| w.spaces[1].root = inside.clone());
+        ask(
+            &ws,
+            &mut cx,
+            Some(inside.clone()),
+            serde_json::json!({"op": "open", "url": DEV, "name": "dev"}),
+        );
+        let shown = |cx: &mut VisualTestContext| {
+            act(&ws, cx, |w, _, cx| w.browser_tabs(cx)[0]["shown"].clone())
+        };
+        assert_eq!(shown(&mut cx), false);
+        act(&ws, &mut cx, |w, _, cx| {
+            let panel = w.stages[0].panel.read(cx);
+            assert_eq!(panel.repository(), inside.to_str());
+        });
+        switch(&ws, &mut cx, 1);
+        assert_eq!(shown(&mut cx), true);
     }
 
     #[gpui::test]

@@ -764,11 +764,12 @@ impl Workspace {
 
     /// Restores the saved workspaces. `folder` (the command-line argument)
     /// selects the workspace rooted there, creating it when new; `prompt`
-    /// opens in a new agent tab.
+    /// opens in a new agent tab, and `url` as a page asked for in `from`.
     pub fn new(
         folder: Option<PathBuf>,
         prompt: Option<String>,
         url: Option<String>,
+        from: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -994,7 +995,7 @@ impl Workspace {
         }
         this.show_launch(folder, prompt, window, cx);
         if let Some(url) = url {
-            this.open_agent_page(url, None, false, window, cx);
+            this.open_caller_page(url, from, window, cx);
         }
         // A machine removed in a run that stopped before saving without its
         // workspaces: they go now ([`remote::Remote::forgot_machine`]).
@@ -1085,8 +1086,7 @@ impl Workspace {
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
         }
         if let Some(url) = url {
-            self.open_agent_page(url.clone(), None, false, window, cx);
-            self.claim_page(&url, from.as_deref(), window, cx);
+            self.open_caller_page(url, from, window, cx);
         }
         if let Some(args) = device {
             self.device_request(&args, cx);
