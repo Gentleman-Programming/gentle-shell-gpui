@@ -111,13 +111,18 @@ fn already_processing(result: &Result<Value>) -> bool {
 /// abort and explicitly asked for a plain prompt) surfaces the refusal as
 /// an error instead of steering the text into running work. A refusal
 /// after the conversation changed never resends into the new conversation,
-/// and any answer that is not exactly the busy refusal never resends.
+/// any answer that is not exactly the busy refusal never resends, and a
+/// refusal landing while Stop is in progress for this turn
+/// (`not_stopping`) never resends either: Stop is clearing Pi's queue
+/// first, and a steer sent into that interval would land after the clear,
+/// absent from the drained text Stop restores, and run despite the stop.
 fn should_resend_as_steer(
     allow_busy_steer: bool,
     busy_refusal: bool,
     same_conversation: bool,
+    not_stopping: bool,
 ) -> bool {
-    allow_busy_steer && busy_refusal && same_conversation
+    allow_busy_steer && busy_refusal && same_conversation && not_stopping
 }
 
 /// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
@@ -1972,11 +1977,18 @@ impl SessionView {
             // carries the plain send's pending record so its answer settles
             // only that record, and any other failure — a fresh-turn-only
             // send's busy refusal included — reports as before.
+            // Stop in progress for this turn (its `stopping` stamp is this
+            // turn's start, as the activity line reads it) governs
+            // admission: no steer lands inside its clear_queue interval.
+            let not_stopping = !this
+                .turn_since()
+                .is_some_and(|since| this.live.stopping == Some(since));
             if let Some((text, images, conversation, pending_id)) = resent
                 && should_resend_as_steer(
                     allow_busy_steer,
                     already_processing(&result),
                     this.conversation == conversation,
+                    not_stopping,
                 )
             {
                 this.send_prompt_as(text, images, true, false, pending_id, cx);
@@ -2215,21 +2227,27 @@ mod tests {
     /// Only a steer-capable send may be resent as a steer after a busy
     /// refusal: a fresh-turn-only send (Send now / double Esc, which took
     /// the text out of Pi's queue after a successful abort and asked for a
-    /// plain prompt) surfaces the refusal instead, and a refusal in a
-    /// changed conversation or a non-busy answer never resends either.
+    /// plain prompt) surfaces the refusal instead, a refusal in a changed
+    /// conversation or a non-busy answer never resends either, and neither
+    /// does a refusal that lands while Stop is clearing the queue for that
+    /// turn: the resend would land after the clear, absent from the text
+    /// Stop drains, and run despite the stop.
     #[test]
     fn only_a_steer_capable_send_is_resent_as_a_steer_after_a_busy_refusal() {
         // The fresh-turn-only choice is preserved: no steer conversion.
-        assert!(!should_resend_as_steer(false, true, true));
+        assert!(!should_resend_as_steer(false, true, true, true));
         // A steer-capable plain send refused as busy in its own conversation
         // is resent as a steer (the #1160 behavior).
-        assert!(should_resend_as_steer(true, true, true));
+        assert!(should_resend_as_steer(true, true, true, true));
         // A conversation switch meanwhile keeps the old text out of the new
         // conversation, as before.
-        assert!(!should_resend_as_steer(true, true, false));
+        assert!(!should_resend_as_steer(true, true, false, true));
         // Any other answer reports as before: no resend.
-        assert!(!should_resend_as_steer(true, false, true));
-        assert!(!should_resend_as_steer(false, false, false));
+        assert!(!should_resend_as_steer(true, false, true, true));
+        assert!(!should_resend_as_steer(false, false, false, true));
+        // A stop in progress for this turn governs admission: a refusal
+        // landing inside Stop's clear_queue interval never resends.
+        assert!(!should_resend_as_steer(true, true, true, false));
     }
 
     #[test]
