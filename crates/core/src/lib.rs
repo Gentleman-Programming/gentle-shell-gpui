@@ -44,6 +44,7 @@ pub mod ides;
 pub mod image_viewer;
 pub mod input_style;
 pub mod interface_size;
+pub mod job_lifetime;
 pub mod keymap;
 pub mod list_nav;
 pub mod locale;
