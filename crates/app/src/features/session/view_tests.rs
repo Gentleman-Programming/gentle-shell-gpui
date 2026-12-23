@@ -7680,6 +7680,37 @@ fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppCont
     });
 }
 
+/// A snapshot that replaces the conversation (another session than the one
+/// shown) starts a new generation, like `replace_session`/`open_session`:
+/// an in-flight answer for the old conversation — a busy refusal awaiting
+/// its resend decision — must not act on the snapshot's. A snapshot that
+/// continues the conversation keeps the generation.
+#[gpui::test]
+fn a_snapshot_replacing_the_conversation_bumps_its_generation(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        let before = view.conversation;
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(
+            view.conversation,
+            before + 1,
+            "the replacing snapshot started a new generation"
+        );
+        // The same snapshot again continues that conversation: no new one.
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.conversation, before + 1);
+        // The prompt history is still the snapshot's own (replace kept working).
+        assert_eq!(view.prompt_history.older(""), Some("second"));
+    });
+}
+
 /// The backend's conversation wins: a file read that lands after its
 /// `get_messages` answer, or after the tab moved to another conversation,
 /// shows nothing.

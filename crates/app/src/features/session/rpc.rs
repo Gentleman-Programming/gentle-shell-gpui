@@ -1202,6 +1202,11 @@ impl SessionView {
             )
         });
         if !starting && !continues {
+            // Another conversation starts a new generation (as in
+            // replace_session/open_session), so an in-flight answer for the
+            // old one — a busy refusal awaiting its resend decision —
+            // cannot act on this one.
+            self.conversation += 1;
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
             if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
