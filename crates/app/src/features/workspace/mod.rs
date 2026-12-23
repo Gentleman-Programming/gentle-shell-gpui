@@ -352,7 +352,7 @@ impl Workspace {
     }
 
     /// A test's choice for the focused terminal pane, as its chip makes it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn choose_terminal_first(&mut self, on: bool, cx: &mut Context<Self>) {
         let focused = self.focused_pane();
         if let Some(pane) = focused.and_then(|id| self.panes.get_mut(&id)) {

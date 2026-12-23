@@ -474,7 +474,7 @@ pub fn rebind_keys(cx: &mut App) {
 /// terminal pane, which otherwise sends every app shortcut to its shell. A
 /// `keymap.json` entry does this for the user; tests that toggle the floating
 /// terminal from a terminal bind the same entry.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn bind_keys_keeping_the_floating_terminal(cx: &mut App) {
     bind_keys_from(
         keymap::parse(
@@ -1756,9 +1756,11 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
         use gpui_kit::Action as _;
 
+        #[cfg(target_os = "macos")]
+        use crate::features::workspace::NewTerminalTab;
         use crate::features::workspace::{
-            ClosePane, FocusNextPane, FocusPrevPane, NewTab, NewTerminalTab, OpenExplorer,
-            OpenPalette, Quit, ToggleSidebar,
+            ClosePane, FocusNextPane, FocusPrevPane, NewTab, OpenExplorer, OpenPalette, Quit,
+            ToggleSidebar,
         };
 
         cx.update(gpui_kit::init);

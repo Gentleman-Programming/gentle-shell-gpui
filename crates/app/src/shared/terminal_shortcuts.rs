@@ -64,7 +64,7 @@ pub fn note_capture() -> bool {
 }
 
 /// The run's note as not given yet, for a test.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn reset_capture() {
     CAPTURE_NOTED.store(false, Ordering::Relaxed);
 }

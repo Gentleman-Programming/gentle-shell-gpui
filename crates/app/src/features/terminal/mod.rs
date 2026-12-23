@@ -1793,7 +1793,7 @@ impl TerminalView {
     }
 
     /// Every byte written to the shell so far, for the workspace's tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn typed(&self) -> Vec<u8> {
         self.typed.borrow().clone()
     }
