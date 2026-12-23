@@ -5111,8 +5111,10 @@ mod tests {
 
     /// "Alt / Option is Meta" on, for the test's thread, until dropped
     /// (the drop resets the thread's flag; the test's app goes with the test).
+    #[cfg(any(target_os = "macos", windows))]
     struct AltAsMetaOn;
 
+    #[cfg(any(target_os = "macos", windows))]
     impl AltAsMetaOn {
         fn new(cx: &mut gpui::VisualTestContext) -> Self {
             cx.update(|_, cx| crate::shared::alt_meta::set_for_test(true, cx));
@@ -5120,6 +5122,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     impl Drop for AltAsMetaOn {
         fn drop(&mut self) {
             super::set_alt_as_meta(false);
@@ -5128,6 +5131,7 @@ mod tests {
 
     /// Focus the pane, drain what starting it typed, and return Alt+2 as
     /// the platform reports it on a Spanish layout (`@`).
+    #[cfg(any(target_os = "macos", windows))]
     fn focused_alt_two(
         cx: &mut gpui::VisualTestContext,
         host: &gpui_kit::Entity<DropHost>,
