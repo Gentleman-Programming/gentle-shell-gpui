@@ -57,7 +57,7 @@ pub fn utc_offset_secs(secs: i64) -> Option<i64> {
 /// library's zone, daylight saving applied for that instant.
 #[cfg(unix)]
 pub fn utc_offset_secs(secs: i64) -> Option<i64> {
-    let time: libc::time_t = secs.try_into().ok()?;
+    let time: libc::time_t = secs;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `localtime_r` writes only the `tm` it is given, alive here.
     if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
