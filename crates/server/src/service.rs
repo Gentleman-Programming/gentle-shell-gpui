@@ -676,18 +676,42 @@ fn plist_text(args: &[String], log: &Path) -> String {
 
 fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     let line = run_line(exe, &options.args());
-    run(
-        "reg",
-        &[
-            "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f",
-        ],
+    replace_then_register(
+        || stop(paths),
+        || start(paths, options),
+        || {
+            run(
+                "reg",
+                &[
+                    "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f",
+                ],
+            )
+        },
     )?;
-    // A running server keeps its old binary and options: replace it, as
-    // systemd's restart and launchd's bootout and bootstrap do.
-    stop(paths)?;
-    start(paths, options)?;
     println!("installed; the server runs now and when you sign in to Windows");
     Ok(())
+}
+
+/// Replace the running server, then record the sign-in entry. A running
+/// server keeps its old binary and options, so it is stopped first, as
+/// systemd's restart and launchd's bootout and bootstrap do. The entry is
+/// written last, and only when the server this install started is the one
+/// running: `start` reports `false` when another server answered instead, and
+/// writing the entry then would leave the live server and the next sign-in
+/// with different options.
+fn replace_then_register(
+    stop: impl FnOnce() -> Result<()>,
+    start: impl FnOnce() -> Result<bool>,
+    register: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    stop()?;
+    if !start()? {
+        bail!(
+            "another server started while installing; stop it and run install again \
+             so the installed binary and options apply"
+        );
+    }
+    register()
 }
 
 fn uninstall_run_key() -> Option<String> {
@@ -749,6 +773,65 @@ mod tests {
         assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
         assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
         assert!(!with(&[]));
+    }
+
+    #[test]
+    fn the_sign_in_entry_is_written_after_the_replacement_runs() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        replace_then_register(
+            || {
+                steps.borrow_mut().push("stop");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("start");
+                Ok(true)
+            },
+            || {
+                steps.borrow_mut().push("register");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), ["stop", "start", "register"]);
+    }
+
+    #[test]
+    fn a_refused_install_leaves_the_previous_sign_in_entry_alone() {
+        let registered = std::cell::Cell::new(false);
+        let register = || {
+            registered.set(true);
+            Ok(())
+        };
+
+        let err = replace_then_register(|| Ok(()), || Ok(false), register).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another server started while installing"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!registered.get(), "another server answered");
+
+        let err = replace_then_register(
+            || Ok(()),
+            || Err(anyhow!("could not start the server")),
+            register,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("could not start"));
+        assert!(!registered.get(), "start failed");
+
+        let started = std::cell::Cell::new(false);
+        let err = replace_then_register(
+            || Err(anyhow!("the server did not stop")),
+            || {
+                started.set(true);
+                Ok(true)
+            },
+            register,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("did not stop"));
+        assert!(!started.get() && !registered.get(), "stop failed");
     }
 
     fn options() -> Options {
