@@ -5,6 +5,7 @@
 use crate::shared::button::ActionButton;
 use gentle_core::docs::Standing;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -262,12 +263,17 @@ impl DocsView {
         if !open {
             return line
                 .id(ask.id())
+                .role(Role::Button)
+                .aria_label(language::text(cx, ask.title()))
+                .aria_expanded(false)
                 .when(ready, |d| {
                     d.cursor_pointer()
                         .hover(|s| s.bg(ui::surface_hover()))
                         .on_click(cx.listener(move |this, _, window, cx| this.ask(ask, window, cx)))
                 })
                 .when(!ready, |d| d.opacity(0.6))
+                .test_support()
+                .a11y_disabled(!ready)
                 .into_any_element();
         }
         let typed = !self.name.read(cx).value().trim().is_empty();
@@ -415,7 +421,11 @@ impl DocsView {
         let rows: Vec<AnyElement> = docs
             .iter()
             .enumerate()
-            .map(|(ix, doc)| self.render_doc(ix, doc, cx).into_any_element())
+            .map(|(ix, doc)| {
+                self.render_doc(ix, doc, cx)
+                    .test_support()
+                    .into_any_element()
+            })
             .collect();
         group(section, v_flex().gap_1().children(rows), cx)
             .child(
@@ -442,6 +452,8 @@ impl DocsView {
         };
         h_flex()
             .id(("docs-doc", ix))
+            .role(Role::Button)
+            .aria_label(doc.title.clone())
             .gap_3()
             .px_3()
             .py_2()
@@ -543,6 +555,7 @@ impl Render for DocsView {
                         )
                         .child(
                             ActionButton::new("docs-close")
+                                .aria_label(language::text(cx, "ui.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
