@@ -9,16 +9,35 @@
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change.
-//! - `GET /api/session?machine=<id>&session=<id>[&latest=1]`: Server-Sent
-//!   Events, `snapshot` `{messages,state,questions}` (with `latest=1`, a
-//!   long one trimmed to its latest turns, with `earlier` and maybe
-//!   `gentleTodo`: [`first_snapshot`]), then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last.
-//! - `POST /api/command` `{machine,session,command}`: the Pi response.
+//! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
+//!   with `cwd` where the root's canonical folder reads otherwise. `owner`
+//!   keeps them: `desktop`, or `server` on a host without the app.
+//! - `POST /api/workspaces/rename` `{name,root,newName}`: `{ok:true}` from the
+//!   owner, a running Desktop or this server.
+//! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop
+//!   selection `{name,root}`; this server saves only a `{root}`.
+//! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
+//!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
+//!   `resolved` `{id}`, and `ended` `{reason}` last. With messages before
+//!   those, the snapshot has `historyBefore`, where to read them from.
+//! - `POST /api/command` `{machine,session,command}`: the Pi response, or
+//!   that machine's own for `{"type":"get_earlier_history","before":…}`:
+//!   `{messages,historyBefore}`, the page before that place.
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
+//! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
+//!   `app`, whether the host has the desktop app whose theme it is.
+//! - `GET /api/theme?machine=<id>`: the theme that machine's desktop app
+//!   wears now; 404 when it has none or doesn't answer.
+//! - `GET /api/machine-themes`: `{machines:[{id,name,theme}]}`, the other
+//!   connected machines that have the desktop app.
+//! - `GET /api/themes`: `{themes,animated}`, the ones a phone can choose
+//!   instead, alike; the animated ones have a scene behind the page.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
+//! - `POST /api/restart` `{machine,session}`: start that idle session's agent
+//!   again, with its conversation, folder and launch settings; `{ok:true}`,
+//!   or `{error}`.
 //! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
 //! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
 //!   and answer `{machine,bot}` with the definition the machine now holds.
@@ -78,6 +97,8 @@ use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
 
+mod workspaces;
+
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
 
@@ -99,9 +120,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
-/// the subscription usage, apply a profile). Settings, telemetry, sessions
-/// and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 13] = [
+/// the subscription usage, apply a profile, resume a conversation of its
+/// project). Settings, telemetry, other projects' conversations and
+/// credentials stay with the computer.
+const DESKTOP_METHODS: [&str; 15] = [
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -115,6 +137,8 @@ const DESKTOP_METHODS: [&str; 13] = [
     "get_config",
     "apply_profile",
     "get_status",
+    "list_sessions",
+    "switch_session",
 ];
 
 /// The most headers a request may have.
@@ -137,7 +161,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 12] = [
+const FILES: [(&str, &str, &[u8]); 14] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -162,6 +186,16 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/sky.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/sky.js"),
+    ),
+    (
+        "/scenes.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/scenes.js"),
     ),
     (
         "/app.css",
@@ -815,6 +849,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
+        ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
+        ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
+        ("POST", "/api/workspaces/create") => workspaces::create(hub.state(), &request),
         ("GET", "/api/bots") => bots(hub, &request),
         ("POST", "/api/bot-create") => create_bot(hub, &request),
         ("GET", "/api/bot-assignments") => bot_history(hub, &request),
@@ -826,12 +863,16 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/bot-daily") => bot_daily(hub, &request),
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
         ("POST", "/api/bot-delete") => delete_bot(hub, &request),
+        ("GET", "/api/theme") => theme(hub, &request),
+        ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
+        ("GET", "/api/themes") => Ok(crate::theme::presets()),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
+        ("POST", "/api/restart") => restart(hub, &request),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -842,10 +883,14 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-assignment-run"
             | "/api/bot-daily"
             | "/api/bot-delete"
-            | "/api/bot-create",
+            | "/api/bot-create"
+            | "/api/theme"
+            | "/api/machine-themes"
+            | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/approve" | "/api/push" | "/api/close") => {
+        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
+        | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
@@ -853,6 +898,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
                 Some(("/", kind, bytes)) => {
                     send(&mut stream, 200, kind, localized_index(bytes), false)
+                }
+                Some(("/scenes.js", kind, bytes)) => {
+                    send(&mut stream, 200, kind, crate::scene::script(bytes), false)
                 }
                 Some((_, kind, bytes)) => send(&mut stream, 200, kind, bytes, false),
                 None => send(
@@ -1177,6 +1225,26 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
             "the phone applies a profile to its session only".into(),
         ));
     }
+    let known: &[&str] = match method {
+        "list_sessions" => &["scope", "limit", "cursor"],
+        "switch_session" => &["scope", "id"],
+        _ => return Ok(()),
+    };
+    if params["scope"] != "project" {
+        return Err((
+            403,
+            "the phone resumes only conversations of the session's project".into(),
+        ));
+    }
+    if let Some(other) = params
+        .as_object()
+        .and_then(|params| params.keys().find(|key| !known.contains(&key.as_str())))
+    {
+        return Err((400, format!("{method} takes no {other}")));
+    }
+    if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
+        return Err((400, "id must be text".into()));
+    }
     Ok(())
 }
 
@@ -1189,12 +1257,38 @@ fn close(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+/// `POST /api/restart` `{machine, session}`: start the session's agent
+/// again, as it was.
+fn restart(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    match hub.restart(text(&body, "machine")?, text(&body, "session")?) {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(failure) => failed(failure),
+    }
+}
+
 fn browse(hub: &Hub, request: &Request) -> Answer {
     let machine = request
         .query("machine")
         .ok_or((400, "machine is missing".to_string()))?;
     hub.browse(machine, request.query("path").unwrap_or_default())
         .or_else(failed)
+}
+
+fn theme(hub: &Hub, request: &Request) -> Answer {
+    let Some(machine) = request.query("machine") else {
+        return Ok(crate::theme::vars());
+    };
+    match hub.theme(machine) {
+        Ok(Some(theme)) => Ok(theme),
+        Ok(None) => Err((404, "that machine has no desktop app".into())),
+        Err(
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why),
+        ) => Err((404, why)),
+    }
 }
 
 fn open(hub: &Hub, request: &Request) -> Answer {
@@ -1266,7 +1360,12 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             return;
         }
     };
-    let first = first_snapshot(&watching.snapshot, request.query("latest"));
+    let snapshot = &watching.snapshot;
+    let mut first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+        "questions": snapshot["questions"]});
+    if snapshot["historyBefore"].is_string() {
+        first["historyBefore"] = snapshot["historyBefore"].clone();
+    }
     if event(&mut stream, "snapshot", &first).is_err() {
         return;
     }
@@ -1306,88 +1405,6 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
         if sent.is_err() || stop.load(Ordering::SeqCst) {
             return;
         }
-    }
-}
-
-/// The bytes of JSON the messages of the phone's first snapshot hold at
-/// most, unless the latest turn alone takes more: a long conversation then
-/// opens at once instead of after megabytes.
-const SNAPSHOT_BUDGET: usize = 256 * 1024;
-/// The bytes of JSON a plan left out of a trimmed snapshot takes at most to
-/// be carried in it; a larger one is dropped.
-const PLAN_CAP: usize = 16 * 1024;
-/// How a wake-up the agent gets on its own begins: a user message that is
-/// not the person's (`AGENT_WAKE` in `web/app.js`), so no turn starts there.
-const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not written by the user]";
-
-/// The phone's first snapshot of a session. Whole unless `latest` is `1`
-/// (the page's first stream asks for it; Show earlier messages and a page
-/// shipped before it, which takes what it gets as the whole transcript, do
-/// not, and any other value is not that ask, as unknown parameters are
-/// ignored), and whole when its messages fit in [`SNAPSHOT_BUDGET`].
-/// Otherwise the latest whole turns, each from one of the person's messages
-/// on (so a call never loses its result), within that budget (the latest
-/// turn at least), marked `earlier` `{messages}` with how many were left
-/// out, and with `gentleTodo`, the latest plan left out (within
-/// [`PLAN_CAP`]), when none kept is newer: the phone rebuilds its plan from
-/// the messages it gets.
-fn first_snapshot(snapshot: &Value, latest: Option<&str>) -> Value {
-    let mut first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
-        "questions": snapshot["questions"]});
-    if latest != Some("1") || snapshot["messages"].to_string().len() <= SNAPSHOT_BUDGET {
-        return first;
-    }
-    let messages = snapshot["messages"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    // Walk back a turn at a time; `size` counts the array's brackets and
-    // commas as it will be written.
-    let (mut start, mut size, mut turn_size) = (messages.len(), 1, 0);
-    for (i, message) in messages.iter().enumerate().rev() {
-        turn_size += message.to_string().len() + 1;
-        let persons = message["role"] == "user" && !first_text(message).starts_with(AGENT_WAKE);
-        if !persons && i > 0 {
-            continue;
-        }
-        if start < messages.len() && size + turn_size > SNAPSHOT_BUDGET {
-            break;
-        }
-        (start, size, turn_size) = (i, size + turn_size, 0);
-    }
-    if start == 0 {
-        return first;
-    }
-    first["messages"] = Value::from(&messages[start..]);
-    first["earlier"] = json!({"messages": start});
-    if latest_plan(&messages[start..]).is_none()
-        && let Some(plan) =
-            latest_plan(&messages[..start]).filter(|p| p.to_string().len() <= PLAN_CAP)
-    {
-        first["gentleTodo"] = plan.clone();
-    }
-    first
-}
-
-/// The plan of the latest `todo` result among `messages`: its
-/// `details.gentleTodo`, as the phone reads it (`todoTasks` in `web/app.js`).
-fn latest_plan(messages: &[Value]) -> Option<&Value> {
-    messages.iter().rev().find_map(|m| {
-        let plan = &m["details"]["gentleTodo"];
-        (m["role"] == "toolResult" && m["toolName"] == "todo" && plan["tasks"].is_array())
-            .then_some(plan)
-    })
-}
-
-/// A message's first text, as the phone reads a user message's.
-fn first_text(message: &Value) -> &str {
-    match &message["content"] {
-        Value::String(text) => text,
-        Value::Array(blocks) => blocks
-            .iter()
-            .find(|b| b["type"] == "text")
-            .and_then(|b| b["text"].as_str())
-            .unwrap_or_default(),
-        _ => "",
     }
 }
 
@@ -1435,11 +1452,14 @@ fn send(
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Bad Gateway",
     };
     let cache = if no_store {
@@ -1677,6 +1697,9 @@ mod tests {
             ("set_telemetry", json!({})),
             ("reload_credentials", json!({})),
             ("switch_session", json!({})),
+            ("switch_session", json!({"id": "a", "scope": "all"})),
+            ("list_sessions", json!({})),
+            ("list_sessions", json!({"scope": "all"})),
             ("get_config", json!({"store": "settings"})),
             ("get_config", json!({})),
             (
@@ -1697,177 +1720,33 @@ mod tests {
         );
     }
 
-    /// One turn: the person's message, a tool call with its result of
-    /// `output` bytes, and the agent's answer.
-    fn turn(n: usize, output: usize) -> Vec<Value> {
-        vec![
-            json!({"role": "user", "content": [{"type": "text", "text": format!("ask {n}")}]}),
-            json!({"role": "assistant", "content": [{"type": "toolCall", "id": format!("t{n}"),
-                "name": "read", "arguments": {"path": "a.rs"}}]}),
-            json!({"role": "toolResult", "toolCallId": format!("t{n}"), "toolName": "read",
-                "content": [{"type": "text", "text": "x".repeat(output)}], "isError": false}),
-            json!({"role": "assistant", "content": [{"type": "text", "text": format!("done {n}")}]}),
-        ]
-    }
-
-    /// 200 turns of 6 KiB outputs: about 1.3 MB of messages.
-    fn long() -> impl Iterator<Item = Value> {
-        (0..200).flat_map(|n| turn(n, 6 * 1024))
-    }
-
-    fn snapshot_of(messages: Vec<Value>) -> Value {
-        json!({"messages": messages, "state": {"isStreaming": false, "model": {"id": "m"}},
-            "questions": [{"id": "q1", "method": "confirm"}]})
-    }
-
-    /// The snapshot as the host sent it, which the phone got before trimming.
-    fn whole(snapshot: &Value) -> Value {
-        json!({"messages": snapshot["messages"], "state": snapshot["state"],
-            "questions": snapshot["questions"]})
-    }
-
     #[test]
-    fn the_phones_first_snapshot_holds_the_latest_whole_turns_within_its_budget() {
-        let messages: Vec<Value> = long().collect();
-        let first = first_snapshot(&snapshot_of(messages.clone()), Some("1"));
-        let kept = first["messages"].as_array().unwrap();
-        let earlier = messages.len() - kept.len();
-        // The latest messages as they came (nothing heavy here), from one of
-        // the person's messages on.
-        assert!(earlier > 0, "older turns are left out");
-        assert_eq!(kept[..], messages[earlier..]);
-        assert_eq!(kept[0]["role"], "user");
-        // Within the budget, and one turn more would not be.
-        let size = |m: &[Value]| Value::from(m.to_vec()).to_string().len();
-        assert!(size(kept) <= SNAPSHOT_BUDGET, "{} bytes", size(kept));
-        assert!(size(&messages[earlier - 4..]) > SNAPSHOT_BUDGET);
-        // Every call kept has its result: never cut between the two.
-        for call in kept.iter().filter(|m| m["role"] == "assistant") {
-            for block in call["content"].as_array().unwrap() {
-                if block["type"] == "toolCall" {
-                    assert!(
-                        kept.iter().any(|m| m["toolCallId"] == block["id"]),
-                        "{block}"
-                    );
-                }
-            }
+    fn the_phone_lists_and_switches_conversations_of_the_sessions_project_only() {
+        for (method, params) in [
+            ("list_sessions", json!({"scope": "project"})),
+            (
+                "list_sessions",
+                json!({"scope": "project", "limit": 20, "cursor": "c"}),
+            ),
+            ("switch_session", json!({"scope": "project", "id": "5e21"})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{params}");
         }
-        // The mark that says it is trimmed; state and questions as they came.
-        assert_eq!(first["earlier"], json!({"messages": earlier}));
-        assert_eq!(
-            first["state"],
-            json!({"isStreaming": false, "model": {"id": "m"}})
-        );
-        assert_eq!(
-            first["questions"],
-            json!([{"id": "q1", "method": "confirm"}])
-        );
-    }
-
-    #[test]
-    fn the_cut_is_at_one_of_the_persons_messages_and_the_last_turn_stays_whole() {
-        // A wake-up the agent got on its own is not the person's: no cut there.
-        let wake = json!({"role": "user", "content": [{"type": "text",
-            "text": "[System-generated Gentle Agents notification, not written by the user] done"}]});
-        let big = json!({"role": "assistant", "content": [{"type": "text", "text": "y".repeat(200 * 1024)}]});
-        let mut messages: Vec<Value> = long().collect();
-        messages.push(json!({"role": "user", "content": "last"}));
-        messages.push(big.clone());
-        messages.push(wake.clone());
-        messages.push(big.clone());
-        // The latest turn alone takes more than the budget: still sent whole.
-        let first = first_snapshot(&snapshot_of(messages.clone()), Some("1"));
-        assert_eq!(
-            first["messages"],
-            json!([{"role": "user", "content": "last"}, big, wake, big])
-        );
-        assert_eq!(first["earlier"], json!({"messages": 800}));
-    }
-
-    #[test]
-    fn a_conversation_of_one_turn_larger_than_the_budget_is_sent_whole_with_no_mark() {
-        // Nothing could be left out without cutting the latest turn.
-        let snapshot = snapshot_of(turn(0, SNAPSHOT_BUDGET));
-        assert_eq!(first_snapshot(&snapshot, Some("1")), whole(&snapshot));
-    }
-
-    #[test]
-    fn a_conversation_within_the_budget_is_sent_whole_with_no_mark() {
-        let mut messages = turn(0, 10);
-        messages.push(
-            json!({"role": "user", "content": [{"type": "text", "text": "look"},
-            {"type": "image", "mimeType": "image/png", "data": "AAAA"}]}),
-        );
-        let snapshot = snapshot_of(messages);
-        assert_eq!(first_snapshot(&snapshot, Some("1")), whole(&snapshot));
-    }
-
-    #[test]
-    fn a_page_that_does_not_ask_for_the_latest_turns_gets_the_whole_conversation() {
-        // A page shipped before the trimmed snapshot takes what it gets as
-        // the whole transcript.
-        let snapshot = snapshot_of(long().collect());
-        assert!(snapshot["messages"].to_string().len() > SNAPSHOT_BUDGET);
-        let first = first_snapshot(&snapshot, None);
-        assert_eq!(first, whole(&snapshot));
-        assert!(first.get("earlier").is_none(), "{}", first["earlier"]);
-    }
-
-    #[test]
-    fn only_latest_1_asks_for_the_latest_turns() {
-        let snapshot = snapshot_of(long().collect());
-        let trimmed = first_snapshot(&snapshot, Some("1"));
-        assert!(trimmed["earlier"].is_object(), "{}", trimmed["earlier"]);
-        // Any other value is not that ask: the whole one, as with none.
-        for other in ["", "0", "true", "01", "1 ", "yes"] {
+        for (method, params) in [
+            ("switch_session", json!({"scope": "project"})),
+            ("switch_session", json!({"scope": "project", "id": ""})),
+            ("switch_session", json!({"scope": "project", "id": 7})),
+            (
+                "switch_session",
+                json!({"scope": "project", "id": "5e21", "path": "/x"}),
+            ),
+            ("list_sessions", json!({"scope": "project", "cwd": "/x"})),
+        ] {
             assert_eq!(
-                first_snapshot(&snapshot, Some(other)),
-                whole(&snapshot),
-                "{other:?}"
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
             );
         }
-    }
-
-    /// A turn whose `todo` call wrote a plan of one task, `title`.
-    fn planned(id: &str, title: &str) -> Vec<Value> {
-        vec![
-            json!({"role": "user", "content": [{"type": "text", "text": "plan it"}]}),
-            json!({"role": "assistant", "content": [{"type": "toolCall", "id": id, "name": "todo",
-                "arguments": {"action": "write"}}]}),
-            json!({"role": "toolResult", "toolCallId": id, "toolName": "todo",
-                "content": [{"type": "text", "text": "Todo list written"}], "isError": false,
-                "details": {"gentleTodo": {"tasks": [{"title": title, "status": "in_progress"}]}}}),
-        ]
-    }
-
-    #[test]
-    fn the_trimmed_snapshot_carries_the_latest_plan_it_left_out_when_none_kept_is_newer() {
-        let first = |messages: Vec<Value>| first_snapshot(&snapshot_of(messages), Some("1"));
-        let tasks = |title: &str| json!({"tasks": [{"title": title, "status": "in_progress"}]});
-        // Two plans left out: the later one, as its todo result carried it.
-        let two = planned("p1", "First")
-            .into_iter()
-            .chain(planned("p2", "Second"))
-            .chain(long());
-        assert_eq!(first(two.collect())["gentleTodo"], tasks("Second"));
-        // A newer plan kept: nothing carried, the kept one stands.
-        let newer: Vec<Value> = planned("p1", "Old")
-            .into_iter()
-            .chain(long())
-            .chain(planned("p2", "New"))
-            .collect();
-        let kept = first(newer);
-        assert!(kept["earlier"]["messages"].as_u64().unwrap() > 0);
-        assert!(kept.get("gentleTodo").is_none(), "{}", kept["gentleTodo"]);
-        // No plan anywhere, or nothing left out: no field.
-        assert!(first(long().collect()).get("gentleTodo").is_none());
-        assert!(first(planned("p1", "All in")).get("gentleTodo").is_none());
-        // A latest plan too large for its cap is dropped, not swapped for an older one.
-        let huge: Vec<Value> = planned("p1", "Small")
-            .into_iter()
-            .chain(planned("p2", &"x".repeat(PLAN_CAP)))
-            .chain(long())
-            .collect();
-        assert!(first(huge).get("gentleTodo").is_none());
     }
 }
