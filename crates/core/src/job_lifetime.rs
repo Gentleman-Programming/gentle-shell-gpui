@@ -293,11 +293,14 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
     // Where each open group starts, and the one a `)` just closed.
     let mut groups: Vec<usize> = Vec::new();
     let mut closed = 0;
+    // The pipelines a `| (` feeds, until the group's first one is read.
+    let mut feeding: Option<std::ops::Range<usize>> = None;
     for token in tokens.into_iter().chain([Token::Next]) {
         match token {
             Token::Word(word) => words.push(word),
             Token::Pipe => stages.push(std::mem::take(&mut words)),
             separator => {
+                let feeds_group = separator == Token::Open && words.is_empty();
                 if !words.is_empty() {
                     stages.push(std::mem::take(&mut words));
                 }
@@ -320,8 +323,16 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
                     // `(…) | head`, `{ …; } | head`, `while …; done | head`.
                     let after_group =
                         stages[0].is_empty() || matches!(first, Some("}" | "done" | "fi"));
-                    if after_group && closes_pipe(&stages[1..]) {
-                        for pipeline in pipelines.iter_mut().skip(closed) {
+                    let start = if after_group { closed } else { pipelines.len() };
+                    if closes_pipe(&stages[1..]) {
+                        for pipeline in pipelines.iter_mut().skip(start) {
+                            pipeline.cut = true;
+                        }
+                    }
+                    if let Some(fed) = feeding.take()
+                        && closes_pipe(&stages)
+                    {
+                        for pipeline in &mut pipelines[fed] {
                             pipeline.cut = true;
                         }
                     }
@@ -330,6 +341,9 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
                         background: false,
                         cut: false,
                     });
+                    if feeds_group {
+                        feeding = Some(start..pipelines.len());
+                    }
                 }
                 match separator {
                     Token::Background => {
@@ -545,6 +559,7 @@ fn command_stays_up(mut words: &[String]) -> bool {
 fn takes_watch(program: &str) -> bool {
     program.starts_with("./")
         || program == "@tailwindcss/cli"
+        || base_name(program).starts_with("python3.")
         || matches!(
             base_name(program),
             "npm"
@@ -907,10 +922,13 @@ mod tests {
             "while :; do ./check; sleep 1; done",
             "tail -f log | grep ERROR",
             "(tail -f log) | grep ERROR",
+            "tail -f log | (grep ERROR)",
+            "npm run dev & date | (head -n 1); wait",
             "(npm run dev); echo done | head -n 1",
             "npm test -- --watch",
             "npx vitest --watch",
             "python build.py --watch",
+            "python3.12 build.py --watch",
             "./build --watch",
             "(pytest) | head -n 1; npm run dev",
             "if true; then npm run dev; fi",
@@ -966,6 +984,9 @@ mod tests {
             "tail -f log | grep -m1 ready",
             "tail -f log | head -n 5",
             "(tail -f log) | head -n 5",
+            "tail -f log | (head -n 5)",
+            "(tail -f log) | (head -n 5)",
+            "while true; do date; done | ((grep x | head -n 1); echo done)",
             "{ echo start; tail -f log; } | grep -q ready",
             "(while true; do date; done) | head -n 1",
             "while true; do date; done | head -n 1",
