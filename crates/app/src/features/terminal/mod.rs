@@ -126,6 +126,21 @@ impl EventListener for Listener {
     }
 }
 
+/// The modes a key is encoded for.
+#[derive(Clone, Copy)]
+struct KeyModes {
+    app_cursor: bool,
+    /// The keyboard flags the program asked for. PR #1310, round 5:
+    /// `modifyOtherKeys` counts as the kitty protocol's disambiguate
+    /// flag, so a Ctrl+Shift or Alt key is not its Ctrl key's control byte.
+    keyboard: rio_vt::ansi::KeyboardModes,
+    /// The program set the kitty protocol's own disambiguate flag (not
+    /// `modifyOtherKeys` alone): Esc and Ctrl chords go out as `CSI u`.
+    disambiguate: bool,
+    /// A full-screen program owns the screen (the alternate screen).
+    alt_screen: bool,
+}
+
 /// Where the grid was last painted; shared with the paint closure so mouse
 /// events can map pixels to cells.
 struct Geometry {
@@ -1666,24 +1681,35 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (app_cursor, keyboard) = self.key_modes();
-        let bytes = keys::encode(&action.0, app_cursor, keyboard, keys::KeyPress::Down);
+        let modes = self.key_modes();
+        let bytes = keys::encode(
+            &action.0,
+            modes.app_cursor,
+            modes.keyboard,
+            keys::KeyPress::Down,
+            modes.disambiguate,
+            modes.alt_screen,
+        );
         if !bytes.is_empty() {
             self.shell_key(&bytes, cx);
         }
     }
 
-    /// The modes a key is encoded for: the cursor mode, and the keyboard
-    /// flags the program asked for. PR #1310, round 5: `modifyOtherKeys`
-    /// counts as the kitty protocol's disambiguate flag, so a Ctrl+Shift or
-    /// Alt key is not its Ctrl key's control byte.
-    fn key_modes(&self) -> (bool, rio_vt::ansi::KeyboardModes) {
+    fn key_modes(&self) -> KeyModes {
         let term = self.term.lock();
         let mut keyboard = term.keyboard_mode();
         if term.modify_other_keys().is_some() {
             keyboard |= rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES;
         }
-        (term.mode().contains(Mode::APP_CURSOR), keyboard)
+        let mode = term.mode();
+        KeyModes {
+            app_cursor: mode.contains(Mode::APP_CURSOR),
+            disambiguate: term
+                .keyboard_mode()
+                .contains(rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES),
+            alt_screen: mode.contains(Mode::ALT_SCREEN),
+            keyboard,
+        }
     }
 
     /// A key the shell owns, sent once. A composition in progress keeps it,
@@ -1706,13 +1732,15 @@ impl TerminalView {
         if self.marked.is_some() {
             return;
         }
-        let (app_cursor, keyboard) = self.key_modes();
-        if self.scroll_key(ks, keyboard, cx) {
+        let modes = self.key_modes();
+        if self.scroll_key(ks, modes.keyboard, cx) {
             return;
         }
         // Plain text, unless the program asked for every key as escape codes:
         // the input handler delivers it (and composes dead keys and IMEs).
-        let all_keys = keyboard.contains(rio_vt::ansi::KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+        let all_keys = modes
+            .keyboard
+            .contains(rio_vt::ansi::KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
         if !all_keys
             && (keys::is_text_input(ks)
                 || (cfg!(windows) && keys::altgr_composes(ks, event.prefer_character_input)))
@@ -1725,7 +1753,14 @@ impl TerminalView {
             keys::KeyPress::Down
         };
         self.send_key(
-            keys::encode(ks, app_cursor, keyboard, press),
+            keys::encode(
+                ks,
+                modes.app_cursor,
+                modes.keyboard,
+                press,
+                modes.disambiguate,
+                modes.alt_screen,
+            ),
             interrupt,
             event.is_held,
             cx,
@@ -1775,8 +1810,8 @@ impl TerminalView {
         if !interrupt {
             self.drop_first_interrupt(cx);
         }
-        let (app_cursor, keyboard) = self.key_modes();
-        if self.scroll_key(ks, keyboard, cx) {
+        let modes = self.key_modes();
+        if self.scroll_key(ks, modes.keyboard, cx) {
             return;
         }
         let press = if held {
@@ -1785,7 +1820,14 @@ impl TerminalView {
             keys::KeyPress::Down
         };
         self.send_key(
-            keys::encode(ks, app_cursor, keyboard, press),
+            keys::encode(
+                ks,
+                modes.app_cursor,
+                modes.keyboard,
+                press,
+                modes.disambiguate,
+                modes.alt_screen,
+            ),
             interrupt,
             held,
             cx,
@@ -1856,11 +1898,21 @@ impl TerminalView {
     /// A release: told only to a program that asked for event types, in the
     /// `CSI u` form whatever the press was.
     fn release_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
-        let (app_cursor, keyboard) = self.key_modes();
-        if !keyboard.contains(rio_vt::ansi::KeyboardModes::REPORT_EVENT_TYPES) {
+        let modes = self.key_modes();
+        if !modes
+            .keyboard
+            .contains(rio_vt::ansi::KeyboardModes::REPORT_EVENT_TYPES)
+        {
             return;
         }
-        let bytes = keys::encode(ks, app_cursor, keyboard, keys::KeyPress::Release);
+        let bytes = keys::encode(
+            ks,
+            modes.app_cursor,
+            modes.keyboard,
+            keys::KeyPress::Release,
+            modes.disambiguate,
+            modes.alt_screen,
+        );
         if !bytes.is_empty() {
             self.input(bytes, cx);
             cx.stop_propagation();
@@ -7285,6 +7337,42 @@ bind '"\C-v": "handed\n"'
                 "{keys} on the alternate screen"
             );
         }
+    }
+
+    /// S3: on the alternate screen ⌘← is the program's (`CSI 1;9D`), not the
+    /// shell's line editing (the byte of Ctrl+A); on the main screen it is.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_chords_reach_the_program_on_the_alternate_screen(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        cx.update(|window, cx| {
+            let focus = view.read_with(cx, |view, _| view.focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        program_wrote(&view, &mut cx, b"\x1b[?1049h");
+        assert!(
+            view.read_with(&cx, |view, _| view.modes())
+                .contains(super::Mode::ALT_SCREEN)
+        );
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            b"\x1b[1;9D",
+            "⌘← on the alternate screen"
+        );
+        program_wrote(&view, &mut cx, b"\x1b[?1049l");
+        assert!(
+            !view
+                .read_with(&cx, |view, _| view.modes())
+                .contains(super::Mode::ALT_SCREEN)
+        );
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            [0x01],
+            "⌘← on the main screen is the shell's start of line, as Ctrl+A"
+        );
     }
 
     /// A pane whose PTY is a channel the test reads: the exact bytes of the

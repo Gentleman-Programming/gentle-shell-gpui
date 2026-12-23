@@ -354,25 +354,68 @@ fn shifted_char(ks: &Keystroke) -> Option<char> {
     }
 }
 
-/// The kitty `CSI u` form: `ESC [ key[:shifted[:base]] ; modifiers[:event] u`.
-fn csi_u(ks: &Keystroke, codepoint: u32, event: Option<KeyPress>, alternates: bool) -> Vec<u8> {
+/// The kitty `CSI u` form: `ESC [ key[:shifted[:base]] ; modifiers[:event][;text] u`.
+/// The shifted and base keys are reported only under Shift: a character
+/// another modifier composes (macOS Option+B, `∫`) is no shifted key.
+fn csi_u(
+    ks: &Keystroke,
+    codepoint: u32,
+    event: Option<KeyPress>,
+    alternates: bool,
+    text: Option<u32>,
+) -> Vec<u8> {
     let mut key = codepoint.to_string();
     if alternates
+        && ks.modifiers.shift
         && let (Some(shifted), Some(base)) = (shifted_char(ks), single_char(&ks.key))
         && shifted != base
     {
         key.push_str(&format!(":{}:{}", shifted as u32, base as u32));
     }
     let event = event_param(event);
-    format!("\x1b[{key};{}{event}u", modifier_param(ks)).into_bytes()
+    let text = text.map_or_else(String::new, |text| format!(";{text}"));
+    format!("\x1b[{key};{}{event}{text}u", modifier_param(ks)).into_bytes()
+}
+
+/// Whether no Ctrl, Alt, ⌘ / Super or Fn is held: the key is plain text.
+fn is_plain(ks: &Keystroke) -> bool {
+    let m = &ks.modifiers;
+    !(m.control || m.alt || m.platform || m.function)
+}
+
+/// The text a press of a plain key produces, under `REPORT_ASSOCIATED_TEXT`:
+/// the third field of the modifiers parameter, when the key's character is
+/// one non-control character. Nothing for a chord or a release.
+fn associated_text(ks: &Keystroke, keyboard: KeyboardModes, press: KeyPress) -> Option<u32> {
+    (keyboard.contains(KeyboardModes::REPORT_ASSOCIATED_TEXT)
+        && is_plain(ks)
+        && press != KeyPress::Release)
+        .then(|| shifted_char(ks))
+        .flatten()
+        .map(|c| c as u32)
+}
+
+/// Esc in the kitty protocol's disambiguate mode: `CSI 27u`, with the
+/// modifier and event parameters only when there is something to say.
+fn escape_report(ks: &Keystroke, event: Option<KeyPress>) -> Vec<u8> {
+    if modifier_param(ks) > 1 || event.is_some() {
+        return csi_u(ks, 27, event, false, None);
+    }
+    b"\x1b[27u".to_vec()
 }
 
 /// ⌘ alone with Backspace, Delete, ← or →: the shell's own line editing
 /// (kill to the start or end of the line, start and end of line) on macOS,
-/// with no Kitty flag on.
-pub(crate) fn mac_chord(ks: &Keystroke, keyboard: KeyboardModes) -> Option<Vec<u8>> {
+/// with no Kitty flag on, and on the main screen only: a full-screen
+/// program (`alt_screen`) gets the chord.
+pub(crate) fn mac_chord(
+    ks: &Keystroke,
+    keyboard: KeyboardModes,
+    alt_screen: bool,
+) -> Option<Vec<u8>> {
     let m = &ks.modifiers;
     if !cfg!(target_os = "macos")
+        || alt_screen
         || !keyboard.is_empty()
         || !m.platform
         || m.control
@@ -419,26 +462,30 @@ pub(crate) fn scroll_key(ks: &Keystroke, keyboard: KeyboardModes) -> Option<Scro
 /// The bytes for `ks` as `press`, given the keyboard modes the program asked
 /// for: never a key dropped, empty only for what nothing can carry (a bare
 /// modifier, or an unknown key, while the program asked for nothing).
+/// `disambiguate` is the kitty protocol's own flag (not `modifyOtherKeys`,
+/// which the caller folds into `keyboard` for the chords it disambiguates);
+/// `alt_screen`, that a full-screen program owns the screen.
 pub(crate) fn encode(
     ks: &Keystroke,
     app_cursor: bool,
     keyboard: KeyboardModes,
     press: KeyPress,
+    disambiguate: bool,
+    alt_screen: bool,
 ) -> Vec<u8> {
     let events = keyboard.contains(KeyboardModes::REPORT_EVENT_TYPES);
     let all = keyboard.contains(KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
     let alternates = keyboard.contains(KeyboardModes::REPORT_ALTERNATE_KEYS);
-    let disambiguate = keyboard.contains(KeyboardModes::DISAMBIGUATE_ESC_CODES);
     // Releases exist only as `CSI u`, and only when asked for.
     let event = events.then_some(press);
     if let Some(code) = bare_modifier(&ks.key) {
         return if events || all {
-            csi_u(ks, code, Some(press), false)
+            csi_u(ks, code, Some(press), false, None)
         } else {
             Vec::new()
         };
     }
-    if let Some(bytes) = mac_chord(ks, keyboard) {
+    if let Some(bytes) = mac_chord(ks, keyboard, alt_screen) {
         return bytes;
     }
     // The arrows, Home, End and F1–F4 keep their letter form, and Insert,
@@ -458,10 +505,7 @@ pub(crate) fn encode(
     // Under event types alone a key that produces text repeats as its bytes
     // and has no release: those need every key as escape codes, so a shell
     // prompt stays usable when a program leaves the mode set.
-    let plain = !(ks.modifiers.control
-        || ks.modifiers.alt
-        || ks.modifiers.platform
-        || ks.modifiers.function);
+    let plain = is_plain(ks);
     let text_key = plain
         && (single_char(&ks.key).is_some()
             || matches!(ks.key.as_str(), "enter" | "tab" | "backspace" | "space"));
@@ -474,18 +518,36 @@ pub(crate) fn encode(
     }
     if press == KeyPress::Release || (events && press == KeyPress::Repeat) {
         return if events {
-            key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, Some(press), false))
+            key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, Some(press), false, None))
         } else {
             Vec::new()
         };
     }
     // Everything as escape codes, or what legacy encoding cannot say.
+    let text = associated_text(ks, keyboard, press);
     if all || ks.modifiers.platform {
-        return key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, event, alternates));
+        return key_codepoint(ks)
+            .map_or_else(Vec::new, |cp| csi_u(ks, cp, event, alternates, text));
+    }
+    // The kitty protocol's disambiguate flag: Esc and a Ctrl chord are told
+    // apart from text, as `CSI u` reports. Ctrl+C keeps its byte: it is the
+    // interrupt every program reads raw, and the pane's own double press.
+    if disambiguate && !ks.modifiers.platform {
+        if ks.key == "escape" {
+            return escape_report(ks, event);
+        }
+        if ks.modifiers.control
+            && !is_interrupt(ks)
+            && let Some(cp) = key_codepoint(ks)
+        {
+            return csi_u(ks, cp, event, alternates, None);
+        }
     }
     match key_to_bytes_with(ks, app_cursor, disambiguate) {
         Some(bytes) => bytes,
-        None => key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, event, alternates)),
+        None => {
+            key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, event, alternates, text))
+        }
     }
 }
 
@@ -837,7 +899,7 @@ mod tests {
         assert_eq!(key_to_bytes(&n, false), None);
         let asked = KeyboardModes::DISAMBIGUATE_ESC_CODES;
         assert_eq!(
-            encode(&n, false, asked, KeyPress::Down),
+            encode(&n, false, asked, KeyPress::Down, true, false),
             "\x1b[241;3u".as_bytes()
         );
         // An Alt chord that already was Meta is the same.
@@ -863,7 +925,7 @@ mod tests {
         let two = ks("2", Some("@"), shift_alt);
         let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         let asked = KeyboardModes::DISAMBIGUATE_ESC_CODES;
-        let off = encode(&two, false, all, KeyPress::Down);
+        let off = encode(&two, false, all, KeyPress::Down, false, false);
         {
             let _on = AltAsMetaOn::new();
             assert_eq!(bytes(&two), b"\x1b2");
@@ -874,13 +936,20 @@ mod tests {
             );
             assert_eq!(bytes(&ks("q", None, ctrl_alt)), b"\x1b\x11");
             assert_eq!(
-                encode(&ks("2", Some("@"), ctrl_alt), false, asked, KeyPress::Down),
+                encode(
+                    &ks("2", Some("@"), ctrl_alt),
+                    false,
+                    asked,
+                    KeyPress::Down,
+                    true,
+                    false
+                ),
                 b"\x1b[50;7u"
             );
-            assert_eq!(encode(&two, false, all, KeyPress::Down), off);
+            assert_eq!(encode(&two, false, all, KeyPress::Down, false, false), off);
         }
         assert_eq!(off, b"\x1b[50;4u");
-        assert_eq!(encode(&two, false, all, KeyPress::Down), off);
+        assert_eq!(encode(&two, false, all, KeyPress::Down, false, false), off);
     }
 
     fn ks(key: &str, key_char: Option<&str>, mods: Modifiers) -> Keystroke {
@@ -912,7 +981,20 @@ mod tests {
         );
         assert_eq!(
             key_to_bytes_with(&ks("backspace", None, ctrl()), false, true).unwrap(),
-            b"\x08"
+            b"\x08",
+            "with modifyOtherKeys alone Ctrl+Backspace is its control byte"
+        );
+        // S4: the kitty protocol's disambiguate flag makes it a `CSI u` report.
+        assert_eq!(
+            encode(
+                &ks("backspace", None, ctrl()),
+                false,
+                KeyboardModes::DISAMBIGUATE_ESC_CODES,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[127;5u"
         );
     }
 
@@ -956,9 +1038,22 @@ mod tests {
         assert_eq!(key_to_bytes_with(&r, false, false).unwrap(), b"\x12");
         assert_eq!(
             key_to_bytes_with(&ks("r", None, ctrl()), false, true).unwrap(),
-            b"\x12"
+            b"\x12",
+            "with modifyOtherKeys alone Ctrl+R is its control byte"
         );
         assert_eq!(key_to_bytes_with(&r, false, true).unwrap(), b"\x1b[114;6u");
+        // S4: the kitty protocol's disambiguate flag makes Ctrl+R a `CSI u` report.
+        assert_eq!(
+            encode(
+                &ks("r", None, ctrl()),
+                false,
+                KeyboardModes::DISAMBIGUATE_ESC_CODES,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[114;5u"
+        );
         // A symbol and a digit follow the same form.
         let ctrl_shift_6 = ks("6", None, ctrl_shift);
         assert_eq!(
@@ -1422,19 +1517,47 @@ mod tests {
     fn encode_without_flags_is_legacy_and_never_drops() {
         let no_flags = KeyboardModes::empty();
         assert_eq!(
-            encode(&ks("a", Some("a"), none()), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("a", Some("a"), none()),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"a"
         );
         assert_eq!(
-            encode(&ks("c", None, ctrl()), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("c", None, ctrl()),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             [0x03]
         );
         assert_eq!(
-            encode(&ks("up", None, ctrl()), true, no_flags, KeyPress::Down),
+            encode(
+                &ks("up", None, ctrl()),
+                true,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[1;5A"
         );
         assert_eq!(
-            encode(&ks("f13", None, none()), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("f13", None, none()),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[57376;1u"
         );
         let cmd = Modifiers {
@@ -1442,11 +1565,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            encode(&ks("r", None, cmd), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("r", None, cmd),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[114;9u"
         );
         assert_eq!(
-            encode(&ks("1", None, ctrl()), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("1", None, ctrl()),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[49;5u"
         );
         assert_eq!(
@@ -1454,12 +1591,21 @@ mod tests {
                 &ks("control", None, ctrl()),
                 false,
                 no_flags,
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b""
         );
         assert_eq!(
-            encode(&ks("a", None, none()), false, no_flags, KeyPress::Release),
+            encode(
+                &ks("a", None, none()),
+                false,
+                no_flags,
+                KeyPress::Release,
+                false,
+                false
+            ),
             b""
         );
     }
@@ -1471,11 +1617,27 @@ mod tests {
         let events = KeyboardModes::REPORT_EVENT_TYPES;
         let all = events | KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         let space = ks("space", Some(" "), none());
-        assert_eq!(encode(&space, false, events, KeyPress::Down), b" ");
-        assert_eq!(encode(&space, false, events, KeyPress::Repeat), b" ");
-        assert_eq!(encode(&space, false, events, KeyPress::Release), b"");
         assert_eq!(
-            encode(&ks("space", None, none()), false, all, KeyPress::Down),
+            encode(&space, false, events, KeyPress::Down, false, false),
+            b" "
+        );
+        assert_eq!(
+            encode(&space, false, events, KeyPress::Repeat, false, false),
+            b" "
+        );
+        assert_eq!(
+            encode(&space, false, events, KeyPress::Release, false, false),
+            b""
+        );
+        assert_eq!(
+            encode(
+                &ks("space", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[32;1u"
         );
     }
@@ -1487,11 +1649,25 @@ mod tests {
     fn encode_with_all_keys_reports_text_as_escape_codes() {
         let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         assert_eq!(
-            encode(&ks("a", Some("a"), none()), false, all, KeyPress::Down),
+            encode(
+                &ks("a", Some("a"), none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[97;1u"
         );
         assert_eq!(
-            encode(&ks("a", Some("A"), shift()), false, all, KeyPress::Down),
+            encode(
+                &ks("a", Some("A"), shift()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[97;2u"
         );
         assert_eq!(
@@ -1499,16 +1675,45 @@ mod tests {
                 &ks("a", Some("A"), shift()),
                 false,
                 all | KeyboardModes::REPORT_ALTERNATE_KEYS,
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b"\x1b[97:65:97;2u"
         );
+        // Option+B composes `∫` on macOS: that is no shifted key, so the
+        // alternate keys are not reported without Shift.
         assert_eq!(
-            encode(&ks("enter", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("b", Some("∫"), alt()),
+                false,
+                all | KeyboardModes::REPORT_ALTERNATE_KEYS,
+                KeyPress::Down,
+                false,
+                false,
+            ),
+            b"\x1b[98;3u"
+        );
+        assert_eq!(
+            encode(
+                &ks("enter", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[13;1u"
         );
         assert_eq!(
-            encode(&ks("f24", None, alt()), false, all, KeyPress::Down),
+            encode(
+                &ks("f24", None, alt()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[57387;3u"
         );
     }
@@ -1540,9 +1745,177 @@ mod tests {
                 &ks("b", None, alt()),
                 false,
                 KeyboardModes::DISAMBIGUATE_ESC_CODES,
-                KeyPress::Down
+                KeyPress::Down,
+                true,
+                false,
             ),
             b"\x1b[98;3u"
+        );
+    }
+
+    /// S4: with the kitty protocol's disambiguate flag on, Esc and an
+    /// ordinary Ctrl chord are `CSI u` reports, so they are told apart from
+    /// text; Ctrl+C keeps its byte, the interrupt every program reads raw.
+    /// With no flag, and with `modifyOtherKeys` alone, all three stay legacy.
+    #[test]
+    fn disambiguate_reports_escape_and_ctrl_chords_as_csi_u() {
+        let kitty = KeyboardModes::DISAMBIGUATE_ESC_CODES;
+        let no_flags = KeyboardModes::empty();
+        let escape = ks("escape", None, none());
+        let ctrl_a = ks("a", None, ctrl());
+        let ctrl_c = ks("c", None, ctrl());
+        assert_eq!(
+            encode(&escape, false, kitty, KeyPress::Down, true, false),
+            b"\x1b[27u"
+        );
+        assert_eq!(
+            encode(&ctrl_a, false, kitty, KeyPress::Down, true, false),
+            b"\x1b[97;5u"
+        );
+        assert_eq!(
+            encode(&ctrl_c, false, kitty, KeyPress::Down, true, false),
+            [0x03]
+        );
+        for (key_stroke, legacy) in [
+            (&escape, b"\x1b".to_vec()),
+            (&ctrl_a, vec![0x01]),
+            (&ctrl_c, vec![0x03]),
+        ] {
+            assert_eq!(
+                encode(key_stroke, false, no_flags, KeyPress::Down, false, false),
+                legacy,
+                "{:?} with no flags",
+                key_stroke.key
+            );
+            assert_eq!(
+                encode(key_stroke, false, kitty, KeyPress::Down, false, false),
+                legacy,
+                "{:?} with modifyOtherKeys alone",
+                key_stroke.key
+            );
+        }
+        // The chords keep their parameters, the alternate keys included.
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode(
+                &ks("r", Some("R"), ctrl_shift),
+                false,
+                kitty | KeyboardModes::REPORT_ALTERNATE_KEYS,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[114:82:114;6u"
+        );
+        assert_eq!(
+            encode(
+                &ks("backspace", None, ctrl()),
+                false,
+                kitty,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[127;5u"
+        );
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode(
+                &ks("c", None, ctrl_alt),
+                false,
+                kitty,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[99;7u"
+        );
+        // A release under event types is the same report with its event type.
+        assert_eq!(
+            encode(
+                &ctrl_a,
+                false,
+                kitty | KeyboardModes::REPORT_EVENT_TYPES,
+                KeyPress::Release,
+                true,
+                false
+            ),
+            b"\x1b[97;5:3u"
+        );
+    }
+
+    /// S2: `REPORT_ASSOCIATED_TEXT` carries the text of a plain key as the
+    /// third field of the modifiers parameter, for a program that reports
+    /// text keys as escape codes; a Ctrl chord, a release, a chord Alt
+    /// composes and the flag off give no text field.
+    #[test]
+    fn associated_text_is_reported_for_a_plain_key() {
+        let text = KeyboardModes::REPORT_ASSOCIATED_TEXT;
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        let shift_a = ks("a", Some("A"), shift());
+        assert_eq!(
+            encode(&shift_a, false, all | text, KeyPress::Down, true, false),
+            b"\x1b[97;2;65u"
+        );
+        assert_eq!(
+            encode(
+                &ks("a", Some("a"), none()),
+                false,
+                all | text,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[97;1;97u"
+        );
+        assert_eq!(
+            encode(
+                &ks("a", None, ctrl()),
+                false,
+                all | text,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[97;5u",
+            "a Ctrl chord carries no text"
+        );
+        assert_eq!(
+            encode(
+                &shift_a,
+                false,
+                all | text | KeyboardModes::REPORT_EVENT_TYPES,
+                KeyPress::Release,
+                true,
+                false
+            ),
+            b"\x1b[97;2:3u",
+            "a release carries no text"
+        );
+        assert_eq!(
+            encode(&shift_a, false, all, KeyPress::Down, true, false),
+            b"\x1b[97;2u",
+            "the flag off: no text"
+        );
+        assert_eq!(
+            encode(
+                &ks("b", Some("∫"), alt()),
+                false,
+                all | text,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[98;3u",
+            "a chord is not plain text"
         );
     }
 
@@ -1555,27 +1928,69 @@ mod tests {
         let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         let events = all | KeyboardModes::REPORT_EVENT_TYPES;
         assert_eq!(
-            encode(&ks("up", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("up", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[A"
         );
         assert_eq!(
-            encode(&ks("left", None, ctrl()), true, all, KeyPress::Down),
+            encode(
+                &ks("left", None, ctrl()),
+                true,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[1;5D"
         );
         assert_eq!(
-            encode(&ks("home", None, none()), false, events, KeyPress::Release),
+            encode(
+                &ks("home", None, none()),
+                false,
+                events,
+                KeyPress::Release,
+                false,
+                false
+            ),
             b"\x1b[1;1:3H"
         );
         assert_eq!(
-            encode(&ks("f4", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("f4", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[S"
         );
         assert_eq!(
-            encode(&ks("pageup", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("pageup", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[5~"
         );
         assert_eq!(
-            encode(&ks("end", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("end", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[F"
         );
         // Without the flags, the legacy forms.
@@ -1584,7 +1999,9 @@ mod tests {
                 &ks("up", None, none()),
                 true,
                 KeyboardModes::empty(),
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b"\x1bOA"
         );
@@ -1600,19 +2017,47 @@ mod tests {
         };
         let no_flags = KeyboardModes::empty();
         assert_eq!(
-            encode(&ks("end", None, cmd), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("end", None, cmd),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[1;9F"
         );
         assert_eq!(
-            encode(&ks("home", None, cmd), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("home", None, cmd),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[1;9H"
         );
         assert_eq!(
-            encode(&ks("f2", None, cmd), false, no_flags, KeyPress::Down),
+            encode(
+                &ks("f2", None, cmd),
+                false,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[1;9Q"
         );
         assert_eq!(
-            encode(&ks("home", None, cmd), true, no_flags, KeyPress::Down),
+            encode(
+                &ks("home", None, cmd),
+                true,
+                no_flags,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[1;9H"
         );
     }
@@ -1625,15 +2070,36 @@ mod tests {
         let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         let events = KeyboardModes::REPORT_EVENT_TYPES;
         assert_eq!(
-            encode(&ks("pageup", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("pageup", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[5~"
         );
         assert_eq!(
-            encode(&ks("delete", None, shift()), false, all, KeyPress::Down),
+            encode(
+                &ks("delete", None, shift()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[3;2~"
         );
         assert_eq!(
-            encode(&ks("f5", None, none()), false, all, KeyPress::Down),
+            encode(
+                &ks("f5", None, none()),
+                false,
+                all,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[15~"
         );
         assert_eq!(
@@ -1641,7 +2107,9 @@ mod tests {
                 &ks("pageup", None, none()),
                 false,
                 events,
-                KeyPress::Release
+                KeyPress::Release,
+                false,
+                false,
             ),
             b"\x1b[5;1:3~"
         );
@@ -1655,13 +2123,27 @@ mod tests {
         let all = events | KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         for key in ["enter", "tab", "backspace"] {
             assert_eq!(
-                encode(&ks(key, None, none()), false, events, KeyPress::Release),
+                encode(
+                    &ks(key, None, none()),
+                    false,
+                    events,
+                    KeyPress::Release,
+                    false,
+                    false
+                ),
                 b"",
                 "{key}"
             );
         }
         assert_eq!(
-            encode(&ks("enter", None, none()), false, all, KeyPress::Release),
+            encode(
+                &ks("enter", None, none()),
+                false,
+                all,
+                KeyPress::Release,
+                false,
+                false
+            ),
             b"\x1b[13;1:3u"
         );
     }
@@ -1680,7 +2162,9 @@ mod tests {
                 &ks("f3", None, none()),
                 false,
                 KeyboardModes::empty(),
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b"\x1bOR"
         );
@@ -1689,7 +2173,9 @@ mod tests {
                 &ks("f3", None, none()),
                 false,
                 KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b"\x1b[13~"
         );
@@ -1698,7 +2184,9 @@ mod tests {
                 &ks("f3", None, ctrl()),
                 false,
                 KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b"\x1b[13;5~"
         );
@@ -1707,7 +2195,9 @@ mod tests {
                 &ks("f3", None, none()),
                 false,
                 KeyboardModes::REPORT_EVENT_TYPES,
-                KeyPress::Release
+                KeyPress::Release,
+                false,
+                false,
             ),
             b"\x1b[13;1:3~"
         );
@@ -1716,7 +2206,9 @@ mod tests {
                 &ks("f3", None, cmd),
                 false,
                 KeyboardModes::empty(),
-                KeyPress::Down
+                KeyPress::Down,
+                false,
+                false,
             ),
             b"\x1b[13;9~"
         );
@@ -1736,24 +2228,52 @@ mod tests {
         ] {
             let press = bytes(&ks(key, key_char, none()));
             assert_eq!(
-                encode(&ks(key, key_char, none()), false, events, KeyPress::Repeat),
+                encode(
+                    &ks(key, key_char, none()),
+                    false,
+                    events,
+                    KeyPress::Repeat,
+                    false,
+                    false
+                ),
                 press,
                 "{key} repeat"
             );
             assert_eq!(
-                encode(&ks(key, key_char, none()), false, events, KeyPress::Release),
+                encode(
+                    &ks(key, key_char, none()),
+                    false,
+                    events,
+                    KeyPress::Release,
+                    false,
+                    false
+                ),
                 b"",
                 "{key} release"
             );
         }
         let all = events | KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
         assert_eq!(
-            encode(&ks("a", Some("a"), none()), false, all, KeyPress::Repeat),
+            encode(
+                &ks("a", Some("a"), none()),
+                false,
+                all,
+                KeyPress::Repeat,
+                false,
+                false
+            ),
             b"\x1b[97;1:2u"
         );
         // A chord is not text: it reports its events.
         assert_eq!(
-            encode(&ks("c", None, ctrl()), false, events, KeyPress::Release),
+            encode(
+                &ks("c", None, ctrl()),
+                false,
+                events,
+                KeyPress::Release,
+                false,
+                false
+            ),
             b"\x1b[99;5:3u"
         );
     }
@@ -1765,23 +2285,58 @@ mod tests {
     fn encode_with_event_types_reports_repeats_and_releases() {
         let events = KeyboardModes::REPORT_EVENT_TYPES;
         assert_eq!(
-            encode(&ks("b", None, ctrl()), false, events, KeyPress::Repeat),
+            encode(
+                &ks("b", None, ctrl()),
+                false,
+                events,
+                KeyPress::Repeat,
+                false,
+                false
+            ),
             b"\x1b[98;5:2u"
         );
         assert_eq!(
-            encode(&ks("b", None, ctrl()), false, events, KeyPress::Release),
+            encode(
+                &ks("b", None, ctrl()),
+                false,
+                events,
+                KeyPress::Release,
+                false,
+                false
+            ),
             b"\x1b[98;5:3u"
         );
         assert_eq!(
-            encode(&ks("c", None, ctrl()), false, events, KeyPress::Down),
+            encode(
+                &ks("c", None, ctrl()),
+                false,
+                events,
+                KeyPress::Down,
+                false,
+                false
+            ),
             [0x03]
         );
         assert_eq!(
-            encode(&ks("control", None, ctrl()), false, events, KeyPress::Down),
+            encode(
+                &ks("control", None, ctrl()),
+                false,
+                events,
+                KeyPress::Down,
+                false,
+                false
+            ),
             b"\x1b[57442;5u"
         );
         assert_eq!(
-            encode(&ks("shift", None, none()), false, events, KeyPress::Release),
+            encode(
+                &ks("shift", None, none()),
+                false,
+                events,
+                KeyPress::Release,
+                false,
+                false
+            ),
             b"\x1b[57441;1:3u"
         );
     }
@@ -1952,12 +2507,14 @@ mod tests {
 
     /// ⌘ alone with Backspace, Delete, ← and → is the shell's own line
     /// editing on macOS, and ⌘ alone with ↑ / ↓ a scroll of the scrollback,
-    /// with no Kitty flag on; elsewhere, and with a flag on, the chords keep
-    /// their encoding.
+    /// with no Kitty flag on and on the main screen; elsewhere, with a flag
+    /// on, and on the alternate screen a full-screen program owns (S3), the
+    /// chords keep their encoding.
     #[test]
     fn cmd_chords_alone_are_the_shells_own_on_macos() {
         let macos = cfg!(target_os = "macos");
         let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        let no_flags = KeyboardModes::empty();
         for (key, own, chord) in [
             ("backspace", vec![0x15], b"\x1b[127;9u".to_vec()),
             ("delete", vec![0x0b], b"\x1b[3;9~".to_vec()),
@@ -1973,17 +2530,18 @@ mod tests {
                 _ => None,
             };
             assert_eq!(
-                encode(&key_stroke, false, KeyboardModes::empty(), KeyPress::Down),
+                encode(&key_stroke, false, no_flags, KeyPress::Down, false, false),
                 if macos { own } else { chord.clone() },
                 "{key}"
             );
+            assert_eq!(scroll_key(&key_stroke, no_flags), scroll, "{key}");
             assert_eq!(
-                scroll_key(&key_stroke, KeyboardModes::empty()),
-                scroll,
-                "{key}"
+                encode(&key_stroke, false, no_flags, KeyPress::Down, false, true),
+                chord.clone(),
+                "{key} on the alternate screen"
             );
             assert_eq!(
-                encode(&key_stroke, false, all, KeyPress::Down),
+                encode(&key_stroke, false, all, KeyPress::Down, false, false),
                 chord,
                 "{key} with every key as escape codes"
             );
@@ -2005,13 +2563,13 @@ mod tests {
             let key_stroke = ks(key, None, shift());
             assert_eq!(scroll_key(&key_stroke, no_flags), Some(scroll), "{key}");
             assert_eq!(
-                encode(&key_stroke, false, no_flags, KeyPress::Down),
+                encode(&key_stroke, false, no_flags, KeyPress::Down, false, false),
                 chord,
                 "a scroll key keeps its bytes; the pane decides whether to scroll"
             );
             assert_eq!(bytes(&key_stroke), chord, "{key}");
             assert_eq!(
-                encode(&key_stroke, false, all, KeyPress::Down),
+                encode(&key_stroke, false, all, KeyPress::Down, false, false),
                 chord,
                 "{key} with every key as escape codes"
             );
@@ -2033,7 +2591,10 @@ mod tests {
             (ks("pageup", None, ctrl()), b"\x1b[5;5~".to_vec()),
         ] {
             assert_eq!(scroll_key(&key_stroke, no_flags), None);
-            assert_eq!(encode(&key_stroke, false, no_flags, KeyPress::Down), chord);
+            assert_eq!(
+                encode(&key_stroke, false, no_flags, KeyPress::Down, false, false),
+                chord
+            );
         }
         let cmd_shift = Modifiers {
             platform: true,
