@@ -3,11 +3,12 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::session::SessionView;
+use crate::features::session::state::BackendStatus;
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::gentle_state::PermissionMode;
@@ -24,6 +25,51 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Whether the live mode is still to come from an agent that starts or
+    /// was just attached to. Not from one that failed, stopped or sleeps, nor
+    /// from a Shell with no mode to tell.
+    pub(in crate::features::session) fn mode_loading(&self) -> bool {
+        self.mode.is_none()
+            && !self.asleep
+            && match self.backend.status {
+                BackendStatus::Starting => true,
+                // Ready means launched: the agent answers seconds later.
+                BackendStatus::Ready(_) => self.desktop.awaits_mode(&self.permission),
+                BackendStatus::Failed(_)
+                | BackendStatus::FolderMissing
+                | BackendStatus::Exited(_) => false,
+            }
+    }
+
+    /// The chip's tooltip: the mode in force and the one it changes to, or
+    /// what it waits for while it loads.
+    pub(in crate::features::session) fn mode_tooltip(&self, cx: &App) -> String {
+        let name = |mode: PermissionMode| language::text(cx, mode.label_key());
+        if self.mode_loading() {
+            return match self.starting_mode {
+                Some(mode) => {
+                    let starting = language::text(cx, "session.permissions.starting_in");
+                    format!("{starting} {}…", name(mode))
+                }
+                None => language::text(cx, "session.permissions.loading"),
+            };
+        }
+        match (self.mode, self.default_mode) {
+            (Some(live), Some(next)) if live != next => {
+                let switches = language::text(cx, "session.permissions.switch_soon");
+                let when = language::text(cx, "session.permissions.switch_when");
+                let (live, next) = (name(live), name(next));
+                format!("{live} → {next} · {switches} {next} {when}")
+            }
+            (live, _) => {
+                let mode = language::text(cx, "session.permissions.tooltip");
+                let live =
+                    live.map_or_else(|| language::text(cx, "session.permissions.title"), name);
+                format!("{mode} {live}")
+            }
+        }
+    }
+
     pub(super) fn render_mode_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The chip is this session's mode. Picking one switches it now over
         // Desktop RPC; on a Shell without it the backend restarts on the same
@@ -35,40 +81,30 @@ impl SessionView {
         let (icon, color) = mode_style(current);
         let weak = cx.entity().downgrade();
         let permissions = language::text(cx, "session.permissions.title");
-        let label = match (current, pending) {
-            (Some(live), Some(next)) => format!(
-                "{} → {}",
-                language::text(cx, live.label_key()),
-                language::text(cx, next.label_key())
-            ),
-            (Some(live), None) => language::text(cx, live.label_key()),
-            (None, _) => permissions.clone(),
-        };
-        let tooltip = match (current, pending) {
-            (Some(_), Some(next)) => {
-                let switches = language::text(cx, "session.permissions.switch_soon");
-                let when = language::text(cx, "session.permissions.switch_when");
-                let next_name = language::text(cx, next.label_key());
-                format!("{label} · {switches} {next_name} {when}")
-            }
-            _ => {
-                let mode = language::text(cx, "session.permissions.tooltip");
-                format!("{mode} {label}")
-            }
-        };
         // Every mode is its icon alone, in its color: Normal quiet, the
         // riskier ones in their warning tones; the name is in the tooltip.
+        // Until the agent tells its mode the chip turns, as the model's does,
+        // so it never passes for Normal.
         let trigger = Button::new("mode-picker")
             .ghost()
             .xsmall()
             .rounded(px(999.))
-            .icon(Icon::new(icon))
+            .map(|button| {
+                if self.mode_loading() {
+                    button.child(
+                        ui::spinner(Size::XSmall, ui::muted())
+                            .debug_selector(|| "mode-loading".into()),
+                    )
+                } else {
+                    button.icon(Icon::new(icon))
+                }
+            })
             .text_color(if current == Some(PermissionMode::Normal) {
                 ui::faint()
             } else {
                 color
             })
-            .tooltip(tooltip);
+            .tooltip(self.mode_tooltip(cx));
         let toggle = weak.clone();
         Popover::new("mode-popover")
             .anchor(Anchor::BottomRight)

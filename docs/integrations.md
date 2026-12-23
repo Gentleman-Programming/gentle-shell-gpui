@@ -265,7 +265,7 @@ Three cases keep the legacy path (save `permission-mode.json` and restart the ba
 
 While capabilities are still loading, a picker click reports "try again" and never writes the default file or restarts. `choose_mode` in `lifecycle.rs` is the only caller of either path; every other restart caller is unchanged.
 
-The picker's live mode and default come from the permission slice (`get_permission_mode` seed, `set_permission_mode` answers, `permission_mode_changed`) as soon as it confirms them. `permission-mode.json` is read once when the tab is created, only as the default's placeholder until that seed answers, and stays the source on a Shell without Desktop RPC.
+The picker's live mode and default come from the permission slice (`get_permission_mode` seed, `set_permission_mode` answers, `permission_mode_changed`) as soon as it confirms them. `permission-mode.json` is read once when the tab is created, only as the default's placeholder until that seed answers, and stays the source on a Shell without Desktop RPC. It is read again at each launch on this computer (`starting_mode`) to name, in the chip's tooltip, the mode that agent starts in while the live one is unknown (`mode_loading`); for an agent that already runs, or runs on another machine or in WSL, the chip only says it is loading.
 
 ### Agents and jobs (`state::desktop::supervision`)
 

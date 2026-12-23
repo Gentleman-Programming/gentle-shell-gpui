@@ -1002,6 +1002,15 @@ pub(in crate::features::session) mod desktop {
             self.covered
         }
 
+        /// Whether `permission`'s live mode may still come over this channel:
+        /// not once probing failed, nor once that slice has its answer.
+        pub(in crate::features::session) fn awaits_mode(
+            &self,
+            permission: &permission::Permission,
+        ) -> bool {
+            self.step != Step::Unavailable && permission.awaits_mode(&self.session)
+        }
+
         #[cfg(test)]
         pub(in crate::features::session) fn step(&self) -> Step {
             self.step
@@ -2043,6 +2052,23 @@ pub(in crate::features::session) mod desktop {
             #[allow(dead_code)]
             pub(in crate::features::session) fn capabilities(&self) -> Option<&Capabilities> {
                 self.capabilities.as_ref()
+            }
+
+            /// Whether the server may still tell the live mode: its
+            /// capabilities are unknown, or its read is due or in flight.
+            /// Not once it answered or failed, or offers no such read.
+            pub(in crate::features::session) fn awaits_mode(
+                &self,
+                session: &DesktopSession,
+            ) -> bool {
+                match &self.capabilities {
+                    None => true,
+                    Some(_) => {
+                        self.supports(DesktopMethod::GetPermissionMode)
+                            && self.confirmed.mode.is_none()
+                            && (!self.seeded || owns_pending(session))
+                    }
+                }
             }
 
             /// The confirmed (server-reported) permission state.

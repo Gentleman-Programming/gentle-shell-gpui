@@ -3,6 +3,7 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod permission_mode;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
