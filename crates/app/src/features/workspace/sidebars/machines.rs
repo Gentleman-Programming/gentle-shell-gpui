@@ -305,6 +305,11 @@ impl Workspace {
         if machines.is_empty() {
             return None;
         }
+        let searching = !query.is_empty();
+        let shown: Vec<String> = machines
+            .iter()
+            .map(|(saved, ..)| saved.fingerprint.clone())
+            .collect();
         let mut section = v_flex().gap_px().child(
             h_flex()
                 .px_2()
@@ -315,7 +320,15 @@ impl Workspace {
                     cx,
                     "workspace.machines.section",
                 )))
-                .child(self.add_machine_action(cx)),
+                .child(
+                    h_flex()
+                        .flex_none()
+                        // A search shows them all open.
+                        .when(!searching, |d| {
+                            d.child(self.fold_machines_action(shown, cx))
+                        })
+                        .child(self.add_machine_action(cx)),
+                ),
         );
         section = section.when(prunes, |section| {
             section.child(self.machine_launchers_prune(drawn, cx))
@@ -334,14 +347,33 @@ impl Workspace {
             ),
         ) in machines.into_iter().enumerate()
         {
+            let unfolded = searching || !self.machine_spaces.folded.contains(&saved.fingerprint);
+            // Folded, its most urgent state stays visible on the row.
+            let tone = if unfolded {
+                None
+            } else {
+                let sessions = listing
+                    .sessions
+                    .iter()
+                    .filter_map(|session| session.status.as_ref().map(|status| status.tone));
+                machines::folder_tone(sessions.chain(Self::bots_tone(&saved.fingerprint, cx)))
+            };
             section = section.child(self.machine_sidebar_row(
                 ix,
                 &saved,
                 &connection,
                 total,
                 can_terminal,
+                (unfolded, tone),
                 cx,
             ));
+            if !unfolded {
+                // No session row of it draws, so no paint is noted: a
+                // freeze seeds from the fresh order, as when a search
+                // hides them all.
+                self.hide_bots(&saved.fingerprint, cx);
+                continue;
+            }
             let mut guide = Self::indent_guide();
             // Its workspaces first, each with the sessions and shells inside it.
             let search = (query.as_str(), found(&saved.name));
@@ -395,7 +427,6 @@ impl Workspace {
                     .collect(),
                 ignore_case,
             );
-            let searching = !query.is_empty();
             // Frozen, the folders keep their painted order, whichever of
             // their sessions ended since.
             let frozen = self.frozen_machine_folders(&saved.fingerprint, ignore_case, cx);
@@ -752,11 +783,13 @@ impl Workspace {
         let tip: SharedString = folder.path.clone().into();
         let toggle = key.clone();
         // Folded, its sessions' most urgent state stays visible on the row.
-        let indicator = super::tone_status(tone.filter(|_| !open), cx.reduce_motion());
+        let tone = tone.filter(|_| !open);
+        let indicator = super::tone_status(tone, cx.reduce_motion());
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
             .role(Role::Button)
             .aria_label(folder.name.clone())
+            .aria_description(super::folder_description(&folder.path, tone, cx))
             .aria_expanded(open)
             .flex_none()
             .w_full()
@@ -771,6 +804,10 @@ impl Workspace {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
+                // A search shows it open whatever its fold, kept for after.
+                if this.searching(cx) {
+                    return;
+                }
                 if !this.remote_closed.remove(&toggle) {
                     this.remote_closed.insert(toggle.clone());
                 }
@@ -836,10 +873,12 @@ impl Workspace {
         })
     }
 
-    /// A machine as a 26 px row: its icon, name, connection dot and session
-    /// count. A click selects it (⌘O then browses its folders) or, selected,
+    /// A machine as a 26 px row: a chevron that folds it, its icon, name,
+    /// connection dot and session count, and while folded (not `open`) the
+    /// most urgent state in it, `tone`. A click selects it (⌘O then browses its folders) or, selected,
     /// unselects it; a right click opens it in Remote access. A connected
     /// relay gets a launcher; a connected older machine still offers Agent.
+    #[allow(clippy::too_many_arguments)]
     fn machine_sidebar_row(
         &self,
         ix: usize,
@@ -847,8 +886,13 @@ impl Workspace {
         connection: &MachineState,
         sessions: usize,
         can_terminal: bool,
+        (open, tone): (bool, Option<Tone>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let indicator = super::tone_status(tone, cx.reduce_motion());
+        let state = tone.and_then(|tone| super::tone_text(tone, cx));
+        let fold_label = language::text(cx, "workspace.machines.fold").replace("{}", &saved.name);
+        let folding = saved.fingerprint.clone();
         let address = saved.address();
         let (status, why) = match connection {
             MachineState::Connecting => ("settings.remote.machines.connecting", None),
@@ -900,12 +944,13 @@ impl Workspace {
             .id(SharedString::from(format!("sidebar-machine-{fingerprint}")))
             .role(Role::Button)
             .aria_label(saved.name.clone())
+            .when_some(state, |d, state| d.aria_description(state))
             .aria_toggled(selected.into())
             .debug_selector(|| format!("sidebar-machine-{ix}"))
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
-            .pl(rems(8. / 16.))
+            .pl(rems(4. / 16.))
             .pr_2()
             .gap_1p5()
             .rounded_md()
@@ -927,6 +972,35 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)),
             )
             .child(
+                h_flex()
+                    .id(("sidebar-machine-chevron", ix))
+                    .role(Role::Button)
+                    .aria_label(fold_label)
+                    .aria_expanded(open)
+                    .debug_selector(move || format!("sidebar-machine-chevron-{ix}"))
+                    .flex_none()
+                    .h(rems(ROW / 16.))
+                    .px_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        // A search shows it open whatever its fold, kept for after.
+                        if !this.searching(cx) {
+                            this.fold_machines(std::slice::from_ref(&folding), open, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    )
+                    .test_support(),
+            )
+            .child(
                 Icon::new(if saved.is_server() {
                     IconName::Server
                 } else {
@@ -945,6 +1019,9 @@ impl Workspace {
                     .text_color(ui::muted())
                     .child(saved.name.clone()),
             )
+            .children(indicator.map(|indicator| {
+                indicator.debug_selector(move || format!("sidebar-machine-status-{ix}"))
+            }))
             .child(
                 h_flex()
                     .flex_none()
@@ -1131,6 +1208,45 @@ impl Workspace {
                         ),
                 )
             })
+            .test_support()
+    }
+
+    /// Folds every one of `machines`, or unfolds them when all are.
+    fn fold_machines_action(
+        &self,
+        machines: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fold = machines
+            .iter()
+            .any(|machine| !self.machine_spaces.folded.contains(machine));
+        let (icon, key) = if fold {
+            (IconName::ChevronsDownUp, "workspace.machines.fold_all")
+        } else {
+            (IconName::ChevronsUpDown, "workspace.machines.unfold_all")
+        };
+        let tip = language::text(cx, key);
+        h_flex()
+            // An id for each, or the tooltip open at the click keeps its text.
+            .id(key)
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .debug_selector(|| "sidebar-fold-machines".into())
+            .flex_none()
+            .size(rems(22. / 16.))
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.fold_machines(&machines, fold, cx)
+            }))
+            .child(Icon::new(icon).xsmall().text_color(ui::muted()))
             .test_support()
     }
 
@@ -9554,6 +9670,99 @@ mod tests {
         );
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
         assert!(row_top(&mut cx, "sidebar-remote-session-0-0-2").is_some());
+    }
+
+    /// Folded, a machine paints no session row, so a pointer entering then
+    /// freezes the fresh order: unfolded, its rows show it, and a session
+    /// that came while folded lists in its folder, not as a late one.
+    #[gpui_kit::test]
+    fn a_folded_machine_never_painted_its_order(cx: &mut TestAppContext) {
+        let list = [at_work("a1", "/a", 900), at_work("b1", "/b", 50)];
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "folded", &[], list.to_vec());
+        let machine = std::slice::from_ref(&fingerprint);
+        let first = "sidebar-remote-session-0-0-0";
+        // The pointer away, the rows paint: /a, then /b.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, first).is_some());
+        workspace.update(&mut cx, |ws, cx| ws.fold_machines(machine, true, cx));
+        assert!(row_top(&mut cx, first).is_none(), "folded, no row draws");
+
+        // b1 is now the last active, and a2 came to /a.
+        let list = [
+            at_work("a1", "/a", 900),
+            at_work("b1", "/b", 3000),
+            at_work("a2", "/a", 2000),
+        ];
+        re_serve(&fingerprint, &mut cx, &list, 2);
+        assert!(row_top(&mut cx, first).is_none());
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert!(row_top(&mut cx, first).is_none());
+        workspace.update(&mut cx, |ws, cx| ws.fold_machines(machine, false, cx));
+
+        // /b (b1), then /a (a2, a1).
+        assert!(row_top(&mut cx, first).is_some());
+        assert!(
+            row_top(&mut cx, "sidebar-remote-session-0-0-1").is_none(),
+            "/b, with its one session, draws first"
+        );
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-1").is_some());
+        assert!(
+            row_top(&mut cx, "sidebar-remote-session-0-late-0").is_none(),
+            "nothing came since the rows froze"
+        );
+        let order = workspace.update(&mut cx, |ws, cx| {
+            let machine = &remote::get(cx).unwrap().machines()[0];
+            ws.machine_session_order(machine, cx)
+        });
+        assert_eq!(order, vec![1, 2, 0], "the fresh order, not the painted one");
+    }
+
+    /// Folding a machine under the pointer keeps its freeze: unfolded, the
+    /// painted rows hold their places and a session that came meanwhile
+    /// draws below them, joining its folder once the pointer leaves.
+    #[gpui_kit::test]
+    fn a_session_coming_to_a_folded_frozen_machine_draws_below_once_unfolded(
+        cx: &mut TestAppContext,
+    ) {
+        let (a1, b1) = (at_work("a1", "/a", 900), at_work("b1", "/b", 50));
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "fold-late", &[], vec![a1.clone(), b1.clone()]);
+        let machine = std::slice::from_ref(&fingerprint);
+        let (first, second, late) = (
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-1-0",
+            "sidebar-remote-session-0-late-0",
+        );
+        let painted = (row_top(&mut cx, first), row_top(&mut cx, second));
+        assert!(painted.0.is_some() && painted.0 < painted.1);
+
+        workspace.update(&mut cx, |ws, cx| ws.fold_machines(machine, true, cx));
+        assert!(row_top(&mut cx, first).is_none(), "folded, no row draws");
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[a1, b1, at_work("a2", "/a", 2000)],
+            2,
+        );
+        assert!(row_top(&mut cx, late).is_none());
+
+        workspace.update(&mut cx, |ws, cx| ws.fold_machines(machine, false, cx));
+        assert_eq!(
+            (row_top(&mut cx, first), row_top(&mut cx, second)),
+            painted,
+            "the painted rows hold their places"
+        );
+        assert!(
+            row_top(&mut cx, late) > painted.1,
+            "the one that came draws below them"
+        );
+
+        // Left: /a (a2, a1), then /b (b1).
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, late).is_none());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-0-1").is_some());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-1").is_none());
     }
 
     /// A session that came while frozen lists where the user drags it at

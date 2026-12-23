@@ -1490,7 +1490,10 @@ impl SessionView {
                     ));
                 }
                 if let Some(error) = error {
-                    column = column.child(notice_card(NoticeLevel::Error, error));
+                    column = column.child(
+                        self.expired_login_card(ix, error, cx)
+                            .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
+                    );
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1554,9 +1557,41 @@ impl SessionView {
                     .child(notice_card(*level, text))
                     .child(hint)
                     .into_any_element(),
-                None => notice_card(*level, text).into_any_element(),
+                None => (*level == NoticeLevel::Error)
+                    .then(|| self.expired_login_card(ix, text, cx))
+                    .flatten()
+                    .unwrap_or_else(|| notice_card(*level, text))
+                    .into_any_element(),
             },
         }
+    }
+
+    /// In place of the raw refresh error (a stack trace) when a provider's
+    /// login expired: what happened, and the Sign in screen that fixes it.
+    fn expired_login_card(&self, ix: usize, error: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let provider = gentle_core::provider_login::expired_login(error)?;
+        let text = language::text(cx, "session.view.expired_login").replace(
+            "{}",
+            &gentle_core::usage::subscription::humanize_provider_id(provider),
+        );
+        Some(
+            notice_card(NoticeLevel::Error, &text)
+                .debug_selector(move || format!("expired-login-{ix}"))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(move || format!("expired-login-sign-in-{ix}"))
+                        .child(
+                            ActionButton::new(("expired-login-sign-in", ix))
+                                .small()
+                                .icon(Icon::new(IconName::LogIn))
+                                .label(language::text(cx, "providers.sign_in"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(super::SessionEvent::OpenProviders)
+                                })),
+                        ),
+                ),
+        )
     }
 
     /// Under a request that failed with Z.AI's balance error (code 1113),
