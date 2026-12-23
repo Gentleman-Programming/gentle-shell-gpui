@@ -290,6 +290,14 @@ pub struct FileTreeView {
     /// its start, so a result begun before a refresh can be told from one
     /// begun after it (see `apply_listings`).
     listing_epoch: u64,
+    /// Listing jobs started so far; each job carries the next count as
+    /// its request sequence, so a result completing after a newer one
+    /// for the same folder can be told apart and dropped.
+    listing_seq: u64,
+    /// The newest request sequence applied, by folder. A result whose
+    /// sequence is lower was overtaken by a newer listing of that
+    /// folder and is stale however it arrives.
+    applied_listings: HashMap<PathBuf, u64>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -316,6 +324,8 @@ struct Listed {
     there: Option<Folder>,
     /// The reload count when this listing was requested.
     epoch: u64,
+    /// The request sequence assigned when this job was started.
+    seq: u64,
     listings: Vec<(PathBuf, Listing)>,
 }
 
@@ -418,6 +428,8 @@ impl FileTreeView {
             round: None,
             rounds: 0,
             listing_epoch: 0,
+            listing_seq: 0,
+            applied_listings: HashMap::new(),
             _poll: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -921,12 +933,14 @@ impl FileTreeView {
     /// Listing `dirs`, one after another, to run off the UI thread: here,
     /// or on the machine whose folder Files lists, through its server.
     fn list_job(
-        &self,
+        &mut self,
         dirs: Vec<PathBuf>,
     ) -> impl Future<Output = Listed> + Send + 'static + use<> {
         let show_ignored = self.show_ignored;
         let there = self.there.clone();
         let epoch = self.listing_epoch;
+        self.listing_seq += 1;
+        let seq = self.listing_seq;
         async move {
             let machine = there.as_ref().and_then(Folder::machine);
             let listings = dirs
@@ -958,6 +972,7 @@ impl FileTreeView {
                 show_ignored,
                 there,
                 epoch,
+                seq,
                 listings,
             }
         }
@@ -971,6 +986,10 @@ impl FileTreeView {
     /// result land would repopulate it with pre-refresh contents that
     /// reopening then serves without listing again. Over a plain
     /// collapse, with no intervening refresh, it still fills the cache.
+    /// A result whose request sequence a newer result for the same
+    /// folder has already passed is stale the same way, for expanded
+    /// folders and the root too: two jobs can complete out of order,
+    /// and the older one's entries must not replace the newer rows.
     fn apply_listings(&mut self, listed: Listed, cx: &mut Context<Self>) {
         if self.show_ignored != listed.show_ignored || self.there != listed.there {
             return;
@@ -983,6 +1002,10 @@ impl FileTreeView {
             {
                 continue;
             }
+            if listed.seq < *self.applied_listings.get(&dir).unwrap_or(&0) {
+                continue;
+            }
+            self.applied_listings.insert(dir.clone(), listed.seq);
             match listing {
                 Err(why) => {
                     changed |= self.unlisted.get(&dir) != Some(&why);
@@ -3904,8 +3927,12 @@ mod remote_tests {
             rows(&tree, cx),
             vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
         );
-        let (stale_entries, stale_epoch) = tree.read_with(cx, |tree, _| {
-            (tree.children[&docs].clone(), tree.listing_epoch)
+        let (stale_entries, stale_epoch, stale_seq) = tree.read_with(cx, |tree, _| {
+            (
+                tree.children[&docs].clone(),
+                tree.listing_epoch,
+                tree.listing_seq,
+            )
         });
         // Collapse it, add a file outside the app, then refresh: the
         // refresh drops its cached listing.
@@ -3924,6 +3951,7 @@ mod remote_tests {
                     show_ignored: false,
                     there: None,
                     epoch: stale_epoch,
+                    seq: stale_seq,
                     listings: vec![(docs.clone(), Ok((stale_entries, false)))],
                 },
                 cx,
@@ -3964,8 +3992,12 @@ mod remote_tests {
             rows(&tree, cx),
             vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
         );
-        let (entries, epoch) = tree.read_with(cx, |tree, _| {
-            (tree.children[&docs].clone(), tree.listing_epoch)
+        let (entries, epoch, seq) = tree.read_with(cx, |tree, _| {
+            (
+                tree.children[&docs].clone(),
+                tree.listing_epoch,
+                tree.listing_seq,
+            )
         });
         cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
         // The in-flight result has not landed yet: no cache entry stands.
@@ -3978,6 +4010,7 @@ mod remote_tests {
                     show_ignored: false,
                     there: None,
                     epoch,
+                    seq,
                     listings: vec![(docs.clone(), Ok((entries, false)))],
                 },
                 cx,
@@ -3994,6 +4027,80 @@ mod remote_tests {
             rows(&tree, cx),
             vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")],
             "without a refresh the cached listing is reused as it was"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Two refreshes can complete out of order: the older result must
+    /// not replace the newer rows for an expanded folder or the root.
+    /// The fresh listings land first here; the listings begun before
+    /// the second refresh are then applied by hand, as the older jobs
+    /// would arrive.
+    #[gpui::test]
+    fn an_older_listing_landing_after_a_newer_one_keeps_the_newer_rows(cx: &mut TestAppContext) {
+        let local = scratch("stale-out-of-order");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        let stale = tree.read_with(cx, |tree, _| {
+            (
+                tree.children[&docs].clone(),
+                tree.applied_listings[&docs],
+                tree.children[&local].clone(),
+                tree.applied_listings[&local],
+                tree.listing_epoch,
+            )
+        });
+        let (stale_docs, stale_docs_seq, stale_root, stale_root_seq, stale_epoch) = stale;
+        // A file lands in the expanded folder and one in the root, then
+        // a refresh re-lists both; its listings land first.
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        std::fs::write(local.join("fresh.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        let fresh = vec![
+            docs.clone(),
+            docs.join("new.txt"),
+            docs.join("old.txt"),
+            local.join("fresh.txt"),
+            local.join("top.txt"),
+        ];
+        assert_eq!(rows(&tree, cx), fresh, "the refresh listing landed");
+        // The older listings complete now, after the newer ones.
+        tree.update(cx, |tree, cx| {
+            tree.apply_listings(
+                super::Listed {
+                    show_ignored: false,
+                    there: None,
+                    epoch: stale_epoch,
+                    seq: stale_docs_seq,
+                    listings: vec![(docs.clone(), Ok((stale_docs, false)))],
+                },
+                cx,
+            )
+        });
+        tree.update(cx, |tree, cx| {
+            tree.apply_listings(
+                super::Listed {
+                    show_ignored: false,
+                    there: None,
+                    epoch: stale_epoch,
+                    seq: stale_root_seq,
+                    listings: vec![(local.clone(), Ok((stale_root, false)))],
+                },
+                cx,
+            )
+        });
+        assert_eq!(
+            rows(&tree, cx),
+            fresh,
+            "an older listing must not replace the newer rows"
         );
         let _ = std::fs::remove_dir_all(&local);
     }
