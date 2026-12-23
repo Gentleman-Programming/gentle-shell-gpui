@@ -3545,6 +3545,99 @@ exec /bin/cat >/dev/null
         });
     }
 
+    /// S16: the capture notice names a binding only once its sequence is
+    /// chosen. Under App first the first stroke of a two-stroke binding is
+    /// not reported; a one-stroke chord still is, once a run.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_capture_notice_waits_for_a_sequence_to_resolve(cx: &mut TestAppContext) {
+        use gentle_core::keymap::{Binding, Keymap};
+        use gentle_core::terminal_shortcuts::Policy;
+        use gpui_kit::Keystroke;
+
+        if isolated_with_shell(
+            "features::workspace::view::tests::the_capture_notice_waits_for_a_sequence_to_resolve",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let chord = if cfg!(target_os = "macos") {
+            "cmd-shift-y"
+        } else {
+            "ctrl-shift-y"
+        };
+        let stroke = Keystroke::parse(chord).unwrap();
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx);
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx);
+                ws.focus_active(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        // The app's ClosePane on `keys` (the chord, or the chord and one
+        // more key), with the note not given yet.
+        let bind = |cx: &mut gpui_kit::VisualTestContext, keys: String| {
+            cx.update(|_, cx| {
+                let keymap = Keymap {
+                    bindings: vec![Binding {
+                        index: 0,
+                        keys,
+                        action: Some("gentle::ClosePane".into()),
+                        context: None,
+                    }],
+                    ..Keymap::default()
+                };
+                let messages = crate::app::bind_keys_from(keymap, cx);
+                assert!(messages.is_empty(), "{messages:?}");
+                crate::shared::terminal_shortcuts::reset_capture();
+            });
+        };
+        // The chord pressed in that terminal, as the interceptor sees it.
+        let taken = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                ws.update(cx, |ws, cx| {
+                    assert!(ws.terminal_owns_keys());
+                    assert_eq!(
+                        crate::shared::terminal_shortcuts::current(cx),
+                        Policy::AppFirst
+                    );
+                    ws.app_chord_in_terminal(&stroke, window, cx);
+                });
+            });
+        };
+        let notes = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                ws.read(cx)
+                    .notices
+                    .read(cx)
+                    .iter()
+                    .filter(|n| n.message.contains("all keys chip is off"))
+                    .count()
+            })
+        };
+
+        bind(&mut cx, format!("{chord} x"));
+        taken(&mut cx);
+        assert_eq!(
+            notes(&mut cx),
+            0,
+            "the first stroke of a two-stroke binding is no sequence yet"
+        );
+
+        bind(&mut cx, chord.into());
+        taken(&mut cx);
+        assert_eq!(notes(&mut cx), 1, "a one-stroke chord is the app's, noted");
+        taken(&mut cx);
+        assert_eq!(notes(&mut cx), 1, "once a run is enough");
+    }
     /// An agent pane keeps the app's keys with the workspace's frame focused:
     /// ⌘T opens a tab there (the session wins over the shell).
     #[gpui::test]

@@ -382,6 +382,21 @@ impl Render for Workspace {
         let terminal_has_keyboard = self.terminal_owns_keys();
         if terminal_has_keyboard {
             crate::shared::terminal_shortcuts::focused(self.terminal_pane_policy(), cx);
+        } else if self.floating_terminal_visible() {
+            // The floating shell takes the app's shortcuts first, whatever
+            // the pane behind it chose.
+            crate::shared::terminal_shortcuts::focused(
+                gentle_core::terminal_shortcuts::Policy::AppFirst,
+                cx,
+            );
+        }
+        // The leader's status pane shows what continues the leader the keymap
+        // was bound with: once its stored prefix is no longer the live one (the
+        // keymap reloaded with another leader, or `null`), the pane is closed.
+        if let Some(stored) = &self.leader_status
+            && !crate::app::leader(cx).is_some_and(|live| crate::app::matches_leader(stored, &live))
+        {
+            self.leader_status = None;
         }
         self.sync_sidebar_cwd(cx);
         self.sync_docked(window, cx);
@@ -2193,6 +2208,42 @@ pub(super) mod tests {
         draw(&mut cx);
         assert!(!shown(&mut cx), "a second click hides it");
         assert!(cx.debug_bounds("which-key").is_none());
+        assert!(!waiting(&mut cx));
+
+        // S18: the panel open, the leader changed under it (the keymap is
+        // reloaded): a stored prefix that is no longer the leader is closed,
+        // as a click would close it. With the leader turned off (`null`) the
+        // chip opens nothing.
+        let leader = |cx: &mut VisualTestContext, prefix: Option<&str>| {
+            cx.update(|_, cx| {
+                *crate::app::native_leader_setting(cx).borrow_mut() = prefix.map(str::to_string);
+            })
+        };
+        cx.simulate_click(chip.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert!(shown(&mut cx), "a third click shows it again");
+        leader(&mut cx, Some("ctrl-a"));
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("which-key").is_none(),
+            "a stored prefix that is no longer the leader shows nothing"
+        );
+        assert!(!shown(&mut cx), "its state is cleared with it");
+
+        leader(&mut cx, Some("ctrl-space"));
+        cx.simulate_click(chip.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert!(shown(&mut cx), "the default leader opens it again");
+        leader(&mut cx, None);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("which-key").is_none());
+        assert!(!shown(&mut cx), "with no leader the panel is closed");
+        cx.simulate_click(chip.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert!(!shown(&mut cx), "and the chip opens nothing");
         assert!(!waiting(&mut cx));
     }
 }

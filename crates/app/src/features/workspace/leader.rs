@@ -133,10 +133,14 @@ impl Workspace {
             .expect("the workspace's context parses");
         let keymap = cx.key_bindings();
         let bound = keymap.borrow();
+        // One stroke only: the first of a sequence (⌃Space, a two-key
+        // chord) reports nothing until the person has chosen a whole
+        // binding.
         let binding = bound.bindings().rfind(|binding| {
-            binding
-                .predicate()
-                .is_none_or(|predicate| *predicate == workspace)
+            binding.keystrokes().len() == 1
+                && binding
+                    .predicate()
+                    .is_none_or(|predicate| *predicate == workspace)
                 && binding
                     .keystrokes()
                     .first()
@@ -237,6 +241,18 @@ impl Workspace {
         }
     }
 
+    /// The keyboard is on the active pane's own view, the workspace's frame
+    /// or pane mode's frame: as [`Workspace::on_root_key_down`] sees it, a
+    /// key there is that pane's.
+    fn pane_or_frame_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.pane_mode_focus.is_focused(window)
+            || self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(|pane| pane.item.focus.contains_focused(window, cx))
+    }
+
     pub(super) fn start_leader(
         &mut self,
         key: &Keystroke,
@@ -248,8 +264,11 @@ impl Workspace {
             || self.overlay.is_some()
             || self.floating_terminal_visible()
             // With all keys on, the shell of the active pane takes the leader
-            // keystroke itself.
+            // keystroke itself: while that pane or the workspace's frame has
+            // the keyboard ([`Workspace::on_root_key_down`]), which forwards
+            // it there. A sidebar focused, the guide opens.
             || (self.terminal_owns_keys()
+                && self.pane_or_frame_focused(window, cx)
                 && self.terminal_pane_policy()
                     == gentle_core::terminal_shortcuts::Policy::TerminalFirst)
             || window.has_pending_keystrokes()
@@ -371,6 +390,56 @@ mod tests {
                 "the leader starts in the workspace"
             );
         });
+
+        // S17: a pane with all keys on refuses the guide while it, or the
+        // workspace's frame, has the keyboard; with a sidebar focused the
+        // guide opens.
+        let (ws, mut cx) = super::super::view::tests::workspace_window(cx);
+        cx.executor().allow_parking();
+        let prefix = Keystroke::parse(DEFAULT_LEADER).unwrap();
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            let messages = crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+            assert!(messages.is_empty(), "{messages:?}");
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)
+            });
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| ws.choose_terminal_first(true, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        use crate::features::workspace::Workspace;
+        use crate::shared::pane::PaneKind;
+        use gpui_kit::FocusHandle;
+        let starts = |cx: &mut gpui_kit::VisualTestContext, get: fn(&Workspace) -> FocusHandle| {
+            cx.update(|window, cx| {
+                get(ws.read(cx)).focus(window, cx);
+                let _ = window.draw(cx);
+                ws.update(cx, |ws, cx| {
+                    assert!(ws.terminal_owns_keys(), "the pane keeps all keys");
+                    let started = ws.start_leader(&prefix, window, cx);
+                    ws.cancel_leader(window, cx);
+                    started
+                })
+            })
+        };
+        let pane_focus = |ws: &Workspace| ws.panes[&ws.focused_pane().unwrap()].item.focus.clone();
+        let frame_focus = |ws: &Workspace| ws.focus.clone();
+        let sidebar_focus = |ws: &Workspace| ws.right_sidebar_focus.clone();
+        assert!(
+            !starts(&mut cx, pane_focus),
+            "the guide is refused while the pane's terminal has the keyboard"
+        );
+        assert!(
+            !starts(&mut cx, frame_focus),
+            "the guide is refused while the workspace's frame has the keyboard"
+        );
+        assert!(
+            starts(&mut cx, sidebar_focus),
+            "with a sidebar focused the guide opens"
+        );
     }
 
     /// Esc cancels, and an unknown key neither leaks nor dispatches.
