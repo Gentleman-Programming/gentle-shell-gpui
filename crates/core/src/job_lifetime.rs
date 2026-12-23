@@ -323,17 +323,19 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
                     // `(…) | head`, `{ …; } | head`, `while …; done | head`.
                     let after_group =
                         stages[0].is_empty() || matches!(first, Some("}" | "done" | "fi"));
-                    let start = if after_group { closed } else { pipelines.len() };
+                    let mut start = if after_group { closed } else { pipelines.len() };
                     if closes_pipe(&stages[1..]) {
                         for pipeline in pipelines.iter_mut().skip(start) {
                             pipeline.cut = true;
                         }
                     }
-                    if let Some(fed) = feeding.take()
-                        && closes_pipe(&stages)
-                    {
-                        for pipeline in &mut pipelines[fed] {
-                            pipeline.cut = true;
+                    if let Some(fed) = feeding.take() {
+                        // A group nested in this one feeds from there too.
+                        start = fed.start;
+                        if closes_pipe(&stages) {
+                            for pipeline in &mut pipelines[fed] {
+                                pipeline.cut = true;
+                            }
                         }
                     }
                     pipelines.push(Pipeline {
@@ -401,12 +403,23 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// `head -n -5` leaves out the last lines, so it waits for them.
+fn reads_to_the_end(head: &[String]) -> bool {
+    head.iter().any(|word| {
+        ["-n-", "-c-", "--lines=-", "--bytes=-"]
+            .iter()
+            .any(|flag| word.starts_with(flag))
+    }) || head.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "-n" | "-c" | "--lines" | "--bytes") && pair[1].starts_with('-')
+    })
+}
+
 /// `head` and a first-match `grep` close the pipe, which ends the job.
 fn closes_pipe(later: &[Vec<String>]) -> bool {
     later.iter().any(|stage| {
         let words = strip_keywords(stage);
         match words.first().map(|word| base_name(word)) {
-            Some("head") => true,
+            Some("head") => !reads_to_the_end(words),
             Some("grep") => words.iter().any(|word| {
                 short_flag(word, &['m', 'q'])
                     || word == "--quiet"
@@ -923,6 +936,8 @@ mod tests {
             "tail -f log | grep ERROR",
             "(tail -f log) | grep ERROR",
             "tail -f log | (grep ERROR)",
+            "tail -f log | head -n -1",
+            "tail -f log | (head --lines=-1)",
             "npm run dev & date | (head -n 1); wait",
             "(npm run dev); echo done | head -n 1",
             "npm test -- --watch",
@@ -985,6 +1000,8 @@ mod tests {
             "tail -f log | head -n 5",
             "(tail -f log) | head -n 5",
             "tail -f log | (head -n 5)",
+            "tail -f log | (cat | (head -n 1))",
+            "tail -f log | head -5",
             "(tail -f log) | (head -n 5)",
             "while true; do date; done | ((grep x | head -n 1); echo done)",
             "{ echo start; tail -f log; } | grep -q ready",
