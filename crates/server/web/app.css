@@ -458,6 +458,8 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .convhead .more { margin-left: auto }
 .tx { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: var(--gutter) max(var(--gap), calc((100% - var(--col)) / 2)) var(--inset); display: flex; flex-direction: column; gap: var(--gap); font-size: var(--body-size); -webkit-mask-image: linear-gradient(180deg, transparent, var(--panel) 24px); mask-image: linear-gradient(180deg, transparent, var(--panel) 24px) }
 .tx > :first-child { margin-top: auto }
+.earlier { flex: none; min-height: 44px; display: flex; flex-wrap: wrap; gap: var(--gap); align-items: center; justify-content: center; color: var(--muted) }
+.earlier .loading { padding: 0 }
 .prompt { display: flex; gap: var(--gap); background: var(--raised); border-radius: var(--row-radius); padding: var(--gap) var(--inset); line-height: 1.5; margin-top: var(--gap) }
 .prompt::before { content: ">"; font-family: var(--mono); color: var(--petal); font-weight: 700 }
 .prompt span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere }
@@ -466,6 +468,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .tool > .shots { margin: var(--gutter) var(--inset) var(--gutter) }
 .shot { display: block; padding: 0; border-radius: var(--row-radius); overflow: hidden; border: 1px solid var(--edge) }
 .shot img { display: block; max-width: min(100%, 240px); max-height: 180px; object-fit: contain }
+.shots.held .shot img { width: 240px; height: 180px; object-fit: scale-down }
 .shot-full { display: block; width: 100%; height: auto }
 /* The agent's words: plain, no bullet; the structure is the markdown's own. */
 .say { line-height: 1.55; padding: var(--gutter) var(--gutter) 0; min-width: 0 }

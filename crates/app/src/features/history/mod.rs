@@ -65,7 +65,7 @@ enum Source {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GraphMode {
+pub(crate) enum GraphMode {
     Smart,
     FirstParent,
     Full,
@@ -83,6 +83,10 @@ impl GraphMode {
         }
     }
 }
+
+/// The scope and graph mode each repository's docked history last showed, by
+/// the repository's top level (on its machine).
+pub(crate) type Choices = Vec<(Folder, Scope, GraphMode)>;
 
 pub struct OpenFullHistory(pub PathBuf, pub Scope);
 
@@ -102,6 +106,15 @@ pub struct HistoryView {
     toplevel: Folder,
     scope: Scope,
     mode: GraphMode,
+    /// What to start with, picked once the first read finds the repository's
+    /// top level; `None` from then on, or once the user chose.
+    remembered: Option<Choices>,
+    /// Whether `scope` is the owning workspace's persisted scope (#1430):
+    /// it wins over a remembered scope for the same repository (two
+    /// workspaces at one root keep separate scopes), while the remembered
+    /// graph mode still applies. Without an owning workspace the
+    /// remembered scope is the fallback (#1248).
+    workspace_scope: bool,
     docked: bool,
     integrated_git: bool,
     expanded_merges: HashSet<String>,
@@ -178,23 +191,77 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(Folder::here(cwd), false, Scope::Head, window, cx)
+        Self::with_mode(
+            Folder::here(cwd),
+            false,
+            Scope::Head,
+            false,
+            Choices::new(),
+            window,
+            cx,
+        )
     }
 
     /// Docked in the sidebar, opening at `scope`: the workspace's
     /// remembered Git history scope (#1246), instead of HEAD's.
+    #[cfg(test)]
     pub(crate) fn new_docked_scoped(
         cwd: Folder,
         scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_mode(cwd, true, scope, window, cx)
+        Self::with_mode(cwd, true, scope, true, Choices::new(), window, cx)
+    }
+
+    /// Docked in the sidebar; `cwd` may be on another machine. It starts with
+    /// what `remembered` has for its repository.
+    #[cfg(test)]
+    pub(crate) fn new_docked(
+        cwd: Folder,
+        remembered: Choices,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_mode(cwd, true, Scope::Head, false, remembered, window, cx)
+    }
+
+    /// Docked in the sidebar with both keepers (#1246 from #1430 and
+    /// #1248): `workspace_scope` is the owning workspace's persisted
+    /// scope when one owns this folder, and then it wins over
+    /// `remembered`'s scope for the repository while its graph mode
+    /// still applies; `None` (no owner) leaves the scope to `remembered`.
+    pub(crate) fn new_docked_remembered(
+        cwd: Folder,
+        workspace_scope: Option<Scope>,
+        remembered: Choices,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scoped = workspace_scope.is_some();
+        Self::with_mode(
+            cwd,
+            true,
+            workspace_scope.unwrap_or(Scope::Head),
+            scoped,
+            remembered,
+            window,
+            cx,
+        )
     }
 
     /// The scope this pane currently shows.
     pub(crate) fn scope(&self) -> &Scope {
         &self.scope
+    }
+
+    /// Keep this view's scope and graph mode in `choices`. Before a read there
+    /// is no top level to keep them by, so what was there stays.
+    pub(crate) fn remember(&self, choices: &mut Choices) {
+        if self.read().is_some() {
+            choices.retain(|(repository, ..)| *repository != self.toplevel);
+            choices.push((self.toplevel.clone(), self.scope.clone(), self.mode));
+        }
     }
 
     /// Show `reason` instead of the history, or it again with `None`.
@@ -216,6 +283,8 @@ impl HistoryView {
         cwd: Folder,
         docked: bool,
         scope: Scope,
+        workspace_scope: bool,
+        remembered: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -243,6 +312,8 @@ impl HistoryView {
             toplevel: cwd.clone(),
             scope,
             mode: GraphMode::Full,
+            remembered: Some(remembered),
+            workspace_scope,
             docked,
             integrated_git: false,
             expanded_merges: HashSet::new(),
@@ -335,8 +406,10 @@ impl HistoryView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
+        let mode = self.mode;
+        let workspace_scope = self.workspace_scope;
+        let remembered = self.remembered.clone();
         let limit = self.limit;
-        let first_parent = self.mode == GraphMode::FirstParent;
         self.loading = true;
         self.read_activity(cx);
         self._load = cx.spawn(async move |this, cx| {
@@ -344,7 +417,27 @@ impl HistoryView {
                 .background_executor()
                 .spawn(async move {
                     let toplevel = git::toplevel(&cwd)?;
-                    git::history_mode(&toplevel, &scope, limit, first_parent).map(|h| (toplevel, h))
+                    let entry = remembered
+                        .into_iter()
+                        .flatten()
+                        .find(|(repository, ..)| *repository == toplevel);
+                    let (scope, mode) = match entry {
+                        // A workspace's own persisted scope wins over the
+                        // remembered one for this repository; the
+                        // remembered graph mode applies either way.
+                        Some((_, remembered_scope, remembered_mode)) => (
+                            if workspace_scope {
+                                scope
+                            } else {
+                                remembered_scope
+                            },
+                            remembered_mode,
+                        ),
+                        None => (scope, mode),
+                    };
+                    let first_parent = mode == GraphMode::FirstParent;
+                    git::history_mode(&toplevel, &scope, limit, first_parent)
+                        .map(|h| (toplevel, mode, h))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -447,11 +540,11 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn apply(&mut self, read: Option<(Folder, History)>, cx: &mut Context<Self>) {
+    fn apply(&mut self, read: Option<(Folder, GraphMode, History)>, cx: &mut Context<Self>) {
         self.now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let Some((toplevel, mut history)) = read else {
+        let Some((toplevel, mode, mut history)) = read else {
             self.history = Some(None);
             self.commits = Rc::new(Vec::new());
             self.graph = Rc::new(Graph::default());
@@ -461,6 +554,8 @@ impl HistoryView {
         };
         self.toplevel = toplevel;
         self.scope = history.scope.clone();
+        self.mode = mode;
+        self.remembered = None;
         // The list reads the commits from `self.commits`; the rest of the
         // read stays in `self.history`.
         let commits = std::mem::take(&mut history.commits);
@@ -551,16 +646,34 @@ impl HistoryView {
     }
 
     fn set_mode(&mut self, mode: GraphMode, cx: &mut Context<Self>) {
+        let scope_in = |scope: &Scope| {
+            if mode != GraphMode::Full && *scope == Scope::All {
+                Scope::Head
+            } else {
+                scope.clone()
+            }
+        };
+        // Picked before the first read: it changes the mode of what is about
+        // to come back, whichever repository that is, and keeps its scope.
+        if let Some(remembered) = self.remembered.as_mut().filter(|r| !r.is_empty()) {
+            for (_, scope, remembered_mode) in remembered {
+                *scope = scope_in(scope);
+                *remembered_mode = mode;
+            }
+            if self.workspace_scope {
+                let scope = scope_in(&self.scope);
+                self.scope = scope;
+            }
+            self.mode = mode;
+            self.reload(cx);
+            cx.notify();
+            return;
+        }
         if self.mode == mode {
             return;
         }
         self.mode = mode;
-        let scope = if mode != GraphMode::Full && self.scope == Scope::All {
-            Scope::Head
-        } else {
-            self.scope.clone()
-        };
-        self.show(scope, cx);
+        self.show(scope_in(&self.scope), cx);
     }
 
     fn toggle_merge(&mut self, hash: String, cx: &mut Context<Self>) {
@@ -577,6 +690,7 @@ impl HistoryView {
         }
         self.expanded_merges.clear();
         self.scope = scope;
+        self.remembered = None;
         self.graph_pan = 0.;
         self.limit = PAGE;
         self.selected = None;
@@ -699,8 +813,8 @@ impl HistoryView {
 mod tests {
     use gpui_kit::component::WindowExt as _;
 
-    use super::HistoryView;
-    use crate::features::git::Folder;
+    use super::{Choices, GraphMode, HistoryView};
+    use crate::features::git::{self, Folder, Scope};
 
     /// Another machine's repository, whose connection is already gone, so
     /// its reads end at once.
@@ -712,6 +826,84 @@ mod tests {
             pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "studio".into());
         let machine = crate::features::remote::Runner::over("studio", connection.unwrap());
         Folder::on(machine, "/home/me/app")
+    }
+
+    /// #1246: what is picked before the first read ends changes the choice
+    /// about to come back instead of dropping it, and only what was read is
+    /// remembered.
+    #[gpui::test]
+    fn a_pick_before_the_first_read_joins_the_remembered_choice(cx: &mut gpui_kit::TestAppContext) {
+        if pi_rpc::command("git").arg("--version").output().is_err() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let scratch = crate::TestDir::new();
+        let sub = scratch.0.join("app/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let app = Folder::here(scratch.0.join("app"));
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+            &["switch", "-q", "-c", "topic"],
+            &["commit", "-q", "--allow-empty", "-m", "on topic"],
+            &["switch", "-q", "main"],
+        ] {
+            git::run(&app, args).unwrap();
+        }
+        let top = git::toplevel(&app).unwrap();
+        let topic = || Scope::Branch("topic".into());
+        for (scope, mode, picked, shown, subjects) in [
+            (
+                topic(),
+                GraphMode::Full,
+                GraphMode::Smart,
+                topic(),
+                vec!["on topic", "first"],
+            ),
+            (
+                topic(),
+                GraphMode::FirstParent,
+                GraphMode::Full,
+                topic(),
+                vec!["on topic", "first"],
+            ),
+            // Only the full graph draws every branch.
+            (
+                Scope::All,
+                GraphMode::Full,
+                GraphMode::Smart,
+                Scope::Head,
+                vec!["first"],
+            ),
+        ] {
+            let saved: Choices = vec![(top.clone(), scope.clone(), mode)];
+            let opening = cx.update(|cx| {
+                let (sub, saved) = (Folder::here(&sub), saved.clone());
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
+                    gpui_kit::AppContext::new(cx, |cx| {
+                        let mut kept = saved.clone();
+                        let mut view = HistoryView::new_docked(sub, saved.clone(), window, cx);
+                        view.set_mode(picked, cx);
+                        // Left before it was read: what was there stays.
+                        view.remember(&mut kept);
+                        assert!(kept == saved);
+                        view
+                    })
+                })
+            });
+            let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
+            let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.subjects(), subjects);
+                let mut kept = saved.clone();
+                view.remember(&mut kept);
+                assert!(kept == [(top.clone(), shown.clone(), picked)]);
+            });
+        }
     }
 
     /// What would open here for another machine's repository (an agent, an

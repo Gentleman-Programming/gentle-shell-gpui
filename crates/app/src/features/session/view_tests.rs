@@ -9146,6 +9146,42 @@ fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut 
     });
 }
 
+/// An expired login says so and offers the Sign in screen, on a failed
+/// answer and on a notice; a refresh that failed otherwise keeps its text.
+#[gpui::test]
+fn an_expired_login_offers_to_sign_in_again(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let opened = Rc::new(RefCell::new(0));
+    let seen = opened.clone();
+    let _events = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::OpenProviders) {
+                *seen.borrow_mut() += 1;
+            }
+        })
+    });
+    let expired = "OAuth refresh failed for anthropic: body={\"error\": \"invalid_grant\"}; \
+                   stack=Error\n    at postJson (a.js:1:1)";
+    view.update(cx, |view, cx| {
+        for error in [expired, "OAuth refresh failed for anthropic: fetch failed"] {
+            view.transcript.apply(
+                &json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            );
+            view.transcript
+                .apply(&json!({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": error, "content": []}}));
+        }
+        view.transcript
+            .apply(&json!({"type": "compaction_end", "errorMessage": expired}));
+        cx.notify();
+    });
+    assert!(drawn(cx, "expired-login-0"));
+    assert!(!drawn(cx, "expired-login-1"));
+    assert!(drawn(cx, "expired-login-2"));
+    click(cx, "expired-login-sign-in-0");
+    assert_eq!(*opened.borrow(), 1);
+}
+
 /// Z.AI's balance error (code 1113) is explained once: not under each
 /// attempt that is retried, only under the failure that stays.
 #[gpui::test]

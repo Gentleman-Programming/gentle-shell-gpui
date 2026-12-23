@@ -653,6 +653,9 @@ pub struct Workspace {
         // machine or rooted at no workspace — #1430 T4).
         Option<u64>,
     )>,
+    /// The docked history's scope and graph mode per repository, kept across
+    /// sidebar re-mounts (workspace switches).
+    history_choices: crate::features::history::Choices,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -934,6 +937,7 @@ impl Workspace {
             sidebar_agents: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
+            history_choices: Vec::new(),
             sidebar_visible: presentation.sidebar_visible,
             layout_profiles,
             tabs_sidebar_motion: Default::default(),
@@ -983,6 +987,7 @@ impl Workspace {
             machine_spaces: sidebars::MachineSpaces::restored(
                 saved.machine_workspaces,
                 saved.machine_pins,
+                saved.folded_machines,
             ),
             music,
             devices,
@@ -1197,7 +1202,7 @@ impl Workspace {
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
         self.capture_history_scope(cx);
-        self.sidebar_history = None;
+        self.drop_sidebar_history(cx);
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {

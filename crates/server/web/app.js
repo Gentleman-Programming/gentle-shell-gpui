@@ -149,9 +149,14 @@ function findSession(machineId, sessionId) {
   return { machine, session };
 }
 
+// How long a stream gets to open: the host answers one as soon as it is asked.
+const OPEN_WITHIN = 10000;
+
 // One EventSource with automatic reconnection. The browser retries on its
 // own after a dropped connection; when it gives up (an HTTP error), retry
-// with backoff, and right away when the phone comes back online or to the
+// with backoff. A retry can also hang for good, as those a phone was in when
+// it was locked do: one that doesn't open in time gives way to a new one, and
+// so does any that isn't open when the phone comes back online or to the
 // foreground.
 // `onLink(up, refusals)` counts the refusals since the stream last opened.
 function stream(url, handlers, onLink) {
@@ -165,7 +170,9 @@ function stream(url, handlers, onLink) {
     if (stopped) return;
     source?.close();
     source = new EventSource(url);
+    timer = setTimeout(revive, OPEN_WITHIN);
     source.addEventListener('open', () => {
+      clearTimeout(timer);
       retry = 0;
       refusals = 0;
       onLink(true, 0);
@@ -174,8 +181,9 @@ function stream(url, handlers, onLink) {
       const refused = source.readyState === EventSource.CLOSED;
       if (refused) refusals++;
       onLink(false, refusals);
-      if (refused && !stopped) {
-        timer = setTimeout(open, Math.min(15000, 1000 * 2 ** retry++));
+      clearTimeout(timer);
+      if (!stopped) {
+        timer = setTimeout(revive, refused ? Math.min(15000, 1000 * 2 ** retry++) : OPEN_WITHIN);
       }
     });
     for (const [name, handle] of Object.entries(handlers)) {
@@ -191,7 +199,7 @@ function stream(url, handlers, onLink) {
     }
   };
   const revive = () => {
-    if (!stopped && (!source || source.readyState === EventSource.CLOSED)) open();
+    if (!stopped && source?.readyState !== EventSource.OPEN) open();
   };
   open();
   return {
@@ -1878,7 +1886,7 @@ function toolRow(item, expanded, reveal, fetchImage) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage), detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage, item.held), detail);
   show(expanded.has(key));
   return row;
 }
@@ -1886,9 +1894,11 @@ function toolRow(item, expanded, reveal, fetchImage) {
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
 // One sent by reference is fetched with `fetchImage` once (every draw waits
 // on the same fetch) and kept on the image.
-function imageStrip(images, fetchImage) {
+// `held` ones take the same room before they load as after: above the reader,
+// growing would move what they read.
+function imageStrip(images, fetchImage, held = false) {
   if (!images?.length) return null;
-  return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
+  return h('ul', { class: held ? 'shots held' : 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
     const name = `Image ${i + 1}`;
     const thumb = h('img', { alt: name });
     const show = () => thumb.setAttribute('src', `data:${img.mimeType};base64,${img.data}`);
@@ -2012,7 +2022,7 @@ export function todoProgress(tasks) {
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user':
-      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage)));
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage, item.held)));
     case 'assistant': {
       const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
       if (!text && !item.error) return h('span', { hidden: true });
@@ -2067,6 +2077,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     surfaces: new Map(), // id -> {snap, owner}: the latest of each surface, drawn at its first call
     todo: null, // the agent's plan, its latest `todo` call
     state: null, // what the snapshot said of the agent: model, thinking level
+    before: null, // where to read what was said before the first item; null when nothing was
+    page: null, // the page of it asked for: {error}, set once it failed
+    older: [], // the items of pages that came, not drawn yet
+    prepended: 0, // how many of `items` came in pages
+    results: new Map(), // tool results whose call is in an earlier page, by call
   };
 
   function push(item) {
@@ -2127,9 +2142,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return verb ? { lead: verb, code: subject } : { lead: toolTitle(name), code: subject };
   }
 
-  // Its place in the history names it, the same in every snapshot.
+  // Its place in the history names it, the same in every snapshot, counted
+  // from the snapshot's first item: those of earlier pages are below 0.
   function customItem(m) {
-    return { kind: 'custom', id: `custom-${c.items.length}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+    return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
 
   function userText(message) {
@@ -2152,8 +2168,89 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.questions.set(req.id, q || { req, busy: false, error: '', done: false });
   }
 
+  // The items `messages` make, the first of them at place `at` of the
+  // history. A result whose call isn't here waits in `c.results` for the page
+  // that has it. A call with no result yet is running if `streaming`.
+  function itemsOf(messages, streaming, at) {
+    const items = [];
+    const results = new Map(c.results);
+    for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
+    const shown = new Set();
+    for (const m of messages) {
+      switch (m?.role) {
+        case 'user': {
+          const text = userText(m);
+          if (text != null) items.push({ kind: 'user', text, images: imagesOf(m.content) });
+          break;
+        }
+        case 'assistant': {
+          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          for (const block of Array.isArray(m.content) ? m.content : []) {
+            if (block?.type !== 'toolCall') continue;
+            const result = results.get(block.id);
+            shown.add(block.id);
+            items.push({
+              kind: 'tool', id: block.id, name: block.name, args: block.arguments || {},
+              status: result ? (result.isError ? 'failed' : 'done') : streaming ? 'running' : 'failed',
+              output: result ? textOf(result.content) : '',
+              images: result ? imagesOf(result.content) : [],
+              details: result?.details || null,
+            });
+          }
+          break;
+        }
+        case 'bashExecution':
+          items.push({ kind: 'shell', command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
+          break;
+        case 'custom':
+          if (m.display !== false && textOf(m.content).trim()) items.push(customItem(m));
+          break;
+        default:
+          break;
+      }
+    }
+    for (const id of shown) results.delete(id);
+    c.results = results;
+    const first = at ?? -items.length - c.prepended;
+    items.forEach((item, i) => {
+      if (item.kind === 'shell' || item.kind === 'custom') item.id = `${item.kind}-${first + i}`;
+    });
+    return items;
+  }
+
+  // Put `page` ({messages, historyBefore}), what was said right before the
+  // first item, ahead of it. What the session has now stays: the plan, each
+  // surface's latest state and where it is drawn, the latest action.
+  function prepend(page) {
+    const items = itemsOf(Array.isArray(page?.messages) ? page.messages : [], false);
+    const { surfaces, todo } = c;
+    c.surfaces = new Map();
+    for (const item of items) {
+      item.held = true;
+      if (item.kind !== 'tool') continue;
+      if (!c.tools.has(item.id)) c.tools.set(item.id, item);
+      noteTool(item);
+    }
+    for (const [id, known] of surfaces) {
+      delete c.surfaces.get(id)?.owner.surface;
+      c.surfaces.set(id, known);
+    }
+    c.todo = todo;
+    c.items.unshift(...items);
+    c.older.unshift(...items);
+    c.prepended += items.length;
+    if (c.streamIx != null) c.streamIx += items.length;
+    c.before = page?.historyBefore || null;
+    c.page = null;
+  }
+
   function loadSnapshot(snap) {
     c.items = [];
+    c.before = snap?.historyBefore || null;
+    c.page = null;
+    c.older = [];
+    c.prepended = 0;
+    c.results = new Map();
     c.tools.clear();
     c.streamIx = null;
     c.reset = true;
@@ -2163,42 +2260,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
-    const results = new Map();
-    for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
-    for (const m of messages) {
-      switch (m?.role) {
-        case 'user': {
-          const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
-          break;
-        }
-        case 'assistant': {
-          push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
-          for (const block of Array.isArray(m.content) ? m.content : []) {
-            if (block?.type !== 'toolCall') continue;
-            const result = results.get(block.id);
-            const tool = push({
-              kind: 'tool', id: block.id, name: block.name, args: block.arguments || {},
-              status: result ? (result.isError ? 'failed' : 'done') : streaming ? 'running' : 'failed',
-              output: result ? textOf(result.content) : '',
-              images: result ? imagesOf(result.content) : [],
-              details: result?.details || null,
-            });
-            c.tools.set(block.id, tool);
-            noteTool(tool);
-          }
-          break;
-        }
-        case 'bashExecution':
-          // Its place in the history names it, the same in every snapshot.
-          push({ kind: 'shell', id: `shell-${c.items.length}`, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
-          break;
-        case 'custom':
-          if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
-          break;
-        default:
-          break;
-      }
+    for (const item of itemsOf(messages, streaming, 0)) {
+      push(item);
+      if (item.kind !== 'tool') continue;
+      c.tools.set(item.id, item);
+      noteTool(item);
     }
     c.working = streaming;
     const entry = session();
@@ -2337,6 +2403,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           touch(tool);
           noteTool(tool);
           if (r.isError) remember({ lead: `${toolTitle(tool.name)} failed`, code: toolSubject(tool.name, tool.args) });
+        } else if (c.before) {
+          // Its call is in an earlier page.
+          c.results.set(r.toolCallId, { ...r.result, isError: r.isError });
         }
         break;
       }
@@ -2368,14 +2437,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered };
+  return { c, loadSnapshot, applyRecord, answered, prepend };
 }
 
 export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, prepend } = transcriptModel({
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
   });
@@ -2417,6 +2486,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   const title = h('h1', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
+  // Above the first item while the host has earlier ones: that they load, or
+  // why they didn't.
+  const earlier = h('div', { class: 'earlier' });
+  earlier.dataset.mark = '';
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
   // The working strip: only its words are a live region; the clock ticks outside it.
@@ -2476,6 +2549,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   let resizedAt = -Infinity; // when the transcript's box last changed size
   let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
   let dragging = false; // a finger or pointer is on it right now
+  let scrolledAt = -Infinity; // when it last scrolled
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
   // scrollHeight is never below the box, so it is the content's height only
   // while the content is taller. While it all fits, there is no position to
@@ -2512,6 +2586,20 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     else if (c.stick) seen = tx.scrollHeight;
     else grown();
     tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
+  };
+  // Change what is above the reader without moving what they read: it stays
+  // as far from the end. If it all fitted, it stays at the end.
+  const keepPlace = (change) => {
+    const fitted = !scrolls();
+    const was = tx.scrollHeight;
+    const end = was - tx.scrollTop;
+    change();
+    const grew = tx.scrollHeight - was;
+    // Set only when it must move: iOS ends a fling whose scroll is set.
+    if (!grew) return;
+    tx.scrollTop = tx.scrollHeight - end;
+    if (fitted) measure();
+    else seen += grew;
   };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
@@ -2566,6 +2654,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     input.blur();
   });
   tx.addEventListener('scroll', () => {
+    scrolledAt = Date.now();
     const noInput = !dragging && touchedAt < resizedAt;
     const settling = Date.now() - resizedAt < 500 && noInput;
     if (tx.clientHeight !== height || settling) return hold();
@@ -2574,12 +2663,14 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     height = tx.clientHeight;
     measure();
     c.stick = gap < 80;
+    nearTop();
   });
   // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
     resizedAt = Date.now();
     hold();
     edge();
+    nearTop();
   });
   resized.observe(tx);
 
@@ -2599,6 +2690,61 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   // -- model
 
   const isWorking = () => (c.loaded ? c.working : meta().session?.state === 'working');
+
+  // -- earlier messages
+
+  // Within a screen of the first item, read the page before it. Nothing is
+  // read before that, nor again by itself once it failed.
+  function nearTop() {
+    if (c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
+  }
+
+  async function loadEarlier() {
+    if (left || c.ended || c.gone || c.switching || c.replaced) return;
+    // A new snapshot forgets it, and what it brings then is dropped.
+    const page = { error: null };
+    c.page = page;
+    schedule();
+    try {
+      placeEarlier(page, (await command({ type: 'get_earlier_history', before: c.before }))?.data);
+    } catch (error) {
+      page.error = error.message;
+      schedule();
+    }
+  }
+
+  // iOS drops or replays a fling whose scroll is set under it, so the page
+  // goes in once the reader's finger and its momentum rest.
+  function placeEarlier(page, data) {
+    if (left || c.page !== page) return;
+    if (dragging || (!c.stick && Date.now() - scrolledAt < 150)) {
+      setTimeout(() => placeEarlier(page, data), 150);
+      return;
+    }
+    prepend(data);
+    schedule();
+  }
+
+  // What it says, '' when it isn't there.
+  function earlierMark() {
+    if (!c.before || c.ended || c.gone) return '';
+    return c.page?.error ? `failed: ${c.page.error}` : c.page ? 'loading' : 'more';
+  }
+
+  function drawEarlier() {
+    const mark = earlierMark();
+    if (!mark) earlier.remove();
+    else if (tx.children[0] !== earlier) tx.insertBefore(earlier, tx.children[0] ?? null);
+    if (earlier.dataset.mark === mark) return;
+    earlier.dataset.mark = mark;
+    earlier.replaceChildren();
+    if (c.page?.error) {
+      append(earlier, [h('p', { class: 'err', role: 'alert' }, ui('history_failed', { error: c.page.error })),
+        h('button', { class: 'btn sec small', type: 'button', onclick: loadEarlier }, ui('history_retry'))]);
+    } else if (c.page) {
+      append(earlier, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('history_loading')));
+    }
+  }
 
   // -- view
 
@@ -2622,16 +2768,17 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       if (run.length > 1) {
         const running = run.filter((el) => has(el, 'running')).length;
         const done = run.filter((el) => has(el, 'done')).length;
-        const id = run[0].querySelector('.tool-detail')?.id || '';
-        const shut = collapsedTools.has(id);
+        // A page can put earlier calls ahead of the one it was folded by.
+        const ids = (collapsedTools.size ? run : [run[0]]).map((el) => el.querySelector('.tool-detail')?.id || '');
+        const shut = ids.some((id) => collapsedTools.has(id));
         for (const el of run) el.classList.toggle('collapsed', shut);
         run[0].before(h('button', {
           class: 'steps', type: 'button', 'aria-expanded': String(!shut),
           onclick: () => {
-            const opened = collapsedTools.delete(id);
-            if (!opened) collapsedTools.add(id);
+            if (shut) for (const id of ids) collapsedTools.delete(id);
+            else collapsedTools.add(ids[0]);
             groupTools();
-            if (opened) reveal(run[0], run.at(-1));
+            if (shut) reveal(run[0], run.at(-1));
           },
         }, h('span', { class: 'lbl' }, ui('steps', { n: run.length }), ' ',
         h('span', { class: 'm' }, `· ${ui('steps_done', { n: done })}${running ? ` · ${ui('steps_running', { n: running })}` : ''}`)),
@@ -2647,9 +2794,18 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       c.stick = true;
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
-      if (c.loaded && !c.items.length && !c.ended) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
+      if (c.loaded && !c.items.length && !c.ended && !c.before) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
       c.reset = false;
+      drawEarlier();
     } else {
+      if (c.older.length || earlier.dataset.mark !== earlierMark()) {
+        keepPlace(() => {
+          const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
+          for (const item of c.older) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
+          drawEarlier();
+          groupTools();
+        });
+      }
       tx.querySelector(':scope > .line.first')?.remove();
       for (const item of c.dirty) {
         const node = renderItem(item, expanded, rctx);
@@ -2662,9 +2818,11 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       }
     }
     c.dirty.clear();
+    c.older = [];
     if (c.replaced === 'loaded') c.replaced = null;
     groupTools();
     drawChrome();
+    nearTop();
   }
 
   function drawHeader() {
