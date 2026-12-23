@@ -33,8 +33,24 @@ enum Mode {
 }
 
 /// One look at the machine: what the screen shows and whether it must open.
+/// What the badge names: this machine, or the backend agents run on, kept as
+/// the backend so the badge is worded in the language in use when drawn.
+pub enum Platform {
+    Here(String),
+    AgentsOn(gentle_core::backend::Backend),
+}
+
+impl Platform {
+    pub(super) fn label(&self, cx: &App) -> String {
+        match self {
+            Self::Here(label) => label.clone(),
+            Self::AgentsOn(choice) => setup::agents_on(&|key| language::text(cx, key), choice),
+        }
+    }
+}
+
 pub struct Probe {
-    pub platform: String,
+    pub platform: Platform,
     pub first_run: bool,
     pub checks: Vec<Check>,
 }
@@ -44,8 +60,8 @@ impl Probe {
     pub fn run(words: &setup::Words) -> Self {
         // The checks run where agents do: the badge says so.
         let platform = match crate::features::backend::saved() {
-            gentle_core::backend::Backend::Local => setup::platform_label(),
-            choice => format!("Agents on {}", choice.label()),
+            gentle_core::backend::Backend::Local => Platform::Here(setup::platform_label()),
+            choice => Platform::AgentsOn(choice),
         };
         Self {
             platform,
@@ -116,7 +132,7 @@ pub struct OnboardingView {
     /// The sequence's steps start coming in after this (the welcome's
     /// intro plays first).
     entrance: std::time::Duration,
-    platform: Option<String>,
+    platform: Option<Platform>,
     first_run: bool,
     /// `None` until the first look finishes.
     checks: Option<Vec<Check>>,

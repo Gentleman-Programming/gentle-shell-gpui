@@ -15,6 +15,9 @@ pub struct Snapshot {
     pub agent: PathBuf,
     pub config: PathBuf,
     pub launcher: Option<PathBuf>,
+    /// The backend the launcher was probed in, when it isn't this computer:
+    /// the row names it, worded when drawn, in the language then in use.
+    pub launcher_in: Option<gentle_core::backend::Backend>,
     pub versions: Vec<String>,
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
@@ -156,6 +159,7 @@ pub fn read_snapshot(agent: &Path, config: &Path, cwd: &Path) -> Snapshot {
         agent: agent.to_path_buf(),
         config: config.to_path_buf(),
         launcher: None,
+        launcher_in: None,
         versions: Vec::new(),
         default_model: gentle_core::agent_settings::default_model(&settings)
             .map(|model| model.to_string()),
@@ -201,6 +205,7 @@ pub fn read_snapshot(agent: &Path, config: &Path, cwd: &Path) -> Snapshot {
 pub struct Probed {
     pub home_mode: String,
     pub launcher: Option<PathBuf>,
+    pub launcher_in: Option<gentle_core::backend::Backend>,
     pub versions: Vec<String>,
     /// gentle-ai manages this install, and updates it itself.
     pub managed: bool,
@@ -210,6 +215,7 @@ impl Snapshot {
     pub(super) fn adopt_probe(&mut self, probed: Probed) {
         self.home_mode = probed.home_mode;
         self.launcher = probed.launcher;
+        self.launcher_in = probed.launcher_in;
         self.versions = probed.versions;
         self.managed = probed.managed;
     }
@@ -219,6 +225,7 @@ impl Snapshot {
     pub(super) fn keep_checks_of(&mut self, previous: &Snapshot, npm_updates: bool) {
         self.home_mode = previous.home_mode.clone();
         self.launcher = previous.launcher.clone();
+        self.launcher_in = previous.launcher_in.clone();
         self.versions = previous.versions.clone();
         self.managed = previous.managed;
         self.claude_code = previous.claude_code.clone();
@@ -260,6 +267,9 @@ mod tests {
         let previous = Snapshot {
             home_mode: "isolated".into(),
             launcher: Some(PathBuf::from("/bin/gentle-shell")),
+            launcher_in: Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            }),
             versions: vec!["gentle-shell 1.0.0".into()],
             managed: true,
             claude_code: Some(super::super::claude::ClaudeAuth::SignedIn(
@@ -274,6 +284,7 @@ mod tests {
         reread.keep_checks_of(&previous, false);
         assert_eq!(reread.home_mode, "isolated");
         assert_eq!(reread.launcher, previous.launcher);
+        assert_eq!(reread.launcher_in, previous.launcher_in);
         assert_eq!(reread.versions, previous.versions);
         assert!(reread.managed);
         assert_eq!(reread.claude_code, previous.claude_code);
@@ -286,6 +297,7 @@ mod tests {
 
         reread.adopt_probe(Probed::default());
         assert_eq!(reread.launcher, None);
+        assert_eq!(reread.launcher_in, None);
         assert!(!reread.managed);
         assert!(reread.versions.is_empty());
         assert_eq!(reread.claude_code, previous.claude_code);

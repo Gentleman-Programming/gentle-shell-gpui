@@ -30,7 +30,7 @@ const ENGRAM_TARGET: &str = r#"e="$(command -v engram 2>/dev/null)"; if [ -n "$e
 /// The latest Engram release for `choice`'s machine, downloaded and
 /// verified here and copied there. The version it runs afterwards.
 pub(super) fn install_engram(choice: &Backend, log: &Log, words: &Words) -> Result<String, String> {
-    let label = choice.label();
+    let label = backend::name(choice);
     let arch = backend::arch(choice).ok_or_else(|| {
         format!(
             "{} {label}{}",
@@ -78,7 +78,7 @@ fn npm_global(package: &str) -> String {
 pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
     // What the user installed in a terminal there since the last look.
     backend::forget_paths();
-    let label = choice.label();
+    let label = backend::name(choice);
     let launcher = gentle::launcher();
     let shell_path = backend::gentle_shell_path(choice);
     let version = launcher.as_ref().ok().and_then(|l| l.version.clone());

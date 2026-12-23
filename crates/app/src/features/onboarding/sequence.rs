@@ -151,8 +151,8 @@ impl OnboardingView {
                             ),
                     ),
             )
-            .when_some(self.platform.clone(), |d, platform| {
-                d.child(ui::chip(platform, ui::petal()))
+            .when_some(self.platform.as_ref(), |d, platform| {
+                d.child(ui::chip(platform.label(cx), ui::petal()))
             })
     }
 

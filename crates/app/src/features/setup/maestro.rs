@@ -354,7 +354,7 @@ fn copy_in(
 }
 
 fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), String> {
-    let label = choice.label();
+    let label = backend::name(choice);
     let spec = launcher(words)?;
     let toolchain =
         backend::toolchain(choice).ok_or_else(|| format!("{} {label}.", words.error_reach))?;
@@ -460,11 +460,11 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
         disconnect(log, words)?;
     }
     let toolchain = backend::toolchain(choice)
-        .ok_or_else(|| format!("{} {}.", words.error_reach, choice.label()))?;
+        .ok_or_else(|| format!("{} {}.", words.error_reach, backend::name(choice)))?;
     log(format!(
         "{} {}…",
         words.maestro_deleting_both,
-        choice.label()
+        backend::name(choice)
     ));
     match backend::run(
         choice,
@@ -475,7 +475,7 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
         _ => Err(format!(
             "{} {}.",
             words.maestro_cant_delete_both,
-            choice.label()
+            backend::name(choice)
         )),
     }
 }

@@ -1175,7 +1175,10 @@ mod tests {
             "nothing is asked of a tab that runs elsewhere"
         );
         assert_eq!(
-            updates.elsewhere().map(Backend::label),
+            updates.elsewhere().map(|backend| {
+                let catalog = gentle_core::locale::Catalog::builtin();
+                backend.label_text(&|key| catalog.text("en", key).to_string())
+            }),
             Some("WSL · Ubuntu".to_string()),
             "the card names the environment it has no tab for"
         );

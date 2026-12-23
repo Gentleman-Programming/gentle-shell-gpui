@@ -191,7 +191,7 @@ fn remote_player(choice: &Backend) -> Option<PathBuf> {
 /// for its machine is downloaded and verified here, copied there, and run
 /// there with everything inside `~/.local/share/gentle-shell-gpui/music`.
 fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), String> {
-    let label = choice.label();
+    let label = backend::name(choice);
     let reach = || format!("{} {label}.", words.error_reach);
     let music = format!("{}/music", backend::toolchain(choice).ok_or_else(reach)?);
     let arch = backend::arch(choice).ok_or_else(|| {
@@ -378,7 +378,7 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
         backend::toolchain(choice).ok_or_else(|| format!(
             "{} {}.",
             words.error_reach,
-            choice.label()
+            backend::name(choice)
         ))?
     );
     let player = format!("{music}/bin/gentle-stream");
@@ -390,7 +390,7 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
         "{} {music} {} {}…",
         words.music_deleting,
         words.remote_in,
-        choice.label()
+        backend::name(choice)
     ));
     match backend::run(choice, "rm", &["-rf", &music]) {
         Some((true, _)) => Ok(()),
@@ -398,7 +398,7 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
             "{} {music} {} {}.",
             words.error_delete,
             words.remote_in,
-            choice.label()
+            backend::name(choice)
         )),
     }
 }

@@ -195,6 +195,7 @@ impl SessionView {
                 let wording = Wording {
                     shell: language::text(cx, SHELL_ATTACHMENTS),
                     images: language::text(cx, IMAGES_REFUSED),
+                    gone: language::text(cx, attachments::GONE_KEY),
                 };
                 match after_check(
                     &asked,
@@ -567,7 +568,9 @@ impl SessionView {
         }
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
-        if let Some(message) = attachments::rejection_warning(&rejected) {
+        if let Some(message) =
+            attachments::rejection_warning(&rejected, &|key| language::text(cx, key))
+        {
             self.warn(message, window, cx);
         }
         cx.notify();
@@ -1102,6 +1105,8 @@ struct Wording {
     shell: String,
     /// [`IMAGES_REFUSED`]: what follows the model's name.
     images: String,
+    /// [`attachments::GONE_KEY`]: a file gone from disk, as `{name}`.
+    gone: String,
 }
 
 /// What to do once the disk answered, as a rule of its own: `asked` is the
@@ -1141,7 +1146,7 @@ fn after_check(
         return AfterCheck::Warn(image_warning(model, &wording.images));
     }
     // Then the disk's own answer, and a backend to send to.
-    if let Some(message) = attachments::missing_files(&now.files, there) {
+    if let Some(message) = attachments::missing_files(&now.files, there, &wording.gone) {
         return AfterCheck::Warn(message);
     }
     if !ready {
@@ -1228,6 +1233,7 @@ mod tests {
         Wording {
             shell: SHELL.to_string(),
             images: IMAGES.to_string(),
+            gone: "{name} is no longer there; remove it from the attachments to send.".to_string(),
         }
     }
 

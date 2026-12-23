@@ -313,6 +313,18 @@ pub struct Words {
     uv_cant_chmod: String,
 }
 
+/// "Agents on {backend}": onboarding's badge when agents run on `choice`, not
+/// this computer, worded through `text` (the language in use when drawn).
+pub fn agents_on(
+    text: &dyn Fn(&'static str) -> String,
+    choice: &gentle_core::backend::Backend,
+) -> String {
+    gentle_core::locale::fill(
+        &text("onboarding.platform.agents_on"),
+        &[("backend", &choice.label_text(text))],
+    )
+}
+
 impl Words {
     /// The words for the screen in hand.
     pub fn read(cx: &App) -> Self {
@@ -894,6 +906,32 @@ mod tests {
         assert_eq!(meta(Provider).2, Need::Required);
         assert_eq!(meta(Git).2, Need::Recommended);
         assert_eq!(meta(Engram).2, Need::Recommended);
+    }
+
+    /// Onboarding's badge for a backend reads in every language.
+    #[test]
+    fn the_agents_on_badge_reads_in_every_language() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let wsl = gentle_core::backend::Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        for language in gentle_core::locale::LANGUAGES {
+            let badge = agents_on(
+                &|key| {
+                    catalog
+                        .lookup(language.code(), key)
+                        .unwrap_or_else(|| panic!("{key} is missing from {}", language.code()))
+                        .to_string()
+                },
+                &wsl,
+            );
+            assert!(badge.contains("Ubuntu") && !badge.contains('{'), "{badge}");
+        }
+        // The same backend, worded again for the language now in use.
+        let english = |key: &'static str| catalog.text("en", key).to_string();
+        let spanish = |key: &'static str| catalog.text("es", key).to_string();
+        assert_eq!(agents_on(&english, &wsl), "Agents on WSL · Ubuntu");
+        assert_eq!(agents_on(&spanish, &wsl), "Agentes en WSL · Ubuntu");
     }
 
     #[test]
