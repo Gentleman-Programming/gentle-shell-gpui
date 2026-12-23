@@ -355,6 +355,22 @@ fn seed_jobs(
     jobs: Value,
     cx: &mut VisualTestContext,
 ) {
+    let agents = json!([{
+        "id": "agent-1", "agent": "worker", "status": "running",
+        "model": "anthropic/claude-sonnet-4", "lastStep": "writing",
+        "usage": {"total": 100, "cost": 0.01},
+    }]);
+    seed_lists(view, methods, agents, jobs, cx);
+}
+
+/// Probe the channel with `methods` and list `agents` and `jobs`.
+fn seed_lists(
+    view: &Entity<SessionView>,
+    methods: &[&str],
+    agents: Value,
+    jobs: Value,
+    cx: &mut VisualTestContext,
+) {
     let mut all = vec![
         "capabilities",
         "get_snapshot",
@@ -379,14 +395,10 @@ fn seed_jobs(
             snapshot.request.request_id(),
             json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
         ));
-        let agents = desktop.supervision_seed().sends.remove(0);
+        let request = desktop.supervision_seed().sends.remove(0);
         desktop.supervision_apply(&response(
-            agents.request.request_id(),
-            json!({"agents": [{
-                "id": "agent-1", "agent": "worker", "status": "running",
-                "model": "anthropic/claude-sonnet-4", "lastStep": "writing",
-                "usage": {"total": 100, "cost": 0.01},
-            }]}),
+            request.request.request_id(),
+            json!({ "agents": agents }),
         ));
         let list = desktop.supervision_seed().sends.remove(0);
         desktop.supervision_apply(&response(
@@ -9293,4 +9305,217 @@ fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| !view.live.model_picker),
         "its own Esc closes it"
     );
+}
+
+/// The tool events of a `bash_background` call that ran `command` as `job`,
+/// under a label that says nothing about it.
+fn background_call(call: &str, job: &str, command: &str) -> [pi_rpc::Incoming; 2] {
+    [
+        pi_rpc::Incoming::Event(json!({
+            "type": "tool_execution_start", "toolCallId": call, "toolName": "bash_background",
+            "args": {"command": command, "label": "background task"},
+        })),
+        pi_rpc::Incoming::Event(json!({
+            "type": "tool_execution_end", "toolCallId": call, "toolName": "bash_background",
+            "result": {"content": [], "details": {"gentleJobs": {
+                "jobId": job, "status": "running", "label": "background task",
+            }}},
+        })),
+    ]
+}
+
+fn listed_job(status: &str) -> Value {
+    json!([{"id": "job-1", "label": "background task", "status": status, "startedAt": 1}])
+}
+
+/// `(turn, helpers, jobs, services)`.
+fn work_of(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> (bool, usize, usize, usize) {
+    let work = view.read_with(cx, |view, _| view.work());
+    (work.turn, work.helpers, work.jobs, work.services)
+}
+
+fn helper(status: &str) -> Value {
+    json!([{
+        "id": "agent-1", "agent": "worker", "status": status,
+        "model": "anthropic/claude-sonnet-4", "lastStep": "writing",
+        "usage": {"total": 100, "cost": 0.01},
+    }])
+}
+
+#[gpui::test]
+fn work_says_what_kind_is_going_on(cx: &mut TestAppContext) {
+    let cases = [
+        ("turn", "completed", "exited", "pytest", (true, 0, 0, 0)),
+        ("helper", "running", "exited", "pytest", (false, 1, 0, 0)),
+        ("job", "completed", "running", "pytest", (false, 0, 1, 0)),
+        ("both", "running", "running", "pytest", (false, 1, 1, 0)),
+        (
+            "server",
+            "completed",
+            "running",
+            "npm run dev",
+            (false, 0, 0, 1),
+        ),
+    ];
+    for (name, agent, job, command, expected) in cases {
+        let (view, cx) = agents_host(cx);
+        seed_lists(&view, &[], helper(agent), listed_job(job), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(background_call("c1", "job-1", command), window, cx);
+            if name == "turn" {
+                let start = pi_rpc::Incoming::Event(json!({"type": "agent_start"}));
+                view.handle_batch([start], window, cx);
+            }
+        });
+        assert_eq!(work_of(&view, cx), expected, "{name}");
+    }
+}
+
+#[gpui::test]
+fn a_gone_backend_has_no_work(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(background_call("c1", "job-1", "pytest"), window, cx);
+    });
+    assert_eq!(work_of(&view, cx), (false, 0, 1, 0));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Exited(Some(1))], window, cx);
+    });
+    assert_eq!(work_of(&view, cx), (false, 0, 0, 0));
+}
+
+/// The helper ends and the job goes on: still working, and the window hears.
+#[gpui::test]
+fn a_change_of_kind_while_still_working_tells_the_window(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    seed_lists(&view, &[], helper("running"), listed_job("running"), cx);
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|_, cx| {
+        let changes = changes.clone();
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::ChromeChanged) {
+                changes.set(changes.get() + 1);
+            }
+        })
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    let before = changes.get();
+    let update = pi_rpc::Incoming::Ui(widget(json!({
+        "schema": SCHEMA, "kind": "event", "seq": 2, "event": "agents_update",
+        "data": {"agents": helper("completed")},
+    })));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([update], window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(work_of(&view, cx), (false, 0, 1, 0));
+    assert_eq!(changes.get() - before, 1);
+}
+
+fn activity_of(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> (bool, bool) {
+    view.read_with(cx, |view, _| (view.is_working(), view.is_running()))
+}
+
+#[gpui::test]
+fn a_finite_job_keeps_an_idle_tab_working_and_a_server_does_not(cx: &mut TestAppContext) {
+    for (command, working) in [("pytest", true), ("python manage.py runserver", false)] {
+        let (view, cx) = agents_host(cx);
+        seed_lists(&view, &[], json!([]), listed_job("running"), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(background_call("c1", "job-1", command), window, cx);
+        });
+        assert_eq!(activity_of(&view, cx), (working, false), "{command}");
+        let rows: Vec<(bool, bool)> = view.read_with(cx, |view, cx| {
+            view.job_rows(cx)
+                .iter()
+                .map(|row| (row.is_running(), row.is_loading()))
+                .collect()
+        });
+        assert_eq!(rows, [(true, working)], "{command}");
+        assert_eq!(view.read_with(cx, |view, _| view.job_tally().running), 1);
+    }
+}
+
+#[gpui::test]
+fn an_active_subagent_keeps_an_idle_tab_working_until_everything_ends(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    let agent = |status: &str| {
+        json!([{
+            "id": "agent-1", "agent": "worker", "status": status,
+            "model": "anthropic/claude-sonnet-4", "lastStep": "writing",
+            "usage": {"total": 100, "cost": 0.01},
+        }])
+    };
+    seed_lists(&view, &[], agent("running"), json!([]), cx);
+    assert_eq!(activity_of(&view, cx), (true, false));
+    let (view, cx) = agents_host(cx);
+    seed_lists(&view, &[], agent("completed"), listed_job("exited"), cx);
+    assert_eq!(activity_of(&view, cx), (false, false));
+}
+
+#[gpui::test]
+fn a_tab_whose_backend_is_gone_is_at_rest(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(background_call("c1", "job-1", "pytest"), window, cx);
+    });
+    assert_eq!(activity_of(&view, cx), (true, false));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Exited(Some(1))], window, cx);
+    });
+    assert_eq!(activity_of(&view, cx), (false, false));
+}
+
+#[gpui::test]
+fn a_jobs_update_while_idle_tells_the_window(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    seed_lists(&view, &[], json!([]), json!([]), cx);
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|_, cx| {
+        let changes = changes.clone();
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::ChromeChanged) {
+                changes.set(changes.get() + 1);
+            }
+        })
+    });
+    let update = |seq: u64, status: &str| {
+        pi_rpc::Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "jobs_update",
+            "data": {"jobs": listed_job(status)},
+        })))
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    let before = changes.get();
+    for (seq, status, working, told) in [(2, "running", true, 1), (3, "exited", false, 2)] {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([update(seq, status)], window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(activity_of(&view, cx), (working, false), "{status}");
+        assert_eq!(changes.get() - before, told, "{status}");
+    }
+}
+
+#[gpui::test]
+fn a_loaded_conversation_says_which_jobs_stay_up(cx: &mut TestAppContext) {
+    let history = [
+        json!({"role": "assistant", "content": [{"type": "toolCall", "id": "c1",
+            "name": "bash_background", "arguments": {"command": "npm run dev"}}]}),
+        json!({"role": "toolResult", "toolCallId": "c1", "toolName": "bash_background",
+            "content": [], "details": {"gentleJobs": {"jobId": "job-1", "status": "running"}}}),
+    ];
+    let (view, cx) = agents_host(cx);
+    seed_lists(&view, &[], json!([]), listed_job("running"), cx);
+    assert_eq!(activity_of(&view, cx), (true, false));
+    view.update(cx, |view, _| view.apply_messages(&history));
+    assert_eq!(activity_of(&view, cx), (false, false));
+    view.update(cx, |view, _| view.reset_conversation());
+    assert_eq!(activity_of(&view, cx), (true, false), "forgotten with it");
 }

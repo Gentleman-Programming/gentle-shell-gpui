@@ -1394,6 +1394,7 @@
   "session.agents.job.cancel": "Cancelar este trabajo",
   "session.agents.job.no_exit_code": "sin código de salida",
   "session.agents.job.prefix": "trabajo",
+  "session.agents.job.stays_up": "servicio activo",
   "session.agents.job_output.gone": "La salida de este trabajo ya no está disponible.",
   "session.agents.job_output.unavailable": "Gentle Shell no puede leer la salida de los trabajos en este momento.",
   "session.agents.job_output.failed": "No se pudo leer la salida.",
@@ -4373,6 +4374,13 @@
   "workspace.badge.icon.bug": "Insecto",
   "workspace.badge.icon.puzzle": "Rompecabezas",
   "workspace.badge.icon.cat": "Gato",
+  "workspace.work.agents.one": "agente",
+  "workspace.work.agents.other": "agentes",
+  "workspace.work.jobs.one": "trabajo",
+  "workspace.work.jobs.other": "trabajos",
+  "workspace.work.services.one": "servicio activo",
+  "workspace.work.services.other": "servicios activos",
+  "workspace.work.working": "Trabajando",
   "session.composer.remove_image": "Quitar imagen {}",
   "session.composer.remove_pasted": "Quitar texto pegado {}"
 }

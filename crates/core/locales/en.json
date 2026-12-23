@@ -1394,6 +1394,7 @@
   "session.agents.job.cancel": "Cancel this job",
   "session.agents.job.no_exit_code": "no exit code",
   "session.agents.job.prefix": "job",
+  "session.agents.job.stays_up": "service running",
   "session.agents.job_output.gone": "This job's output is no longer available.",
   "session.agents.job_output.unavailable": "Gentle Shell can't read job output right now.",
   "session.agents.job_output.failed": "The output could not be read.",
@@ -4373,6 +4374,13 @@
   "workspace.badge.icon.bug": "Bug",
   "workspace.badge.icon.puzzle": "Puzzle",
   "workspace.badge.icon.cat": "Cat",
+  "workspace.work.agents.one": "agent",
+  "workspace.work.agents.other": "agents",
+  "workspace.work.jobs.one": "job",
+  "workspace.work.jobs.other": "jobs",
+  "workspace.work.services.one": "service running",
+  "workspace.work.services.other": "services running",
+  "workspace.work.working": "Working",
   "session.composer.remove_image": "Remove image {}",
   "session.composer.remove_pasted": "Remove pasted text {}"
 }

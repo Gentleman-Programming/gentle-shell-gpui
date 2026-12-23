@@ -621,7 +621,7 @@ mod tests {
             session_file: None,
             conversation: 0,
             title: "Pane".into(),
-            running: false,
+            work: Default::default(),
             needs_you: false,
             todo: None,
             _subscriptions: Vec::new(),

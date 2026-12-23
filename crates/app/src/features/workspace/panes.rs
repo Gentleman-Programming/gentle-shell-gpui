@@ -203,7 +203,7 @@ impl Workspace {
             session_file: resume,
             conversation: 0,
             title: SharedString::default(),
-            running: false,
+            work: Default::default(),
             needs_you: false,
             todo: None,
             _subscriptions: subscriptions,
@@ -504,7 +504,7 @@ impl Workspace {
             session_file: None,
             conversation: 0,
             title: SharedString::default(),
-            running: false,
+            work: Default::default(),
             needs_you: false,
             todo: None,
             _subscriptions: subscriptions,
@@ -588,7 +588,7 @@ impl Workspace {
             session_file: None,
             conversation: 0,
             title: SharedString::default(),
-            running: false,
+            work: Default::default(),
             needs_you: false,
             todo: None,
             _subscriptions: Vec::new(),
@@ -1703,7 +1703,8 @@ impl Workspace {
     }
 
     /// Titles of the agents among `panes` in the middle of something:
-    /// running a turn or waiting on a dialog. Closing one stops it; one a
+    /// working (a turn, a helper or a job that ends on its own) or waiting
+    /// on a dialog. Closing one stops it; one a
     /// server runs (this machine's or another's) isn't asked about: it runs
     /// on hidden for a while, so reopening the tab brings it back as it was.
     pub(super) fn busy_titles(
@@ -1714,7 +1715,7 @@ impl Workspace {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
+            .filter(|p| p.work.any() || p.needs_you)
             .filter(|p| {
                 p.session
                     .as_ref()

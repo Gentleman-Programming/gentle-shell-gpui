@@ -221,7 +221,7 @@ struct Pane {
     /// while drawing makes its every notify redraw the window). Agents
     /// refresh it on `SessionEvent::ChromeChanged`, everything on the title poll.
     title: SharedString,
-    running: bool,
+    work: gentle_core::work::Work,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
     /// Its agent's task list, for the ring on its tab.
@@ -261,16 +261,19 @@ impl Pane {
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
-        let (running, needs_you, todo) = self.session.as_ref().map_or((false, false, None), |s| {
-            let s = s.read(cx);
-            (s.is_running(), s.needs_you(), s.todo_brief(cx))
-        });
+        let (work, needs_you, todo) =
+            self.session
+                .as_ref()
+                .map_or((Default::default(), false, None), |s| {
+                    let s = s.read(cx);
+                    (s.work(), s.needs_you(), s.todo_brief(cx))
+                });
         let changed = title != self.title
-            || running != self.running
+            || work != self.work
             || needs_you != self.needs_you
             || todo != self.todo;
         self.title = title;
-        self.running = running;
+        self.work = work;
         self.needs_you = needs_you;
         self.todo = todo;
         changed

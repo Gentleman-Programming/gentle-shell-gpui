@@ -412,6 +412,8 @@ pub(super) struct JobRow {
     label: String,
     state: String,
     outcome: JobOutcome,
+    /// A server or watcher: running it is not work going on.
+    stays_up: bool,
     exit_code: Option<i64>,
     /// Wall-clock milliseconds; the legacy records carry none.
     started_at: Option<u64>,
@@ -421,6 +423,11 @@ pub(super) struct JobRow {
 impl JobRow {
     pub(super) fn is_running(&self) -> bool {
         self.outcome == JobOutcome::Running
+    }
+
+    /// Running and due to end on its own.
+    pub(super) fn is_loading(&self) -> bool {
+        self.is_running() && !self.stays_up
     }
 
     pub(super) fn id(&self) -> &str {
@@ -446,9 +453,14 @@ impl JobRow {
             .map(ui::format_duration)
     }
 
-    /// Its state: `exit 0`, `no exit code`, or the word the peer sends.
-    pub(super) fn state(&self) -> &str {
-        &self.state
+    /// Its state: `exit 0`, `no exit code`, or the word the peer sends; a
+    /// running service says so.
+    pub(super) fn state_shown(&self, cx: &App) -> String {
+        if self.is_running() && self.stays_up {
+            language::text(cx, "session.agents.job.stays_up")
+        } else {
+            self.state.clone()
+        }
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -461,6 +473,7 @@ impl JobRow {
             label: job.display_label(),
             state: job.state_text(),
             outcome: job.outcome(),
+            stays_up: false,
             exit_code: job.exit_code,
             started_at: None,
             ended_at: None,
@@ -501,6 +514,7 @@ impl JobRow {
                 None => job.status.clone(),
             },
             outcome,
+            stays_up: false,
             exit_code: match job.exit_code {
                 Some(JobExitCode::Code(code)) => Some(i64::from(code)),
                 _ => None,
@@ -538,14 +552,25 @@ impl SessionView {
     /// channel seeded it, the legacy records (already newest first, with no
     /// start time) otherwise.
     pub(super) fn job_rows(&self, cx: &App) -> Vec<JobRow> {
+        let lifetimes = &self.activity.lifetimes;
         let mut rows: Vec<JobRow> = if self.desktop.jobs_ready() {
             self.desktop
                 .jobs()
                 .iter()
-                .map(|job| JobRow::from_desktop(job, cx))
+                .map(|job| JobRow {
+                    stays_up: lifetimes.stays_up(&job.id, &job.label),
+                    ..JobRow::from_desktop(job, cx)
+                })
                 .collect()
         } else {
-            self.activity.jobs.iter().map(JobRow::from_legacy).collect()
+            self.activity
+                .jobs
+                .iter()
+                .map(|job| JobRow {
+                    stays_up: lifetimes.stays_up(&job.id, &job.label),
+                    ..JobRow::from_legacy(job)
+                })
+                .collect()
         };
         gentle_core::gentle_state::newest_first(&mut rows, |row| row.started_at);
         rows
@@ -568,6 +593,25 @@ impl SessionView {
             JobTally::of(self.desktop.jobs().iter().map(JobRow::desktop_outcome))
         } else {
             JobTally::of(self.activity.jobs.iter().map(Job::outcome))
+        }
+    }
+
+    /// How many running jobs stay up (`stays_up`) or end on their own.
+    pub(super) fn running_jobs(&self, stays_up: bool) -> usize {
+        let lifetimes = &self.activity.lifetimes;
+        let counted = |id: &str, label: &str| lifetimes.stays_up(id, label) == stays_up;
+        if self.desktop.jobs_ready() {
+            self.desktop
+                .jobs()
+                .iter()
+                .filter(|job| desktop::output::is_running(job) && counted(&job.id, &job.label))
+                .count()
+        } else {
+            self.activity
+                .jobs
+                .iter()
+                .filter(|job| job.outcome() == JobOutcome::Running && counted(&job.id, &job.label))
+                .count()
         }
     }
 
@@ -747,6 +791,11 @@ impl SessionView {
     }
 }
 
+/// The marker of a running service: still, since nothing is pending.
+pub(super) fn service_mark() -> Icon {
+    Icon::new(IconName::Radio).xsmall().text_color(ui::muted())
+}
+
 /// One background job: status marker, label, exit code and, while it runs
 /// and the peer offers `cancel_job`, a cancel button. When the peer offers
 /// `get_job_output`, a click folds its output open below.
@@ -760,6 +809,7 @@ pub(super) fn job_row(
     // The running marker is an icon, not a text glyph: `⧗` is missing from
     // the fonts of minimal Linux installs (WSLg) and drew as an empty box.
     let marker = match row.outcome {
+        JobOutcome::Running if row.stays_up => service_mark().into_any_element(),
         JobOutcome::Running => ui::spinner(Size::XSmall, ui::accent()).into_any_element(),
         JobOutcome::Succeeded => div()
             .text_color(ui::success())
@@ -789,7 +839,7 @@ pub(super) fn job_row(
             div()
                 .flex_none()
                 .text_color(ui::faint())
-                .child(row.state.clone()),
+                .child(row.state_shown(cx)),
         );
     let job_label = row.label.clone();
     let summary = match &tail {

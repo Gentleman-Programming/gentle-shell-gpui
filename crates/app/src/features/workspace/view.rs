@@ -6,6 +6,7 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::work::Work;
 use gpui_kit::component::Selectable as _;
 
 impl Workspace {
@@ -20,10 +21,13 @@ impl Workspace {
             .find_map(|id| self.panes.get(id).and_then(|p| p.todo.clone()))
     }
 
-    pub(super) fn tab_running(&self, tab: &Tab) -> bool {
+    /// What is going on in a tab's panes, together.
+    pub(super) fn tab_work(&self, tab: &Tab) -> Work {
         tab.leaves()
             .iter()
-            .any(|id| self.panes.get(id).is_some_and(|p| p.running))
+            .filter_map(|id| self.panes.get(id))
+            .map(|pane| pane.work)
+            .sum()
     }
 
     /// A pane's session is listed asleep on its own machine, local or remote.
@@ -61,7 +65,7 @@ impl Workspace {
         for id in space.tabs.iter().flat_map(|tab| tab.leaves()) {
             match self.panes.get(&id) {
                 Some(pane) if pane.needs_you => activity.needs_you += 1,
-                Some(pane) if pane.running => activity.working += 1,
+                Some(pane) if pane.work.any() => activity.working += 1,
                 _ => {}
             }
         }
@@ -230,7 +234,8 @@ impl Workspace {
                     .filter_map(|i| tabs.get(i).map(|tab| (i, tab)))
                     .map(|(i, tab)| {
                         let active = i == shown;
-                        let running = self.tab_running(tab);
+                        let work = self.tab_work(tab);
+                        let running = work.any();
                         let needs_you = tab
                             .leaves()
                             .iter()
@@ -390,6 +395,11 @@ impl Workspace {
                                         .into_any_element(),
                                     None => {
                                         let title = title.clone();
+                                        let tip: SharedString = match sidebars::work_text(work, cx)
+                                        {
+                                            Some(what) => format!("{title} · {what}").into(),
+                                            None => title.clone(),
+                                        };
                                         div()
                                             .id(("tab-title", tab.id))
                                             .min_w_0()
@@ -399,15 +409,26 @@ impl Workspace {
                                             .whitespace_nowrap()
                                             .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                             .when(!self.popups_open(), |d| {
-                                                let title = title.clone();
                                                 d.tooltip(move |window, cx| {
-                                                    Tooltip::new(title.clone()).build(window, cx)
+                                                    Tooltip::new(tip.clone()).build(window, cx)
                                                 })
                                             })
                                             .child(title)
                                             .into_any_element()
                                     }
                                 },
+                            )
+                            .children(
+                                (!needs_you)
+                                    .then(|| {
+                                        sidebars::kind_marks(
+                                            work,
+                                            cx.reduce_motion(),
+                                            &format!("strip-tab-{}", tab.id),
+                                        )
+                                    })
+                                    .into_iter()
+                                    .flatten(),
                             )
                             .when_some(
                                 crate::features::session::todo_style::tab_progress(cx)
@@ -439,6 +460,7 @@ impl Workspace {
                                     .id(("close-tab", tab.id))
                                     .role(Role::Button)
                                     .aria_label(close_label.clone())
+                                    .flex_none()
                                     .size(rems(18. / 16.))
                                     .flex()
                                     .items_center()
@@ -2623,7 +2645,7 @@ exec /bin/cat >/dev/null
                             session_file: None,
                             conversation: 0,
                             title: "Terminal".into(),
-                            running: false,
+                            work: Default::default(),
                             needs_you: false,
                             todo: None,
                             _subscriptions: Vec::new(),

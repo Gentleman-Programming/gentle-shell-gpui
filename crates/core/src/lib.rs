@@ -92,5 +92,6 @@ pub mod vim_keys;
 pub mod voice;
 pub mod web;
 pub mod web_browsers;
+pub mod work;
 pub mod workspace_commands;
 pub mod workspaces;
