@@ -240,7 +240,13 @@
 //!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
 //!   and the next cursor, or `null` at the first message. It reads the
 //!   file's current branch, so a later compaction doesn't expire a cursor;
-//!   one from another conversation or branch fails. Other
+//!   one from another conversation or branch fails. With `latest:true` on
+//!   attach (and no `historyPaging`), a snapshot whose messages take over
+//!   256 KiB holds only its latest whole turns within that, each from a
+//!   message of the person's on (the last one whole, whatever it takes), with
+//!   `historyBefore` for the rest and `gentleTodo`, the latest plan among
+//!   what was left out (`{"tasks":[…]}`, up to 16 KiB), when none kept is
+//!   newer. It comes whole when `historyBefore` can't be told. Other
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
@@ -541,6 +547,7 @@ pub enum DeviceMessage {
     Attach {
         session: String,
         history_paging: bool,
+        latest: bool,
     },
     Detach {
         session: String,
@@ -2099,6 +2106,7 @@ impl DeviceMessage {
             "attach" => Self::Attach {
                 session: id(message, "session")?,
                 history_paging: message["historyPaging"] == true,
+                latest: message["latest"] == true,
             },
             "detach" => Self::Detach {
                 session: id(message, "session")?,
@@ -3454,6 +3462,14 @@ pub fn paged_attach(session: &str) -> Value {
     message
 }
 
+/// A phone's attachment, which reads the rest as it scrolls up. Older hosts
+/// ignore the extra field.
+pub fn latest_attach(session: &str) -> Value {
+    let mut message = attach(session);
+    message["latest"] = Value::Bool(true);
+    message
+}
+
 /// These are host reads, never commands for the agent.
 pub fn history_read(command: &Value) -> bool {
     matches!(
@@ -3548,6 +3564,33 @@ mod tests {
         assert_eq!(bounded["type"], "snapshot");
         assert_eq!(bounded["messages"], json!([]));
         assert_eq!(bounded["omittedMessages"], 2);
+    }
+
+    #[test]
+    fn only_an_attach_that_says_so_asks_for_the_latest_turns() {
+        for (message, paged, wanted) in [
+            (latest_attach("s"), false, true),
+            (attach("s"), false, false),
+            (paged_attach("s"), true, false),
+            (
+                json!({"type": "attach", "session": "s", "latest": 1}),
+                false,
+                false,
+            ),
+        ] {
+            let Ok(DeviceMessage::Attach {
+                session,
+                history_paging,
+                latest,
+            }) = DeviceMessage::parse(&message)
+            else {
+                panic!("{message} is an attach");
+            };
+            assert_eq!(
+                (session.as_str(), history_paging, latest),
+                ("s", paged, wanted)
+            );
+        }
     }
 
     #[test]

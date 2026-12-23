@@ -187,6 +187,19 @@ test('earlier shell and extension rows never share a name with the ones shown', 
   assert.equal(new Set(ids).size, ids.length);
 });
 
+test('the plan left out of a snapshot of the latest turns shows until a newer one', () => {
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  const plan = (title) => ({ tasks: [{ title, status: 'in_progress' }] });
+  const messages = [{ role: 'user', content: 'now' }];
+  loadSnapshot({ messages, historyBefore: 'e5', gentleTodo: plan('then') });
+  assert.equal(c.todo[0].title, 'then');
+  applyRecord({ type: 'tool_execution_start', toolCallId: 't', toolName: 'todo', args: {} });
+  applyRecord({ type: 'tool_execution_end', toolCallId: 't', isError: false, result: { content: '', details: { gentleTodo: plan('now') } } });
+  assert.equal(c.todo[0].title, 'now');
+  loadSnapshot({ messages });
+  assert.equal(c.todo, null);
+});
+
 test('an earlier page changes neither the plan nor the latest state of a surface', () => {
   const { c, loadSnapshot, applyRecord, prepend } = transcriptModel();
   const drawn = (id, surface, version) => ({ role: 'toolResult', toolCallId: id, content: '', details: { id: surface, version, kind: 'checklist', spec: {} } });
@@ -2226,7 +2239,7 @@ test('phone views: every workspace row opens its canonical conversation and Back
   await follow(open);
   assert.equal(location.hash, '#/s/m/b');
   const stream = sources.at(-1);
-  assert.equal(stream.url, 'api/session?machine=m&session=b');
+  assert.equal(stream.url, 'api/session?machine=m&session=b&latest=1');
   assert.ok(byTag(root, 'TEXTAREA')[0], 'only the conversation has a composer');
   sources[0].fire('machines', [{ ...machines[0], sessions: [a, { ...b, state: 'waiting' }] }, machines[1]]);
   const feedWithoutB = (sessionsKnown) => sources[0].fire('machines', [{ ...machines[0], sessions: [a], sessionsKnown }, machines[1]]);
@@ -2342,7 +2355,7 @@ test('phone views: Inbox searches folders and titles, keeps state groups, and op
   assert.deepEqual(sessionLinks(root), ['#/s/m/a', '#/s/m/c', remote, '#/s/m/b']);
   assert.equal(openList().hidden, true, 'clearing search restores the folded Open group');
   go(linkByHref(root, '#/s/m/a').getAttribute('href'));
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a&latest=1');
 });
 
 test('phone views: Spaces groups by exact folder and machine, and searches within its machine filter', async (t) => {
@@ -3035,7 +3048,7 @@ test('two agents opened before the next machine list both remain openable until 
   assert.deepEqual(hrefs(), expected, 'both successful opens are visible before either is listed');
   assert.equal(currentAgent(root)?.getAttribute('href'), secondHref);
   await follow(linkByHref(root, firstHref));
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=first%20%2F%20agent');
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=first%20%2F%20agent&latest=1');
   await follow(ofClass(root, 'back')[0]);
   await nextTurn();
   assert.deepEqual(hrefs(), expected, 'both provisional rows survive an Open and Back');
@@ -4117,6 +4130,20 @@ test('a folded run of calls stays folded when its first ones come from an earlie
   assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [false, false, false, false]);
 });
 
+test('a row opened stays open in a snapshot that starts at the same place, and opens no other in one that does not', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const note = (text) => [{ role: 'user', content: 'ask' }, { role: 'custom', customType: 'note', content: text }];
+  const shows = async (messages, historyBefore) => {
+    stream.fire('snapshot', { messages, state: {}, questions: [], historyBefore });
+    await settle();
+    return classed(root, 'custom').map((row) => byTag(row, 'BUTTON')[0].getAttribute('aria-expanded'));
+  };
+  assert.deepEqual(await shows([...note('one'), ...note('two')], 'e5'), ['false', 'false']);
+  await byTag(classed(root, 'custom')[0], 'BUTTON')[0].click();
+  assert.deepEqual(await shows([...note('one'), ...note('two')], 'e5'), ['true', 'false']);
+  assert.deepEqual(await shows([...note('two'), ...note('three')], 'e7'), ['false', 'false']);
+});
+
 test('the images of an earlier page take their room before they load', () => {
   assert.match(rule('.shots.held .shot img'), /width: 240px; height: 180px/);
   const { c, loadSnapshot, prepend } = transcriptModel();
@@ -4746,6 +4773,7 @@ test('back in the foreground, a stream still reconnecting starts over and an ope
   view.revive();
   assert.equal(streams().length, 2);
   assert.equal(streams()[0].readyState, 2, 'the hung one is closed');
+  assert.match(streams()[1].url, /&latest=1$/, 'the latest turns again');
 });
 
 test('a stream that hangs while connecting gives way to a new one, until one opens', (t) => {
