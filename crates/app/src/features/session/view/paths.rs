@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::{SessionEvent, SessionView};
+use super::links::is_network_path;
 use crate::features::files::REVEAL;
 use crate::shared::{language, ui};
 
@@ -358,7 +359,9 @@ pub(super) fn system_open_modifier(modifiers: Modifiers) -> bool {
 /// and both its name and its canonical target allowed for the system.
 /// A probe answer can stand for up to [`RECHECK`] (and a clicked link's
 /// probe finishes before the click lands), so the click rechecks rather
-/// than trusting the cached verdict.
+/// than trusting the cached verdict. Callers run this on the click
+/// thread for a local place and on the background executor for a
+/// network one ([`needs_network_recheck`]).
 ///
 /// This narrows the probe-to-open window; it does not close it.
 /// Residual risk, API-limited: gpui 0.3.0's only system opener is
@@ -384,26 +387,55 @@ fn system_open_still_safe(found: &Found) -> bool {
         && std::fs::canonicalize(&found.path).is_ok_and(|target| safe_to_open(&target, dir))
 }
 
-/// A click on a path: a file opens in the file viewer (at its line) or,
-/// `with_system` (⌘-click on macOS, Ctrl-click elsewhere), in its default
-/// app; a folder in the file manager. A path its default app might run
-/// ([`Found::system_open`]) never goes to the system: a file opens in the
-/// viewer, a folder (maybe an app bundle) is revealed. The system arms
-/// recheck at click time ([`system_open_still_safe`]); a place that no
-/// longer passes falls back to those same safe routings.
-pub(super) fn open_path(
+/// Where a click on a path goes once any recheck has spoken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenRoute {
+    /// The system's default app (the file manager, for a folder).
+    System,
+    /// Reveal the place without opening it with the system.
+    Reveal,
+    /// Open the file in the file viewer.
+    Viewer,
+}
+
+/// The routing of [`open_path`] for a recheck outcome: only a place
+/// that still passes ([`system_open_still_safe`]) goes to the system;
+/// one that no longer passes falls back to the viewer (a file) or
+/// reveal (a folder), exactly as a place the probe never vetted for
+/// the system does.
+fn route_after_recheck(found: &Found, with_system: bool, system_safe: bool) -> OpenRoute {
+    match (found.dir, found.system_open) {
+        (true, true) if system_safe => OpenRoute::System,
+        (true, _) => OpenRoute::Reveal,
+        (false, true) if with_system && system_safe => OpenRoute::System,
+        (false, _) => OpenRoute::Viewer,
+    }
+}
+
+/// Whether this click's system open must revalidate on the background
+/// executor instead of the click thread: only a network (UNC) place
+/// going to the system can stall in `metadata`/`canonicalize` until
+/// the share answers, and only the system arms recheck at all — a
+/// viewer or reveal routing touches no disk here. Every entry point
+/// that opens through [`open_path`] (a link click, a path chip, the
+/// paths menu) gets the off-thread recheck through this one gate;
+/// local places keep the synchronous recheck they had.
+fn needs_network_recheck(found: &Found, with_system: bool) -> bool {
+    found.system_open && (found.dir || with_system) && is_network_path(&found.path)
+}
+
+/// Apply a click's routing once its recheck outcome is known.
+fn apply_open_path(
     found: &Found,
     with_system: bool,
+    system_safe: bool,
     view: &WeakEntity<SessionView>,
     cx: &mut App,
 ) {
-    match (found.dir, found.system_open) {
-        (true, true) if system_open_still_safe(found) => cx.open_with_system(&found.path),
-        (true, _) => cx.reveal_path(&found.path),
-        (false, true) if with_system && system_open_still_safe(found) => {
-            cx.open_with_system(&found.path)
-        }
-        (false, _) => {
+    match route_after_recheck(found, with_system, system_safe) {
+        OpenRoute::System => cx.open_with_system(&found.path),
+        OpenRoute::Reveal => cx.reveal_path(&found.path),
+        OpenRoute::Viewer => {
             let open = SessionEvent::OpenFile {
                 path: found.path.clone(),
                 line: found.line,
@@ -411,6 +443,42 @@ pub(super) fn open_path(
             let _ = view.update(cx, |_, cx| cx.emit(open));
         }
     }
+}
+
+/// A click on a path: a file opens in the file viewer (at its line) or,
+/// `with_system` (⌘-click on macOS, Ctrl-click elsewhere), in its default
+/// app; a folder in the file manager. A path its default app might run
+/// ([`Found::system_open`]) never goes to the system: a file opens in the
+/// viewer, a folder (maybe an app bundle) is revealed. The system arms
+/// recheck at click time ([`system_open_still_safe`]); a place that no
+/// longer passes falls back to those same safe routings. A network
+/// place's recheck runs on the background executor instead (see
+/// [`needs_network_recheck`]); the checks themselves are unchanged.
+pub(super) fn open_path(
+    found: &Found,
+    with_system: bool,
+    view: &WeakEntity<SessionView>,
+    cx: &mut App,
+) {
+    // A network place's revalidation runs on the background executor:
+    // the share may have stalled since the probe, and neither this
+    // click thread nor the UI thread it returns to may wait it out.
+    // The open or fallback lands afterwards, on the UI thread.
+    if needs_network_recheck(found, with_system) {
+        let (found_recheck, found_apply) = (found.clone(), found.clone());
+        let view = view.clone();
+        cx.spawn(async move |cx| {
+            let safe = cx
+                .background_executor()
+                .spawn(async move { system_open_still_safe(&found_recheck) })
+                .await;
+            cx.update(|cx| apply_open_path(&found_apply, with_system, safe, &view, cx));
+        })
+        .detach();
+        return;
+    }
+    let safe = found.system_open && (found.dir || with_system) && system_open_still_safe(found);
+    apply_open_path(found, with_system, safe, view, cx);
 }
 
 /// Tern's menu for a path: open it (here for a file; a folder opens in the
@@ -606,6 +674,87 @@ mod tests {
             assert!(!opens("link.md"));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The routing after a recheck: a place that still passes goes to
+    /// the system; one that no longer passes falls back to the viewer
+    /// (file) or reveal (folder), never to the system opener.
+    #[test]
+    fn system_open_routes_fall_back_when_the_recheck_fails() {
+        use std::path::PathBuf;
+
+        use super::{Found, OpenRoute, route_after_recheck};
+
+        let file = Found {
+            path: PathBuf::from("notes.md"),
+            line: None,
+            dir: false,
+            system_open: true,
+        };
+        assert_eq!(route_after_recheck(&file, true, true), OpenRoute::System);
+        assert_eq!(route_after_recheck(&file, true, false), OpenRoute::Viewer);
+        assert_eq!(route_after_recheck(&file, false, true), OpenRoute::Viewer);
+        let folder = Found {
+            dir: true,
+            ..file.clone()
+        };
+        assert_eq!(route_after_recheck(&folder, false, true), OpenRoute::System);
+        assert_eq!(
+            route_after_recheck(&folder, false, false),
+            OpenRoute::Reveal
+        );
+        let runnable = Found {
+            system_open: false,
+            ..file.clone()
+        };
+        assert_eq!(
+            route_after_recheck(&runnable, true, true),
+            OpenRoute::Viewer
+        );
+        let bundled = Found {
+            system_open: false,
+            ..folder
+        };
+        assert_eq!(route_after_recheck(&bundled, true, true), OpenRoute::Reveal);
+    }
+
+    /// Only a system open of a network place needs its revalidation
+    /// off the UI thread: a share that stalls after the probe would
+    /// otherwise block the click handler in `metadata`/`canonicalize`.
+    #[cfg(windows)]
+    #[test]
+    fn only_system_network_opens_need_background_revalidation() {
+        use std::path::PathBuf;
+
+        use super::{Found, needs_network_recheck};
+
+        let network_file = Found {
+            path: PathBuf::from(r"\\server\share\notes.md"),
+            line: None,
+            dir: false,
+            system_open: true,
+        };
+        assert!(needs_network_recheck(&network_file, true));
+        assert!(!needs_network_recheck(&network_file, false));
+        let network_folder = Found {
+            dir: true,
+            ..network_file.clone()
+        };
+        assert!(needs_network_recheck(&network_folder, false));
+        assert!(!needs_network_recheck(
+            &Found {
+                path: PathBuf::from(r"C:\docs\notes.md"),
+                ..network_file.clone()
+            },
+            true
+        ));
+        assert!(!needs_network_recheck(
+            &Found {
+                system_open: false,
+                ..network_file
+            },
+            true
+        ));
     }
 
     /// A place vetted by the probe can stop being safe before the click

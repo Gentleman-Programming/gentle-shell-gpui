@@ -77,6 +77,9 @@ pub(super) fn on_link_click(
                     // unreachable share surfacing synchronously here
                     // would hold up the whole desktop until the SMB
                     // timeout, before anything could open or refuse.
+                    // `open_path` likewise revalidates a network
+                    // system-open on the background executor, so the
+                    // click-time recheck cannot stall the UI either.
                     Some(path) if is_network_path(&path) => {
                         let view = view.clone();
                         let url = url.clone();
@@ -248,7 +251,7 @@ fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
 /// probes off its own thread. A local device path (`\\?\C:\…`) is
 /// the local disk and stays synchronous, as off Windows every path
 /// here is local. No filesystem touch: the answer is lexical.
-fn is_network_path(path: &Path) -> bool {
+pub(super) fn is_network_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();

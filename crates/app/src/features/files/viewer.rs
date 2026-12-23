@@ -1867,9 +1867,10 @@ impl Notice {
 
 /// `O_NONBLOCK`, the kernel ABI value libc carries: Linux/Android
 /// `0o4000`, the BSDs and macOS `0x0004`. This crate has no direct
-/// `libc` dependency to name it through.
+/// `libc` dependency to name it through. The type is `i32` because
+/// Unix `OpenOptionsExt::custom_flags` takes an `i32`.
 #[cfg(unix)]
-const O_NONBLOCK: u32 = if cfg!(any(target_os = "linux", target_os = "android")) {
+const O_NONBLOCK: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
     0o4000
 } else {
     0x0004
@@ -1923,9 +1924,36 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
     let mut file = open_regular_file(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     fits(meta.len(), preview::FILE, asked)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(unreadable)?;
+    let bytes = read_bounded(&mut file, preview::FILE, asked)?;
     text_of(bytes)
+}
+
+/// Read `reader` to its end, at most the hard limit plus one byte,
+/// or the size-limit notice when what was read does not fit `limits`
+/// (`asked` past the soft one). The metadata check in [`read_text`]
+/// alone does not bound this read: a file that grows after that
+/// check, or reports a length smaller than the data it yields,
+/// could otherwise load unbounded bytes. Reading one past the hard
+/// limit is what tells the refusal from a file exactly at it.
+fn read_bounded<R: io::Read>(
+    mut reader: R,
+    limits: Limits,
+    asked: bool,
+) -> Result<Vec<u8>, Notice> {
+    let unreadable = |e: std::io::Error| {
+        Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.unreadable",
+            Detail::Text(e.to_string()),
+        )
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(limits.hard.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    fits(bytes.len() as u64, limits, asked)?;
+    Ok(bytes)
 }
 
 /// A file of `len` bytes loads within `limits` (past the soft one only
@@ -2593,7 +2621,7 @@ mod tests {
     use super::{
         EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
         local_target, looks_binary, offline_image, open_regular_file, outside_write, parse_patch,
-        percent_decode, read_text, rope_lines, save_rope, scroll_share, status_key,
+        percent_decode, read_bounded, read_text, rope_lines, save_rope, scroll_share, status_key,
         untracked_patch,
     };
 
@@ -2681,6 +2709,43 @@ Binary files a/logo.png and b/logo.png differ
         ] {
             assert_eq!(rope_lines(&Rope::from(text)), lines, "{text:?}");
         }
+    }
+
+    /// The read itself is bounded, not only the metadata before it: a
+    /// source that yields more than its reported size (a file grown
+    /// after the check, or one reporting less than it yields) is read
+    /// at most to the hard limit plus one byte, and the too-large
+    /// notice carries that capped count rather than the full length.
+    #[test]
+    fn bounded_read_refuses_bytes_past_the_hard_limit_without_taking_them_all() {
+        use gentle_core::preview::Limits;
+        use std::io::Cursor;
+
+        let limits = Limits { soft: 4, hard: 8 };
+        let notice = read_bounded(Cursor::new(vec![b'a'; 1024]), limits, true).unwrap_err();
+        assert!(!notice.load_anyway, "{notice:?}");
+        assert_eq!(notice.size, Some(limits.hard + 1), "{notice:?}");
+        // Past the soft limit unasked stays the load-anyway notice, at
+        // the size actually read.
+        let limits = Limits { soft: 4, hard: 64 };
+        let notice = read_bounded(Cursor::new(vec![b'a'; 10]), limits, false).unwrap_err();
+        assert!(notice.load_anyway, "{notice:?}");
+        assert_eq!(notice.size, Some(10), "{notice:?}");
+        // Within the limits the bytes come back whole.
+        assert_eq!(
+            read_bounded(Cursor::new(vec![b'a'; 4]), limits, false).unwrap(),
+            vec![b'a'; 4]
+        );
+    }
+
+    /// Unix `custom_flags` takes an `i32`: the flag constant must be
+    /// that type or Unix builds do not compile. Source-only on a
+    /// Windows host; runs on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn o_nonblock_matches_the_unix_custom_flags_argument_type() {
+        let flag: i32 = super::O_NONBLOCK;
+        assert!(flag > 0);
     }
 
     #[test]
