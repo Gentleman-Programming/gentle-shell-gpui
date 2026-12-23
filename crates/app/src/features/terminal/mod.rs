@@ -1948,7 +1948,22 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
-        let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
+        let left = event.button == MouseButton::Left;
+        let mut selecting = left && (!reports || event.modifiers.shift);
+        if !selecting && reports && !event.modifiers.shift {
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            // One button's release is not another's: a new gesture reports
+            // its first move.
+            if self.mouse_report(event.button, &event.modifiers, col, row, true) {
+                self.reported_buttons
+                    .retain(|(button, ..)| *button != event.button);
+                self.reported_buttons.push((event.button, col, row));
+            } else if left {
+                // S7: the encoding cannot hold this press, so the left
+                // button is the pane's own, as the wheel is past it.
+                selecting = true;
+            }
+        }
         if selecting {
             let (point, side) = self.grid_point(event.position);
             // A plain press on a link may open it: released on the same
@@ -1974,16 +1989,6 @@ impl TerminalView {
                     term.selection = Some(Selection::new(ty, point, side));
                 }
             }
-        } else if reports && !event.modifiers.shift {
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            // One button's release is not another's: a new gesture reports
-            // its first move.
-            if self.mouse_report(event.button, &event.modifiers, col, row, true) {
-                self.reported_buttons
-                    .retain(|(button, ..)| *button != event.button);
-                self.reported_buttons.push((event.button, col, row));
-            }
-            self.reported_move = None;
         } else {
             if !reports {
                 // Nothing is the program's: no release is owed.
@@ -1993,7 +1998,7 @@ impl TerminalView {
         }
         // Only the left button starts or ends a selection: another
         // button's press leaves one in progress going.
-        if event.button == MouseButton::Left {
+        if left {
             self.selecting = selecting;
         }
         cx.notify();
@@ -2498,7 +2503,8 @@ impl TerminalView {
                 self.write(report.repeat(lines.unsigned_abs() as usize));
                 return;
             }
-            // Past what the encoding holds, the wheel is the pane's own.
+            // Past what the encoding holds, or under X10 (S8), the wheel is
+            // the pane's own.
         }
         if mode.contains(Mode::ALT_SCREEN) {
             let app_cursor = mode.contains(Mode::APP_CURSOR);
@@ -7501,6 +7507,23 @@ bind '"\C-v": "handed\n"'
         });
     }
 
+    /// More rows than the screen holds, so there is a scrollback.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_scrollback(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let mut rows = String::new();
+        for n in 0..200 {
+            rows.push_str(&format!("row {n}\r\n"));
+        }
+        program_wrote(view, cx, rows.as_bytes());
+        assert!(
+            view.read_with(cx, |view, _| view.term.lock().history_size()) > 0,
+            "no scrollback to scroll"
+        );
+    }
+
     /// Whether the pane's selection is missing or empty, and whether a
     /// drag is in progress.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7675,7 +7698,7 @@ bind '"\C-v": "handed\n"'
     }
 
     /// S1: under X10 (`?9h`) the press reaches the program in the normal
-    /// encoding and the release does not.
+    /// encoding, with no modifier bits (S9), and the release does not.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn an_x10_program_hears_the_press_and_not_the_release(cx: &mut gpui::TestAppContext) {
@@ -7685,6 +7708,18 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
         assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M $\"");
         cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the release was reported"
+        );
+        let control = Modifiers::control();
+        cx.simulate_mouse_down(at, MouseButton::Left, control);
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            b"\x1b[M $\"",
+            "Ctrl changed the button byte"
+        );
+        cx.simulate_mouse_up(at, MouseButton::Left, control);
         cx.run_until_parked();
         assert!(
             super::tests::typed_bytes(&rx).is_empty(),
@@ -7693,12 +7728,14 @@ bind '"\C-v": "handed\n"'
         assert_eq!(selection(&view, &cx), (None, false));
     }
 
-    /// S2: the wheel reaches the program for every mouse-reporting mode, in
-    /// the mode's encoding: once per row, up before down.
+    /// S2, S8: the wheel reaches the program for every mouse-reporting mode
+    /// but X10, in the mode's encoding: once per row, up before down. Under
+    /// X10 no wheel button is reported, so the tick is the pane's own.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn the_wheel_reaches_the_program_in_every_mouse_mode(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, rx) = reporting_pane(cx);
+        a_scrollback(&view, &mut cx);
         let at = cell_point(&view, &cx, 3, 4);
         for (asked, up, down) in [
             (
@@ -7712,7 +7749,6 @@ bind '"\C-v": "handed\n"'
                 &b"\x1b[Ma%$"[..],
             ),
             (&b"\x1b[?1000h"[..], &b"\x1b[M`%$"[..], &b"\x1b[Ma%$"[..]),
-            (&b"\x1b[?9h"[..], &b"\x1b[M`%$"[..], &b"\x1b[Ma%$"[..]),
         ] {
             program_wrote(
                 &view,
@@ -7730,6 +7766,22 @@ bind '"\C-v": "handed\n"'
             wheel(&mut cx, at, -1.);
             assert_eq!(super::tests::typed_bytes(&rx), down, "{asked:?}");
         }
+        let offset = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().display_offset())
+        };
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1006l\x1b[?9l",
+        );
+        program_wrote(&view, &mut cx, b"\x1b[?9h");
+        assert_eq!(offset(&cx), 0);
+        wheel(&mut cx, at, 1.);
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the wheel reached an X10 program"
+        );
+        assert_eq!(offset(&cx), 1, "the wheel tick was dropped");
     }
 
     /// S3: with reports on, a plain press goes to the program and starts no
@@ -8008,12 +8060,7 @@ bind '"\C-v": "handed\n"'
     #[gpui::test]
     fn a_wheel_tick_past_the_encoding_scrolls_the_scrollback(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, rx) = reporting_pane(cx);
-        // More rows than the screen holds, so there is a scrollback.
-        let mut rows = String::new();
-        for n in 0..200 {
-            rows.push_str(&format!("row {n}\r\n"));
-        }
-        program_wrote(&view, &mut cx, rows.as_bytes());
+        a_scrollback(&view, &mut cx);
         program_wrote(&view, &mut cx, b"\x1b[?1000h");
         let offset = |cx: &gpui::VisualTestContext| {
             view.read_with(cx, |view, _| view.term.lock().display_offset())
@@ -8032,6 +8079,48 @@ bind '"\C-v": "handed\n"'
         wheel(&mut cx, within, 1.);
         assert_eq!(offset(&cx), 1);
         assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M\x60\xff#");
+    }
+
+    /// S7: a left press the encoding cannot hold is the pane's own: it
+    /// starts a selection and nothing reaches the program. SGR holds the
+    /// column, so there the press is still reported.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_left_press_past_the_encoding_selects(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h");
+        let from = cell_point(&view, &cx, 2, 223);
+        let to = cell_point(&view, &cx, 2, 230);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "a press past the encoding was reported"
+        );
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(true), true),
+            "no selection began"
+        );
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), true),
+            "the drag selected nothing"
+        );
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the local gesture reached the program"
+        );
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        program_wrote(&view, &mut cx, b"\x1b[?1006h");
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[<0;224;3M");
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[<0;224;3m");
     }
 
     /// S3: with no mouse reporting, a press selects as it always did and
