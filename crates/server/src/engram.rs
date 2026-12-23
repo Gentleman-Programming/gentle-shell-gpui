@@ -19,28 +19,30 @@ const ANSWER_LIMIT: usize = wire::EXEC_OUTPUT_LIMIT;
 /// The endpoint this machine's agents resolve Engram at, from the
 /// environment they inherit: reported per session (`engramUrl`) so a
 /// watching desktop probes the agent's true endpoint. Never with URL
-/// credentials: the session list reaches every admitted client, owners
-/// and tailnet non-owners alike, so any `user:pass@` userinfo in
-/// `ENGRAM_URL` stays on this server (its own reads use [`base_url`]
-/// unchanged) and only scheme, host, port and path are reported.
+/// credentials: any `user:pass@` userinfo in `ENGRAM_URL`, and any query
+/// or fragment after its path, stays on this server (its own reads use
+/// [`base_url`] unchanged) and only scheme, host, port and path are
+/// reported — the host additionally sends the endpoint only to clients
+/// that may run programs here (see `State::sessions`). A query is no
+/// loss: a probe base never carries one (the read's path is appended
+/// to it), and a fragment is never sent.
 pub(crate) fn endpoint() -> String {
-    without_userinfo(&base_url())
+    without_credentials(&base_url())
 }
 
-/// `url` with any userinfo (`user:pass@`) in its authority removed; the
-/// scheme, host, port, path and query are kept. The authority ends at
-/// the first `/`, `?` or `#`, so an `@` in the path is not userinfo. A
-/// URL without `://`, or an authority without `@`, is unchanged.
-fn without_userinfo(url: &str) -> String {
+/// `url` with every credential-bearing component removed: any userinfo
+/// (`user:pass@`) in its authority, and any query or fragment after the
+/// path. The scheme, host, port and path are kept. The authority ends
+/// at the first `/`, `?` or `#`, so an `@` in the path is not userinfo.
+fn without_credentials(url: &str) -> String {
+    let bare = |url: &str| url.split(['?', '#']).next().unwrap_or("").to_string();
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
+        return bare(url);
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
-    let Some(at) = authority.rfind('@') else {
-        return url.to_string();
-    };
-    format!("{scheme}://{}{tail}", &authority[at + 1..])
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}{}", bare(tail))
 }
 
 /// Where this machine's Engram listens, from the server's environment.
@@ -156,7 +158,10 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([TEST, "--exact", "--nocapture"])
             .env(CHILD, "1")
-            .env("ENGRAM_URL", "http://user:secret@127.0.0.1:7437/base")
+            .env(
+                "ENGRAM_URL",
+                "http://user:secret@127.0.0.1:7437/base?token=secret#frag",
+            )
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&output.stdout);
@@ -167,12 +172,13 @@ mod tests {
         );
     }
 
-    /// Userinfo comes out of the authority only: host, port, path and
-    /// query survive; an `@` past the authority is path text, not
-    /// credentials; no authority, no change.
+    /// Credentials come out of every component that can hold them:
+    /// userinfo from the authority and the query and fragment after the
+    /// path; host, port and path survive; an `@` past the authority is
+    /// path text, not credentials; no authority, no change.
     #[test]
-    fn without_userinfo_strips_only_the_authority() {
-        use super::without_userinfo;
+    fn without_credentials_strips_userinfo_query_and_fragment() {
+        use super::without_credentials;
         for (url, expected) in [
             (
                 "http://user:secret@127.0.0.1:7437/base",
@@ -181,7 +187,15 @@ mod tests {
             ("http://user@127.0.0.1:7437", "http://127.0.0.1:7437"),
             (
                 "https://user:secret@[::1]:7437/x?q=1",
-                "https://[::1]:7437/x?q=1",
+                "https://[::1]:7437/x",
+            ),
+            (
+                "http://127.0.0.1:7437/base?token=secret",
+                "http://127.0.0.1:7437/base",
+            ),
+            (
+                "http://127.0.0.1:7437/base#frag",
+                "http://127.0.0.1:7437/base",
             ),
             ("http://127.0.0.1:7437", "http://127.0.0.1:7437"),
             (
@@ -191,7 +205,7 @@ mod tests {
             ("not a url", "not a url"),
             ("", ""),
         ] {
-            assert_eq!(without_userinfo(url), expected, "{url}");
+            assert_eq!(without_credentials(url), expected, "{url}");
         }
     }
 }

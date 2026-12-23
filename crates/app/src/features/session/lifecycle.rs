@@ -63,10 +63,12 @@ fn memory_status_active(statuses: &std::collections::BTreeMap<String, String>) -
 /// The disabled-memory status a manual `/reload` reports instead of
 /// restarting: this tab follows a served session (`has_served`) it did
 /// not start (`!engram_owned`), and that session's stored `engram`
-/// status says its memory tools are disabled. Recovery belongs to the
-/// tab that started the backend (its watcher reloads it once Engram
-/// answers); a follower surfaces the disabled state as-is. A follower
-/// whose memory reports ready keeps the manual reload it asked for.
+/// status says its memory tools are disabled. A manual reload surfaces
+/// the disabled state as-is instead of restarting; automatic recovery
+/// is the watcher's (`engram_apply_probe` reloads a disabled follower
+/// once Engram answers — this app follows a served session in at most
+/// one tab, so no owning tab remains here to do it). A follower whose
+/// memory reports ready keeps the manual reload it asked for.
 /// Whether this tab owns the backend a launch actually opened: a
 /// restart it asked for (`!attach_served`) owns either way, and so does
 /// the fallback that opens a new backend when the followed session is
@@ -406,7 +408,9 @@ impl SessionView {
     /// extensions and settings); mid-turn it waits for the turn to end.
     /// A follower tab whose memory reports disabled does not restart the
     /// shared backend another tab started: it reports that status
-    /// instead (see [`follower_disabled_status`]).
+    /// instead (see [`follower_disabled_status`]) — its watcher still
+    /// recovers it automatically once Engram answers
+    /// (`engram_apply_probe`).
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         if let Some(status) = follower_disabled_status(
             self.backend.engram_owned,
@@ -416,6 +420,13 @@ impl SessionView {
             self.note(status, cx);
             return;
         }
+        self.reload_restart(cx);
+    }
+
+    /// [`Self::reload`]'s restart, without its follower report: the
+    /// Engram watcher's own recovery for a disabled follower reaches it
+    /// directly (its running-job/turn/dialog guards already passed).
+    fn reload_restart(&mut self, cx: &mut Context<Self>) {
         if self.transcript.running || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
@@ -478,10 +489,14 @@ impl SessionView {
         if matches!(self.backend.status, BackendStatus::Starting) {
             return EngramProbe::Wait;
         }
-        // Only the tab that started this backend may auto-reload it; a
-        // follower surfaces the disabled status as-is instead of seizing
-        // a shared Pi. Same for an off-loopback endpoint: no background
-        // request was ever authorized there. The endpoint probed is the
+        // The tab that started this backend may auto-reload it; a
+        // follower (this app follows a served session in at most one
+        // tab, so no owning tab remains here) probes it too, but a
+        // follower is only ever reloaded when its stored status reports
+        // memory disabled (`engram_apply_probe`) — a ready follower's
+        // probe settles without restarting the shared Pi. An
+        // off-loopback endpoint gets no background request either: none
+        // was ever authorized there. The endpoint probed is the
         // one the server reported for this session when it reported
         // one, else this desktop's environment-derived one; either is
         // gated on loopback before any background request. A reported
@@ -493,7 +508,7 @@ impl SessionView {
             Some(url) => crate::features::memory::client::endpoint_url_is_loopback(url),
             None => crate::features::memory::client::endpoint_is_loopback(),
         };
-        if !self.backend.engram_owned || !may_probe {
+        if !may_probe || (!self.backend.engram_owned && self.served.is_none()) {
             return EngramProbe::Stop;
         }
         match &self.backend.status {
@@ -537,7 +552,7 @@ impl SessionView {
     ) -> bool {
         // Rechecked after the probe's await: a backend that stopped (or
         // was replaced) meanwhile rejects the stale answer outright.
-        if !self.backend.is_ready() || !self.backend.engram_owned {
+        if !self.backend.is_ready() || (!self.backend.engram_owned && self.served.is_none()) {
             return false;
         }
         // Asleep, or the first snapshot has not landed: `transcript.running`
@@ -550,11 +565,12 @@ impl SessionView {
             self.backend.engram_probed = true;
             self.backend.engram_down_at_start = !reachable;
         }
-        if engram_reload_due(
-            self.backend.engram_down_at_start,
-            memory_disabled(&self.extension.statuses),
-            reachable,
-        ) {
+        // A follower reloads only on its stored disabled status, never
+        // on down-at-start alone: a ready follower settles below.
+        let disabled = memory_disabled(&self.extension.statuses);
+        let due = engram_reload_due(self.backend.engram_down_at_start, disabled, reachable)
+            && (self.backend.engram_owned || disabled);
+        if due {
             // Background work this tab can see also blocks the restart a
             // manual `/reload` would defer only for a running turn. The
             // structured job list is authoritative when seeded (the same
@@ -573,7 +589,21 @@ impl SessionView {
             }
             self.backend.engram_down_at_start = false;
             self.backend.engram_restart_pending = false;
-            self.reload(cx);
+            if follower_disabled_status(
+                self.backend.engram_owned,
+                self.served.is_some(),
+                &self.extension.statuses,
+            )
+            .is_some()
+            {
+                // Watcher recovery for a disabled follower, with no
+                // owning tab left to do it: restart directly instead of
+                // the manual reload's report-only path (the guards
+                // above already passed).
+                self.reload_restart(cx);
+            } else {
+                self.reload(cx);
+            }
             return false;
         }
         // An unreachable answer cancels a deferred recovery: the settle
@@ -735,10 +765,13 @@ impl SessionView {
     /// automatic restart unchecked; while it does not hold, the watcher
     /// keeps the recovery pending and rechecks on its next probe.
     pub(super) fn engram_pending_may_restart(&self) -> bool {
+        // A follower's deferred recovery rechecks its disabled status
+        // too: down-at-start alone never restarts a shared Pi.
         self.backend.engram_restart_pending
             && !self.transcript.running
             && self.extension.dialogs.is_empty()
             && (self.backend.engram_down_at_start || memory_disabled(&self.extension.statuses))
+            && (self.backend.engram_owned || memory_disabled(&self.extension.statuses))
             && !self.any_job_running()
     }
 
@@ -1713,22 +1746,57 @@ mod tests {
         assert_eq!(starts.get(), 2, "late disabled + reachable must reload");
     }
 
-    /// Attached follower (this tab never started the backend it follows):
-    /// no probe is even offered, and a reachable answer never reloads the
-    /// shared Pi unbidden — its disabled status stays surfaced as-is.
+    /// Attached follower (this tab never started the backend it follows)
+    /// whose stored status reports memory disabled and no owning tab
+    /// remains (this app follows a served session in at most one tab):
+    /// the watcher probes it on attach like an owned tab's, and the first
+    /// reachable answer reloads it once Engram answers — the reopened
+    /// session of issue #1245 regains its tools without a terminal. A
+    /// still-unreachable answer keeps watching and never restarts.
     #[gpui::test]
-    fn engram_attached_follower_never_reloads_unbidden(cx: &mut gpui::TestAppContext) {
+    fn engram_disabled_follower_reloads_when_reachable(cx: &mut gpui::TestAppContext) {
         let (view, cx, starts) = inert_tab(cx);
-        view.update(cx, |view, _| view.attach_served = true);
+        view.update(cx, |view, _| {
+            view.attach_served = true;
+            view.served = Some("s1".into());
+        });
         view.update_in(cx, |view, window, cx| view.start(window, cx));
         assert_eq!(starts.get(), 1);
         mark_ready(&view, cx);
         set_engram_status(&view, cx, "\u{1f9e0} memory disabled");
         let input = view.read_with(cx, |view, cx| view.engram_probe_input(cx));
-        assert!(matches!(input, super::EngramProbe::Stop));
+        assert!(
+            matches!(input, super::EngramProbe::Probe(_, _)),
+            "a disabled follower must be probed on attach"
+        );
+        assert!(apply_probe(&view, cx, false), "still down: keep watching");
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "still down must not reload");
         assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
-        assert_eq!(starts.get(), 1, "a follower must not restart shared Pi");
+        assert_eq!(
+            starts.get(),
+            2,
+            "reachable + disabled follower must reload once"
+        );
+    }
+
+    /// Attached follower whose memory reports ready: probing may seed
+    /// reachability, but no answer ever reloads the shared Pi unbidden.
+    #[gpui::test]
+    fn engram_ready_follower_never_reloads_unbidden(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update(cx, |view, _| {
+            view.attach_served = true;
+            view.served = Some("s1".into());
+        });
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        mark_ready(&view, cx);
+        set_engram_status(&view, cx, "\u{1f9e0} shop \u{00b7} ready");
+        assert!(!apply_probe(&view, cx, true), "ready: watching settles");
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "a ready follower must not restart");
     }
 
     /// Composer `/reload` on the tab that started its backend reaches
