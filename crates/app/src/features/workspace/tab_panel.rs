@@ -1477,6 +1477,7 @@ pub(super) mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        history_choices: Vec::new(),
                         sidebar_visible: false,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                             &crate::features::workspaces::SavedState {
@@ -1519,6 +1520,7 @@ pub(super) mod tests {
                         leader: None,
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
+                        remote_closed: Default::default(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1527,6 +1529,7 @@ pub(super) mod tests {
                         project_group_styles: Vec::new(),
                         group_logos: Default::default(),
                         group_rename: None,
+                        machine_spaces: Default::default(),
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
