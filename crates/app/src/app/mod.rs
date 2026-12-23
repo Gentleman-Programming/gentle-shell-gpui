@@ -305,10 +305,10 @@ pub fn run(
                         continue;
                     }
                     // An agent driving a page doesn't pull the window forward.
-                    instance::Incoming::Browser { op, reply } => {
+                    instance::Incoming::Browser { op, from, reply } => {
                         let answered = handle.update(cx, |_, window, cx| {
                             workspace.update(cx, |w, cx| {
-                                w.browser_request(op, reply.clone(), window, cx)
+                                w.browser_request(op, from, reply.clone(), window, cx)
                             })
                         });
                         if !matches!(answered, Ok(Ok(()))) {

@@ -1056,6 +1056,10 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    pub fn frame(&self) -> floating::Frame {
+        self.card.frame()
+    }
+
     /// Whether the card is showing Gentle Design's canvas (so a canvas
     /// `Stopped` notice may close it) rather than a generic web app.
     pub fn is_design(&self) -> bool {

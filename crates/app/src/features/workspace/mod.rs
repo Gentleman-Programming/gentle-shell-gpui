@@ -1074,6 +1074,7 @@ impl Workspace {
             prompt,
             url,
             device,
+            from,
         } = request;
         if let Some(folder) = folder {
             self.show_folder(folder, window, cx);
@@ -1083,7 +1084,8 @@ impl Workspace {
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
         }
         if let Some(url) = url {
-            self.open_agent_page(url, None, false, window, cx);
+            self.open_agent_page(url.clone(), None, false, window, cx);
+            self.claim_page(&url, from.as_deref(), window, cx);
         }
         if let Some(args) = device {
             self.device_request(&args, cx);

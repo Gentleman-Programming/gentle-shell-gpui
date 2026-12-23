@@ -100,6 +100,10 @@ impl CardState {
         self.drag = None;
     }
 
+    pub fn frame(&self) -> Frame {
+        self.frame
+    }
+
     pub fn maximized(&self) -> bool {
         self.maximized
     }

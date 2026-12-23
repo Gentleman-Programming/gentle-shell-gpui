@@ -1,10 +1,13 @@
 //! Pages outside the app: where the pages agents open go (Configuration ›
 //! Devices › Browser, "Open pages") and which browser opens a page outside
 //! the app (the card's ↗, and agents' pages when they go to the browser).
-//! Both are saved in the app's `settings.json`; the choices themselves are
+//! Also which pages the window shows ([`PageScope`]). All are saved in the
+//! app's `settings.json`; the choices themselves are
 //! `gentle_core::web_browsers`.
 
-use gentle_core::web_browsers::{self, AgentPages, BROWSER_KEY, PAGES_KEY, WebBrowser};
+use gentle_core::web_browsers::{
+    self, AgentPages, BROWSER_KEY, PAGE_SCOPE_KEY, PAGES_KEY, PageScope, WebBrowser,
+};
 use gpui_kit::{App, Global};
 
 use crate::platform::browsers;
@@ -12,6 +15,7 @@ use crate::platform::browsers;
 #[derive(Clone, Copy, Default)]
 struct External {
     pages: AgentPages,
+    scope: PageScope,
     /// `None`: the system's default browser.
     browser: Option<&'static WebBrowser>,
 }
@@ -35,6 +39,9 @@ fn save(key: &str, value: serde_json::Value, what: &str) {
 pub fn init(cx: &mut App) {
     cx.set_global(External {
         pages: AgentPages::from_setting(read(PAGES_KEY).as_ref()),
+        scope: read(PAGE_SCOPE_KEY)
+            .as_ref()
+            .map_or_else(PageScope::default, PageScope::from_json),
         browser: read(BROWSER_KEY).and_then(|value| web_browsers::choice(&value)),
     });
 }
@@ -61,6 +68,27 @@ pub fn set_agent_pages(pages: AgentPages, cx: &mut App) {
         ..current(cx)
     });
     save(PAGES_KEY, pages.to_json(), "where agents' pages open");
+}
+
+pub fn page_scope(cx: &App) -> PageScope {
+    current(cx).scope
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_page_scope(scope: PageScope, cx: &mut App) {
+    cx.set_global(External {
+        scope,
+        ..current(cx)
+    });
+}
+
+pub fn set_page_scope(scope: PageScope, cx: &mut App) {
+    cx.set_global(External {
+        scope,
+        ..current(cx)
+    });
+    save(PAGE_SCOPE_KEY, scope.to_json(), "which pages show");
+    cx.refresh_windows();
 }
 
 /// The chosen browser; `None` is the system's default.

@@ -3,7 +3,7 @@
 //! choices live in `browser::external`; the browsers found here come from
 //! `platform::browsers`.
 
-use gentle_core::web_browsers::{AgentPages, WebBrowser};
+use gentle_core::web_browsers::{AgentPages, PageScope, WebBrowser};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -30,6 +30,13 @@ fn label_key(pages: AgentPages) -> &'static str {
     }
 }
 
+fn scope_key(scope: PageScope) -> &'static str {
+    match scope {
+        PageScope::Workspace => "settings.devices.browser.scope_workspace",
+        PageScope::All => "settings.devices.browser.scope_all",
+    }
+}
+
 impl SettingsView {
     pub(super) fn refresh_browsers(&mut self, cx: &mut Context<Self>) {
         self.browsers._task = Some(cx.spawn(async move |this, cx| {
@@ -50,6 +57,11 @@ impl SettingsView {
             .iter()
             .map(|choice| language::text(cx, label_key(*choice)))
             .collect();
+        let scope = external::page_scope(cx);
+        let scopes: Vec<String> = PageScope::ALL
+            .iter()
+            .map(|choice| language::text(cx, scope_key(*choice)))
+            .collect();
         let section = section_described(
             IconName::Globe,
             language::text(cx, "settings.devices.browser.section"),
@@ -65,6 +77,20 @@ impl SettingsView {
                 AgentPages::ALL.iter().position(|p| *p == pages),
                 cx.listener(|_, index: &usize, _, cx| {
                     external::set_agent_pages(AgentPages::ALL[*index], cx);
+                    cx.notify();
+                }),
+            ),
+        ))
+        .child(setting(
+            language::text(cx, "settings.devices.browser.show_pages"),
+            None,
+            ui::segmented(
+                "page-scope",
+                language::text(cx, "settings.devices.browser.show_pages"),
+                &scopes,
+                PageScope::ALL.iter().position(|s| *s == scope),
+                cx.listener(|_, index: &usize, _, cx| {
+                    external::set_page_scope(PageScope::ALL[*index], cx);
                     cx.notify();
                 }),
             ),

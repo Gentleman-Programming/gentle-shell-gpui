@@ -215,7 +215,9 @@ What agents open (dev-server pages, `gentle-open`, the design canvas, emulators 
 
 <br>
 
-Click it for the list: each row shows the device or page, the agent tab that opened it, its status and, for devices, the last command the agent ran on it (`adb shell input tap …`, `simctl openurl …`, `maestro test …`). Click a row to open its card, the eye to show or hide it, ⏻ to stop a device or × to close a page; Hide all puts every card back. A hidden page has no web view (and no web process) until you open it, and loads afresh then.
+Click it for the list: each row shows the device or page, its status and, for devices, the last command the agent ran on it (`adb shell input tap …`, `simctl openurl …`, `maestro test …`). A page's row shows its address, then the agent tab that opened it; hover its text to see that tab's whole title. Click a row to open its card, the eye to show or hide it, ⏻ to stop a device or × to close a page; Hide all puts every card back. A hidden page has no web view (and no web process) until you open it, and loads afresh then.
+
+**Pages belong to workspaces.** A page is from the workspace of the agent tab that opened it, the one you made it in with **New page**, or, for `gentle-open` and `gentle-browser`, the one whose folder the command ran in; it keeps it after that tab closes. By default the list, its count, **Hide all** and the cards cover only the shown workspace: switch away and its cards leave the window without closing, so their pages keep running, and they come back when you return. A URL opened from two workspaces is one card in both, and a page of no known workspace (or whose workspaces were all closed) shows in every one. Configuration → Devices → Browser → **Show pages** set to **All workspaces** shows every page everywhere, with each row starting with its workspace's name.
 
 </details>
 
