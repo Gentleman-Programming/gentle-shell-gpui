@@ -787,9 +787,17 @@ impl Workspace {
         if !sorted {
             self.machine_order_views = HashMap::new();
         }
-        let group_keys = self.group_keys(cx);
-        let group_fresh = self.fresh_group_sections(&group_keys, &products, cx);
-        self.grouped_view.changed(&group_keys, &group_fresh);
+        if workspace_group::choice(cx) == gentle_core::workspace_groups::WorkspaceGroupBy::Status {
+            let group_keys = self.group_keys(cx);
+            let group_fresh = self.fresh_group_sections(&group_keys, &products, cx);
+            self.grouped_view.changed(&group_keys, &group_fresh);
+        } else {
+            // Group by: None draws no sections, and a leave while it is on
+            // never reaches the grouped view: a pointer still held there
+            // would freeze the sections again as Status comes back, with
+            // nothing over the sidebar to end it.
+            self.grouped_view.release();
+        }
         self.note_machine_freezes(cx);
         cx.notify();
     }

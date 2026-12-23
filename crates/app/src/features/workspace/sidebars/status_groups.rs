@@ -1387,6 +1387,80 @@ mod tests {
         );
     }
 
+    /// Turning Group by off releases the sections' freeze: the pointer
+    /// leaves the sidebar while no section draws, so with Group by: Status
+    /// back on the rows follow their agents again.
+    #[gpui_kit::test]
+    fn turning_group_by_off_releases_the_grouped_freeze(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::render::tests::drawn_workspaces;
+        let spaces = ["runs", "calm"]
+            .map(|name| Space::new(name.into(), std::env::temp_dir()))
+            .into();
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        let set_running = |cx: &mut gpui_kit::VisualTestContext, running: bool| {
+            workspace.update(cx, |ws, _| {
+                let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = running;
+            })
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        set_running(&mut cx, true);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let hover = |cx: &mut gpui_kit::VisualTestContext, over: bool| {
+            workspace.update(cx, |ws, cx| ws.workspace_order_hover(over, cx))
+        };
+        let group_by = |cx: &mut gpui_kit::VisualTestContext, choice: WorkspaceGroupBy| {
+            cx.update(|_, cx| {
+                cx.set_global(workspace_group::Choice(choice));
+                workspace.update(cx, |ws, cx| ws.workspace_order_changed(cx));
+            })
+        };
+        // Still frozen while Status stays on: a change of the setting
+        // under the pointer keeps holding the rows.
+        hover(&mut cx, true);
+        group_by(&mut cx, WorkspaceGroupBy::Status);
+        set_running(&mut cx, false);
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "the pointer over the sidebar holds the rows"
+        );
+        set_running(&mut cx, true);
+        // Off with the pointer over the sidebar, which leaves before
+        // Status comes back.
+        group_by(&mut cx, WorkspaceGroupBy::None);
+        hover(&mut cx, false);
+        group_by(&mut cx, WorkspaceGroupBy::Status);
+        set_running(&mut cx, false);
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "nothing holds the rows once the pointer left"
+        );
+    }
+
     /// Folding a section mid-run ends the Next / Previous run: the run
     /// walks one order, the one drawn when it began, and the fold
     /// changes what is drawn — a step would otherwise open a row the

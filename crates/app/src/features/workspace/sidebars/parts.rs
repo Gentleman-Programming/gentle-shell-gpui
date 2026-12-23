@@ -583,12 +583,18 @@ impl Workspace {
                 )
             })
             .drag_over::<TabDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
+            // Both drops resolve the row's workspace by its id, as the
+            // workspace drop below does, and cancel when it is gone.
             .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
-                this.move_tab_to_workspace(drag.tab, index, window, cx);
+                if let Some(to) = this.spaces.iter().position(|s| s.id == target_id) {
+                    this.move_tab_to_workspace(drag.tab, to, window, cx);
+                }
             }))
             .drag_over::<PaneDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
-                this.drop_pane_on_workspace(drag.pane, index, window, cx);
+                if let Some(to) = this.spaces.iter().position(|s| s.id == target_id) {
+                    this.drop_pane_on_workspace(drag.pane, to, window, cx);
+                }
             }))
             .when(drag, |d| {
                 d.drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))

@@ -277,18 +277,12 @@ impl Workspace {
 
     /// Every workspace's tabs, for the palette, then this machine's
     /// sessions no tab holds, under the workspace the sidebar lists them in
-    /// — the status sections' drawn order while Group by: Status
-    /// ([`Workspace::drawn_grouped_order`]), the project groups' layout's
-    /// with Group by: None.
-    pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
-        let order = if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
-            self.drawn_grouped_order(cx)
-        } else {
-            self.drawn_sidebar_order(cx)
-        };
+    /// — the workspaces in `order`, the switcher's
+    /// ([`Workspace::switcher_order`]).
+    pub(in super::super) fn palette_tabs_in(&self, order: &[usize], cx: &App) -> Vec<TabRow> {
         let tabs = order
-            .into_iter()
-            .flat_map(|space| self.sidebar_tabs(space, cx))
+            .iter()
+            .flat_map(|&space| self.sidebar_tabs(space, cx))
             .map(|tab| TabRow {
                 id: tab.id,
                 title: tab.title.to_string(),
@@ -311,6 +305,13 @@ impl Workspace {
             detached: Some(d.at),
         });
         tabs.chain(detached).collect()
+    }
+
+    /// The palette's tabs for tests that read which ones it lists, not the
+    /// order of their workspaces.
+    #[cfg(test)]
+    pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
+        self.palette_tabs_in(&self.drawn_sidebar_order(cx), cx)
     }
 
     fn cancel_browsing(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
@@ -1267,6 +1268,178 @@ mod tests {
         assert_eq!(shown(&ws, cx), 11);
     }
 
+    /// What the switcher and the palette list as they open now: the
+    /// workspaces' names and the tabs' ids.
+    fn switcher_lists(ws: &Workspace, window: &Window, cx: &App) -> (Vec<String>, Vec<usize>) {
+        let order = ws.switcher_order(window, cx);
+        (
+            ws.workspace_rows_in(&order, cx)
+                .into_iter()
+                .map(|row| row.name)
+                .collect(),
+            ws.palette_tabs_in(&order, cx)
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect(),
+        )
+    }
+
+    /// Group by: Status reaches the switcher and the palette's tabs only
+    /// while the expanded sidebar draws the sections: with the compact rail
+    /// or horizontal tabs they list the workspaces flat, as workspace N
+    /// opens them.
+    #[::gpui::test]
+    fn the_switcher_lists_flat_unless_the_sidebar_draws_the_sections(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        // Saved A (idle), B (needs you), C (idle).
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let mut third = Space::new("C".into(), std::env::temp_dir());
+                third.tabs = [31].map(saved).into();
+                ws.spaces.push(third);
+                ws.switch_workspace(1, window, cx);
+                ws.activate(0, window, cx);
+                let pane = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&pane).unwrap().needs_you = true;
+                ws.switch_workspace(0, window, cx);
+            });
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        draw(cx);
+        let check = |cx: &mut VisualTestContext, names: [&str; 3], tabs: [usize; 5], at: &str| {
+            cx.update(|window, cx| {
+                let ws = ws.read(cx);
+                assert_eq!(
+                    switcher_lists(ws, window, cx),
+                    (names.map(String::from).to_vec(), tabs.to_vec()),
+                    "{at}"
+                );
+                let shortcuts: Vec<_> = ws
+                    .keyboard_workspace_order(window, cx)
+                    .into_iter()
+                    .map(|index| ws.spaces[index].name.clone())
+                    .collect();
+                assert_eq!(shortcuts, names, "{at}: workspace 1 to 3");
+            });
+        };
+        let flat = (["A", "B", "C"], [11, 12, 21, 22, 31]);
+        check(
+            cx,
+            ["B", "A", "C"],
+            [21, 22, 11, 12, 31],
+            "the expanded sidebar",
+        );
+        ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(cx);
+        check(cx, flat.0, flat.1, "the compact rail");
+        ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
+        draw(cx);
+        check(cx, flat.0, flat.1, "horizontal tabs");
+    }
+
+    /// Drag tab 11 out of A onto B's painted row, in the status sections of
+    /// the saved X, A, B, C, with workspace `removed` deleted just before
+    /// the drop and no repaint between: the workspace that then holds it.
+    fn dropped_on_b_as_one_goes(cx: &mut TestAppContext, removed: &str) -> Option<String> {
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        use gpui_kit::InputEvent as _;
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        // Saved X, A (shown), B, C, all idle.
+        ws.update(cx, |ws, _| {
+            let space = |name: &str, tab| {
+                let mut space = Space::new(name.into(), std::env::temp_dir());
+                space.tabs = vec![saved(tab)];
+                space
+            };
+            ws.spaces.insert(0, space("X", 41));
+            ws.current = 1;
+            ws.spaces.push(space("C", 31));
+        });
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            ws.update(cx, |_, cx| cx.notify());
+        });
+        draw(cx);
+        let tab = ws.read_with(cx, |ws, _| ws.tab_list.rows.borrow()[&11].center());
+        let row = cx
+            .debug_bounds("status-group-space-2")
+            .expect("B's row draws")
+            .center();
+        cx.simulate_mouse_down(tab, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            point(tab.x, tab.y + px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        // The removal and the drop in one update: no repaint between.
+        cx.update(|window, cx| {
+            assert!(cx.has_active_drag(), "the tab is being dragged");
+            ws.update(cx, |ws, cx| {
+                let at = ws.spaces.iter().position(|s| s.name == removed).unwrap();
+                ws.delete_workspace(at, window, cx);
+            });
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: row,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: row,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            ws.spaces
+                .iter()
+                .find(|space| space.tabs.iter().any(|tab| tab.id == 11))
+                .map(|space| space.name.clone())
+        })
+    }
+
+    /// A tab dropped on a workspace's row lands in the workspace the row
+    /// shows, though one removed behind the drag moved the saved indices
+    /// the painted rows were built with.
+    #[::gpui::test]
+    fn a_tab_dropped_after_a_removal_lands_in_the_row_it_was_dropped_on(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::sidebars::keys::tests::a_tab_dropped_after_a_removal_lands_in_the_row_it_was_dropped_on",
+        ) {
+            return;
+        }
+        assert_eq!(dropped_on_b_as_one_goes(cx, "X").as_deref(), Some("B"));
+    }
+
+    /// The row's own workspace removed behind the drag: the drop does
+    /// nothing, instead of reaching the workspace that took its index.
+    #[::gpui::test]
+    fn a_tab_dropped_on_a_removed_workspaces_row_stays_where_it_is(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::sidebars::keys::tests::a_tab_dropped_on_a_removed_workspaces_row_stays_where_it_is",
+        ) {
+            return;
+        }
+        assert_eq!(dropped_on_b_as_one_goes(cx, "B").as_deref(), Some("A"));
+    }
+
     /// The switcher and the palette's tabs list workspaces as the sidebar
     /// draws them, even when the saved order has a group's members apart.
     #[::gpui::test]
@@ -1281,10 +1454,10 @@ mod tests {
             ws.spaces[0].project_group = Some("G".into());
             ws.spaces[2].project_group = Some("G".into());
         });
-        ws.read_with(cx, |ws, cx| {
-            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            let (names, tabs) = switcher_lists(ws, window, cx);
             assert_eq!(names, ["A", "C", "B"]);
-            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
             assert_eq!(tabs, [11, 12, 31, 21, 22]);
         });
     }
@@ -1327,11 +1500,11 @@ mod tests {
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
         });
         draw(cx);
-        ws.read_with(cx, |ws, cx| {
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
             // The sections draw Needs you (B), Working (A), Idle (C).
-            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
+            let (names, tabs) = switcher_lists(ws, window, cx);
             assert_eq!(names, ["B", "A", "C"], "the switcher follows the sections");
-            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
             assert_eq!(tabs, [21, 22, 11, 12, 31], "the palette's tabs too");
         });
         // Group by: None: the project groups' layout returns, membership
@@ -1340,10 +1513,10 @@ mod tests {
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
         });
         draw(cx);
-        ws.read_with(cx, |ws, cx| {
-            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            let (names, tabs) = switcher_lists(ws, window, cx);
             assert_eq!(names, ["A", "C", "B"]);
-            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
             assert_eq!(tabs, [11, 12, 31, 21, 22]);
         });
     }

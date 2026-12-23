@@ -58,9 +58,11 @@ impl Workspace {
             .active_session()
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
-        let workspaces = self.workspace_rows(cx);
+        // Ordered by the live presentation, read here where the window is.
+        let order = self.switcher_order(window, cx);
+        let workspaces = self.workspace_rows_in(&order, cx);
         let input = PaletteInput {
-            tabs: self.palette_tabs(cx),
+            tabs: self.palette_tabs_in(&order, cx),
             commands,
             workspaces,
             recent: self.recent_folders_without_workspace(),
@@ -97,21 +99,43 @@ impl Workspace {
         self.show_overlay(Overlay::Palette(view), subscription, window, cx);
     }
 
-    /// Every workspace as the switcher lists it, with what its agents do,
-    /// in the order they are drawn ([`workspace_order`]) — while Group by
-    /// is Status, the status sections' own
-    /// ([`Workspace::drawn_grouped_order`]), the project groups' layout
-    /// the sections replace never reaching it.
+    /// Every workspace in the order the switcher and the palette's tabs
+    /// list them as they open: the one workspace N follows
+    /// ([`Workspace::keyboard_workspace_order`]) — the status sections'
+    /// only while the expanded sidebar draws them, the flat drawn order on
+    /// the compact rail and without a panel, the project groups' with
+    /// Group by: None. The shortcuts skip a folded section's rows and the
+    /// ones a search hides; the switcher lists every workspace, those at
+    /// their place in the sections ([`Workspace::drawn_grouped_order`]).
+    pub(super) fn switcher_order(&self, window: &Window, cx: &App) -> Vec<usize> {
+        match self.grouped_keyboard_walk(window, cx) {
+            Some((walked, _)) if !walked.is_empty() || self.searching(cx) => {
+                self.drawn_grouped_order(cx)
+            }
+            _ => self.keyboard_workspace_order(window, cx),
+        }
+    }
+
+    /// Every workspace's row, for an open switcher to merge by id
+    /// ([`Self::refresh_open_switcher`]): the rows it shows keep the order
+    /// it opened with ([`Self::switcher_order`]), so the order here only
+    /// places workspaces that came since, after them.
     pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
-        let detached = self.detached_sessions(cx);
         let drawn = if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
             self.drawn_grouped_order(cx)
         } else {
             self.drawn_sidebar_order(cx)
         };
-        drawn
-            .into_iter()
-            .map(|index| {
+        self.workspace_rows_in(&drawn, cx)
+    }
+
+    /// The workspaces of `order` as the switcher lists them, with what
+    /// their agents do.
+    pub(super) fn workspace_rows_in(&self, order: &[usize], cx: &App) -> Vec<WorkspaceRow> {
+        let detached = self.detached_sessions(cx);
+        order
+            .iter()
+            .map(|&index| {
                 let space = &self.spaces[index];
                 WorkspaceRow {
                     id: space.id,
