@@ -15,7 +15,8 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 
 /// The folder of the program in the foreground of the terminal whose master
 /// side is `master`: the one the terminal's foreground process group runs
-/// (`tcgetpgrp`); when no group can be read, process `shell`, the shell
+/// (`tcgetpgrp`); when no group can be read, or once the group's leader
+/// has exited and only other members remain, process `shell`, the shell
 /// typed into. `None` as for [`process_cwd`].
 #[cfg(unix)]
 pub fn foreground_cwd(master: RawFd, shell: u32) -> Option<PathBuf> {
