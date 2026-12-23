@@ -47,6 +47,8 @@ pub(super) struct TabEntry {
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
     pub todo: Option<crate::features::session::TodoBrief>,
+    /// The bot that started its session, by name, when a bot did (#1162).
+    pub bot: Option<String>,
 }
 
 impl TabEntry {
@@ -76,17 +78,24 @@ impl TabEntry {
     }
 
     pub fn tooltip(&self, cx: &App) -> SharedString {
-        if self.panes > 1 {
+        let mut tip = if self.panes > 1 {
             format!(
                 "{} · {} {}",
                 self.title,
                 self.panes,
                 language::text(cx, "workspace.tabs.panes")
             )
-            .into()
         } else {
-            self.title.clone()
+            self.title.to_string()
+        };
+        // A bot's session says so, naming the bot (#1162).
+        if let Some(bot) = &self.bot {
+            tip.push('\n');
+            tip.push_str(
+                &language::text(cx, "workspace.machines.bot_started_by").replace("{bot}", bot),
+            );
         }
+        tip.into()
     }
 }
 
@@ -527,6 +536,9 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
                             todo: None,
+                            bot: focused
+                                .and_then(|pane| pane.served.as_deref())
+                                .and_then(|served| self.bot_of_served(Some(served), cx)),
                         }
                     }
                     TabState::Built { tree, focused, .. } => {
@@ -557,6 +569,12 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
+                            bot: self
+                                .panes
+                                .get(focused)
+                                .and_then(|pane| pane.session.as_ref())
+                                .and_then(|session| session.read(cx).served().map(str::to_owned))
+                                .and_then(|served| self.bot_of_served(Some(&served), cx)),
                         }
                     }
                 }
@@ -733,9 +751,15 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A tab's kind icon in its state's tone.
+    /// A tab's kind icon in its state's tone; a bot's session shows the
+    /// bot, as its detached row did (#1162).
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+        let kind = if tab.bot.is_some() {
+            IconName::Bot
+        } else {
+            tab.kind.icon()
+        };
+        Icon::new(kind).small().text_color(tab.tone())
     }
 
     /// A New workspace button: the workspace switcher, like Search

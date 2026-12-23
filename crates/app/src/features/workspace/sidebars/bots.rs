@@ -2008,6 +2008,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_assignment_whose_session_is_not_listed_stays_under_its_bot(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("unlisted-session");
+        let (_, mut cx) = window(cx, scratch.0.join("not-present"), 1280., 1.);
+        let relay = attach(&mut cx, &SavedMachine::this_machine(), &runs_hello());
+        listed(&mut cx, &relay, LOCAL, &[bot(BOT, "Notes", "/srv")]);
+        let assignment = "0000000000000061";
+        let session = "0000000000000062";
+        // The run says its session is available, but the machine's session
+        // list does not contain it (yet): no row anywhere shows that
+        // session, so the assignment must not be hidden under the bot
+        // (#1162, CR 5039705114).
+        expand(
+            &mut cx,
+            &relay,
+            LOCAL,
+            BOT,
+            &[record(BOT, assignment, "Review the notes")],
+            json!({assignment: live(session)}),
+        );
+        redraw_until(&mut cx, |cx| {
+            drawn(cx, &format!("bot-assignment-{assignment}-idle"))
+        });
+    }
+
+    #[gpui_kit::test]
     fn an_assignment_whose_start_failed_starts_on_click_once(cx: &mut TestAppContext) {
         let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 0.8);
         let relay = attach(&mut cx, &studio(), &runs_hello());

@@ -48,6 +48,17 @@ pub(super) fn bot_name(machine: &Machine, bot_id: &str) -> String {
         .map_or_else(|| bot_id.to_string(), |bot| bot.spec.name.clone())
 }
 
+/// The name of the bot that started `session` on `machine`, when its
+/// server says a bot did (#1162).
+pub(super) fn session_bot_name(machine: &Machine, session: &str) -> Option<String> {
+    machine
+        .sessions
+        .iter()
+        .find(|row| row.id == session)
+        .and_then(|row| row.bot_id.as_deref())
+        .map(|bot| bot_name(machine, bot))
+}
+
 /// One of another machine's sessions, as its section lists it.
 #[derive(Clone)]
 pub(super) struct ListedSession {
@@ -452,6 +463,17 @@ impl Workspace {
                 bot: info.bot_id.as_deref().map(|bot| bot_name(here, bot)),
             })
             .collect()
+    }
+
+    /// The bot that started this machine's session `served`, by name,
+    /// when a bot did: what a tab following it carries once the detached
+    /// row it replaces is gone (#1162).
+    pub(super) fn bot_of_served(&self, served: Option<&str>, cx: &App) -> Option<String> {
+        let here = remote::get(cx)?
+            .machines()
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())?;
+        session_bot_name(here, served?)
     }
 
     /// Where a session of this machine running in `cwd` lists once no tab
@@ -3890,6 +3912,60 @@ mod tests {
                     ("plain".to_string(), None),
                 ]
             );
+        });
+    }
+
+    /// A bot-started session opened as a tab keeps its bot attribution:
+    /// once a tab holds it, the detached bot-marked row is gone
+    /// (`Placement::Tab`), so the tab row itself must say who started it
+    /// (#1162, CR 5039705124) — unbuilt and built alike.
+    #[gpui_kit::test]
+    fn a_tab_following_a_bot_session_keeps_its_started_by_tooltip(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-tab-bot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(served_tab(1, "bot-started", &root));
+        space.tabs.push(served_tab(2, "plain", &root));
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _received) = recorded();
+        let mut started = listed("bot-started", &root);
+        started.bot_id = Some("bot-1".into());
+        cx.update(|_, cx| {
+            remote::serve_this_machine(connection, vec![started, listed("plain", &root)], cx)
+        });
+        workspace.update(&mut cx, |ws, cx| {
+            let tips: Vec<_> = ws
+                .sidebar_tabs(0, cx)
+                .into_iter()
+                .map(|tab| tab.tooltip(cx).to_string())
+                .collect();
+            assert_eq!(tips.len(), 2, "{tips:?}");
+            // No bot list names bot-1 here, so its id stands for its name.
+            assert!(tips[0].contains("bot-1"), "{}", tips[0]);
+            assert_eq!(tips[1], "plain");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 0, window, cx))
+        });
+        workspace.update(&mut cx, |ws, cx| {
+            let tips: Vec<_> = ws
+                .sidebar_tabs(0, cx)
+                .into_iter()
+                .map(|tab| tab.tooltip(cx).to_string())
+                .collect();
+            assert!(tips.iter().any(|tip| tip.contains("bot-1")), "{tips:?}");
         });
     }
 
