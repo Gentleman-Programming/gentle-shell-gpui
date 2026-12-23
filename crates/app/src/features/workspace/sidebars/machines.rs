@@ -28,11 +28,21 @@ const IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
 /// One of this machine's sessions no tab holds, as the sidebar lists it.
 pub(super) struct Detached {
     pub at: SessionRef,
+    /// The name its row shows (`Machine::shown_title`).
+    pub shown: String,
     pub status: Option<SessionStatus>,
     /// Where its agent runs, as its server says.
     pub cwd: Option<String>,
     /// Under which workspace it lists; never [`Placement::Tab`].
     pub placement: Placement,
+}
+
+impl Detached {
+    /// Whether the lowercase `query` finds it: by its conversation's title
+    /// or the name its row shows.
+    pub(super) fn matches(&self, query: &str) -> bool {
+        self.at.title.to_lowercase().contains(query) || self.shown.to_lowercase().contains(query)
+    }
 }
 
 /// One of another machine's sessions, as its section lists it.
@@ -431,8 +441,9 @@ impl Workspace {
                     machine: here.saved.fingerprint.clone(),
                     machine_name: here.saved.name.clone(),
                     session: info.id.clone(),
-                    title: here.shown_title(info, cx),
+                    title: info.title.clone(),
                 },
+                shown: here.shown_title(info, cx),
                 status: here.status(info),
                 cwd: info.cwd.clone(),
                 placement,
@@ -511,7 +522,7 @@ impl Workspace {
         let rows: Vec<&Detached> = detached
             .iter()
             .filter(|d| d.placement == Placement::Elsewhere)
-            .filter(|d| query.is_empty() || d.at.title.to_lowercase().contains(&query))
+            .filter(|d| query.is_empty() || d.matches(&query))
             .collect();
         if rows.is_empty() {
             return None;
@@ -640,7 +651,7 @@ impl Workspace {
         self.remote_session_row(
             format!("here-{}", d.at.session),
             d.at.clone(),
-            d.at.title.clone(),
+            d.shown.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
             cx,
@@ -3374,6 +3385,68 @@ mod tests {
 
         cx.update(|_, cx| cx.set_global(names(gentle_core::workspaces::AgentNames::Conversation)));
         assert_eq!(title(&mut cx), format!("Fix build · {machine}"));
+    }
+
+    /// With agents named after their folder, a detached session of this
+    /// machine shows its label, while what its row opens keeps the
+    /// conversation's title; a search finds it by either.
+    #[gpui_kit::test]
+    fn a_detached_session_keeps_its_conversations_title(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-detached-title-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::workspace::agent_names::Choice(
+                gentle_core::workspaces::AgentNames::Folder,
+            ))
+        });
+        let mut space = Space::new("space".into(), root.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let (connection, _received) = recorded();
+        // One in the workspace, one in a folder no workspace holds.
+        let sessions = [("inside", root.as_path()), ("outside", scratch.0.as_path())]
+            .map(|(id, cwd)| SessionInfo {
+                title: "Fix build".into(),
+                label: Some("reviewer".into()),
+                ..listed(id, cwd)
+            })
+            .to_vec();
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            remote::serve_this_machine(connection, sessions, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(super::super::super::TabLayout::Vertical, cx)
+            });
+        });
+        workspace.update(&mut cx, |ws, cx| {
+            for d in ws.detached_sessions(cx) {
+                assert_eq!(d.at.title, "Fix build");
+            }
+            let palette = ws.palette_tabs(cx);
+            assert_eq!(palette.len(), 2);
+            assert!(palette.iter().all(|row| row.title == "reviewer"));
+        });
+        for query in ["review", "fix"] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |state, cx| state.set_value(query, window, cx))
+                });
+                let _ = window.draw(cx);
+            });
+            for row in [
+                "sidebar-remote-session-here-inside",
+                "sidebar-remote-session-here-outside",
+            ] {
+                assert!(cx.debug_bounds(row).is_some(), "{query}: {row}");
+            }
+        }
     }
 
     /// Named after its folder, another machine's session takes the folder's

@@ -271,7 +271,7 @@ impl Workspace {
             });
         let detached = self.detached_sessions(cx).into_iter().map(|d| TabRow {
             id: 0,
-            title: d.at.title.clone(),
+            title: d.shown.clone(),
             workspace: match d.placement {
                 gentle_core::remote_machines::Placement::Workspace(index) => {
                     self.spaces[index].name.clone()
