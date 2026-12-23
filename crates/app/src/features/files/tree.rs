@@ -4104,4 +4104,75 @@ mod remote_tests {
         );
         let _ = std::fs::remove_dir_all(&local);
     }
+
+    /// The reopen completion order: a listing begun before a folder was
+    /// collapsed and a refresh evicted it must not replace the fresh
+    /// listing the reopen triggered, even though the folder is expanded
+    /// again when the older result lands. The fresh listing lands first
+    /// here; the pre-refresh result is then applied by hand, as the older
+    /// job would arrive. This is the completion order CodeRabbit asked to
+    /// pin on thread 5021309108 (`apply_listings` accepting the older
+    /// result because the folder had been reopened).
+    #[gpui::test]
+    fn a_pre_refresh_listing_landing_after_reopen_keeps_the_fresh_rows(cx: &mut TestAppContext) {
+        let local = scratch("stale-reopen-inflight");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        // The listing that will be in flight over the collapse and the
+        // refresh: entries, epoch and applied sequence as of its request.
+        let (stale_entries, stale_epoch, stale_seq) = tree.read_with(cx, |tree, _| {
+            (
+                tree.children[&docs].clone(),
+                tree.listing_epoch,
+                tree.applied_listings[&docs],
+            )
+        });
+        // Collapse the folder, add a file outside the app, refresh (which
+        // evicts the collapsed folder's cached listing), then reopen it:
+        // the reopen lists it fresh and that listing lands first.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        assert!(
+            !tree.read_with(cx, |tree, _| tree.children.contains_key(&docs)),
+            "the refresh evicted the collapsed folder's listing"
+        );
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        let fresh = vec![
+            docs.clone(),
+            docs.join("new.txt"),
+            docs.join("old.txt"),
+            local.join("top.txt"),
+        ];
+        assert_eq!(rows(&tree, cx), fresh, "the reopen listing landed");
+        // The pre-refresh listing completes now, after the fresh one and
+        // with the folder expanded again.
+        tree.update(cx, |tree, cx| {
+            tree.apply_listings(
+                super::Listed {
+                    show_ignored: false,
+                    there: None,
+                    epoch: stale_epoch,
+                    seq: stale_seq,
+                    listings: vec![(docs.clone(), Ok((stale_entries, false)))],
+                },
+                cx,
+            )
+        });
+        assert_eq!(
+            rows(&tree, cx),
+            fresh,
+            "a listing begun before the refresh must not replace the fresh listing of a reopened folder"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
 }
