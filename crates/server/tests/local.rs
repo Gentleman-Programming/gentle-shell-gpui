@@ -1015,6 +1015,31 @@ fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
         is_event_stream |= line.trim_end() == "Content-Type: text/event-stream";
     }
     assert!(is_event_stream);
+    // Drain any initial machines event, then require an idle open connection;
+    // receiving bytes alone could be followed immediately by EOF.
+    let open_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut pending = [0; 1024];
+    loop {
+        let remaining = open_deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "event stream never became idle");
+        stream
+            .get_ref()
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(200))))
+            .unwrap();
+        match stream.read(&mut pending) {
+            Ok(0) => panic!("event stream closed before disable"),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("event stream failed before disable: {error}"),
+        }
+    }
     client.send(&relay::web(Some(false))).unwrap();
     loop {
         if let Some(web) = relay::WebStatus::parse(&receive(&client))
