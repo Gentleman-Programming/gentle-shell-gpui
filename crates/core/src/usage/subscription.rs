@@ -33,14 +33,16 @@ pub struct UsageWindow {
 }
 
 impl UsageWindow {
+    /// The share of the window that is used; `None` without a ceiling, where
+    /// there is nothing to measure against.
+    pub fn percent(&self) -> Option<f64> {
+        (!self.unlimited).then_some(self.used_percent)
+    }
+
     /// How close the window is to its limit, to rank windows: one without a
     /// ceiling comes after every metered one, even one at 0%.
     fn pressure(&self) -> f64 {
-        if self.unlimited {
-            f64::NEG_INFINITY
-        } else {
-            self.used_percent
-        }
+        self.percent().unwrap_or(f64::NEG_INFINITY)
     }
 }
 

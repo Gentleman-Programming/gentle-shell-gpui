@@ -135,7 +135,9 @@ pub(super) fn plan_chip(
         .collect();
     let entries = scope_usage(scope, &usages);
     let percent = |window: &UsageWindow| {
-        (!window.unlimited).then(|| window.used_percent.round().clamp(0.0, 100.0) as i64)
+        window
+            .percent()
+            .map(|percent| percent.round().clamp(0.0, 100.0) as i64)
     };
     let row = |window: &UsageWindow| PlanRow {
         label: window_display_label(window, text),
