@@ -308,7 +308,9 @@ fn engram_bin() -> Option<PathBuf> {
 }
 
 fn engram() -> Option<PathBuf> {
-    engram_bin().or_else(|| pi_rpc::find_program("engram"))
+    engram_bin()
+        .or_else(|| pi_rpc::LaunchOptions::current().user_engram())
+        .or_else(|| pi_rpc::find_program("engram"))
 }
 
 /// Why an `ENGRAM_BIN` override can't run: nothing it names can be executed.
@@ -553,15 +555,23 @@ fn version_at(path: &Path) -> Option<String> {
     engram_version_of(&engram_output(path, &["version"])?)
 }
 
+fn backend_engram_upgrade(
+    installed: Result<String, String>,
+    words: &Words,
+) -> Result<EngramUpgrade, String> {
+    let version = installed?;
+    Ok(EngramUpgrade {
+        restart_warning: Some(words.engram_server_unknown.replace("{version}", &version)),
+        version,
+    })
+}
+
 /// Backends keep their own installer. Only a local update replaces the
 /// active binary or uses Homebrew, and checks the server afterwards.
 pub fn upgrade_engram(log: &Log, words: &Words) -> Result<EngramUpgrade, String> {
     if let Some(choice) = super::remote::backend() {
-        let version = super::remote::install_engram(&choice, log, words)?;
-        return Ok(EngramUpgrade {
-            version,
-            restart_warning: None,
-        });
+        let installed = super::remote::install_engram(&choice, log, words);
+        return backend_engram_upgrade(installed, words);
     }
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
@@ -895,7 +905,7 @@ mod tests {
     ) -> Result<(fetch::Staging, PathBuf, String), String> {
         assert!(isolated_update());
         let dir = super::super::toolchain_dir().unwrap();
-        let staging = fetch::Staging::new(&dir, "engram-download", words)?;
+        let staging = fetch::engram_download_staging(&dir, words)?;
         let found = staging.0.join("engram.exe");
         fs::write(&found, NEW).unwrap();
         Ok((staging, found, "3.7.2".into()))
@@ -903,9 +913,14 @@ mod tests {
 
     // PATH, ENGRAM_BIN, the app data directory and pi-rpc's caches are process-wide.
     fn run_update_apart(test: &str, url: &str) {
+        run_update_with(test, url, true, None);
+    }
+
+    fn run_update_with(test: &str, url: &str, explicit: bool, first: Option<&str>) {
         let dir = fetch::Staging(fetch::binary_staging(&std::env::temp_dir()).unwrap());
         let root = &dir.0;
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args([test, "--exact", "--nocapture"])
             .current_dir(root)
             .env_clear()
@@ -916,10 +931,21 @@ mod tests {
             .env("GENTLE_SHELL_GPUI_DATA_DIR", root)
             .env("PATH", root.join("other"))
             .env("PATHEXT", ".EXE")
-            .env("ENGRAM_BIN", root.join("engram.exe"))
-            .env("ENGRAM_URL", url)
-            .output()
-            .unwrap();
+            .env("ENGRAM_URL", url);
+        if explicit {
+            command.env("ENGRAM_BIN", root.join("engram.exe"));
+        }
+        if let Some(first) = first {
+            // Do not merge the real Windows registry PATH into this fixture.
+            command
+                .env("SystemRoot", root)
+                .env("GENTLE_SHELL_BIN", root.join("bin/gentle-shell.cmd"))
+                .env(
+                    "PATH",
+                    std::env::join_paths([root.join(first), root.join("other")]).unwrap(),
+                );
+        }
+        let output = command.output().unwrap();
         let said = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && said.contains("1 passed"),
@@ -937,6 +963,135 @@ mod tests {
             file.set_permissions(fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
+    }
+
+    fn engram_paths() -> (PathBuf, PathBuf) {
+        let bin = super::super::toolchain_dir().unwrap().join("bin");
+        let user = PathBuf::from(std::env::var_os("HOME").unwrap()).join("other");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(&user).unwrap();
+        let name = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        let managed = bin.join(name);
+        let external = user.join(name);
+        fixture(&managed, OLD);
+        pi_rpc::set_extra_path(vec![bin]);
+        (managed, external)
+    }
+
+    fn assert_user_engram_wins(managed: &Path, external: &Path, first: &Path) {
+        fixture(external, OLD);
+        // The inherited PATH really resolves the old GPUI copy first.
+        assert_eq!(
+            pi_rpc::find_program_outside_app("engram").as_deref(),
+            Some(first)
+        );
+        let spec = pi_rpc::resolve_backend(&std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            spec.env
+                .contains(&("ENGRAM_BIN".into(), external.as_os_str().to_owned()))
+        );
+        assert_eq!(engram().as_deref(), Some(external));
+        let updated = super::super::upgrade_engram(&|_| {}, &Words::english()).unwrap();
+        assert_eq!(updated.version, "3.7.2");
+        assert_eq!(fs::read_to_string(external).unwrap(), NEW);
+        assert_eq!(fs::read_to_string(managed).unwrap(), OLD);
+    }
+
+    #[test]
+    fn launch_and_upgrade_prefer_user_engram_over_toolchain() {
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::launch_and_upgrade_prefer_user_engram_over_toolchain",
+                "http://127.0.0.1:7437",
+                false,
+                Some("toolchain/bin"),
+            );
+        }
+        let (managed, external) = engram_paths();
+        assert_eq!(engram().as_ref(), Some(&managed));
+        assert_user_engram_wins(&managed, &external, &managed);
+    }
+
+    #[test]
+    fn launch_and_upgrade_skip_an_alias_of_the_toolchain_engram() {
+        let alias = if cfg!(windows) {
+            "toolchain/BIN"
+        } else {
+            "link"
+        };
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::launch_and_upgrade_skip_an_alias_of_the_toolchain_engram",
+                "http://127.0.0.1:7437",
+                false,
+                Some(alias),
+            );
+        }
+        let (managed, external) = engram_paths();
+        let alias = PathBuf::from(std::env::var_os("HOME").unwrap()).join(alias);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(managed.parent().unwrap(), &alias).unwrap();
+        let first = alias.join(managed.file_name().unwrap());
+        assert_eq!(fs::read_to_string(&first).unwrap(), OLD);
+        assert_user_engram_wins(&managed, &external, &first);
+    }
+
+    #[test]
+    fn launch_respects_explicit_engram_bin() {
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::launch_respects_explicit_engram_bin",
+                "http://127.0.0.1:7437",
+                true,
+                Some("toolchain/bin"),
+            );
+        }
+        let (_, external) = engram_paths();
+        fixture(&external, OLD);
+        let explicit = engram_bin().unwrap();
+        fixture(&explicit, OLD);
+        assert_eq!(
+            pi_rpc::LaunchOptions::current().user_engram(),
+            Some(external)
+        );
+        let spec = pi_rpc::resolve_backend(&std::env::current_dir().unwrap()).unwrap();
+        assert!(spec.bundled.is_none());
+        assert!(!spec.env.iter().any(|(key, _)| key == "ENGRAM_BIN"));
+        assert_eq!(engram(), Some(explicit));
+    }
+
+    #[test]
+    fn bundled_launch_keeps_its_own_engram_policy() {
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::bundled_launch_keeps_its_own_engram_policy",
+                "http://127.0.0.1:7437",
+                false,
+                Some("toolchain/bin"),
+            );
+        }
+        let (_, external) = engram_paths();
+        fixture(&external, OLD);
+        assert_eq!(
+            pi_rpc::LaunchOptions::current().user_engram(),
+            Some(external)
+        );
+        let root = std::env::current_dir().unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("runtime/node-24")).unwrap();
+        fs::create_dir_all(root.join("current/node_modules/gentle-pi")).unwrap();
+        fixture(&root.join("runtime/node-24/node.exe"), "node");
+        fixture(
+            &root.join("bin/gentle-shell.cmd"),
+            "rem gentle-shell bundled launcher (generated; do not edit)\nruntime/node-24/node.exe",
+        );
+        let spec = pi_rpc::resolve_backend(&root).unwrap();
+        assert!(spec.bundled.is_some());
+        assert!(!spec.env.iter().any(|(key, _)| key == "ENGRAM_BIN"));
     }
 
     #[test]
@@ -1040,6 +1195,28 @@ mod tests {
         let target = dunce::canonicalize(active).unwrap();
         let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
         assert_eq!(lines.into_inner().unwrap(), [installed]);
+    }
+
+    #[test]
+    fn backend_engram_upgrade_advises_a_conditional_restart_in_the_selected_language() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let words = Words::of(|key| catalog.text("es", key).to_string());
+        let update = backend_engram_upgrade(Ok("3.8.4".into()), &words).unwrap();
+        assert_eq!(update.version, "3.8.4");
+        assert_eq!(
+            update.restart_warning.as_deref(),
+            Some(
+                "Engram 3.8.4 está instalado. No se pudo comprobar la versión del servidor. Si hay un servidor en ejecución con una versión anterior, reinícialo manualmente."
+            )
+        );
+    }
+
+    #[test]
+    fn backend_engram_upgrade_preserves_the_installer_error() {
+        assert_eq!(
+            backend_engram_upgrade(Err("copy failed".into()), &Words::english()),
+            Err("copy failed".into())
+        );
     }
 
     #[test]

@@ -230,6 +230,31 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
+    /// A user's Engram hidden by a GPUI installation. The toolchain can also
+    /// be on the inherited PATH, so searching the base PATH alone isn't enough.
+    pub fn user_engram(&self) -> Option<PathBuf> {
+        let exe = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        let bin = self
+            .extra_path
+            .iter()
+            .find(|dir| dir.ends_with("toolchain/bin") && dir.join(exe).is_file())?;
+        let managed = dunce::canonicalize(bin.join(exe)).ok()?;
+        find_on_path_in(base_path, |path| {
+            if path.is_empty() {
+                return None;
+            }
+            // Compare the binaries, not PATH spellings: a directory or the
+            // executable itself can be a link back to the toolchain.
+            which::which_in_all("engram", Some(path), std::env::temp_dir())
+                .ok()?
+                .find(|candidate| dunce::canonicalize(candidate).is_ok_and(|real| real != managed))
+        })
+    }
+
     /// The ones set in this process.
     pub fn current() -> Self {
         Self {
@@ -258,13 +283,22 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
             )
         })?,
     };
-    Ok(launch_spec(
+    let mut spec = launch_spec(
         launcher,
         cwd,
         path(),
         options.system_prompt.as_deref(),
         &options.extensions,
-    ))
+    );
+    // Bundled launchers own their memory policy. For PATH-based agents only,
+    // select Engram without changing the priority of any other tool.
+    if spec.bundled.is_none()
+        && std::env::var_os("ENGRAM_BIN").is_none_or(|value| value.is_empty())
+        && let Some(bin) = options.user_engram()
+    {
+        spec.env.push(("ENGRAM_BIN".into(), bin.into_os_string()));
+    }
+    Ok(spec)
 }
 
 /// The RPC launch of `gentle-shell` in another environment (a WSL distro, a

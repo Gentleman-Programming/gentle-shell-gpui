@@ -438,6 +438,13 @@ pub fn install_engram_release(log: &Log, words: &Words) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn engram_download_staging(toolchain: &Path, words: &Words) -> Result<Staging, String> {
+    fs::create_dir_all(toolchain)
+        .and_then(|()| binary_staging(toolchain))
+        .map(Staging)
+        .map_err(|e| format!("{} {}: {e}", words.error_create, toolchain.display()))
+}
+
 /// The latest Engram release built for `os` and `arch`, downloaded,
 /// verified when the release publishes checksums, and unpacked: its binary
 /// (inside the returned staging folder) and version.
@@ -464,7 +471,7 @@ pub fn download_engram(
         .iter()
         .find(|(n, _)| n.ends_with("checksums.txt"))
         .map(|(_, u)| u.clone());
-    let staging = Staging::new(&toolchain, "engram-download", words)?;
+    let staging = engram_download_staging(&toolchain, words)?;
     let archive = staging.0.join(&name);
     log(format!("{} {name}…", words.download_downloading));
     let digest = download(&url, &archive, log, words)?;
@@ -487,8 +494,7 @@ pub fn download_engram(
     Ok((staging, found, release.version))
 }
 
-/// Unlike the download directory, this may be in a user's bin directory.
-/// Claim a fresh directory on the destination volume; never reuse a sibling.
+/// Claim a fresh directory on the requested volume; never reuse a sibling.
 pub(super) fn binary_staging(dir: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt as _;
@@ -743,7 +749,7 @@ fn binary_id(file: &fs::File) -> io::Result<(u32, u32, u32)> {
 /// Restore by one rename under the upgrade lock, never vacating the installed path.
 fn rollback_binary(
     published: &fs::File,
-    found: &Path,
+    candidate: &Path,
     path: &Path,
     backup: &Path,
 ) -> io::Result<()> {
@@ -759,7 +765,7 @@ fn rollback_binary(
         if binary_id(&current)? != binary_id(published)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        verify_copy(fs::File::open(found)?, current)?;
+        verify_copy(fs::File::open(candidate)?, current)?;
     }
     fs::rename(backup, path)
 }
@@ -778,7 +784,10 @@ pub(super) fn upgrade_binary(
     let name = if cfg!(windows) { "next.exe" } else { "next" };
     let next = scratch.0.join(name);
     let backup = scratch.0.join("previous");
+    let candidate = scratch.0.join("candidate");
     fs::copy(found, &next).map_err(failure)?;
+    // Rollback must compare against the staged bytes even if the download disappears.
+    backup_binary(&next, &candidate).map_err(failure)?;
     if !valid(&next) {
         return Err(error);
     }
@@ -814,7 +823,7 @@ pub(super) fn upgrade_binary(
     if valid(target) {
         return Ok(());
     }
-    if let Err(e) = rollback_binary(&published, found, target, &backup) {
+    if let Err(e) = rollback_binary(&published, &candidate, target, &backup) {
         std::mem::forget(scratch);
         return Err(format!("{error} ({}: {e})", backup.display()));
     }
@@ -1388,6 +1397,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gs-place-{tag}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Staging(dir)
+    }
+
+    #[test]
+    fn overlapping_engram_downloads_keep_their_files_private() {
+        let dir = binary_test_dir("overlap");
+        let words = Words::english();
+        let first = engram_download_staging(&dir.0, &words).unwrap();
+        let first_file = first.0.join("engram.exe");
+        fs::write(&first_file, b"first").unwrap();
+
+        let second = engram_download_staging(&dir.0, &words).unwrap();
+        let second_file = second.0.join("engram.exe");
+        fs::write(&second_file, b"second").unwrap();
+        assert_eq!(fs::read(&first_file).unwrap(), b"first");
+        drop(first);
+        assert!(!first_file.exists());
+        assert_eq!(fs::read(&second_file).unwrap(), b"second");
+    }
+
+    #[test]
+    fn rollback_restores_the_original_when_the_engram_download_disappears() {
+        let dir = binary_test_dir("lost-download");
+        let words = Words::english();
+        let target = dir.0.join("engram.exe");
+        let mut download = Some(engram_download_staging(&dir.0, &words).unwrap());
+        let found = download.as_ref().unwrap().0.join("engram.exe");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+
+        let result = upgrade_binary(&found, &target, &words, |path| {
+            if path != target {
+                return true;
+            }
+            assert_eq!(fs::read(path).unwrap(), b"new");
+            drop(download.take());
+            false
+        });
+        assert!(!found.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(
+            result.unwrap_err(),
+            format!(
+                "{} Engram: {}",
+                words.install_cant_replace,
+                target.display()
+            )
+        );
     }
 
     #[test]
