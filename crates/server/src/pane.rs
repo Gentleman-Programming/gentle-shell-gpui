@@ -28,8 +28,8 @@ const NOT_RUNNING: &str = "gentle-shell-server is not running on this machine";
 /// What the server tells every agent it starts about `gentle-pane`
 /// (appended to its system prompt), wherever the app showing it runs.
 pub const GUIDANCE: &str = "\
-- Panes beside the conversation (`gentle-pane`): you can open, read, type into and close the panes \
-of the tab that shows this conversation, on your own machine, without moving the user's focus. \
+- Panes beside the conversation (`gentle-pane`): you can open panes in the tab that shows this \
+conversation and read, type into and close the ones you open, without moving the user's focus. \
 When the user asks you to open a terminal, a shell or another agent, or to run something (a dev \
 server, tests) beside or below this conversation, run `gentle-pane split --terminal` (or `--agent`) \
 yourself; the user doesn't have to name the command. Add `--right` or `--down` only when the user \
