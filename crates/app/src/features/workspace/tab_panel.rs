@@ -1637,6 +1637,7 @@ pub(super) mod tests {
                     path: None,
                     session_file: None,
                     conversation: 0,
+                    opened_by: None,
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,

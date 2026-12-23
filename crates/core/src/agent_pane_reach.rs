@@ -1,36 +1,31 @@
 //! Which panes of its tab an agent's `gentle-pane read`/`wait`/`run`/
-//! `keys`/`close` reach (issue #874): every terminal and agent pane on the
-//! agent's own machine; one of another machine only while the person turned
+//! `keys`/`close` reach (issue #874): the ones its own session opened with
+//! `gentle-pane split`; every other terminal and agent pane of its tab (the
+//! person's, other agents', other machines') only while the person turned
 //! on the switch in Configuration › Remote access, saved in the app's
 //! `settings.json` ([`SETTINGS_KEY`]). Off unless saved on.
 
 use serde_json::Value;
 
-/// Key of the app's `settings.json`.
-pub const SETTINGS_KEY: &str = "agentPanesOtherMachines";
+/// Key of the app's `settings.json`. Not the earlier
+/// `agentPanesOtherMachines`: turning that on allowed less, and grants
+/// nothing here.
+pub const SETTINGS_KEY: &str = "agentPanesNotTheirs";
 
 /// The saved switch; anything but `true` keeps it off.
 pub fn from_json(value: &Value) -> bool {
     *value == Value::Bool(true)
 }
 
-/// Whether an agent of the machine whose key is `agent` may work pane `id`,
-/// of the machine whose key is `pane` and whose name is `pane_name`, with
-/// other machines' panes `allowed` or not; when not, the error the agent
+/// Whether an agent may work pane `id`: one its session `opened`, or any
+/// while panes it didn't open are `allowed`; when not, the error the agent
 /// reads, naming `switch`: where the person turns it on.
-pub fn reach(
-    id: &str,
-    agent: &str,
-    pane: &str,
-    pane_name: &str,
-    allowed: bool,
-    switch: &str,
-) -> Result<(), String> {
-    if agent == pane || allowed {
+pub fn reach(id: &str, opened: bool, allowed: bool, switch: &str) -> Result<(), String> {
+    if opened || allowed {
         return Ok(());
     }
     Err(format!(
-        "{id} is on another machine ({pane_name}): turn on {switch} to let agents reach it"
+        "{id} wasn't opened by this agent: the person can allow it in {switch}"
     ))
 }
 
@@ -38,24 +33,26 @@ pub fn reach(
 mod tests {
     use super::*;
 
-    const SWITCH: &str = "Configuration → Remote access → Agents reach other machines' panes";
+    const SWITCH: &str = "Configuration → Remote access → Agents use panes they didn't open";
 
     #[test]
-    fn an_agent_reaches_its_own_machines_panes_and_others_only_when_allowed() {
+    fn an_agent_reaches_the_panes_it_opened_with_the_switch_off() {
+        assert_eq!(reach("p3", true, false, SWITCH), Ok(()));
+    }
+
+    #[test]
+    fn a_pane_the_agent_did_not_open_is_refused_naming_the_switch() {
         assert_eq!(
-            reach("p3", "studio", "studio", "studio", false, SWITCH),
-            Ok(())
-        );
-        assert_eq!(
-            reach("p4", "studio", "local", "this computer", false, SWITCH),
+            reach("p4", false, false, SWITCH),
             Err(format!(
-                "p4 is on another machine (this computer): turn on {SWITCH} to let agents reach it"
+                "p4 wasn't opened by this agent: the person can allow it in {SWITCH}"
             ))
         );
-        assert_eq!(
-            reach("p4", "studio", "local", "this computer", true, SWITCH),
-            Ok(())
-        );
+    }
+
+    #[test]
+    fn with_the_switch_on_an_agent_reaches_panes_it_did_not_open() {
+        assert_eq!(reach("p4", false, true, SWITCH), Ok(()));
     }
 
     #[test]

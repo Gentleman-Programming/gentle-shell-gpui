@@ -511,12 +511,12 @@ impl SettingsView {
         .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
     }
 
-    /// Whether an agent's `gentle-pane` reaches the panes of its tab on
-    /// another machine than its own: off or on.
+    /// Whether an agent's `gentle-pane` reaches the panes of its tab it
+    /// didn't open (the person's, other agents', any machine's): off or on.
     pub(super) fn agent_panes_section(&self, cx: &mut Context<Self>) -> Div {
-        let allowed = agent_panes::other_machines_allowed(cx);
+        let allowed = agent_panes::not_theirs_allowed(cx);
         let switch = cx.listener(|_, index: &usize, _, cx| {
-            agent_panes::allow_other_machines(*index == 1, cx);
+            agent_panes::allow_not_theirs(*index == 1, cx);
             cx.notify();
         });
         section_described(

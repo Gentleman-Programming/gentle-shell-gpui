@@ -2622,6 +2622,7 @@ exec /bin/cat >/dev/null
                             path: None,
                             session_file: None,
                             conversation: 0,
+                            opened_by: None,
                             title: "Terminal".into(),
                             running: false,
                             needs_you: false,
