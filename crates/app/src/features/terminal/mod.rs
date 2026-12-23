@@ -196,6 +196,12 @@ impl Geometry {
     }
 }
 
+/// Whether the program asked to be told about the mouse, in the SGR form the
+/// pane writes.
+fn reports_mouse(mode: Mode) -> bool {
+    mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE)
+}
+
 /// The program and arguments a PTY of this computer runs when no backend
 /// runs its shell: [`login_shell`], or a test's shell.
 type LocalShell = fn() -> (String, Vec<String>);
@@ -266,6 +272,9 @@ pub struct TerminalView {
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
+    /// The cell last told to the program while it has the left button: the
+    /// press went to it, so the drag and the release do too.
+    reported: Option<(usize, usize)>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -713,6 +722,7 @@ impl TerminalView {
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
+            reported: None,
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1462,6 +1472,15 @@ impl TerminalView {
         (Pos::new(Line(row as i32 - offset), Column(col)), side)
     }
 
+    /// Tells the program about the left button at `cell`, in SGR form.
+    fn report_left(&self, motion: bool, end: char, cell: (usize, usize), modifiers: Modifiers) {
+        let button = if motion { 32 } else { 0 }
+            + if modifiers.alt { 8 } else { 0 }
+            + if modifiers.control { 16 } else { 0 };
+        let (row, col) = cell;
+        self.write(format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes());
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1469,6 +1488,16 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        // A program that asked for the mouse gets the click; with Shift the
+        // pane keeps it, to select text.
+        if !event.modifiers.shift && reports_mouse(self.term.lock().mode()) {
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            self.term.lock().selection = None;
+            self.report_left(false, 'M', (row, col), event.modifiers);
+            self.reported = Some((row, col));
+            cx.notify();
+            return;
+        }
         let (point, side) = self.grid_point(event.position);
         let mut term = self.term.lock();
         match term.selection.as_mut() {
@@ -1497,6 +1526,19 @@ impl TerminalView {
                 cx.notify();
             }
         }
+        if let Some(last) = self.reported {
+            let mode = self.term.lock().mode();
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            if last != (row, col)
+                && event.pressed_button == Some(MouseButton::Left)
+                && reports_mouse(mode)
+                && mode.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
+            {
+                self.report_left(true, 'M', (row, col), event.modifiers);
+                self.reported = Some((row, col));
+            }
+            return;
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -1507,7 +1549,16 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.reported.take().is_some() {
+            // A program that let go of the mouse meanwhile gets no release:
+            // the shell would read it as typed text.
+            if reports_mouse(self.term.lock().mode()) {
+                let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+                self.report_left(false, 'm', (row, col), event.modifiers);
+            }
+            return;
+        }
         self.selecting = false;
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1543,7 +1594,7 @@ impl TerminalView {
         }
         self.scroll_accum -= lines as f32 * line_height;
         let mode = self.term.lock().mode();
-        if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
+        if reports_mouse(mode) {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
             let button = if lines > 0 { 64 } else { 65 };
             let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
@@ -3756,6 +3807,79 @@ mod tests {
             }
         }
         typed
+    }
+
+    /// A click and a drag on a pane whose program was sent `modes`: what the
+    /// program is told, and whether the pane selected text instead.
+    fn click_and_drag(
+        cx: &mut gpui::TestAppContext,
+        modes: &[u8],
+        modifiers: gpui_kit::Modifiers,
+    ) -> (String, bool) {
+        let (host, cx, rx) = captured_pane(cx, None, Vec::new());
+        cx.run_until_parked();
+        let view = host.read_with(cx, |host, _| host.terminal.clone());
+        let at = |cx: &VisualTestContext, col: f32, row: f32| {
+            view.read_with(cx, |view, _| {
+                let geometry = view.geometry.borrow();
+                point(
+                    geometry.origin.x + geometry.cell.width * (col + 0.25),
+                    geometry.origin.y + geometry.cell.height * (row + 0.5),
+                )
+            })
+        };
+        view.read_with(cx, |view, _| {
+            Processor::default().advance(&mut *view.term.lock(), modes);
+        });
+        let (from, to) = (at(cx, 2., 1.), at(cx, 5., 1.));
+        typed_bytes(&rx);
+        let left = gpui_kit::MouseButton::Left;
+        cx.simulate_mouse_down(from, left, modifiers);
+        cx.simulate_mouse_move(to, Some(left), modifiers);
+        cx.simulate_mouse_up(to, left, modifiers);
+        cx.run_until_parked();
+        let selected = view.read_with(cx, |view, _| view.term.lock().selection.is_some());
+        (
+            String::from_utf8_lossy(&typed_bytes(&rx)).into_owned(),
+            selected,
+        )
+    }
+
+    /// A program that asked for the mouse is told of the press, the drag and
+    /// the release, and the pane selects nothing.
+    #[gpui::test]
+    fn a_program_that_asked_for_the_mouse_gets_the_clicks(cx: &mut gpui::TestAppContext) {
+        assert_eq!(
+            click_and_drag(cx, b"\x1b[?1002h\x1b[?1006h", gpui_kit::Modifiers::none()),
+            ("\x1b[<0;3;2M\x1b[<32;6;2M\x1b[<0;6;2m".to_string(), false)
+        );
+    }
+
+    /// One that asked for clicks only is not told of the drag.
+    #[gpui::test]
+    fn a_program_that_asked_for_clicks_only_gets_no_drag(cx: &mut gpui::TestAppContext) {
+        assert_eq!(
+            click_and_drag(cx, b"\x1b[?1000h\x1b[?1006h", gpui_kit::Modifiers::none()),
+            ("\x1b[<0;3;2M\x1b[<0;6;2m".to_string(), false)
+        );
+    }
+
+    /// Shift keeps the mouse for the pane: it selects text, as it does when
+    /// the program never asked for the mouse.
+    #[gpui::test]
+    fn shift_selects_text_over_a_program_with_the_mouse(cx: &mut gpui::TestAppContext) {
+        assert_eq!(
+            click_and_drag(cx, b"\x1b[?1002h\x1b[?1006h", gpui_kit::Modifiers::shift()),
+            (String::new(), true)
+        );
+    }
+
+    #[gpui::test]
+    fn a_drag_selects_text_when_no_program_asked_for_the_mouse(cx: &mut gpui::TestAppContext) {
+        assert_eq!(
+            click_and_drag(cx, b"", gpui_kit::Modifiers::none()),
+            (String::new(), true)
+        );
     }
 
     /// A row dragged from the Files panel onto a local pane types its path
