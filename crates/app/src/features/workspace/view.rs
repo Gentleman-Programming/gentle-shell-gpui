@@ -3568,7 +3568,13 @@ exec /bin/cat >/dev/null
             assert!(ws.read(cx).focus.is_focused(window));
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("cmd-t");
+        // ⌘T on macOS, Ctrl+T elsewhere, as the New tab default is.
+        let new_tab = if cfg!(target_os = "macos") {
+            "cmd-t"
+        } else {
+            "ctrl-t"
+        };
+        cx.simulate_keystrokes(new_tab);
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(ws.read(cx).spaces[0].tabs.len(), 2));
     }

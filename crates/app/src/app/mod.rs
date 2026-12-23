@@ -1756,8 +1756,6 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
         use gpui_kit::Action as _;
 
-        #[cfg(target_os = "macos")]
-        use crate::features::workspace::NewTerminalTab;
         use crate::features::workspace::{
             ClosePane, FocusNextPane, FocusPrevPane, NewTab, OpenExplorer, OpenPalette, Quit,
             ToggleSidebar,
@@ -1807,11 +1805,11 @@ mod tests {
             assert_eq!(resolve(cx, keys, &in_terminal), [action], "{keys}");
             assert_eq!(resolve(cx, keys, &elsewhere), [action], "{keys}");
         }
-        // Chords with shift are covered like every other context-less
-        // binding: inside a terminal they reach the shell.
+        // A Shift chord no shell or TUI relies on stays the app's inside a
+        // terminal under App first, the default: new terminal tab.
         assert_eq!(
             resolve(cx, "ctrl-shift-t", &in_terminal),
-            Vec::<String>::new()
+            ["gentle::NewTerminalTab"]
         );
         // Ctrl+1…9 are tab chords everywhere, and terminal control codes off
         // macOS, so a focused terminal receives them; Ctrl+2…8 are control
