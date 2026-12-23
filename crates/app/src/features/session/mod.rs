@@ -871,7 +871,7 @@ impl SessionView {
                     // the label it still lists.
                     None if self.label_unsent => self.folder_name(cx),
                     None => crate::features::remote::listed_title(at, cx)
-                        .unwrap_or_else(|| at.title.clone()),
+                        .unwrap_or_else(|| self.folder_name(cx)),
                 },
                 gentle_core::workspaces::AgentNames::Conversation => at.title.clone(),
             };
@@ -932,11 +932,12 @@ impl SessionView {
         self.sync_chrome(cx);
     }
 
-    /// The name of the folder the tab's agent runs in, on its machine.
+    /// The name of the folder the tab's agent runs in, on its machine; for
+    /// one that machine never listed, just what the tab is.
     fn folder_name(&self, cx: &App) -> String {
         match &self.remote {
             Some(at) => crate::features::remote::listed_folder_name(at, cx)
-                .unwrap_or_else(|| at.title.clone()),
+                .unwrap_or_else(|| language::text(cx, "workspace.pane_kind.agent").to_string()),
             None => gentle_core::workspaces::folder_name(&self.cwd),
         }
     }

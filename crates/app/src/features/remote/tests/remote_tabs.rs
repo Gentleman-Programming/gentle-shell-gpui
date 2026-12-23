@@ -775,3 +775,35 @@ fn taking_a_tabs_label_away_does_not_rename_its_conversation(cx: &mut TestAppCon
         ["reviewer", "debugger", "issue-871"]
     );
 }
+
+/// Named after its folder, a remote tab whose machine doesn't list its
+/// session never says its conversation's title: it says the folder that
+/// machine last listed it in, or, never listed, just that it is an agent.
+#[gpui_kit::test]
+fn named_after_its_folder_an_unlisted_remote_tab_does_not_say_its_conversation(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::workspaces::AgentNames;
+
+    let scratch = Scratch::new("tabs-unlisted");
+    let (machine, _other, server, cx) = paired(&scratch, vec![session("s2", "second")], cx);
+    name_agents(AgentNames::Folder, cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    let title = |cx: &mut VisualTestContext| tab.read_with(cx, |tab, cx| tab.title(cx));
+    assert_eq!(title(cx), "Agent · studio");
+
+    let info = SessionInfo {
+        cwd: Some("/work/issue-871".into()),
+        ..session(SESSION, "Fix the build")
+    };
+    server.send(wire::sessions(&[info]));
+    until(cx, "the session listed", |cx| listed(cx)[0].0 == SESSION);
+    assert_eq!(title(cx), "issue-871 · studio");
+
+    server.send(wire::sessions(&[session("s2", "second")]));
+    until(cx, "the session gone", |cx| listed(cx)[0].0 == "s2");
+    assert_eq!(title(cx), "issue-871 · studio");
+
+    name_agents(AgentNames::Conversation, cx);
+    assert_eq!(title(cx), "agent · studio");
+}

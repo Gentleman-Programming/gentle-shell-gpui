@@ -106,6 +106,9 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
+    /// The folder each session ran in as last listed, kept once it is no
+    /// longer listed: a tab still following it is named after it.
+    folders: HashMap<String, String>,
     /// Sessions hidden during the close-with-undo window. They never appear
     /// in the visible list.
     closed: Vec<Closed>,
@@ -760,8 +763,11 @@ impl Machine {
     /// The name of the folder its session `info` runs in, read as its
     /// server's system reads paths.
     fn folder_name(&self, info: &SessionInfo) -> Option<String> {
-        let cwd = info.cwd.as_deref()?;
-        Some(remote_machines::folder_name(cwd, self.os.as_deref()))
+        Some(self.name_of_folder(info.cwd.as_deref()?))
+    }
+
+    fn name_of_folder(&self, cwd: &str) -> String {
+        remote_machines::folder_name(cwd, self.os.as_deref())
     }
 
     /// Whether its folders compare without case: its own file system, as
@@ -838,6 +844,7 @@ impl Machine {
             saved,
             state,
             sessions: Vec::new(),
+            folders: HashMap::new(),
             closed: Vec::new(),
             close_undo: false,
             labels: false,
@@ -877,6 +884,11 @@ impl Machine {
 
     /// Take `sessions` as its list: the closed ones apart, never shown.
     fn list(&mut self, sessions: Vec<SessionInfo>) {
+        self.folders.extend(
+            sessions
+                .iter()
+                .filter_map(|info| Some((info.id.clone(), info.cwd.clone()?))),
+        );
         let (closed, shown) = sessions
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
@@ -3099,6 +3111,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         saved,
         state,
         sessions: Vec::new(),
+        folders: HashMap::new(),
         closed: Vec::new(),
         close_undo: false,
         labels: false,
@@ -3348,10 +3361,16 @@ pub fn server_label(fingerprint: &str, session: &str, cx: &App) -> ServerLabel {
     }
 }
 
-/// The name of the folder `at` runs in, as its machine last listed it.
+/// The name of the folder `at` runs in, as its machine last listed it, even
+/// when it lists it no more.
 pub fn listed_folder_name(at: &SessionRef, cx: &App) -> Option<String> {
-    let (machine, info) = listed(at, cx)?;
-    machine.folder_name(info)
+    let machine = cx
+        .try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == at.machine)?;
+    Some(machine.name_of_folder(machine.folders.get(&at.session)?))
 }
 
 /// Whether this machine's server, as it last listed its sessions, still
