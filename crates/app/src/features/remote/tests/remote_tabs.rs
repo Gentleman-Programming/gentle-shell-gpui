@@ -723,3 +723,55 @@ fn a_remote_tab_follows_the_label_another_client_gives_or_clears(cx: &mut TestAp
         title(cx) == format!("issue-871 · {name}")
     });
 }
+
+fn name_agents(names: gentle_core::workspaces::AgentNames, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| cx.set_global(crate::features::workspace::agent_names::Choice(names)));
+}
+
+/// Named after its folder, taking a tab's label away (naming it as its
+/// folder) leaves its conversation's name alone; a name of its own, or any
+/// name while named after its conversation, still names the conversation.
+#[gpui_kit::test]
+fn taking_a_tabs_label_away_does_not_rename_its_conversation(cx: &mut TestAppContext) {
+    use gentle_core::workspaces::AgentNames;
+
+    let scratch = Scratch::new("tabs-clear-label");
+    let info = SessionInfo {
+        cwd: Some("/work/issue-871".into()),
+        ..session(SESSION, "Fix the build")
+    };
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![info], cx);
+    name_agents(AgentNames::Folder, cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
+
+    // The names the conversation was given, once `last` arrived.
+    let mut given = |last: &str, cx: &mut VisualTestContext| {
+        let mut names = Vec::new();
+        until(cx, last, |cx| {
+            names = server
+                .seen("request", cx)
+                .into_iter()
+                .filter(|sent| sent["command"]["type"] == "set_session_name")
+                .map(|sent| sent["command"]["name"].as_str().unwrap().to_string())
+                .collect();
+            names.last().is_some_and(|name| name == last)
+        });
+        names
+    };
+    let name = |name: &str, cx: &mut VisualTestContext| {
+        tab.update(cx, |tab, cx| tab.name_by_person(name.into(), cx))
+    };
+    name("reviewer", cx);
+    name("issue-871", cx);
+    assert!(tab.read_with(cx, |tab, _| tab.label().is_none()));
+    name("debugger", cx);
+    assert_eq!(given("debugger", cx), ["reviewer", "debugger"]);
+
+    name_agents(AgentNames::Conversation, cx);
+    name("issue-871", cx);
+    assert_eq!(
+        given("issue-871", cx),
+        ["reviewer", "debugger", "issue-871"]
+    );
+}

@@ -912,7 +912,8 @@ impl SessionView {
 
     /// A person names the tab (renaming it, `/name`): its label (none when
     /// the name is its folder's own, so it says its folder again), and its
-    /// session's name as [`Self::rename`] gives it.
+    /// session's name as [`Self::rename`] gives it, unless, named after its
+    /// folder, that only took the label away.
     pub fn name_by_person(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -924,7 +925,10 @@ impl SessionView {
             pi_rpc::remote::relay::LABEL_LIMIT,
         );
         self.label_unsent = !self.send_label(cx);
-        self.rename(name, cx);
+        let names = crate::features::workspace::agent_names::choice(cx);
+        if self.label.is_some() || names == gentle_core::workspaces::AgentNames::Conversation {
+            self.rename(name, cx);
+        }
         self.sync_chrome(cx);
     }
 
