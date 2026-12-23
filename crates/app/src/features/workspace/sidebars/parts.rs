@@ -74,14 +74,8 @@ impl Workspace {
             )
     }
 
-    /// Workspace `index`'s tabs that match the search.
-    pub(super) fn visible_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
-        let listing = self.tab_listing(cx);
-        self.visible_tabs_in(index, cx, &listing)
-    }
-
-    /// [`Self::visible_tabs`] over a listing already computed for this
-    /// render ([`Self::tab_listing`]).
+    /// Workspace `index`'s tabs that match the search, over a listing
+    /// already computed for this render ([`Self::tab_listing`]).
     pub(super) fn visible_tabs_in(
         &self,
         index: usize,

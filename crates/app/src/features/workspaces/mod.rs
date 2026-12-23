@@ -548,6 +548,7 @@ pub fn find_root<'a>(
 /// the workspace an agent running in `folder` belongs to, when roots nest
 /// the deepest one. Roots and `folder` are compared canonically, as in
 /// [`find_root`]; `None` when no root contains it.
+#[cfg(test)]
 pub fn workspace_for_cwd<'a>(
     roots: impl Iterator<Item = &'a PathBuf>,
     folder: &std::path::Path,
@@ -556,7 +557,7 @@ pub fn workspace_for_cwd<'a>(
     workspace_for_keyed_roots(&roots, &root_key(folder.to_path_buf()))
 }
 
-/// [`workspace_for_cwd`] over roots already passed through [`root_key`]
+/// `workspace_for_cwd` over roots already passed through [`root_key`]
 /// (and a `folder` that was too): the innermost containing root, without
 /// re-canonicalizing every root per folder. A render that checks many
 /// folders against the same roots keys them once and calls this per folder.

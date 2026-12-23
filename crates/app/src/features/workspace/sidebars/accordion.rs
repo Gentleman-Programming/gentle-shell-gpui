@@ -152,12 +152,13 @@ impl Workspace {
     /// How many tabs workspace `index` lists here, counted once: those
     /// following another machine's session and relay terminals list under
     /// Machines instead.
+    #[cfg(test)]
     pub(super) fn accordion_tab_count(&self, index: usize, cx: &App) -> usize {
         let listing = self.tab_listing(cx);
         self.accordion_tab_count_in(index, cx, &listing)
     }
 
-    /// [`Self::accordion_tab_count`] over a listing already computed for
+    /// `accordion_tab_count` over a listing already computed for
     /// this render ([`Self::tab_listing`]).
     pub(super) fn accordion_tab_count_in(
         &self,
