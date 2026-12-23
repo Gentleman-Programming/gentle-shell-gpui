@@ -351,27 +351,47 @@ pub(super) fn in_drain_order(files: Vec<StoreFile>) -> Vec<StoreFile> {
     )
 }
 
-/// The files of every project folder; a folder that cannot be read, or a
-/// missing list of projects, holds none.
-fn project_files(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root.join(PROJECTS)) else {
-        return Vec::new();
+/// The files of every project folder, and how many of them (the list of
+/// projects included) could not be read; one that is gone holds none.
+fn project_files(root: &Path) -> (Vec<PathBuf>, usize) {
+    let mut failed = 0;
+    let entries = match fs::read_dir(root.join(PROJECTS)) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                failed += 1;
+            }
+            return (Vec::new(), failed);
+        }
     };
     let mut paths = Vec::new();
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            paths.extend(jsonl_files(&entry.path()).unwrap_or_default());
+            paths.extend(listed(&entry.path(), &mut failed));
         }
     }
-    paths
+    (paths, failed)
+}
+
+/// The `*.jsonl` files of a folder a sweep has to look into: one that is
+/// gone holds none, and one that cannot be read counts in `failed`, for
+/// the sweep never checked it.
+fn listed(dir: &Path, failed: &mut usize) -> Vec<PathBuf> {
+    match jsonl_files(dir) {
+        Ok(paths) => paths,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => {
+            *failed += 1;
+            Vec::new()
+        }
+    }
 }
 
 /// The carry files beside the global seed (`history-global.jsonl.carry-*`),
-/// by name.
-fn carry_paths(root: &Path) -> Vec<PathBuf> {
+/// by name; a root that cannot be read counts in `failed`.
+fn carry_paths(root: &Path, failed: &mut usize) -> Vec<PathBuf> {
     let carry_prefix = format!("{}.carry-", init::GLOBAL_SEED);
-    jsonl_files(root)
-        .unwrap_or_default()
+    listed(root, failed)
         .into_iter()
         .filter(|path| {
             path.file_name()
@@ -402,8 +422,17 @@ pub(super) fn global_files(roots: &[&Path]) -> Vec<StoreFile> {
     let mut carries = Vec::new();
     let mut seeds = Vec::new();
     for root in roots {
-        projects.extend(project_files(root).into_iter().map(|path| read_file(&path)));
-        carries.extend(carry_paths(root).into_iter().map(|path| read_file(&path)));
+        projects.extend(
+            project_files(root)
+                .0
+                .into_iter()
+                .map(|path| read_file(&path)),
+        );
+        carries.extend(
+            carry_paths(root, &mut 0)
+                .into_iter()
+                .map(|path| read_file(&path)),
+        );
         let seed = root.join(init::GLOBAL_SEED);
         if seed.is_file() {
             seeds.push(read_file(&seed));
@@ -430,17 +459,19 @@ pub(super) struct Sweep {
 }
 
 /// A folder that cannot
-/// be listed holds nothing, a file that cannot be read or rewritten is
-/// counted, and one that is gone is skipped.
+/// be listed was never checked, so it counts as a failure; a file that
+/// cannot be read or rewritten is counted, and one that is gone is skipped.
 pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep {
     // The files are listed under the lock, so nothing lands between the
     // listing and the rewrites.
     let _guard = lock_writes();
+    let mut failed = 0;
     let files = match scope {
-        Scope::Project => jsonl_files(&project_dir(root, cwd)).unwrap_or_default(),
+        Scope::Project => listed(&project_dir(root, cwd), &mut failed),
         Scope::Global => {
-            let mut files = project_files(root);
-            files.extend(carry_paths(root));
+            let (mut files, unlisted) = project_files(root);
+            failed += unlisted;
+            files.extend(carry_paths(root, &mut failed));
             let seed = root.join(init::GLOBAL_SEED);
             if seed.is_file() {
                 files.push(seed);
@@ -448,7 +479,9 @@ pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep 
             files
         }
     };
-    sweep_unlocked(files, &identity::identity(text))
+    let mut sweep = sweep_unlocked(files, &identity::identity(text));
+    sweep.failed += failed;
+    sweep
 }
 
 #[cfg(test)]
