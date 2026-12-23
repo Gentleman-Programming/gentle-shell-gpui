@@ -9,6 +9,7 @@ pub mod data_dir;
 #[cfg(test)]
 mod design_tokens;
 pub mod diagnostics;
+pub mod find_bar;
 pub mod floating;
 pub mod gentle_state;
 pub mod http;
