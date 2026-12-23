@@ -5366,7 +5366,7 @@ fn capabilities_expose_the_profile_apply_method_and_event() {
 
 /// The `capabilities` methods of Gentle Shell 5.0.0 plus the telemetry and
 /// voice slices of upstream main, as the spec and a live backend list them.
-const MAIN_METHODS: [&str; 39] = [
+const MAIN_METHODS: [&str; 45] = [
     "capabilities",
     "get_snapshot",
     "get_config",
@@ -5406,6 +5406,12 @@ const MAIN_METHODS: [&str; 39] = [
     "reload_credentials",
     "get_telemetry",
     "set_telemetry",
+    "intercom_status",
+    "intercom_pair_start",
+    "intercom_pair_status",
+    "intercom_pair_decide",
+    "intercom_link_start",
+    "intercom_link_decide",
 ];
 const MAIN_EVENTS: [&str; 11] = [
     "config_changed",
@@ -5446,7 +5452,7 @@ const RELEASE_4_8_EVENTS: [&str; 7] = [
     "profile_applied",
     "agents_update",
 ];
-const NEW_METHODS: [DesktopMethod; 25] = [
+const NEW_METHODS: [DesktopMethod; 31] = [
     DesktopMethod::GetJobOutput,
     DesktopMethod::VoiceStatus,
     DesktopMethod::VoiceInstall,
@@ -5472,6 +5478,12 @@ const NEW_METHODS: [DesktopMethod; 25] = [
     DesktopMethod::ReloadCredentials,
     DesktopMethod::GetTelemetry,
     DesktopMethod::SetTelemetry,
+    DesktopMethod::IntercomStatus,
+    DesktopMethod::IntercomPairStart,
+    DesktopMethod::IntercomPairStatus,
+    DesktopMethod::IntercomPairDecide,
+    DesktopMethod::IntercomLinkStart,
+    DesktopMethod::IntercomLinkDecide,
 ];
 
 fn capabilities_of(methods: &[&str], events: &[&str]) -> Capabilities {
@@ -7509,6 +7521,16 @@ fn every_documented_error_code_is_typed() {
         "telemetry_command_failed",
         "telemetry_output_invalid",
         "telemetry_policy_unsupported",
+        "intercom_pairing_busy",
+        "intercom_link_busy",
+        "intercom_pairing_not_found",
+        "intercom_link_not_found",
+        "intercom_not_serving",
+        "intercom_link_unverified",
+        "intercom_link_unreachable",
+        "intercom_link_refused",
+        "intercom_link_invalid",
+        "intercom_unavailable",
         "not_found",
         "internal_error",
     ];

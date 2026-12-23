@@ -229,6 +229,7 @@ impl ForkView {
                             agent.session_file = None;
                             agent.reset_desktop_channel();
                             agent.refresh_state(cx);
+                            cx.notify();
                             agent.in_window(cx, move |agent, window, cx| {
                                 if agent.conversation() == conversation + 1
                                     && agent.composer.read(cx).value().is_empty()

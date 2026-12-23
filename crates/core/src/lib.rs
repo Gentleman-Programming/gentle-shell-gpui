@@ -43,6 +43,7 @@ pub mod hydration;
 pub mod ides;
 pub mod image_viewer;
 pub mod input_style;
+pub mod intercom;
 pub mod interface_size;
 pub mod keymap;
 pub mod list_nav;
