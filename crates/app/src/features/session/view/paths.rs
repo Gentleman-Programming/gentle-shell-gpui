@@ -353,11 +353,44 @@ pub(super) fn system_open_modifier(modifiers: Modifiers) -> bool {
     }
 }
 
+/// Re-ask the disk about a place the probe vetted earlier, with the
+/// probe's own rules: still the same kind of object, not executable,
+/// and both its name and its canonical target allowed for the system.
+/// A probe answer can stand for up to [`RECHECK`] (and a clicked link's
+/// probe finishes before the click lands), so the click rechecks rather
+/// than trusting the cached verdict.
+///
+/// This narrows the probe-to-open window; it does not close it.
+/// Residual risk, API-limited: gpui 0.3.0's only system opener is
+/// `Platform::open_with_system(&self, path: &Path)` (and `App`'s),
+/// and the platform openers act on the pathname — there is no
+/// handle/fd-based variant to bind the checked object to, and the
+/// OS default-app openers take a pathname, not a handle. A writer
+/// with access to the folder can still swap the file between this
+/// recheck and the opener's own pathname lookup. Exploiting that
+/// needs that write access plus the timing; the viewer path does
+/// not share it, since it reads from the one handle it vetted.
+fn system_open_still_safe(found: &Found) -> bool {
+    let Ok(meta) = std::fs::metadata(&found.path) else {
+        return false;
+    };
+    let dir = meta.is_dir();
+    // A FIFO or other special file is neither a vetted file nor folder.
+    if dir != found.dir || (!dir && !meta.is_file()) {
+        return false;
+    }
+    !executable(&meta)
+        && safe_to_open(&found.path, dir)
+        && std::fs::canonicalize(&found.path).is_ok_and(|target| safe_to_open(&target, dir))
+}
+
 /// A click on a path: a file opens in the file viewer (at its line) or,
 /// `with_system` (⌘-click on macOS, Ctrl-click elsewhere), in its default
 /// app; a folder in the file manager. A path its default app might run
 /// ([`Found::system_open`]) never goes to the system: a file opens in the
-/// viewer, a folder (maybe an app bundle) is revealed.
+/// viewer, a folder (maybe an app bundle) is revealed. The system arms
+/// recheck at click time ([`system_open_still_safe`]); a place that no
+/// longer passes falls back to those same safe routings.
 pub(super) fn open_path(
     found: &Found,
     with_system: bool,
@@ -365,9 +398,11 @@ pub(super) fn open_path(
     cx: &mut App,
 ) {
     match (found.dir, found.system_open) {
-        (true, true) => cx.open_with_system(&found.path),
-        (true, false) => cx.reveal_path(&found.path),
-        (false, true) if with_system => cx.open_with_system(&found.path),
+        (true, true) if system_open_still_safe(found) => cx.open_with_system(&found.path),
+        (true, _) => cx.reveal_path(&found.path),
+        (false, true) if with_system && system_open_still_safe(found) => {
+            cx.open_with_system(&found.path)
+        }
         (false, _) => {
             let open = SessionEvent::OpenFile {
                 path: found.path.clone(),
@@ -406,11 +441,14 @@ pub(super) fn menu_for(
         ),
     };
     let menu = if !found.dir && found.system_open {
-        let path = found.path.clone();
+        // Through `open_path`, so the menu's system open gets the same
+        // click-time recheck as a ⌘/Ctrl-click, instead of trusting the
+        // `Found` the menu was rendered from.
+        let (found, view) = (found.clone(), view.clone());
         menu.item(
             PopupMenuItem::new(language::text(cx, "session.paths.open_default"))
                 .icon(Icon::new(IconName::ArrowUpRight))
-                .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                .on_click(move |_, _, cx| open_path(&found, true, &view, cx)),
         )
     } else {
         menu
@@ -566,6 +604,43 @@ mod tests {
             // A link named like a document opens what it points to.
             std::os::unix::fs::symlink(dir.join("setup.py"), dir.join("link.md")).unwrap();
             assert!(!opens("link.md"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A place vetted by the probe can stop being safe before the click
+    /// lands on it (the probe's answer stands for up to `RECHECK`, and a
+    /// writer in the folder can swap the file meanwhile): the click-time
+    /// recheck refuses what the probe would refuse now.
+    #[test]
+    fn system_open_recheck_catches_a_place_swapped_after_the_probe() {
+        let dir = std::env::temp_dir().join(format!("system-recheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "").unwrap();
+        let span = gentle_core::markdown::paths::SpanPath {
+            path: dir.join("notes.md"),
+            line: None,
+        };
+        let found = super::probe_path(span).expect("exists");
+        assert!(found.system_open);
+        assert!(super::system_open_still_safe(&found));
+        // Swapped for a folder after the probe: no longer the vetted file.
+        std::fs::remove_file(&found.path).unwrap();
+        std::fs::create_dir(&found.path).unwrap();
+        assert!(!super::system_open_still_safe(&found));
+        // Gone entirely: nothing safe to hand over.
+        std::fs::remove_dir(&found.path).unwrap();
+        assert!(!super::system_open_still_safe(&found));
+        // Restored: safe again.
+        std::fs::write(&found.path, "").unwrap();
+        assert!(super::system_open_still_safe(&found));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Gaining an execute bit after the probe also fails the recheck.
+            std::fs::set_permissions(&found.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!super::system_open_still_safe(&found));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
