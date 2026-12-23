@@ -125,14 +125,22 @@ fn address(url: &str) -> String {
 /// How long a page waits for its caller's folder to be resolved.
 const FOLDER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The ids of the `spaces` holding `folder`, every path read with `path`.
-fn owners(folder: &Path, spaces: &[(u64, PathBuf)], path: impl Fn(&Path) -> PathBuf) -> Vec<u64> {
+/// Folder lookups running at once. A stuck one can't be stopped, so past
+/// these the folders are matched as written.
+const FOLDER_LOOKUPS: usize = 4;
+
+/// The `spaces` holding `folder`, every path read with `path`.
+fn owners(
+    folder: &Path,
+    spaces: &[(u64, PathBuf)],
+    path: impl Fn(&Path) -> PathBuf,
+) -> Vec<(u64, PathBuf)> {
     let text = |at: &Path| path(at).to_string_lossy().into_owned();
     let roots: Vec<String> = spaces.iter().map(|(_, root)| text(root)).collect();
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     page_owner::owners(&text(folder), &roots)
         .into_iter()
-        .map(|index| spaces[index].0)
+        .map(|index| spaces[index].clone())
         .collect()
 }
 
@@ -144,7 +152,8 @@ impl Workspace {
             .map(|(space, _)| self.spaces[space].id)
     }
 
-    /// Run `then` with the workspaces a command run in `from` belongs to.
+    /// Run `then` with the workspaces a command run in `from` belongs to,
+    /// and the folder each had when it was asked.
     /// Following links reads the disk, so that happens off the window's
     /// thread, and a folder that doesn't answer (a lost network drive) only
     /// delays the page by [`FOLDER_WAIT`]: the paths are then taken as
@@ -154,7 +163,7 @@ impl Workspace {
         from: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Vec<u64>, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, Vec<(u64, PathBuf)>, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let Some(from) = from else {
             return then(self, Vec::new(), window, cx);
@@ -165,8 +174,13 @@ impl Workspace {
             .map(|space| (space.id, space.root.clone()))
             .collect();
         let written = owners(&from, &spaces, Path::to_path_buf);
+        let lookup = self.folder_lookups.clone();
+        if std::sync::Arc::strong_count(&lookup) > FOLDER_LOOKUPS + 1 {
+            return then(self, written, window, cx);
+        }
         // A command reports where a link leads, a workspace may be the link.
         let resolved = cx.background_executor().spawn(async move {
+            let _running = lookup;
             owners(&from, &spaces, |path| {
                 dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
             })
@@ -225,13 +239,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_owners(from, window, cx, move |this, owners, window, cx| {
-            let outside = external::agent_pages(cx).outside();
-            this.open_agent_page(url.clone(), None, false, window, cx);
-            if !outside && let Some((id, _)) = this.stage_for(&url, cx) {
-                this.claim_stage(id, owners, window, cx);
-            }
-        });
+        let outside = external::agent_pages(cx).outside();
+        self.open_agent_page(url.clone(), None, false, window, cx);
+        if !outside && let Some((id, _)) = self.stage_for(&url, cx) {
+            self.with_owners(from, window, cx, move |this, owners, window, cx| {
+                this.claim_stage(id, owners.into_iter().map(|(id, _)| id), window, cx);
+            });
+        }
     }
 
     /// Before a page leaves its pane: it stays in that pane's workspace,
@@ -806,9 +820,7 @@ impl Workspace {
                     profile: profile.as_deref().map(Profile::parse),
                     show,
                 };
-                self.with_owners(from, window, cx, move |this, owners, window, cx| {
-                    this.open_driven(page, owners, reply, window, cx)
-                });
+                self.open_driven(page, from, reply, window, cx);
             }
             other => {
                 let tab = other.tab().unwrap_or_default().to_string();
@@ -863,17 +875,18 @@ impl Workspace {
         }
     }
 
-    /// `gentle-browser open`, for the workspaces `owners`.
+    /// `gentle-browser open`, run in the folder `from`. The page is picked
+    /// or created right away, so nothing done meanwhile changes which one it
+    /// is; it is shown once its workspaces are known.
     fn open_driven(
         &mut self,
         page: DrivenPage,
-        owners: Vec<u64>,
+        from: Option<PathBuf>,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use gentle_core::browser::{Profile, error};
-        use serde_json::json;
         let DrivenPage {
             name,
             url,
@@ -888,6 +901,7 @@ impl Workspace {
             (None, Some(url)) => self.stage_for(url, cx),
             _ => None,
         };
+        let mut created = false;
         let (id, panel) = match (found, same) {
             (Some((id, panel)), _) => {
                 panel.update(cx, |panel, cx| {
@@ -922,14 +936,8 @@ impl Workspace {
                     let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
                     return;
                 };
-                // Its Repository profile is its own workspace's folder.
-                let root = self
-                    .spaces
-                    .iter()
-                    .find(|space| owners.contains(&space.id))
-                    .map_or_else(|| self.root(), |space| space.root.clone())
-                    .display()
-                    .to_string();
+                created = true;
+                let root = self.root().display().to_string();
                 let panel = cx.new(|cx| {
                     let mut panel = BrowserPanel::new(url, None, cx);
                     panel.set_name(name.clone(), cx);
@@ -943,7 +951,31 @@ impl Workspace {
                 (id, panel)
             }
         };
-        self.claim_stage(id, owners, window, cx);
+        self.with_owners(from, window, cx, move |this, owners, window, cx| {
+            if !this.stages.iter().any(|stage| stage.id == id) {
+                let _ = reply.send(error("closed", "the page was closed"));
+                return;
+            }
+            // Its Repository profile is its own workspace's folder.
+            if created && let Some((_, root)) = owners.first() {
+                let root = root.display().to_string();
+                panel.update(cx, |panel, _| panel.set_repository(Some(root)));
+            }
+            this.claim_stage(id, owners.into_iter().map(|(id, _)| id), window, cx);
+            this.show_driven(id, panel, show, reply, window, cx);
+        });
+    }
+
+    /// Show the page of a `gentle-browser open` and answer once it loaded.
+    fn show_driven(
+        &mut self,
+        id: u64,
+        panel: Entity<BrowserPanel>,
+        show: bool,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Showing a page in a pane goes to that pane: not from another
         // workspace, where the user is doing something else.
         let away = panel.read(cx).pane().is_some()
@@ -954,22 +986,22 @@ impl Workspace {
         if show && !away {
             self.set_stage_shown(id, true, window, cx);
         }
-        let tab = self.tab_label(id, cx);
         let surface = panel.read(cx).surface().clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut answer = crate::features::browser::automation::opened(surface, cx).await;
-            // Loading takes a while: the user may have changed workspace.
-            let shown = this
-                .update_in(cx, |this, window, cx| {
-                    this.sync_page_scope(window, cx);
-                    this.stages
-                        .iter()
-                        .any(|stage| stage.id == id && stage.in_view())
-                })
-                .unwrap_or(false);
-            if let Some(state) = answer.get_mut("ok") {
-                state["tab"] = json!(tab);
-                state["shown"] = json!(shown);
+            // Loading takes a while: the user may have changed workspace, or
+            // closed a page before this one, which changes its number.
+            let state = this.update_in(cx, |this, window, cx| {
+                this.sync_page_scope(window, cx);
+                let shown = this
+                    .stages
+                    .iter()
+                    .any(|stage| stage.id == id && stage.in_view());
+                (this.tab_label(id, cx), shown)
+            });
+            if let (Some(page), Ok((tab, shown))) = (answer.get_mut("ok"), state) {
+                page["tab"] = serde_json::json!(tab);
+                page["shown"] = serde_json::json!(shown);
             }
             let _ = reply.send(answer);
         })
@@ -2052,6 +2084,7 @@ mod tests {
                     _surge_end: None,
                     stages: Vec::new(),
                     next_stage: 1,
+                    folder_lookups: Default::default(),
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
@@ -4391,6 +4424,78 @@ mod tests {
         });
         switch(&ws, &mut cx, 1);
         assert_eq!(shown(&mut cx), true);
+    }
+
+    /// Finding the caller's workspace takes a moment: what the user does
+    /// meanwhile doesn't change which page the agent asked for, nor whose
+    /// folder it belongs to.
+    #[gpui::test]
+    fn an_open_acts_on_the_page_and_folder_it_was_asked_with(cx: &mut TestAppContext) {
+        if scoped("an_open_acts_on_the_page_and_folder_it_was_asked_with") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(&inside).unwrap();
+        act(&ws, &mut cx, |w, _, _| w.spaces[1].root = inside.clone());
+        let named = serde_json::json!({"op": "open", "url": DEV, "name": "dev"});
+        ask(&ws, &mut cx, None, named.clone());
+        let (answer, answers) = std::sync::mpsc::channel();
+        act(&ws, &mut cx, |w, window, cx| {
+            let moved = serde_json::json!({"op": "open", "url": CANVAS, "name": "dev"});
+            w.browser_request(moved, Some(inside.clone()), answer, window, cx);
+            // The user closes it and another page takes its name.
+            let id = w.stages[0].id;
+            w.remove_stage(id, window, cx);
+            let (reply, _answer) = std::sync::mpsc::channel();
+            w.browser_request(named, None, reply, window, cx);
+        });
+        act(&ws, &mut cx, |w, _, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert_eq!(w.stages[0].panel.read(cx).url(), DEV);
+        });
+        assert!(answers.try_recv().unwrap().get("error").is_some());
+
+        act(&ws, &mut cx, |w, window, cx| {
+            let new = serde_json::json!({"op": "open", "url": CANVAS, "name": "canvas"});
+            let (reply, _answer) = std::sync::mpsc::channel();
+            w.browser_request(new, Some(inside.clone()), reply, window, cx);
+            w.spaces[1].root = std::env::temp_dir().join("elsewhere");
+        });
+        act(&ws, &mut cx, |w, _, cx| {
+            let panel = w.stages[1].panel.read(cx);
+            assert_eq!(panel.repository(), inside.to_str());
+        });
+    }
+
+    /// Lookups stuck on a dead drive don't pile up: past a few, folders are
+    /// matched as written.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn folders_are_matched_as_written_while_lookups_are_stuck(cx: &mut TestAppContext) {
+        if scoped("folders_are_matched_as_written_while_lookups_are_stuck") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let scratch = crate::TestDir::new();
+        let base = scratch.0.canonicalize().unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stuck = act(&ws, &mut cx, |w, _, _| {
+            w.spaces[0].root = base.clone();
+            w.spaces[1].root = link;
+            vec![w.folder_lookups.clone(); super::FOLDER_LOOKUPS]
+        });
+        let open = |url: &str| serde_json::json!({"op": "open", "url": url});
+        // As written the folder is in the first workspace, not in the link.
+        ask(&ws, &mut cx, Some(real.clone()), open(DEV));
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
+        drop(stuck);
+        ask(&ws, &mut cx, Some(real), open(CANVAS));
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
+        switch(&ws, &mut cx, 1);
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
     }
 
     /// An agent reopening a page in another workspace's pane doesn't take the

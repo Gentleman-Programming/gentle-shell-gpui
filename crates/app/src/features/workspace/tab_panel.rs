@@ -1470,6 +1470,7 @@ pub(super) mod tests {
                         _surge_end: None,
                         stages: Vec::new(),
                         next_stage: 1,
+                        folder_lookups: Default::default(),
                         opened_outside: Default::default(),
                         canvas_outside: Default::default(),
                         browser_dock_drag: None,
