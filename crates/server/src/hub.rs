@@ -983,8 +983,8 @@ impl Hub {
         Err(Failure::Unreachable(format!("{name} is not reachable")))
     }
 
-    /// `session` as `machine` last listed it, when it neither works nor waits
-    /// for an answer: what would take its agent's conversation away is refused
+    /// `session` as `machine` last listed it, when it neither works, waits
+    /// for an answer nor left a server running: what would take its agent's conversation away is refused
     /// otherwise.
     fn idle(&self, machine: &str, session: &str) -> Result<SessionInfo, Failure> {
         let link = self.link(machine)?;
@@ -996,6 +996,7 @@ impl Hub {
             .ok_or_else(|| Failure::Refused("there is no such session".into()))?;
         match listed.activity {
             Some(Activity::Working | Activity::Waiting) => Err(busy()),
+            _ if listed.background => Err(busy()),
             _ => Ok(listed.clone()),
         }
     }

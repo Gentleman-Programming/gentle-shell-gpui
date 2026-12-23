@@ -2671,6 +2671,9 @@ pub struct SessionInfo {
     /// It is asleep: it stays listed, its conversation with it, and no agent
     /// of its own runs until a client attaches to it or writes to it.
     pub hibernated: bool,
+    /// It is listed idle and a server or watcher it started still runs: its
+    /// conversation is not to be taken away.
+    pub background: bool,
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
@@ -2689,6 +2692,7 @@ impl SessionInfo {
             restored: false,
             closed: false,
             hibernated: false,
+            background: false,
             session_file: None,
         }
     }
@@ -2715,6 +2719,9 @@ impl SessionInfo {
         }
         if self.hibernated {
             entry["hibernated"] = json!(true);
+        }
+        if self.background {
+            entry["background"] = json!(true);
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
@@ -2748,6 +2755,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 restored: entry["restored"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
+                background: entry["background"] == true,
                 session_file: text(entry, "sessionFile"),
             })
         })
@@ -4612,6 +4620,7 @@ mod tests {
                 restored: true,
                 closed: true,
                 hibernated: false,
+                background: true,
                 session_file: None,
             },
         ];

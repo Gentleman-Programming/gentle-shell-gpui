@@ -708,6 +708,8 @@ struct Session {
     /// Its conversation file, as `get_state` last said: what a restart
     /// resumes.
     session_file: Option<String>,
+    /// Whether it is listed idle with a server or watcher still running.
+    listed_background: bool,
     /// Brought back after a restart, and no run since.
     restored: bool,
     /// Its title is the name its agent gave it, which a prompt never
@@ -1296,6 +1298,7 @@ impl State {
                 restored: s.restored,
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
+                background: s.listed_background,
                 session_file: s.session_file.clone(),
             })
             .collect();
@@ -1309,8 +1312,11 @@ impl State {
             return false;
         };
         let now = session.current();
+        let background = now == Activity::Idle && !session.background.is_empty();
+        let changed = background != session.listed_background;
+        session.listed_background = background;
         if now == session.activity {
-            return false;
+            return changed;
         }
         session.activity = now;
         session.note_activity();
@@ -1495,6 +1501,7 @@ impl Server {
             last_activity: None,
             work: Work::default(),
             session_file: resume,
+            listed_background: false,
             // Nothing of it was interrupted: it was asleep.
             restored: false,
             named: false,
@@ -3900,6 +3907,7 @@ impl Server {
                 last_activity: None,
                 work,
                 session_file: start.resume,
+                listed_background: false,
                 restored: start.restored,
                 named: false,
                 images: Images::default(),
