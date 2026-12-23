@@ -2532,4 +2532,57 @@ mod tests {
         assert_eq!(ask("r6", close, &mut cx)["ok"], json!({}));
         workspace.read_with(&cx, |ws, _| assert!(!ws.panes.contains_key(&pane)));
     }
+
+    /// The terminal and the agent `studio`'s agent `s1` opened there with
+    /// `split`, with the switch off: it reads the terminal and types into
+    /// its shell there, and reaches the agent (refused only for not being
+    /// a terminal).
+    #[gpui_kit::test]
+    fn panes_a_remote_agent_opened_are_reachable_with_the_switch_off(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-opened");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+        cx.update(|_, cx| assert!(!super::not_theirs_allowed(cx)));
+        let shell = queue_terminal(&mut cx, &hello);
+        let terminal = terminal_beside(&mut cx, &server, &shell);
+        let ask = |id: &str, op: PaneOp, cx: &mut VisualTestContext| ask_there(&server, id, op, cx);
+
+        let read = PaneOp::Read {
+            pane: terminal.clone(),
+            lines: 5,
+        };
+        let answered = ask("r2", read, &mut cx);
+        assert!(answered["ok"]["text"].is_string(), "{answered}");
+        let keys = PaneOp::Keys {
+            pane: terminal.clone(),
+            keys: vec![],
+            text: Some("y".into()),
+        };
+        assert_eq!(ask("r3", keys, &mut cx)["ok"], json!({}));
+        let input = next_of(&mut cx, &shell, "terminal_input");
+        assert_eq!(input["terminal"], "t1");
+        assert_eq!(input["data"], STANDARD.encode(b"y"));
+
+        // Below it: beside it, the terminal took the room.
+        let asked = split(Kind::Agent, Some(Direction::Down), "/home/me/app", &[]);
+        server
+            .send(&wire::pane_request("r4", "s1", &asked))
+            .unwrap();
+        let open = next_of(&mut cx, &server, "open");
+        server
+            .send(&json!({"type":"opened", "id":open["id"].clone(), "session":"s2"}))
+            .unwrap();
+        let opened = up_to_answer(&mut cx, &server).pop().unwrap();
+        assert_eq!(opened["ok"]["direction"], "down", "{opened}");
+        let agent = opened["ok"]["pane"].as_str().unwrap().to_string();
+        let read = PaneOp::Read {
+            pane: agent.clone(),
+            lines: 5,
+        };
+        assert_eq!(
+            ask("r5", read, &mut cx)["error"],
+            format!("{agent} is not a terminal")
+        );
+    }
 }
