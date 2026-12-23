@@ -1079,6 +1079,7 @@
   "session.view.earlier_lines_not_shown": "líneas anteriores sin mostrar",
   "session.view.esc_again_stop": "Presiona Esc otra vez para detener",
   "session.view.exit_code": "Código de salida",
+  "session.view.expired_login": "Tu sesión de {} venció. Vuelve a iniciar sesión para continuar.",
   "session.view.failed": "Falló",
   "session.view.folder_missing": "No se encontró la carpeta",
   "session.view.folder_missing_next": "Arranca aquí cuando la carpeta vuelva (el worktree restaurado, el disco conectado).",
