@@ -49,6 +49,7 @@ impl JobLifetimes {
             &event["toolCallId"],
             &event["toolName"],
             &event["result"]["details"],
+            true,
         );
     }
 
@@ -67,6 +68,7 @@ impl JobLifetimes {
                     &message["toolCallId"],
                     &message["toolName"],
                     &message["details"],
+                    false,
                 ),
                 _ => {}
             }
@@ -95,7 +97,7 @@ impl JobLifetimes {
         }
     }
 
-    fn result(&mut self, call: &Value, tool: &Value, details: &Value) {
+    fn result(&mut self, call: &Value, tool: &Value, details: &Value, live: bool) {
         let known = call.as_str().and_then(|call| self.calls.remove(call));
         let Some(job) = job_from_details(details) else {
             return;
@@ -104,8 +106,9 @@ impl JobLifetimes {
             Some(stays_up) => {
                 self.jobs.insert(job.id, stays_up);
             }
-            // The id belongs to a command that was not seen.
-            None if starts_job(tool) => {
+            // The id belongs to a command that was not seen. History can start
+            // after a call already known, so it forgets nothing.
+            None if live && starts_job(tool) => {
                 self.jobs.remove(&job.id);
             }
             None => {}
@@ -275,6 +278,8 @@ fn substitution(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, word: &mut
 struct Pipeline {
     stages: Vec<Vec<String>>,
     background: bool,
+    /// The group it is in feeds a stage that closes the pipe early.
+    cut: bool,
 }
 
 fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
@@ -285,6 +290,9 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
     // so a trailing `&` backgrounds all of it.
     let mut list = 0;
     let mut outer: Vec<usize> = Vec::new();
+    // Where each open group starts, and the one a `)` just closed.
+    let mut groups: Vec<usize> = Vec::new();
+    let mut closed = 0;
     for token in tokens.into_iter().chain([Token::Next]) {
         match token {
             Token::Word(word) => words.push(word),
@@ -301,9 +309,26 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
                     } else if matches!(first, Some("}" | "done" | "fi")) {
                         list = outer.pop().unwrap_or(list);
                     }
+                    for word in &stages[0] {
+                        match word.as_str() {
+                            "{" | "while" | "until" | "for" | "if" => groups.push(pipelines.len()),
+                            "}" | "done" | "fi" => closed = groups.pop().unwrap_or(0),
+                            "do" | "then" | "else" | "!" => {}
+                            _ => break,
+                        }
+                    }
+                    // `(…) | head`, `{ …; } | head`, `while …; done | head`.
+                    let after_group =
+                        stages[0].is_empty() || matches!(first, Some("}" | "done" | "fi"));
+                    if after_group && closes_pipe(&stages[1..]) {
+                        for pipeline in pipelines.iter_mut().skip(closed) {
+                            pipeline.cut = true;
+                        }
+                    }
                     pipelines.push(Pipeline {
                         stages: std::mem::take(&mut stages),
                         background: false,
+                        cut: false,
                     });
                 }
                 match separator {
@@ -315,10 +340,14 @@ fn pipelines(tokens: Vec<Token>) -> Vec<Pipeline> {
                     }
                     Token::Next => list = pipelines.len(),
                     Token::Open => {
+                        groups.push(pipelines.len());
                         outer.push(list);
                         list = pipelines.len();
                     }
-                    Token::Close => list = outer.pop().unwrap_or(list),
+                    Token::Close => {
+                        closed = groups.pop().unwrap_or(0);
+                        list = outer.pop().unwrap_or(list);
+                    }
                     _ => {}
                 }
             }
@@ -358,16 +387,9 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-fn pipeline_stays_up(pipelines: &[Pipeline], index: usize) -> bool {
-    let stages = &pipelines[index].stages;
-    let Some((first, later)) = stages.split_first() else {
-        return false;
-    };
-    if endless_loop(pipelines, index) {
-        return true;
-    }
-    // `head` and a first-match `grep` close the pipe, which ends the job.
-    let cut = later.iter().any(|stage| {
+/// `head` and a first-match `grep` close the pipe, which ends the job.
+fn closes_pipe(later: &[Vec<String>]) -> bool {
+    later.iter().any(|stage| {
         let words = strip_keywords(stage);
         match words.first().map(|word| base_name(word)) {
             Some("head") => true,
@@ -378,14 +400,27 @@ fn pipeline_stays_up(pipelines: &[Pipeline], index: usize) -> bool {
             }),
             _ => false,
         }
-    });
+    })
+}
+
+fn pipeline_stays_up(pipelines: &[Pipeline], index: usize) -> bool {
+    let stages = &pipelines[index].stages;
+    let Some((first, later)) = stages.split_first() else {
+        return false;
+    };
+    if pipelines[index].cut {
+        return false;
+    }
+    if endless_loop(pipelines, index) {
+        return true;
+    }
     // `entr` is fed through a pipe and waits for the next change.
     let watches = later.iter().any(|stage| {
         strip_keywords(stage)
             .first()
             .is_some_and(|program| base_name(program) == "entr")
     });
-    !cut && (watches || command_stays_up(strip_keywords(first)))
+    !closes_pipe(later) && (watches || command_stays_up(strip_keywords(first)))
 }
 
 /// `while true` with nothing inside that leaves it.
@@ -493,14 +528,57 @@ fn command_stays_up(mut words: &[String]) -> bool {
     if matches!(name, "bash" | "sh" | "zsh") {
         return shell_stays_up(args);
     }
-    if args
-        .iter()
-        .any(|arg| arg == "--watch" || arg == "--watch=true")
-    {
-        return true;
+    if takes_watch(program) {
+        // Package managers hand the script what follows `--`.
+        let forwards = matches!(name, "npm" | "pnpm" | "yarn" | "bun");
+        let mut options = args.iter().take_while(|arg| forwards || *arg != "--");
+        if options.any(|arg| arg == "--watch" || arg == "--watch=true") {
+            return true;
+        }
     }
     program_stays_up(name, args)
         || ((program.contains('/') || program.ends_with(".sh")) && server_script(name))
+}
+
+/// Whether `--watch` asks `program` to keep running: a project's own script,
+/// or a tool known to have it. In `rg --watch` it is only text.
+fn takes_watch(program: &str) -> bool {
+    program.starts_with("./")
+        || program == "@tailwindcss/cli"
+        || matches!(
+            base_name(program),
+            "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "node"
+                | "deno"
+                | "tsx"
+                | "python"
+                | "python3"
+                | "tsc"
+                | "vue-tsc"
+                | "svelte-check"
+                | "jest"
+                | "vitest"
+                | "mocha"
+                | "ava"
+                | "react-scripts"
+                | "webpack"
+                | "rollup"
+                | "esbuild"
+                | "vite"
+                | "tsup"
+                | "parcel"
+                | "babel"
+                | "swc"
+                | "ng"
+                | "nx"
+                | "sass"
+                | "postcss"
+                | "tailwindcss"
+                | "kubectl"
+        )
 }
 
 fn shell_stays_up(args: &[String]) -> bool {
@@ -828,6 +906,13 @@ mod tests {
             "while true; do date; sleep 5; done",
             "while :; do ./check; sleep 1; done",
             "tail -f log | grep ERROR",
+            "(tail -f log) | grep ERROR",
+            "(npm run dev); echo done | head -n 1",
+            "npm test -- --watch",
+            "npx vitest --watch",
+            "python build.py --watch",
+            "./build --watch",
+            "(pytest) | head -n 1; npm run dev",
             "if true; then npm run dev; fi",
             "docker compose up -d && docker compose logs -f",
         ];
@@ -880,6 +965,14 @@ mod tests {
             "tail -f log | grep -q ready",
             "tail -f log | grep -m1 ready",
             "tail -f log | head -n 5",
+            "(tail -f log) | head -n 5",
+            "{ echo start; tail -f log; } | grep -q ready",
+            "(while true; do date; done) | head -n 1",
+            "while true; do date; done | head -n 1",
+            "{ while true; do date; done; } | head -n 1",
+            "rg -- --watch .",
+            "rg -e --watch src",
+            "jest -- --watch",
             "echo 'npm run dev'",
             "echo \"a; npm run dev\"",
             "git commit -m \"$(date); tail -f\"",
@@ -947,6 +1040,19 @@ mod tests {
         lifetimes.ended(&end("c1", "bash_background", json!("job-1")));
         lifetimes.ended(&end("c9", "bash_background", json!("job-1")));
         assert!(!lifetimes.stays_up("job-1", "neutral"));
+    }
+
+    /// A page of history can start at a result whose call is on the one before.
+    #[test]
+    fn a_page_cut_after_the_call_keeps_what_was_known() {
+        let mut lifetimes = JobLifetimes::default();
+        lifetimes.started(&start("c1", "bash_background", "npm run dev"));
+        lifetimes.ended(&end("c1", "bash_background", json!("job-1")));
+        lifetimes.history(&[
+            json!({"role": "toolResult", "toolCallId": "c1", "toolName": "bash_background",
+            "details": {"gentleJobs": {"jobId": "job-1", "status": "running"}}}),
+        ]);
+        assert!(lifetimes.stays_up("job-1", "neutral"));
     }
 
     #[test]
