@@ -604,13 +604,62 @@ fn an_empty_fingerprint_machine_survives_adoption(cx: &mut TestAppContext) {
     .unwrap();
     start(&scratch, cx);
     cx.update(|cx| assert_eq!(get(cx).unwrap().machines().len(), 1));
+    // A tab following the live entry: ending and recreating the entry
+    // would end its follower (GONE); refreshing it in place must not.
+    let follower = cx.update(|cx| {
+        super::super::follow(
+            &super::super::SessionRef {
+                machine: String::new(),
+                machine_name: "blank".into(),
+                session: "s1".into(),
+                title: "agent".into(),
+            },
+            cx,
+        )
+        .map(|(follower, _incoming)| follower)
+    });
+    let follower = follower.unwrap();
+    assert!(follower.following());
     let heard = remote_machines::parse(&format!("[{}]", record("renamed"))).unwrap();
     cx.update(|cx| adopt(heard, cx));
+    assert!(follower.following());
     cx.update(|cx| {
         let machines = get(cx).unwrap().machines();
         assert_eq!(machines.len(), 1);
         assert_eq!(machines[0].saved.name, "renamed");
         assert_eq!(machines[0].saved.fingerprint, "");
+    });
+}
+
+#[gpui_kit::test]
+fn distinct_empty_fingerprint_machines_both_survive_adoption(cx: &mut TestAppContext) {
+    // Two records with empty fingerprints but different hosts are
+    // distinct machines (dedup never merges them): adoption must keep
+    // the local one as itself and follow the heard one as new, instead
+    // of overwriting the local entry's fields with the heard record
+    // and then suppressing both as already live.
+    let scratch = Scratch::new("machines-empty-adopt-distinct");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    let record = |name: &str, host: &str| {
+        format!("{{\"name\":\"{name}\",\"host\":\"{host}\",\"port\":0,\"fingerprint\":\"\"}}")
+    };
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        format!("[{}]", record("alpha-name", "alpha")),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    cx.update(|cx| assert_eq!(get(cx).unwrap().machines().len(), 1));
+    let heard = remote_machines::parse(&format!("[{}]", record("beta-name", "beta"))).unwrap();
+    cx.update(|cx| adopt(heard, cx));
+    cx.update(|cx| {
+        let machines = get(cx).unwrap().machines();
+        let mut kept: Vec<(&str, &str)> = machines
+            .iter()
+            .map(|machine| (machine.saved.host.as_str(), machine.saved.name.as_str()))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, [("alpha", "alpha-name"), ("beta", "beta-name")]);
     });
 }
 

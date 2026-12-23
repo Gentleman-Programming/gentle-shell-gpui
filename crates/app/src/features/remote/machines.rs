@@ -2558,52 +2558,103 @@ pub(crate) fn adopt(heard: Vec<Saved>, cx: &mut App) {
         share(&shared, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
-    // Selected, not just same-machine: a live entry whose saved record
-    // is still listed under its very spelling stays (an empty
-    // fingerprint matches only itself, where `same_machine` refuses
-    // it), instead of ending and being recreated from the list.
-    let listed = |machine: &Machine| {
-        machine.saved.is_this_machine()
-            || list
-                .iter()
-                .any(|saved| selects_fingerprint(&saved.fingerprint, &machine.saved.fingerprint))
-    };
-    for machine in &mut machines.list {
-        if !listed(machine) {
+    // Each live entry reconciles with at most one saved record, and
+    // each saved record with at most one live entry. Selected, not
+    // just same-machine: a live entry whose saved record is still
+    // listed under its very spelling stays (an empty fingerprint
+    // matches only itself, where `same_machine` refuses it), instead
+    // of ending and being recreated from the list. Distinct records
+    // that share an empty fingerprint are not one machine, though:
+    // a blank record's endpoint is its host and port, so blank
+    // records reconcile one-to-one by host and port — a rename still
+    // refreshes in place, a different-host record is followed as new
+    // instead of overwriting the live entry, and a second saved copy
+    // of the same endpoint (the host's and the local one) is the
+    // same machine, not a new one.
+    let mut matched: Vec<Option<usize>> = vec![None; machines.list.len()];
+    let mut taken = vec![false; list.len()];
+    // Non-empty fingerprints reconcile by identity (`selects`), which
+    // dedup already keeps unique per list.
+    for live in 0..machines.list.len() {
+        if machines.list[live].saved.fingerprint.is_empty() {
+            continue;
+        }
+        let fingerprint = &machines.list[live].saved.fingerprint;
+        if let Some((index, _)) = list.iter().enumerate().find(|(index, saved)| {
+            !taken[*index] && selects_fingerprint(&saved.fingerprint, fingerprint)
+        }) {
+            matched[live] = Some(index);
+            taken[index] = true;
+        }
+    }
+    // Blank fingerprints: claim the first untaken saved blank record
+    // at the same host and port (merged lists carry the host's copy
+    // first, so a host rename wins over the stale local one).
+    for live in 0..machines.list.len() {
+        if matched[live].is_some() || !machines.list[live].saved.fingerprint.is_empty() {
+            continue;
+        }
+        let (host, port) = (
+            machines.list[live].saved.host.clone(),
+            machines.list[live].saved.port,
+        );
+        if let Some((index, _)) = list.iter().enumerate().find(|(index, saved)| {
+            !taken[*index]
+                && saved.fingerprint.is_empty()
+                && saved.host == host
+                && saved.port == port
+        }) {
+            matched[live] = Some(index);
+            taken[index] = true;
+        }
+    }
+    // Unmatched live entries are gone from the merged list: end their
+    // followers and drop them. This machine itself always stays.
+    let mut pairs: Vec<(Machine, Option<usize>)> = machines.list.drain(..).zip(matched).collect();
+    for (machine, saved) in &mut pairs {
+        if saved.is_none() && !machine.saved.is_this_machine() {
             for follower in machine.followers() {
                 follower.end(GONE.into());
             }
         }
     }
-    machines.list.retain(listed);
+    pairs.retain(|(machine, saved)| saved.is_some() || machine.saved.is_this_machine());
     // Listed again (added back elsewhere): no longer one removed here.
     machines.keep_removals(|gone| {
         !list
             .iter()
             .any(|saved| selects_fingerprint(&saved.fingerprint, gone))
     });
-    for machine in &mut machines.list {
+    for (machine, saved) in &mut pairs {
         // Found by identity: the saved spelling may be equivalent but
         // not identical (#1332). The live fingerprint stays as the
         // follow task captured it for event routing; the rest of the
         // saved record (name, host, port) follows the merged list.
-        if let Some(saved) = list
-            .iter()
-            .find(|saved| selects_fingerprint(&saved.fingerprint, &machine.saved.fingerprint))
-        {
+        if let Some(saved) = saved.map(|index| &list[index]) {
             let fingerprint = machine.saved.fingerprint.clone();
             machine.saved = saved.clone();
             machine.saved.fingerprint = fingerprint;
         }
     }
-    let new: Vec<Saved> =
-        list.into_iter()
-            .filter(|saved| {
-                !machines.list.iter().any(|machine| {
-                    selects_fingerprint(&machine.saved.fingerprint, &saved.fingerprint)
-                })
-            })
-            .collect();
+    machines.list = pairs.drain(..).map(|(machine, _)| machine).collect();
+    // Saved blank records at an endpoint a live entry already
+    // claimed are that machine's second copy, not new machines.
+    let claimed_endpoints: Vec<(String, u16)> = list
+        .iter()
+        .enumerate()
+        .filter(|(index, saved)| taken[*index] && saved.fingerprint.is_empty())
+        .map(|(_, saved)| (saved.host.clone(), saved.port))
+        .collect();
+    let new: Vec<Saved> = list
+        .into_iter()
+        .enumerate()
+        .filter(|(index, saved)| {
+            !taken[*index]
+                && !(saved.fingerprint.is_empty()
+                    && claimed_endpoints.contains(&(saved.host.clone(), saved.port)))
+        })
+        .map(|(_, saved)| saved)
+        .collect();
     let identity = if new.is_empty() {
         None
     } else {
