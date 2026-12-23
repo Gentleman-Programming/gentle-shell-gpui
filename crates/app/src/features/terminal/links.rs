@@ -399,7 +399,19 @@ impl Links {
         // Round 6: they replace the last frame's, and are not added to them.
         let scanned = self.spans.len() - self.hyperlinks;
         self.spans.truncate(scanned);
-        self.spans.extend(hyperlink_spans(&lines, &|id| uri_of(id)));
+        self.joined(hyperlink_spans(&lines, &|id| uri_of(id)))
+    }
+
+    /// PR #1613, S5: the last scan's links under `hyperlinks`, the OSC 8
+    /// links of the frame. An inferred link whose cells meet an OSC 8
+    /// span's is dropped, not clipped: painted under the OSC 8 link, it
+    /// would win the paint and lose the pointer. `hyperlinks` is how many
+    /// of the result, at its end, are those the frame added.
+    fn joined(&mut self, hyperlinks: Vec<LinkSpan>) -> &[LinkSpan] {
+        self.spans
+            .retain(|span| !hyperlinks.iter().any(|explicit| meets(span, explicit)));
+        let scanned = self.spans.len();
+        self.spans.extend(hyperlinks);
         self.hyperlinks = self.spans.len() - scanned;
         &self.spans
     }
@@ -552,8 +564,9 @@ pub(super) fn cut(text: &[char]) -> Readings {
     let (mut marked, mut blanked) = markdown(text);
     // PR #1310, round 5 (S2, S5): a bare web address is read before the
     // paths, and its characters are blanked for them: what only trails it
-    // in prose is left off, as a `file:` URI's. Only `http` and `https`.
-    let whole: String = text.iter().collect();
+    // Only `http` and `https`. PR #1613 (S6): read in the Markdown-blanked
+    // text, so a link's label spells none and its destination is the link.
+    let whole: String = blanked.iter().collect();
     let mut web = Vec::new();
     for found in WEB_ADDRESS.find_iter(&whole) {
         let from = whole[..found.start()].chars().count();
@@ -1316,6 +1329,19 @@ pub(super) fn hyperlink_spans(
         close(run, &mut spans);
     }
     spans
+}
+
+/// PR #1613, S5: whether a run of `one`'s cells and a run of `other`'s
+/// meet: on one row, with a cell in common. A cell is `col..col + count`.
+fn meets(one: &LinkSpan, other: &LinkSpan) -> bool {
+    one.parts.iter().any(|&(row, col, count)| {
+        other
+            .parts
+            .iter()
+            .any(|&(other_row, other_col, other_count)| {
+                row == other_row && col < other_col + other_count && other_col < col + count
+            })
+    })
 }
 
 /// The links of `lines` under `folders`, and under the repository's `root`
@@ -2102,6 +2128,12 @@ mod tests {
             (format!("{url})"), url),
             ("see (https://x/y.rs)., now".to_string(), "https://x/y.rs"),
             ("[a](https://x/y)".to_string(), "https://x/y"),
+            // S6 (PR #1613): the address is read in the Markdown-blanked
+            // text, so the label's is none and the destination's is the link.
+            (
+                "[https://a.test](https://b.test)".to_string(),
+                "https://b.test",
+            ),
         ] {
             let spans = links(&text);
             one(&spans);
@@ -2183,6 +2215,53 @@ mod tests {
         let spans = hyperlink_spans(&[marked(text, Some(5), &marks)], &uri_of);
         assert_eq!(spans.len(), 1, "one link over both rows");
         assert_eq!(spans[0].parts, [(0, 2, 3), (1, 0, 1)]);
+    }
+
+    /// S5 (PR #1613): an inferred span whose cells meet an OSC 8 span's is
+    /// dropped, not clipped, so the pointer and the paint give one target:
+    /// the address the text spells under a hyperlink to another URI yields
+    /// the hyperlink's span alone, and a link beside them stays.
+    #[test]
+    fn an_inferred_span_under_an_osc_8_span_is_dropped() {
+        let dir = folder("osc8-overlap", &["a.txt"]);
+        let marked = |text: &str, marked_until: usize| LogicalLine {
+            text: text.chars().collect(),
+            cells: (0..text.chars().count()).map(|col| (0, col, 1)).collect(),
+            hyperlinks: text
+                .chars()
+                .enumerate()
+                .map(|(at, _)| (at < marked_until).then_some(1))
+                .collect(),
+        };
+        let uri = "https://example.com/docs";
+        let uri_of = |id: u16| (id == 1).then(|| uri.to_string());
+        let targets = |lines: &[LogicalLine]| {
+            let mut links = Links::in_folder(Some(dir.clone()));
+            links.scan(lines, Instant::now());
+            let explicit = hyperlink_spans(lines, &uri_of);
+            links
+                .joined(explicit)
+                .iter()
+                .map(LinkSpan::target)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(&[marked(uri, uri.len())]),
+            [Target::Web(uri.to_string())],
+            "the address under the hyperlink: its span alone"
+        );
+        assert_eq!(
+            targets(&[marked(&format!("{uri} and a.txt"), uri.len())]),
+            [
+                Target::Viewer {
+                    path: dir.join("a.txt"),
+                    line: None
+                },
+                Target::Web(uri.to_string())
+            ],
+            "the address the text spells is dropped; the file and the hyperlink stay"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// PR #1310, round 3: a word and a colon before a path is no URL

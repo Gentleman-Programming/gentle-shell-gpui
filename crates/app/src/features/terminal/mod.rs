@@ -1192,8 +1192,13 @@ impl TerminalView {
     /// foreground program's; then, while one is known, the pane's starting
     /// one and the shell's (S10 of PR #1310); else the shell owns the
     /// terminal, and its folder comes first, before the pane's starting one.
-    /// Each once.
+    /// Each once. PR #1613 (S12): a pane whose PTY did not launch on the
+    /// host (a backend's shell, a relay) names none, so no path of this
+    /// computer is read from what another machine printed.
     fn link_folders(&self) -> Vec<PathBuf> {
+        if !self.is_host_pty() {
+            return Vec::new();
+        }
         let starting = self.cwd.clone();
         let shell = self.shell_cwd();
         let foreground = self.foreground_folder.clone().filter(|_| !self.exited);
@@ -2135,6 +2140,11 @@ impl TerminalView {
         let Some(span) = self.links.borrow().span(link) else {
             return;
         };
+        // S12 (PR #1613): a file of this computer is opened for a shell of
+        // this computer alone, whatever a frame's leftover link says.
+        if !matches!(span.target(), links::Target::Web(_)) && !self.is_host_pty() {
+            return;
+        }
         let line = span.line;
         match span.target() {
             links::Target::System(path) if links::system_opens(&path) => cx.open_with_system(&path),
@@ -2276,6 +2286,11 @@ impl TerminalView {
         line: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        // S12 (PR #1613): as a click: a file of this computer is opened for
+        // a shell of this computer alone.
+        if !matches!(target, links::Target::Web(_)) && !self.is_host_pty() {
+            return;
+        }
         if let (Choice::OpenLink, links::Target::Web(url)) = (choice, target) {
             if links::opens_in_browser(url) {
                 cx.open_url(url);
@@ -8547,6 +8562,42 @@ bind '"\C-v": "handed\n"'
         let counts: Vec<usize> = (0..4).map(|_| drawn(&view, &mut cx)).collect();
         assert!(counts[0] > 0, "the pane's links are drawn");
         assert_eq!(counts, [counts[0]; 4], "as many on every repaint");
+        // S5 (PR #1613): the address the text spells under the hyperlink is
+        // no second link on the same cells: the hovered target is the
+        // hyperlink's URI, on the pointer and in the pane's links.
+        let uri = "https://example.com/docs";
+        program_wrote(
+            &view,
+            &mut cx,
+            format!("\x1b[2;1H\x1b]8;;{uri}\x07https://example.com\x1b]8;;\x07 ").as_bytes(),
+        );
+        drawn(&view, &mut cx);
+        let on_row = view.read_with(&cx, |view, _| {
+            let links = view.links.borrow();
+            (0..16)
+                .filter_map(|link| links.span(link))
+                .filter(|span| {
+                    span.parts
+                        .iter()
+                        .any(|&(row, col, count)| row == 1 && col < 23 && col + count > 4)
+                })
+                .map(|span| span.target())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            on_row,
+            [super::links::Target::Web(uri.to_string())],
+            "the hyperlink's span alone covers the address"
+        );
+        let at = cell_point(&view, &cx, 1, 12);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        drawn(&view, &mut cx);
+        let hovered = view.read_with(&cx, |view, _| {
+            super::hovered_path(&view.link_bounds.borrow(), at)
+                .and_then(|(link, _)| view.links.borrow().span(link))
+                .map(|span| span.target())
+        });
+        assert_eq!(hovered, Some(super::links::Target::Web(uri.to_string())));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -9181,6 +9232,93 @@ bind '"\C-v": "handed\n"'
         );
         assert_eq!(selection(&view, &cx), (None, false));
         assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S12 (PR #1613): a pane whose PTY did not launch on the host (a
+    /// backend's shell) makes no disk-backed link: a file of this computer
+    /// it prints is under no pointer and opens nothing. Only web and OSC 8
+    /// links remain.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_backend_pty_makes_no_disk_backed_link(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        let dir = linked_folder();
+        let file = dir.join("page.html");
+        let script = format!("printf '%s\\n' '{}'; exec sleep 30", file.display());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), script];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        let events: Told = Default::default();
+        let told = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::TerminalEvent, _| {
+                told.borrow_mut().push(event.clone())
+            })
+        });
+        let drawn = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut on_screen = false;
+        while !(on_screen || Instant::now() > deadline) {
+            on_screen = view.read_with(cx, |view, _| {
+                super::card::logical_lines(&view.term.lock().visible_rows())
+                    .iter()
+                    .any(|line| line.text.iter().collect::<String>().contains("page.html"))
+            });
+            if !on_screen {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(on_screen, "the backend's output reached the screen");
+        for _ in 0..3 {
+            drawn(cx);
+        }
+        let file = file.display().to_string();
+        view.read_with(cx, |view, _| {
+            let links = view.links.borrow();
+            let spans = (0..8)
+                .filter_map(|link| links.span(link))
+                .collect::<Vec<_>>();
+            assert!(
+                spans
+                    .iter()
+                    .all(|span| span.path.as_os_str().is_empty() && span.web.is_some()),
+                "only web links: {spans:?}"
+            );
+            assert!(
+                spans
+                    .iter()
+                    .all(|span| span.web.as_deref() != Some(file.as_str())),
+                "the printed file is no web link either"
+            );
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.link_folders().is_empty()),
+            "a backend's pane reads no folder"
+        );
+        let at = cell_point(&view, cx, 0, 4);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        drawn(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                super::hovered_path(&view.link_bounds.borrow(), at).map(|(link, _)| link)
+            }),
+            None,
+            "no link is under the pointer"
+        );
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "nothing was opened");
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
