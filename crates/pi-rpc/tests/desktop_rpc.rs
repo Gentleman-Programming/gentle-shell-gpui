@@ -2657,7 +2657,7 @@ fn subscription_usage_accepts_an_unlimited_window_without_a_percentage() {
     // stays a boolean.
     for data in [
         json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": false, "windowSeconds": 60, "resetAt": null }] }] }),
-        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": "yes", "windowSeconds": 60, "resetAt": null }] }] }),
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": "yes", "usedPercent": 10, "windowSeconds": 60, "resetAt": null }] }] }),
     ] {
         let response = record_response(
             decode_widget(&widget(&response_line(
