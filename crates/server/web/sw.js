@@ -69,6 +69,10 @@ function networkFirst(request, key) {
 
 const sessionUrl = (data) => new URL(`./#/s/${encodeURIComponent(data.machine)}/${encodeURIComponent(data.session)}`, scope).href;
 
+// One push at a time, in the order they came: a question and its answer may
+// arrive together, and the answer must find the notification shown.
+let pushes = Promise.resolve();
+
 self.addEventListener('push', (event) => {
   let data = {};
   try {
@@ -76,14 +80,20 @@ self.addEventListener('push', (event) => {
   } catch {
     data = { title: 'Gentle Shell', body: event.data?.text() || '' };
   }
-  event.waitUntil((async () => {
+  const tag = data.machine && data.session ? `${data.machine}\n${data.session}` : 'gentle-shell';
+  const work = pushes.then(async () => {
+    // Answered somewhere else: only the notification of that question goes.
+    if (data.state === 'answered') {
+      const open = await self.registration.getNotifications({ tag });
+      for (const shown of open) if (shown.data?.asked === data.asked) shown.close();
+      return;
+    }
     // Someone reading that session right now needs no notification.
     if (data.machine && data.session) {
       const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
       const url = sessionUrl(data);
       if (windows.some((w) => w.focused && w.visibilityState === 'visible' && w.url === url)) return;
     }
-    const tag = data.machine && data.session ? `${data.machine}\n${data.session}` : 'gentle-shell';
     await self.registration.showNotification(data.title || 'Gentle Shell', {
       body: data.body || '',
       tag,
@@ -96,7 +106,9 @@ self.addEventListener('push', (event) => {
       data,
       actions: data.confirm ? [{ action: 'approve', title: 'Approve' }, { action: 'deny', title: 'Deny' }] : [],
     });
-  })());
+  });
+  pushes = work.catch(() => {});
+  event.waitUntil(work);
 });
 
 self.addEventListener('notificationclick', (event) => {
@@ -121,7 +133,8 @@ self.addEventListener('notificationclick', (event) => {
         tag: `${data.machine}\n${data.session}`,
         icon: new URL('icon-192.png', scope).href,
         badge: new URL('badge.png', scope).href,
-        data: { ...data, confirm: false },
+        // Still a question to take back only when this didn't answer it.
+        data: { ...data, confirm: false, asked: failed ? data.asked : null },
       });
     })());
     return;
