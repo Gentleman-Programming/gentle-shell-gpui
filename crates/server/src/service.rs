@@ -676,6 +676,10 @@ fn plist_text(args: &[String], log: &Path) -> String {
 
 fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     let line = run_line(exe, &options.args());
+    let query = ["query", RUN_KEY, "/v", RUN_VALUE];
+    let out = Command::new("reg").args(query).output().map(|o| o.stdout);
+    let text = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
+    let previous = text.split_once("REG_SZ").map(|(_, d)| d.trim().to_string());
     replace_then_register(
         || stop(paths),
         || start(paths, options),
@@ -687,31 +691,36 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
                 ],
             )
         },
+        || match &previous {
+            Some(data) => run("reg", &["add", RUN_KEY, "/v", RUN_VALUE, "/d", data, "/f"]),
+            None => run("reg", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]),
+        },
     )?;
     println!("installed; the server runs now and when you sign in to Windows");
     Ok(())
 }
 
-/// Replace the running server, then record the sign-in entry. A running
-/// server keeps its old binary and options, so it is stopped first, as
-/// systemd's restart and launchd's bootout and bootstrap do. The entry is
-/// written last, and only when the server this install started is the one
-/// running: `start` reports `false` when another server answered instead, and
-/// writing the entry then would leave the live server and the next sign-in
-/// with different options.
+/// The entry goes first, so a denied write leaves the running server alone;
+/// if the replacement fails or `start` reports `false`, `restore` undoes it.
 fn replace_then_register(
     stop: impl FnOnce() -> Result<()>,
     start: impl FnOnce() -> Result<bool>,
     register: impl FnOnce() -> Result<()>,
+    restore: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    stop()?;
-    if !start()? {
-        bail!(
+    register()?;
+    let err = match stop().and_then(|()| start()) {
+        Ok(true) => return Ok(()),
+        Ok(false) => anyhow!(
             "another server started while installing; stop it and run install again \
              so the installed binary and options apply"
-        );
-    }
-    register()
+        ),
+        Err(err) => err,
+    };
+    Err(match restore() {
+        Ok(()) => err,
+        Err(e) => err.context(format!("could not restore the entry: {e:#}")),
+    })
 }
 
 fn uninstall_run_key() -> Option<String> {
@@ -791,9 +800,10 @@ mod tests {
                 steps.borrow_mut().push("register");
                 Ok(())
             },
+            || Ok(()),
         )
         .unwrap();
-        assert_eq!(*steps.borrow(), ["stop", "start", "register"]);
+        assert_eq!(*steps.borrow(), ["register", "stop", "start"]);
     }
 
     #[test]
@@ -804,21 +814,22 @@ mod tests {
             Ok(())
         };
 
-        let err = replace_then_register(|| Ok(()), || Ok(false), register).unwrap_err();
+        let err = replace_then_register(|| Ok(()), || Ok(false), || Ok(()), register).unwrap_err();
         assert!(
             format!("{err:#}").contains("another server started while installing"),
             "unexpected error: {err:#}"
         );
-        assert!(!registered.get(), "another server answered");
+        assert!(registered.replace(false), "restored");
 
         let err = replace_then_register(
             || Ok(()),
             || Err(anyhow!("could not start the server")),
+            || Ok(()),
             register,
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("could not start"));
-        assert!(!registered.get(), "start failed");
+        assert!(registered.replace(false), "restored");
 
         let started = std::cell::Cell::new(false);
         let err = replace_then_register(
@@ -827,11 +838,12 @@ mod tests {
                 started.set(true);
                 Ok(true)
             },
+            || Ok(()),
             register,
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("did not stop"));
-        assert!(!started.get() && !registered.get(), "stop failed");
+        assert!(!started.get(), "stop failed");
     }
 
     fn options() -> Options {
