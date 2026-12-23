@@ -76,6 +76,14 @@ pub(in super::super) struct MachineSpaces {
     /// the one it last listed, kept while that list is gone (the machine
     /// away).
     opened_in: HashMap<(String, String), String>,
+    /// The folder the sidebar last painted each machine's sessions in, by
+    /// its fingerprint and their ids: noted with, and only read with, the
+    /// order it painted them in ([`Workspace::note_machine_order_drawn`]).
+    pub painted_in: HashMap<String, HashMap<String, Option<String>>>,
+    /// The workspaces (by root) of each machine, by its fingerprint, that
+    /// said "No sessions yet" when last painted: while the rows are frozen
+    /// the line stays, though the machine connecting again can't tell.
+    said_empty: HashMap<String, HashSet<String>>,
     /// The workspace (machine and root) whose `+` menu was opened last.
     add_menu: Option<(String, String)>,
 }
@@ -705,7 +713,7 @@ impl Workspace {
     /// Also the ids of the sessions the search left in those workspaces,
     /// folded or not.
     pub(super) fn machine_space_rows(
-        &self,
+        &mut self,
         ix: usize,
         saved: &SavedMachine,
         connection: &MachineState,
@@ -734,12 +742,8 @@ impl Workspace {
             .collect();
         let mut flat = MachineList::default();
         for (session, placement) in listing.sessions.into_iter().zip(placed) {
-            match placement {
-                // One that came while the rows are frozen would move those
-                // below: it waits at the end of the machine's list.
-                Placement::Workspace(index) if !session.late => {
-                    nested[index].sessions.push(session)
-                }
+            match session.listed_under(placement) {
+                Placement::Workspace(index) => nested[index].sessions.push(session),
                 _ => flat.sessions.push(session),
             }
         }
@@ -757,6 +761,15 @@ impl Workspace {
         }
         let connected = *connection == MachineState::Connected;
         let known = listed_machine(machine, cx).is_some_and(|entry| entry.inventory_known());
+        // Taking a painted line away would move the rows below it, so a
+        // frozen one stays until something lists there or the freeze lifts.
+        let said = self
+            .machine_spaces
+            .said_empty
+            .remove(machine)
+            .filter(|_| self.machine_order_views.contains_key(machine))
+            .unwrap_or_default();
+        let mut says = HashSet::new();
         let mut left = HashSet::new();
         let rows = spaces
             .into_iter()
@@ -775,11 +788,18 @@ impl Workspace {
                 // Empty for real: a search may only be hiding its rows, and
                 // a machine that's away, or hasn't listed all it runs yet,
                 // can't tell.
-                let bare = known && machine_found && inside.is_empty();
+                let bare =
+                    (known || said.contains(&space.root)) && machine_found && inside.is_empty();
+                if open && bare {
+                    says.insert(space.root.clone());
+                }
                 let state = (connected, open, bare);
                 Some(self.machine_space_row(ix, w, saved, space, inside, state, cx))
             })
             .collect();
+        self.machine_spaces
+            .said_empty
+            .insert(machine.to_owned(), says);
         (rows, left, flat.matching(found))
     }
 
@@ -1199,9 +1219,10 @@ impl Workspace {
         self.machine_spaces.add_menu = Some((machine.to_owned(), root.to_owned()));
     }
 
-    /// Of `machine`'s sessions listed under its workspace at `root`, the
-    /// one whose activity began last; without times, the last listed.
-    fn last_machine_space_session(
+    /// Of `machine`'s sessions the sidebar lists under its workspace at
+    /// `root` (so not one that came while the rows are frozen), the one
+    /// whose activity began last; without times, the last listed.
+    pub(super) fn last_machine_space_session(
         &self,
         machine: &str,
         root: &str,
@@ -1219,23 +1240,13 @@ impl Workspace {
             .cloned()
             .collect();
         let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-        let sessions: Vec<ListedSession> = entry
-            .sessions
-            .iter()
-            .map(|info| ListedSession {
-                id: info.id.clone(),
-                title: info.title.clone(),
-                status: None,
-                cwd: info.cwd.clone(),
-                late: false,
-            })
-            .collect();
+        let sessions = self.listed_sessions(entry, 0..entry.sessions.len());
         let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
         let (_, info) = entry
             .sessions
             .iter()
-            .zip(placed)
-            .filter(|(_, placement)| *placement == here)
+            .zip(sessions.iter().zip(placed))
+            .filter(|(_, (session, placement))| session.listed_under(*placement) == here)
             .map(|(info, _)| info)
             .enumerate()
             .max_by_key(|(n, info)| (info.since, *n))?;
