@@ -780,6 +780,37 @@ fn bot_run_waits_for_an_agent_that_starts_slowly() {
 }
 
 #[test]
+fn bot_run_gives_up_on_a_slow_agent_after_the_configured_timeout() {
+    let scratch = Scratch::new("br-limit");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    // Slower than the timeout set here, well within the default one.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "1")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(run["type"], "error", "{run}");
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "notDelivered", "{status}");
+    assert!(!project.join("bot-prompts").exists());
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert!(log.contains("did not answer within 1s"), "{log}");
+}
+
+#[test]
 fn bot_run_refuses_unverified_sessions_without_delivering() {
     let reason = "the bot session did not report a conversation in this account's sessions folder";
     let scratch = Scratch::new("br-home");

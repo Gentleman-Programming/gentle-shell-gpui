@@ -525,6 +525,23 @@ Windows: `irm https://raw.githubusercontent.com/Gentleman-Programming/gentle-she
 
 Then in the app: Configuration → Remote access → Machines → **Add a machine** → `ssh://user@host` or `tailscale://host` → **Add**.
 
+### Slow bot starts
+
+A bot's agent has 60 seconds to start; past that, its assignment ends as not delivered and the server's log says `gentle-shell did not answer within 60s`. On a machine that needs longer, set `GENTLE_SHELL_SERVER_BOT_START_TIMEOUT` (whole seconds) in the server's environment and restart the server:
+
+- **Linux, WSL included (systemd):** `systemctl --user edit gentle-shell-server`, add the two lines below, then `systemctl --user restart gentle-shell-server`.
+
+  ```ini
+  [Service]
+  Environment=GENTLE_SHELL_SERVER_BOT_START_TIMEOUT=180
+  ```
+
+- **macOS (launchd):** `launchctl setenv GENTLE_SHELL_SERVER_BOT_START_TIMEOUT 180`, then `launchctl kickstart -k gui/$UID/dev.gentle-shell.server`. It lasts until the Mac restarts.
+- **Windows:** `setx GENTLE_SHELL_SERVER_BOT_START_TIMEOUT 180`, then sign out and in.
+- **Started by hand:** `GENTLE_SHELL_SERVER_BOT_START_TIMEOUT=180 gentle-shell-server start`.
+
+If you start bots from your phone, set it on the phone's host too, at least as high as on the machine that runs the bot: the host waits by its own value. A longer timeout also means a longer wait for an agent that hangs, during which that machine answers the phone's other requests late and `gentle-shell-server stop` may say the server did not answer or did not stop in time.
+
 ### Terminals on the server
 
 A server on Linux or macOS opens interactive shells for whoever may run a program on it (`exec`): this machine's programs and SSH as that account, a paired device, the owner over the tailnet. There is no option to switch them on or off. Allowing other identified tailnet users to connect does not give them terminals, and phone access can't reach them. A server on Windows has none.

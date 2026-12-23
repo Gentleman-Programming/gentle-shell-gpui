@@ -109,6 +109,10 @@ on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
 same way (Configuration > Remote access > Phone access).
 
+Environment (of the server):
+  GENTLE_SHELL_SERVER_BOT_START_TIMEOUT  Seconds a bot's agent may take to start
+                                         (60 by default)
+
 The server listens on its own machine only (a socket in its state folder, or
 on Windows a loopback port with a private token). Connect from Gentle Shell
 Desktop under Configuration > Remote access > Machines with ssh://user@host,
