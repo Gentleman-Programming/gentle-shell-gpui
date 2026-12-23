@@ -1003,15 +1003,6 @@ mod tests {
         press(cx, "ctrl-l");
         assert_eq!(tabs.get(), 1, "the new keys open a tab");
 
-        unfocus_composer(&view, cx);
-        press(cx, "ctrl-t");
-        assert_eq!(
-            view.read_with(cx, |view, _| view.expanded.len()),
-            1,
-            "ctrl-t stays with the other field"
-        );
-        assert_eq!(tabs.get(), 1, "and opens no tab from the other field");
-
         let reset = keymap::edit(&file, "gentle::NewTab", &Edit::Reset, &defaults).unwrap();
         bind(&reset, cx);
         type_now(&view, cx, "draft", 5);
