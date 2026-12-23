@@ -560,6 +560,202 @@ fn a_host_respelling_keeps_the_live_machine_editable(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_empty_fingerprint_machine_stays_renamable_and_removable(cx: &mut TestAppContext) {
+    // A record saved with no fingerprint loads and shows (dedup never
+    // merges it away), so its Rename and Remove must find it too: an
+    // empty fingerprint matches only itself here, never another machine.
+    let scratch = Scratch::new("machines-empty-fingerprint");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        "[{\"name\":\"blank\",\"host\":\"blank\",\"port\":0,\"fingerprint\":\"\"}]",
+    )
+    .unwrap();
+    start(&scratch, cx);
+    cx.update(|cx| assert_eq!(get(cx).unwrap().machines().len(), 1));
+
+    cx.update(|cx| rename_machine("", "renamed", cx)).unwrap();
+    cx.update(|cx| assert_eq!(get(cx).unwrap().machines()[0].saved.name, "renamed"));
+    assert_eq!(saved(&scratch)[0].name, "renamed");
+    assert_eq!(saved(&scratch)[0].fingerprint, "");
+
+    cx.update(|cx| remove_machine("", cx));
+    cx.update(|cx| assert!(get(cx).unwrap().machines().is_empty()));
+    assert!(saved(&scratch).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_removal_marker_matches_the_machine_under_an_equivalent_spelling(cx: &mut TestAppContext) {
+    // Removed as `tailscale://box`, still saved as
+    // `tailscale://box:47471`: the removal is recorded for a machine
+    // still listed, so it no longer stands, at load and in
+    // `forgot_machine` under either spelling alike.
+    let scratch = Scratch::new("machines-removal-spelling-load");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    let listed = Saved {
+        name: "box".into(),
+        host: "box".into(),
+        port: 47471,
+        fingerprint: "tailscale://box:47471".into(),
+    };
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        remote_machines::to_text(std::slice::from_ref(&listed)),
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines-removed.json"),
+        json!(["tailscale://box"]).to_string(),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    let removals = std::fs::read_to_string(scratch.0.join("remote/machines-removed.json")).unwrap();
+    assert_eq!(removals, "[]");
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != listed.fingerprint);
+        let remote = get(cx).unwrap();
+        assert!(!remote.forgot_machine("tailscale://box"));
+        assert!(!remote.forgot_machine("tailscale://box:47471"));
+    });
+
+    // Removed here, then brought back by the host under the other
+    // spelling: no longer one removed here, under either spelling.
+    let scratch = Scratch::new("machines-removal-spelling-adopt");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines-removed.json"),
+        json!(["tailscale://box"]).to_string(),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    cx.update(|cx| assert!(get(cx).unwrap().forgot_machine("tailscale://box:47471")));
+    cx.update(|cx| adopt(vec![listed.clone()], cx));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(remote.machines().len(), 1);
+        assert_eq!(remote.machines()[0].saved.fingerprint, listed.fingerprint);
+    });
+    let removals = std::fs::read_to_string(scratch.0.join("remote/machines-removed.json")).unwrap();
+    assert_eq!(removals, "[]");
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != listed.fingerprint);
+        let remote = get(cx).unwrap();
+        assert!(!remote.forgot_machine("tailscale://box"));
+        assert!(!remote.forgot_machine("tailscale://box:47471"));
+    });
+}
+
+#[gpui_kit::test]
+fn adding_a_respelling_of_a_listed_server_says_so(cx: &mut TestAppContext) {
+    // Listed as `tailscale://devbox`; adding it with its default port
+    // spelled out is the same machine again, said at once, not a
+    // reconnection that replaces the live entry.
+    let scratch = Scratch::new("machines-respelling-again");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        "[{\"name\":\"devbox\",\"host\":\"devbox\",\"port\":47471,\"fingerprint\":\"tailscale://devbox\"}]",
+    )
+    .unwrap();
+    start(&scratch, cx);
+    let before = cx.update(|cx| get(cx).unwrap().adds());
+    cx.update(|cx| add_machine("tailscale://devbox:47471", "laptop", cx));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert!(!remote.adding_machine());
+        assert_eq!(remote.add_machine_error(), None);
+        assert_eq!(
+            remote.added_machine(),
+            Some("devbox is already in your machines.")
+        );
+        assert_eq!(remote.adds(), before + 1);
+        assert_eq!(remote.machines().len(), 1);
+        assert_eq!(remote.machines()[0].saved.fingerprint, "tailscale://devbox");
+    });
+    assert_eq!(saved(&scratch)[0].fingerprint, "tailscale://devbox");
+}
+
+#[gpui_kit::test]
+fn adding_an_equivalent_machine_keeps_the_live_fingerprint(cx: &mut TestAppContext) {
+    // The live entry runs under `tailscale://devbox` while the saved
+    // list spells it with its port. An add that reaches the same
+    // machine replaces the live entry: the fingerprint tabs and the
+    // follow task captured stays the live spelling, on both the saved
+    // copy the entry carries and the task itself, so exact lookups
+    // keep finding it. The file keeps its spelling, and a removal
+    // recorded under the live spelling ends with the add.
+    let scratch = Scratch::new("machines-added-keeps-live");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    let ours = "tailscale://devbox";
+    let theirs = "tailscale://devbox:47471";
+    let saved_as = |fingerprint: &str, name: &str| {
+        format!(
+            "[{{\"name\":\"{name}\",\"host\":\"devbox\",\"port\":47471,\"fingerprint\":\"{fingerprint}\"}}]"
+        )
+    };
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        saved_as(ours, "devbox"),
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines-shared.json"),
+        saved_as(theirs, "devbox"),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    let heard = remote_machines::parse(&saved_as(theirs, "renamed")).unwrap();
+    cx.update(|cx| adopt(heard, cx));
+    cx.update(|cx| {
+        let machines = get(cx).unwrap().machines();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].saved.fingerprint, ours);
+        cx.global_mut::<Remote>()
+            .machines
+            .forgotten
+            .push(ours.to_string());
+    });
+
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (ours_conn, _peer) = listener.accept().unwrap();
+    let connection =
+        Connection::plain(pi_rpc::remote::Stream::Tcp(ours_conn), "here".into()).unwrap();
+    let hello = json!({"type": "hello", "version": 1, "os": "linux"});
+    let identity = Identity::load_or_create(&scratch.0.join("remote")).unwrap();
+    let new = Saved {
+        name: "devbox".into(),
+        host: "devbox".into(),
+        port: 47471,
+        fingerprint: theirs.into(),
+    };
+    cx.update(|cx| super::super::machines::added(new, identity, Ok((connection, hello)), cx));
+    cx.update(|cx| {
+        let machines = get(cx).unwrap().machines();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].saved.fingerprint, ours);
+        assert_eq!(machines[0].saved.name, "renamed");
+    });
+    assert_eq!(saved(&scratch)[0].fingerprint, theirs);
+    assert_eq!(saved(&scratch)[0].name, "renamed");
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != ours);
+        let remote = get(cx).unwrap();
+        assert!(!remote.forgot_machine(ours));
+        assert!(!remote.forgot_machine(theirs));
+    });
+}
+
+#[gpui_kit::test]
 fn adding_a_server_already_listed_says_so_and_keeps_one(cx: &mut TestAppContext) {
     let scratch = Scratch::new("machines-server-again");
     let listed = gentle_core::remote_machines::ServerAddress::parse("tailscale://build-box")
