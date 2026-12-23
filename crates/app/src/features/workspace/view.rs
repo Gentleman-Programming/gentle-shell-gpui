@@ -1434,6 +1434,7 @@ pub(super) mod tests {
                     sidebar_agents: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
+                    history_choices: Vec::new(),
                     layout_profiles: {
                         let mut profiles = crate::features::workspaces::LayoutProfiles::default();
                         profiles.current_mut().sidebar_visible = false;
@@ -2648,6 +2649,7 @@ exec /bin/cat >/dev/null
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        history_choices: Vec::new(),
                         sidebar_visible: true,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::default(),
                         tab_layout: TabLayout::Horizontal,

@@ -698,7 +698,8 @@ impl Workspace {
     /// [`Self::machine_session_order`] gave them — noted as the order a later entry seeds the freeze from
     /// ([`Self::machine_order_drawn`]): only this paint notes it, and
     /// only the rows that rendered — a machine the search hides
-    /// entirely never notes one, and neither do its hidden sessions —
+    /// entirely never notes one, nor does a folded machine, and neither
+    /// do its hidden sessions —
     /// so the note always says what a frame of the sidebar's machine
     /// rows really drew — never a read outside that render (the
     /// chip's machine lists), which would make an entry seed from an
