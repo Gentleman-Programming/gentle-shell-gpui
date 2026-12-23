@@ -1226,6 +1226,7 @@ impl TurnActivity {
         if let Some(phase) = gentle_core::gentle_state::infer_phase(tool, &event["args"]) {
             self.phase = Some(phase);
         }
+        self.lifetimes.started(event);
         if matches!(tool, "bash_background" | "monitor") {
             let label = event["args"]["label"]
                 .as_str()
@@ -1241,6 +1242,7 @@ impl TurnActivity {
     /// `tool_execution_end`: a job the call reported, labeled by the command
     /// that started it.
     fn tool_ended(&mut self, event: &Value) {
+        self.lifetimes.ended(event);
         if let Some(job) = gentle_core::gentle_state::job_from_details(&event["result"]["details"])
         {
             let label = self

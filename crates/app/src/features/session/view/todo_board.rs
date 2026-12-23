@@ -618,7 +618,9 @@ impl SessionView {
             .take(if all { rows.len() } else { ROWS })
             .map(|row| {
                 let id = row.id().to_string();
-                let marker = if row.is_running() {
+                let marker = if row.is_running() && !row.is_loading() {
+                    crate::features::session::agents::service_mark().into_any_element()
+                } else if row.is_running() {
                     ui::ring_spinner(ui::petal(), px16(11.)).into_any_element()
                 } else if row.failed() {
                     Icon::new(IconName::X)

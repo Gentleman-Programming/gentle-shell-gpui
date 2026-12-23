@@ -158,7 +158,7 @@ pub enum SessionEvent {
 #[derive(PartialEq)]
 struct Chrome {
     title: String,
-    running: bool,
+    work: gentle_core::work::Work,
     needs_you: bool,
     session_file: Option<PathBuf>,
     conversation: u64,
@@ -925,6 +925,35 @@ impl SessionView {
         self.transcript.running
     }
 
+    /// What is going on: the turn, active helpers, jobs that end on their
+    /// own and services left running, which alone are rest.
+    pub fn work(&self) -> gentle_core::work::Work {
+        // A gone backend leaves the older Shells' lists behind.
+        let alive = !matches!(
+            self.backend.status,
+            state::BackendStatus::Failed(_)
+                | state::BackendStatus::Exited(_)
+                | state::BackendStatus::FolderMissing
+        );
+        let (helpers, jobs, services) = if alive {
+            let helpers = self.helpers().iter().filter(|h| h.is_active()).count();
+            (helpers, self.running_jobs(false), self.running_jobs(true))
+        } else {
+            (0, 0, 0)
+        };
+        gentle_core::work::Work {
+            turn: self.is_running(),
+            helpers,
+            jobs,
+            services,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_working(&self) -> bool {
+        self.work().any()
+    }
+
     /// The backend answered (its model list came back), or it isn't coming
     /// up: it failed to start, exited, or its folder is gone. The window
     /// holds its startup checks until one tab's is, so they don't compete
@@ -1213,7 +1242,7 @@ impl SessionView {
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
             title: self.title(),
-            running: self.is_running(),
+            work: self.work(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),
             conversation: self.conversation,

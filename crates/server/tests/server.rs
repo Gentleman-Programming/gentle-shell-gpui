@@ -164,6 +164,7 @@ while IFS= read -r line; do
     *'"type":"prompt"'*reject*|*'"type":"steer"'*reject*)
       printf '{"type":"response","id":"%s","command":"x","success":false,"error":"no"}\n' "$id"; continue ;;
     *'"type":"job"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"running"}}}}\n' ;;
+    *'"type":"service"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"s1","toolName":"bash_background","args":{"command":"npm run dev"}}' '{"type":"tool_execution_end","toolCallId":"s1","toolName":"bash_background","result":{"details":{"gentleJobs":{"jobId":"j1","status":"running"}}}}' ;;
     *'"type":"subagent"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleAgents":{"taskId":"a1","status":"running"}}}}\n' ;;
     *'"type":"agentsays"'*) printf '{"type":"message_end","message":{"role":"custom","details":{"gentleAgents":{"taskId":"a1","kind":"query"}}}}\n' ;;
     *'"type":"agentcancel"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c1","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c1","toolName":"subagent_cancel","result":{"details":{}},"isError":false}' ;;
@@ -7459,6 +7460,25 @@ fn phone_access_restarts_an_idle_session_as_it_was() {
         200,
         json!({"error": "that session is working or waiting for an answer; try again once it finishes"}),
     );
+    // A server left running lists it idle, yet keeps its conversation.
+    command(json!({"type": "service"}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while switch() != busy {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the switch was let through"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(restart(&target), busy);
+    command(json!({"type": "jobend"}));
+    while switch().1["ok"] != true {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still refused once it ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     command(json!({"type": "run"}));
     listed_state("working");
     assert_eq!(restart(&target), busy);

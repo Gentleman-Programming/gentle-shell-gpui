@@ -486,7 +486,7 @@ impl SessionView {
     }
 
     /// Background jobs, while the session has any: the running count, in
-    /// accent while one runs and muted at rest. The card lists the latest
+    /// accent while one that ends on its own runs and muted at rest. The card lists the latest
     /// 20 newest first (label, status, elapsed); a row opens that job's
     /// output in the Agents window's Jobs tab, which lists them all.
     ///
@@ -507,12 +507,14 @@ impl SessionView {
             return None;
         }
         let now = now_ms();
-        let rows: Vec<(String, String, String, Hsla, Option<String>)> = self
+        let rows: Vec<(String, String, String, Hsla, Option<String>, bool)> = self
             .job_rows(cx)
             .iter()
             .take(20)
             .map(|row| {
+                let resting = row.is_running() && !row.is_loading();
                 let color = match row.outcome() {
+                    JobOutcome::Running if resting => ui::muted(),
                     JobOutcome::Running => ui::accent(),
                     JobOutcome::Succeeded => ui::success(),
                     JobOutcome::Failed => ui::danger(),
@@ -520,13 +522,18 @@ impl SessionView {
                 (
                     row.id().to_string(),
                     row.label().to_string(),
-                    row.status(),
+                    if resting {
+                        row.state_shown(cx)
+                    } else {
+                        row.status()
+                    },
                     color,
                     row.elapsed(now),
+                    resting,
                 )
             })
             .collect();
-        let color = if tally.running > 0 {
+        let color = if self.running_jobs(false) > 0 {
             ui::accent()
         } else {
             ui::muted()
@@ -594,7 +601,7 @@ impl SessionView {
                 ),
             move || {
                 rows.iter()
-                    .map(|(id, label, status, color, elapsed)| {
+                    .map(|(id, label, status, color, elapsed, resting)| {
                         let selector = format!("jobs-card-row-{id}");
                         v_flex()
                             .debug_selector(move || selector.clone())
@@ -604,13 +611,17 @@ impl SessionView {
                                     .gap_2()
                                     .min_w_0()
                                     .text_size(rems(12. / 16.))
-                                    .child(
+                                    .child(if *resting {
+                                        div()
+                                            .flex_none()
+                                            .child(crate::features::session::agents::service_mark())
+                                    } else {
                                         div()
                                             .flex_none()
                                             .size(rems(6. / 16.))
                                             .rounded_full()
-                                            .bg(*color),
-                                    )
+                                            .bg(*color)
+                                    })
                                     .child(
                                         div()
                                             .flex_1()

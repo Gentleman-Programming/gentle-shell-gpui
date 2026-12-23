@@ -881,7 +881,9 @@ impl SessionView {
                     // A click opens the Agents window's Jobs tab with this
                     // job's output unfolded.
                     let id = row.id().to_string();
-                    let marker = if row.is_running() {
+                    let marker = if row.is_running() && !row.is_loading() {
+                        crate::features::session::agents::service_mark().into_any_element()
+                    } else if row.is_running() {
                         ui::spinner(gpui_kit::component::Size::XSmall, ui::accent())
                             .into_any_element()
                     } else if row.failed() {
@@ -900,7 +902,7 @@ impl SessionView {
                         "todo-panel-job",
                         marker,
                         row.label().to_string(),
-                        row.state().to_string(),
+                        row.state_shown(cx),
                         language::text(cx, "session.todo.open_in_jobs"),
                     )
                     .on_mouse_down(
