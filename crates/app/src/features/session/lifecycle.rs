@@ -423,9 +423,10 @@ impl SessionView {
         self.reload_restart(cx);
     }
 
-    /// [`Self::reload`]'s restart, without its follower report: the
-    /// Engram watcher's own recovery for a disabled follower reaches it
-    /// directly (its running-job/turn/dialog guards already passed).
+    /// [`Self::reload`]'s restart, without its follower report. The
+    /// Engram watcher's recovery does not come through here: it restarts
+    /// in the probe's own update (see `engram_apply_probe`), so no later
+    /// task can reopen the gap its guards just closed.
     fn reload_restart(&mut self, cx: &mut Context<Self>) {
         if self.transcript.running || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
@@ -547,7 +548,7 @@ impl SessionView {
     fn engram_apply_probe(
         &mut self,
         reachable: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         // Rechecked after the probe's await: a backend that stopped (or
@@ -575,13 +576,18 @@ impl SessionView {
             // manual `/reload` would defer only for a running turn. The
             // structured job list is authoritative when seeded (the same
             // selection `job_tally` makes), not the legacy list alone.
-            // While blocked — a running job, a running turn or an open
-            // dialog — the recovery stays pending instead of borrowing
-            // the manual `restart_pending` (which executes at turn settle
-            // unchecked): the watcher keeps watching, and the deferred
-            // restart rechecks these conditions when it executes.
+            // A running compaction blocks too: it sets `usage.compacting`
+            // without `transcript.running`, and restarting would shut the
+            // backend down under it and abandon the compaction. While
+            // blocked — a running job, a running turn, a running
+            // compaction or an open dialog — the recovery stays pending
+            // instead of borrowing the manual `restart_pending` (which
+            // executes at turn settle unchecked): the watcher keeps
+            // watching, and the deferred restart rechecks these
+            // conditions when it executes.
             if self.any_job_running()
                 || self.transcript.running
+                || self.usage.compacting
                 || !self.extension.dialogs.is_empty()
             {
                 self.backend.engram_restart_pending = true;
@@ -589,21 +595,14 @@ impl SessionView {
             }
             self.backend.engram_down_at_start = false;
             self.backend.engram_restart_pending = false;
-            if follower_disabled_status(
-                self.backend.engram_owned,
-                self.served.is_some(),
-                &self.extension.statuses,
-            )
-            .is_some()
-            {
-                // Watcher recovery for a disabled follower, with no
-                // owning tab left to do it: restart directly instead of
-                // the manual reload's report-only path (the guards
-                // above already passed).
-                self.reload_restart(cx);
-            } else {
-                self.reload(cx);
-            }
+            // Restart in this same update, through the window at hand,
+            // for an owned tab and a disabled follower alike (the manual
+            // reload's report-only follower path is not the watcher's:
+            // with no owning tab left, the watcher is the recovery).
+            // Queuing the restart in a later task would reopen the gap
+            // the guards just closed: a turn, job, compaction or dialog
+            // starting in between would be replaced unchecked.
+            self.restart_backend(window, cx);
             return false;
         }
         // An unreachable answer cancels a deferred recovery: the settle
@@ -760,7 +759,8 @@ impl SessionView {
 
     /// Whether a deferred automatic Engram restart may execute now, at
     /// turn settle: still due (down at start or tools still disabled),
-    /// idle, and no background job running in either job source. The
+    /// idle (no running turn, compaction or dialog), and no background
+    /// job running in either job source. The
     /// turn-settled handler checks this instead of executing the
     /// automatic restart unchecked; while it does not hold, the watcher
     /// keeps the recovery pending and rechecks on its next probe.
@@ -769,6 +769,7 @@ impl SessionView {
         // too: down-at-start alone never restarts a shared Pi.
         self.backend.engram_restart_pending
             && !self.transcript.running
+            && !self.usage.compacting
             && self.extension.dialogs.is_empty()
             && (self.backend.engram_down_at_start || memory_disabled(&self.extension.statuses))
             && (self.backend.engram_owned || memory_disabled(&self.extension.statuses))
@@ -2014,6 +2015,94 @@ mod tests {
         assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
         assert_eq!(starts.get(), 2);
+    }
+
+    /// A running compaction (manual `/compact` or automatic: it sets
+    /// `usage.compacting`, not `transcript.running`) also defers the
+    /// automatic reload: restarting would shut the backend down under
+    /// the compaction and abandon it. The recovery stays pending and
+    /// the watcher keeps watching until the compaction ends.
+    #[gpui::test]
+    fn engram_compaction_defers_auto_reload(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false));
+        view.update(cx, |view, _| view.usage.compacting = true);
+        assert!(apply_probe(&view, cx, true), "compacting: keep watching");
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            1,
+            "must not restart under a running compaction"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.backend.engram_restart_pending);
+        });
+        view.update(cx, |view, _| view.usage.compacting = false);
+        assert!(!apply_probe(&view, cx, true));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 2);
+    }
+
+    /// A pending automatic recovery deferred by a running turn does not
+    /// execute at settle while a compaction runs instead: the settle
+    /// check omits `transcript.running` then, but the restart would
+    /// still abandon the compaction.
+    #[gpui::test]
+    fn engram_pending_recovery_waits_for_compaction_to_end(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false));
+        view.update(cx, |view, _| view.transcript.running = true);
+        assert!(apply_probe(&view, cx, true), "deferred by the turn");
+        view.update(cx, |view, _| {
+            view.transcript.running = false;
+            view.usage.compacting = true;
+        });
+        view.read_with(cx, |view, _| assert!(!view.engram_pending_may_restart()));
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Stderr("settled".into())], window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            1,
+            "compaction running must block the pending restart"
+        );
+        view.update(cx, |view, _| view.usage.compacting = false);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(
+                [pi_rpc::Incoming::Stderr("compact done".into())],
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            2,
+            "pending recovery restarts once compaction ends"
+        );
+    }
+
+    /// Automatic recovery restarts in the same update whose guards passed,
+    /// not in a later task: deferring through `in_window` would reopen a
+    /// gap where a turn, job or dialog starting after the guards were
+    /// checked is replaced by the queued restart.
+    #[gpui::test]
+    fn engram_recovery_restarts_without_a_deferred_gap(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false));
+        assert!(!apply_probe(&view, cx, true));
+        assert_eq!(
+            starts.get(),
+            2,
+            "restart must happen inside the probe update, not a later task"
+        );
     }
 
     /// Seed the structured desktop job list with one running job
