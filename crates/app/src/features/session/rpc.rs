@@ -125,6 +125,23 @@ fn should_resend_as_steer(
     allow_busy_steer && busy_refusal && same_conversation && not_stopping
 }
 
+/// Whether Stop is in progress for the turn a busy refusal belongs to.
+/// Stop stamps `turn_since()` when pressed. While the tab has no turn
+/// clock yet that stamp is the pending prompt's start; when `agent_start`
+/// for Pi's unseen turn then lands before the refusal, the turn clock
+/// switches to that turn's start and the stamp no longer equals it. The
+/// send's own start (`send_since`: the turn clock captured when the plain
+/// send went out, its pending stamp while no turn was showing) still
+/// matches, so the stop governs across that transition. A stamp left by
+/// an earlier, finished turn matches neither and governs nothing.
+fn stop_governs_turn(
+    turn_since: Option<Instant>,
+    stopping: Option<Instant>,
+    send_since: Option<Instant>,
+) -> bool {
+    stopping.is_some_and(|stamp| Some(stamp) == turn_since || Some(stamp) == send_since)
+}
+
 /// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
 /// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
 /// returns their text only; images queued with them are not returned.
@@ -1957,17 +1974,18 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
-        // A plain prompt's text, images, conversation generation and owned
-        // pending record, kept for one resend: the tab may look idle while
-        // Pi runs a turn it started on its own (a retry, a compaction
-        // continuation, an extension), and then refuses the prompt as busy
-        // instead of taking it.
+        // A plain prompt's text, images, conversation generation, owned
+        // pending record and the turn clock at send time, kept for one
+        // resend: the tab may look idle while Pi runs a turn it started on
+        // its own (a retry, a compaction continuation, an extension), and
+        // then refuses the prompt as busy instead of taking it.
         let resent = (!steer).then(|| {
             (
                 text.clone(),
                 images.clone(),
                 self.conversation,
                 owned_pending,
+                self.turn_since(),
             )
         });
         self.request(command, cx, move |this, result, cx| {
@@ -1977,18 +1995,19 @@ impl SessionView {
             // carries the plain send's pending record so its answer settles
             // only that record, and any other failure — a fresh-turn-only
             // send's busy refusal included — reports as before.
-            // Stop in progress for this turn (its `stopping` stamp is this
-            // turn's start, as the activity line reads it) governs
-            // admission: no steer lands inside its clear_queue interval.
-            let not_stopping = !this
-                .turn_since()
-                .is_some_and(|since| this.live.stopping == Some(since));
-            if let Some((text, images, conversation, pending_id)) = resent
+            // Stop in progress for this turn governs admission: no steer
+            // lands inside its clear_queue interval. Its stamp is this
+            // turn's start, or this send's own start when Stop was pressed
+            // before `agent_start` gave the unseen turn a clock of its own
+            // (see `stop_governs_turn`).
+            let not_stopping =
+                |send_since| !stop_governs_turn(this.turn_since(), this.live.stopping, send_since);
+            if let Some((text, images, conversation, pending_id, send_since)) = resent
                 && should_resend_as_steer(
                     allow_busy_steer,
                     already_processing(&result),
                     this.conversation == conversation,
-                    not_stopping,
+                    not_stopping(send_since),
                 )
             {
                 this.send_prompt_as(text, images, true, false, pending_id, cx);
@@ -2176,9 +2195,11 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::{Value, json};
 
+    use std::time::{Duration, Instant};
+
     use super::{
         ALREADY_PROCESSING, already_processing, discovers_desktop, export_file_stem,
-        parse_commands, should_resend_as_steer,
+        parse_commands, should_resend_as_steer, stop_governs_turn,
     };
 
     #[test]
@@ -2248,6 +2269,40 @@ mod tests {
         // A stop in progress for this turn governs admission: a refusal
         // landing inside Stop's clear_queue interval never resends.
         assert!(!should_resend_as_steer(true, true, true, false));
+    }
+
+    /// A Stop pressed while the tab still sees its own prompt in flight
+    /// (no turn clock yet) stamps that prompt's start. When `agent_start`
+    /// for Pi's unseen turn lands before the busy refusal, the turn clock
+    /// switches to the new turn's start, but the stop still governs the
+    /// refusal: no steer lands inside its clear_queue interval. A stamp
+    /// from an earlier, finished turn governs nothing: the next turn's
+    /// busy refusal resends as before.
+    #[test]
+    fn a_stop_stamped_before_agent_start_still_governs_the_busy_refusal() {
+        let sent = Instant::now();
+        let turn = sent + Duration::from_millis(50);
+        let earlier = sent - Duration::from_millis(50);
+
+        // Stop stamped this send's start; agent_start then replaced the
+        // turn clock: the stop still governs, so no resend.
+        assert!(stop_governs_turn(Some(turn), Some(sent), Some(sent)));
+        assert!(!should_resend_as_steer(
+            true,
+            true,
+            true,
+            !stop_governs_turn(Some(turn), Some(sent), Some(sent)),
+        ));
+        // Stop pressed with the turn already running: its stamp is the
+        // turn clock's, before and after.
+        assert!(stop_governs_turn(Some(turn), Some(turn), Some(sent)));
+        // A stale stamp from a finished turn never governs a later turn's
+        // refusal: the busy resend still happens (#1160 preserved).
+        assert!(!stop_governs_turn(Some(turn), Some(earlier), Some(sent)));
+        assert!(!stop_governs_turn(Some(turn), Some(earlier), None));
+        // No stop asked for: nothing governs.
+        assert!(!stop_governs_turn(Some(turn), None, Some(sent)));
+        assert!(!stop_governs_turn(None, None, Some(sent)));
     }
 
     #[test]
