@@ -719,6 +719,10 @@ pub struct ActionRow {
     /// entry keeps its action inside a terminal, so the page's "In terminal"
     /// is on.
     pub in_terminal: bool,
+    /// Some key that runs the action now has no context, so the page's
+    /// "In terminal" switch has an entry it could write. A row bound only
+    /// in contexts (`session::ToggleAgents`) is not eligible.
+    pub terminal_eligible: bool,
 }
 
 impl ActionRow {
@@ -822,12 +826,14 @@ pub fn rows(actions: &[String], defaults: &[DefaultKey], user: &[Binding]) -> Ve
                 }
             }
             let customized = own_entries(&action, defaults, user).next().is_some();
+            let terminal_eligible = keys.iter().any(|key| key.context.is_none());
             ActionRow {
                 label: action_label(&action),
                 context: change_context(&action, defaults),
                 customized,
                 keys,
                 in_terminal: kept_in_terminal(&action, user),
+                terminal_eligible,
                 action,
             }
         })
@@ -881,7 +887,9 @@ pub enum Edit {
     Unbind,
     /// Keep the action bound inside a terminal too (`true`): every
     /// context-less entry keeps its action there, so each key that runs the
-    /// action everywhere gets one. `false` removes those entries.
+    /// action everywhere gets one, marked `"terminal": true`. `false` removes
+    /// those entries (and the plain ones an earlier build wrote on a
+    /// default key); a chord the person wrote by hand stays.
     InTerminal(bool),
 }
 
@@ -912,9 +920,9 @@ pub fn edit(
     };
     let parsed = parse(text);
     let remove: Vec<usize> = match edit {
-        // Only the entries that are just `keys` and `action`: one the person
-        // gave a context or another field is theirs to keep.
-        Edit::InTerminal(false) => bare_entries(&root, action),
+        // Only the entries the switch wrote (marked, or plain on a default
+        // key): one the person gave a context or another field is theirs.
+        Edit::InTerminal(false) => bare_entries(&root, action, defaults),
         Edit::InTerminal(true) => Vec::new(),
         _ => own_entries(action, defaults, &parsed.bindings)
             .map(|b| b.index)
@@ -924,7 +932,13 @@ pub fn edit(
     let context = change_context(action, defaults);
     let mut add: Vec<String> = Vec::new();
     let unbind = |keys: &str, context: &Option<String>, add: &mut Vec<String>| {
-        let line = entry_json(keys, None, context.as_deref(), parsed.leader.as_deref());
+        let line = entry_json(
+            keys,
+            None,
+            context.as_deref(),
+            parsed.leader.as_deref(),
+            false,
+        );
         if !add.contains(&line) {
             add.push(line);
         }
@@ -949,7 +963,13 @@ pub fn edit(
                         && same_keys(&u.keys, &key.keys)
                 });
                 if !bound {
-                    let line = entry_json(&key.keys, Some(action), None, parsed.leader.as_deref());
+                    let line = entry_json(
+                        &key.keys,
+                        Some(action),
+                        None,
+                        parsed.leader.as_deref(),
+                        true,
+                    );
                     if !add.contains(&line) {
                         add.push(line);
                     }
@@ -963,7 +983,10 @@ pub fn edit(
                 unbind(&d.keys, &d.context, &mut add);
             }
             // A row kept in the terminal gets its keys bound everywhere, so
-            // the entry is plain even where the defaults have a context.
+            // the entry is plain even where the defaults have a context, and
+            // marked as the switch's. A change to keys that are not a
+            // default's, with no context to write, turns the row on too; that
+            // entry is not the switch's and is left as written.
             let kept_context = if in_terminal { None } else { context.clone() };
             if in_terminal || !defaults.iter().any(|d| d.action == action && kept(d)) {
                 add.push(entry_json(
@@ -971,6 +994,7 @@ pub fn edit(
                     Some(action),
                     kept_context.as_deref(),
                     parsed.leader.as_deref(),
+                    in_terminal,
                 ));
             }
         }
@@ -991,33 +1015,63 @@ pub fn edit(
     ))
 }
 
-/// The `bindings` entries that are only `keys` and `action`, and run
-/// `action`: the ones the Shortcuts page writes, so the ones its "In
-/// terminal" off removes.
-fn bare_entries(root: &serde_json::Map<String, Value>, action: &str) -> Vec<usize> {
+/// The `bindings` entries the Shortcuts page's "In terminal" off removes:
+/// the ones the switch wrote, which carry `"terminal": true`, and the plain
+/// ones (only `keys` and `action`) its earlier build wrote, on one of the
+/// action's default keys: those are what the switch can write again. A plain
+/// entry on other keys was written by hand and stays.
+fn bare_entries(
+    root: &serde_json::Map<String, Value>,
+    action: &str,
+    defaults: &[DefaultKey],
+) -> Vec<usize> {
     root.get("bindings")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .enumerate()
         .filter(|(_, entry)| {
-            entry.as_object().is_some_and(|object| {
-                object.len() == 2
-                    && object.contains_key("keys")
-                    && object.get("action").and_then(Value::as_str) == Some(action)
-            })
+            entry
+                .as_object()
+                .is_some_and(|object| switch_entry(object, action, defaults))
         })
         .map(|(index, _)| index)
         .collect()
 }
 
+/// Whether one `bindings` entry is the "In terminal" switch's own, for
+/// `action` (named as the parser reads it, trimmed).
+fn switch_entry(
+    object: &serde_json::Map<String, Value>,
+    action: &str,
+    defaults: &[DefaultKey],
+) -> bool {
+    let names_it = object
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.trim() == action);
+    let Some(keys) = object.get("keys").and_then(Value::as_str) else {
+        return false;
+    };
+    names_it
+        && match object.len() {
+            2 => defaults
+                .iter()
+                .any(|d| d.action == action && same_keys(&d.keys, keys)),
+            3 => object.get("terminal") == Some(&Value::Bool(true)),
+            _ => false,
+        }
+}
+
 /// One `bindings` entry as the file writes it; keys that start with the
-/// file's leader are written with the word `leader`, so they follow it.
+/// file's leader are written with the word `leader`, so they follow it. The
+/// "In terminal" switch's entries are marked (`terminal: true`).
 fn entry_json(
     keys: &str,
     action: Option<&str>,
     context: Option<&str>,
     leader: Option<&str>,
+    terminal: bool,
 ) -> String {
     let strokes: Vec<&str> = keys.split_whitespace().collect();
     let keys = match (leader, strokes.as_slice()) {
@@ -1034,6 +1088,9 @@ fn entry_json(
     );
     if let Some(c) = context {
         line.push_str(&format!(", \"context\": {}", quote(c)));
+    }
+    if terminal {
+        line.push_str(", \"terminal\": true");
     }
     line.push_str(" }");
     line
@@ -2347,7 +2404,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "{\"bindings\": [\n  {\"keys\": \"cmd-p\", \"action\": \"gentle::OpenPalette\"},\n  { \"keys\": \"cmd-e\", \"action\": \"gentle::FocusFiles\" },\n]}"
+            "{\"bindings\": [\n  {\"keys\": \"cmd-p\", \"action\": \"gentle::OpenPalette\"},\n  { \"keys\": \"cmd-e\", \"action\": \"gentle::FocusFiles\", \"terminal\": true },\n]}"
         );
     }
 
@@ -2421,8 +2478,9 @@ mod tests {
     /// everywhere (its defaults the file left alone, then its entries) gets a
     /// plain entry, which keeps the action inside a terminal; a key the file
     /// already binds everywhere for it gets none, so on again leaves the file
-    /// alone. Off removes exactly the plain entries; one with a context or
-    /// another field stays. Everything else keeps every byte.
+    /// alone, each marked `"terminal": true`}. Off removes the marked
+    /// entries; one with a context or another field stays. Everything else
+    /// keeps every byte.
     #[test]
     fn in_terminal_edits_write_and_remove_plain_entries() {
         let on = |file: &str, action: &str| {
@@ -2436,7 +2494,7 @@ mod tests {
             kept,
             USER_FILE.replace(
                 "null }\n  ],",
-                "null },\n    { \"keys\": \"leader f\", \"action\": \"gentle::FocusFiles\" }\n  ],",
+                "null },\n    { \"keys\": \"leader f\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }\n  ],",
             ),
             "{kept}"
         );
@@ -2452,10 +2510,12 @@ mod tests {
             ]
         );
         let out = off(&kept, "gentle::FocusFiles");
+        // cmd-j was written by hand on a key that is not a default's: it stays.
         assert_eq!(
             entries(&out),
             [
                 e("cmd-p", Some("gentle::OpenPalette"), None),
+                e("cmd-j", Some("gentle::FocusFiles"), None),
                 e("cmd-shift-b", None, None),
             ]
         );
@@ -2471,7 +2531,7 @@ mod tests {
             kept,
             hand.replace(
                 "\" }\n  ],",
-                "\" },\n    { \"keys\": \"leader f\", \"action\": \"gentle::FocusFiles\" }\n  ],",
+                "\" },\n    { \"keys\": \"leader f\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }\n  ],",
             ),
             "{kept}"
         );
@@ -2479,11 +2539,155 @@ mod tests {
             entries(&off(&kept, "gentle::FocusFiles")),
             [
                 e("cmd-p", Some("gentle::OpenPalette"), None),
+                e("cmd-j", Some("gentle::FocusFiles"), None),
                 e("shift-cmd-b", Some("gentle::FocusFiles"), None),
             ]
         );
         // A key bound in a context only (an agent's) is not bound everywhere.
         assert_eq!(on(USER_FILE, "session::NewSession"), USER_FILE);
+    }
+
+    /// An entry the switch writes carries `"terminal": true`: on writes it,
+    /// and Change writes it too while the row is kept. The parser ignores
+    /// the field.
+    #[test]
+    fn in_terminal_entries_carry_the_terminal_mark() {
+        let on = edit(
+            "",
+            "gentle::FocusFiles",
+            &Edit::InTerminal(true),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            on,
+            "{\n  \"bindings\": [\n    { \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\", \"terminal\": true },\n    { \"keys\": \"ctrl-a f\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }\n  ]\n}\n"
+        );
+        assert_eq!(
+            entries(&on),
+            [
+                e("cmd-shift-b", Some("gentle::FocusFiles"), None),
+                e("ctrl-a f", Some("gentle::FocusFiles"), None),
+            ]
+        );
+        let changed = edit(
+            USER_FILE,
+            "gentle::FocusFiles",
+            &Edit::Change("cmd-shift-b".into()),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert!(
+            changed.contains(
+                "{ \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }"
+            ),
+            "{changed}"
+        );
+    }
+
+    /// Off removes an entry marked as the switch's, whatever its keys.
+    #[test]
+    fn in_terminal_off_removes_a_marked_entry() {
+        let file = r#"{"bindings": [
+            { "keys": "cmd-y", "action": "gentle::FocusFiles", "terminal": true }
+          ] }"#;
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::InTerminal(false),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert!(entries(&out).is_empty(), "{out}");
+        // A mark that is not `true` is not the switch's.
+        let file = r#"{"bindings": [
+            { "keys": "cmd-y", "action": "gentle::FocusFiles", "terminal": false }
+          ] }"#;
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::InTerminal(false),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [e("cmd-y", Some("gentle::FocusFiles"), None)]
+        );
+    }
+
+    /// A file written by the previous build has plain two-field entries: off
+    /// still removes one whose keys are a default of the action (what the
+    /// switch can write again), in any spelling.
+    #[test]
+    fn in_terminal_off_removes_an_unmarked_entry_on_a_default_key() {
+        let file = r#"{"bindings": [
+            { "keys": "ctrl-a f", "action": "gentle::FocusFiles" },
+            { "keys": "shift-cmd-b", "action": "gentle::FocusFiles" }
+        ]}"#;
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::InTerminal(false),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert!(entries(&out).is_empty(), "{out}");
+    }
+
+    /// A chord the person wrote by hand, not one of the action's defaults, is
+    /// theirs: off leaves the two-field entry, so the row stays on.
+    #[test]
+    fn in_terminal_off_keeps_a_hand_written_entry_that_is_not_a_default_key() {
+        let file = r#"{"bindings": [
+            { "keys": "cmd-y", "action": "gentle::FocusFiles" },
+            { "keys": "cmd-z z", "action": "gentle::FocusFiles" }
+        ]}"#;
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::InTerminal(false),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(out, file);
+        assert!(
+            rows(
+                &names(&["gentle::FocusFiles"]),
+                &file_defaults(),
+                &parse(&out).bindings
+            )[0]
+            .in_terminal
+        );
+    }
+
+    /// The parser trims an action name; off finds the switch's entries by
+    /// that name too, so a row the file names with a space around it turns
+    /// on, and off removes the entry.
+    #[test]
+    fn in_terminal_off_matches_a_trimmed_action_name() {
+        let file = r#"{"bindings": [
+            { "keys": "cmd-t", "action": "gentle::NewTerminalTab ", "terminal": true }
+        ]}"#;
+        let defaults = [key("cmd-t", "gentle::NewTerminalTab", None)];
+        let state = |file: &str| {
+            rows(
+                &names(&["gentle::NewTerminalTab"]),
+                &defaults,
+                &parse(file).bindings,
+            )[0]
+            .in_terminal
+        };
+        assert!(state(file));
+        let out = edit(
+            file,
+            "gentle::NewTerminalTab",
+            &Edit::InTerminal(false),
+            &defaults,
+        )
+        .unwrap();
+        assert!(entries(&out).is_empty(), "{out}");
+        assert!(!state(&out));
     }
 
     /// Changing the keys of an action kept in the terminal writes the new
@@ -2500,7 +2704,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains("{ \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\" }"),
+            out.contains("{ \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }"),
             "{out}"
         );
         let out = edit(
@@ -2514,7 +2718,10 @@ mod tests {
     }
 
     /// A row says whether a context-less entry of the user's file runs the
-    /// action: what keeps it in a terminal, and what the toggle removes.
+    /// action: what keeps it in a terminal, and what the toggle removes. It
+    /// is eligible for the switch when some key that runs it now has no
+    /// context; one bound only in a context (`session::NewSession`, or
+    /// `cmd-y` here) is not: the switch has nothing it could write.
     #[test]
     fn rows_say_whether_an_action_is_kept_in_a_terminal() {
         let user = parse(
@@ -2538,15 +2745,23 @@ mod tests {
         };
         assert_eq!(kept(&user), [true, false, true]);
         assert_eq!(kept(&[]), [false, false, false]);
+        let eligible = |user: &[Binding]| {
+            rows(&actions, &page_defaults(), user)
+                .iter()
+                .map(|row| row.terminal_eligible)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(eligible(&user), [true, false, true]);
+        assert_eq!(eligible(&[]), [true, false, true]);
     }
 
-    /// A comment on the same line as a bare entry is the person's: off
+    /// A comment on the same line as the switch's entry is the person's: off
     /// removes the entry and keeps the comment.
     #[test]
     fn in_terminal_off_keeps_a_comment_on_the_entries_own_line() {
         let file = r#"{
   "bindings": [
-    { "keys": "cmd-p", "action": "gentle::OpenPalette" } // mine
+    { "keys": "cmd-p", "action": "gentle::OpenPalette", "terminal": true } // mine
   ]
 }"#;
         let out = edit(
@@ -2582,7 +2797,7 @@ mod tests {
             .unwrap();
             assert!(on.contains(comments), "{on}");
             assert!(
-                on.contains("{ \"keys\": \"ctrl-a f\", \"action\": \"gentle::FocusFiles\" }"),
+                on.contains("{ \"keys\": \"ctrl-a f\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }"),
                 "{on}"
             );
             assert_ne!(on, *file);
@@ -2629,7 +2844,7 @@ mod tests {
             made,
             template.replace(
                 "\"bindings\": []",
-                "\"bindings\": [\n    { \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\" },\n    { \"keys\": \"leader f\", \"action\": \"gentle::FocusFiles\" }\n  ]"
+                "\"bindings\": [\n    { \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\", \"terminal\": true },\n    { \"keys\": \"leader f\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }\n  ]"
             )
         );
         assert_eq!(off(&made), template);
@@ -2711,7 +2926,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             on,
-            "{\n  \"bindings\": [\n    { \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\" },\n    { \"keys\": \"ctrl-a f\", \"action\": \"gentle::FocusFiles\" }\n  ]\n}\n"
+            "{\n  \"bindings\": [\n    { \"keys\": \"cmd-shift-b\", \"action\": \"gentle::FocusFiles\", \"terminal\": true },\n    { \"keys\": \"ctrl-a f\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }\n  ]\n}\n"
         );
         assert_eq!(
             edit(
@@ -2792,7 +3007,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            kept.contains("{ \"keys\": \"cmd-e\", \"action\": \"gentle::FocusFiles\" }"),
+            kept.contains(
+                "{ \"keys\": \"cmd-e\", \"action\": \"gentle::FocusFiles\", \"terminal\": true }"
+            ),
             "{kept}"
         );
         assert!(state(&kept));

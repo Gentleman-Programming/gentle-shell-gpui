@@ -529,15 +529,20 @@ impl SettingsView {
                     .children(keys),
             )
             // On: the action keeps running inside a terminal (its keys are
-            // written as context-less entries). Nothing to write with no keys.
+            // written as context-less entries). Nothing to write while no key
+            // runs it without a context (the switch can only re-bind those).
             .child(
                 h_flex()
                     .flex_none()
                     .gap_1p5()
                     .items_center()
-                    .when(!bound, |r| {
+                    .when(!row.terminal_eligible, |r| {
                         r.child(
                             div()
+                                .debug_selector({
+                                    let action = row.action.clone();
+                                    move || format!("shortcut-in-terminal-no-keys-{action}")
+                                })
                                 .text_xs()
                                 .text_color(ui::faint())
                                 .child(language::text(
@@ -556,18 +561,29 @@ impl SettingsView {
                             )),
                     )
                     .child(
-                        switch(
-                            id("in-terminal"),
-                            row.in_terminal,
-                            cx.listener({
+                        div()
+                            .debug_selector({
                                 let action = row.action.clone();
-                                move |this, on: &bool, _, cx| {
-                                    cx.stop_propagation();
-                                    this.save_keymap_edit(&action, Edit::InTerminal(*on), cx);
-                                }
-                            }),
-                        )
-                        .disabled(!bound),
+                                move || format!("shortcut-in-terminal-{action}")
+                            })
+                            .child(
+                                switch(
+                                    id("in-terminal"),
+                                    row.in_terminal,
+                                    cx.listener({
+                                        let action = row.action.clone();
+                                        move |this, on: &bool, _, cx| {
+                                            cx.stop_propagation();
+                                            this.save_keymap_edit(
+                                                &action,
+                                                Edit::InTerminal(*on),
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .disabled(!row.terminal_eligible),
+                            ),
                     ),
             )
             .child(
@@ -768,5 +784,59 @@ mod capture_tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("floating-terminal").is_none());
+    }
+
+    /// A row bound only in a context (`session::ToggleAgents`) has no key
+    /// the switch could write: the row says to bind keys first, and a click
+    /// on its switch writes nothing.
+    #[gpui::test]
+    fn in_terminal_switch_does_nothing_on_a_row_bound_only_in_a_context(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::keyboard::capture_tests::in_terminal_switch_does_nothing_on_a_row_bound_only_in_a_context",
+            false,
+        ) {
+            return;
+        }
+        const ACTION: &str = "session::ToggleAgents";
+        const SWITCH: &str = "shortcut-in-terminal-session::ToggleAgents";
+        const NOTE: &str = "shortcut-in-terminal-no-keys-session::ToggleAgents";
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                let live = crate::app::live_keymap(cx);
+                let row = core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == ACTION)
+                    .unwrap();
+                assert!(
+                    !row.keys.is_empty() && row.keys.iter().all(|key| key.context.is_some()),
+                    "bound only in a context: {:?}",
+                    row.keys
+                );
+                assert!(!row.in_terminal);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds(SWITCH).is_some(), "the switch is drawn");
+        assert!(
+            cx.debug_bounds(NOTE).is_some(),
+            "the row says to bind keys first"
+        );
+        let at = cx.debug_bounds(SWITCH).unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                settings.read_with(cx, |this, _| this.keymap.error.is_none()),
+                "a disabled switch saves nothing: {:?}",
+                settings.read_with(cx, |this, _| this.keymap.error.clone())
+            );
+        });
+        assert!(
+            !crate::shared::keymap::path().unwrap().exists(),
+            "a disabled switch writes no keymap file"
+        );
     }
 }
