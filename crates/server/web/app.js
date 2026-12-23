@@ -2015,6 +2015,19 @@ export function todoProgress(tasks) {
   return { done, total: counted.length, current };
 }
 
+// Resend, under the error of the latest turn: sends the prompt it failed on
+// again, with the model chosen now. `send(prompt, item)` does the sending.
+function resendButton(item, send) {
+  const button = h('button', {
+    class: 'btn sec resend', type: 'button',
+    onclick: () => {
+      button.disabled = true;
+      send(item.resend, item);
+    },
+  }, ui('resend'));
+  return button;
+}
+
 // `ctx.surfaces` holds the surfaces by id, the latest version of each, and
 // `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with.
 export function renderItem(item, expanded = new Set(), ctx = {}) {
@@ -2026,7 +2039,8 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
       if (!text && !item.error) return h('span', { hidden: true });
       return h('div', { class: 'say' }, h('div', { class: 'md' },
         text ? markdown(text) : null,
-        item.error ? h('p', { class: 'fail' }, item.error) : null));
+        item.error ? h('p', { class: 'fail' }, item.error) : null,
+        item.resend && !item.resent && ctx.resend ? resendButton(item, ctx.resend) : null));
     }
     case 'tool':
       if (item.surface && ctx.surfaces?.get(item.surface)) {
@@ -2084,6 +2098,31 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
   function touch(item) {
     c.dirty.add(item);
+  }
+
+  // The turn the reader can send again: the latest one, if it ended in an
+  // error (not one the reader stopped) and the agent is idle. Its error
+  // carries the prompt it answered, as `resend`.
+  let resendable = null;
+  function syncResend() {
+    let target = null;
+    for (let i = c.items.length - 1; i >= 0 && !c.working; i--) {
+      const item = c.items[i];
+      if (item.kind === 'user') break;
+      if (item.kind !== 'assistant') continue;
+      const prompt = item.failed ? c.items.slice(0, i).findLast((x) => x.kind === 'user') : null;
+      if (prompt) {
+        item.resend = prompt;
+        target = item;
+      }
+      break;
+    }
+    if (resendable && resendable !== target) {
+      delete resendable.resend;
+      touch(resendable);
+    }
+    if (target && target !== resendable) touch(target);
+    resendable = target;
   }
 
   function closeStream() {
@@ -2161,6 +2200,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
 
   function loadSnapshot(snap) {
+    resendable = null;
     c.items = [];
     c.tools.clear();
     c.streamIx = null;
@@ -2181,7 +2221,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          const said = push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          if (m.stopReason === 'error') said.failed = true;
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -2235,6 +2276,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
     const open = [...c.questions.values()].at(-1);
     if (open) remember({ lead: open.req.title || open.req.message || 'Asks a question' });
+    syncResend();
   }
 
   // A question the reader answered leaves its decision in the transcript:
@@ -2247,6 +2289,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
 
   function applyRecord(r) {
+    apply(r);
+    syncResend();
+  }
+
+  function apply(r) {
     switch (r?.type) {
       case 'agent_start':
         c.working = true;
@@ -2308,6 +2355,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           item.blocks = blocksOf(m.content);
           item.streaming = false;
           item.error = assistantError(m);
+          if (m.stopReason === 'error') item.failed = true;
           touch(item);
           c.streamIx = null;
           const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim();
@@ -2409,6 +2457,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     get surfaces() { return c.surfaces; },
     reveal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
+    resend: (prompt, item) => resend(prompt, item),
     surfaceCtx: (snap) => ({
       ui,
       send: async (changes, summary, spec) => {
@@ -2890,6 +2939,44 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     }
     c.sending = false;
     drawChrome();
+  }
+
+  // Sends a failed turn's prompt again, as the composer would: the agent runs
+  // it with the model chosen now. The draft stays as it is.
+  async function resend(prompt, item) {
+    if (c.sending || isWorking()) {
+      // Not sent: give the tapped button back, still on this turn.
+      redrawItem(item);
+      return;
+    }
+    c.sending = true;
+    sendError.textContent = '';
+    drawChrome();
+    try {
+      const cmd = { type: 'prompt', message: prompt.text };
+      if (prompt.images.length) {
+        cmd.images = await Promise.all(prompt.images.map(async ({ mimeType, data, ref }) => {
+          // A lookup the host refuses (the image is gone) is the same as one with no data.
+          const got = data || (await rctx.fetchImage(ref).catch(() => null))?.data;
+          if (typeof got !== 'string' || !got) throw new Error(ui('resend_image'));
+          return { type: 'image', mimeType, data: got };
+        }));
+      }
+      await command(cmd);
+      item.resent = true;
+    } catch (error) {
+      sendError.textContent = error.message;
+    }
+    c.sending = false;
+    redrawItem(item);
+    drawChrome();
+  }
+
+  // Draws `item` again, unless the transcript was replaced meanwhile.
+  function redrawItem(item) {
+    if (!c.items.includes(item)) return;
+    c.dirty.add(item);
+    schedule();
   }
 
   async function stop() {
