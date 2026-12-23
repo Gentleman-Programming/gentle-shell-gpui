@@ -67,6 +67,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*)
       command=get_messages
+      [ ! -f stall-messages ] || continue
       if [ -f pages ]; then
         printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":' "$id"
         cat pages
@@ -10863,6 +10864,58 @@ fn a_wake_whose_snapshot_read_stalls_answers_the_waking_request_once() {
         }
     }
     assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// A wake whose new agent never answers the snapshot's `get_messages` but
+/// runs the waking request loses nothing it said meanwhile: with no snapshot
+/// to hold it, the client gets it in order, once (#1173).
+#[test]
+fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
+    let scratch = Scratch::new("hib-stall-messages");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("stall-messages"), b"").unwrap();
+
+    let mut seen = Vec::new();
+    for (id, command) in [
+        ("r2", json!({"type": "run"})),
+        ("q3", json!({"type": "ask", "tag": "go"})),
+        ("p4", json!({"type": "prompt", "message": "more"})),
+    ] {
+        client.send(&relay::request(&session, id, command)).unwrap();
+        loop {
+            let message =
+                plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+            let answered = message["type"] == "response" && message["id"] == id;
+            match message["type"].as_str() {
+                Some("event") => seen.push(message["record"]["type"].clone()),
+                Some("response") => seen.push(message["id"].clone()),
+                Some("snapshot" | "detached") => panic!("{message}"),
+                _ => {}
+            }
+            if answered {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        ["agent_start", "r2", "extension_ui_request", "q3", "p4"]
+    );
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 

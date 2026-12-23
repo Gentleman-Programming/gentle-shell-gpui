@@ -4617,10 +4617,14 @@ impl Forwarder {
 
     /// Records before the `get_messages` answer are in it, except the
     /// questions, which go in the snapshot; those after it wait until the
-    /// `get_state` answer completes the snapshot, then follow it.
+    /// `get_state` answer completes the snapshot, then follow it. A wake that
+    /// ends with no snapshot forwards them all instead.
     fn join(&self, messages: &str, state: &str, refresh: u64) -> Result<(), End> {
         let mut questions: Vec<Value> = Vec::new();
         let mut conversation = None;
+        // On a wake, all it said before the `get_messages` answer, in order:
+        // the wait's deadline bounds it.
+        let mut early: Vec<Value> = Vec::new();
         let mut held = Vec::new();
         // A wake pages with a serial drawn after the attachment's. Its client
         // already shows a conversation and waits on the request that woke
@@ -4633,9 +4637,16 @@ impl Forwarder {
                 None => self.next()?,
                 Some(deadline) => match self.next_until(deadline)? {
                     Some(record) => record,
-                    None => return self.follow_unread(questions, held, "unanswered"),
+                    None => return self.follow_unread(early, held, "unanswered"),
                 },
             };
+            if conversation.is_none() {
+                if is_question(&record) {
+                    questions.push(record.clone());
+                } else if record["type"] == "extension_ui_response" {
+                    questions.retain(|question| question["id"] != record["id"]);
+                }
+            }
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
@@ -4648,10 +4659,7 @@ impl Forwarder {
                             .map(Value::take),
                     );
                 }
-                None if is_question(&record) => questions.push(record),
-                None if record["type"] == "extension_ui_response" => {
-                    questions.retain(|question| question["id"] != record["id"]);
-                }
+                None if woke => early.push(record),
                 None if record["type"] != "response" => {}
                 Some(_) if answers(state) => {
                     let read = record["success"] == true && record["data"].is_object();
@@ -4662,7 +4670,7 @@ impl Forwarder {
                         } else {
                             "get_state failed"
                         };
-                        return self.follow_unread(questions, held, why);
+                        return self.follow_unread(early, held, why);
                     }
                     let mut conversation = conversation.unwrap_or_default();
                     self.keep_large_images(&mut conversation);
@@ -4680,7 +4688,8 @@ impl Forwarder {
                         snapshot["historyError"] = json!("paging_unavailable");
                     }
                     self.send(snapshot, true)?;
-                    for record in held {
+                    early.retain(|record| record["type"] == "response");
+                    for record in early.into_iter().chain(held) {
                         self.forward(record)?;
                     }
                     return Ok(());
@@ -4693,12 +4702,13 @@ impl Forwarder {
 
     /// A woken agent could not be read for a snapshot (`why`): no made-up
     /// snapshot replaces the conversation the client shows. It follows the
-    /// agent from here: its open questions, then what it said, so the
-    /// request that woke it is answered once and never sent again. A read's
-    /// late answer matches no request of the client's and is not sent.
-    fn follow_unread(&self, questions: Vec<Value>, held: Vec<Value>, why: &str) -> Result<(), End> {
+    /// agent from its start: all it said before the `get_messages` answer
+    /// (`early`) and after it (`held`), in order, so the request that woke it
+    /// is answered once and never sent again. A read's late answer matches no
+    /// request of the client's and is not sent.
+    fn follow_unread(&self, early: Vec<Value>, held: Vec<Value>, why: &str) -> Result<(), End> {
         eprintln!("session {}: no snapshot for a wake: {why}", self.session);
-        for record in questions.into_iter().chain(held) {
+        for record in early.into_iter().chain(held) {
             self.forward(record)?;
         }
         Ok(())
