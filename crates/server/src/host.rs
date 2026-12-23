@@ -5150,6 +5150,22 @@ mod tests {
         for mode in ["panic", "timeout"] {
             let mut child = NotifyChild::new(mode);
             let dir = child.dir.clone();
+            let startup_deadline = Instant::now() + Duration::from_secs(60);
+            while !dir.join("writer-reached").exists() {
+                if let Some(status) = child.child.as_mut().unwrap().try_wait().unwrap() {
+                    // The child can write the marker immediately before exiting.
+                    assert!(
+                        dir.join("writer-reached").exists(),
+                        "{mode} exited before reaching writer: {status}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < startup_deadline,
+                    "{mode} did not reach writer"
+                );
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
             let (status, timed_out) = child.wait(Duration::from_secs(5));
             assert!(
                 dir.join("writer-reached").exists(),
