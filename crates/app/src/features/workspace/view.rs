@@ -57,47 +57,52 @@ impl Workspace {
         }
     }
 
-    /// What the agents of workspace `index` do: its tabs' panes and the
-    /// sessions left running in the background that still list under
-    /// it (`detached`, looked up once by the caller). A pane without a
-    /// session of its own — a canvas — carries its floating agent's
-    /// state in no cached flag, so the agent itself is read: what it
-    /// does counts, asleep like any other session staying idle. A tab
-    /// not built yet has no panes, so it counts as idle.
+    /// What the agents of workspace `index` do, each counted once by
+    /// [`GroupStatus::of_agent`]: the ones its built tabs hold, the
+    /// sessions its tabs not built yet follow, and the sessions left
+    /// running in the background that still list under it (`detached`,
+    /// looked up once by the caller).
+    ///
+    /// A built pane's flags stay idle until its attach's first snapshot
+    /// lands, and are idle again once a turn ends over a running
+    /// background job, while its server keeps saying the session works:
+    /// so the server's tone counts for the pane's whole life, and a visit
+    /// that builds a restored tab never dips its workspace out of its
+    /// section, which would break a Next / Previous run walking them.
     pub(super) fn space_activity(&self, index: usize, detached: &[Detached], cx: &App) -> Activity {
-        let mut activity = Activity::default();
-        if let Some(space) = self.spaces.get(index) {
-            for id in space.tabs.iter().flat_map(|tab| tab.leaves()) {
-                match self.panes.get(&id) {
-                    Some(pane) if pane.needs_you => activity.needs_you += 1,
-                    Some(pane) if pane.running => activity.working += 1,
-                    // A canvas pane holds no session of its own, so the
-                    // flags above never carry its floating agent: read
-                    // the agent, asleep staying idle.
-                    Some(pane) if pane.session.is_none() => {
-                        if let Some(agent) = self.pane_agent(id, cx) {
-                            let agent = agent.read(cx);
-                            if !agent.listed_asleep(cx) {
-                                if agent.needs_you() {
-                                    activity.needs_you += 1;
-                                } else if agent.is_running() {
-                                    activity.working += 1;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let tabs = self
+            .spaces
+            .get(index)
+            .into_iter()
+            .flat_map(|space| &space.tabs);
+        let held = tabs.flat_map(|tab| match &tab.state {
+            TabState::Built { tree, .. } => tree
+                .leaves()
+                .into_iter()
+                .map(|pane| self.pane_status(pane, cx))
+                .collect::<Vec<_>>(),
+            // No live pane yet: only the server can say what the session
+            // its saved pane follows does.
+            TabState::Unbuilt(saved) => saved
+                .layout
+                .leaves()
+                .into_iter()
+                .filter_map(|pane| pane.served)
+                .map(|served| GroupStatus::of_session(self.tone_here(&served, cx)))
+                .collect(),
+        });
         // A session left running in the background — its tab closed,
         // its detached row still listing under the workspace — is still
         // the workspace's agent: what it does counts, wherever it draws.
-        for session in detached
+        let background = detached
             .iter()
             .filter(|session| session.placement == Placement::Workspace(index))
-        {
-            match GroupStatus::of_session(session.status.as_ref().map(|status| status.tone)) {
+            .map(|session| {
+                GroupStatus::of_session(session.status.as_ref().map(|status| status.tone))
+            });
+        let mut activity = Activity::default();
+        for status in held.chain(background) {
+            match status {
                 GroupStatus::NeedsYou => activity.needs_you += 1,
                 GroupStatus::Working => activity.working += 1,
                 GroupStatus::Idle => {}
@@ -106,8 +111,31 @@ impl Workspace {
         activity
     }
 
+    /// What built pane `id`'s agent does, by its own flags and by the
+    /// tone its server gives the session it follows. A canvas holds no
+    /// session of its own, so no cached flag carries its floating agent's
+    /// state: the agent itself is read, asleep staying idle.
+    fn pane_status(&self, id: PaneId, cx: &App) -> GroupStatus {
+        let Some(pane) = self.panes.get(&id) else {
+            return GroupStatus::Idle;
+        };
+        let agent = self.pane_agent(id, cx);
+        let agent = agent.as_ref().map(|agent| agent.read(cx));
+        let (needs_you, running) = match agent {
+            Some(agent) if pane.session.is_none() => {
+                let awake = !agent.listed_asleep(cx);
+                (awake && agent.needs_you(), awake && agent.is_running())
+            }
+            _ => (pane.needs_you, pane.running),
+        };
+        let tone = agent
+            .and_then(|agent| agent.served())
+            .and_then(|served| self.tone_here(served, cx));
+        GroupStatus::of_agent(needs_you, running, tone)
+    }
+
     /// What the agents of the other workspaces do, for the workspace chip.
-    fn elsewhere_activity(&self, cx: &App) -> Activity {
+    pub(super) fn elsewhere_activity(&self, cx: &App) -> Activity {
         let detached = self.detached_sessions(cx);
         let mut total = Activity::default();
         for (index, _) in self

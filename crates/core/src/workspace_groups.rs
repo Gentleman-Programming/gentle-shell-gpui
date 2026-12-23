@@ -89,16 +89,30 @@ impl GroupStatus {
     }
 
     /// A workspace's section from what its agents do: `working` and
-    /// `needs_you` are its activity counts, `failed` when its server
-    /// lists one of its agents as stopped, failing. A workspace with
-    /// agents in both states goes under Needs you.
-    pub fn of_workspace(working: u64, needs_you: u64, failed: bool) -> Self {
-        if needs_you > 0 || failed {
+    /// `needs_you` are its activity counts, a failed agent counting as
+    /// one that needs you. A workspace with agents in both states goes
+    /// under Needs you.
+    pub fn of_workspace(working: u64, needs_you: u64) -> Self {
+        if needs_you > 0 {
             Self::NeedsYou
         } else if working > 0 {
             Self::Working
         } else {
             Self::Idle
+        }
+    }
+
+    /// What an agent open in a tab does, from the tab's own flags and the
+    /// `tone` its server gives the session it follows. A stopped, failing
+    /// session needs you whatever the flags say; otherwise the flags win,
+    /// and while they are idle the tone decides ([`Self::of_session`]).
+    pub fn of_agent(needs_you: bool, running: bool, tone: Option<Tone>) -> Self {
+        if needs_you || tone == Some(Tone::Error) {
+            Self::NeedsYou
+        } else if running {
+            Self::Working
+        } else {
+            Self::of_session(tone)
         }
     }
 
@@ -467,21 +481,16 @@ mod tests {
         }
     }
 
-    /// A workspace with agents in both states goes under Needs you; a
-    /// failed agent needs you too. Remote tones: waiting or error needs
+    /// A workspace with agents in both states goes under Needs you.
+    /// Remote tones: waiting or error needs
     /// you, working works, quiet or nothing is idle.
     #[test]
     fn statuses_come_from_activity_and_tones() {
         use GroupStatus::*;
-        assert_eq!(
-            GroupStatus::of_workspace(2, 1, false),
-            NeedsYou,
-            "both states"
-        );
-        assert_eq!(GroupStatus::of_workspace(2, 0, true), NeedsYou, "failed");
-        assert_eq!(GroupStatus::of_workspace(0, 1, false), NeedsYou);
-        assert_eq!(GroupStatus::of_workspace(2, 0, false), Working);
-        assert_eq!(GroupStatus::of_workspace(0, 0, false), Idle);
+        assert_eq!(GroupStatus::of_workspace(2, 1), NeedsYou, "both states");
+        assert_eq!(GroupStatus::of_workspace(0, 1), NeedsYou);
+        assert_eq!(GroupStatus::of_workspace(2, 0), Working);
+        assert_eq!(GroupStatus::of_workspace(0, 0), Idle);
         assert_eq!(GroupStatus::of_session(Some(Tone::Waiting)), NeedsYou);
         assert_eq!(GroupStatus::of_session(Some(Tone::Error)), NeedsYou);
         assert_eq!(GroupStatus::of_session(Some(Tone::Working)), Working);
@@ -489,6 +498,39 @@ mod tests {
         // Asleep: idle until the person wakes it and it waits.
         assert_eq!(GroupStatus::of_session(Some(Tone::Asleep)), Idle);
         assert_eq!(GroupStatus::of_session(None), Idle);
+    }
+
+    /// An open agent's flags win over its server's tone, except that a
+    /// failed session always needs you; idle flags leave it to the tone.
+    #[test]
+    fn an_open_agents_status_falls_back_to_its_servers_tone() {
+        use GroupStatus::*;
+        assert_eq!(
+            GroupStatus::of_agent(true, true, Some(Tone::Working)),
+            NeedsYou
+        );
+        assert_eq!(
+            GroupStatus::of_agent(false, true, Some(Tone::Error)),
+            NeedsYou
+        );
+        assert_eq!(
+            GroupStatus::of_agent(false, true, Some(Tone::Waiting)),
+            Working
+        );
+        assert_eq!(GroupStatus::of_agent(false, true, None), Working);
+        assert_eq!(
+            GroupStatus::of_agent(false, false, Some(Tone::Waiting)),
+            NeedsYou
+        );
+        assert_eq!(
+            GroupStatus::of_agent(false, false, Some(Tone::Working)),
+            Working
+        );
+        assert_eq!(
+            GroupStatus::of_agent(false, false, Some(Tone::Asleep)),
+            Idle
+        );
+        assert_eq!(GroupStatus::of_agent(false, false, None), Idle);
     }
 
     /// The sections follow Needs you, Working, Idle, each with its

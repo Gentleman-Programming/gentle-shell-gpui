@@ -15,7 +15,6 @@
 //! as the drawn order does, under every order, Manual included,
 //! because an agent's state moves a row between sections on its own.
 
-use gentle_core::remote_machines::Tone;
 use gentle_core::workspace_groups::{self, FrozenSpace, GroupStatus, WorkspaceGroupBy};
 
 use super::sidebars::Detached;
@@ -105,17 +104,15 @@ impl Workspace {
     /// never changes and no other workspace shares, so a hand-edited
     /// `workspaces.json` that repeats a name still keys each row of its
     /// own — and the section its agents put it in now, in the saved
-    /// list's order. The failing sessions, the detached ones and the
-    /// local session statuses are looked up once for the whole set.
+    /// list's order. The detached sessions are looked up once for the
+    /// whole set.
     pub(super) fn group_keys(&self, cx: &App) -> Vec<FrozenSpace> {
-        let failed = self.failed_here(cx);
         let detached = self.detached_sessions(cx);
-        let statuses = self.statuses_here(cx);
         self.spaces
             .iter()
             .enumerate()
             .map(|(index, space)| FrozenSpace {
-                status: self.space_group_status(index, &failed, &detached, &statuses, cx),
+                status: self.space_group_status(index, &detached, cx),
                 id: space.id,
             })
             .collect()
@@ -420,102 +417,19 @@ impl Workspace {
             .collect()
     }
 
-    /// What section workspace `index` belongs to: an agent waiting for
-    /// an answer or approval, or failed, needs you; one working works;
-    /// the rest is idle. `failed` is this machine's failing sessions,
-    /// `detached` its sessions no tab holds and `statuses` its sessions
-    /// with the tone its server gives each, all looked up once per
-    /// section set. A restored tab not built yet has no live panes to
-    /// ask, so what its server says the session its saved pane follows
-    /// does counts too — classified as the detached sessions are
-    /// ([`GroupStatus::of_session`]): an asleep or quiet one, or a
-    /// session no server lists, keeps the workspace idle. A tab a
-    /// visit just built asks the same server, for the built pane's
-    /// whole life: a built pane that follows a served session and
-    /// whose flags say idle is classified by the tone too, as the
-    /// unbuilt and the detached paths are — the pane's flags stay
-    /// idle until the attach's first snapshot lands, and idle again
-    /// once a turn ends over a running background job, while the
-    /// server keeps saying the session works — so a visit never dips
-    /// its row out of its section, a dip that would break a Next /
-    /// Previous run walking the sections through the visited
-    /// workspace.
+    /// The section workspace `index` lists under, read from the same
+    /// activity its row's dot, the switcher's badge and the chip show
+    /// ([`Workspace::space_activity`]), so the two never disagree.
+    /// `detached` is this machine's sessions no tab holds, looked up
+    /// once per section set.
     pub(super) fn space_group_status(
         &self,
         index: usize,
-        failed: &[String],
         detached: &[Detached],
-        statuses: &[(String, Option<Tone>)],
         cx: &App,
     ) -> GroupStatus {
-        let mut activity = self.space_activity(index, detached, cx);
-        // The sessions this workspace's restored tabs follow: a tab not
-        // built yet counts its saved pane's served id; a tab the visit
-        // just built counts the served id of its own pane, the pane's
-        // own flags staying idle until the attach's first snapshot
-        // lands — a canvas pane holds no session of its own, its
-        // floating agent read live instead, and a pane whose flags say
-        // waiting or working already counts in `space_activity`.
-        let unbuilt = self.spaces[index]
-            .tabs
-            .iter()
-            .filter_map(|tab| tab.state.unbuilt())
-            .flat_map(|saved| saved.layout.leaves())
-            .filter_map(|pane| pane.served);
-        let built = self.spaces[index]
-            .tabs
-            .iter()
-            .flat_map(Tab::leaves)
-            .filter_map(|pane| self.panes.get(&pane))
-            .filter(|pane| pane.session.is_some() && !pane.needs_you && !pane.running)
-            .filter_map(|pane| {
-                pane.session
-                    .as_ref()
-                    .and_then(|session| session.read(cx).served().map(str::to_string))
-            });
-        for served in unbuilt.chain(built) {
-            let tone = statuses
-                .iter()
-                .find(|(id, _)| id == &served)
-                .and_then(|(_, tone)| *tone);
-            match GroupStatus::of_session(tone) {
-                GroupStatus::NeedsYou => activity.needs_you += 1,
-                GroupStatus::Working => activity.working += 1,
-                GroupStatus::Idle => {}
-            }
-        }
-        GroupStatus::of_workspace(
-            activity.working as u64,
-            activity.needs_you as u64,
-            self.space_failed(&self.spaces[index], failed, cx),
-        )
-    }
-
-    /// Whether the server lists one of `space`'s agents as stopped,
-    /// failing: an agent a built tab holds — its pane's own, or the one
-    /// floating in its canvas, the same own-or-floating lookup
-    /// [`Workspace::pane_agent`] and [`Workspace::served_here`] use —
-    /// or the session a restored tab not built yet follows through the
-    /// served id its saved pane carries.
-    fn space_failed(&self, space: &Space, failed: &[String], cx: &App) -> bool {
-        if failed.is_empty() {
-            return false;
-        }
-        let hits = |served: &str| failed.iter().any(|id| id == served);
-        space.tabs.iter().any(|tab| match &tab.state {
-            TabState::Built { tree, .. } => tree.leaves().iter().any(|pane| {
-                self.pane_agent(*pane, cx)
-                    .and_then(|agent| agent.read(cx).served().map(str::to_string))
-                    .is_some_and(|served| hits(&served))
-            }),
-            // A restored tab not built yet has no live panes: the
-            // session its saved pane follows still counts.
-            TabState::Unbuilt(saved) => saved
-                .layout
-                .leaves()
-                .iter()
-                .any(|pane| pane.served.as_deref().is_some_and(hits)),
-        })
+        let activity = self.space_activity(index, detached, cx);
+        GroupStatus::of_workspace(activity.working as u64, activity.needs_you as u64)
     }
 }
 
@@ -528,6 +442,7 @@ mod tests {
     use super::super::render::tests::drawn_workspaces;
     use super::super::{NextWorkspace, Space, Tab, TabState, Workspace};
     use super::{Choice, Folded};
+    use crate::features::palette::Activity;
     use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
@@ -732,6 +647,192 @@ mod tests {
                 (GroupStatus::Idle, vec![1])
             ],
             "after the snapshot the server's tone keeps B working"
+        );
+    }
+
+    /// A restored tab nobody visited follows a session waiting on the
+    /// person: its workspace lists under Needs you, and everything that
+    /// shows its activity — the sidebar row, the switcher's row and the
+    /// chip's sum of the other workspaces — says so too.
+    #[gpui_kit::test]
+    fn a_never_visited_tabs_waiting_session_counts_in_the_section_and_the_badges(
+        cx: &mut TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-group-unvisited-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("B");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(scratch.0.join("A")).unwrap();
+        let mut b = Space::new("B".into(), root.clone());
+        b.tabs.push(restored(1, "b", root.clone()));
+        let spaces = vec![b, Space::new("A".into(), scratch.0.join("A"))];
+        let mut waiting = SessionInfo::named("b", "b");
+        waiting.cwd = Some(root.to_string_lossy().into_owned());
+        waiting.activity = Some(Wire::Waiting);
+        let _server_end = serve_here(cx, &scratch.0, vec![waiting]);
+        cx.update(|cx| cx.set_global(Choice(WorkspaceGroupBy::Status)));
+        let (ws, cx) = drawn_workspaces(cx, spaces, 1, 1000., 1.);
+        assert_eq!(
+            drawn(&ws, &cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ]
+        );
+        let asks = Activity {
+            working: 0,
+            needs_you: 1,
+        };
+        ws.read_with(&cx, |ws, cx| {
+            assert!(!ws.spaces[0].tabs[0].is_built(), "nobody visited B");
+            let row = ws.sidebar_spaces(cx).into_iter().find(|row| row.index == 0);
+            assert_eq!(row.unwrap().activity, asks, "the sidebar's row");
+            let row = ws.workspace_rows(cx).into_iter().find(|row| row.index == 0);
+            assert_eq!(row.unwrap().activity, asks, "the switcher's row");
+            assert_eq!(ws.elsewhere_activity(cx), asks, "the workspace chip");
+        });
+    }
+
+    /// The agent floating over a canvas falls back to its server's tone
+    /// as a pane's own does: its turn is over, its flags idle, while the
+    /// server still lists its session working over a background job.
+    #[gpui_kit::test]
+    fn an_idle_canvas_agent_the_server_lists_working_keeps_its_workspace_working(
+        cx: &mut TestAppContext,
+    ) {
+        use std::rc::Rc;
+
+        use gpui_kit::{AppContext, Focusable, Modifiers, point, px};
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        use super::super::render::tests::drawn_workspace;
+        use crate::features::canvas::CanvasView;
+        use crate::shared::pane::{PaneFactories, PaneItem};
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-group-canvas-tone-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        // A canvas pane factory like the app's own.
+        cx.update(|_, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                let focus = view.focus_handle(cx);
+                let title = view.clone();
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    view: view.into(),
+                    focus,
+                    title: Rc::new(move |cx| title.read(cx).title()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // A canvas tab opens over a file of its own.
+        let board = root.join("board.json");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Canvas, board.clone(), None, None, window, cx)
+            })
+        });
+        draw(&mut cx);
+        // The canvas's agent button starts the floating conversation. It
+        // has no debug selector, so the click lands where the canvas
+        // always puts it: the centered tool bar's own place for the
+        // button, read from the pane it floats over.
+        let pane = cx
+            .debug_bounds("workspace-sibling-pane")
+            .expect("the canvas pane is drawn");
+        let bar_half = 262.5;
+        let agent_from_bar_left = 473.;
+        let at = point(
+            pane.center().x + px(agent_from_bar_left - bar_half),
+            pane.bottom() - px(36.),
+        );
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        // The agent runs on this machine's server as "c1", which the
+        // server lists as working.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.focused_pane().expect("the canvas pane");
+                let canvas = ws.canvas_view(pane).expect("a canvas pane");
+                let agent = canvas
+                    .read(cx)
+                    .agent_session()
+                    .expect("the floating agent started");
+                agent.update(cx, |session, _| session.follow_served(Some("c1".into())));
+            })
+        });
+        let mut working = SessionInfo::named("c1", "c1");
+        working.cwd = Some(root.to_string_lossy().into_owned());
+        working.activity = Some(Wire::Working);
+        // The drawn-window test's context differs, so it sets the socket
+        // up itself, the same way the helper does: the binding below
+        // keeps the other end alive, as the helper's caller does.
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_this_machine(
+                pi_rpc::remote::Connection::plain(
+                    pi_rpc::remote::Stream::Unix(ours),
+                    "here".into(),
+                )
+                .unwrap(),
+                vec![working],
+                cx,
+            );
+        });
+        let _server_end = theirs;
+        cx.update(|_, cx| cx.set_global(Choice(WorkspaceGroupBy::Status)));
+        workspace.read_with(&cx, |ws, cx| {
+            let pane = ws.focused_pane().expect("the canvas pane");
+            let agent = ws.pane_agent(pane, cx).expect("the floating agent");
+            let agent = agent.read(cx);
+            assert!(!agent.needs_you() && !agent.is_running(), "idle flags");
+            assert_eq!(
+                ws.space_activity(0, &ws.detached_sessions(cx), cx),
+                Activity {
+                    working: 1,
+                    needs_you: 0,
+                },
+                "counted once, by the server's tone"
+            );
+        });
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Working, vec![0])]
         );
     }
 
