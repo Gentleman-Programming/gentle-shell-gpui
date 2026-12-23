@@ -719,6 +719,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    ("Agents", "Search prompt history", "ctrl-shift-r", session::OpenHistory, Some(session::CONTEXT)),
     ("Agents", "Delete to line start", "ctrl-u", session::DeleteToLineStart, Some(session::CONTEXT)),
     ("Agents", "Delete to line end", if cfg!(target_os = "macos") { "ctrl-k" } else { "ctrl-shift-k" }, session::DeleteToLineEnd, Some(session::CONTEXT)),
     ("Agents", "Clear composer", "ctrl-c", session::ClearComposer, Some(session::CONTEXT)),
@@ -727,7 +728,6 @@ crate::app::shortcuts::define_shortcuts! {
     // leader: shift makes it another chord.
     ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
-    ("Agents", "Search prompt history", "ctrl-shift-r", session::OpenHistory, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
     ("Agents", "New session (new tab)", command("cmd-n", "ctrl-n"), NewTab, Some(session::CONTEXT)),
