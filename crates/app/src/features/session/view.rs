@@ -107,6 +107,9 @@ const NARROW: f32 = 520.;
 const TINY: f32 = 420.;
 /// The composer's widest width (rem-scaled, as `NARROW`).
 const COMPOSER_MAX: f32 = 720.;
+/// Stderr lines the stopped card shows: the agent's whole tail (12 lines)
+/// plus the reason line the remote relay appends after them.
+const STOPPED_CARD_STDERR_LINES: usize = 13;
 
 /// The space between the pane's sides and the composer: less in a narrow
 /// pane.
@@ -1177,6 +1180,33 @@ impl SessionView {
             })
     }
 
+    /// The stopped card's title and body: the exit code (or "unknown"),
+    /// then the agent's last stderr lines.
+    pub(super) fn stopped_card_text(&self, cx: &App) -> Option<(String, String)> {
+        let BackendStatus::Exited(code) = &self.backend.status else {
+            return None;
+        };
+        let exit = language::text(cx, "session.view.exit_code");
+        let code = code.map_or_else(
+            || language::text(cx, "session.view.unknown"),
+            |c| c.to_string(),
+        );
+        let stderr = self
+            .backend
+            .stderr
+            .iter()
+            .rev()
+            .take(STOPPED_CARD_STDERR_LINES)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some((
+            language::text(cx, "session.view.stopped"),
+            format!("{exit} {code}.\n{stderr}"),
+        ))
+    }
+
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A backend that couldn't start is tried again; one that stopped is
         // restarted on the tab's conversation.
@@ -1222,27 +1252,7 @@ impl SessionView {
                 language::text(cx, "session.view.could_not_start"),
                 error.clone(),
             ),
-            BackendStatus::Exited(code) => {
-                let exit = language::text(cx, "session.view.exit_code");
-                let code = code.map_or_else(
-                    || language::text(cx, "session.view.unknown"),
-                    |c| c.to_string(),
-                );
-                let stderr = self
-                    .backend
-                    .stderr
-                    .iter()
-                    .rev()
-                    .take(12)
-                    .rev()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (
-                    language::text(cx, "session.view.stopped"),
-                    format!("{exit} {code}.\n{stderr}"),
-                )
-            }
+            BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
         Some(
             ui::card()
@@ -1480,7 +1490,10 @@ impl SessionView {
                     ));
                 }
                 if let Some(error) = error {
-                    column = column.child(notice_card(NoticeLevel::Error, error));
+                    column = column.child(
+                        self.expired_login_card(ix, error, cx)
+                            .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
+                    );
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1544,9 +1557,41 @@ impl SessionView {
                     .child(notice_card(*level, text))
                     .child(hint)
                     .into_any_element(),
-                None => notice_card(*level, text).into_any_element(),
+                None => (*level == NoticeLevel::Error)
+                    .then(|| self.expired_login_card(ix, text, cx))
+                    .flatten()
+                    .unwrap_or_else(|| notice_card(*level, text))
+                    .into_any_element(),
             },
         }
+    }
+
+    /// In place of the raw refresh error (a stack trace) when a provider's
+    /// login expired: what happened, and the Sign in screen that fixes it.
+    fn expired_login_card(&self, ix: usize, error: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let provider = gentle_core::provider_login::expired_login(error)?;
+        let text = language::text(cx, "session.view.expired_login").replace(
+            "{}",
+            &gentle_core::usage::subscription::humanize_provider_id(provider),
+        );
+        Some(
+            notice_card(NoticeLevel::Error, &text)
+                .debug_selector(move || format!("expired-login-{ix}"))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(move || format!("expired-login-sign-in-{ix}"))
+                        .child(
+                            ActionButton::new(("expired-login-sign-in", ix))
+                                .small()
+                                .icon(Icon::new(IconName::LogIn))
+                                .label(language::text(cx, "providers.sign_in"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(super::SessionEvent::OpenProviders)
+                                })),
+                        ),
+                ),
+        )
     }
 
     /// Under a request that failed with Z.AI's balance error (code 1113),
@@ -3029,6 +3074,9 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
             .on_action(cx.listener(Self::on_toggle_voice))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
+            .on_action(cx.listener(Self::clear_composer))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))

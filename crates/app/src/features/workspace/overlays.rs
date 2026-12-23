@@ -78,6 +78,10 @@ impl Workspace {
                     // Renaming happens in place; the switcher stays open.
                     this.rename_workspace(*index, name.clone(), cx);
                 }
+                PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
+                    // Removed in place too; the switcher stays open.
+                    this.forget_folder(folder, cx);
+                }
                 PaletteEvent::Run(action) => {
                     this.close_overlay(window, cx);
                     this.run_palette_action(action.clone(), window, cx);
@@ -341,6 +345,7 @@ impl Workspace {
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
+            PaletteAction::ForgetFolder(folder) => self.forget_folder(&folder, cx),
             PaletteAction::SelectMachine(fingerprint) => {
                 self.selected_machine = Some(fingerprint);
                 cx.notify();
@@ -544,7 +549,10 @@ impl Workspace {
             window.push_notification(Notification::warning(unavailable), cx);
             return;
         };
-        let opening = matches!(start, StartTerminal::Open { .. });
+        let opened_in = match &start {
+            StartTerminal::Open { cwd, .. } => Some(cwd.clone()),
+            StartTerminal::Attach(_) => None,
+        };
         let machine = target.0.fingerprint.clone();
         let title: SharedString = format!(
             "{} · {}",
@@ -565,7 +573,24 @@ impl Workspace {
                         // Don't bring back a pane that was closed while attaching.
                         return;
                     }
-                    if opening {
+                    if let Some(cwd) = opened_in {
+                        // Where it lists (under a machine workspace holding
+                        // it) until its machine lists it.
+                        let alive: Vec<(String, String)> = this
+                            .panes
+                            .values()
+                            .filter_map(|entry| {
+                                let view = entry.terminal_view()?.read(cx);
+                                let (machine, id) = view.relay_terminal()?;
+                                Some((machine.to_owned(), id.to_owned()))
+                            })
+                            .collect();
+                        this.machine_spaces.opened(
+                            &machine,
+                            connection.id(),
+                            &cwd,
+                            |machine, id| alive.iter().any(|(m, i)| m == machine && i == id),
+                        );
                         remote::refresh_terminals(&machine, cx);
                     }
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
@@ -1255,20 +1280,20 @@ impl Workspace {
                 }
                 SettingsEvent::ShellCommand(text) => {
                     let view = view.downgrade();
-                    let report = move |result: Result<(), String>, cx: &mut App| {
-                        let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
-                    };
                     match this.active_session() {
                         Some(session) => session.update(cx, |session, cx| {
-                            session.run_extension_command(text.clone(), cx, report)
+                            let view = view.clone();
+                            session.run_extension_command(text.clone(), cx, move |result, _, cx| {
+                                let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                            })
                         }),
-                        None => report(
-                            Err(language::text(
+                        None => {
+                            let result = Err(language::text(
                                 cx,
                                 "workspace.overlay.need_agent_tab_setting",
-                            )),
-                            cx,
-                        ),
+                            ));
+                            let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                        }
                     }
                 }
             },
@@ -1379,7 +1404,17 @@ impl Workspace {
     /// The Sign in screen for the active agent: another machine's, when it
     /// follows one of its sessions, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_machine(cx) {
+        self.open_providers_on(self.active_machine(cx), window, cx);
+    }
+
+    /// The Sign in screen of `machine`, else this computer's.
+    pub(super) fn open_providers_on(
+        &mut self,
+        machine: Option<crate::features::providers::OnMachine>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match machine {
             Some(machine) => {
                 let view = cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx));
                 self.attach_providers(view, window, cx);
@@ -1395,11 +1430,18 @@ impl Workspace {
         self.attach_providers(view, window, cx);
     }
 
-    /// The other machine the active agent runs on, when it follows one of
+    /// The other machine the active agent runs on ([`Self::machine_of`]).
+    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
+        Self::machine_of(&self.active_session()?, cx)
+    }
+
+    /// The other machine `session`'s agent runs on, when it follows one of
     /// its sessions: its credentials are that machine's. This machine's own
     /// server's sessions use this computer's.
-    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
-        let session = self.active_session()?;
+    pub(super) fn machine_of(
+        session: &Entity<SessionView>,
+        cx: &App,
+    ) -> Option<crate::features::providers::OnMachine> {
         let at = session.read(cx).remote_session()?;
         (at.machine != gentle_core::remote_machines::THIS_MACHINE).then(|| {
             crate::features::providers::OnMachine {
@@ -1430,7 +1472,13 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
-                    for tab in this.sessions() {
+                    // A canvas' floating agent signs in from its own buttons.
+                    let agents: Vec<_> = this
+                        .panes
+                        .keys()
+                        .filter_map(|id| this.pane_agent(*id, cx))
+                        .collect();
+                    for tab in agents {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {
                             tab.update(cx, |session, cx| session.reload_credentials(window, cx));
@@ -1864,7 +1912,7 @@ mod tests {
 
         use super::super::super::render::tests::drawn_workspace;
         use super::super::super::{Overlay, PaletteAction, Space, Workspace};
-        use crate::features::providers::ProvidersView;
+        use crate::features::providers::{ProvidersEvent, ProvidersView};
         use crate::features::remote::{
             self, OpenSession, SavedMachine, SessionRef, TestLoginConnections,
         };
@@ -2035,6 +2083,91 @@ mod tests {
             sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
                 assert_eq!(view.machine(), Some(fingerprint.as_str()));
             });
+        }
+
+        /// Opens a canvas tab and, with its toolbar's button, the agent that
+        /// floats in it; `starts` counts the backends that would start.
+        fn canvas_agent(
+            workspace: &Entity<Workspace>,
+            dir: &Scratch,
+            starts: std::rc::Rc<std::cell::Cell<usize>>,
+            cx: &mut VisualTestContext,
+        ) -> Entity<crate::features::session::SessionView> {
+            use crate::features::canvas::CanvasView;
+            use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+            use gpui_kit::{AppContext as _, Focusable as _};
+            cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(starts));
+                let mut factories = PaneFactories::get(cx);
+                factories.canvas = Some(std::rc::Rc::new(|path, window, cx| {
+                    let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                    PaneItem {
+                        kind: PaneKind::Canvas,
+                        focus: view.focus_handle(cx),
+                        view: view.into(),
+                        title: std::rc::Rc::new(|_| "canvas".into()),
+                        unsaved: None,
+                    }
+                }));
+                cx.set_global(factories);
+                let path = dir.0.join("canvas.json");
+                workspace.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
+                });
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds("canvas-agent").expect("its Agent button");
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, cx| {
+                ws.pane_agent(ws.focused_pane().unwrap(), cx)
+                    .expect("its agent")
+            })
+        }
+
+        /// A Sign in button in a canvas' floating agent signs in where that
+        /// agent runs, this computer, while the workspace's active agent
+        /// follows another machine; a button in that tab still goes there.
+        #[gpui_kit::test]
+        fn a_sign_in_button_goes_where_its_agent_runs(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, fingerprint) = studio(cx, "canvas", hello);
+            let remote = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            let local = canvas_agent(&workspace, &dir, Default::default(), &mut cx);
+            workspace.read_with(&cx, |ws, cx| {
+                assert!(ws.active_machine(cx).is_some(), "the remote tab's")
+            });
+            for (session, machine) in [(local, None), (remote, Some(fingerprint.as_str()))] {
+                session.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx)
+                    .read_with(&cx, |view, _| assert_eq!(view.machine(), machine));
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// A sign-in saved on this computer reaches a canvas' floating agent
+        /// too: one that can't reload its credentials in place restarts.
+        #[gpui_kit::test]
+        fn a_sign_in_here_reaches_a_canvas_agent(cx: &mut TestAppContext) {
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "canvas-reload", hello);
+            let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let agent = canvas_agent(&workspace, &dir, starts.clone(), &mut cx);
+            // Only the canvas' agent is left to hear of it.
+            workspace.update(&mut cx, |ws, _| {
+                ws.panes.retain(|_, pane| pane.session.is_none());
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_providers_here(window, cx));
+            });
+            let before = starts.get();
+            sign_in(&workspace, &mut cx)
+                .update(&mut cx, |_, cx| cx.emit(ProvidersEvent::Changed(None)));
+            cx.run_until_parked();
+            assert_eq!(starts.get(), before + 1, "the canvas' agent restarted");
+            drop(agent);
         }
 
         /// A local tab's Sign in stays this computer's.
