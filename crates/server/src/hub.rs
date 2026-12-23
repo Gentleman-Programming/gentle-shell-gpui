@@ -51,6 +51,44 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// How long a machine has to answer what the phone asks.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long a machine has to answer `bot_assignment_start`: its new agent's
+/// start, then the prompt's receipt (`host.rs`), and a little more for the
+/// rest of the start (#987). The start's part is this server's own setting:
+/// a machine doesn't say its.
+fn bot_start_answer_deadline() -> Duration {
+    crate::host::bot_start_deadline() + crate::host::FILE_DEADLINE + Duration::from_secs(5)
+}
+
+/// How long a machine has to answer `message`.
+fn answer_deadline(message: &Value) -> Duration {
+    if message["type"] == "bot_assignment_start" {
+        bot_start_answer_deadline()
+    } else {
+        ANSWER_DEADLINE
+    }
+}
+
+/// How long a session its machine last listed as hibernated has to send its
+/// snapshot: attaching starts its agent again first, a bot's within its
+/// start deadline (`host.rs`), then the snapshot's reads.
+fn wake_answer_deadline() -> Duration {
+    crate::host::bot_start_deadline() + ANSWER_DEADLINE
+}
+
+/// How long session `session`, as `seen` last listed it, has to send its
+/// snapshot.
+fn snapshot_deadline(seen: &Seen, session: &str) -> Duration {
+    if seen
+        .sessions
+        .iter()
+        .any(|listed| listed.id == session && listed.hibernated)
+    {
+        wake_answer_deadline()
+    } else {
+        ANSWER_DEADLINE
+    }
+}
+
 /// How long a machine has to say its theme: the phone's list waits for all.
 const THEME_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -265,7 +303,7 @@ impl Link {
     /// Send `message`, which carries `id`, and wait for the message
     /// answering it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
-        self.ask_within(id, message, ANSWER_DEADLINE)
+        self.ask_within(id, message, answer_deadline(message))
     }
 
     /// The theme its machine's app wears; `None` without the app.
@@ -821,10 +859,11 @@ impl Hub {
                 .spawn(move || dispatch(&incoming, &pending, &session, records, &behind))
                 .map_err(|error| Failure::Unreachable(error.to_string()))?;
         }
+        let deadline = snapshot_deadline(&link.seen.lock().unwrap(), session);
         connection
             .send(&wire::attach(session))
             .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
-        let snapshot = match received.recv_timeout(ANSWER_DEADLINE) {
+        let snapshot = match received.recv_timeout(deadline) {
             Ok(message) if message["type"] == "snapshot" => message,
             Ok(message) => return Err(refusal(&message)),
             Err(_) => {
@@ -1469,6 +1508,49 @@ fn named(tailnet: Option<&str>, hostname: impl FnOnce() -> Option<String>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bot_start_waits_for_its_agent_to_start_and_take_the_prompt() {
+        let start = json!({"type": "bot_assignment_start", "id": "bot-run-1"});
+        let budget = crate::host::bot_start_deadline() + crate::host::FILE_DEADLINE;
+        assert!(
+            answer_deadline(&start) > budget,
+            "{:?} does not cover {budget:?}",
+            answer_deadline(&start)
+        );
+        for kind in [
+            "bot_assignment_status",
+            "bot_assignment_list",
+            "list",
+            "open",
+        ] {
+            let message = json!({"type": kind, "id": "x"});
+            assert_eq!(answer_deadline(&message), ANSWER_DEADLINE, "{kind}");
+        }
+    }
+
+    #[test]
+    fn only_a_hibernated_session_waits_for_its_agent_to_wake_for_its_snapshot() {
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        seen.listed(wire::parse_sessions(&json!({
+            "type": "sessions",
+            "sessions": [
+                {"id": "asleep", "title": "Asleep", "state": "idle", "hibernated": true},
+                {"id": "awake", "title": "Awake", "state": "idle"},
+            ],
+        })));
+        // A bot's agent wakes within its start deadline (host.rs), then
+        // answers the snapshot's reads as an awake one does.
+        let wake = crate::host::bot_start_deadline() + ANSWER_DEADLINE;
+        assert!(
+            snapshot_deadline(&seen, "asleep") >= wake,
+            "{:?} does not cover {wake:?}",
+            snapshot_deadline(&seen, "asleep")
+        );
+        assert_eq!(snapshot_deadline(&seen, "awake"), ANSWER_DEADLINE);
+        assert_eq!(snapshot_deadline(&seen, "unlisted"), ANSWER_DEADLINE);
+    }
 
     #[test]
     fn a_desktop_widget_is_the_answer_to_its_request() {

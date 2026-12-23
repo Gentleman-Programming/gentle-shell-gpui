@@ -207,6 +207,7 @@ if [ "$#" -gt 2 ]; then
   printf 'resume\n' >> bot-launches
 fi
 [ ! -f wrong-home ] || file="$PWD/outside.jsonl"
+[ ! -f slow-start ] || sleep 7
 while IFS= read -r line; do
   case "$line" in
     *'"type":"extension_ui_response"'*) printf '%s\n' "$line" >> bot-answers; continue ;;
@@ -744,6 +745,94 @@ fn bot_run_delivers_only_on_owner_start_and_resumes_as_a_normal_session() {
     assert_eq!(
         std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
         commands
+    );
+}
+
+#[test]
+fn bot_run_waits_for_an_agent_that_starts_slowly() {
+    let scratch = Scratch::new("br-slow");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    // Longer than the 5 s an agent has to name its conversation file once
+    // it runs: a cold start on Windows or WSL takes that long.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let start = bot_run("bot_assignment_start", &bot, &assignment);
+    let started = run_request(&client, &start);
+    let session = started["sessionId"].clone();
+    assert_eq!(started, bot_run_status(&start, "delivered", &session));
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn bot_run_gives_up_on_a_slow_agent_after_the_configured_timeout() {
+    let scratch = Scratch::new("br-limit");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    // Slower than the timeout set here, well within the default one.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "1")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(run["type"], "error", "{run}");
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "notDelivered", "{status}");
+    assert!(!project.join("bot-prompts").exists());
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert!(log.contains("did not answer within 1s"), "{log}");
+}
+
+#[test]
+fn an_invalid_bot_start_timeout_is_logged_and_the_default_applies() {
+    let scratch = Scratch::new("br-bad");
+    bot_launcher(&scratch);
+    std::fs::write(scratch.0.join("project/slow-start"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "90s")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(run["state"], "delivered", "{run}");
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert!(
+        log.contains("=90s: not a number of seconds above 0; using 60"),
+        "{log}"
     );
 }
 
@@ -4845,6 +4934,33 @@ fn stop_ends_the_server_and_its_sessions() {
     assert_eq!(detached["reason"], "the server stopped");
     let status = scratch.command("status").output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
+}
+
+/// A server that listens but doesn't greet yet (restoring slow bots, say) is
+/// running: `stop` fails saying so, never "not running". One that holds no
+/// server lock is some other program at a stale endpoint, not a server.
+#[test]
+fn stop_fails_when_the_server_listens_but_does_not_answer() {
+    let scratch = Scratch::new("stopmute");
+    let state = scratch.project().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // With nothing listening it isn't running, as before.
+    let idle = scratch.command("stop").output().unwrap();
+    assert!(idle.status.success(), "{idle:?}");
+    assert_eq!(String::from_utf8_lossy(&idle.stdout), "not running\n");
+    // Connections wait in its backlog, never accepted or greeted.
+    let listener = std::os::unix::net::UnixListener::bind(state.join("server.sock")).unwrap();
+    let stale = scratch.command("stop").output().unwrap();
+    assert!(stale.status.success(), "{stale:?}");
+    assert_eq!(String::from_utf8_lossy(&stale.stdout), "not running\n");
+    let lock = std::fs::File::create(state.join("server.endpoint.lock")).unwrap();
+    lock.lock().unwrap();
+    let stopped = scratch.command("stop").output().unwrap();
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(!stopped.status.success(), "{stopped:?}");
+    assert_eq!(String::from_utf8_lossy(&stopped.stdout), "");
+    assert!(stderr.contains("the server did not answer"), "{stderr}");
+    drop(listener);
 }
 
 /// `pi_rpc::remote::ssh::connect` as the app runs it, with a stand-in

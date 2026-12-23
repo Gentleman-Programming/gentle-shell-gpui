@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -168,7 +168,44 @@ const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
 
 /// How long an agent has to say which conversation file it writes.
-const FILE_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const FILE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long a bot's new agent has to start and say which conversation file
+/// it writes: a cold start loads every Pi package and can take far longer
+/// than [`FILE_DEADLINE`] (#987). One whose output ends (it exits and
+/// nothing it started keeps its stdout open) fails at once.
+/// [`BOT_START_TIMEOUT`] changes it.
+const DEFAULT_BOT_START: Duration = Duration::from_secs(60);
+
+/// The variable that sets [`bot_start_deadline`], in whole seconds.
+const BOT_START_TIMEOUT: &str = "GENTLE_SHELL_SERVER_BOT_START_TIMEOUT";
+
+/// How long a bot's new agent has to start here: what
+/// [`BOT_START_TIMEOUT`] says, read once, else [`DEFAULT_BOT_START`].
+pub(crate) fn bot_start_deadline() -> Duration {
+    static DEADLINE: OnceLock<Duration> = OnceLock::new();
+    *DEADLINE.get_or_init(|| {
+        let Some(given) = std::env::var_os(BOT_START_TIMEOUT).filter(|given| !given.is_empty())
+        else {
+            return DEFAULT_BOT_START;
+        };
+        parse_bot_start(&given.to_string_lossy()).unwrap_or_else(|| {
+            eprintln!(
+                "{BOT_START_TIMEOUT}={}: not a number of seconds above 0; using {}",
+                given.display(),
+                DEFAULT_BOT_START.as_secs()
+            );
+            DEFAULT_BOT_START
+        })
+    })
+}
+
+/// A timeout in whole seconds, above 0; `u32` keeps the sums made with it
+/// in range.
+fn parse_bot_start(given: &str) -> Option<Duration> {
+    let seconds = given.trim().parse::<u32>().ok().filter(|s| *s > 0)?;
+    Some(Duration::from_secs(seconds.into()))
+}
 
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
@@ -3816,8 +3853,11 @@ impl Server {
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
         let state = process
-            .request_blocking(json!({"type":"get_state"}), FILE_DEADLINE)
-            .map_err(|_| file_error)?;
+            .request_blocking(json!({"type":"get_state"}), bot_start_deadline())
+            .map_err(|error| {
+                eprintln!("bot {bot_id}: could not read its conversation file: {error:#}");
+                file_error
+            })?;
         let file = state.data["sessionFile"]
             .as_str()
             .filter(|file| {
@@ -4887,6 +4927,15 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_start_timeout_is_whole_seconds_above_zero() {
+        assert_eq!(parse_bot_start("180"), Some(Duration::from_secs(180)));
+        assert_eq!(parse_bot_start(" 1 "), Some(Duration::from_secs(1)));
+        for bad in ["0", "-5", "1.5", "90s", "soon", "4294967296"] {
+            assert_eq!(parse_bot_start(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {

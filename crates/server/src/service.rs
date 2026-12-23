@@ -220,9 +220,22 @@ fn keep_std_handles_here() {
 
 /// Ask the server to stop its sessions and exit, and wait until it has.
 pub fn stop(paths: &Paths) -> Result<()> {
-    let Ok(connection) = connect(paths) else {
+    let Ok(socket) = local::connect(paths) else {
         println!("not running");
         return Ok(());
+    };
+    let connection = match join(socket) {
+        Ok(connection) => connection,
+        // One that listens but doesn't answer (restoring slow bots) still
+        // runs, and holds its lock.
+        Err(error) if local::lock_held(paths) || local::bind_in_progress(paths) => {
+            return Err(error);
+        }
+        // Another program took a stale endpoint (a reused port on Windows).
+        Err(_) => {
+            println!("not running");
+            return Ok(());
+        }
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
