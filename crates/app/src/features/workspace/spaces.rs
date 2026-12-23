@@ -109,6 +109,16 @@ impl Workspace {
         );
     }
 
+    /// The user removed `folder` from the recent folders: it isn't offered
+    /// again until it is opened or closed as a workspace. `folder` is the
+    /// stored entry and is matched as is: canonicalizing it could pick a
+    /// different entry (a symlink to another remembered folder).
+    pub(super) fn forget_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        gentle_core::workspaces::forget_folder(&mut self.recent_folders, folder);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// The recent folders that still exist, most recent first. One gone from
     /// disk stays remembered (an unplugged drive may come back).
     pub(super) fn recent_folders(&self) -> Vec<PathBuf> {
@@ -192,13 +202,75 @@ impl Workspace {
             // It is the selection now, not a machine.
             self.selected_machine = None;
         }
-        self.spaces[index].last_active = workspaces::now();
-        self.remember_folder(self.spaces[index].root.clone());
+        self.record_workspace_visit(index);
         if changed {
             cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    fn record_workspace_visit(&mut self, index: usize) {
+        self.spaces[index].last_active = workspaces::now();
+        self.remember_folder(self.spaces[index].root.clone());
+    }
+
+    /// Select for a guarded create. Persist the live snapshot on the UI thread
+    /// before changing focus, notifying observers, or touching tabs. The
+    /// atomic store leaves the old catalog on disk if the save fails.
+    pub(super) fn save_workspace_selection(
+        &mut self,
+        index: usize,
+        appended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let previous = self.current;
+        let last_active = self.spaces[index].last_active;
+        let recent_folders = self.recent_folders.clone();
+        self.current = index;
+        self.record_workspace_visit(index);
+        if let Err(error) = workspaces::save(&self.snapshot(cx)) {
+            self.current = previous;
+            self.recent_folders = recent_folders;
+            if appended {
+                // `push_space` told the grouped freeze about it.
+                if let Some(space) = self.spaces.pop() {
+                    self.grouped_view.removed(space.id);
+                }
+            } else {
+                self.spaces[index].last_active = last_active;
+            }
+            return Err(error);
+        }
+
+        // Like any other switch, it ends a run of Next / Previous.
+        self.workspace_cycle = None;
+        self.close_popups(window, cx);
+        self.clear_tab_selection(cx);
+        self.selected_machine = None;
+        self.dismiss_floating_terminal(cx);
+        // A native tab activation can start a restored agent or terminal.
+        // Leave those tabs dormant until the Desktop user opens one.
+        if appended
+            && self.spaces.len() == 1
+            && matches!(self.overlay, Some((Overlay::Explorer(_), _)))
+        {
+            self.close_overlay(window, cx);
+        } else if self.overlay.is_none()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_sheet(cx)
+        {
+            self.focus_active(window, cx);
+        }
+        if appended || index != previous {
+            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+        // An open switcher lists a new workspace and moves its current mark
+        // at once, as after `create_workspace`.
+        self.refresh_open_switcher(cx);
+        cx.notify();
+        Ok(())
     }
 
     /// Next / previous workspace in the order the keyboard walks — the
@@ -546,43 +618,50 @@ impl Workspace {
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
+        self.replace_workspace_name(index, &name);
+        self.workspace_name_committed(index, cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Every committed rename reaches an open switcher from here — the
+    /// switcher's own (which stays open), the CLI's (`gsd workspace
+    /// rename`), the guarded one and the sidebar's rename field — so its
+    /// row takes the committed name, keeping its place on the next refresh
+    /// instead of dropping and appending the renamed workspace as new. The
+    /// row is named by the workspace's id — its identity, which a deletion
+    /// behind the switcher or a duplicate name never confuses — not by the
+    /// index the rename was given, which a deletion may have compacted away
+    /// from the rows' cached ones.
+    ///
+    /// It also ends a run of Next / Previous: a rename can take the
+    /// workspace out of the search's matches, so the rows the run holds may
+    /// no longer match what the sidebar draws. Neither freeze needs a call:
+    /// their rows are keyed by the workspace's id, which a rename never
+    /// changes, so the renamed row keeps its frozen place in its section.
+    pub(super) fn workspace_name_committed(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.workspace_cycle = None;
+        if let (Some(space), Some((Overlay::Palette(view), _))) =
+            (self.spaces.get(index), &self.overlay)
+        {
+            let (id, name) = (space.id, space.name.clone());
+            view.update(cx, |view, cx| view.workspace_renamed(id, name, cx));
+        }
+    }
+
+    /// Only the live name: once the rename stands, the caller reports it
+    /// with [`Self::workspace_name_committed`].
+    pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
-        let name = workspaces::unique_name(others, &name);
-        // A rename can take the workspace out of the search's matches,
-        // so the rows a captured run holds no longer match what the
-        // sidebar draws: like any change to the drawn rows, the rename
-        // ends the run — the CLI's rename and the sidebar's field both
-        // reach this one path.
-        self.workspace_cycle = None;
-        let mut committed = None;
-        if let Some(space) = self.spaces.get_mut(index) {
-            // Neither freeze needs a call: their rows are keyed by the
-            // workspace's id, which a rename never changes, so the
-            // renamed row keeps its frozen place in its section instead
-            // of dropping to the end.
-            space.name = name.clone();
-            committed = Some((space.id, name));
-        }
-        // Every committed rename reaches an open switcher from here — the
-        // switcher's own (which stays open), the CLI's (`gsd workspace
-        // rename`) and the sidebar's rename field — so its row takes the
-        // committed name, keeping its place on the next refresh instead of
-        // dropping and appending the renamed workspace as new. The row is
-        // named by the workspace's id — its identity, which a deletion
-        // behind the switcher or a duplicate name never confuses — not by
-        // the index the rename was given, which a deletion may have
-        // compacted away from the rows' cached ones.
-        if let (Some((id, name)), Some((Overlay::Palette(view), _))) = (committed, &self.overlay) {
-            let view = view.clone();
-            view.update(cx, |view, cx| view.workspace_renamed(id, name, cx));
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        let name = workspaces::unique_name(others, name);
+        self.spaces
+            .get_mut(index)
+            .map(|space| std::mem::replace(&mut space.name, name))
     }
 
     pub(super) fn confirm_delete_workspace(
@@ -1070,6 +1149,55 @@ mod tests {
             assert_eq!(ws.recent_folders(), [a.clone(), c.clone()]);
             assert_eq!(ws.snapshot(cx).recent_folders, remembered);
         });
+    }
+
+    /// Issue #1075: a recent folder the user removes is gone from the list
+    /// and from what is saved, until it is opened as a workspace again.
+    #[gpui::test]
+    fn a_removed_recent_folder_is_forgotten(cx: &mut TestAppContext) {
+        let (fa, fb) = (Folder::new("forget-a"), Folder::new("forget-b"));
+        let (a, b) = (fa.0.clone(), fb.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a.clone()),
+            Space::new("B".into(), b.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.switch_workspace(1, window, cx);
+            ws.delete_workspace(0, window, cx);
+            assert_eq!(
+                ws.recent_folders_without_workspace(),
+                std::slice::from_ref(&a)
+            );
+            ws.forget_folder(&a, cx);
+            assert!(ws.recent_folders_without_workspace().is_empty());
+            assert!(!ws.snapshot(cx).recent_folders.contains(&a));
+        });
+    }
+
+    /// Removing a recent folder removes exactly the stored entry: one saved
+    /// as a symlink to another remembered folder goes, and the folder it
+    /// points to stays.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_removed_recent_folder_is_matched_as_stored(cx: &mut TestAppContext) {
+        let ft = Folder::new("forget-target");
+        let target = ft.0.clone();
+        let link = std::env::temp_dir().join(format!(
+            "gentle-forget-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_ne!(workspaces::root_key(link.clone()), link);
+        let spaces = vec![Space::new("A".into(), target.clone())];
+        let (stored_link, kept) = (link.clone(), target.clone());
+        with_workspace(cx, spaces, 0, move |ws, _window, cx| {
+            ws.recent_folders = vec![stored_link.clone(), kept.clone()];
+            ws.forget_folder(&stored_link, cx);
+            assert_eq!(ws.snapshot(cx).recent_folders, std::slice::from_ref(&kept));
+        });
+        std::fs::remove_file(&link).unwrap();
     }
 
     /// A launch remembers the folder it shows.

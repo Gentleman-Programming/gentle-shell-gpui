@@ -537,6 +537,12 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         self.frozen.is_some() && (self.pointer_over || self.dragging)
     }
 
+    /// The keys the freeze holds, in their frozen order, those gone since
+    /// included; none without a freeze.
+    pub fn frozen(&self) -> &[K] {
+        self.frozen.as_deref().unwrap_or_default()
+    }
+
     /// The frozen rows as they draw now, as positions into `keys` (each
     /// row's key, in the list's own order): each frozen key matched to a
     /// row of its own, used once, keys that are gone skipped, keys that
@@ -681,8 +687,9 @@ fn key_places<K: Eq + Hash + Clone>(keys: &[K]) -> HashMap<&K, VecDeque<usize>> 
 
 /// The keys to freeze on entry: the order the rows were last drawn —
 /// `drawn` — reconciled with the rows that exist now, so the freeze
-/// holds exactly what is on screen: a key gone since the paint skips,
-/// a key that came appends at the end in the list's own order, and a
+/// holds exactly what is on screen: a key gone since the paint keeps its
+/// place, drawing there if it comes back ([`FrozenOrder::replay`]), a
+/// key that came appends at the end in the list's own order, and a
 /// change after the last paint never moves a row under the pointer
 /// entering before its repaint. Nothing was ever drawn (an unpainted
 /// list): the fresh order, which is what would draw.
@@ -691,11 +698,12 @@ fn seed<K: Eq + Hash + Clone>(keys: &[K], drawn: &[K], fresh: &[usize]) -> Vec<K
         return freeze(keys, fresh);
     }
     let mut places = key_places(keys);
-    let mut seeded: Vec<K> = Vec::with_capacity(keys.len());
+    let mut seeded: Vec<K> = Vec::with_capacity(keys.len().max(drawn.len()));
     for key in drawn {
-        if let Some(at) = places.get_mut(key).and_then(|rows| rows.pop_front()) {
-            seeded.push(keys[at].clone());
+        if let Some(rows) = places.get_mut(key) {
+            rows.pop_front();
         }
+        seeded.push(key.clone());
     }
     let mut rest: Vec<usize> = places.into_values().flatten().collect();
     rest.sort_unstable();
@@ -821,6 +829,13 @@ pub fn remember_folder(recent: &mut Vec<PathBuf>, folder: PathBuf) {
     recent.retain(|known| *known != folder);
     recent.insert(0, folder);
     recent.truncate(RECENT_FOLDERS);
+}
+
+/// `recent` without `folder`, which the user removed from the list; the
+/// others keep their order. Folders compare as given, like
+/// [`remember_folder`].
+pub fn forget_folder(recent: &mut Vec<PathBuf>, folder: &std::path::Path) {
+    recent.retain(|known| known != folder);
 }
 
 /// How many workspaces the title bar's workspace chip lists.
@@ -1497,6 +1512,22 @@ mod tests {
         assert_eq!(recent, (3..=12).rev().map(folder).collect::<Vec<_>>());
     }
 
+    /// Issue #1075: a recent folder the user removes leaves the list; the
+    /// others keep their order, and an unknown folder changes nothing.
+    #[test]
+    fn a_forgotten_folder_leaves_the_recent_folders() {
+        use std::path::PathBuf;
+        let folder = |n: usize| PathBuf::from(format!("/f{n}"));
+        let mut recent = vec![folder(3), folder(2), folder(1)];
+        forget_folder(&mut recent, &folder(2));
+        assert_eq!(recent, [folder(3), folder(1)]);
+        forget_folder(&mut recent, &folder(9));
+        assert_eq!(recent, [folder(3), folder(1)]);
+        // Opened again later, it is remembered again.
+        remember_folder(&mut recent, folder(2));
+        assert_eq!(recent, [folder(2), folder(3), folder(1)]);
+    }
+
     #[test]
     fn the_chip_lists_every_workspace_while_they_fit() {
         assert_eq!(chip_workspaces(&[5, 1, 9], 1, 8), [0, 1, 2]);
@@ -1921,6 +1952,11 @@ mod workspace_order_tests {
         // A keeps its drawn place (second), c and d follow in the
         // list's own order.
         assert_eq!(view.drawn(&["a", "c", "d"], &[2, 1, 0]), &[0, 1, 2]);
+        // B comes back while frozen: it takes its painted place, first.
+        assert_eq!(
+            view.drawn(&["a", "b", "c", "d"], &[3, 2, 1, 0]),
+            &[1, 0, 2, 3]
+        );
 
         // Nothing was ever drawn: the fresh order freezes, as before.
         let mut view = FrozenOrder::default();
