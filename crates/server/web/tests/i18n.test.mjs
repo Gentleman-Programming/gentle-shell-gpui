@@ -85,6 +85,10 @@ test('known server-made messages read in the phone\'s language; any other is sho
   assert.equal(serverError('its machine did not say its folder and conversation, so it was not restarted'), 'La máquina no indicó la carpeta y la conversación de la sesión, así que no se reinició.');
   assert.equal(serverError('the agent exited with code 137'), 'el agente terminó con el código 137');
   assert.equal(serverError("that session's agent stopped: the agent exited with code 3"), 'El agente de esa sesión se detuvo: el agente terminó con el código 3');
+  assert.equal(serverError('the session has no conversation file'), 'la sesión no tiene un archivo de conversación');
+  assert.equal(serverError('the conversation file is not one this server reads'), 'este servidor no puede leer ese archivo de conversación');
+  assert.equal(serverError('that place is not in this conversation'), 'ese punto ya no está en la conversación');
+  assert.equal(serverError('could not read the conversation: Permission denied (os error 13)'), 'no se pudo leer la conversación: Permission denied (os error 13)');
   assert.equal(serverError('the provider is overloaded'), 'the provider is overloaded');
   assert.equal(serverError(undefined), '');
   useTexts(english);

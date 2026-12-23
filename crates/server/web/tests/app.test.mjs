@@ -132,6 +132,87 @@ test('a new snapshot keeps each still-asked question\u2019s answer state and dra
   assert.equal(c.questions.get('b').draft, 'half typed');
 });
 
+const words = (c) => c.items.map((i) => i.text ?? i.output ?? i.blocks?.map((b) => b.text).join('') ?? i.kind);
+
+test('an earlier page goes before the snapshot and the message being written goes on', () => {
+  const latest = [];
+  const { c, loadSnapshot, applyRecord, prepend } = transcriptModel({ onLatest: (l) => latest.push(l) });
+  loadSnapshot({ messages: [{ role: 'user', content: 'now' }], historyBefore: 'e9', questions: [{ id: 'q', method: 'confirm' }] });
+  assert.equal(c.before, 'e9');
+  applyRecord({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  const seen = latest.length;
+  prepend({ messages: [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'old answer' }], historyBefore: 'e2' });
+  applyRecord({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'new' } });
+  assert.deepEqual(words(c), ['first', 'old answer', 'now', 'new']);
+  assert.equal(c.before, 'e2');
+  assert.equal(latest.length, seen, 'the inbox keeps the latest action');
+  assert.equal(c.questions.size, 1);
+  prepend({ messages: [], historyBefore: null });
+  assert.equal(c.before, null);
+  // A new snapshot starts over, and one from an older server has no cursor.
+  loadSnapshot({ messages: [] });
+  assert.deepEqual([c.items.length, c.before], [0, null]);
+});
+
+test('a result whose call is in an earlier page shows with it once it comes', () => {
+  const { c, loadSnapshot, prepend } = transcriptModel();
+  const call = (id) => ({ role: 'assistant', content: [{ type: 'toolCall', id, name: 'read', arguments: { path: 'a' } }] });
+  loadSnapshot({ messages: [{ role: 'toolResult', toolCallId: 'b', content: 'kept' }, { role: 'user', content: 'now' }], historyBefore: 'e5' });
+  assert.deepEqual(statuses(c), [], 'no half of a call');
+  prepend({ messages: [{ role: 'toolResult', toolCallId: 'a', content: 'x', isError: true }, { role: 'user', content: 'then' }], historyBefore: 'e3' });
+  assert.deepEqual(statuses(c), []);
+  prepend({ messages: [call('a'), call('b'), call('lost')], historyBefore: null });
+  assert.deepEqual(statuses(c), [['a', 'failed'], ['b', 'done'], ['lost', 'failed']]);
+  assert.equal(c.tools.get('b').output, 'kept');
+});
+
+test('a call that ended before its page came shows how it ended', () => {
+  const { c, loadSnapshot, applyRecord, prepend } = transcriptModel();
+  loadSnapshot({ messages: [{ role: 'user', content: 'now' }], state: { isStreaming: true }, historyBefore: 'e5' });
+  applyRecord({ type: 'tool_execution_end', toolCallId: 'a', isError: false, result: { content: 'late' } });
+  assert.deepEqual(statuses(c), []);
+  prepend({ messages: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'a', name: 'read', arguments: {} }] }], historyBefore: null });
+  assert.deepEqual(statuses(c), [['a', 'done']]);
+  assert.equal(c.tools.get('a').output, 'late');
+});
+
+test('earlier shell and extension rows never share a name with the ones shown', () => {
+  const { c, loadSnapshot, applyRecord, prepend } = transcriptModel();
+  const shell = (output) => ({ role: 'bashExecution', command: 'ls', output });
+  const note = (content) => ({ role: 'custom', customType: 'note', content });
+  loadSnapshot({ messages: [shell('1'), note('2')], historyBefore: 'e5' });
+  const shown = c.items.map((i) => i.id);
+  assert.deepEqual(shown, ['shell-0', 'custom-1']);
+  prepend({ messages: [shell('0'), note('0')], historyBefore: 'e3' });
+  prepend({ messages: [shell('0'), note('0')], historyBefore: null });
+  applyRecord({ type: 'message_end', message: note('3') });
+  const ids = c.items.map((i) => i.id);
+  assert.deepEqual(ids.slice(4), [...shown, 'custom-2'], 'the shown ones keep theirs');
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test('an earlier page changes neither the plan nor the latest state of a surface', () => {
+  const { c, loadSnapshot, applyRecord, prepend } = transcriptModel();
+  const drawn = (id, surface, version) => ({ role: 'toolResult', toolCallId: id, content: '', details: { id: surface, version, kind: 'checklist', spec: {} } });
+  const plan = (id, title) => ({ role: 'toolResult', toolCallId: id, content: '', details: { gentleTodo: { tasks: [{ title, status: 'pending' }] } } });
+  const calls = (...list) => ({ role: 'assistant', content: list.map(([id, name]) => ({ type: 'toolCall', id, name, arguments: {} })) });
+  loadSnapshot({ messages: [calls(['s3', 'gentle_ui'], ['t2', 'todo']), drawn('s3', 'board', 3), plan('t2', 'now')], historyBefore: 'e5' });
+  const board = c.surfaces.get('board');
+  assert.ok(board, 'the surface is drawn');
+  prepend({ messages: [calls(['s1', 'gentle_ui'], ['s2', 'gentle_ui'], ['o1', 'gentle_ui'], ['o2', 'gentle_ui'], ['t1', 'todo']),
+    drawn('s1', 'board', 1), drawn('s2', 'board', 9), drawn('o1', 'old', 1), drawn('o2', 'old', 2), plan('t1', 'then')], historyBefore: null });
+  assert.equal(c.surfaces.get('board'), board);
+  assert.equal(board.snap.version, 3);
+  assert.equal(board.owner.id, 's3', 'drawn where the reader has it');
+  assert.equal(c.tools.get('s1').surface, undefined);
+  assert.equal(c.surfaces.get('old').snap.version, 2, 'one only the page has shows its last state');
+  assert.equal(c.surfaces.get('old').owner.id, 'o1');
+  assert.equal(c.todo[0].title, 'now');
+  applyRecord({ type: 'tool_execution_start', toolCallId: 's4', toolName: 'gentle_ui', args: {} });
+  applyRecord({ type: 'tool_execution_end', toolCallId: 's4', result: drawn('s4', 'board', 4) });
+  assert.equal(board.snap.version, 4);
+});
+
 test('parentPath and joinPath handle POSIX and Windows paths', () => {
   assert.equal(parentPath('/'), null);
   assert.equal(parentPath(''), null);
@@ -1686,7 +1767,7 @@ function page(t, machines = [], route) {
     close() { this.readyState = 2; }
     fire(name, data) { for (const fn of this.l[name] || []) fn({ data: JSON.stringify(data) }); }
   };
-  globalThis.EventSource.CLOSED = 2;
+  Object.assign(globalThis.EventSource, { OPEN: 1, CLOSED: 2 });
   const bar = new Dom('p');
   app.useShell(root, bar);
   app.useTexts(botCatalog);
@@ -1852,6 +1933,8 @@ async function phoneViews(t, language, request = (path) => {
   return assert.fail(`unexpected request: ${path}`);
 }) {
   const env = page(t, [], request);
+  // Nothing closes a booted page's streams: open, they wait for nothing.
+  t.after(() => env.sources.forEach((s) => { if (s.readyState === 1) s.fire('open', {}); }));
   const listeners = {};
   const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language } });
@@ -3914,6 +3997,189 @@ test('a drag that began before a resize keeps scrolling, and its momentum too', 
   assert.equal(tx.scrollTop, 1000, 'a reset while it settles is not the reader');
 });
 
+// A conversation compacted before what its snapshot holds, in a 700 px box
+// where each row is 100 px tall. `pages` answers the reads, in order.
+async function compacted(t, { rows = 30, pages = [] } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
+  const asked = [];
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])], async (path, request) => {
+    const command = request?.body ? JSON.parse(request.body).command : null;
+    if (command?.type !== 'get_earlier_history') return answer({ ok: true, success: true, data: {} });
+    asked.push(command.before);
+    const next = pages.shift();
+    return typeof next === 'function' ? next() : answer(next);
+  });
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  let moves = 0; // how often the page set its scroll, or a test did
+  Object.defineProperty(tx, 'clientHeight', { get: () => 700 });
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(700, 100 * tx.children.filter((el) => hasClass(el, 'prompt') || hasClass(el, 'say')).length) });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => {
+      moves++;
+      top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight));
+    },
+  });
+  const prompts = (n, name) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `${name}${i}` }));
+  const snapshot = (historyBefore = 'e90') => stream.fire('snapshot', { messages: prompts(rows, 'kept'), state: { isStreaming: true }, questions: [], ...(historyBefore ? { historyBefore } : {}) });
+  resize();
+  t.mock.timers.tick(1000);
+  snapshot();
+  await settle();
+  const scrollTo = async (y) => {
+    await tx.fire('touchstart');
+    tx.scrollTop = y;
+    await tx.fire('scroll');
+    await tx.fire('touchend');
+  };
+  // Long enough for a fling to have ended.
+  const rest = async () => {
+    t.mock.timers.tick(1000);
+    await settle();
+  };
+  // The row at the top of the box, and how far it is scrolled past.
+  const place = () => {
+    const shown = tx.children.filter((el) => hasClass(el, 'prompt') || hasClass(el, 'say'));
+    return `${textOf(shown[Math.floor(top / 100)])}+${top % 100}`;
+  };
+  return { ...env, stream, tx, asked, snapshot, moves: () => moves, scrollTo, rest, place };
+}
+const pageOf = (messages, historyBefore) => ({ type: 'response', success: true, data: { messages, historyBefore } });
+
+test('earlier messages load when the reader nears the top, and the reader stays where they were', async (t) => {
+  const older = (n, name) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `${name}${i}` }));
+  const { stream, tx, asked, scrollTo, rest, place, moves } = await compacted(t, { pages: [pageOf(older(20, 'second'), 'e40'), pageOf(older(3, 'first'), null)] });
+  assert.equal(tx.scrollTop, 2300);
+  await scrollTo(1500);
+  await rest();
+  assert.deepEqual(asked, [], 'nothing is read before that');
+  await scrollTo(350);
+  const before = moves();
+  await settle();
+  assert.deepEqual(asked, ['e90']);
+  assert.equal(moves(), before, 'saying that it loads doesn’t touch the scroll');
+  assert.match(tx.textContent, /Loading earlier messages…/);
+  assert.equal(place(), 'kept3+50', 'nothing moves under a fling');
+  // The answer streams on meanwhile, below the reader.
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: 'writing' } });
+  await settle();
+  await rest();
+  assert.equal(place(), 'kept3+50');
+  assert.match(tx.textContent, /second0.*second19.*kept0.*kept29.*writing/s);
+  await tx.fire('scroll');
+  await rest();
+  assert.equal(asked.length, 1, 'the scroll it makes is not the reader nearing the top');
+  stream.fire('record', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: ' more' } });
+  await settle();
+  assert.match(tx.textContent, /second0.*kept29.*writing more/s);
+  assert.equal(place(), 'kept3+50');
+  await scrollTo(0);
+  await rest();
+  assert.deepEqual(asked, ['e90', 'e40']);
+  assert.equal(place(), 'second0+0');
+  await scrollTo(0);
+  await rest();
+  assert.equal(place(), 'first0+0', 'the first message');
+  assert.equal(asked.length, 2, 'nothing before it');
+  assert.doesNotMatch(tx.textContent, /Loading/);
+});
+
+test('a page never goes in under the reader’s finger', async (t) => {
+  const { tx, rest, place } = await compacted(t, { pages: [pageOf([{ role: 'user', content: 'old' }], null)] });
+  await tx.fire('touchstart');
+  tx.scrollTop = 100;
+  await tx.fire('scroll');
+  await rest();
+  assert.doesNotMatch(tx.textContent, /old/);
+  await tx.fire('touchend');
+  await rest();
+  assert.match(tx.textContent, /old.*kept0/s);
+  assert.equal(place(), 'kept1+0');
+});
+
+test('a conversation too short to scroll reads back until it does', async (t) => {
+  const older = (n, name) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `${name}${i}` }));
+  const { tx, asked, rest } = await compacted(t, { rows: 2, pages: [
+    pageOf([{ role: 'custom', display: false, content: 'hidden' }], 'e50'), pageOf(older(30, 'old'), 'e20')] });
+  await rest();
+  await rest();
+  assert.deepEqual(asked, ['e90', 'e50']);
+  assert.equal(tx.scrollTop, 2500, 'still at its end');
+});
+
+test('a page that fails says so and is asked for again only by the reader', async (t) => {
+  const { tx, asked, scrollTo, rest, place } = await compacted(t, { pages: [
+    { type: 'response', success: false, error: 'could not read it' }, pageOf([{ role: 'user', content: 'old' }], null)] });
+  await scrollTo(100);
+  await rest();
+  assert.match(tx.textContent, /Couldn’t load the earlier messages: could not read it/);
+  await scrollTo(120);
+  await rest();
+  assert.equal(asked.length, 1);
+  await buttonNamed(tx, 'Try again').click();
+  await rest();
+  assert.deepEqual(asked, ['e90', 'e90']);
+  assert.match(tx.textContent, /old.*kept0/s);
+  assert.doesNotMatch(tx.textContent, /Couldn’t load/);
+  assert.equal(place(), 'kept1+20');
+});
+
+test('a page a new snapshot overtakes is dropped', async (t) => {
+  let arrive;
+  const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf([{ role: 'user', content: 'stale' }], 'e10'))); });
+  const { tx, asked, scrollTo, rest, snapshot } = await compacted(t, { pages: [() => late, pageOf([{ role: 'user', content: 'fresh' }], null)] });
+  await scrollTo(0);
+  snapshot('e95');
+  await settle();
+  arrive();
+  await rest();
+  assert.doesNotMatch(tx.textContent, /stale|Loading/);
+  await scrollTo(0);
+  await rest();
+  assert.deepEqual(asked, ['e90', 'e95']);
+  assert.match(tx.textContent, /fresh.*kept0/s);
+});
+
+test('without a cursor the transcript ends where the snapshot does', async (t) => {
+  const { tx, asked, scrollTo, rest, snapshot } = await compacted(t);
+  snapshot(null);
+  await settle();
+  await scrollTo(0);
+  await rest();
+  assert.deepEqual(asked, []);
+  assert.equal(ofClass(tx, 'earlier').length, 0);
+});
+
+test('a folded run of calls stays folded when its first ones come from an earlier page', async (t) => {
+  const calls = (...ids) => ({ role: 'assistant', content: ids.map((id) => ({ type: 'toolCall', id, name: 'read', arguments: { path: id } })) });
+  const { root, stream, tx, rest } = await compacted(t, { pages: [pageOf([calls('a', 'b')], null)] });
+  stream.fire('snapshot', { messages: [calls('c', 'd')], state: {}, questions: [] });
+  await settle();
+  await ofClass(root, 'steps')[0].click();
+  stream.fire('snapshot', { messages: [calls('c', 'd')], state: {}, questions: [], historyBefore: 'e3' });
+  await settle();
+  await rest();
+  assert.equal(ofClass(tx, 'tool').length, 4);
+  assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [true, true, true, true]);
+  await ofClass(root, 'steps')[0].click();
+  assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [false, false, false, false]);
+});
+
+test('the images of an earlier page take their room before they load', () => {
+  assert.match(rule('.shots.held .shot img'), /width: 240px; height: 180px/);
+  const { c, loadSnapshot, prepend } = transcriptModel();
+  const image = { type: 'image', mimeType: 'image/png', ref: 'r' };
+  loadSnapshot({ messages: [{ role: 'user', content: [image] }], historyBefore: 'e2' });
+  prepend({ messages: [{ role: 'user', content: [image] }], historyBefore: null });
+  assert.deepEqual(c.items.map((i) => Boolean(i.held)), [true, false]);
+});
+
 test('releasing the mouse outside the transcript ends the drag before a resize', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const env = page(t, [studio([{ id: 'mouse', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
@@ -4511,6 +4777,66 @@ test('the wait for a switched conversation ends when it is drawn, not when it ar
   draw();
   assert.match(env.transcript(), /talk b/);
   assert.equal(await sends('once it is drawn'), true);
+});
+
+// The page's streams, with time in the test's hands.
+function streamsOf(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])]);
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  return { view, streams: () => env.sources.filter((s) => s.url.startsWith('api/session')) };
+}
+const drop = (source, readyState) => {
+  source.readyState = readyState;
+  source.fire('error', {});
+};
+
+test('back in the foreground, a stream still reconnecting starts over and an open one stays', (t) => {
+  const { view, streams } = streamsOf(t);
+  view.revive();
+  assert.equal(streams().length, 1);
+  drop(streams()[0], 0);
+  view.revive();
+  assert.equal(streams().length, 2);
+  assert.equal(streams()[0].readyState, 2, 'the hung one is closed');
+});
+
+test('a stream that hangs while connecting gives way to a new one, until one opens', (t) => {
+  const { streams } = streamsOf(t);
+  drop(streams()[0], 0);
+  t.mock.timers.tick(9999);
+  assert.equal(streams().length, 1, 'the browser gets its time to reconnect');
+  t.mock.timers.tick(1);
+  assert.equal(streams().length, 2);
+  // This one never answers either, not even with an error.
+  streams()[1].readyState = 0;
+  t.mock.timers.tick(10000);
+  assert.equal(streams().length, 3);
+  t.mock.timers.tick(60000);
+  assert.equal(streams().length, 3, 'an open one is left alone');
+});
+
+test('unlocking the phone reopens the host’s stream when it was left reconnecting', async (t) => {
+  const { sources } = await phoneViews(t, 'en-x-unlock');
+  const hosts = () => sources.filter((s) => s.url === 'api/events');
+  drop(hosts()[0], 0);
+  document.visibilityState = 'hidden';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 1, 'locking opens nothing');
+  document.visibilityState = 'visible';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 2);
+  assert.equal(hosts()[0].readyState, 2);
+});
+
+test('a session left while its stream reconnects opens no other', (t) => {
+  const { view, streams } = streamsOf(t);
+  drop(streams()[0], 0);
+  view.leave();
+  view.revive();
+  t.mock.timers.tick(60000);
+  assert.equal(streams().length, 1);
 });
 
 test('a switched session whose stream is refused until its machine no longer lists it is over, not waiting', async (t) => {

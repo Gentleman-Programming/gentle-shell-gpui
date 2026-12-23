@@ -230,7 +230,17 @@
 //!   A fresh history invalidates both. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
-//!   inside `record.data` for a successful `get_messages` response. Other
+//!   inside `record.data` for a successful `get_messages` response. When
+//!   the conversation's file holds messages before those a snapshot without
+//!   negotiation carries (a compaction summarized them, or the line limit
+//!   left them out), `historyBefore` says where: an opaque cursor for the
+//!   host-only `{"type":"get_earlier_history","before":"…"}`, answered
+//!   `{"messages":[…],"historyBefore":"…"}` with the page before it, oldest
+//!   first (at most 50 messages and 1 MiB; one larger than that alone, its
+//!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
+//!   and the next cursor, or `null` at the first message. It reads the
+//!   file's current branch, so a later compaction doesn't expire a cursor;
+//!   one from another conversation or branch fails. Other
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
@@ -3229,11 +3239,11 @@ fn parse_theme_scene(scene: &Value) -> Option<Value> {
     Some(json!({"name": name, "sky": sky, "speed": speed, "veil": veil}))
 }
 
-/// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
+/// `cwd` as given, with `~` as `home`, when it is a folder: its absolute
 /// path (without Windows' `\\?\` prefix, which tools started there may not
-/// take); why not, otherwise.
+/// take); why not, otherwise. Spaces are part of the path, never trimmed
+/// (a folder may end in one), so a blank `cwd` isn't absolute.
 pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = cwd.trim();
     let path = match (cwd.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -3252,12 +3262,13 @@ pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String>
     }
 }
 
-/// What `browse` answers for `path` (empty is `home`): the folder's
+/// What `browse` answers for `path` (empty is `home`; a blank one is
+/// refused, spaces being part of a path): the folder's
 /// absolute path with `/` between its parts, and its entries, at most
 /// [`FOLDER_LIMIT`], links followed, folders holding a `.git` marked as
 /// repositories.
 pub fn read_folder(path: &str, home: Option<&Path>) -> Result<(String, Vec<FolderEntry>), String> {
-    let path = if path.trim().is_empty() { "~" } else { path };
+    let path = if path.is_empty() { "~" } else { path };
     let dir = resolve_folder(path, home)?;
     let entries = std::fs::read_dir(&dir)
         .map_err(|error| format!("{}: {error}", dir.display()))?
@@ -3447,7 +3458,7 @@ pub fn paged_attach(session: &str) -> Value {
 pub fn history_read(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
-        Some("get_history_page" | "get_history_chunk")
+        Some("get_history_page" | "get_history_chunk" | "get_earlier_history")
     )
 }
 
@@ -4373,6 +4384,9 @@ mod tests {
         assert_eq!(tagged_command(other.clone(), 4).unwrap(), other);
         let broken = json!({"type": "prompt", "message": "/gentle-ui:event nope"});
         assert!(tagged_command(broken, 4).is_err());
+        // A host read never reaches the agent.
+        let read = json!({"type": "get_earlier_history", "before": "e1"});
+        assert!(tagged_command(read, 4).is_err());
 
         let outcome = |line: Value| {
             json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
