@@ -332,7 +332,8 @@
 //! - `{"type":"pane_cancel","id":"…"}`: to the client asked `pane_request`
 //!   `id` once the host stopped waiting for its answer (it took too long,
 //!   the agent that asked was replaced or put to sleep, or the host
-//!   stops): a pane it opens for it isn't shown. A client that doesn't
+//!   stops): a pane it opens for it isn't shown if this arrives before
+//!   the pane is placed; one already placed stays. A client that doesn't
 //!   know it ignores it.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed. An `attach`
