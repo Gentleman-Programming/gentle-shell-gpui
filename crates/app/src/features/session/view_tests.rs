@@ -8989,6 +8989,26 @@ fn messages_show_their_time_and_each_day_opens_with_a_divider(cx: &mut TestAppCo
     assert!(drawn(cx, "copy-message-0"));
 }
 
+/// A message with only an image shows its time too, with nothing to copy;
+/// without a time it is just the image.
+#[gpui::test]
+fn an_image_only_message_shows_its_time_and_no_copy_button(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let image = json!([{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]);
+    view.update(cx, |view, cx| {
+        view.transcript.load_messages(&[
+            json!({"role": "user", "content": image, "timestamp": 1_772_625_600_000_i64}),
+            json!({"role": "user", "content": image}),
+        ]);
+        cx.notify();
+    });
+    assert!(drawn(cx, "day-divider-0"));
+    assert!(drawn(cx, "message-time-0"));
+    assert!(!drawn(cx, "copy-message-0"));
+    assert!(!drawn(cx, "message-time-1"));
+    assert!(!drawn(cx, "copy-message-1"));
+}
+
 /// A screen over the tab (Profiles, Settings…) closed with Esc and handed
 /// the keyboard back to a question the agent is waiting on: the same Esc
 /// held down (its key repeats), or a quick second press, leaves the

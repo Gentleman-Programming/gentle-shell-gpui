@@ -1480,14 +1480,15 @@ impl SessionView {
                 let skill = self.skill_row(ix, shown, cx);
                 let bubble =
                     user_bubble(ix, shown, images, open, toggle, skill, &self.bubble_images);
-                if shown.markdown.trim().is_empty() && shown.skill.is_none() {
+                let has_text = !shown.markdown.trim().is_empty() || shown.skill.is_some();
+                if !has_text && time.is_none() {
                     return bubble.into_any_element();
                 }
                 v_flex()
                     .w_full()
                     .group("user")
                     .child(bubble)
-                    .child(self.render_message_actions(ix, *time, cx))
+                    .child(self.render_message_actions(ix, *time, has_text, cx))
                     .into_any_element()
             }
             Item::Assistant {
@@ -1955,45 +1956,53 @@ impl SessionView {
     }
 
     /// Under a message you sent: when you sent it, always, and on hover a
-    /// button to copy its text.
-    fn render_message_actions(&self, ix: usize, time: Option<i64>, cx: &mut Context<Self>) -> Div {
+    /// button to copy its text, when it has any (`copy`).
+    fn render_message_actions(
+        &self,
+        ix: usize,
+        time: Option<i64>,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         h_flex()
             .w_full()
             .justify_end()
             .gap_1()
             .h(rems(20. / 16.))
             .mt(px(2.))
-            .child(
-                div()
-                    .invisible()
-                    .group_hover("user", |s| s.visible())
-                    .debug_selector(move || format!("copy-message-{ix}"))
-                    .child(
-                        ActionButton::new(("copy-message", ix))
-                            .ghost()
-                            .xsmall()
-                            .text_color(ui::faint())
-                            .icon(Icon::new(IconName::Copy))
-                            .tooltip(language::text(cx, "session.view.copy_message"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(item @ Item::User { text, images, .. }) =
-                                    this.transcript.items.get(ix)
-                                else {
-                                    return;
-                                };
-                                let copied = match this.live.confirmed(ix, item) {
-                                    Some(skill) => message_body(&skill.original),
-                                    None => message_body(
-                                        gentle_core::attachments::mixed_attachment_text(
-                                            text,
-                                            images.len(),
+            .when(copy, |row| {
+                row.child(
+                    div()
+                        .invisible()
+                        .group_hover("user", |s| s.visible())
+                        .debug_selector(move || format!("copy-message-{ix}"))
+                        .child(
+                            ActionButton::new(("copy-message", ix))
+                                .ghost()
+                                .xsmall()
+                                .text_color(ui::faint())
+                                .icon(Icon::new(IconName::Copy))
+                                .tooltip(language::text(cx, "session.view.copy_message"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(item @ Item::User { text, images, .. }) =
+                                        this.transcript.items.get(ix)
+                                    else {
+                                        return;
+                                    };
+                                    let copied = match this.live.confirmed(ix, item) {
+                                        Some(skill) => message_body(&skill.original),
+                                        None => message_body(
+                                            gentle_core::attachments::mixed_attachment_text(
+                                                text,
+                                                images.len(),
+                                            ),
                                         ),
-                                    ),
-                                };
-                                this.copy_text(copied.to_string(), cx);
-                            })),
-                    ),
-            )
+                                    };
+                                    this.copy_text(copied.to_string(), cx);
+                                })),
+                        ),
+                )
+            })
             .when_some(time, |row, ms| row.child(self.message_clock(ix, ms, cx)))
     }
 
