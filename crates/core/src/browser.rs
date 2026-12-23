@@ -1076,10 +1076,12 @@ mod tests {
         let Op::Upload { files, .. } = op else {
             panic!("not an upload")
         };
+        // Joined with the system's own separator.
+        let joined = std::path::Path::new("/work").join("a.txt");
         assert_eq!(
             files,
             [
-                UploadFile::Path("/work/a.txt".into()),
+                UploadFile::Path(joined.to_str().unwrap().into()),
                 UploadFile::Content {
                     name: "b.bin".into(),
                     base64: "aGk=".into()
