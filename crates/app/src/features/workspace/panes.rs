@@ -323,7 +323,9 @@ impl Workspace {
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
-            SessionEvent::OpenProviders => self.open_providers(window, cx),
+            SessionEvent::OpenProviders => {
+                self.open_providers_on(Self::machine_of(session, cx), window, cx)
+            }
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),

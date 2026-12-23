@@ -15,6 +15,7 @@ mod process;
 mod record;
 pub mod remote;
 mod stderr_tail;
+pub mod workspace_ipc;
 
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
@@ -31,12 +32,12 @@ pub use job::contain;
 pub use launch::neutral_dir;
 pub use launch::{
     BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, bundled_install,
-    child_path, command, find_program, forget_cached, forget_versions, managed_install_root,
-    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
-    set_extensions, set_extra_path, set_login_path_file, set_system_prompt, split_args,
-    version_output, version_stderr,
+    child_path, command, find_program, find_program_unaided, forget_cached, forget_versions,
+    managed_install_root, output_within, path_probe, remote_backend, resolve_backend,
+    resolve_backend_with, resolve_node, set_extensions, set_extra_path, set_login_path_file,
+    set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
-pub use process::process_cwd;
+pub use process::{process_cwd, redirection_guard};
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 pub use stderr_tail::StderrTail;
 
