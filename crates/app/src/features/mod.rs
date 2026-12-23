@@ -11,6 +11,7 @@ pub mod devices;
 pub mod diagnostics;
 pub mod docs;
 pub mod explorer;
+pub mod extensions;
 pub mod files;
 pub mod genui;
 pub mod git;

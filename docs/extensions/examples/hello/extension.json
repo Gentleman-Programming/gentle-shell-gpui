@@ -1,0 +1,13 @@
+{
+  "api": 0,
+  "id": "hello",
+  "name": { "en": "Hello", "es": "Hola" },
+  "version": "0.1.0",
+  "description": {
+    "en": "Shows a notice with two actions and counts your clicks.",
+    "es": "Muestra un aviso con dos acciones y cuenta tus clics."
+  },
+  "commands": [
+    { "id": "say-hello", "title": { "en": "Say hello", "es": "Saludar" } }
+  ]
+}
