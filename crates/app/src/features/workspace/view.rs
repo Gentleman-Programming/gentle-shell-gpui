@@ -1393,6 +1393,7 @@ pub(super) mod tests {
                     leader: None,
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
+                    remote_closed: Default::default(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -1401,6 +1402,7 @@ pub(super) mod tests {
                     project_group_styles: Vec::new(),
                     group_logos: Default::default(),
                     group_rename: None,
+                    machine_spaces: Default::default(),
                     music: cx.new(|cx| Music::new(window, cx)),
                     devices: cx.new(DevicePanel::new),
                     focus: cx.focus_handle(),
@@ -2593,6 +2595,7 @@ exec /bin/cat >/dev/null
                         leader: None,
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
+                        remote_closed: Default::default(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         recent_folders: Vec::new(),
@@ -2600,6 +2603,7 @@ exec /bin/cat >/dev/null
                         project_group_styles: Vec::new(),
                         group_logos: Default::default(),
                         group_rename: None,
+                        machine_spaces: Default::default(),
                     };
                     ws.panes.insert(
                         1,
