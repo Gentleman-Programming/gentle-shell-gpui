@@ -1081,6 +1081,7 @@
   "session.view.earlier_lines_not_shown": "earlier lines not shown",
   "session.view.esc_again_stop": "Press Esc again to stop",
   "session.view.exit_code": "Exit code",
+  "session.view.expired_login": "Your {} login expired. Sign in again to continue.",
   "session.view.failed": "Failed",
   "session.view.folder_missing": "Folder not found",
   "session.view.folder_missing_next": "It starts here once the folder is back (the worktree restored, the drive plugged in).",
