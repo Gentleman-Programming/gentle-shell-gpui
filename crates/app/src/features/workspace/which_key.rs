@@ -60,6 +60,19 @@ pub(super) fn sequence_hint(
     })
 }
 
+/// The panel for every key that continues `leader` in the workspace, for the
+/// chip's status pane.
+pub(super) fn leader_status_hint(leader: &Keystroke, cx: &App) -> Option<WhichKey> {
+    let contexts = [KeyContext::parse("GentleWorkspace").ok()?];
+    let mut hint = sequence_hint(
+        std::slice::from_ref(leader),
+        &contexts,
+        &cx.key_bindings().borrow(),
+    )?;
+    hint.footer = "Leader shortcuts";
+    Some(hint)
+}
+
 /// The panel for the input GPUI holds pending in `window` (`g` of `gg`).
 pub(super) fn pending_hint(window: &Window, cx: &App) -> Option<WhichKey> {
     let input = window.pending_input_keystrokes()?;
@@ -87,6 +100,11 @@ impl Workspace {
     pub(super) fn which_key_hint(&self, cx: &App) -> Option<WhichKey> {
         if let Some((_, selection)) = &self.leader {
             return selection.hint(&cx.key_bindings().borrow());
+        }
+        if let Some(leader) = &self.leader_status
+            && let Some(hint) = leader_status_hint(leader, cx)
+        {
+            return Some(hint);
         }
         self.which_key.clone().or_else(|| {
             self.pane_mode

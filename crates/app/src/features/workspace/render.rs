@@ -107,36 +107,41 @@ impl Workspace {
     /// Terminal first; a click turns it on and off for that pane alone, and
     /// the pane keeps its choice when the keyboard leaves it.
     /// The title bar's "leader" chip, always there: on (the accent) while a
-    /// leader sequence waits for its key, off otherwise. A click starts the
-    /// leader as its key does, and does nothing while it is already on.
-    /// A click on the leader chip: the leader starts as its key would.
-    fn leader_click(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// leader sequence waits for its key or the leader's keys are shown, off
+    /// otherwise. A click shows or hides the keys that continue the leader.
+    fn leader_click(&mut self, cx: &mut Context<Self>) {
+        if self.leader_status.is_some() {
+            self.leader_status = None;
+            cx.notify();
+            return;
+        }
         let Some(prefix) = crate::app::leader(cx) else {
-            return false;
+            return;
         };
         // `Keystroke::parse` takes a static string; a click is rare, so the
         // leader's few bytes stay for the run.
         let prefix: &'static str = Box::leak(prefix.into_boxed_str());
-        let Ok(key) = Keystroke::parse(prefix) else {
-            return false;
-        };
-        self.start_leader(&key, window, cx)
+        self.leader_status = Keystroke::parse(prefix).ok();
+        cx.notify();
     }
 
     fn render_leader_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let waiting = self.leader.is_some();
+        let on = waiting || self.leader_status.is_some();
         let configured = crate::app::leader(cx).is_some();
         let label = language::text(cx, "workspace.leader");
         let tip = language::text(
             cx,
             if waiting {
                 "workspace.leader_tip_waiting"
+            } else if self.leader_status.is_some() {
+                "workspace.leader_tip_on"
             } else {
                 "workspace.leader_tip"
             },
         );
         let tip: SharedString = tip.into();
-        let color = if waiting { ui::accent() } else { ui::info() };
+        let color = if on { ui::accent() } else { ui::info() };
         div()
             .id("leader-chip")
             .role(Role::Button)
@@ -147,9 +152,9 @@ impl Workspace {
             .hover(|s| s.opacity(0.8))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(configured && !waiting, |chip| {
-                chip.on_click(cx.listener(|this, _, window, cx| {
-                    this.leader_click(window, cx);
+            .when(configured, |chip| {
+                chip.on_click(cx.listener(|this, _, _, cx| {
+                    this.leader_click(cx);
                 }))
             })
             .child(ui::chip(label, color))
@@ -2139,11 +2144,11 @@ pub(super) mod tests {
         cx.run_until_parked();
         assert_eq!(pressed(&mut cx), 0, "and nothing is saved Terminal first");
     }
-    /// The title bar's "leader" chip is always there, off; a
-    /// click starts the leader like its key, which turns it on; Esc ends the
-    /// leader and turns it off.
+    /// The title bar's "leader" chip is always there, off; a click shows
+    /// every key that continues the leader as a panel and turns the chip on,
+    /// and a second click hides both. The click never starts the leader.
     #[gpui::test]
-    fn the_leader_chip_shows_and_starts_the_leader(cx: &mut TestAppContext) {
+    fn the_leader_chip_toggles_the_leader_status_pane(cx: &mut TestAppContext) {
         let space = Space::new("A workspace".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
         // A click needs an active window; an inactive one ends the leader on
@@ -2168,22 +2173,26 @@ pub(super) mod tests {
             .debug_bounds("leader-chip")
             .expect("the leader chip is always in the title bar");
         assert!(!waiting(&mut cx));
-        let configured = cx.update(|_, cx| crate::app::leader(cx));
-        assert!(
-            configured.is_some(),
-            "the leader is configured: {configured:?}"
-        );
+        assert!(cx.debug_bounds("which-key").is_none());
+        let shown = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, _| ws.leader_status.is_some())
+        };
 
         cx.simulate_click(chip.center(), Modifiers::none());
         cx.run_until_parked();
         draw(&mut cx);
-        assert!(waiting(&mut cx), "a click starts the leader");
-        assert!(cx.debug_bounds("leader-chip").is_some());
+        assert!(shown(&mut cx), "a click shows the leader status");
+        assert!(
+            cx.debug_bounds("which-key").is_some(),
+            "the leader's keys are a panel"
+        );
+        assert!(!waiting(&mut cx), "the click never starts the leader");
 
-        cx.simulate_keystrokes("escape");
+        cx.simulate_click(chip.center(), Modifiers::none());
         cx.run_until_parked();
         draw(&mut cx);
-        assert!(!waiting(&mut cx), "Esc ends the leader");
-        assert!(cx.debug_bounds("leader-chip").is_some());
+        assert!(!shown(&mut cx), "a second click hides it");
+        assert!(cx.debug_bounds("which-key").is_none());
+        assert!(!waiting(&mut cx));
     }
 }

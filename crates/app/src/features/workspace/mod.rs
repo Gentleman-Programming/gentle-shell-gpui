@@ -842,6 +842,9 @@ pub struct Workspace {
     pane_mode_focus: FocusHandle,
     /// The leader guide, pending until a choice, from whatever focus opened it.
     leader: Option<(Option<FocusHandle>, LeaderSelection)>,
+    /// The leader's keystroke while the title bar's chip is on: its keys are
+    /// then shown as a panel until the chip is clicked again.
+    leader_status: Option<Keystroke>,
     /// The machine selected in the sidebar's Machines (its key): ⌘O browses
     /// its folders instead of this computer's.
     selected_machine: Option<String>,
@@ -1094,6 +1097,7 @@ impl Workspace {
             pane_mode: false,
             pane_mode_focus: cx.focus_handle(),
             leader: None,
+            leader_status: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
             remote_closed: Default::default(),
