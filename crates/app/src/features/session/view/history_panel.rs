@@ -1344,7 +1344,7 @@ mod tests {
             assert!(matches!(
                 view.transcript.items.last(),
                 Some(gentle_core::transcript::Item::Notice { text, .. })
-                    if text == "Some history files could not be rewritten; the prompt is hidden, but copies may remain on disk."
+                    if text == "Some history files could not be checked or rewritten; the prompt is hidden, but copies may remain on disk."
             ));
         });
     }

@@ -600,6 +600,123 @@ mod tests {
         }
     }
 
+    /// A folder no process may read; the delete must say it could not
+    /// look inside.
+    #[cfg(unix)]
+    fn unreadable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    /// The same folder, readable again.
+    #[cfg(unix)]
+    fn readable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_global_delete_counts_a_project_folder_it_cannot_list() {
+        let cwd = folder("a_global_delete_counts_a_project_folder_it_cannot_list");
+        let (a, agent_a) = one_store("unlisted-a", &cwd, &[("gone", 1.0), ("kept", 2.0)]);
+        let (b, agent_b) = one_store("unlisted-b", &cwd, &[("other", 1.0)]);
+        let shut = store::project_dir(&b, &cwd);
+        unreadable(&shut);
+
+        let deleted = delete_stores(&[&a, &b], Scope::Global, &cwd, "gone");
+
+        readable(&shut);
+        assert_eq!(
+            deleted,
+            Deleted::Removed {
+                failed: 1,
+                hidden: true
+            },
+            "the folder that could not be listed is a failure, not a success"
+        );
+        assert_eq!(stored(&a, &cwd), ["kept"], "removed where it was found");
+        assert_eq!(stored(&b, &cwd), ["other"], "the shut folder kept its file");
+        assert_eq!(hidden_keys(&a), [tombstone_of("gone")]);
+        for dir in [a, b, agent_a, agent_b] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_global_delete_whose_only_copy_is_in_a_folder_it_cannot_list_is_not_absent() {
+        let cwd = folder("a_global_delete_whose_only_copy_is_shut");
+        let (a, agent_a) = one_store("unlisted-only-a", &cwd, &[("kept", 1.0)]);
+        let (b, agent_b) = one_store("unlisted-only-b", &cwd, &[("gone", 1.0)]);
+        let shut = store::project_dir(&b, &cwd);
+        unreadable(&shut);
+
+        let deleted = delete_stores(&[&a, &b], Scope::Global, &cwd, "gone");
+
+        readable(&shut);
+        assert_eq!(
+            deleted,
+            Deleted::Removed {
+                failed: 1,
+                hidden: true
+            },
+            "nothing was checked everywhere: not absent, and hidden"
+        );
+        assert_eq!(
+            stored(&b, &cwd),
+            ["gone"],
+            "the copy stays where nobody could look"
+        );
+        assert_eq!(
+            [hidden_keys(&a), hidden_keys(&b)],
+            [vec![tombstone_of("gone")], vec![tombstone_of("gone")]],
+            "every store takes the tombstone"
+        );
+        for dir in [a, b, agent_a, agent_b] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_delete_counts_its_folder_when_it_cannot_be_listed() {
+        let cwd = folder("a_project_delete_counts_its_shut_folder");
+        let (a, agent) = one_store("unlisted-project", &cwd, &[("gone", 1.0)]);
+        let shut = store::project_dir(&a, &cwd);
+        unreadable(&shut);
+
+        let deleted = delete_stores(&[&a], Scope::Project, &cwd, "gone");
+
+        readable(&shut);
+        assert_eq!(
+            deleted,
+            Deleted::Removed {
+                failed: 1,
+                hidden: true
+            },
+            "not absent: the folder was never checked"
+        );
+        assert_eq!(stored(&a, &cwd), ["gone"]);
+        for dir in [a, agent] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_global_delete_over_no_project_folder_is_absent() {
+        let cwd = folder("a_global_delete_over_no_projects");
+        let root = temp("no-projects-root");
+
+        assert_eq!(
+            delete_stores(&[&root], Scope::Global, &cwd, "never sent"),
+            Deleted::Absent,
+            "a missing list of projects is nothing to report"
+        );
+        assert!(!root.join("hidden.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A store past the compaction thresholds: sixty files of one prompt.
     fn crowded_store(name: &str, cwd: &Path) -> PathBuf {
         let root = temp(name);
