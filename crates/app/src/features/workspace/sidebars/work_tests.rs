@@ -10,6 +10,8 @@ use gpui_kit::{
 };
 
 use super::super::view::tests::workspace_window;
+use crate::shared::pane::SplitAxis;
+
 use super::super::{Invisible, PaneFactories, PaneItem, PaneKind, TabLayout, Workspace};
 
 const REST: Work = Work {
@@ -192,7 +194,7 @@ fn the_strip_tab_marks_helpers_jobs_and_services(cx: &mut TestAppContext) {
     at_work(&workspace, SERVICE, false, &mut cx);
     assert_eq!(drawn(STRIP, &mut cx), [false, false, false, true, false]);
     at_work(&workspace, ALL, true, &mut cx);
-    assert_eq!(drawn(STRIP, &mut cx), NONE);
+    assert_eq!(drawn(STRIP, &mut cx), [false, false, false, false, true]);
 }
 
 /// A stopped or sleeping session still says so beside a service's mark.
@@ -253,7 +255,7 @@ fn the_tab_tooltip_says_what_runs_in_words(cx: &mut TestAppContext) {
 #[gpui::test]
 fn four_marks_stay_inside_a_narrow_row_at_a_large_interface_size(cx: &mut TestAppContext) {
     let (workspace, mut cx) = one_tab(TabLayout::Vertical, cx);
-    cx.update(|window, _| window.set_rem_size(px(24.)));
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(24.));
     workspace.update(&mut cx, |ws, cx| {
         ws.resize_tab_sidebar(gentle_core::workspaces::SIDEBAR_MIN_WIDTH, cx);
         // A long name must give way to the marks.
@@ -273,4 +275,44 @@ fn four_marks_stay_inside_a_narrow_row_at_a_large_interface_size(cx: &mut TestAp
         left = bounds.right();
     }
     assert!(close.right() <= row.right(), "{close:?} in {row:?}");
+}
+
+/// The fullest row: grouped, pinned, split, with its progress ring. Marks that
+/// don't fit are left out, never the close button or all of the name.
+#[gpui::test]
+fn a_full_row_keeps_its_close_button_and_some_of_its_name(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = one_tab(TabLayout::Vertical, cx);
+    cx.update(|_, cx| crate::features::session::todo_style::set_test_tab_progress(true, cx));
+    workspace.update_in(&mut cx, |ws, window, cx| {
+        ws.resize_tab_sidebar(gentle_core::workspaces::SIDEBAR_MIN_WIDTH, cx);
+        ws.spaces[0].project_group = Some("G".into());
+        let focused = ws.focused_pane().unwrap();
+        let pane = ws
+            .new_factory_pane(PaneKind::Terminal, std::env::temp_dir(), window, cx)
+            .unwrap();
+        ws.split_built_pane(focused, pane, SplitAxis::Horizontal, false, window, cx);
+        ws.spaces[0].tabs[0].pinned = true;
+    });
+    for size in [12.8, 16., 24.] {
+        cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(size));
+        at_work(&workspace, ALL, false, &mut cx);
+        workspace.update(&mut cx, |ws, cx| {
+            let id = ws.focused_pane().unwrap();
+            ws.panes.get_mut(&id).unwrap().todo = Some(crate::features::session::TodoBrief {
+                progress: Default::default(),
+                lines: Default::default(),
+            });
+            cx.notify();
+        });
+        draw(&mut cx);
+        let row = cx.debug_bounds(TAB).expect("the tab row");
+        let title = cx.debug_bounds("sidebar-tab-title-0-0").expect("its name");
+        let close = cx.debug_bounds("sidebar-close-tab-0-0").expect("its close");
+        assert!(close.right() <= row.right(), "{size}: {close:?} in {row:?}");
+        assert!(
+            title.size.width >= px(size * 1.5 - 0.5),
+            "{size}: {title:?}"
+        );
+        assert!(drawn(TAB, &mut cx)[0], "{size}: the turn mark stays");
+    }
 }

@@ -354,7 +354,15 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(if running {
+                                    .child(if needs_you {
+                                        let name = format!("strip-tab-{}-needs-you", tab.id);
+                                        div()
+                                            .size(rems(7. / 16.))
+                                            .rounded_full()
+                                            .bg(ui::warning())
+                                            .debug_selector(|| name)
+                                            .into_any_element()
+                                    } else if running {
                                         ui::pulse(
                                             div()
                                                 .size(rems(7. / 16.))

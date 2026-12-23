@@ -215,12 +215,22 @@ impl Workspace {
                 )
             })
             .child(Self::tab_icon(tab))
-            .child(self.tab_title(
-                tab,
-                ui::SIDEBAR_TEXT_SIZE,
-                if tab.shown { ui::fg() } else { ui::muted() },
-                cx,
-            ))
+            .child(
+                // Some of the name stays when the row is full of marks.
+                h_flex()
+                    .flex_1()
+                    .min_w(rems(24. / 16.))
+                    .debug_selector({
+                        let (space, index) = (tab.space, tab.index);
+                        move || format!("sidebar-tab-title-{space}-{index}")
+                    })
+                    .child(self.tab_title(
+                        tab,
+                        ui::SIDEBAR_TEXT_SIZE,
+                        if tab.shown { ui::fg() } else { ui::muted() },
+                        cx,
+                    )),
+            )
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })

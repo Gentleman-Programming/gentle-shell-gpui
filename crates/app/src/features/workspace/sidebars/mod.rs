@@ -156,9 +156,14 @@ fn work_status(
         let name = format!("{row}-work-turn");
         spinner.debug_selector(|| name)
     });
+    // One line high and wrapping: in a full row the marks that don't fit drop
+    // to a line nobody sees, last ones first, and the tooltip still says them.
     Some(
         h_flex()
-            .flex_none()
+            .min_w_0()
+            .h(rems(12. / 16.))
+            .flex_wrap()
+            .overflow_hidden()
             .gap(rems(2. / 16.))
             .children(rest)
             .children(turn)
