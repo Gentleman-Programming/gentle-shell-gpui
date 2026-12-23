@@ -1330,15 +1330,21 @@ mod tests {
         }
     }
 
-    /// `docs/keymap-example.json` keeps the app commands a terminal should
-    /// keep the app's own bound there too, with the existing keymap entries: every
+    /// This system's example keymap: `cmd` chords on macOS, Ctrl chords on
+    /// Windows and Linux, each with the app's own keys for its commands.
+    #[cfg(target_os = "macos")]
+    const EXAMPLE_KEYMAP: &str = include_str!("../../../../../docs/keymap-example.json");
+    #[cfg(not(target_os = "macos"))]
+    const EXAMPLE_KEYMAP: &str = include_str!("../../../../../docs/keymap-example-ctrl.json");
+    /// `docs/keymap-example.json` (macOS) and `docs/keymap-example-ctrl.json`
+    /// (Windows and Linux) keep the app commands a terminal should keep the
+    /// app's own bound there too, with the app's own keys for them: every
     /// entry parses without a message and runs its action in a focused
     /// terminal and in a terminal pane that owns the keys.
     #[gpui::test]
     fn the_example_keymap_keeps_its_commands_inside_a_terminal(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let user =
-            gentle_core::keymap::parse(include_str!("../../../../../docs/keymap-example.json",));
+        let user = gentle_core::keymap::parse(EXAMPLE_KEYMAP);
         assert!(user.errors.is_empty(), "{:?}", user.errors);
         let entries: Vec<(&'static str, &'static str)> = user
             .bindings
@@ -1370,6 +1376,41 @@ mod tests {
                     "{keys} must keep its action with contexts {contexts:?}"
                 );
             }
+        }
+    }
+
+    /// Every entry of this system's example file (`cmd` chords on macOS,
+    /// Ctrl chords elsewhere) presses a key the app binds to its action by
+    /// default here, whatever order the modifiers are written in: off macOS
+    /// that is the Ctrl default, which is not always the ⌘ chord with Ctrl.
+    #[gpui::test]
+    fn the_example_keymap_uses_each_actions_default_keys(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let user = gentle_core::keymap::parse(EXAMPLE_KEYMAP);
+        assert!(user.errors.is_empty(), "{:?}", user.errors);
+        let live = cx.update(|cx| {
+            crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+            crate::app::live_keymap(cx)
+        });
+        assert!(!user.bindings.is_empty());
+        for entry in &user.bindings {
+            let action = entry
+                .action
+                .as_deref()
+                .expect("every entry binds an action");
+            let defaults: Vec<&str> = live
+                .defaults
+                .iter()
+                .filter(|default| default.action == action)
+                .map(|default| default.keys.as_str())
+                .collect();
+            assert!(
+                defaults
+                    .iter()
+                    .any(|keys| gentle_core::keymap::same_keys(keys, &entry.keys)),
+                "{} is not a default key of {action} on this system ({defaults:?})",
+                entry.keys
+            );
         }
     }
 
