@@ -7,9 +7,10 @@
 
 use serde_json::Value;
 
-/// Key of the app's `settings.json`. Not the earlier
-/// `agentPanesOtherMachines`: turning that on allowed less, and grants
-/// nothing here.
+/// Key of the app's `settings.json`. New because the switch's meaning and
+/// label changed: the earlier `agentPanesOtherMachines` (on this unreleased
+/// branch only) was described as other machines only, so a value saved for
+/// it isn't read here.
 pub const SETTINGS_KEY: &str = "agentPanesNotTheirs";
 
 /// The saved switch; anything but `true` keeps it off.

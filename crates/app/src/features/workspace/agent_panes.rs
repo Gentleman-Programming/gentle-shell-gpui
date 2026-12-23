@@ -225,7 +225,7 @@ impl Workspace {
     /// The name of `pane`'s machine, as `list` shows it. A pane with no
     /// terminal or agent view yet is one of this computer: another
     /// machine's is built with its view.
-    fn pane_machine(&self, pane: &Pane, cx: &App) -> String {
+    fn pane_machine_name(&self, pane: &Pane, cx: &App) -> String {
         if let Some(terminal) = pane.terminal_view() {
             return match terminal.read(cx).relay_terminal() {
                 Some((machine, _)) => {
@@ -297,7 +297,7 @@ impl Workspace {
                     }
                     _ => return None,
                 };
-                let machine = self.pane_machine(pane, cx);
+                let machine = self.pane_machine_name(pane, cx);
                 Some((kind, machine, cwd, id))
             })
             .map(|(kind, machine, cwd, id)| {
