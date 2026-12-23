@@ -208,4 +208,46 @@ mod tests {
             assert_eq!(without_credentials(url), expected, "{url}");
         }
     }
+
+    /// Adversarial URL shapes (verifier probe): percent-encoded and
+    /// bare `@` in userinfo, a second `@` in the password, empty
+    /// query/fragment markers, bracketed IPv6 hosts, an uppercase
+    /// scheme/host, and empty authority/host — credentials and query/
+    /// fragment are stripped, the rest is preserved verbatim.
+    #[test]
+    fn without_credentials_adversarial_url_shapes() {
+        use super::without_credentials;
+        for (url, expected) in [
+            (
+                "http://user%40domain:pass%3Aword@127.0.0.1:7437/base",
+                "http://127.0.0.1:7437/base",
+            ),
+            (
+                "http://user:p@ss@127.0.0.1:7437/base",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://127.0.0.1:7437/base?", "http://127.0.0.1:7437/base"),
+            (
+                "http://127.0.0.1:7437/base?#frag",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://127.0.0.1:7437#frag", "http://127.0.0.1:7437"),
+            (
+                "http://user:secret@127.0.0.1:8080/api",
+                "http://127.0.0.1:8080/api",
+            ),
+            ("https://user:secret@[::1]:7437/x", "https://[::1]:7437/x"),
+            ("http://[::1]:7437/x?q=1", "http://[::1]:7437/x"),
+            ("https://[2001:db8::1]/x#f", "https://[2001:db8::1]/x"),
+            ("HTTP://USER:PASS@Host:7437/P?Q=1#F", "HTTP://Host:7437/P"),
+            ("http://", "http://"),
+            ("http://@", "http://"),
+            ("http://user:pass@", "http://"),
+            ("http://user:pass@[::1", "http://[::1"),
+            ("http://?q=1", "http://"),
+            ("#", ""),
+        ] {
+            assert_eq!(without_credentials(url), expected, "{url}");
+        }
+    }
 }
