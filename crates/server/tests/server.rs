@@ -811,6 +811,32 @@ fn bot_run_gives_up_on_a_slow_agent_after_the_configured_timeout() {
 }
 
 #[test]
+fn an_invalid_bot_start_timeout_is_logged_and_the_default_applies() {
+    let scratch = Scratch::new("br-bad");
+    bot_launcher(&scratch);
+    std::fs::write(scratch.0.join("project/slow-start"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "90s")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(run["state"], "delivered", "{run}");
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert!(
+        log.contains("=90s: not a number of seconds above 0; using 60"),
+        "{log}"
+    );
+}
+
+#[test]
 fn bot_run_refuses_unverified_sessions_without_delivering() {
     let reason = "the bot session did not report a conversation in this account's sessions folder";
     let scratch = Scratch::new("br-home");
@@ -4733,7 +4759,8 @@ fn stop_ends_the_server_and_its_sessions() {
 }
 
 /// A server that listens but doesn't greet yet (restoring slow bots, say) is
-/// running: `stop` fails saying so, never "not running".
+/// running: `stop` fails saying so, never "not running". One that holds no
+/// server lock is some other program at a stale endpoint, not a server.
 #[test]
 fn stop_fails_when_the_server_listens_but_does_not_answer() {
     let scratch = Scratch::new("stopmute");
@@ -4745,6 +4772,11 @@ fn stop_fails_when_the_server_listens_but_does_not_answer() {
     assert_eq!(String::from_utf8_lossy(&idle.stdout), "not running\n");
     // Connections wait in its backlog, never accepted or greeted.
     let listener = std::os::unix::net::UnixListener::bind(state.join("server.sock")).unwrap();
+    let stale = scratch.command("stop").output().unwrap();
+    assert!(stale.status.success(), "{stale:?}");
+    assert_eq!(String::from_utf8_lossy(&stale.stdout), "not running\n");
+    let lock = std::fs::File::create(state.join("server.endpoint.lock")).unwrap();
+    lock.lock().unwrap();
     let stopped = scratch.command("stop").output().unwrap();
     let stderr = String::from_utf8_lossy(&stopped.stderr);
     assert!(!stopped.status.success(), "{stopped:?}");

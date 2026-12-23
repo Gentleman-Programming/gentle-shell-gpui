@@ -210,8 +210,19 @@ pub fn stop(paths: &Paths) -> Result<()> {
         println!("not running");
         return Ok(());
     };
-    // One that listens but doesn't answer (restoring slow bots) still runs.
-    let connection = join(socket)?;
+    let connection = match join(socket) {
+        Ok(connection) => connection,
+        // One that listens but doesn't answer (restoring slow bots) still
+        // runs, and holds its lock.
+        Err(error) if local::lock_held(paths) || local::bind_in_progress(paths) => {
+            return Err(error);
+        }
+        // Another program took a stale endpoint (a reused port on Windows).
+        Err(_) => {
+            println!("not running");
+            return Ok(());
+        }
+    };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
     while local::connect(paths).is_ok() || local::lock_held(paths) {
