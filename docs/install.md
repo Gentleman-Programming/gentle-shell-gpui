@@ -77,7 +77,7 @@ The check cache and the skipped version are in `<data dir>/gentle-shell-gpui/app
 
 What each release ships, how to build the packages yourself, and how a release is cut. The full release pipeline is in [Development → Releases](development.md#releases).
 
-The app icon (the Gentle Shell pixel rose) lives in `packaging/icons/`. `generate.py` builds it from the `ROSE` art in `crates/app/src/shared/banner.rs`; run `packaging/icons/generate.sh` on macOS after editing and commit the outputs (`AppIcon.icns`, `icon.ico`, PNGs). `icon-small.svg` is the simpler, brighter variant used for the small Windows `.ico` frames (16–64 px). A bare `cargo run` shows a generic icon in the Dock; the bundled app shows the rose.
+The app icon (the Gentle Shell pixel rose) lives in `packaging/icons/`. `generate.py` builds it from the `ROSE` art in `crates/app/src/shared/banner.rs`; run `packaging/icons/generate.sh` on macOS after editing and commit the outputs (`AppIcon.icns`, `icon.ico`, PNGs). `icon-small.svg` is the simpler, brighter variant used for the small Windows `.ico` frames (16–64 px). The bundled app shows the rose from `AppIcon.icns`; a bare `cargo run` (outside a `.app` bundle) sets the same rose at runtime for the Dock (`crates/app/src/platform/icons.rs`).
 
 Build packages locally:
 
