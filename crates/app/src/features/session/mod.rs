@@ -26,6 +26,7 @@ mod fork;
 mod history;
 pub mod input_style;
 mod lifecycle;
+pub mod plan_button;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -555,6 +556,8 @@ impl SessionView {
             chat_width::follow(cx),
             // Configuration › Appearance › Task list changed: show it so.
             todo_style::follow(cx),
+            // Configuration › Appearance › Usage button limit changed.
+            plan_button::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
             // A language chosen later: the composer and the two pickers keep

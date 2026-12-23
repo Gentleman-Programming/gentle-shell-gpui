@@ -263,36 +263,129 @@ pub fn usage_scope<'a>(
 }
 
 /// One provider of a session's plan limits: its index in the reported
-/// list, and its most-used window.
+/// list, and the window the composer's button shows for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeUsage {
     pub index: usize,
-    pub most_used: UsageWindow,
+    pub window: UsageWindow,
+}
+
+/// Key of the app's `settings.json`: which limit the composer's plan-limits
+/// button shows.
+pub const PLAN_CHIP_WINDOW_KEY: &str = "planChipWindow";
+/// Key of the app's `settings.json`: whether the button names the limit.
+pub const PLAN_CHIP_NAME_KEY: &str = "planChipName";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlanChipWindow {
+    #[default]
+    MostUsed,
+    FiveHour,
+    Weekly,
+}
+
+impl PlanChipWindow {
+    pub const ALL: [PlanChipWindow; 3] = [
+        PlanChipWindow::MostUsed,
+        PlanChipWindow::FiveHour,
+        PlanChipWindow::Weekly,
+    ];
+
+    /// What the settings file calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            PlanChipWindow::MostUsed => "mostUsed",
+            PlanChipWindow::FiveHour => "fiveHour",
+            PlanChipWindow::Weekly => "weekly",
+        }
+    }
+
+    /// The saved value; anything unreadable (or from a newer build) is the
+    /// default.
+    pub fn from_json(value: &Value) -> PlanChipWindow {
+        value
+            .as_str()
+            .and_then(|text| {
+                Self::ALL
+                    .into_iter()
+                    .find(|choice| choice.id().eq_ignore_ascii_case(text.trim()))
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::String(self.id().to_string())
+    }
+}
+
+/// The two window lengths a plan is recognized by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    FiveHour,
+    Week,
+}
+
+/// Which of those a window is. A window without a label (NaN's
+/// billing-period allowance) counts down instead of naming a length.
+fn window_kind(window: &UsageWindow) -> Option<WindowKind> {
+    if window.label.is_empty() {
+        return None;
+    }
+    // Exactly a week: a longer window (OpenCode Go's month) is not weekly.
+    if window.label == "week" || window.label == "7d" || window.window_seconds == WEEK as f64 {
+        Some(WindowKind::Week)
+    } else if window.label == "5h" || window.window_seconds == 5.0 * HOUR as f64 {
+        Some(WindowKind::FiveHour)
+    } else {
+        None
+    }
+}
+
+/// The window one provider shows on the composer's button: the chosen one
+/// (the most used of that length) when the provider reports it, unless
+/// another is both past [`limit_tone`]'s warning and more used.
+fn chip_window(limits: &[UsageLimit], choice: PlanChipWindow) -> Option<UsageWindow> {
+    let windows = windows_most_used(limits);
+    let kind = match choice {
+        PlanChipWindow::MostUsed => None,
+        PlanChipWindow::FiveHour => Some(WindowKind::FiveHour),
+        PlanChipWindow::Weekly => Some(WindowKind::Week),
+    };
+    let top = windows.first()?;
+    let chosen = kind.and_then(|kind| windows.iter().find(|w| window_kind(w) == Some(kind)));
+    let shown = match chosen {
+        Some(chosen)
+            if limit_tone(top.used_percent) == LimitTone::Calm
+                || top.used_percent <= chosen.used_percent =>
+        {
+            chosen
+        }
+        _ => top,
+    };
+    Some(shown.clone())
 }
 
 /// The plan limits a session's [`usage_scope`] shows: for each scope
-/// provider, the first reported provider of the same subscription, with its
-/// most-used window, the most pressing first. Ties keep the scope's order,
+/// provider, the first reported provider of the same subscription, with the
+/// window `choice` picks for it, the most pressing first. Ties keep the scope's order,
 /// so the session's own provider leads; a scope provider that reports no
 /// windows is left out.
-pub fn scope_usage(scope: &[String], usages: &[ProviderUsage]) -> Vec<ScopeUsage> {
+pub fn scope_usage(
+    scope: &[String],
+    usages: &[ProviderUsage],
+    choice: PlanChipWindow,
+) -> Vec<ScopeUsage> {
     let mut entries: Vec<ScopeUsage> = scope
         .iter()
         .filter_map(|provider| {
             let index = usages
                 .iter()
                 .position(|usage| same_subscription(provider, &usage.provider))?;
-            let most_used = windows_most_used(&usages[index].limits)
-                .into_iter()
-                .next()?;
-            Some(ScopeUsage { index, most_used })
+            let window = chip_window(&usages[index].limits, choice)?;
+            Some(ScopeUsage { index, window })
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.most_used
-            .used_percent
-            .total_cmp(&a.most_used.used_percent)
-    });
+    entries.sort_by(|a, b| b.window.used_percent.total_cmp(&a.window.used_percent));
     entries
 }
 
@@ -333,17 +426,19 @@ pub fn window_display_label(window: &UsageWindow, text: Text) -> String {
     if window.label.is_empty() {
         return text("usage.card.period");
     }
-    // Exactly a week: a longer window (OpenCode Go's month) is not weekly.
-    let week =
-        window.label == "week" || window.label == "7d" || window.window_seconds == WEEK as f64;
-    let five_hours = window.label == "5h"
-        || (window.window_seconds > 0.0 && window.window_seconds == 5.0 * HOUR as f64);
-    if week {
-        text("usage.window.weekly")
-    } else if five_hours {
-        text("usage.window.five_hour")
-    } else {
-        window.label.clone()
+    match window_kind(window) {
+        Some(WindowKind::Week) => text("usage.window.weekly"),
+        Some(WindowKind::FiveHour) => text("usage.window.five_hour"),
+        None => window.label.clone(),
+    }
+}
+
+/// [`window_display_label`] as short as the composer's button writes it.
+pub fn window_short_label(window: &UsageWindow, text: Text) -> String {
+    match window_kind(window) {
+        Some(WindowKind::Week) => text("session.plan.short.weekly"),
+        Some(WindowKind::FiveHour) => text("session.plan.short.five_hour"),
+        None => window_display_label(window, text),
     }
 }
 
@@ -647,11 +742,12 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::PlanChipWindow::{self, FiveHour, MostUsed, Weekly};
     use super::{
         LimitTone, ProviderUsage, UsageLimit, UsageWindow, format_reset, group_usage_limits,
         humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota, provider_alias,
         reset_clock_label, same_subscription, scope_usage, updated_ago, usage_scope,
-        window_display_label, windows_by_length, windows_most_used,
+        window_display_label, window_short_label, windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
     use serde_json::Value;
@@ -979,6 +1075,40 @@ mod tests {
     }
 
     #[test]
+    fn saved_choices_round_trip_and_unknown_ones_read_as_most_used() {
+        assert_eq!(PlanChipWindow::default(), PlanChipWindow::MostUsed);
+        assert_eq!(
+            PlanChipWindow::ALL.map(PlanChipWindow::id),
+            ["mostUsed", "fiveHour", "weekly"]
+        );
+        for choice in PlanChipWindow::ALL {
+            assert_eq!(PlanChipWindow::from_json(&choice.to_json()), choice);
+        }
+        for unreadable in [json!("monthly"), json!(""), json!(5), Value::Null] {
+            assert_eq!(
+                PlanChipWindow::from_json(&unreadable),
+                PlanChipWindow::MostUsed
+            );
+        }
+    }
+
+    #[test]
+    fn short_window_names_read_in_both_languages() {
+        let (en, es) = (read("en"), read("es"));
+        let cases = [
+            (window("5h", 0.0), "5h", "5h"),
+            (window("week", 0.0), "Weekly", "Semanal"),
+            (window_len("168h", 0.0, WEEK as f64), "Weekly", "Semanal"),
+            (window("month", 0.0), "month", "month"),
+            (window("", 0.0), "period", "período"),
+        ];
+        for (window, english, spanish) in cases {
+            assert_eq!(window_short_label(&window, &en), english);
+            assert_eq!(window_short_label(&window, &es), spanish);
+        }
+    }
+
+    #[test]
     fn codex_usage_parses_main_and_additional_limits() {
         let payload = json!({
             "plan_type": "plus",
@@ -1152,14 +1282,14 @@ mod tests {
             usage("anthropic", vec![window("5h", 24.0), window("week", 5.0)]),
         ];
         let scope = ["claude-bridge".to_string(), "opencode-go".to_string()];
-        let entries = scope_usage(&scope, &usages);
+        let entries = scope_usage(&scope, &usages, MostUsed);
         // Only scope providers: NaN reports, but the profile never routes there.
         assert_eq!(
             entries
                 .iter()
                 .map(|entry| (
                     usages[entry.index].provider.as_str(),
-                    entry.most_used.label.as_str()
+                    entry.window.label.as_str()
                 ))
                 .collect::<Vec<_>>(),
             [("opencode-go", "month"), ("anthropic", "5h")]
@@ -1170,13 +1300,13 @@ mod tests {
             usage("opencode-go", vec![window("5h", 24.0)]),
             usage("anthropic", vec![window("5h", 24.0)]),
         ];
-        let entries = scope_usage(&scope, &tied);
+        let entries = scope_usage(&scope, &tied, MostUsed);
         assert_eq!(tied[entries[0].index].provider, "anthropic");
 
         // A single-provider scope is one entry, as before.
-        let entries = scope_usage(&scope[..1], &usages);
+        let entries = scope_usage(&scope[..1], &usages, MostUsed);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].most_used.used_percent, 24.0);
+        assert_eq!(entries[0].window.used_percent, 24.0);
     }
 
     #[test]
@@ -1191,9 +1321,116 @@ mod tests {
             usage("opencode-go", Vec::new()),
             usage("claude", vec![window("5h", 30.0)]),
         ];
-        let entries = scope_usage(&scope, &usages);
+        let entries = scope_usage(&scope, &usages, MostUsed);
         assert_eq!(entries.len(), 1);
         assert_eq!(usages[entries[0].index].provider, "claude");
-        assert!(scope_usage(&scope, &[]).is_empty());
+        assert!(scope_usage(&scope, &[], MostUsed).is_empty());
+    }
+
+    /// A 5-hour and a weekly window at these percents, plus a month at 1%.
+    fn plan(five_hour: f64, week: f64) -> [ProviderUsage; 1] {
+        [usage(
+            "claude",
+            vec![
+                window_len("5h", five_hour, 5.0 * HOUR as f64),
+                window_len("week", week, WEEK as f64),
+                window_len("month", 1.0, 30.0 * DAY as f64),
+            ],
+        )]
+    }
+
+    /// The label and percent the button shows for a single provider.
+    fn shown(usages: &[ProviderUsage], choice: PlanChipWindow) -> Vec<(String, f64)> {
+        scope_usage(&["claude".to_string()], usages, choice)
+            .into_iter()
+            .map(|entry| (entry.window.label, entry.window.used_percent))
+            .collect()
+    }
+
+    fn one(label: &str, percent: f64) -> Vec<(String, f64)> {
+        vec![(label.to_string(), percent)]
+    }
+
+    #[test]
+    fn the_chosen_window_is_shown_when_the_provider_has_it() {
+        let usages = plan(2.0, 11.0);
+        assert_eq!(shown(&usages, MostUsed), one("week", 11.0));
+        assert_eq!(shown(&usages, FiveHour), one("5h", 2.0));
+        let usages = plan(40.0, 11.0);
+        assert_eq!(shown(&usages, Weekly), one("week", 11.0));
+        // A window is recognized by its length too, whatever its label.
+        let by_length = [usage(
+            "claude",
+            vec![
+                window_len("primary", 3.0, 5.0 * HOUR as f64),
+                window_len("secondary", 9.0, WEEK as f64),
+            ],
+        )];
+        assert_eq!(shown(&by_length, FiveHour), one("primary", 3.0));
+        assert_eq!(shown(&by_length, Weekly), one("secondary", 9.0));
+    }
+
+    #[test]
+    fn a_provider_without_the_chosen_window_shows_its_most_used() {
+        let usages = [usage(
+            "claude",
+            vec![window("1d", 7.0), window("month", 61.0)],
+        )];
+        assert_eq!(shown(&usages, FiveHour), one("month", 61.0));
+        assert_eq!(shown(&usages, Weekly), one("month", 61.0));
+        // NaN's billing period counts down, so it is never a 5-hour window.
+        let period = [usage(
+            "claude",
+            vec![window_len("", 3.0, 5.0 * HOUR as f64), window("4h", 30.0)],
+        )];
+        assert_eq!(shown(&period, FiveHour), one("4h", 30.0));
+    }
+
+    #[test]
+    fn a_more_used_window_takes_over_from_80_percent() {
+        assert_eq!(shown(&plan(2.0, 79.0), FiveHour), one("5h", 2.0));
+        assert_eq!(shown(&plan(2.0, 79.9), FiveHour), one("5h", 2.0));
+        assert_eq!(shown(&plan(2.0, 80.0), FiveHour), one("week", 80.0));
+        assert_eq!(shown(&plan(96.0, 2.0), Weekly), one("5h", 96.0));
+        // The chosen window is the higher one, or level with the other: kept.
+        assert_eq!(shown(&plan(90.0, 85.0), FiveHour), one("5h", 90.0));
+        assert_eq!(shown(&plan(85.0, 85.0), Weekly), one("week", 85.0));
+    }
+
+    #[test]
+    fn several_windows_of_the_chosen_length_show_the_most_used() {
+        let mut usages = vec![usage("claude", vec![window("5h", 10.0)])];
+        usages[0].limits.push(UsageLimit {
+            name: "extra".into(),
+            windows: vec![window("5h", 30.0), window("1d", 50.0)],
+            limit_reached: false,
+        });
+        assert_eq!(shown(&usages, FiveHour), one("5h", 30.0));
+    }
+
+    #[test]
+    fn no_windows_show_nothing_whatever_the_choice() {
+        let usages = [usage("claude", Vec::new())];
+        for choice in PlanChipWindow::ALL {
+            assert!(shown(&usages, choice).is_empty());
+        }
+    }
+
+    #[test]
+    fn providers_order_by_the_window_each_one_shows() {
+        let usages = [
+            usage("anthropic", vec![window("5h", 10.0), window("week", 70.0)]),
+            usage("opencode-go", vec![window("5h", 40.0), window("week", 2.0)]),
+        ];
+        let scope = ["anthropic".to_string(), "opencode-go".to_string()];
+        let order = |choice| {
+            scope_usage(&scope, &usages, choice)
+                .into_iter()
+                .map(|entry| (entry.index, entry.window.used_percent))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(MostUsed), [(0, 70.0), (1, 40.0)]);
+        assert_eq!(order(FiveHour), [(1, 40.0), (0, 10.0)]);
+        assert_eq!(order(Weekly), [(0, 70.0), (1, 2.0)]);
     }
 }

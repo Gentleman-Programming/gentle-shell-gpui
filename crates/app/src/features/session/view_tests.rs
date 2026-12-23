@@ -3093,6 +3093,26 @@ fn context_ring_fits_and_opens_in_every_style_and_narrow_pane(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn an_open_session_follows_the_usage_button_settings(cx: &mut TestAppContext) {
+    use gentle_core::usage::subscription::PlanChipWindow;
+
+    let (view, cx) = tab(cx);
+    let redraws = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = redraws.clone();
+    let _observed = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+    for (window, show_name) in [
+        (PlanChipWindow::FiveHour, false),
+        (PlanChipWindow::FiveHour, true),
+    ] {
+        cx.run_until_parked();
+        let before = redraws.get();
+        cx.update(|_, cx| super::plan_button::set_test_choice(window, show_name, cx));
+        cx.run_until_parked();
+        assert!(redraws.get() > before, "{window:?} {show_name}");
+    }
+}
+
+#[gpui::test]
 fn a_sent_prompt_can_be_selected(cx: &mut TestAppContext) {
     use gpui_kit::{AppContext as _, MouseButton, base::TextSelection};
 

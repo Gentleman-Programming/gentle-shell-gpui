@@ -108,6 +108,8 @@ impl SettingsView {
         .child(row.relative().child(self.measure_previews(cx)))
         .when(columns.is_none(), |d| d.child(widen_note(cx)))
         .child(self.chat_width_row(cx))
+        .child(self.plan_button_limit_row(cx))
+        .child(self.plan_button_name_row(cx))
     }
 
     /// Conversation width: the centered reading column, or the pane's.

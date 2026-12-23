@@ -152,6 +152,7 @@ pub fn run(
         crate::features::session::chat_width::init(cx);
         crate::shared::language::init(cx);
         crate::features::session::todo_style::init(cx);
+        crate::features::session::plan_button::init(cx);
         crate::features::session::thinking_view::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
