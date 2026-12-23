@@ -629,11 +629,12 @@ impl Workspace {
             }
             return;
         }
+        let was_in_view = stage.in_view();
         stage.set_shown(shown, cx);
         stage.untiled = false;
         if shown {
             self.place_shown(index, window, cx);
-        } else {
+        } else if was_in_view {
             self.tile_stages(window, cx);
         }
         cx.notify();
@@ -644,7 +645,9 @@ impl Workspace {
         self.sync_page_scope(window, cx);
         let stage = &mut self.stages[index];
         stage.untiled = stage.elsewhere;
-        self.tile_stages(window, cx);
+        if !stage.elsewhere {
+            self.tile_stages(window, cx);
+        }
     }
 
     fn hide_all_stages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,7 +672,7 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.detach_browser(&stage.panel, window, cx);
-        if stage.shown {
+        if stage.in_view() {
             self.tile_stages(window, cx);
         }
         cx.notify();
@@ -941,17 +944,29 @@ impl Workspace {
             }
         };
         self.claim_stage(id, owners, window, cx);
-        if show {
+        // Showing a page in a pane goes to that pane: not from another
+        // workspace, where the user is doing something else.
+        let away = panel.read(cx).pane().is_some()
+            && self
+                .stages
+                .iter()
+                .any(|stage| stage.id == id && stage.elsewhere);
+        if show && !away {
             self.set_stage_shown(id, true, window, cx);
         }
         let tab = self.tab_label(id, cx);
-        let shown = self
-            .stages
-            .iter()
-            .any(|stage| stage.id == id && stage.in_view());
         let surface = panel.read(cx).surface().clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut answer = crate::features::browser::automation::opened(surface, cx).await;
+            // Loading takes a while: the user may have changed workspace.
+            let shown = this
+                .update_in(cx, |this, window, cx| {
+                    this.sync_page_scope(window, cx);
+                    this.stages
+                        .iter()
+                        .any(|stage| stage.id == id && stage.in_view())
+                })
+                .unwrap_or(false);
             if let Some(state) = answer.get_mut("ok") {
                 state["tab"] = json!(tab);
                 state["shown"] = json!(shown);
@@ -4376,6 +4391,70 @@ mod tests {
         });
         switch(&ws, &mut cx, 1);
         assert_eq!(shown(&mut cx), true);
+    }
+
+    /// An agent reopening a page in another workspace's pane doesn't take the
+    /// user there.
+    #[gpui::test]
+    fn a_pane_page_opened_for_another_workspace_does_not_switch_to_it(cx: &mut TestAppContext) {
+        if scoped("a_pane_page_opened_for_another_workspace_does_not_switch_to_it") {
+            return;
+        }
+        let (ws, mut cx, _, b) = two_workspaces(cx);
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(b), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            w.promote_browser(&panel, window, cx);
+        });
+        let open = serde_json::json!({"op": "open", "url": DEV});
+        switch(&ws, &mut cx, 0);
+        ask(&ws, &mut cx, None, open.clone());
+        act(&ws, &mut cx, |w, _, cx| {
+            assert_eq!(w.current, 0);
+            assert_eq!(w.browser_tabs(cx)[0]["shown"], false);
+        });
+        // With every workspace's pages in view, it goes to the pane.
+        scope(&ws, &mut cx, PageScope::All);
+        ask(&ws, &mut cx, None, open);
+        act(&ws, &mut cx, |w, _, _| assert_eq!(w.current, 1));
+    }
+
+    /// Showing, hiding or closing a page out of view leaves the cards in view
+    /// as they are, a maximized one included.
+    #[gpui::test]
+    fn a_page_out_of_view_does_not_move_the_cards_in_view(cx: &mut TestAppContext) {
+        if scoped("a_page_out_of_view_does_not_move_the_cards_in_view") {
+            return;
+        }
+        let (ws, mut cx, a, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            let floating = super::CardLayout {
+                docked: false,
+                ..Default::default()
+            };
+            super::set_card_layout(floating, false, cx);
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            panel.update(cx, |panel, cx| panel.maximize(window, cx));
+        });
+        let maximized = |cx: &mut VisualTestContext, after: &str| {
+            let kept = act(&ws, cx, |w, _, cx| w.card_maximized(cx));
+            assert!(kept, "after {after}");
+        };
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), Some(b), true, window, cx)
+        });
+        maximized(&mut cx, "opening");
+        let id = act(&ws, &mut cx, |w, _, _| w.stages[1].id);
+        for shown in [false, true] {
+            act(&ws, &mut cx, |w, window, cx| {
+                w.set_stage_shown(id, shown, window, cx)
+            });
+            maximized(&mut cx, if shown { "showing" } else { "hiding" });
+        }
+        act(&ws, &mut cx, |w, window, cx| w.remove_stage(id, window, cx));
+        maximized(&mut cx, "closing");
     }
 
     #[gpui::test]
