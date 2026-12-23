@@ -2,6 +2,7 @@
 //! `wham/usage` and NaN Cloud quota payloads, row grouping and the Codex
 //! token's account claim.
 
+use crate::genui::diagram::truncate;
 use serde_json::{Map, Value};
 
 use super::finite;
@@ -433,12 +434,16 @@ pub fn window_display_label(window: &UsageWindow, text: Text) -> String {
     }
 }
 
-/// [`window_display_label`] as short as the composer's button writes it.
+/// How long a provider's own window name may be on the composer's button.
+const SHORT_NAME_CHARS: usize = 12;
+
+/// [`window_display_label`] as short as the composer's button writes it: a
+/// provider's own name is cut, so it can't take the model picker's space.
 pub fn window_short_label(window: &UsageWindow, text: Text) -> String {
     match window_kind(window) {
         Some(WindowKind::Week) => text("session.plan.short.weekly"),
         Some(WindowKind::FiveHour) => text("session.plan.short.five_hour"),
-        None => window_display_label(window, text),
+        None => truncate(&window_display_label(window, text), SHORT_NAME_CHARS),
     }
 }
 
@@ -1106,6 +1111,18 @@ mod tests {
             assert_eq!(window_short_label(&window, &en), english);
             assert_eq!(window_short_label(&window, &es), spanish);
         }
+    }
+
+    #[test]
+    fn a_long_window_name_is_cut_on_the_button_only() {
+        let twelve = window("ñ23456789012", 0.0);
+        assert_eq!(window_short_label(&twelve, &read("en")), "ñ23456789012");
+        let thirteen = window("ñ234567890123", 0.0);
+        assert_eq!(window_short_label(&thirteen, &read("en")), "ñ2345678901…");
+        assert_eq!(
+            window_display_label(&thirteen, &read("en")),
+            "ñ234567890123"
+        );
     }
 
     #[test]
