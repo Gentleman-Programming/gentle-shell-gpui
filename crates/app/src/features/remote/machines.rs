@@ -2448,6 +2448,31 @@ fn this_machine_at(cx: &App) -> Option<String> {
     Some(cx.try_global::<Remote>()?.tailnet()?.address.clone())
 }
 
+/// The fingerprint in `known` of the machine a stepped-down host says
+/// the host moved to (`moved`): that machine's own spelling in `known`,
+/// or none when it isn't one of them (or is this machine, reached at
+/// `this_machine`).
+pub(crate) fn moved_to(known: &[Saved], moved: &str, this_machine: Option<&str>) -> Option<String> {
+    remote_machines::moved_host(known, moved, this_machine)
+        .map(|machine| machine.fingerprint.clone())
+        .or_else(|| {
+            // The announcement may spell the machine equivalently to
+            // the live entry adoption kept (its follow task routes by
+            // that spelling): select it by identity and return its own
+            // fingerprint, so the selected host stays findable here.
+            known
+                .iter()
+                .find(|machine| {
+                    if machine.is_this_machine() {
+                        this_machine.is_some_and(|at| selects_fingerprint(at, moved))
+                    } else {
+                        selects_fingerprint(&machine.fingerprint, moved)
+                    }
+                })
+                .map(|machine| machine.fingerprint.clone())
+        })
+}
+
 /// The host's machine list `list` came from `from`: this computer's list
 /// becomes it; or, from a host that stepped down, the machine it names is
 /// the host now (none when it isn't one of this computer's).
@@ -2468,8 +2493,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
     let moved = list
         .moved
         .as_deref()
-        .and_then(|moved| remote_machines::moved_host(&known, moved, this_machine.as_deref()))
-        .map(|machine| machine.fingerprint.clone())
+        .and_then(|moved| moved_to(&known, moved, this_machine.as_deref()))
         .filter(|moved| moved != from);
     machines.set_host(moved);
     if let Some(connection) = machines.host_connection() {
@@ -2534,11 +2558,15 @@ pub(crate) fn adopt(heard: Vec<Saved>, cx: &mut App) {
         share(&shared, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
+    // Selected, not just same-machine: a live entry whose saved record
+    // is still listed under its very spelling stays (an empty
+    // fingerprint matches only itself, where `same_machine` refuses
+    // it), instead of ending and being recreated from the list.
     let listed = |machine: &Machine| {
         machine.saved.is_this_machine()
             || list
                 .iter()
-                .any(|saved| remote_machines::same_machine(saved, &machine.saved))
+                .any(|saved| selects_fingerprint(&saved.fingerprint, &machine.saved.fingerprint))
     };
     for machine in &mut machines.list {
         if !listed(machine) {
@@ -2561,22 +2589,21 @@ pub(crate) fn adopt(heard: Vec<Saved>, cx: &mut App) {
         // saved record (name, host, port) follows the merged list.
         if let Some(saved) = list
             .iter()
-            .find(|saved| remote_machines::same_machine(saved, &machine.saved))
+            .find(|saved| selects_fingerprint(&saved.fingerprint, &machine.saved.fingerprint))
         {
             let fingerprint = machine.saved.fingerprint.clone();
             machine.saved = saved.clone();
             machine.saved.fingerprint = fingerprint;
         }
     }
-    let new: Vec<Saved> = list
-        .into_iter()
-        .filter(|saved| {
-            !machines
-                .list
-                .iter()
-                .any(|machine| remote_machines::same_machine(&machine.saved, saved))
-        })
-        .collect();
+    let new: Vec<Saved> =
+        list.into_iter()
+            .filter(|saved| {
+                !machines.list.iter().any(|machine| {
+                    selects_fingerprint(&machine.saved.fingerprint, &saved.fingerprint)
+                })
+            })
+            .collect();
     let identity = if new.is_empty() {
         None
     } else {

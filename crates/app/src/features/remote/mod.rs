@@ -66,7 +66,7 @@ pub use machines::{
     session_cwd, session_folder, start_here, terminal_folder, this_machine,
 };
 #[cfg(test)]
-pub(crate) use machines::{adopt, reconnect, serve_machine};
+pub(crate) use machines::{adopt, moved_to, reconnect, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;

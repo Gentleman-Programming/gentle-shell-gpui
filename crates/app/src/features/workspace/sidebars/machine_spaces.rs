@@ -205,6 +205,9 @@ impl MachineSpaces {
     /// it is the row the surviving machine showed, name and badge —
     /// and the migrated duplicate goes; between two migrated spellings
     /// of one machine the first saved wins, as in the list's own dedup.
+    /// Names a migration brings onto one machine stay unique there
+    /// (as `add`/`rename` keep them): what was already under the kept
+    /// spelling, and earlier migrated names, are reserved first.
     pub fn migrate_machines(&mut self, known: &[String]) -> bool {
         fn kept<'a>(machine: &str, known: &'a [String]) -> Option<&'a str> {
             known
@@ -250,6 +253,31 @@ impl MachineSpaces {
             }
         }
         self.list = kept_spaces;
+        for index in 0..self.list.len() {
+            if !kept_rewritten[index] {
+                continue;
+            }
+            let machine = self.list[index].machine.clone();
+            let taken: Vec<String> = self
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(other, space)| {
+                    *other != index
+                        && space.machine == machine
+                        && (!kept_rewritten[*other] || *other < index)
+                })
+                .map(|(_, space)| space.name.clone())
+                .collect();
+            let name = self.list[index].name.clone();
+            if taken
+                .iter()
+                .any(|taken| taken.eq_ignore_ascii_case(name.trim()))
+            {
+                self.list[index].name = unique_name(taken.iter().map(String::as_str), &name);
+                changed = true;
+            }
+        }
         let mut rewritten: Vec<bool> = Vec::with_capacity(self.pins.len());
         for pin in &mut self.pins {
             match kept(&pin.machine, known) {
@@ -1698,6 +1726,31 @@ mod list_tests {
         spaces.add("wsl", "/srv/app");
         assert!(!spaces.migrate_machines(&[kept.to_string()]));
         assert_eq!(roots(&spaces)[2], ("wsl", "/srv/app"));
+    }
+
+    /// Two workspaces legitimately named alike on two spellings of one
+    /// machine (different roots, so both survive migration) must not
+    /// leave migration with two same-named workspaces on the kept
+    /// machine: the name already under the kept spelling stands, the
+    /// migrated one is made unique, once.
+    #[test]
+    fn migrating_keeps_workspace_names_unique_on_the_machine() {
+        let kept = "tailscale://box:47471";
+        let dropped = "tailscale://box";
+        let mut spaces = MachineSpaces::default();
+        spaces.add(kept, "/srv/app");
+        spaces.add(dropped, "/home/me/app");
+        assert!(spaces.migrate_machines(&[kept.to_string()]));
+        let listed: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.machine.as_str(), s.name.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(kept, "app", "/srv/app"), (kept, "app 2", "/home/me/app"),]
+        );
+        assert!(!spaces.migrate_machines(&[kept.to_string()]));
     }
 
     /// Move up / Move down step within the workspace's machine, skipping

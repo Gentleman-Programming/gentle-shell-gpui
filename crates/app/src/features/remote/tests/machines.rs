@@ -12,7 +12,9 @@ use gpui_kit::TestAppContext;
 use pi_rpc::remote::{CODE_LIFETIME, Connection, Host, Identity, Listener, PairingLink};
 use serde_json::json;
 
-use super::super::{MachineState, Remote, add_machine, adopt, get, remove_machine, rename_machine};
+use super::super::{
+    MachineState, Remote, add_machine, adopt, get, moved_to, remove_machine, rename_machine,
+};
 use super::{Scratch, free_port};
 
 /// Another machine hosting, with its own identity and devices.
@@ -582,6 +584,64 @@ fn an_empty_fingerprint_machine_stays_renamable_and_removable(cx: &mut TestAppCo
     cx.update(|cx| remove_machine("", cx));
     cx.update(|cx| assert!(get(cx).unwrap().machines().is_empty()));
     assert!(saved(&scratch).is_empty());
+}
+
+#[gpui_kit::test]
+fn an_empty_fingerprint_machine_survives_adoption(cx: &mut TestAppContext) {
+    // The live entry's saved record is still in the merged list, renamed
+    // there: adoption refreshes it in place (one live machine, still
+    // keyed by the empty fingerprint) instead of ending it and
+    // recreating it from the list.
+    let scratch = Scratch::new("machines-empty-adopt");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    let record = |name: &str| {
+        format!("{{\"name\":\"{name}\",\"host\":\"blank\",\"port\":0,\"fingerprint\":\"\"}}")
+    };
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        format!("[{}]", record("blank")),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    cx.update(|cx| assert_eq!(get(cx).unwrap().machines().len(), 1));
+    let heard = remote_machines::parse(&format!("[{}]", record("renamed"))).unwrap();
+    cx.update(|cx| adopt(heard, cx));
+    cx.update(|cx| {
+        let machines = get(cx).unwrap().machines();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].saved.name, "renamed");
+        assert_eq!(machines[0].saved.fingerprint, "");
+    });
+}
+
+#[test]
+fn a_host_move_announced_under_an_equivalent_spelling_selects_the_live_machine() {
+    // Adoption may keep a live entry's spelling while the saved list
+    // carries an equivalent one; the stepped-down host then announces
+    // the new spelling, and both spellings must select the live entry
+    // (by its own fingerprint), as must an equivalent spelling of
+    // this machine's tailnet address.
+    let known = vec![Saved {
+        name: "box".into(),
+        host: "box".into(),
+        port: 47471,
+        fingerprint: "tailscale://box".into(),
+    }];
+    assert_eq!(
+        moved_to(&known, "tailscale://box:47471", None).as_deref(),
+        Some("tailscale://box")
+    );
+    assert_eq!(
+        moved_to(&known, "tailscale://box", None).as_deref(),
+        Some("tailscale://box")
+    );
+    assert_eq!(moved_to(&known, "tailscale://other:47471", None), None);
+    let mut known = known;
+    known.push(Saved::this_machine());
+    assert_eq!(
+        moved_to(&known, "tailscale://me", Some("tailscale://me:47471")).as_deref(),
+        Some(Saved::this_machine().fingerprint.as_str())
+    );
 }
 
 #[gpui_kit::test]
