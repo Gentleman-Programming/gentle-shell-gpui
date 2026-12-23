@@ -9,7 +9,8 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_ulong;
 
-use gentle_core::browser::Profile;
+use gentle_core::browser::{ChooserGate, Profile};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use x11rb::protocol::xproto::{ConnectionExt as _, Window as XWindow};
@@ -220,6 +221,21 @@ impl NativeView {
         let _ = self.webview.set_visible(visible);
         let _ = self.webview.set_bounds(x11_rect(bounds, scale));
         self.placed = Some((bounds, scale.to_bits(), visible));
+    }
+
+    /// Cancel the page's file choosers while an agent drives it.
+    pub(super) fn watch_file_chooser(&self, gate: Rc<RefCell<ChooserGate>>) {
+        use webkit2gtk::{FileChooserRequestExt as _, WebViewExt as _};
+        use wry::WebViewExtUnix as _;
+        self.webview
+            .webview()
+            .connect_run_file_chooser(move |_, chooser| {
+                let cancels = gate.borrow_mut().cancels();
+                if cancels {
+                    chooser.cancel();
+                }
+                cancels
+            });
     }
 
     pub(super) fn load_url(&self, url: &str) {
