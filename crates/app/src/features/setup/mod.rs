@@ -178,6 +178,8 @@ pub struct Words {
     engram_not_installed: String,
     engram_brew_updating: String,
     engram_updated_but_no_run: String,
+    engram_bundled_failed: String,
+    engram_bundled_updates_itself: String,
     // The provider sign-in.
     provider_signed_in: String,
     provider_key_set: String,
@@ -413,6 +415,8 @@ impl Words {
             engram_not_installed: text("setup.engram.not_installed"),
             engram_brew_updating: text("setup.engram.brew_updating"),
             engram_updated_but_no_run: text("setup.engram.updated_but_no_run"),
+            engram_bundled_failed: text("setup.engram.bundled_failed"),
+            engram_bundled_updates_itself: text("setup.engram.bundled_updates_itself"),
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
@@ -801,6 +805,12 @@ pub fn install_diagram_renderer(
 /// Cached per backend; [`forget_engram_version`] asks again.
 pub fn engram_version() -> Option<String> {
     extras::engram_version()
+}
+
+/// Whether this computer's Engram is the self-contained Gentle Shell's own
+/// copy, which its installer updates (no update is offered for it here).
+pub fn engram_from_gentle_shell() -> bool {
+    extras::engram_from_gentle_shell()
 }
 
 /// Ask Engram's version again next time (Configuration opened or refreshed).
