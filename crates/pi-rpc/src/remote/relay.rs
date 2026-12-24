@@ -22,6 +22,9 @@
 //!   `bot_deleted` (`id`, `botId`) once the bot is gone, or refuses while one
 //!   of its assignments is being launched or its delivery is unconfirmed.
 //!   Session conversations are never deleted.
+//! - After a bot is created or deleted, the server sends
+//!   `{"type":"bots_changed"}` to the owner's other clients, which read the
+//!   list again.
 //! - With `"botActivations": true`, the owner may set a daily work rule with
 //!   `bot_activation_daily_set` (`id`, `botId`, `daily`), read it back with
 //!   `bot_activation_daily_get` (`id`, `botId`); both answer
@@ -855,6 +858,10 @@ pub fn bot_deleted(id: &str, bot_id: &str) -> Value {
 
 pub fn bot_created(id: &str, bot: &BotDefinition) -> Value {
     json!({"type": "bot_created", "id": id, "bot": bot})
+}
+
+pub fn bots_changed() -> Value {
+    json!({"type": "bots_changed"})
 }
 
 pub fn bots(id: &str, list: &[BotDefinition]) -> Value {

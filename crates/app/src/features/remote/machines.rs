@@ -2169,6 +2169,14 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
         return;
     }
+    if message["type"] == "bots_changed" {
+        // An answer to an earlier read may not have the change.
+        if let Some(machine) = machine(fingerprint, cx) {
+            machine.bots.listing = None;
+        }
+        refresh_bots(fingerprint, cx);
+        return;
+    }
     if matches!(message["type"].as_str(), Some("bot_deleted" | "error"))
         && receive_bot_deleted(fingerprint, message, cx)
     {

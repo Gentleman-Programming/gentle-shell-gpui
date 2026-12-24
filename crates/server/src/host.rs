@@ -2024,6 +2024,16 @@ impl Server {
         }
     }
 
+    /// Tell the owner's other clients that the private bots changed; client
+    /// `number`, which changed them, has its own answer.
+    fn tell_bots_changed(&self, number: u64) {
+        for client in &self.state.lock().unwrap().clients {
+            if client.number != number && client.via.is_owner() {
+                let _ = client.connection.send(&wire::bots_changed());
+            }
+        }
+    }
+
     /// Change the machine list with `change`; every client but paired
     /// devices hears the list that follows, and the hub follows it.
     fn change_role(
@@ -2301,6 +2311,7 @@ impl Server {
                     let _state = self.state.lock().unwrap();
                     crate::bots::create(&self.paths.bots(), bot)?
                 };
+                self.tell_bots_changed(number);
                 Ok(Some(wire::bot_created(&id, &created)))
             }
             DeviceMessage::BotList { id } => {
@@ -2342,6 +2353,7 @@ impl Server {
                         "could not list the state folder to clean up deleted private bot {bot_id}: {error:#}"
                     ),
                 }
+                self.tell_bots_changed(number);
                 Ok(Some(wire::bot_deleted(&id, &bot_id)))
             }
             DeviceMessage::BotActivationDailySet { id, bot_id, daily } => {
@@ -5861,6 +5873,72 @@ mod tests {
             assert_eq!(hello["botAssignments"], true, "{via:?}");
             assert_eq!(hello["botDelete"], true, "{via:?}");
             assert!(wire::supports_bot_assignment_runs(&hello));
+            drop(client);
+            task.join().unwrap();
+        }
+    }
+
+    /// The owner's other clients hear that the bots changed, after a create
+    /// and after a delete; the one that asked has its own answer, and a
+    /// client that may not list bots hears nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_bot_change_reaches_the_owners_other_clients() {
+        let server = test_server("bots-changed", None);
+        server.paths.create().unwrap();
+        struct Cleanup<'a>(&'a std::path::Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+            }
+        }
+        let _cleanup = Cleanup(&server.paths.dir);
+        let (asking, _, asking_task) = join(&server, Via::Local);
+        let (watching, _, watching_task) = join(&server, Via::Tailnet { owner: true });
+        let (paired, _, paired_task) = join(&server, Via::Paired);
+        let next =
+            |client: &Connection| plain::first_message(client, Duration::from_secs(5)).unwrap();
+        let send = |client: &Connection, request: &Value| {
+            client.send(request).unwrap();
+            next(client)
+        };
+        let changed = json!({"type": "bots_changed"});
+
+        let created = send(
+            &asking,
+            &json!({"type": "bot_create", "id": "create", "bot": {
+                "name": "Notes", "instructions": "Summarize notes.", "cwd": server.paths.dir,
+            }}),
+        );
+        assert_eq!(created["type"], "bot_created", "{created}");
+        assert_eq!(next(&watching), changed);
+        let bot = &created["bot"]["id"];
+        let deleted = send(
+            &asking,
+            &json!({"type": "bot_delete", "id": "delete", "botId": bot}),
+        );
+        assert_eq!(deleted["type"], "bot_deleted", "{deleted}");
+        assert_eq!(next(&watching), changed);
+
+        // A refused change is none: the next thing each hears is its own
+        // answer.
+        let refused = send(
+            &asking,
+            &json!({"type": "bot_delete", "id": "again", "botId": bot}),
+        );
+        assert_eq!(refused["type"], "error", "{refused}");
+        for client in [&asking, &watching] {
+            let list = send(client, &json!({"type": "bot_list", "id": "list"}));
+            assert_eq!(list, json!({"type": "bots", "id": "list", "bots": []}));
+        }
+        let answer = send(&paired, &json!({"type": "bot_list", "id": "list"}));
+        assert_eq!(answer["type"], "error", "{answer}");
+
+        for (client, task) in [
+            (asking, asking_task),
+            (watching, watching_task),
+            (paired, paired_task),
+        ] {
             drop(client);
             task.join().unwrap();
         }

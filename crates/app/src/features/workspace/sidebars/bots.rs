@@ -2356,6 +2356,33 @@ mod tests {
         }
     }
 
+    /// Another client of the machine created a bot: the list is read again,
+    /// and an answer to an earlier read cannot stand in for the new one.
+    #[gpui_kit::test]
+    fn a_bot_created_by_another_client_shows_without_a_reload(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        assert!(!drawn(&mut cx, &format!("bot-{STUDIO}-{OTHER}")));
+
+        relay.send(&json!({"type": "bots_changed"})).unwrap();
+        let earlier = next_of(&mut cx, &relay, "bot_list");
+        relay.send(&json!({"type": "bots_changed"})).unwrap();
+        let latest = next_of(&mut cx, &relay, "bot_list");
+        relay
+            .send(&wire::bots(
+                id(&latest),
+                &[bot(BOT, "Notes", "/srv"), bot(OTHER, "Other", "/srv")],
+            ))
+            .unwrap();
+        relay
+            .send(&wire::bots(id(&earlier), &[bot(BOT, "Notes", "/srv")]))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, &format!("bot-{STUDIO}-{OTHER}")));
+        drain(&mut cx, &relay);
+        assert!(drawn(&mut cx, &format!("bot-{STUDIO}-{OTHER}")));
+    }
+
     /// Bot `bot`'s settings sheet of `target`, opened from its row's gear.
     fn open_sheet(cx: &mut VisualTestContext, target: &str, bot: &str) {
         let at = cx

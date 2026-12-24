@@ -336,9 +336,16 @@ fn next(connection: &Connection, kind: &str) -> Value {
     }
 }
 
+/// The answer to `message`; another client's change to the bots may be told
+/// before it.
 fn bot_request(connection: &Connection, message: &Value) -> Value {
     connection.send(message).unwrap();
-    plain::first_message(connection, Duration::from_secs(10)).unwrap()
+    loop {
+        let answer = plain::first_message(connection, Duration::from_secs(10)).unwrap();
+        if answer != relay::bots_changed() {
+            return answer;
+        }
+    }
 }
 
 fn bot_create(scratch: &Scratch, id: &str) -> Value {
