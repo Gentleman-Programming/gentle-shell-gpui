@@ -723,6 +723,91 @@ mod capture_tests {
     use super::core_keymap;
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, px, size};
 
+    /// Changing the leader from the Shortcuts page writes it to keymap.json
+    /// only on Save, and every place that shows the leader follows: the row
+    /// above the shortcuts, a leader-prefixed shortcut's keys, the app's
+    /// leader.
+    #[gpui::test]
+    fn changing_the_leader_key_reaches_every_shortcut(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        const NAME: &str = "features::settings::keyboard::capture_tests::changing_the_leader_key_reaches_every_shortcut";
+        if isolated_with_shell(NAME, false) {
+            return;
+        }
+        let path = crate::shared::keymap::path().unwrap();
+        assert!(!path.exists(), "an isolated copy starts without a keymap");
+        let (settings, mut cx) = settings_capture_window(cx);
+        let shown = |cx: &VisualTestContext| {
+            settings.read_with(cx, |s, _| {
+                s.keymap.capture.as_ref().and_then(|c| c.keys.clone())
+            })
+        };
+        let compact_sidebar_keys = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let live = crate::app::live_keymap(cx);
+                core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::ToggleCompactSidebar")
+                    .unwrap()
+                    .keys
+                    .into_iter()
+                    .map(|key| key.keys)
+                    .collect::<Vec<String>>()
+            })
+        };
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                this.start_leader_capture(cx); // Keyboard → Shortcuts → the leader's Change
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            compact_sidebar_keys(&mut cx)
+                .iter()
+                .any(|k| k.starts_with("ctrl-space")),
+            "the default leader"
+        );
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(shown(&cx).as_deref(), Some("ctrl-tab"));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!path.exists(), "no leader saved without Save");
+        let save = cx.debug_bounds("shortcut-capture-save").unwrap().center();
+        cx.simulate_click(save, Modifiers::none());
+        cx.run_until_parked();
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(file.contains("\"leader\": \"ctrl-tab\""), "{file}");
+        assert_eq!(
+            cx.update(|_, cx| crate::app::leader(cx)).as_deref(),
+            Some("ctrl-tab")
+        );
+        let keys = compact_sidebar_keys(&mut cx);
+        assert!(
+            keys.iter().any(|k| k.starts_with("ctrl-tab")),
+            "the shortcuts list follows: {keys:?}"
+        );
+        assert!(keys.iter().all(|k| !k.starts_with("ctrl-space")));
+
+        // The way back.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let reset = cx.debug_bounds("shortcut-leader-reset").unwrap().center();
+        cx.simulate_click(reset, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::app::leader(cx)).as_deref(),
+            Some(core_keymap::DEFAULT_LEADER)
+        );
+        assert!(
+            compact_sidebar_keys(&mut cx)
+                .iter()
+                .any(|k| k.starts_with("ctrl-space"))
+        );
+    }
+
     #[gpui::test]
     fn floating_terminal_keys_do_not_change_a_pending_shortcut(cx: &mut TestAppContext) {
         use crate::features::workspace::{isolated_with_shell, settings_capture_window};
@@ -857,90 +942,5 @@ mod capture_tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("floating-terminal").is_none());
-    }
-
-    /// Changing the leader from the Shortcuts page writes it to keymap.json
-    /// only on Save, and every place that shows the leader follows: the row
-    /// above the shortcuts, a leader-prefixed shortcut's keys, the app's
-    /// leader.
-    #[gpui::test]
-    fn changing_the_leader_key_reaches_every_shortcut(cx: &mut TestAppContext) {
-        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        const NAME: &str = "features::settings::keyboard::capture_tests::changing_the_leader_key_reaches_every_shortcut";
-        if isolated_with_shell(NAME, false) {
-            return;
-        }
-        let path = crate::shared::keymap::path().unwrap();
-        assert!(!path.exists(), "an isolated copy starts without a keymap");
-        let (settings, mut cx) = settings_capture_window(cx);
-        let shown = |cx: &VisualTestContext| {
-            settings.read_with(cx, |s, _| {
-                s.keymap.capture.as_ref().and_then(|c| c.keys.clone())
-            })
-        };
-        let compact_sidebar_keys = |cx: &mut VisualTestContext| {
-            cx.update(|_, cx| {
-                let live = crate::app::live_keymap(cx);
-                core_keymap::rows(&live.actions, &live.defaults, &live.user)
-                    .into_iter()
-                    .find(|row| row.action == "gentle::ToggleCompactSidebar")
-                    .unwrap()
-                    .keys
-                    .into_iter()
-                    .map(|key| key.keys)
-                    .collect::<Vec<String>>()
-            })
-        };
-        cx.update(|window, cx| {
-            settings.update(cx, |this, cx| {
-                this.show_hotkeys(cx);
-                this.start_leader_capture(cx); // Keyboard → Shortcuts → the leader's Change
-            });
-            let _ = window.draw(cx);
-        });
-        assert!(
-            compact_sidebar_keys(&mut cx)
-                .iter()
-                .any(|k| k.starts_with("ctrl-space")),
-            "the default leader"
-        );
-        cx.simulate_keystrokes("ctrl-tab");
-        assert_eq!(shown(&cx).as_deref(), Some("ctrl-tab"));
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        assert!(!path.exists(), "no leader saved without Save");
-        let save = cx.debug_bounds("shortcut-capture-save").unwrap().center();
-        cx.simulate_click(save, Modifiers::none());
-        cx.run_until_parked();
-        let file = std::fs::read_to_string(&path).unwrap();
-        assert!(file.contains("\"leader\": \"ctrl-tab\""), "{file}");
-        assert_eq!(
-            cx.update(|_, cx| crate::app::leader(cx)).as_deref(),
-            Some("ctrl-tab")
-        );
-        let keys = compact_sidebar_keys(&mut cx);
-        assert!(
-            keys.iter().any(|k| k.starts_with("ctrl-tab")),
-            "the shortcuts list follows: {keys:?}"
-        );
-        assert!(keys.iter().all(|k| !k.starts_with("ctrl-space")));
-
-        // The way back.
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let reset = cx.debug_bounds("shortcut-leader-reset").unwrap().center();
-        cx.simulate_click(reset, Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|_, cx| crate::app::leader(cx)).as_deref(),
-            Some(core_keymap::DEFAULT_LEADER)
-        );
-        assert!(
-            compact_sidebar_keys(&mut cx)
-                .iter()
-                .any(|k| k.starts_with("ctrl-space"))
-        );
     }
 }
