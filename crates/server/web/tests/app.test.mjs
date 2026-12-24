@@ -4773,6 +4773,13 @@ test('two runs that a reconnection brings as one leave the focus on its line', a
   };
   await says(true);
   runLines(root)[1].focus();
+  // As a browser does: what is taken out of the page loses the focus.
+  const tx = ofClass(root, 'tx')[0];
+  const clear = tx.replaceChildren;
+  tx.replaceChildren = (...nodes) => {
+    if (tx.contains(document.activeElement)) document.activeElement = document.body;
+    return clear.apply(tx, nodes);
+  };
   await says(false);
   assert.equal(runLines(root).length, 1);
   assert.equal(document.activeElement, runLine(root));
