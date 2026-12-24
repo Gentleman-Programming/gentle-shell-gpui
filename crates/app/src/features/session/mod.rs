@@ -79,6 +79,9 @@ const TITLE_CHARS: usize = 48;
 /// Requests a tab makes of its window.
 pub enum SessionEvent {
     OpenProviders,
+    /// The composer's profile switch goes on in the Profiles screen, with
+    /// what it already read and asked.
+    ShowProfiles(Entity<crate::features::profiles::ProfilesView>),
     /// An extension's `notify`, for the window's notification center.
     /// Warnings and errors are also toasted by the tab itself.
     Notice {
@@ -378,6 +381,7 @@ pub struct SessionView {
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
     model_search: Entity<InputState>,
+    profile_search: Entity<InputState>,
     history_search: Entity<InputState>,
     /// The `notify` output of the extension command last sent.
     capture: Option<builtins::Capture>,
@@ -440,6 +444,9 @@ impl SessionView {
         let dialog_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
         let model_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "session.tab.search_models"))
+        });
+        let profile_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language::text(cx, "profiles.switch.search"))
         });
         let history_search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -559,7 +566,7 @@ impl SessionView {
             todo_style::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
-            // A language chosen later: the composer and the two pickers keep
+            // A language chosen later: the composer and the pickers keep
             // the prompt they were made with until they are given the new one,
             // and the live line its title.
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
@@ -665,6 +672,7 @@ impl SessionView {
             _subscriptions: subscriptions,
             live: view::Live::default(),
             model_search,
+            profile_search,
             history_search,
             capture: None,
             capture_seq: 0,
@@ -687,6 +695,9 @@ impl SessionView {
         let models = language::text(cx, "session.tab.search_models");
         self.model_search
             .update(cx, |state, cx| state.set_placeholder(models, window, cx));
+        let profiles = language::text(cx, "profiles.switch.search");
+        self.profile_search
+            .update(cx, |state, cx| state.set_placeholder(profiles, window, cx));
         let prompts = language::text(cx, "session.tab.search_prompts");
         self.history_search
             .update(cx, |state, cx| state.set_placeholder(prompts, window, cx));
@@ -1181,16 +1192,14 @@ impl SessionView {
         models
     }
 
-    pub fn model_choices(&self) -> Vec<(String, String, String, bool)> {
+    pub fn model_choices(&self) -> Vec<gentle_core::profiles::ModelChoice> {
         self.ordered_models()
-            .iter()
-            .map(|m| {
-                (
-                    m.provider.clone(),
-                    m.id.clone(),
-                    m.name.clone(),
-                    m.reasoning,
-                )
+            .into_iter()
+            .map(|m| gentle_core::profiles::ModelChoice {
+                provider: m.provider,
+                id: m.id,
+                name: m.name,
+                thinking_levels: m.thinking_levels,
             })
             .collect()
     }
@@ -1530,8 +1539,9 @@ impl SessionView {
         true
     }
 
-    /// Text selected in the composer, a dialog's field, the prompt history or
-    /// model search field, or the conversation: what Ctrl+C copies off macOS.
+    /// Text selected in the composer, a dialog's field, the prompt history,
+    /// model or profile search field, or the conversation: what Ctrl+C copies
+    /// off macOS.
     fn has_selected_text(&self, window: &mut Window, cx: &mut App) -> bool {
         self.field_has_selection(cx)
             || !gpui_kit::base::TextSelection::selected_text(window, cx)
@@ -1539,13 +1549,14 @@ impl SessionView {
                 .is_empty()
     }
 
-    /// Text selected in the composer, a dialog's field, the prompt history or
-    /// model search field: the field copies it.
+    /// Text selected in the composer, a dialog's field, the prompt history,
+    /// model or profile search field: the field copies it.
     fn field_has_selection(&self, cx: &App) -> bool {
         self.composer.read(cx).is_copyable()
             || self.dialog_input.read(cx).is_copyable()
             || self.history_search.read(cx).is_copyable()
             || self.model_search.read(cx).is_copyable()
+            || self.profile_search.read(cx).is_copyable()
     }
 
     /// Copy (⌘C / Ctrl+C) ahead of the focused field and the window's own

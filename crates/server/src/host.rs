@@ -891,8 +891,9 @@ fn folder_title(cwd: &std::path::Path) -> String {
         .unwrap_or_else(|| cwd.display().to_string())
 }
 
-/// A user message's first line of text, as a title: at most
-/// [`TITLE_CHARS`] characters, `…` when cut. `None` without text.
+/// A user message's first line of text, or the names of its files when it has
+/// none, as a title: at most [`TITLE_CHARS`] characters, `…` when cut. `None`
+/// without either.
 fn prompt_title(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.as_str(),
@@ -902,6 +903,7 @@ fn prompt_title(content: &Value) -> Option<String> {
             .and_then(|block| block["text"].as_str())?,
         _ => return None,
     };
+    let text = gentle_core::attachments::summary(text);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
     if line.chars().count() > TITLE_CHARS {
@@ -1448,7 +1450,16 @@ impl Server {
                 }
             }
         }
-        self.state.lock().unwrap().persist(&self.saved_path());
+        let known: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state.persist(&self.saved_path());
+            let listed = state.sessions.iter().map(|session| session.id.clone());
+            let parked = state.parked_bots.iter().map(|(saved, _)| saved.id.clone());
+            listed.chain(parked).collect()
+        };
+        // Those of sessions closed while a file couldn't be deleted, or
+        // that weren't brought back.
+        crate::uploads::sweep(&self.paths.dir, |id| known.iter().any(|known| known == id));
     }
 
     /// List the saved session `entry` without starting its agent: it was
@@ -2661,6 +2672,35 @@ impl Server {
                 };
                 Ok(Some(wire::response(&session, &id, record)))
             }
+            // A file for the agent to read by path: kept here without
+            // asking or waking it, on a thread of its own.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "save_file" => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
+                    state.session(&session).ok_or(NO_SESSION)?;
+                }
+                let server = self.clone();
+                self.answer_apart(number, "save-file", move |_| {
+                    let saved = crate::uploads::save(&server.paths.dir, &session, &command);
+                    // Closed while it was written.
+                    server.drop_uploads(&session);
+                    let record = match saved {
+                        Ok(path) => json!({"type":"response","command":command["type"],
+                            "success":true,"data":{"path":path}}),
+                        Err(error) => {
+                            json!({"type":"response","command":command["type"],"success":false,"error":error})
+                        }
+                    };
+                    wire::response(&session, &id, record)
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not save the file: {error}")))
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -3553,6 +3593,18 @@ impl Server {
         Ok(())
     }
 
+    /// Delete the files sent to session `id`, unless the server still has it:
+    /// one that is stopping took it off the list to bring it back.
+    fn drop_uploads(&self, id: &str) {
+        let kept = {
+            let mut state = self.state.lock().unwrap();
+            state.stopping || state.session(id).is_some()
+        };
+        if !kept {
+            crate::uploads::forget(&self.paths.dir, id);
+        }
+    }
+
     /// Unlist session `id`, which has no agent left to stop, and let go of
     /// every client that follows it, as the exit of a running one does.
     fn unlist(&self, id: &str) {
@@ -3595,6 +3647,7 @@ impl Server {
                 &stderr,
             ));
         }
+        self.drop_uploads(id);
     }
 
     /// Start an agent in `cwd` (`~` is this account's home), by `launch`
@@ -4280,6 +4333,8 @@ impl Server {
             }
         }
         state.announce();
+        drop(state);
+        self.drop_uploads(id);
     }
 
     /// Client `number` stops following `session`, which runs on.
@@ -4887,6 +4942,14 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_of_files_alone_titles_its_session_by_their_names() {
+        let title = |text: &str| prompt_title(&json!([{"type":"text","text":text}]));
+        let files = "Attached files:\n- /up/1/a.pdf\n- C:\\up\\2\\b.txt";
+        assert_eq!(title(files).as_deref(), Some("a.pdf, b.txt"));
+        assert_eq!(title(&format!("Read\n\n{files}")).as_deref(), Some("Read"));
+    }
 
     #[test]
     fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {

@@ -27,6 +27,7 @@ impl Workspace {
             // Its search did too, when the window is wide enough to draw it.
             Overlay::Settings(view) if view.read(cx).search_focus(cx).is_focused(window) => {}
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
+            Overlay::Profiles(view) => view.read(cx).focus_handle().focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
             // root tracks while an overlay is shown.
@@ -1123,22 +1124,39 @@ impl Workspace {
     }
 
     pub(super) fn open_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_profile(None, window, cx);
+    }
+
+    /// Open the profiles library, on `profile` when one is given.
+    pub(super) fn open_profile(
+        &mut self,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
         let models = self
             .active_session()
-            .map(|t| t.read(cx).model_choices())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(provider, id, name, reasoning)| ModelChoice {
-                provider,
-                id,
-                name,
-                reasoning,
-            })
-            .collect();
+            .map(|t| session_models(t.read(cx)))
+            .unwrap_or_default();
         let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
+        if let Some(profile) = profile {
+            view.update(cx, |view, cx| view.show_profile(profile, cx));
+        }
+        self.show_profiles(view, window, cx);
+    }
+
+    /// Show the profiles library `view`, which reads and edits the active
+    /// agent's.
+    pub(super) fn show_profiles(
+        &mut self,
+        view: Entity<ProfilesView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |view, cx| view.keep_keyboard(window, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
             let tab = this.active_session();
             match event {
@@ -1168,21 +1186,7 @@ impl Workspace {
                 ProfilesEvent::UseInSession { profile, model, thinking } => {
                     if let Some(tab) = tab {
                         let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        let note = format!(
-                            "{} \u{201c}{profile}\u{201d} {}",
-                            language::text(cx, "workspace.overlay.profile_applied.prefix"),
-                            language::text(cx, "workspace.overlay.profile_applied.suffix")
-                        );
-                        tab.update(cx, |s, cx| {
-                            s.note(note, cx);
-                            s.set_session_profile(Some(profile), cx);
-                            if let Some((provider, id)) = model {
-                                s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            }
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
+                        tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
                     }
                 }
             }
@@ -1795,7 +1799,14 @@ mod tests {
             ws.close_overlay(window, cx);
 
             ws.open_profiles(window, cx);
-            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+            let Some((Overlay::Profiles(profiles), _)) = &ws.overlay else {
+                panic!("Profiles is open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
+            assert!(
+                profiles.contains_focused(window, cx),
+                "Profiles took the keyboard"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1893,7 +1904,14 @@ mod tests {
         cx.update(|window, cx| {
             let ws = workspace.read(cx);
             assert!(ws.overlay.is_some(), "Profiles is open");
-            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+            let Some((Overlay::Profiles(profiles), _)) = &ws.overlay else {
+                panic!("Profiles is open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
+            assert!(
+                profiles.contains_focused(window, cx),
+                "Profiles took the keyboard"
+            );
         });
 
         // Its field takes the keyboard, then the field closes: nothing
@@ -1907,8 +1925,12 @@ mod tests {
         draw(&mut cx);
         draw(&mut cx);
         cx.update(|window, cx| {
+            let Some((Overlay::Profiles(profiles), _)) = &workspace.read(cx).overlay else {
+                panic!("Profiles is still open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
             assert!(
-                workspace.read(cx).focus.is_focused(window),
+                profiles.contains_focused(window, cx),
                 "the screen took the keyboard back"
             );
         });
