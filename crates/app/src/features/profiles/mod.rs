@@ -23,6 +23,11 @@
 //! When the Shell also advertises `apply_profile`, Make default and Use in
 //! this session are its own `/gentle:profiles` actions: the screen saves the
 //! draft, sends the request, and shows the Shell's confirmation and notes.
+//! A Shell that also lists `save_profile` accepts the screen's unsaved edits
+//! as a `draft` against the definition it last read (`base`): Use in this
+//! session binds them without writing, Make default offers saving them with
+//! the default, Save goes through `save_profile`, and a `stale` refusal shows
+//! the conflict notice and keeps the draft. Older Shells keep the paths above.
 //! An older Shell keeps the screen's own Make default (routing
 //! materialization and Pi's settings on the files) and its `set_model`
 //! switch. `list_agent_definitions` gives the agent list and Pi's default
@@ -64,6 +69,7 @@ mod view;
 
 pub(crate) use env::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
+    ProfileDraft, ProfileSave,
 };
 pub use gentle_core::profiles::ModelChoice;
 
@@ -145,6 +151,12 @@ impl ConfigPort for SessionPort<'_> {
             session.config_apply_profile(request, cx)
         })
     }
+
+    fn save(&mut self, request: ProfileSave) -> Result<ConfigTicket, ConfigFailure> {
+        self.session.update(self.cx, |session, cx| {
+            session.config_save_profile(request, cx)
+        })
+    }
 }
 
 pub enum ProfilesEvent {
@@ -217,6 +229,19 @@ enum Confirm {
         title: String,
         message: String,
         retry: ProfileApply,
+    },
+    /// Make default with unsaved edits: save them with the default or make
+    /// the saved version default. Cancel sends nothing.
+    MakeDefaultDraft {
+        name: String,
+        draft: ProfileDraft,
+    },
+    /// Gentle Shell's dialog offering the global routing refresh after a
+    /// save: Apply resends `retry`, Cancel keeps the save and sends nothing.
+    SaveProfile {
+        title: String,
+        message: String,
+        retry: ProfileSave,
     },
 }
 
@@ -504,7 +529,9 @@ impl ProfilesView {
     /// Busy while a file job runs or a config request is open.
     fn sync_busy(&mut self) {
         let remote = match &self.backend {
-            Backend::Rpc(remote) => remote.writing() || remote.loading() || remote.applying(),
+            Backend::Rpc(remote) => {
+                remote.writing() || remote.loading() || remote.applying() || remote.saving()
+            }
             _ => false,
         };
         self.busy = self.io_jobs > 0 || remote;
@@ -726,6 +753,17 @@ impl ProfilesView {
                 .is_some_and(|session| session.read(cx).profile_apply_supported())
     }
 
+    /// Whether Gentle Shell accepts a profile `draft` on `apply_profile` and
+    /// the `save_profile` method (`save_profile` in its capabilities);
+    /// without it nothing changes.
+    fn shell_drafts(&self, cx: &App) -> bool {
+        self.shell_applies(cx)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.read(cx).profile_draft_supported())
+    }
+
     /// Read every store over RPC, and the agent names and Pi's default
     /// (neither is a config store).
     fn reload_rpc(&mut self, cx: &mut Context<Self>) {
@@ -913,14 +951,7 @@ impl ProfilesView {
             }
             Landed::Conflict(_, store) => {
                 self.seeding = false;
-                self.say(
-                    format!(
-                        "{}{store}{}",
-                        language::text(cx, "profiles.error.conflict_prefix"),
-                        language::text(cx, "profiles.error.conflict_suffix")
-                    ),
-                    Tone::Bad,
-                );
+                self.say_conflict(store, cx);
             }
             Landed::Busy(_, store) => {
                 if std::mem::take(&mut self.seeding) {
@@ -971,6 +1002,25 @@ impl ProfilesView {
                     format!("\"{}\" {verdict}: {}", request.profile, failure.message()),
                     Tone::Bad,
                 );
+            }
+            Landed::Saved(request, result) => self.save_answered(request, result, cx),
+            Landed::SaveFailed(request, failure) => {
+                let text = if matches!(failure, ConfigFailure::Timeout | ConfigFailure::Dropped) {
+                    format!(
+                        "\"{}\" {}: {}",
+                        request.profile,
+                        language::text(cx, "profiles.error.not_confirmed"),
+                        failure.message()
+                    )
+                } else {
+                    format!(
+                        "{} \"{}\": {}",
+                        language::text(cx, "profiles.error.not_saved_prefix"),
+                        request.profile,
+                        failure.message()
+                    )
+                };
+                self.say(text, Tone::Bad);
             }
         }
         self.sync_busy();

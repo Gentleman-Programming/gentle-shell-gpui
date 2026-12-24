@@ -7,12 +7,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gentle_core::profiles::{AgentEntry, AgentSource, CORE_AGENTS, parse_agent_name};
+use gentle_core::profiles::{
+    AgentEntry, AgentSource, CORE_AGENTS, OrchestratorMode, ProfilesFile, Routing,
+    normalize_routing, parse_agent_name,
+};
 use pi_rpc::desktop_rpc::{
     ApplyProfileOutcome, ApplyProfileResult, ClearProfileBindingResult, ConfigErrorCode,
-    ConfigState, ConfigStore, ConfigWrite, ProfileApplyErrorCode, ProfileApplyMode, ProfileNote,
-    SetConfigResult,
+    ConfigState, ConfigStore, ConfigWrite, ProfileApplyErrorCode, ProfileApplyMode,
+    ProfileDraftSave, ProfileNote, SaveProfileResult, SaveProfileStatus, SetConfigResult,
 };
+use serde_json::{Map, Value, json};
 
 /// Every location the screen reads or writes, resolved once off the UI thread.
 #[derive(Clone, Debug)]
@@ -340,6 +344,7 @@ pub(crate) enum ConfigOutcome {
     Read(ConfigState),
     Written(SetConfigResult),
     Applied(ApplyProfileResult),
+    Saved(SaveProfileResult),
     /// A `clear_profile_binding` answer; the screen takes it itself.
     Cleared(ClearProfileBindingResult),
     Failed(ConfigFailure),
@@ -354,6 +359,13 @@ pub(crate) struct ProfileApply {
     pub(crate) profile: String,
     pub(crate) mode: ProfileApplyMode,
     pub(crate) confirmation: Option<String>,
+    /// The screen's unsaved edits, only for a Shell that lists `save_profile`.
+    pub(crate) draft: Option<Value>,
+    /// The saved definition the draft was edited against, or `null` when it
+    /// did not exist.
+    pub(crate) base: Option<Value>,
+    /// The save choice of a `default` apply with a draft.
+    pub(crate) save: Option<ProfileDraftSave>,
 }
 
 impl ProfileApply {
@@ -363,6 +375,29 @@ impl ProfileApply {
             profile: profile.into(),
             mode,
             confirmation: None,
+            draft: None,
+            base: None,
+            save: None,
+        }
+    }
+
+    /// An apply carrying the screen's unsaved edits and the saved definition
+    /// they were edited against. `save` is required in `default` mode and
+    /// refused in `session` mode.
+    pub(crate) fn drafted(
+        profile: impl Into<String>,
+        mode: ProfileApplyMode,
+        draft: Value,
+        base: Value,
+        save: Option<ProfileDraftSave>,
+    ) -> Self {
+        Self {
+            profile: profile.into(),
+            mode,
+            confirmation: None,
+            draft: Some(draft),
+            base: Some(base),
+            save,
         }
     }
 
@@ -375,6 +410,140 @@ impl ProfileApply {
     }
 }
 
+/// One `save_profile` request: save one profile through Gentle Shell's own
+/// screen Save. `confirmation` is set only when resending an approved routing
+/// refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileSave {
+    pub(crate) profile: String,
+    pub(crate) draft: Value,
+    pub(crate) base: Value,
+    pub(crate) confirmation: Option<String>,
+}
+
+impl ProfileSave {
+    /// The first request, without a token.
+    pub(crate) fn new(profile: impl Into<String>, draft: Value, base: Value) -> Self {
+        Self {
+            profile: profile.into(),
+            draft,
+            base,
+            confirmation: None,
+        }
+    }
+
+    /// The same request with `base` moved to the definition just saved and
+    /// the approved routing-refresh token.
+    pub(crate) fn confirmed(&self, token: impl Into<String>, base: Value) -> Self {
+        Self {
+            base,
+            confirmation: Some(token.into()),
+            ..self.clone()
+        }
+    }
+}
+
+/// The screen's unsaved edits to one profile, as Gentle Shell's `draft` and
+/// the `base` it was edited against (see the protocol's `Applying a draft`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileDraft {
+    /// The edits: the routing, and an option only when it differs from the
+    /// stored one (an omitted option means unchanged, so the Shell keeps the
+    /// stored one).
+    pub(crate) draft: Value,
+    /// The saved definition the screen last read: its routing and stored
+    /// workflow options (an omitted option is the profile's default), or
+    /// `null` when the profile did not exist.
+    pub(crate) base: Value,
+}
+
+impl ProfileDraft {
+    /// The unsaved edits of `name`: `file` is the store the screen last read
+    /// (the definition `name` had there is the `base` and the options the
+    /// edits are compared with), and the routing and workflow options the
+    /// screen shows now. `None` when nothing changed: there is no draft to
+    /// send.
+    pub(crate) fn edits(
+        file: &ProfilesFile,
+        name: &str,
+        edited: &Routing,
+        edited_mode: OrchestratorMode,
+        edited_controlled: bool,
+    ) -> Option<Self> {
+        let shown = file.get(name).cloned().unwrap_or_default();
+        let normalized =
+            |routing: &Routing| normalize_routing(&routing.to_json()).unwrap_or_default();
+        let stored_mode = file.orchestrator_mode(name);
+        let stored_controlled = file.controlled_engineering(name);
+        let options_changed = edited_mode != stored_mode || edited_controlled != stored_controlled;
+        if normalized(edited) == normalized(&shown) && !options_changed {
+            return None;
+        }
+        let mut draft = Map::new();
+        draft.insert("config".into(), edited.to_json());
+        if edited_mode != stored_mode {
+            draft.insert("orchestratorMode".into(), json!(edited_mode.as_str()));
+        }
+        if edited_controlled != stored_controlled {
+            draft.insert("controlledEngineering".into(), json!(edited_controlled));
+        }
+        Some(Self {
+            draft: Value::Object(draft),
+            base: base_definition(file, name),
+        })
+    }
+
+    /// Use in this session with unsaved edits: a `session` apply carrying the
+    /// draft (`save` is refused in `session` mode).
+    pub(crate) fn use_in_session(&self, profile: &str) -> ProfileApply {
+        ProfileApply::drafted(
+            profile,
+            ProfileApplyMode::Session,
+            self.draft.clone(),
+            self.base.clone(),
+            None,
+        )
+    }
+
+    /// Make default with unsaved edits: save the draft with the default
+    /// (`Draft`) or apply the saved version (`Saved`).
+    pub(crate) fn make_default(&self, profile: &str, save: ProfileDraftSave) -> ProfileApply {
+        ProfileApply::drafted(
+            profile,
+            ProfileApplyMode::Default,
+            self.draft.clone(),
+            self.base.clone(),
+            Some(save),
+        )
+    }
+
+    /// Save the draft through Gentle Shell's `save_profile`.
+    pub(crate) fn save(&self, profile: &str) -> ProfileSave {
+        ProfileSave::new(profile, self.draft.clone(), self.base.clone())
+    }
+}
+
+/// The saved definition the screen last read for `name`: its routing, plus
+/// the workflow options that are not the profile's defaults (`organic`, off
+/// are omitted). `null` when the store has no such profile.
+pub(super) fn base_definition(file: &ProfilesFile, name: &str) -> Value {
+    let Some(routing) = file.get(name) else {
+        return Value::Null;
+    };
+    let mut base = Map::new();
+    base.insert("config".into(), routing.to_json());
+    if file.orchestrator_mode(name) != OrchestratorMode::Organic {
+        base.insert(
+            "orchestratorMode".into(),
+            json!(file.orchestrator_mode(name).as_str()),
+        );
+    }
+    if file.controlled_engineering(name) {
+        base.insert("controlledEngineering".into(), json!(true));
+    }
+    Value::Object(base)
+}
+
 /// What the screen does with Gentle Shell's answer to an apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ApplyAnswer {
@@ -385,7 +554,7 @@ pub(super) enum ApplyAnswer {
     Confirm {
         title: String,
         message: String,
-        retry: ProfileApply,
+        retry: Box<ProfileApply>,
     },
     /// Finished. `applied` is whether Gentle Shell applied it; the notes
     /// say how, or why not.
@@ -393,6 +562,10 @@ pub(super) enum ApplyAnswer {
         applied: bool,
         notes: Vec<ProfileNote>,
     },
+    /// The stored profile no longer matches `base`: nothing was written and
+    /// nothing was bound. The screen shows its conflict notice and keeps the
+    /// draft; the notes say why.
+    Stale { notes: Vec<ProfileNote> },
 }
 
 impl ApplyAnswer {
@@ -401,7 +574,7 @@ impl ApplyAnswer {
             ApplyProfileOutcome::ConfirmationRequired(confirmation) => Self::Confirm {
                 title: confirmation.title,
                 message: confirmation.message,
-                retry: request.confirmed(confirmation.token),
+                retry: Box::new(request.confirmed(confirmation.token)),
             },
             ApplyProfileOutcome::Applied(notes) => Self::Done {
                 applied: true,
@@ -411,6 +584,49 @@ impl ApplyAnswer {
                 applied: false,
                 notes,
             },
+            // Nothing was written; the notes say the profile changed elsewhere.
+            ApplyProfileOutcome::Stale(notes) => Self::Stale { notes },
+        }
+    }
+}
+
+/// What the screen does with Gentle Shell's answer to a `save_profile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SaveAnswer {
+    /// Saved, and Gentle Shell offers the guarded global apply that brings
+    /// the routing in line: show its dialog exactly. Approving resends the
+    /// request with `token` and `base` set to the definition the screen
+    /// adopted; declining sends nothing and the save stays.
+    Refresh {
+        notes: Vec<ProfileNote>,
+        title: String,
+        message: String,
+        token: String,
+    },
+    /// Saved; the notes are the screen's notices.
+    Saved(Vec<ProfileNote>),
+    /// The stored profile no longer matches `base`: nothing was written. The
+    /// screen shows its conflict notice and keeps the draft; the notes say
+    /// why.
+    Stale(Vec<ProfileNote>),
+    /// The store could not be written; the notes say why.
+    NotSaved(Vec<ProfileNote>),
+}
+
+impl SaveAnswer {
+    pub(super) fn new(result: SaveProfileResult) -> Self {
+        match result.status {
+            SaveProfileStatus::Saved => match result.confirmation {
+                Some(confirmation) => Self::Refresh {
+                    notes: result.notes,
+                    title: confirmation.title,
+                    message: confirmation.message,
+                    token: confirmation.token,
+                },
+                None => Self::Saved(result.notes),
+            },
+            SaveProfileStatus::Stale => Self::Stale(result.notes),
+            SaveProfileStatus::NotSaved => Self::NotSaved(result.notes),
         }
     }
 }
@@ -433,6 +649,7 @@ pub(crate) trait ConfigPort {
         expected_revision: String,
     ) -> Result<ConfigTicket, ConfigFailure>;
     fn apply(&mut self, request: ProfileApply) -> Result<ConfigTicket, ConfigFailure>;
+    fn save(&mut self, request: ProfileSave) -> Result<ConfigTicket, ConfigFailure>;
 }
 
 /// Every store the screen reads: the three it writes and the three it only
@@ -479,6 +696,11 @@ pub(super) enum Landed<K> {
     /// The apply was refused or lost. Never a reason to switch to the files:
     /// the screen says why and nothing is retried.
     ApplyFailed(ProfileApply, ConfigFailure),
+    /// Gentle Shell answered the save (saved, stale, or not saved); the hold
+    /// on writes is released.
+    Saved(ProfileSave, SaveProfileResult),
+    /// The save was refused or lost. Never a reason to switch to the files.
+    SaveFailed(ProfileSave, ConfigFailure),
 }
 
 /// The screen's view of Gentle Shell's config stores: the last state read
@@ -499,6 +721,9 @@ pub(super) struct Remote<K> {
     /// The `apply_profile` request Gentle Shell has not answered yet: every
     /// write is refused until it does.
     applying: Option<(ConfigTicket, ProfileApply)>,
+    /// The `save_profile` request Gentle Shell has not answered yet: every
+    /// write is refused until it does.
+    saving: Option<(ConfigTicket, ProfileSave)>,
 }
 
 impl<K> Remote<K> {
@@ -512,6 +737,7 @@ impl<K> Remote<K> {
             dirty: HashSet::new(),
             held: false,
             applying: None,
+            saving: None,
         }
     }
 
@@ -563,6 +789,11 @@ impl<K> Remote<K> {
         self.applying.is_some()
     }
 
+    /// A `save_profile` request is still open.
+    pub(super) fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
     /// Ask Gentle Shell to apply a saved profile. It starts only when no
     /// store write, Make default or other apply is open, and holds every
     /// store write until Gentle Shell answers, like Make default's files job.
@@ -577,6 +808,11 @@ impl<K> Remote<K> {
         if self.applying.is_some() {
             return Err(ConfigFailure::Applying);
         }
+        if self.saving.is_some() {
+            return Err(ConfigFailure::Failure(
+                "a profile save is still open".to_string(),
+            ));
+        }
         if self.writing() {
             return Err(ConfigFailure::Failure(
                 "a profile change is still being saved".to_string(),
@@ -584,6 +820,29 @@ impl<K> Remote<K> {
         }
         let ticket = port.apply(request.clone())?;
         self.applying = Some((ticket, request));
+        Ok(ticket)
+    }
+
+    /// Ask Gentle Shell to save one profile (`save_profile`). Like an apply it
+    /// holds every store write until Gentle Shell answers.
+    pub(super) fn save(
+        &mut self,
+        port: &mut dyn ConfigPort,
+        request: ProfileSave,
+    ) -> Result<ConfigTicket, ConfigFailure> {
+        if self.held {
+            return Err(ConfigFailure::Held);
+        }
+        if self.applying.is_some() || self.saving.is_some() {
+            return Err(ConfigFailure::Applying);
+        }
+        if self.writing() {
+            return Err(ConfigFailure::Failure(
+                "a profile change is still being saved".to_string(),
+            ));
+        }
+        let ticket = port.save(request.clone())?;
+        self.saving = Some((ticket, request));
         Ok(ticket)
     }
 
@@ -619,7 +878,7 @@ impl<K> Remote<K> {
         if self.held {
             return Err(ConfigFailure::Held);
         }
-        if self.applying.is_some() {
+        if self.applying.is_some() || self.saving.is_some() {
             return Err(ConfigFailure::Applying);
         }
         let store = write.store();
@@ -664,6 +923,18 @@ impl<K> Remote<K> {
                 ),
             };
         }
+        if let Some((_, request)) = self.saving.take_if(|(open, _)| *open == ticket) {
+            return match outcome {
+                ConfigOutcome::Saved(result) if result.profile == request.profile => {
+                    Landed::Saved(request, result)
+                }
+                ConfigOutcome::Failed(failure) => Landed::SaveFailed(request, failure),
+                _ => Landed::SaveFailed(
+                    request,
+                    ConfigFailure::Failure("the answer to the save did not match it".to_string()),
+                ),
+            };
+        }
         if let Some(store) = self.reads.remove(&ticket) {
             let landed = self.land_read(store, outcome);
             // Asked again while this read was open: one follow-up read, and
@@ -689,6 +960,7 @@ impl<K> Remote<K> {
             ConfigOutcome::Written(_)
             | ConfigOutcome::Read(_)
             | ConfigOutcome::Applied(_)
+            | ConfigOutcome::Saved(_)
             | ConfigOutcome::Cleared(_) => Landed::Rejected(
                 then,
                 ConfigFailure::Failure(format!("the answer to a {store} write did not match it")),
@@ -737,7 +1009,7 @@ impl<K> Remote<K> {
             ConfigOutcome::Written(_) => {
                 ConfigFailure::Failure(format!("a {store} read was answered as a write"))
             }
-            ConfigOutcome::Applied(_) | ConfigOutcome::Cleared(_) => {
+            ConfigOutcome::Applied(_) | ConfigOutcome::Saved(_) | ConfigOutcome::Cleared(_) => {
                 ConfigFailure::Failure(format!("a {store} read was answered as an apply"))
             }
             ConfigOutcome::Failed(failure) if failure.is_legacy() => {
@@ -783,5 +1055,6 @@ impl<K> Remote<K> {
         self.conflicted.clear();
         self.dirty.clear();
         self.applying = None;
+        self.saving = None;
     }
 }

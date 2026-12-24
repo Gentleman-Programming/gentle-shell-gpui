@@ -538,6 +538,7 @@ pub(in crate::features::session) mod desktop {
 
     use crate::features::profiles::{
         ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
+        ProfileSave,
     };
     use crate::shared::language;
 
@@ -923,6 +924,7 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::GetConfig)
                     | Some(DesktopMethod::SetConfig)
                     | Some(DesktopMethod::ApplyProfile)
+                    | Some(DesktopMethod::SaveProfile)
                     | Some(DesktopMethod::GetJobOutput)
                     | Some(DesktopMethod::GetSubagentThread)
                     | Some(DesktopMethod::ListSessions)
@@ -1300,6 +1302,21 @@ pub(in crate::features::session) mod desktop {
             request: ProfileApply,
         ) -> Result<ConfigTicket, ConfigFailure> {
             self.config.apply_profile(request)
+        }
+
+        /// Whether this backend accepts profile drafts and `save_profile`.
+        /// Until the probe says so, or on a channel that stopped, it does
+        /// not.
+        pub(in crate::features::session) fn profile_draft_supported(&self) -> bool {
+            self.step != Step::Unavailable && self.config.offers_save() == Some(true)
+        }
+
+        /// Queue a `save_profile`; [`Self::config_pump`] sends it.
+        pub(in crate::features::session) fn config_save_profile(
+            &mut self,
+            request: ProfileSave,
+        ) -> Result<ConfigTicket, ConfigFailure> {
+            self.config.save(request)
         }
 
         /// The profile this session is bound to, as far as the channel saw.
@@ -4032,7 +4049,7 @@ pub(in crate::features::session) mod desktop {
 
         use super::Send;
         use crate::features::profiles::{
-            ConfigChange, ConfigFailure, ConfigOutcome, ConfigTicket, ProfileApply,
+            ConfigChange, ConfigFailure, ConfigOutcome, ConfigTicket, ProfileApply, ProfileSave,
         };
         use crate::shared::language;
 
@@ -4134,6 +4151,7 @@ pub(in crate::features::session) mod desktop {
             Get(ConfigStore),
             Set(ConfigWrite, String),
             Apply(ProfileApply),
+            Save(ProfileSave),
             /// `get_profile_binding`, for the slice itself.
             Binding,
             ClearBinding,
@@ -4218,6 +4236,23 @@ pub(in crate::features::session) mod desktop {
                 Ok(self.enqueue(Op::Apply(request)))
             }
 
+            /// Whether the peer advertised `save_profile` (and therefore
+            /// accepts profile drafts); `None` until the probe has said.
+            pub(in crate::features::session) fn offers_save(&self) -> Option<bool> {
+                self.capabilities
+                    .as_ref()
+                    .map(|capabilities| capabilities.supports(DesktopMethod::SaveProfile))
+            }
+
+            /// Queue a `save_profile`.
+            pub(in crate::features::session) fn save(
+                &mut self,
+                request: ProfileSave,
+            ) -> Result<ConfigTicket, ConfigFailure> {
+                self.check(DesktopMethod::SaveProfile)?;
+                Ok(self.enqueue(Op::Save(request)))
+            }
+
             /// The profile this session is bound to: Gentle Shell's explicit
             /// binding where it answers `get_profile_binding`, else what this
             /// channel saw `apply_profile` bind.
@@ -4297,10 +4332,26 @@ pub(in crate::features::session) mod desktop {
                     let request = match op {
                         Op::Get(store) => session.issue_get_config(store),
                         Op::Set(write, expected) => session.issue_set_config(write, expected),
-                        Op::Apply(apply) => session.issue_apply_profile(
-                            &apply.profile,
-                            apply.mode,
-                            apply.confirmation.as_deref(),
+                        Op::Apply(apply) => match (&apply.draft, &apply.base) {
+                            (Some(draft), Some(base)) => session.issue_apply_profile_draft(
+                                &apply.profile,
+                                apply.mode,
+                                draft,
+                                base,
+                                apply.save,
+                                apply.confirmation.as_deref(),
+                            ),
+                            _ => session.issue_apply_profile(
+                                &apply.profile,
+                                apply.mode,
+                                apply.confirmation.as_deref(),
+                            ),
+                        },
+                        Op::Save(save) => session.issue_save_profile(
+                            &save.profile,
+                            &save.draft,
+                            &save.base,
+                            save.confirmation.as_deref(),
                         ),
                         Op::Binding => session.issue(DesktopMethod::GetProfileBinding),
                         Op::ClearBinding => session.issue(DesktopMethod::ClearProfileBinding),
@@ -4362,6 +4413,7 @@ pub(in crate::features::session) mod desktop {
                             method @ (DesktopMethod::GetConfig
                             | DesktopMethod::SetConfig
                             | DesktopMethod::ApplyProfile
+                            | DesktopMethod::SaveProfile
                             | DesktopMethod::GetProfileBinding
                             | DesktopMethod::ClearProfileBinding),
                         ) => self.apply_response(method, response),
@@ -4480,6 +4532,7 @@ pub(in crate::features::session) mod desktop {
                     DesktopMethod::ApplyProfile => {
                         response.apply_profile().map(ConfigOutcome::Applied)
                     }
+                    DesktopMethod::SaveProfile => response.save_profile().map(ConfigOutcome::Saved),
                     DesktopMethod::ClearProfileBinding => {
                         response.clear_profile_binding().map(ConfigOutcome::Cleared)
                     }
@@ -4492,6 +4545,7 @@ pub(in crate::features::session) mod desktop {
                     // path.
                     Err(DesktopRpcError::RemoteError(info))
                         if method == DesktopMethod::ApplyProfile
+                            || method == DesktopMethod::SaveProfile
                             || (method == DesktopMethod::ClearProfileBinding
                                 && info.code != "unsupported_method") =>
                     {
@@ -4631,6 +4685,7 @@ pub(in crate::features::session) mod desktop {
                 Some(DesktopMethod::GetConfig)
                     | Some(DesktopMethod::SetConfig)
                     | Some(DesktopMethod::ApplyProfile)
+                    | Some(DesktopMethod::SaveProfile)
                     | Some(DesktopMethod::GetProfileBinding)
                     | Some(DesktopMethod::ClearProfileBinding)
             )
@@ -4657,7 +4712,7 @@ mod tests {
     use super::{ModelInfo, TodoIsland};
     use crate::features::browser::CanvasNotice;
     use crate::features::profiles::{
-        ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ProfileApply,
+        ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ProfileApply, ProfileSave,
     };
     use gentle_core::tools::TodoTask;
 
@@ -8273,6 +8328,206 @@ mod tests {
         assert_eq!(
             params(&pumped.sends[0]),
             json!({"profile": "deep", "mode": "default", "confirmation": "t1"})
+        );
+    }
+
+    fn save_ready() -> Desktop {
+        config_probed(
+            1,
+            &["get_config", "set_config", "apply_profile", "save_profile"],
+            &["config_changed", "profile_applied"],
+        )
+    }
+
+    #[test]
+    fn profile_draft_save_profile_follows_the_advertised_method() {
+        let draft = json!({"config": {"worker": {"model": "openai/beta"}}});
+        let base = json!({"config": {"worker": {"model": "openai/alpha"}}});
+
+        // An older Shell without `save_profile`: the screen keeps saving
+        // through `set_config`, and nothing can be queued.
+        let mut older = config_ready();
+        assert!(!older.profile_draft_supported());
+        assert_eq!(
+            older.config_save_profile(ProfileSave::new("deep", draft.clone(), base.clone())),
+            Err(ConfigFailure::Unsupported)
+        );
+        assert!(older.config_pump().sends.is_empty());
+
+        // Not probed yet: never guessed.
+        let mut fresh = Desktop::new();
+        assert!(!fresh.profile_draft_supported());
+        assert_eq!(
+            fresh.config_save_profile(ProfileSave::new("deep", draft.clone(), base.clone())),
+            Err(ConfigFailure::NotReady)
+        );
+
+        let mut desktop = save_ready();
+        assert!(desktop.profile_draft_supported());
+        desktop
+            .config_save_profile(ProfileSave::new("deep", draft.clone(), base.clone()))
+            .unwrap();
+        let pumped = desktop.config_pump();
+        assert_eq!(pumped.sends[0].request.method(), DesktopMethod::SaveProfile);
+        assert_eq!(
+            params(&pumped.sends[0]),
+            json!({"profile": "deep", "draft": draft.clone(), "base": base.clone()})
+        );
+        let id = pumped.sends[0].request.request_id().to_string();
+        let _ = desktop.config_apply(&desktop_widget(config_error_lines(&id, "internal_error")));
+        desktop
+            .config_save_profile(
+                ProfileSave::new("deep", draft.clone(), base.clone()).confirmed("t1", base.clone()),
+            )
+            .unwrap();
+        let pumped = desktop.config_pump();
+        assert_eq!(
+            params(&pumped.sends[0]),
+            json!({
+                "profile": "deep",
+                "draft": draft,
+                "base": base,
+                "confirmation": "t1",
+            })
+        );
+        let id = pumped.sends[0].request.request_id().to_string();
+        let _ = desktop.config_apply(&desktop_widget(config_error_lines(&id, "internal_error")));
+
+        // An apply with a draft carries draft/base/save (and no save in
+        // session mode); without a draft it keeps the old params.
+        desktop
+            .config_apply_profile(ProfileApply::drafted(
+                "deep",
+                ProfileApplyMode::Session,
+                json!({"config": {}}),
+                json!({"config": {"worker": {"model": "openai/alpha"}}}),
+                None,
+            ))
+            .unwrap();
+        let pumped = desktop.config_pump();
+        assert_eq!(
+            pumped.sends[0].request.method(),
+            DesktopMethod::ApplyProfile
+        );
+        assert_eq!(
+            params(&pumped.sends[0]),
+            json!({
+                "profile": "deep",
+                "mode": "session",
+                "draft": {"config": {}},
+                "base": {"config": {"worker": {"model": "openai/alpha"}}},
+            })
+        );
+        let id = pumped.sends[0].request.request_id().to_string();
+        let _ = desktop.config_apply(&desktop_widget(config_error_lines(&id, "internal_error")));
+        desktop
+            .config_apply_profile(ProfileApply::drafted(
+                "deep",
+                ProfileApplyMode::Default,
+                json!({"config": {}}),
+                Value::Null,
+                Some(pi_rpc::desktop_rpc::ProfileDraftSave::Draft),
+            ))
+            .unwrap();
+        let pumped = desktop.config_pump();
+        assert_eq!(
+            params(&pumped.sends[0]),
+            json!({
+                "profile": "deep",
+                "mode": "default",
+                "draft": {"config": {}},
+                "base": null,
+                "save": "draft",
+            })
+        );
+    }
+
+    #[test]
+    fn save_profile_answers_reach_the_screen_as_outcomes() {
+        let mut desktop = save_ready();
+        let ticket = desktop
+            .config_save_profile(ProfileSave::new("deep", json!({"config": {}}), Value::Null))
+            .unwrap();
+        let pumped = desktop.config_pump();
+        let id = pumped.sends[0].request.request_id().to_string();
+        let saved = desktop.config_apply(&desktop_widget(config_response_lines(
+            &id,
+            json!({
+                "profile": "deep",
+                "status": "saved",
+                "notes": [{"level": "info", "text": "Saved \"deep\"."}],
+                "confirmation": {"title": "Apply profile \"deep\"?", "message": "Continue?", "token": "t1"},
+            }),
+        )));
+        assert!(saved.report.is_none());
+        assert!(!saved.profile_applied, "a save never applies a profile");
+        match &desktop.take_config_outcomes()[..] {
+            [(t, ConfigOutcome::Saved(result))] if *t == ticket => {
+                assert_eq!(result.profile, "deep");
+                assert_eq!(result.status, pi_rpc::desktop_rpc::SaveProfileStatus::Saved);
+                assert_eq!(
+                    result.confirmation.as_ref().map(|c| c.token.as_str()),
+                    Some("t1")
+                );
+            }
+            other => panic!("unexpected outcomes: {other:?}"),
+        }
+
+        // Documented refusals reach the screen as themselves, silently here.
+        for (code, expected) in [
+            (
+                "profile_apply_busy",
+                ProfileApplyErrorCode::ProfileApplyBusy,
+            ),
+            (
+                "profiles_unavailable",
+                ProfileApplyErrorCode::ProfilesUnavailable,
+            ),
+        ] {
+            desktop
+                .config_save_profile(ProfileSave::new("deep", json!({"config": {}}), Value::Null))
+                .unwrap();
+            let pumped = desktop.config_pump();
+            let id = pumped.sends[0].request.request_id().to_string();
+            let refused = desktop.config_apply(&desktop_widget(config_error_lines(&id, code)));
+            assert!(refused.report.is_none(), "{code}");
+            assert!(
+                matches!(
+                    &desktop.take_config_outcomes()[..],
+                    [(_, ConfigOutcome::Failed(ConfigFailure::ApplyRefused { code: c, .. }))] if *c == expected
+                ),
+                "{code}"
+            );
+        }
+
+        // An advertised save the server then calls unsupported never means
+        // the direct-file path.
+        desktop
+            .config_save_profile(ProfileSave::new("deep", json!({"config": {}}), Value::Null))
+            .unwrap();
+        let pumped = desktop.config_pump();
+        let id = pumped.sends[0].request.request_id().to_string();
+        let _ = desktop.config_apply(&desktop_widget(config_error_lines(
+            &id,
+            "unsupported_method",
+        )));
+        let outcomes = desktop.take_config_outcomes();
+        let [(_, ConfigOutcome::Failed(failure))] = &outcomes[..] else {
+            panic!("one failed outcome")
+        };
+        assert!(!failure.is_legacy());
+
+        // A timeout drops an open save as its own timeout.
+        let ticket = desktop
+            .config_save_profile(ProfileSave::new("deep", json!({"config": {}}), Value::Null))
+            .unwrap();
+        let pumped = desktop.config_pump();
+        let generation = pumped.sends[0].generation;
+        let expired = desktop.config_expire(generation);
+        assert_eq!(expired.report, Some(ConfigReport::Timeout));
+        assert_eq!(
+            desktop.take_config_outcomes(),
+            vec![(ticket, ConfigOutcome::Failed(ConfigFailure::Timeout))]
         );
     }
 

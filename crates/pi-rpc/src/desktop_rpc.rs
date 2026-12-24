@@ -25,8 +25,8 @@
 //! would merely refuse it — `set_config` refuses an empty `expectedRevision`
 //! and an empty pin profile (a clear is an explicit `profile: null`), both of
 //! which the server would only answer with `revision_conflict` /
-//! `invalid_data`; `apply_profile` and `set_review_mode` refuse a profile name
-//! or confirmation token outside the documented 1–128 characters; the id
+//! `invalid_data`; `apply_profile`, `save_profile` and `set_review_mode` refuse
+//! a profile name or confirmation token outside the documented 1–128 characters; the id
 //! reads refuse an empty id, `list_sessions` a limit outside 1–50, and
 //! `get_snapshot` an empty or repeated section list.
 //!
@@ -208,6 +208,7 @@ pub enum DesktopMethod {
     GetConfig,
     SetConfig,
     ApplyProfile,
+    SaveProfile,
     GetJobOutput,
     VoiceStatus,
     VoiceInstall,
@@ -237,11 +238,11 @@ pub enum DesktopMethod {
 
 impl DesktopMethod {
     /// Every method this client knows, in the order `capabilities` lists
-    /// them on Gentle Shell 5.0.0 (the telemetry pair is last, as upstream
-    /// main lists it, and the voice slice follows `get_job_output`). Which
-    /// ones a peer offers is only what its `capabilities` say: Gentle Shell
-    /// 4.8.0 offers fourteen of them.
-    pub const ALL: [Self; 39] = [
+    /// them on Gentle Shell (save_profile follows apply_profile, the telemetry
+    /// pair is last, as upstream main lists it, and the voice slice follows
+    /// `get_job_output`). Which ones a peer offers is only what its
+    /// `capabilities` say: Gentle Shell 4.8.0 offers fourteen of them.
+    pub const ALL: [Self; 40] = [
         Self::Capabilities,
         Self::GetSnapshot,
         Self::GetConfig,
@@ -260,6 +261,7 @@ impl DesktopMethod {
         Self::VoiceStop,
         Self::VoiceCancel,
         Self::ApplyProfile,
+        Self::SaveProfile,
         Self::ListSubagents,
         Self::CancelSubagent,
         Self::GetSubagentThread,
@@ -300,6 +302,7 @@ impl DesktopMethod {
             Self::GetConfig => "get_config",
             Self::SetConfig => "set_config",
             Self::ApplyProfile => "apply_profile",
+            Self::SaveProfile => "save_profile",
             Self::GetJobOutput => "get_job_output",
             Self::VoiceStatus => "voice_status",
             Self::VoiceInstall => "voice_install",
@@ -340,6 +343,7 @@ impl DesktopMethod {
             Self::GetConfig
                 | Self::SetConfig
                 | Self::ApplyProfile
+                | Self::SaveProfile
                 | Self::GetJobOutput
                 | Self::GetSubagentThread
                 | Self::SwitchSession
@@ -367,6 +371,7 @@ impl DesktopMethod {
             "get_config" => Ok(Self::GetConfig),
             "set_config" => Ok(Self::SetConfig),
             "apply_profile" => Ok(Self::ApplyProfile),
+            "save_profile" => Ok(Self::SaveProfile),
             "get_job_output" => Ok(Self::GetJobOutput),
             "voice_status" => Ok(Self::VoiceStatus),
             "voice_install" => Ok(Self::VoiceInstall),
@@ -822,6 +827,49 @@ impl DesktopRequest {
         )
     }
 
+    /// The `apply_profile` request with a draft: `{ profile, mode, draft,
+    /// base }` plus `save` when `mode` is `default` and `confirmation` when
+    /// resending an approved token. `draft` and `base` are the profile
+    /// definitions, passed through as the Shell's to validate; `base` is
+    /// `null` when the profile had none. `save` is required in `default` mode
+    /// and refused in `session` mode. A profile name or token outside 1–128
+    /// characters is refused before sending.
+    pub fn apply_profile_with_draft(
+        request_id: impl Into<String>,
+        profile: &str,
+        mode: ProfileApplyMode,
+        draft: &Value,
+        base: &Value,
+        save: Option<ProfileDraftSave>,
+        confirmation: Option<&str>,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::ApplyProfile,
+            apply_profile_draft_params(profile, mode, draft, base, save, confirmation)?,
+        )
+    }
+
+    /// The `save_profile` request: exactly `{ profile, draft, base }` plus
+    /// `confirmation` when resending the token of a routing-refresh
+    /// confirmation a previous answer offered. The definitions are passed
+    /// through as the Shell's to validate; `base` is `null` when the profile
+    /// had none. A profile name or token outside 1–128 characters is refused
+    /// before sending.
+    pub fn save_profile(
+        request_id: impl Into<String>,
+        profile: &str,
+        draft: &Value,
+        base: &Value,
+        confirmation: Option<&str>,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::SaveProfile,
+            save_profile_params(profile, draft, base, confirmation)?,
+        )
+    }
+
     /// The `get_snapshot` request with session sections: the legacy answer
     /// plus `state.session` with the requested sections. Gentle Shell 4.8.0
     /// ignores the param and answers without them, so send it only when
@@ -988,8 +1036,8 @@ impl DesktopRequest {
     /// A request for a known method, validated against the id and size limits
     /// before anything reaches the transport. The config methods are refused
     /// here: their params come only from [`Self::get_config`] and
-    /// [`Self::set_config`], as `apply_profile`'s come only from
-    /// [`Self::apply_profile`].
+    /// [`Self::set_config`], as `apply_profile` and `save_profile`'s come only
+    /// from their typed constructors.
     pub fn new(
         request_id: impl Into<String>,
         method: DesktopMethod,
@@ -1075,8 +1123,8 @@ impl DesktopErrorInfo {
         ConfigErrorCode::parse(&self.code)
     }
 
-    /// The documented `apply_profile` failure this error reports, if it is
-    /// one.
+    /// The documented `apply_profile` and `save_profile` failure this error
+    /// reports, if it is one.
     pub fn profile_apply_error(&self) -> Option<ProfileApplyErrorCode> {
         ProfileApplyErrorCode::parse(&self.code)
     }
@@ -1242,6 +1290,11 @@ impl DesktopResponse {
     /// The response to `apply_profile`.
     pub fn apply_profile(&self) -> Result<ApplyProfileResult, DesktopRpcError> {
         ApplyProfileResult::from_data(self.data()?)
+    }
+
+    /// The response to `save_profile`.
+    pub fn save_profile(&self) -> Result<SaveProfileResult, DesktopRpcError> {
+        SaveProfileResult::from_data(self.data()?)
     }
 
     /// The response to `get_job_output`.
@@ -1527,6 +1580,14 @@ impl Capabilities {
         } else {
             Err(DesktopRpcError::NotAdvertised(method))
         }
+    }
+
+    /// Whether the peer accepts a profile `draft` on `apply_profile` and the
+    /// `save_profile` method. The protocol documents that a Shell listing
+    /// `save_profile` in `methods` also accepts `draft`; older Shells and the
+    /// `set_config` + `apply_profile` path without a draft are untouched.
+    pub fn supports_profile_draft(&self) -> bool {
+        self.supports(DesktopMethod::SaveProfile)
     }
 
     /// Whether `get_snapshot` accepts `sections`. The method itself is old,
@@ -3529,6 +3590,44 @@ impl fmt::Display for ProfileApplyMode {
     }
 }
 
+/// What `apply_profile` with a draft does in `default` mode: **Save and make
+/// default** (`Draft`) or **Make the saved version default** (`Saved`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfileDraftSave {
+    Draft,
+    Saved,
+}
+
+impl ProfileDraftSave {
+    /// Every choice the protocol speaks, in wire order.
+    pub const ALL: [Self; 2] = [Self::Draft, Self::Saved];
+
+    /// The wire name of the choice.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Saved => "saved",
+        }
+    }
+}
+
+impl std::str::FromStr for ProfileDraftSave {
+    type Err = DesktopRpcError;
+
+    fn from_str(save: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == save)
+            .ok_or_else(|| DesktopRpcError::InvalidProfileDraftSave(save.to_string()))
+    }
+}
+
+impl fmt::Display for ProfileDraftSave {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The wire `params` object for `apply_profile`: exactly `{ profile, mode }`
 /// and, only when given, `confirmation`.
 fn apply_profile_params(
@@ -3540,6 +3639,66 @@ fn apply_profile_params(
         return Err(DesktopRpcError::InvalidProfileName);
     }
     let mut params = json!({ "profile": profile, "mode": mode.as_str() });
+    if let Some(token) = confirmation {
+        if !within_apply_limit(token) {
+            return Err(DesktopRpcError::InvalidConfirmationToken);
+        }
+        params["confirmation"] = json!(token);
+    }
+    Ok(params)
+}
+
+/// The wire `params` object for `apply_profile` with a draft: `{ profile,
+/// mode, draft, base }`, plus `save` in `default` mode and `confirmation`
+/// when given. The definitions are passed through as the Shell's to validate.
+fn apply_profile_draft_params(
+    profile: &str,
+    mode: ProfileApplyMode,
+    draft: &Value,
+    base: &Value,
+    save: Option<ProfileDraftSave>,
+    confirmation: Option<&str>,
+) -> Result<Value, DesktopRpcError> {
+    if !within_apply_limit(profile) {
+        return Err(DesktopRpcError::InvalidProfileName);
+    }
+    let save = match (mode, save) {
+        (ProfileApplyMode::Default, Some(save)) => Some(save),
+        (ProfileApplyMode::Default, None) => {
+            return Err(DesktopRpcError::MissingProfileDraftSave);
+        }
+        (ProfileApplyMode::Session, Some(_)) => {
+            return Err(DesktopRpcError::ProfileDraftSaveNotAllowed(mode));
+        }
+        (ProfileApplyMode::Session, None) => None,
+    };
+    let mut params =
+        json!({ "profile": profile, "mode": mode.as_str(), "draft": draft, "base": base });
+    if let Some(save) = save {
+        params["save"] = json!(save.as_str());
+    }
+    if let Some(token) = confirmation {
+        if !within_apply_limit(token) {
+            return Err(DesktopRpcError::InvalidConfirmationToken);
+        }
+        params["confirmation"] = json!(token);
+    }
+    Ok(params)
+}
+
+/// The wire `params` object for `save_profile`: exactly `{ profile, draft,
+/// base }` and, only when given, `confirmation`. The definitions are passed
+/// through as the Shell's to validate.
+fn save_profile_params(
+    profile: &str,
+    draft: &Value,
+    base: &Value,
+    confirmation: Option<&str>,
+) -> Result<Value, DesktopRpcError> {
+    if !within_apply_limit(profile) {
+        return Err(DesktopRpcError::InvalidProfileName);
+    }
+    let mut params = json!({ "profile": profile, "draft": draft, "base": base });
     if let Some(token) = confirmation {
         if !within_apply_limit(token) {
             return Err(DesktopRpcError::InvalidConfirmationToken);
@@ -3635,6 +3794,9 @@ impl ProfileConfirmation {
 pub enum ApplyProfileOutcome {
     /// Nothing was written: the human must see this dialog first.
     ConfirmationRequired(ProfileConfirmation),
+    /// The stored profile no longer matches `base`; nothing was written and
+    /// the notes say why.
+    Stale(Vec<ProfileNote>),
     /// The screen's last notice was `info`; a `profile_applied` event follows.
     Applied(Vec<ProfileNote>),
     /// The screen ended with a warning or with no notice; the notes say why.
@@ -3659,6 +3821,7 @@ impl ApplyProfileResult {
             "confirmation_required" => ApplyProfileOutcome::ConfirmationRequired(
                 ProfileConfirmation::from_data(field_object(data, "confirmation")?)?,
             ),
+            "stale" => ApplyProfileOutcome::Stale(note_entries(data)?),
             "applied" => ApplyProfileOutcome::Applied(note_entries(data)?),
             "not_applied" => ApplyProfileOutcome::NotApplied(note_entries(data)?),
             _ => return Err(DesktopRpcError::InvalidProfileApplyStatus(status)),
@@ -3667,6 +3830,71 @@ impl ApplyProfileResult {
             profile,
             mode,
             outcome,
+        })
+    }
+}
+
+/// How a `save_profile` request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SaveProfileStatus {
+    Saved,
+    Stale,
+    NotSaved,
+}
+
+impl SaveProfileStatus {
+    /// Every status the protocol speaks, in wire order.
+    pub const ALL: [Self; 3] = [Self::Saved, Self::Stale, Self::NotSaved];
+
+    /// The wire name of the status.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Stale => "stale",
+            Self::NotSaved => "not_saved",
+        }
+    }
+}
+
+impl std::str::FromStr for SaveProfileStatus {
+    type Err = DesktopRpcError;
+
+    fn from_str(status: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == status)
+            .ok_or_else(|| DesktopRpcError::InvalidSaveProfileStatus(status.to_string()))
+    }
+}
+
+impl fmt::Display for SaveProfileStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The decoded `save_profile` data: the profile it answers, its status, the
+/// screen's notices and, when the current default offers the routing-refresh
+/// confirmation, the dialog to show next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveProfileResult {
+    pub profile: String,
+    pub status: SaveProfileStatus,
+    pub notes: Vec<ProfileNote>,
+    pub confirmation: Option<ProfileConfirmation>,
+}
+
+impl SaveProfileResult {
+    fn from_data(data: &Value) -> Result<Self, DesktopRpcError> {
+        let confirmation = match data.get("confirmation") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(ProfileConfirmation::from_data(value)?),
+        };
+        Ok(Self {
+            profile: profile_field(data)?,
+            status: closed_field(data, "status")?,
+            notes: note_entries(data)?,
+            confirmation,
         })
     }
 }
@@ -3712,8 +3940,8 @@ fn note_entries(data: &Value) -> Result<Vec<ProfileNote>, DesktopRpcError> {
         .collect()
 }
 
-/// The documented `apply_profile` failure codes. Other codes
-/// (`invalid_request`, `internal_error`) are not specific to it.
+/// The documented `apply_profile` and `save_profile` failure codes. Other
+/// codes (`invalid_request`, `internal_error`) are not specific to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProfileApplyErrorCode {
     UnknownProfile,
@@ -3882,6 +4110,41 @@ impl DesktopSession {
         self.issue_with(
             DesktopMethod::ApplyProfile,
             apply_profile_params(profile, mode, confirmation)?,
+        )
+    }
+
+    /// Issue `apply_profile` with a draft, refusing the same names, tokens and
+    /// save combinations as [`DesktopRequest::apply_profile_with_draft`]
+    /// without occupying the session.
+    pub fn issue_apply_profile_draft(
+        &mut self,
+        profile: &str,
+        mode: ProfileApplyMode,
+        draft: &Value,
+        base: &Value,
+        save: Option<ProfileDraftSave>,
+        confirmation: Option<&str>,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::ApplyProfile,
+            apply_profile_draft_params(profile, mode, draft, base, save, confirmation)?,
+        )
+    }
+
+    /// Issue `save_profile` with exactly `{ profile, draft, base }` and, when
+    /// resending an approved routing-refresh confirmation, its `confirmation`
+    /// token, refusing the same names and tokens as
+    /// [`DesktopRequest::save_profile`] without occupying the session.
+    pub fn issue_save_profile(
+        &mut self,
+        profile: &str,
+        draft: &Value,
+        base: &Value,
+        confirmation: Option<&str>,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::SaveProfile,
+            save_profile_params(profile, draft, base, confirmation)?,
         )
     }
 
@@ -4414,8 +4677,16 @@ pub enum DesktopRpcError {
     InvalidConfirmationToken,
     /// An `apply_profile` mode outside the closed vocabulary.
     InvalidProfileApplyMode(String),
+    /// A profile draft `save` choice outside the closed vocabulary.
+    InvalidProfileDraftSave(String),
+    /// An `apply_profile` with a draft in `default` mode named no `save`.
+    MissingProfileDraftSave,
+    /// An `apply_profile` gave `save` in `session` mode.
+    ProfileDraftSaveNotAllowed(ProfileApplyMode),
     /// An `apply_profile` answer `status` outside the closed vocabulary.
     InvalidProfileApplyStatus(String),
+    /// A `save_profile` answer `status` outside the closed vocabulary.
+    InvalidSaveProfileStatus(String),
     /// An `apply_profile` note `level` outside the closed vocabulary.
     InvalidProfileNoteLevel(String),
     /// A wire value outside the closed vocabulary of `field`.
@@ -4553,8 +4824,21 @@ impl fmt::Display for DesktopRpcError {
             Self::InvalidProfileApplyMode(mode) => {
                 write!(formatter, "unknown desktop profile apply mode: {mode}")
             }
+            Self::InvalidProfileDraftSave(save) => {
+                write!(formatter, "unknown desktop profile draft save: {save}")
+            }
+            Self::MissingProfileDraftSave => formatter.write_str(
+                "desktop apply_profile with a draft in default mode requires a save choice",
+            ),
+            Self::ProfileDraftSaveNotAllowed(mode) => write!(
+                formatter,
+                "desktop apply_profile save is not allowed in {mode} mode"
+            ),
             Self::InvalidProfileApplyStatus(status) => {
                 write!(formatter, "unknown desktop profile apply status: {status}")
+            }
+            Self::InvalidSaveProfileStatus(status) => {
+                write!(formatter, "unknown desktop save_profile status: {status}")
             }
             Self::InvalidProfileNoteLevel(level) => {
                 write!(formatter, "unknown desktop profile note level: {level}")

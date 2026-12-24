@@ -16,11 +16,14 @@ use gentle_core::profiles::{
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{
     ApplyProfileResult, ClearBindingStatus, ConfigStore, ProfileApplyMode, ProfileNote,
-    ProfileNoteLevel,
+    ProfileNoteLevel, SaveProfileResult,
 };
 
 use super::apply::{DefaultPlan, MakeDefaultOutcome, make_default, plan_make_default};
-use super::env::{ApplyAnswer, ConfigOutcome, ProfileApply};
+use super::env::{
+    ApplyAnswer, ConfigOutcome, ProfileApply, ProfileDraft, ProfileSave, SaveAnswer,
+    base_definition,
+};
 use super::files::{
     DiskWriteError, ProfileEdit, apply_profile_edit, fallbacks_write, files_job_start,
     follow_fallbacks, profiles_write, read_orchestrator_settings, update_profiles_on_disk,
@@ -68,6 +71,21 @@ fn notes_text(notes: &[ProfileNote]) -> String {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Gentle Shell's notices, or the screen's own "Saved" line when it sent
+/// none.
+fn notes_text_or_saved(notes: &[ProfileNote], name: &str, cx: &App) -> String {
+    let text = notes_text(notes);
+    if text.is_empty() {
+        format!(
+            "{}{name}{}",
+            language::text(cx, "profiles.say.saved_prefix"),
+            language::text(cx, "profiles.say.named_suffix")
+        )
+    } else {
+        text
+    }
 }
 
 /// How Gentle Shell's `switchLiveOrchestrator` (gentle-pi
@@ -277,6 +295,15 @@ impl ProfilesView {
             cx.notify();
             return;
         }
+        // A Shell that accepts profile drafts saves it itself, through its own
+        // screen Save (`save_profile`).
+        if self.shell_drafts(cx)
+            && let Some(draft) = self.profile_draft()
+        {
+            let name = self.selected.clone().unwrap_or_default();
+            self.shell_save(draft.save(&name), cx);
+            return;
+        }
         self.save_then(cx, |this, saved, cx| {
             let name = this.selected.clone().unwrap_or_default();
             this.say(
@@ -299,6 +326,14 @@ impl ProfilesView {
             return;
         };
         if self.shell_applies(cx) {
+            // A Shell that accepts drafts binds a private snapshot of the
+            // unsaved edits, writing profiles.json nowhere.
+            if self.shell_drafts(cx)
+                && let Some(draft) = self.profile_draft()
+            {
+                self.shell_apply(draft.use_in_session(&name), cx);
+                return;
+            }
             self.save_then(cx, move |this, saved, cx| {
                 if saved {
                     this.say(
@@ -373,6 +408,15 @@ impl ProfilesView {
             return;
         };
         if self.shell_applies(cx) {
+            // With unsaved edits, a Shell that accepts drafts offers saving
+            // them with the default or making the saved version default.
+            if self.shell_drafts(cx)
+                && let Some(draft) = self.profile_draft()
+            {
+                self.confirm = Some(Confirm::MakeDefaultDraft { name, draft });
+                cx.notify();
+                return;
+            }
             self.save_then(cx, move |this, saved, cx| {
                 if saved {
                     this.say(
@@ -499,6 +543,19 @@ impl ProfilesView {
         );
     }
 
+    /// The shown profile's unsaved edits, ready for Gentle Shell's `draft`
+    /// and `base`, or `None` when nothing changed.
+    fn profile_draft(&self) -> Option<ProfileDraft> {
+        let name = self.selected.as_deref()?;
+        ProfileDraft::edits(
+            &self.file,
+            name,
+            &self.draft,
+            self.draft_mode,
+            self.draft_controlled,
+        )
+    }
+
     /// Ask Gentle Shell to apply a saved profile (`apply_profile`). Every
     /// store write waits until it answers.
     pub(super) fn shell_apply(&mut self, request: ProfileApply, cx: &mut Context<Self>) {
@@ -527,6 +584,132 @@ impl ProfilesView {
         cx.notify();
     }
 
+    /// Ask Gentle Shell to save the shown profile (`save_profile`). Every
+    /// store write waits until it answers.
+    pub(super) fn shell_save(&mut self, request: ProfileSave, cx: &mut Context<Self>) {
+        let name = request.profile.clone();
+        let sent = self.with_remote(cx, |remote, port| remote.save(port, request));
+        match sent {
+            Some(Ok(_)) => self.say(
+                format!(
+                    "{}{name}{}",
+                    language::text(cx, "profiles.say.saving_prefix"),
+                    language::text(cx, "profiles.say.saving_suffix")
+                ),
+                Tone::Info,
+            ),
+            Some(Err(failure)) => self.say(
+                format!(
+                    "{} {}",
+                    language::text(cx, "profiles.error.not_saved_prefix"),
+                    failure.message()
+                ),
+                Tone::Bad,
+            ),
+            None => {}
+        }
+        self.sync_busy();
+        cx.notify();
+    }
+
+    /// Gentle Shell answered `save_profile`: adopt a saved profile, show the
+    /// routing-refresh confirmation, or map a refusal to the conflict notice.
+    pub(super) fn save_answered(
+        &mut self,
+        request: ProfileSave,
+        result: SaveProfileResult,
+        cx: &mut Context<Self>,
+    ) {
+        let name = request.profile.clone();
+        match SaveAnswer::new(result) {
+            SaveAnswer::Refresh {
+                notes,
+                title,
+                message,
+                token,
+            } => {
+                // The refresh resends the save against the definition the
+                // screen adopted; a save it could not adopt offers no refresh.
+                if self.adopt_saved(cx) {
+                    let retry = request.confirmed(token, base_definition(&self.file, &name));
+                    self.say(notes_text_or_saved(&notes, &name, cx), Tone::Good);
+                    self.confirm = Some(Confirm::SaveProfile {
+                        title,
+                        message,
+                        retry,
+                    });
+                } else {
+                    self.say(notes_text_or_saved(&notes, &name, cx), Tone::Good);
+                }
+            }
+            SaveAnswer::Saved(notes) => {
+                self.adopt_saved(cx);
+                self.say(notes_text_or_saved(&notes, &name, cx), Tone::Good);
+            }
+            SaveAnswer::Stale(_) => {
+                // The draft stays; `profiles` is read again so the next save
+                // carries the definition Gentle Shell holds now.
+                self.say_conflict(ConfigStore::Profiles, cx);
+                self.reread(&[ConfigStore::Profiles], cx);
+            }
+            SaveAnswer::NotSaved(notes) => {
+                let text = notes_text(&notes);
+                self.say(
+                    if text.is_empty() {
+                        format!(
+                            "{} \"{name}\"",
+                            language::text(cx, "profiles.error.not_saved_prefix")
+                        )
+                    } else {
+                        text
+                    },
+                    Tone::Bad,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// The Shell saved the shown profile's edits: when the screen can write
+    /// that definition itself, its saved state is the draft now. The stores
+    /// are read again either way, so the next `base` is what the Shell holds.
+    fn adopt_saved(&mut self, cx: &mut Context<Self>) -> bool {
+        let adopted = match self.saved_draft() {
+            Ok(Some((_, next))) => {
+                self.file = next;
+                true
+            }
+            // The store already holds the draft.
+            Ok(None) => true,
+            // Gentle Shell saved a definition this screen cannot write: keep
+            // the edits unsaved, on the base it read, until the stores are
+            // read again.
+            Err(_) => false,
+        };
+        if adopted {
+            self.stored = self.draft.clone();
+            self.stored_mode = self.draft_mode;
+            self.stored_controlled = self.draft_controlled;
+        }
+        self.reread(&APPLIED_STORES, cx);
+        cx.emit(ProfilesEvent::Changed);
+        adopted
+    }
+
+    /// The screen's notice that the `profiles` store moved since Profiles read
+    /// it: a write's revision conflict and a stale refusal both say it, and
+    /// the unsaved edits stay.
+    pub(super) fn say_conflict(&mut self, store: ConfigStore, cx: &mut Context<Self>) {
+        self.say(
+            format!(
+                "{}{store}{}",
+                language::text(cx, "profiles.error.conflict_prefix"),
+                language::text(cx, "profiles.error.conflict_suffix")
+            ),
+            Tone::Bad,
+        );
+    }
+
     /// Gentle Shell answered an apply: ask the human with its exact dialog,
     /// or show its notes. Nothing is ever confirmed here.
     pub(super) fn apply_answered(
@@ -547,7 +730,7 @@ impl ProfilesView {
                 self.confirm = Some(super::Confirm::ApplyProfile {
                     title,
                     message,
-                    retry,
+                    retry: *retry,
                 });
             }
             ApplyAnswer::Done { applied, notes } => {
@@ -598,6 +781,12 @@ impl ProfilesView {
                         self.refresh_after_shell_apply(cx);
                     }
                 }
+            }
+            // Nothing was written or bound: the conflict notice and the draft
+            // kept, with `profiles` read again for the new `base`.
+            ApplyAnswer::Stale { .. } => {
+                self.say_conflict(ConfigStore::Profiles, cx);
+                self.reread(&[ConfigStore::Profiles], cx);
             }
         }
         cx.notify();
