@@ -624,6 +624,9 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .act { width: 44px; height: 44px; border-radius: var(--row-radius); display: grid; place-items: center; flex: none; position: relative; background: var(--petal); color: var(--bg) }
 .act:disabled, .act.idle { background: var(--hover); color: var(--muted) }
 .act svg.i { width: 1.15rem; height: 1.15rem }
+/* In Send's row, so it moves nothing; empty it takes no room but stays a live region. */
+.sendnote { flex: none; display: flex; align-items: center; gap: var(--gap); padding: 0 var(--gap); color: var(--muted); font-size: var(--tab-size); white-space: nowrap }
+.sendnote:empty { padding: 0 }
 .composer .err { padding: var(--gutter) var(--gutter) 0 }
 .stopwrap .err { margin: 0 var(--section) var(--gutter) }
 

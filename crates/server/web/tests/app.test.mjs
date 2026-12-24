@@ -5542,6 +5542,207 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
+// The composer over photos and sends the test holds open, with the 300 ms before a note in its hands.
+async function slowComposer(t, isStreaming = false) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const readers = [];
+  globalThis.FileReader = class {
+    readAsDataURL(file) {
+      readers.push({ load: () => { this.result = `data:${file.type};base64,${PNG}`; this.onload(); }, fail: () => this.onerror() });
+    }
+  };
+  t.after(() => { delete globalThis.FileReader; });
+  const { root, stream, view } = conversationOf(t, { id: 'slow', state: isStreaming ? 'working' : 'idle', title: 'Slow', cwd: '/work/x' });
+  const held = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (path, request) => {
+    const type = path === 'api/command' && JSON.parse(request.body).command.type;
+    if (path !== 'api/restart' && type !== 'prompt' && type !== 'steer') return real(path, request);
+    return new Promise((resolve, reject) => held.push({ accept: () => resolve(answer({ success: true })), fail: () => reject(new Error('no network')) }));
+  };
+  t.after(() => { globalThis.fetch = real; });
+  stream.fire('snapshot', { messages: [], state: { isStreaming }, questions: [] });
+  await settle();
+  const form = classed(root, 'composer')[0];
+  const picker = byTag(form, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  const note = classed(form, 'sendnote')[0];
+  return {
+    root, stream, view, form, note, readers, held, act: classed(form, 'act')[0], field: byTag(form, 'TEXTAREA')[0],
+    says: () => textOf(note),
+    errors: () => classed(form, 'err').map(textOf).join(''),
+    photos: () => classed(form, 'thumbs')[0].childNodes.length,
+    wait: (ms) => t.mock.timers.tick(ms),
+    async pick(n = 1) {
+      for (const fn of picker.listeners.change) fn({ target: { files: Array.from({ length: n }, () => ({ name: 'shot.png', type: 'image/png', size: 8 })), value: '' } });
+      await settle();
+    },
+    async submit() {
+      form.fire('submit');
+      await settle();
+    },
+  };
+}
+
+test('a photo slow to load says so and Send waits for it; a quick one shows nothing', async (t) => {
+  const { form, note, readers, held, act, says, errors, photos, wait, pick, submit } = await slowComposer(t);
+  assert.equal(note.getAttribute('role'), 'status', 'read out as it appears');
+  await pick();
+  wait(299);
+  assert.equal(says(), '');
+  readers.shift().load();
+  await settle();
+  wait(5000);
+  assert.equal(says(), '', 'a quick one');
+  assert.equal(photos(), 1);
+  // Two at once: the note stays, the same one, until both are in.
+  await pick(2);
+  wait(300);
+  assert.equal(says(), 'Loading photo…');
+  const said = note.childNodes.at(-1);
+  assert.equal(act.disabled, true, 'nothing is sent without the photo');
+  await submit();
+  assert.equal(held.length, 0, 'nor with the keyboard');
+  readers.shift().load();
+  await settle();
+  await buttonNamed(form, 'Remove image 1').click();
+  assert.equal(note.childNodes.at(-1), said, 'not read out again');
+  assert.equal(act.disabled, true);
+  readers.shift().load();
+  await settle();
+  assert.equal(says(), '');
+  assert.ok(!act.disabled);
+  assert.equal(photos(), 2);
+  // One that can't be read: the note goes, the error says why and the rest stays.
+  await pick();
+  wait(300);
+  assert.equal(says(), 'Loading photo…');
+  readers.shift().fail();
+  await settle();
+  assert.equal(says(), '');
+  assert.equal(errors(), 'Couldn’t read the image.');
+  assert.equal(photos(), 2);
+  assert.ok(!act.disabled);
+});
+
+test('a slow send says so until the session took the message or it failed, which keeps the text and the photo', async (t) => {
+  const { note, readers, held, act, field, says, errors, photos, wait, pick, submit } = await slowComposer(t);
+  await pick();
+  readers.shift().load();
+  await settle();
+  field.value = 'look';
+  await submit();
+  wait(299);
+  assert.equal(says(), '');
+  wait(1);
+  assert.equal(says(), 'Sending…');
+  const said = note.childNodes.at(-1);
+  await field.fire('input');
+  await submit();
+  assert.equal(held.length, 1, 'sent once');
+  assert.equal(note.childNodes.at(-1), said, 'not read out again');
+  held.shift().fail();
+  await settle();
+  assert.equal(says(), '');
+  assert.match(errors(), /Couldn't reach/);
+  assert.equal(field.value, 'look');
+  assert.equal(photos(), 1);
+  assert.ok(!act.disabled);
+  // Again, accepted; the next one, quick, shows nothing.
+  await submit();
+  wait(300);
+  assert.equal(says(), 'Sending…');
+  held.shift().accept();
+  await settle();
+  assert.equal(says(), '');
+  assert.equal(errors(), '');
+  assert.equal(field.value, '');
+  assert.equal(photos(), 0);
+  field.value = 'and this';
+  await submit();
+  wait(200);
+  held.shift().accept();
+  await settle();
+  wait(5000);
+  assert.equal(says(), '', 'a quick one');
+});
+
+test('a photo picked during a send gets its own note, after its own wait', async (t) => {
+  const { readers, held, field, says, wait, pick, submit } = await slowComposer(t);
+  field.value = 'look';
+  await submit();
+  wait(300);
+  await pick();
+  assert.equal(says(), 'Sending…');
+  held.shift().accept();
+  await settle();
+  assert.equal(says(), '', 'the message is in');
+  wait(299);
+  assert.equal(says(), '');
+  wait(1);
+  assert.equal(says(), 'Loading photo…');
+  readers.shift().load();
+  await settle();
+  assert.equal(says(), '');
+});
+
+test('leaving the conversation drops a note still to come', async (t) => {
+  const { view, readers, held, field, says, wait, pick, submit } = await slowComposer(t);
+  field.value = 'look';
+  await submit();
+  await pick();
+  wait(200);
+  view.leave();
+  wait(5000);
+  assert.equal(says(), '');
+  held.shift().accept();
+  await settle();
+  wait(5000);
+  assert.equal(says(), '');
+  readers.shift().load();
+  await settle();
+});
+
+test('/reload is not a message: a photo added meanwhile says it loads, never that something is sent', async (t) => {
+  const { readers, held, field, says, wait, pick, submit } = await slowComposer(t);
+  field.value = '/reload';
+  await submit();
+  assert.equal(held.length, 1);
+  wait(5000);
+  assert.equal(says(), '');
+  await pick();
+  wait(300);
+  assert.equal(says(), 'Loading photo…');
+  readers.shift().load();
+  await settle();
+  assert.equal(says(), '');
+  held.shift().accept();
+  await settle();
+});
+
+test('a photo still loading while the agent works never leaves Stop under the finger', async (t) => {
+  const { readers, act, pick } = await slowComposer(t, true);
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+  await pick();
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
+  assert.equal(act.disabled, true);
+  readers.shift().load();
+  await settle();
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
+  assert.ok(!act.disabled);
+});
+
+test('the note sits in the row of Send, one line that adds no height, in every layout', async (t) => {
+  const { note, act } = await slowComposer(t);
+  assert.ok(hasClass(note.parentNode, 'ft'));
+  assert.equal(note.parentNode.childNodes.at(-1), act, 'Send stays last');
+  assert.equal(note.parentNode.childNodes.at(-2), note);
+  assert.match(rule('.sendnote'), /white-space: nowrap/);
+  assert.match(rule('.sendnote:empty'), /padding: 0/, 'no room while empty, yet there for screen readers');
+  for (const [, sel, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (sel.includes('.sendnote')) assert.doesNotMatch(body, /display: none/, sel);
+  }
+});
+
 // The working line says what the Inbox says: a session whose agent waits on a
 // subagent or a background process is working, with no turn of its own running.
 test('the working line shows while the Inbox says Working with no turn running, the composer still sends a prompt, and the line goes when the Inbox stops saying it', async (t) => {
