@@ -1842,9 +1842,21 @@ function imagesOf(content) {
     .map((b) => (present(b.data) ? { mimeType: b.mimeType, data: b.data } : { mimeType: b.mimeType, ref: b.ref }));
 }
 
-function blocksOf(content) {
+export function blocksOf(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }];
-  return (Array.isArray(content) ? content : []).map((b) => ({ type: b?.type, text: b?.text || '' }));
+  return (Array.isArray(content) ? content : []).map((b) => (b?.type === 'thinking' ? thoughtOf(b.thinking) : { type: b?.type, text: b?.text || '' }));
+}
+
+// The most characters of one thought the phone keeps.
+const THOUGHT_LIMIT = 16_000;
+
+// `done` once it is written whole, though its message goes on; `cut` once it
+// passed the limit.
+function thoughtOf(text, done = false) {
+  const whole = String(text || '');
+  // Never half of a character that takes two places.
+  const cut = whole.length > THOUGHT_LIMIT;
+  return { type: 'thinking', done, cut, text: cut ? `${whole.slice(0, THOUGHT_LIMIT).replace(/[\uD800-\uDBFF]$/, '')}…` : whole };
 }
 
 function diffCounts(diff) {
@@ -2033,6 +2045,64 @@ function toolRow(item, expanded, reveal, fetchImage) {
   return row;
 }
 
+// Whether conversations show the thoughts: chosen in Settings, for this phone
+// alone. Kept only when they are hidden; without storage, until the page goes.
+const THOUGHTS_KEY = 'gentle-shell.thoughts';
+let thoughtsHidden = null; // null: not read yet
+
+function thoughtsShown() {
+  if (thoughtsHidden == null) {
+    try {
+      thoughtsHidden = globalThis.localStorage?.getItem(THOUGHTS_KEY) === 'hidden';
+    } catch {
+      thoughtsHidden = false;
+    }
+  }
+  return !thoughtsHidden;
+}
+
+export function showThoughts(shown) {
+  thoughtsHidden = !shown;
+  try {
+    if (shown) globalThis.localStorage?.removeItem(THOUGHTS_KEY);
+    else globalThis.localStorage?.setItem(THOUGHTS_KEY, 'hidden');
+  } catch {
+    // Storage refused: it lasts until the page is loaded again.
+  }
+}
+
+// What the agent thinks, or says between its tools (providers send both as a
+// thought): whole while it is being written (`live`), then its first lines,
+// and a tap shows the rest.
+function thoughtRow(text, key, live, expanded, reveal) {
+  const button = h('button', {
+    class: 'thought', type: 'button', 'data-key': `thought-${key}`,
+    onclick: () => {
+      if (live) return;
+      const open = !expanded.delete(key);
+      if (open) expanded.add(key);
+      show(open);
+      if (open) reveal?.(button);
+    },
+  },
+  h('span', { class: 'eyebrow' }, ui(live ? 'thinking' : 'thought')),
+  h('span', { class: 'thought-text' }, text));
+  const show = (open) => button.setAttribute('aria-expanded', String(open));
+  show(live || expanded.has(key));
+  return button;
+}
+
+// A thought keeps the keyboard's focus when its message is drawn again: which
+// one has it in `region`, and back to it there.
+function focusedThought(region) {
+  const focused = document.activeElement;
+  return focused && region.contains(focused) ? focused.getAttribute('data-key') : null;
+}
+
+function focusThought(region, key) {
+  if (key) [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key)?.focus({ preventScroll: true });
+}
+
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
 // One sent by reference is fetched with `fetchImage` once (every draw waits
 // on the same fetch) and kept on the image.
@@ -2166,11 +2236,24 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
     case 'user':
       return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage, item.held)));
     case 'assistant': {
-      const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
-      if (!text && !item.error) return h('span', { hidden: true });
-      return h('div', { class: 'say' }, h('div', { class: 'md' },
-        text ? markdown(text) : null,
-        item.error ? h('p', { class: 'fail' }, item.error) : null));
+      // Thoughts and text in the order they were written, the text between two
+      // thoughts as one.
+      const parts = [];
+      let texts = [];
+      const say = (error) => {
+        const text = texts.join('\n\n').trim();
+        texts = [];
+        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
+      };
+      const shown = thoughtsShown();
+      item.blocks.forEach((b, i) => {
+        if (b.type === 'text') texts.push(b.text);
+        if (b.type !== 'thinking' || !shown || !b.text.trim()) return;
+        say();
+        parts.push(thoughtRow(b.text.trim(), `${item.id}-${i}`, item.streaming && !b.done && i === item.blocks.length - 1, expanded, ctx.reveal));
+      });
+      say(item.error);
+      return parts.length ? h('div', { class: 'say' }, parts) : h('span', { hidden: true });
     }
     case 'tool':
       if (item.surface && ctx.surfaces?.get(item.surface)) {
@@ -2211,6 +2294,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     working: false,
     startedAt: null,
     loaded: false,
+    start: '', // the snapshot's conversation, and where it starts (`historyBefore`)
     ended: null,
     model: null,
     queue: [],
@@ -2290,6 +2374,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
 
+  // The agent's messages are named too, for the thoughts the reader opens in
+  // them: by the snapshot's conversation and where it starts, so another one
+  // gives other names, and their place among themselves, which a notice only this
+  // page shows doesn't move. Those of earlier pages are below 0.
+  const says = (items) => items.filter((item) => item.kind === 'assistant').length;
+  const sayId = (n = says(c.items.slice(c.prepended))) => `say-${c.start}-${n}`;
+
   function userText(message) {
     const text = textOf(message.content);
     return text.startsWith(AGENT_WAKE) ? null : text;
@@ -2357,6 +2448,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     items.forEach((item, i) => {
       if (item.kind === 'shell' || item.kind === 'custom') item.id = `${item.kind}-${first + i}`;
     });
+    let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
+    for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
     return items;
   }
 
@@ -2388,6 +2481,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   function loadSnapshot(snap) {
     c.items = [];
+    c.start = `${snap?.state?.sessionFile || ''}-${snap?.historyBefore || ''}`;
     c.before = snap?.historyBefore || null;
     c.page = null;
     c.older = [];
@@ -2469,7 +2563,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -2478,7 +2572,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const update = r.assistantMessageEvent || {};
         if (c.streamIx == null) {
           // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', blocks: [], streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         const item = c.items[c.streamIx];
@@ -2493,7 +2587,12 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
             else item.blocks[at] = { type: 'text', text: update.delta || '' };
             break;
           case 'text_end': item.blocks[at] = { type: 'text', text: update.content || block.text || '' }; break;
-          case 'thinking_start': case 'thinking_delta': case 'thinking_end': item.blocks[at] = { type: 'thinking', text: '' }; break;
+          case 'thinking_start': item.blocks[at] = thoughtOf(''); break;
+          case 'thinking_delta':
+            if (block.type !== 'thinking') item.blocks[at] = thoughtOf(update.delta);
+            else if (!block.cut) item.blocks[at] = thoughtOf(block.text + (update.delta || ''));
+            break;
+          case 'thinking_end': item.blocks[at] = thoughtOf(update.content || (block.type === 'thinking' ? block.text : ''), true); break;
           default: break;
         }
         touch(item);
@@ -2601,7 +2700,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     asked: null, // the questions as last drawn
     stick: true, // the transcript follows its end until the reader scrolls up
   });
-  const expanded = new Set(); // the tool calls the reader opened, by id
+  const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
   const collapsedTools = new Set(); // the runs of calls the reader folded, by their first
   // The composer bar: what the agent runs with, and what the session's
   // Gentle Shell extension reports (null: not asked yet; `desktop` false:
@@ -2684,9 +2783,17 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_conversation')));
   // Where the reader left the transcript: at its end (c.stick) or `gap` px
-  // above it, measured while it was `height` px tall.
+  // above it, measured while it was `height` px tall and `width` px wide.
+  // That px distance holds while only the box's height changes (the
+  // keyboard, the composer growing). A new width (turning the phone) wraps
+  // the text again, so the same distance is another line: then `anchor`
+  // keeps the place instead, the child the box's bottom edge cut (the lowest
+  // one starting above it), `into` px into its `size` px, plus `below` px
+  // when the edge fell in the space after it.
   let gap = 0;
   let height = 0;
+  let width = 0;
+  let anchor = null; // { el, into, size, below }
   let seen = 0; // its content's height when gap was last measured
   let pending = false; // gap was kept while the box was too tall to show it
   let resizedAt = -Infinity; // when the transcript's box last changed size
@@ -2698,11 +2805,58 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   // while the content is taller. While it all fits, there is no position to
   // measure: keep the last one.
   const scrolls = () => tx.scrollHeight > tx.clientHeight;
-  const measure = () => {
+  const boxed = () => tx.clientHeight === height && tx.clientWidth === width;
+  const place = () => {
     pending = !scrolls();
     if (pending) return;
     gap = fromEnd();
     seen = tx.scrollHeight;
+  };
+  // Where the box's top edge is on screen: children's boxes are measured from it.
+  const origin = () => tx.getBoundingClientRect().top + (tx.clientTop || 0);
+  // A child's box on screen, or null while it takes no room (hidden, folded).
+  const boxOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.bottom > r.top ? r : null;
+  };
+  // The child the bottom edge cuts: a binary search by position, so a scroll
+  // reads a few boxes, not all. A child that takes no room is skipped for the
+  // next one that does.
+  const cutAt = () => {
+    const kids = tx.children;
+    const edge = origin() + tx.clientHeight;
+    let lo = 0;
+    let hi = kids.length - 1;
+    let found = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      let i = mid;
+      let r = boxOf(kids[i]);
+      while (!r && i < hi) r = boxOf(kids[++i]);
+      if (!r) hi = mid - 1;
+      else if (r.top < edge) {
+        found = { el: kids[i], into: Math.min(edge, r.bottom) - r.top, size: r.bottom - r.top, below: Math.max(0, edge - r.bottom) };
+        lo = i + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  };
+  const measure = () => {
+    width = tx.clientWidth;
+    place();
+    if (!pending) anchor = cutAt();
+  };
+  // After a new width: the anchor cut at the same share of its new height,
+  // plus the same px below it. False when it is gone or takes no room.
+  const restore = () => {
+    if (anchor?.el.parentNode !== tx) return false;
+    const r = boxOf(anchor.el);
+    if (!r) return false;
+    const top = r.top - origin() + tx.scrollTop;
+    const size = r.bottom - r.top;
+    tx.scrollTop = Math.round(top + (anchor.into * size) / anchor.size + anchor.below - tx.clientHeight);
+    place();
+    return true;
   };
   // What was appended since the content was last measured went below the
   // reader: lines that arrived while it all fitted were not seen.
@@ -2717,16 +2871,20 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   // is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
-    else if (scrolls() && (pending || tx.clientHeight !== height)) grown();
-    else if (tx.clientHeight === height) measure();
+    else if (scrolls() && (pending || !boxed())) grown();
+    else if (boxed()) measure();
     else pending = true;
   };
-  // Back where the reader was after the box changed size: at the end, or as
-  // far above it as before.
+  // Back where the reader was after the box changed size: at the end, as far
+  // above it as before, or, after a new width, on the same line of the anchor.
+  // That puts no new anchor down, so turning back returns to the first place.
   const hold = () => {
+    const turned = tx.clientWidth !== width;
     height = tx.clientHeight;
+    width = tx.clientWidth;
     if (!scrolls()) pending = true;
     else if (c.stick) seen = tx.scrollHeight;
+    else if (turned && restore()) return;
     else grown();
     tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
@@ -2800,7 +2958,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     scrolledAt = Date.now();
     const noInput = !dragging && touchedAt < resizedAt;
     const settling = Date.now() - resizedAt < 500 && noInput;
-    if (tx.clientHeight !== height || settling) return hold();
+    if (!boxed() || settling) return hold();
     // A late event at the clamped top is not a new reader position.
     if (pending && tx.scrollTop === 0 && noInput) return;
     height = tx.clientHeight;
@@ -2808,6 +2966,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     c.stick = gap < 80;
     nearTop();
   });
+  // An image that loads makes its message taller, with no scroll to say so.
+  tx.addEventListener('load', () => {
+    if (!c.stick && !pending && boxed()) measure();
+  }, true);
   // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
     resizedAt = Date.now();
@@ -2935,8 +3097,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     frame = 0;
     if (c.reset) {
       c.stick = true;
+      const focused = focusedThought(tx);
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
+      focusThought(tx, focused);
       if (c.loaded && !c.items.length && !c.ended && !c.before) tx.append(h('p', { class: 'line first' }, ui('no_messages')));
       c.reset = false;
       drawEarlier();
@@ -2953,7 +3117,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       for (const item of c.dirty) {
         const node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
+          const focused = focusedThought(item.el);
           item.el.replaceWith(node);
+          focusThought(node, focused);
         } else {
           tx.append(node);
         }
@@ -3275,6 +3441,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
           // Not refused but unanswered: it may have switched all the same, so
           // none of them is known to be the current one.
           if (error.status !== 200) {
+            expanded.clear();
             replaced();
             for (const known of entries) known.current = false;
             list.replaceChildren(...entries.map(row));
@@ -5202,10 +5369,26 @@ export function settingsScreen() {
           : h('p', { class: 'hint' }, ui('machines_none'))),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
       lookSection(),
+      h('div', {}, h('h2', { class: 'label eyebrow' }, ui('conversation')), h('div', { class: 'sgroup' }, thoughts)),
       h('div', {}, h('h2', { class: 'label eyebrow' }, ui('notifications')), notes),
       languageSection(),
     ]);
   };
+  // The thoughts, shown or hidden in this phone's conversations.
+  const shownMark = h('span', { 'aria-hidden': 'true' });
+  const thoughts = h('button', { class: 'srow', type: 'button', role: 'switch', onclick: () => {
+    showThoughts(!thoughtsShown());
+    drawThoughts();
+  } },
+  h('span', { class: 'ci' }, icon('brain')),
+  h('b', {}, ui('thoughts')),
+  h('span', { class: 'd' }, ui('thoughts_note')),
+  shownMark);
+  const drawThoughts = () => {
+    thoughts.setAttribute('aria-checked', String(thoughtsShown()));
+    shownMark.setAttribute('class', `toggle${thoughtsShown() ? ' on' : ''}`);
+  };
+  drawThoughts();
   // This phone's theme: the host's, another machine's, one of the presets the
   // host answers, or the reader's own. An older shell still cached has no `gentleTheme`.
   const look = globalThis.gentleTheme;
@@ -5472,7 +5655,71 @@ async function pushTest() {
 // the app is relaunched. An iPhone Home Screen app then reuses the visible
 // height it really measured at this width, remembered across launches. A
 // hardware keyboard's bar after a rotation looks the same and is fitted too.
+//
+// On its side that app reports its keyboard as such a bar (440 -> 372 on an
+// iPhone 17 Pro Max) or not at all, while only ~150 px stay visible above it:
+// nothing it reports places the composer there. While a field is being edited
+// with a finger on its side and no keyboard is fitted, html.blind puts the
+// composer at the top instead (app.css). Never upright, where the remembered
+// keyboard fits; leaving the field or turning upright brings everything back.
+//
+// A screenshot in an iPhone Home Screen app hides the keyboard but leaves its
+// accessory bar on the page, the field still focused. No reading names it, but
+// the order does: the window loses the focus as the screenshot's preview opens,
+// and once it has it back the page is taller than when it lost it, however far
+// off the readings are. (The attach menu takes the window's focus too, but there
+// the keyboard goes while it is still away, and leaves no bar.)
+// Nothing removes that bar on its own: WebKit only reloads the keyboard's views
+// for a focus made while the page is being touched. So upright the page is
+// fitted above it (ACCESSORY_BAR; on its side html.blind already has the composer
+// at the top), and the first finger on the page takes it away (mend). As it
+// lifts, the focus goes to a hidden field with inputmode "none", so the bar goes
+// and no keyboard comes up; MEND_WAIT later, the tap's own click over, that field
+// is taken out and the page is whole again. Nothing moves until then, so the tap
+// lands where it was aimed. A finger on a field is left alone: its own tap brings
+// the keyboard back. Safari tabs, iPads and other browsers get none of this.
+//
+// On any phone on its side the keyboard leaves ~110-250 px in sight (the fitted
+// height, or the page itself where it shrinks: Android's resizes-content, a
+// Home Screen app), and the header, the working strip and the task pill would
+// take most of it. While a field is being edited with a finger there, and
+// html.blind is not already moving the composer, html.short hides those three
+// (app.css); the composer stays at the bottom above the keyboard and no height
+// changes. Leaving the field, even pinch-zoomed, brings them back: html.short
+// follows focusin and focusout in every browser, since a field can be left
+// with no resize (an Android keyboard already hidden with Back).
+//
+// Under html.short, a visible height under TIGHT_VIEW (Android Chrome on its
+// side keeps only ~66 px above its keyboard, its address bar included) also
+// sets html.tight: the composer is one row, the message and Send, with attach,
+// the bar of options and the images out of the way (app.css). It goes with
+// html.short, so leaving the field brings them back, and is never set while
+// pinch-zoomed.
 const KEYBOARD_KEY = 'gentle-shell.keyboard';
+// Set once the phone turned: WebKit's readings stay off until the app is opened
+// anew, page reloads included, which is as long as sessionStorage lives.
+const ROTATED_KEY = 'gentle-shell.keyboard-rotated';
+// The visible height under which html.short applies: every phone on its side
+// with its keyboard is under it (~110-250 px), while upright phones with their
+// keyboard (an iPhone SE's Safari ~340 px, an iPhone 15 Pro ~456 px) and
+// tablets on their side with theirs (~350 px and up) stay over it.
+const SHORT_VIEW = 300;
+// The visible height under which html.tight applies: the full composer is
+// about 108 px, so under 170 px it leaves the transcript less than two lines.
+const TIGHT_VIEW = 170;
+// The keyboard's accessory bar: the inset iOS itself reports for it (852 -> 784
+// on an iPhone 15 Pro; 956 -> 888 upright and 440 -> 372 on its side on an
+// iPhone 17 Pro Max).
+const ACCESSORY_BAR = 68;
+// How long the page stays put after the touch that takes the bar away, in ms:
+// enough for that tap's click.
+const MEND_WAIT = 350;
+// A field being typed in, which on a touch screen brings up the keyboard.
+function editingField(field) {
+  return Boolean(field?.isContentEditable || (!field?.readOnly &&
+    (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
+      !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type)))));
+}
 export function fitKeyboard(win = globalThis.window) {
   const vv = win?.visualViewport;
   if (!vv) return;
@@ -5492,6 +5739,60 @@ export function fitKeyboard(win = globalThis.window) {
   // and the tap only closes the keyboard. Keep the fit until the click lands.
   let holding = 0;
   const HOLD_MS = 250;
+  let above = 0; // the height of the last fit
+  let blinded = false; // html.blind is applied
+  let away = false; // the window lost the focus while a field was edited
+  let before = 0; // the visible height then (0: nothing to compare with)
+  let gone = false; // the keyboard went meanwhile, the field still being edited
+  let bar = false; // and left its bar behind
+  let mended = null; // ends the removal of the bar under way (null: none is)
+  const zoomed = () => Boolean(vv.scale && Math.abs(vv.scale - 1) > 0.01);
+  // html.short and html.tight; pinch-zoomed they are only ever cleared.
+  const shorten = () => {
+    const visible = fitted ? above : win.innerHeight || 0;
+    const short = !blinded && editingField(doc.activeElement) &&
+      win.matchMedia?.('(pointer: coarse)')?.matches === true && visible > 0 && visible < SHORT_VIEW;
+    if (short && zoomed()) return;
+    root.classList.toggle('short', short);
+    root.classList.toggle('tight', short && visible < TIGHT_VIEW);
+  };
+  const onField = (event) => Boolean(event?.target?.closest?.(TAP_FIELD));
+  // Takes away the bar a screenshot left, at the end of a touch (see above).
+  const mend = (event) => {
+    if (mended || !gone) return;
+    if (onField(event)) {
+      // Its keyboard is coming. After a turn it can read the same as its bar
+      // alone: with nothing to compare with, only this tap tells.
+      win.setTimeout(() => {
+        if (vv.height <= before + 2 || !before) gone = false;
+        fit();
+      }, MEND_WAIT);
+      return;
+    }
+    if (!bar) return;
+    gone = false;
+    before = 0;
+    const asked = doc.activeElement?.closest?.('.asks');
+    const helper = doc.createElement('input');
+    helper.setAttribute('inputmode', 'none');
+    helper.setAttribute('tabindex', '-1');
+    helper.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
+    const end = () => {
+      if (mended !== end) return;
+      // Still under way while the focus leaves: no wait for another click.
+      helper.blur();
+      helper.remove();
+      asked?.classList.remove('answering');
+      mended = null;
+      fit();
+    };
+    mended = end;
+    doc.body.append(helper);
+    // The question being answered loses the focus, not its place under the tap.
+    asked?.classList.add('answering');
+    helper.focus({ preventScroll: true });
+    win.setTimeout(end, MEND_WAIT);
+  };
   const full = new Map(); // width -> the page's height with nothing editable focused
   let saved = {}; // width -> { full, height } of a keyboard really measured
   if (phone) {
@@ -5500,6 +5801,13 @@ export function fitKeyboard(win = globalThis.window) {
     } catch {
       saved = {};
     }
+    try {
+      rotated = win.sessionStorage?.getItem(ROTATED_KEY) === '1';
+    } catch {
+      // Storage refused: known only until the page is loaded again.
+    }
+    // Loaded again, the page itself can read a bar short of its real height.
+    if (rotated) for (const [at, entry] of Object.entries(saved)) full.set(Number(at), entry.full);
   }
   const remember = (entry) => {
     if (saved[width]?.full === entry.full && saved[width]?.height === entry.height) return;
@@ -5511,15 +5819,35 @@ export function fitKeyboard(win = globalThis.window) {
     }
   };
   const fit = (event) => {
-    if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
+    if (mended) return;
+    const editing = editingField(doc.activeElement);
+    // On its side: an installed iPhone's layout shrinks with the keyboard but
+    // stays wider than tall (956x372).
+    const blind = phone && editing && win.innerWidth > win.innerHeight &&
+      win.matchMedia?.('(pointer: coarse)')?.matches === true;
+    if (event?.type === 'focusout') {
+      before = 0;
+      gone = false;
+    }
+    if (zoomed()) {
+      // Pinch-zoomed nothing is fitted, but the field left or the phone turned
+      // upright, the header comes back.
+      if (!blind) {
+        root.classList.toggle('blind', false);
+        blinded = false;
+      }
+      shorten();
+      return;
+    }
     if (win.innerWidth !== width) {
       width = win.innerWidth;
       tallest = 0;
+      before = 0;
     }
-    const field = doc.activeElement;
-    const editing = field?.isContentEditable || (!field?.readOnly &&
-      (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
-        !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
+    if (before && !gone && vv.height > before + 2) {
+      gone = true;
+      bar = !away;
+    }
     if (editing && holding) {
       win.clearTimeout(holding);
       holding = 0;
@@ -5552,11 +5880,14 @@ export function fitKeyboard(win = globalThis.window) {
       const drop = page - vv.height;
       const entry = saved[width];
       if (drop > 150) {
+        gone = false;
         height = vv.height;
         // Once rotated, WebKit's numbers can be off by a bar until relaunch:
         // only learn from before, and never fit taller than that.
         if (phone && !rotated) remember({ full: page, height });
         else if (phone && entry?.full === page) height = Math.min(height, entry.height);
+      } else if (gone) {
+        if (bar && win.innerWidth <= win.innerHeight) height = page - ACCESSORY_BAR;
       } else if (phone && rotated && drop >= 44 && entry?.full === page &&
                  entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
         height = entry.height;
@@ -5564,7 +5895,11 @@ export function fitKeyboard(win = globalThis.window) {
     }
     if (!(holding && !editing)) {
       fitted = height > 0;
+      above = height;
+      blinded = blind && !fitted;
       root.classList.toggle('keyboard', fitted);
+      root.classList.toggle('blind', blinded);
+      shorten();
       if (height) root.style.setProperty('--vvh', `${height}px`);
       else root.style.removeProperty('--vvh');
     }
@@ -5579,16 +5914,71 @@ export function fitKeyboard(win = globalThis.window) {
     for (const name of ['pageshow', 'resize', 'scroll']) win.addEventListener(name, fit);
     win.addEventListener('orientationchange', () => {
       rotated = true;
+      try {
+        if (phone) win.sessionStorage?.setItem(ROTATED_KEY, '1');
+      } catch {
+        // As above.
+      }
       fit();
     });
+    if (phone) {
+      doc.addEventListener('touchend', mend, { capture: true, passive: true });
+      doc.addEventListener('touchstart', (event) => {
+        // Touched with nothing gone: the window came back with its keyboard.
+        if (!gone) before = 0;
+        // A finger on a field is about to type: over at once.
+        if (onField(event)) mended?.();
+      }, { capture: true, passive: true });
+      win.addEventListener('blur', () => {
+        if (mended || gone || !editingField(doc.activeElement)) return;
+        away = true;
+        before = vv.height;
+      });
+      win.addEventListener('focus', () => { away = false; });
+      // Another app in front: iOS brings the keyboard back by itself.
+      doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'hidden') before = 0; });
+    }
+  } else {
+    // Elsewhere only html.short follows the focus: the fit itself stays on the
+    // visual viewport's own events.
+    for (const name of ['focusin', 'focusout']) doc.addEventListener?.(name, shorten);
   }
   fit();
+}
+
+// Tapping a control while typing leaves the keyboard up. On a touch screen the
+// browser moves the focus to it on mousedown, which closes the keyboard: Send
+// would end the typing. The field keeps the focus instead and the click still
+// runs; a control that moves the focus itself does so in its click. A mouse, a
+// tap on another field and a tap with nothing being edited are the browser's as
+// before. A pointer of unknown type ('' or none, as taps injected by automation
+// and assistive tools arrive on Android Chrome, or no pointerdown seen yet) is a
+// finger only where the primary pointer is coarse; touch and pen are fingers on
+// any screen.
+const TAP_CONTROL = 'button, [role="button"], [role="option"], [role="menuitem"], [role="tab"], a[href], summary, label';
+const TAP_FIELD = 'input, textarea, select, [contenteditable]';
+export function keepFieldOnTap(doc = globalThis.document) {
+  if (!doc?.addEventListener) return;
+  let pointer = '';
+  doc.addEventListener('pointerdown', (e) => {
+    pointer = e.pointerType ?? '';
+  }, true);
+  const finger = () => pointer === 'touch' || pointer === 'pen' ||
+    (pointer === '' && doc.defaultView?.matchMedia?.('(pointer: coarse)')?.matches === true);
+  doc.addEventListener('mousedown', (e) => {
+    if (!finger()) return;
+    if (!editingField(doc.activeElement)) return;
+    const target = e.target;
+    if (typeof target?.closest !== 'function' || !target.closest(TAP_CONTROL) || target.closest(TAP_FIELD)) return;
+    e.preventDefault();
+  }, true);
 }
 
 // ---------------------------------------------------------------------------
 
 function boot() {
   fitKeyboard();
+  keepFieldOnTap();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
