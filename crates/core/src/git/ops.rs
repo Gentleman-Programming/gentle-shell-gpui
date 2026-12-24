@@ -57,6 +57,122 @@ impl ResetMode {
     }
 }
 
+/// How a local branch's commits compare to `HEAD` before deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchMergeState {
+    /// `HEAD` points to a commit and the branch has this many commits not in `HEAD`.
+    Commits(u64),
+    /// `HEAD` has no commits yet (unborn); deletion requires force.
+    UnbornHead,
+}
+
+/// Exact identity of a local branch ref captured during preflight so deletion
+/// can verify the ref did not move or change between check and confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRefIdentity {
+    /// Full commit OID `refs/heads/<branch>` resolved to when checked.
+    pub tip: String,
+    /// Target ref when `refs/heads/<branch>` is a symbolic ref, `None` for an
+    /// ordinary local branch ref.
+    pub symref: Option<String>,
+}
+
+/// What git says about a local branch before deletion: its checked identity,
+/// the `HEAD` target it was compared against, how it compares to `HEAD`, and
+/// whether `git branch -d` would still refuse because of unpushed commits
+/// against its configured upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDeleteCheck {
+    pub identity: BranchRefIdentity,
+    /// Current branch name at `HEAD` when checked, or `"HEAD"` if detached.
+    pub target: String,
+    /// How the branch compares to `HEAD`.
+    pub merge_state: BranchMergeState,
+    /// True when the branch tracks an upstream missing some of its commits.
+    pub unpushed_to_upstream: bool,
+}
+
+/// Title, body, confirm button label and `-D` flag for the delete-branch
+/// confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDeletePrompt {
+    pub title: String,
+    pub description: String,
+    pub ok: String,
+    pub force: bool,
+}
+
+impl BranchDeleteCheck {
+    /// Whether `git branch -D` is needed so deletion does not get blocked by
+    /// unmerged commits, an unborn `HEAD`, or an unpushed upstream.
+    pub fn force(&self) -> bool {
+        !matches!(self.merge_state, BranchMergeState::Commits(0)) || self.unpushed_to_upstream
+    }
+
+    /// Whether the confirmation presented the branch as already merged into
+    /// `HEAD` (so deletion must re-verify `HEAD..tip == 0` even when `-D` is
+    /// needed for an unpushed upstream).
+    pub fn requires_merged_head(&self) -> bool {
+        matches!(self.merge_state, BranchMergeState::Commits(0))
+    }
+
+    /// Build the localized confirmation dialog copy and force flag for deleting
+    /// `branch` against the checked `HEAD` target (`self.target`).
+    pub fn prompt(
+        &self,
+        branch: &str,
+        text: &dyn Fn(&'static str) -> String,
+    ) -> BranchDeletePrompt {
+        let target = self.target.as_str();
+        let force = self.force();
+        let (title, description, ok) = match self.merge_state {
+            BranchMergeState::Commits(0) => (
+                format!(
+                    "{} \u{201c}{branch}\u{201d}?",
+                    text("history.confirm.delete_branch_title_prefix")
+                ),
+                format!(
+                    "{} {target}. {}",
+                    text("history.confirm.delete_branch_merged_prefix"),
+                    text("history.confirm.delete_branch_remote_note")
+                ),
+                text("history.confirm.delete_branch_ok"),
+            ),
+            BranchMergeState::Commits(n) => (
+                format!(
+                    "{} \u{201c}{branch}\u{201d}?",
+                    text("history.confirm.delete_branch_unmerged_title_prefix")
+                ),
+                format!(
+                    "{} {n} {} {target}. {}",
+                    text("history.confirm.delete_branch_unmerged_prefix"),
+                    text(if n == 1 {
+                        "history.confirm.delete_branch_unmerged_one"
+                    } else {
+                        "history.confirm.delete_branch_unmerged_other"
+                    }),
+                    text("history.confirm.delete_branch_unmerged_remote_note")
+                ),
+                text("history.confirm.delete_branch_force_ok"),
+            ),
+            BranchMergeState::UnbornHead => (
+                format!(
+                    "{} \u{201c}{branch}\u{201d}?",
+                    text("history.confirm.delete_branch_title_prefix")
+                ),
+                text("history.confirm.delete_branch_why"),
+                text("history.confirm.delete_branch_force_ok"),
+            ),
+        };
+        BranchDeletePrompt {
+            title,
+            description,
+            ok,
+            force,
+        }
+    }
+}
+
 /// A command git stopped in the middle of, waiting on the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InProgress {
@@ -250,5 +366,130 @@ mod tests {
         assert_eq!(files[3].status, 'D');
         // Truncated output stops instead of inventing a file.
         assert!(parse_commit_files("M\0", "").is_empty());
+    }
+
+    #[test]
+    fn branch_delete_check_force_rules() {
+        let id = BranchRefIdentity {
+            tip: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            symref: None,
+        };
+        let merged = BranchDeleteCheck {
+            identity: id.clone(),
+            target: "main".into(),
+            merge_state: BranchMergeState::Commits(0),
+            unpushed_to_upstream: false,
+        };
+        assert!(!merged.force());
+        assert!(merged.requires_merged_head());
+
+        let tracked_unpushed = BranchDeleteCheck {
+            identity: id.clone(),
+            target: "main".into(),
+            merge_state: BranchMergeState::Commits(0),
+            unpushed_to_upstream: true,
+        };
+        assert!(tracked_unpushed.force());
+        assert!(tracked_unpushed.requires_merged_head());
+
+        let unmerged = BranchDeleteCheck {
+            identity: id.clone(),
+            target: "main".into(),
+            merge_state: BranchMergeState::Commits(2),
+            unpushed_to_upstream: false,
+        };
+        assert!(unmerged.force());
+        assert!(!unmerged.requires_merged_head());
+
+        let unborn = BranchDeleteCheck {
+            identity: id,
+            target: "main".into(),
+            merge_state: BranchMergeState::UnbornHead,
+            unpushed_to_upstream: false,
+        };
+        assert!(unborn.force());
+        assert!(!unborn.requires_merged_head());
+    }
+
+    #[test]
+    fn branch_delete_prompt_uses_real_catalogs_across_all_cases() {
+        let catalog = crate::locale::Catalog::builtin();
+        let id = BranchRefIdentity {
+            tip: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            symref: None,
+        };
+        let cases = [
+            (
+                BranchDeleteCheck {
+                    identity: id.clone(),
+                    target: "main".into(),
+                    merge_state: BranchMergeState::Commits(0),
+                    unpushed_to_upstream: false,
+                },
+                false,
+                "Delete",
+                "Eliminar",
+            ),
+            (
+                BranchDeleteCheck {
+                    identity: id.clone(),
+                    target: "main".into(),
+                    merge_state: BranchMergeState::Commits(0),
+                    unpushed_to_upstream: true,
+                },
+                true,
+                "Delete",
+                "Eliminar",
+            ),
+            (
+                BranchDeleteCheck {
+                    identity: id.clone(),
+                    target: "main".into(),
+                    merge_state: BranchMergeState::Commits(1),
+                    unpushed_to_upstream: false,
+                },
+                true,
+                "Force delete",
+                "Forzar eliminación",
+            ),
+            (
+                BranchDeleteCheck {
+                    identity: id.clone(),
+                    target: "main".into(),
+                    merge_state: BranchMergeState::Commits(3),
+                    unpushed_to_upstream: false,
+                },
+                true,
+                "Force delete",
+                "Forzar eliminación",
+            ),
+            (
+                BranchDeleteCheck {
+                    identity: id,
+                    target: "main".into(),
+                    merge_state: BranchMergeState::UnbornHead,
+                    unpushed_to_upstream: false,
+                },
+                true,
+                "Force delete",
+                "Forzar eliminación",
+            ),
+        ];
+
+        for (check, expected_force, en_ok, es_ok) in cases {
+            let en = check.prompt("feat/x", &|k| catalog.text("en", k).to_string());
+            assert_eq!(en.force, expected_force);
+            assert_eq!(en.ok, en_ok);
+            assert!(en.title.contains("feat/x"));
+            assert!(!en.title.contains("history.confirm."));
+            assert!(!en.description.contains("history.confirm."));
+
+            let es = check.prompt("feat/x", &|k| catalog.text("es", k).to_string());
+            assert_eq!(es.force, expected_force);
+            assert_eq!(es.ok, es_ok);
+            assert!(es.title.contains("feat/x"));
+            assert!(!es.title.contains("history.confirm."));
+            assert!(!es.description.contains("history.confirm."));
+        }
     }
 }

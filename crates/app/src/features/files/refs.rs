@@ -373,6 +373,9 @@ impl RefsView {
         job: impl FnOnce(&Folder) -> Result<Option<Folder>, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
@@ -416,6 +419,9 @@ impl RefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         if new {
             self.filter
                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -567,6 +573,157 @@ impl RefsView {
                             true
                         })
                 });
+            });
+        })
+        .detach();
+    }
+
+    fn is_showing(&self, toplevel: &Folder) -> bool {
+        self.worktree.as_ref().is_none_or(|shown| shown == toplevel)
+            && self
+                .snapshot()
+                .is_some_and(|repo| repo.toplevel == *toplevel)
+    }
+
+    fn confirm_delete_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
+            return;
+        };
+        let checked_toplevel = toplevel.clone();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let check_branch = branch.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { git::ops::branch_delete_check(&toplevel, &check_branch) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                if !this.is_showing(&checked_toplevel) {
+                    cx.notify();
+                    return;
+                }
+                let check = match check {
+                    Ok(check) => check,
+                    Err(error) => {
+                        this.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
+                cx.notify();
+                let prompt = check.prompt(&branch, &|key| language::text(cx, key));
+                let require_merged_head = check.requires_merged_head();
+                let expected = check.identity;
+                let this = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (this, branch, expected, checked_toplevel) = (
+                        this.clone(),
+                        branch.clone(),
+                        expected.clone(),
+                        checked_toplevel.clone(),
+                    );
+                    alert
+                        .title(prompt.title.clone())
+                        .description(prompt.description.clone())
+                        .ok_text(prompt.ok.clone())
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| {
+                            let (branch, expected, checked_toplevel) =
+                                (branch.clone(), expected.clone(), checked_toplevel.clone());
+                            let _ = this.update(cx, |this, cx| {
+                                this.delete_branch_in(
+                                    checked_toplevel,
+                                    branch,
+                                    expected,
+                                    prompt.force,
+                                    require_merged_head,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_branch_in(
+        &mut self,
+        toplevel: Folder,
+        branch: String,
+        expected: gentle_core::git::ops::BranchRefIdentity,
+        force: bool,
+        require_merged_head: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.is_showing(&toplevel) {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let ran = toplevel.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let delete_branch = branch.clone();
+            let (result, repo) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = git::ops::delete_branch(
+                        &toplevel,
+                        &delete_branch,
+                        &expected,
+                        force,
+                        require_merged_head,
+                    );
+                    let repo = git::refs_snapshot(&toplevel).map(|refs| Repo { toplevel, refs });
+                    (result, repo)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                let still_here = this.is_showing(&ran);
+                match result {
+                    Ok(()) => {
+                        if still_here {
+                            this.apply(repo, cx);
+                        }
+                        cx.emit(super::GitRan(ran));
+                    }
+                    Err(git::ops::DeleteBranchError::Changed) => {
+                        if still_here {
+                            this.apply(repo, cx);
+                        }
+                        cx.emit(super::GitRan(ran));
+                        if still_here {
+                            this.confirm_delete_branch(branch, window, cx);
+                            return;
+                        }
+                    }
+                    Err(git::ops::DeleteBranchError::Failed(error)) => {
+                        if still_here {
+                            this.error = Some(error);
+                            this.apply(repo, cx);
+                        }
+                        cx.emit(super::GitRan(ran));
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1015,6 +1172,7 @@ impl RefsView {
         );
         let new_worktree = language::text(cx, "files.refs.new_worktree");
         let from_head = language::text(cx, "files.refs.from_head");
+        let busy = self.busy;
         h_flex()
             .id("refs-new-worktree")
             .role(Role::Button)
@@ -1025,7 +1183,7 @@ impl RefsView {
             .pr_1p5()
             .gap_2()
             .rounded_md()
-            .hover(|s| s.bg(ui::surface_hover()))
+            .when(busy, |d| d.opacity(0.45))
             .text_size(rems(13. / 16.))
             .text_color(ui::fg())
             .child(Icon::new(IconName::Plus).xsmall().text_color(ui::accent()))
@@ -1046,10 +1204,13 @@ impl RefsView {
                     .child(from_head),
             )
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.new_worktree(branch.clone(), true, window, cx)
-            }))
+            .when(!busy, |d| {
+                d.hover(|s| s.bg(ui::surface_hover()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.new_worktree(branch.clone(), true, window, cx)
+                    }))
+            })
             .test_support()
             .into_any_element()
     }
@@ -1126,6 +1287,7 @@ impl RefsView {
         let name = branch.name.clone();
         let menu_name = branch.name.clone();
         let current = branch.current;
+        let busy = self.busy;
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
@@ -1160,17 +1322,32 @@ impl RefsView {
                     let _ = weak.update(cx, |this, cx| this.new_worktree(name, false, window, cx));
                 }
             };
+            let delete = {
+                let (weak, name) = (weak.clone(), menu_name.clone());
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let name = name.clone();
+                    let _ =
+                        weak.update(cx, |this, cx| this.confirm_delete_branch(name, window, cx));
+                }
+            };
             menu.item(
                 PopupMenuItem::new(language::text(cx, "files.refs.check_out"))
                     .icon(Icon::new(IconName::GitBranch))
-                    .disabled(current)
+                    .disabled(current || busy)
                     .on_click(checkout),
             )
             .item(
                 PopupMenuItem::new(language::text(cx, "files.refs.new_worktree"))
                     .icon(Icon::new(IconName::FolderPlus))
-                    .disabled(current)
+                    .disabled(current || busy)
                     .on_click(worktree),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(language::text(cx, "files.refs.delete_branch"))
+                    .icon(Icon::new(IconName::Trash))
+                    .disabled(current || busy)
+                    .on_click(delete),
             )
         })
         .into_any_element()
@@ -1236,6 +1413,12 @@ impl RefsView {
             .item(
                 PopupMenuItem::new(language::text(cx, "files.refs.new_worktree"))
                     .icon(Icon::new(IconName::FolderPlus))
+                    .disabled(true),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(language::text(cx, "files.refs.delete_branch"))
+                    .icon(Icon::new(IconName::Trash))
                     .disabled(true),
             )
         })

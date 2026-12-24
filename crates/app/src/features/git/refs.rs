@@ -153,6 +153,24 @@ fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
     )
 }
 
+/// Local branch names currently checked out in linked worktrees other than
+/// `toplevel`.
+pub(super) fn other_worktree_branches(toplevel: &Folder) -> Vec<String> {
+    // Resolve through git so symlinked (`/var` -> `/private/var` on macOS) and
+    // 8.3 short paths (Windows) match the paths `git worktree list` prints.
+    let here = git(toplevel, &["rev-parse", "--show-toplevel"])
+        .map(|raw| printed_path(toplevel, raw.trim()))
+        .unwrap_or_else(|| toplevel.clone());
+    worktrees(toplevel)
+        .map(|all| {
+            other_worktrees(all, &here, &common_dir(toplevel))
+                .into_iter()
+                .filter_map(|tree| tree.branch)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The worktree of `toplevel`'s repository a tab working in `cwd` is in,
 /// when it is another one than `toplevel`'s own; `None` in `toplevel`'s
 /// worktree or outside the repository. Folders compare as given, else once
