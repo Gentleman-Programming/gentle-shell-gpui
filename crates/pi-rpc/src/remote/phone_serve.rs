@@ -1,7 +1,8 @@
 //! Bounded, read-only query of the local Tailscale Serve configuration, and
-//! the rule the server's `api/previews` and `phone-url` read the preview
-//! gateway's route by ([`gateway_route`]), with the HTTPS port to publish it
-//! on ([`gateway_https_port`]).
+//! the one rule the desktop app's previews row and the server's
+//! `api/previews` and `phone-url` read the preview gateway's route by
+//! ([`gateway_route`]), with the HTTPS port to publish it on
+//! ([`gateway_https_port`]).
 
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -16,17 +17,17 @@ const NODE_ARGS: [&str; 3] = ["status", "--json", "--peers=false"];
 const LIMIT: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError<E> {
     Unavailable,
     Changed,
     Verification(E),
 }
 
-pub fn probe_diagnosed_with<E: PartialEq>(
+pub fn probe_diagnosed_with<T: PartialEq, E: PartialEq>(
     mut run: impl FnMut(&[&str]) -> Option<String>,
-    mut verify: impl FnMut(&str, &str) -> Result<String, E>,
-) -> Result<String, ProbeError<E>> {
+    mut verify: impl FnMut(&str, &str) -> Result<T, E>,
+) -> Result<T, ProbeError<E>> {
     let before = run(&NODE_ARGS).ok_or(ProbeError::Unavailable)?;
     let status = run(&ARGS).ok_or(ProbeError::Unavailable)?;
     let after = run(&NODE_ARGS).ok_or(ProbeError::Unavailable)?;
@@ -44,9 +45,9 @@ pub fn probe_diagnosed_with<E: PartialEq>(
     first.map_err(ProbeError::Verification)
 }
 
-pub fn probe_diagnosed<E: PartialEq>(
-    verify: impl FnMut(&str, &str) -> Result<String, E>,
-) -> Result<String, ProbeError<E>> {
+pub fn probe_diagnosed<T: PartialEq, E: PartialEq>(
+    verify: impl FnMut(&str, &str) -> Result<T, E>,
+) -> Result<T, ProbeError<E>> {
     let program = std::env::var_os("GENTLE_SHELL_TAILSCALE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -103,19 +104,20 @@ pub fn probe_with(
 
 /// The HTTPS port suggested to publish the preview gateway on, beside phone
 /// access's route, unless something else is served there
-/// ([`gateway_https_port`]).
-pub const GATEWAY_HTTPS_PORT: u16 = 8444;
+/// ([`gateway_https_port`]): the desktop app's Remote access settings and
+/// the server's `api/previews` and `phone-url` suggest the same.
+const GATEWAY_HTTPS_PORT: u16 = 8444;
 
 /// The HTTPS port phone access is published on: its command names none
 /// (`tailscale serve --bg http://…`), so it replaces what this one serves.
 const PHONE_HTTPS_PORT: u16 = 443;
 
 /// The HTTPS port to publish the preview gateway on while the `tailscale
-/// serve` configuration `status` has no route to it: [`GATEWAY_HTTPS_PORT`],
+/// serve` configuration `status` has no route to it: 8444,
 /// or the next one up nothing uses there, on any name and in any way (a
 /// `TCP`, `Web` or `AllowFunnel` entry, a foreground one's too), since
 /// `tailscale serve --https=<port>` replaces the route a port has. With
-/// every one taken, [`GATEWAY_HTTPS_PORT`].
+/// every one taken, 8444.
 pub fn gateway_https_port(status: &Value) -> u16 {
     let sessions = status["Foreground"].as_object();
     let used: HashSet<u16> = sessions

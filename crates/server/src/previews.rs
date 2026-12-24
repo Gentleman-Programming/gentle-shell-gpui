@@ -65,7 +65,8 @@
 //!   `title` is null until it is known. Listing fails: `error` says why,
 //!   with no servers.
 //! - The gateway's URL: where `tailscale serve status --json` publishes the
-//!   gateway on this machine's current MagicDNS name
+//!   gateway on this machine's current MagicDNS name, by the rule the
+//!   desktop's previews check reads it by too
 //!   ([`pi_rpc::remote::phone_serve::gateway_route`]: the lowest HTTPS port
 //!   but 443, phone access's, whose `/` proxies to it, that route the
 //!   gateway's alone, HTTPS, not through Funnel, no foreground overlay);
@@ -416,10 +417,10 @@ pub(crate) fn gateway_part_now(gateway: u16) -> GatewayPart {
 }
 
 /// Where `tailscale serve` publishes the gateway on `gateway` now, on this
-/// machine's current MagicDNS name (`tailscale status`)
-/// ([`gateway_route`]); without that name nowhere, to publish on a port
-/// nothing uses. Why, when Tailscale doesn't say: whatever it publishes, and
-/// on which ports, isn't known.
+/// machine's current MagicDNS name (`tailscale status`), read by the rule
+/// the desktop's previews row shares ([`gateway_route`]); without that name
+/// nowhere, to publish on a port nothing uses. Why, when Tailscale doesn't
+/// say: whatever it publishes, and on which ports, isn't known.
 fn published_gateway(gateway: u16) -> Result<GatewayRoute> {
     let tailscale = crate::tailnet::Tailscale::find()
         .map_err(|_| anyhow!("its tailscale CLI was not found"))?;
@@ -2727,9 +2728,12 @@ mod tests {
         assert_eq!(status_of(b""), None);
     }
 
-    /// Status JSONs `tailscale serve status` answers, and the URL each
-    /// publishes the gateway at.
-    fn route_cases() -> Vec<(Value, Option<&'static str>)> {
+    /// The status JSONs the desktop's previews check is pinned on too
+    /// (`settings/remote.rs`,
+    /// `the_desktop_check_reads_the_gateway_route_as_the_server_does`), with
+    /// the URL both say: the two read the route by one rule
+    /// (`pi_rpc::remote::phone_serve::gateway_route`).
+    fn shared_route_cases() -> Vec<(Value, Option<&'static str>)> {
         let both = json!({
             "TCP": {"443": {"HTTPS": true}, "8444": {"HTTPS": true}},
             "Web": {
@@ -2763,7 +2767,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_part_follows_what_tailscale_serve_publishes() {
+    fn the_server_reads_the_gateway_route_as_the_desktop_does() {
         // Published: on its port; else (on phone access's alone too) on the
         // usual one, or the next when something else is there; none where the
         // route isn't safe, but why.
@@ -2781,7 +2785,7 @@ mod tests {
             None,
             command(8445),
         ];
-        for (index, (status, url)) in route_cases().into_iter().enumerate() {
+        for (index, (status, url)) in shared_route_cases().into_iter().enumerate() {
             let route = gateway_route(&status, 47473, "studio.example.ts.net");
             let part = GatewayPart::new(47473, &route);
             assert_eq!(part.url.as_deref(), url, "{status}");
