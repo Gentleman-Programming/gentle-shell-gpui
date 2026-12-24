@@ -134,6 +134,22 @@ pub(super) struct Backend {
     pub(super) launching_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
+    /// Engram was probed since this start (`engram_probed`), and was
+    /// unreachable then (`engram_down_at_start`): the watcher reloads once
+    /// it answers, so a backend started while Engram was down picks its
+    /// tools up without a manual `/reload` (issue #1245). Reset by every start.
+    pub(super) engram_probed: bool,
+    pub(super) engram_down_at_start: bool,
+    /// Automatic Engram recovery asked for a restart but a running turn,
+    /// an open dialog or a running job delayed it: it stays pending (the
+    /// watcher keeps watching) and its safety conditions are rechecked
+    /// when the deferred restart executes, unlike the manual
+    /// `restart_pending`. Reset by every start.
+    pub(super) engram_restart_pending: bool,
+    /// This start asked the server to open/restart the backend (vs.
+    /// following one already running): only then may the Engram watcher
+    /// reload it unbidden. A follower tab never restarts a shared Pi.
+    pub(super) engram_owned: bool,
     /// How far its last start got, for the diagnostics.
     pub(super) startup: crate::features::diagnostics::StartupClock,
     /// The resumed conversation, read from its session file while the
@@ -183,6 +199,10 @@ impl Backend {
             pending_session: None,
             launching_session: None,
             restart_pending: false,
+            engram_probed: false,
+            engram_down_at_start: false,
+            engram_restart_pending: false,
+            engram_owned: false,
             startup: Default::default(),
             preload: Preload::Off,
         }

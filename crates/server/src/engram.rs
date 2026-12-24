@@ -16,6 +16,35 @@ use pi_rpc::remote::relay::{self as wire, EngramAnswer, EngramRead};
 /// client's wait for an answer is made for.
 const ANSWER_LIMIT: usize = wire::EXEC_OUTPUT_LIMIT;
 
+/// The endpoint this machine's agents resolve Engram at, from the
+/// environment they inherit: reported per session (`engramUrl`) so a
+/// watching desktop probes the agent's true endpoint. Never with URL
+/// credentials: any `user:pass@` userinfo in `ENGRAM_URL`, and any query
+/// or fragment after its path, stays on this server (its own reads use
+/// [`base_url`] unchanged) and only scheme, host, port and path are
+/// reported — the host additionally sends the endpoint only to clients
+/// that may run programs here (see `State::sessions`). A query is no
+/// loss: a probe base never carries one (the read's path is appended
+/// to it), and a fragment is never sent.
+pub(crate) fn endpoint() -> String {
+    without_credentials(&base_url())
+}
+
+/// `url` with every credential-bearing component removed: any userinfo
+/// (`user:pass@`) in its authority, and any query or fragment after the
+/// path. The scheme, host, port and path are kept. The authority ends
+/// at the first `/`, `?` or `#`, so an `@` in the path is not userinfo.
+fn without_credentials(url: &str) -> String {
+    let bare = |url: &str| url.split(['?', '#']).next().unwrap_or("").to_string();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return bare(url);
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}{}", bare(tail))
+}
+
 /// Where this machine's Engram listens, from the server's environment.
 fn base_url() -> String {
     if let Ok(url) = std::env::var("ENGRAM_URL")
@@ -104,5 +133,121 @@ fn why(error: &ureq::Error, secure: bool) -> String {
             "could not make a secure (TLS) connection to Engram on this machine".into()
         }
         _ => "could not reach Engram on this machine".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Set in the copy of the test binary a test runs apart in, the only
+    /// one that sets `ENGRAM_URL` (the environment is shared per process).
+    const CHILD: &str = "GSS_TEST_ENGRAM_CHILD";
+
+    /// The per-session reported endpoint broadcast in the session list
+    /// carries no URL credentials: `ENGRAM_URL`'s userinfo stays on this
+    /// server (its own reads still use it via `base_url`), while every
+    /// client — owner or not — receives only scheme, host, port and path.
+    #[test]
+    fn reported_endpoint_carries_no_url_credentials() {
+        const TEST: &str = "engram::tests::reported_endpoint_carries_no_url_credentials";
+        if std::env::var_os(CHILD).is_some() {
+            let reported = super::endpoint();
+            assert_eq!(reported, "http://127.0.0.1:7437/base");
+            assert!(!reported.contains('@'), "credentials must not be reported");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(
+                "ENGRAM_URL",
+                "http://user:secret@127.0.0.1:7437/base?token=secret#frag",
+            )
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Credentials come out of every component that can hold them:
+    /// userinfo from the authority and the query and fragment after the
+    /// path; host, port and path survive; an `@` past the authority is
+    /// path text, not credentials; no authority, no change.
+    #[test]
+    fn without_credentials_strips_userinfo_query_and_fragment() {
+        use super::without_credentials;
+        for (url, expected) in [
+            (
+                "http://user:secret@127.0.0.1:7437/base",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://user@127.0.0.1:7437", "http://127.0.0.1:7437"),
+            (
+                "https://user:secret@[::1]:7437/x?q=1",
+                "https://[::1]:7437/x",
+            ),
+            (
+                "http://127.0.0.1:7437/base?token=secret",
+                "http://127.0.0.1:7437/base",
+            ),
+            (
+                "http://127.0.0.1:7437/base#frag",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://127.0.0.1:7437", "http://127.0.0.1:7437"),
+            (
+                "http://127.0.0.1:7437/@weird",
+                "http://127.0.0.1:7437/@weird",
+            ),
+            ("not a url", "not a url"),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(url), expected, "{url}");
+        }
+    }
+
+    /// Adversarial URL shapes (verifier probe): percent-encoded and
+    /// bare `@` in userinfo, a second `@` in the password, empty
+    /// query/fragment markers, bracketed IPv6 hosts, an uppercase
+    /// scheme/host, and empty authority/host — credentials and query/
+    /// fragment are stripped, the rest is preserved verbatim.
+    #[test]
+    fn without_credentials_adversarial_url_shapes() {
+        use super::without_credentials;
+        for (url, expected) in [
+            (
+                "http://user%40domain:pass%3Aword@127.0.0.1:7437/base",
+                "http://127.0.0.1:7437/base",
+            ),
+            (
+                "http://user:p@ss@127.0.0.1:7437/base",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://127.0.0.1:7437/base?", "http://127.0.0.1:7437/base"),
+            (
+                "http://127.0.0.1:7437/base?#frag",
+                "http://127.0.0.1:7437/base",
+            ),
+            ("http://127.0.0.1:7437#frag", "http://127.0.0.1:7437"),
+            (
+                "http://user:secret@127.0.0.1:8080/api",
+                "http://127.0.0.1:8080/api",
+            ),
+            ("https://user:secret@[::1]:7437/x", "https://[::1]:7437/x"),
+            ("http://[::1]:7437/x?q=1", "http://[::1]:7437/x"),
+            ("https://[2001:db8::1]/x#f", "https://[2001:db8::1]/x"),
+            ("HTTP://USER:PASS@Host:7437/P?Q=1#F", "HTTP://Host:7437/P"),
+            ("http://", "http://"),
+            ("http://@", "http://"),
+            ("http://user:pass@", "http://"),
+            ("http://user:pass@[::1", "http://[::1"),
+            ("http://?q=1", "http://"),
+            ("#", ""),
+        ] {
+            assert_eq!(without_credentials(url), expected, "{url}");
+        }
     }
 }

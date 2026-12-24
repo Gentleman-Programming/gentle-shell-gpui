@@ -8,7 +8,7 @@
 //! decoding live in `gentle_core::engram`. Opened from a session's Engram
 //! status it starts on that project and memory ([`MemoryTarget`]).
 
-mod client;
+pub(crate) mod client;
 mod view;
 
 use gentle_core::engram::{MemoryTarget, Observation, ProjectSummary, RECENT_PAGE};

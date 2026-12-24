@@ -68,6 +68,14 @@ impl SessionView {
                 self.restart_backend(window, cx);
                 break;
             }
+            // A deferred automatic Engram recovery executes here only
+            // after rechecking its safety conditions (still due, idle, no
+            // running job in either source); while blocked it stays
+            // pending and the watcher rechecks it on its next probe.
+            if self.engram_pending_may_restart() {
+                self.restart_backend(window, cx);
+                break;
+            }
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
@@ -85,6 +93,12 @@ impl SessionView {
             }
             Incoming::Exited(code) => {
                 self.backend.status = BackendStatus::Exited(code);
+                // A pending automatic Engram recovery must not outlive
+                // the backend it was for: the batch-end settle check
+                // would otherwise restart a stopped backend unbidden.
+                // It waits for a user Restart; a live backend's watcher
+                // re-arms recovery on its next reachable probe.
+                self.backend.engram_restart_pending = false;
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
