@@ -585,8 +585,26 @@ mod tests {
         let server = std::thread::spawn(move || {
             // Free the queue late, then answer after the shared budget is gone.
             std::thread::sleep(Duration::from_millis(300));
-            drop(listener.accept().unwrap().0);
-            let (mut client, _) = listener.accept().unwrap();
+            // Bounded waits: a probe that never reconnects fails the test
+            // instead of leaving this thread blocked when it is joined.
+            listener.set_nonblocking(true).unwrap();
+            let until = std::time::Instant::now() + PROBE_DEADLINE;
+            let accept = || loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::yield_now()
+                    }
+                    Err(err) => panic!("expected a probe connection: {err}"),
+                }
+            };
+            drop(accept());
+            let mut client = accept();
+            client.set_nonblocking(false).unwrap();
+            client.set_read_timeout(Some(PROBE_DEADLINE)).unwrap();
             BufReader::new(&client).lines().next().unwrap().unwrap();
             std::thread::sleep(Duration::from_millis(250));
             let _ = writeln!(client, "{}", plain::hello());
