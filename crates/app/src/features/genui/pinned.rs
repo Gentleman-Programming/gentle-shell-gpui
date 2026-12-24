@@ -124,7 +124,7 @@ fn dragged_to(before: Option<f32>, asked: Pixels, session: Pixels, rem: Pixels) 
     if room < MIN || (asked >= room && before.is_some_and(|before| before > room)) {
         return before;
     }
-    Some(asked.clamp(MIN, room).round())
+    Some(asked.clamp(MIN, room.min(SAVED_MAX)).round())
 }
 
 /// Dragged by the left edge of this session's panel.
@@ -350,6 +350,9 @@ mod tests {
             // pulling away from it chooses again.
             assert_eq!(drag(Some(900.), 700., 1000.), Some(900.));
             assert_eq!(drag(Some(900.), 500., 1000.), Some(500.));
+            // No wider than what a new start takes from the file.
+            let widest = drag(None, 20_000., 30_000.).unwrap();
+            assert_eq!(saved(&json!(widest as u32)), Some(widest));
             // No room to choose in: nothing changes.
             assert_eq!(drag(None, 400., 600.), None);
             assert_eq!(drag(Some(900.), 400., 600.), Some(900.));

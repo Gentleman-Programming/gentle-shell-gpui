@@ -253,7 +253,7 @@ pub struct GenUi {
     /// Pinned to the side panel, in pin order; the one shown there.
     pins: Vec<String>,
     pinned_shown: Option<String>,
-    /// The session's measured width, the side panel's included.
+    /// The measured width the conversation and the side panel share.
     session_width: Rc<Cell<Pixels>>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
@@ -557,13 +557,15 @@ impl GenUi {
     }
 
     /// Measures the session's row, whose width the side panel shares with
-    /// the conversation; a panel drawn for another width is drawn again.
-    pub fn measure_session(&self, owner: EntityId, cx: &App) -> impl IntoElement {
+    /// the conversation once the task list's column has its `column`; a panel
+    /// drawn for another width is drawn again.
+    pub fn measure_session(&self, owner: EntityId, column: Pixels, cx: &App) -> impl IntoElement {
         let width = self.session_width.clone();
         let follow = !self.pins.is_empty() && pinned::chosen(cx).is_some();
         canvas(
             move |bounds, window, _| {
-                if width.replace(bounds.size.width) != bounds.size.width && follow {
+                let shared = (bounds.size.width - column).max(px(0.));
+                if width.replace(shared) != shared && follow {
                     window.on_next_frame(move |_, cx| cx.notify(owner));
                 }
             },

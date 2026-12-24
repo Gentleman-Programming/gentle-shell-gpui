@@ -23,7 +23,7 @@ use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
-use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
+use gentle_core::todo_view::{PANEL_W, RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, LiveTitle, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
@@ -3174,6 +3174,14 @@ impl Render for SessionView {
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil(cx)));
 
+        let todo_column = (!todo_floats)
+            .then(|| self.render_todo_panel(rem_size, false, cx))
+            .flatten();
+        let column = match todo_column {
+            Some(_) => rem_size * (PANEL_W / 16.),
+            None => px(0.),
+        };
+
         // A node, so a dialog's highlighted option, under the focused
         // session, can claim it (`aria_active_descendant`).
         h_flex()
@@ -3194,10 +3202,8 @@ impl Render for SessionView {
             .relative()
             .size_full()
             .child(main)
-            .when(!todo_floats, |d| {
-                d.children(self.render_todo_panel(rem_size, false, cx))
-            })
-            .child(self.genui.measure_session(view, cx))
+            .children(todo_column)
+            .child(self.genui.measure_session(view, column, cx))
             .children(self.genui.render_pinned(view, rem_size, cx))
             .children(self.render_link_menu())
     }

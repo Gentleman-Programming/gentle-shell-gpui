@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use gentle_core::chat_width::ChatWidth;
+use gentle_core::todo_view::{PANEL_W, TodoStyle};
 use gentle_core::transcript::{Block, Item, ToolStatus};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::h_flex;
@@ -319,5 +321,52 @@ fn dragging_the_divider_selects_no_text(cx: &mut TestAppContext) {
     release(cx, at);
     let selected = cx.update(TextSelection::selected_text);
     assert_eq!(selected.trim(), "");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The task list's column goes when the panel leaves it no room, a frame
+/// later: until then the panel leaves the conversation its own.
+#[gpui::test]
+fn beside_the_task_column_the_conversation_keeps_its_room_from_the_first_frame(
+    cx: &mut TestAppContext,
+) {
+    let dir = data_dir("tasks", Some(r#"{"genuiPinnedWidth": 900}"#));
+    let (root, cx) = start(cx, &dir, 1400.);
+    let view = root.read_with(cx, |root, _| root.session.clone());
+    cx.update(|_, cx| {
+        super::super::todo_style::set_test_style(TodoStyle::Panel, cx);
+        super::super::chat_width::set_test_width(ChatWidth::Full, cx);
+    });
+    view.update(cx, |view, cx| {
+        view.genui.pin("plan", false, None, cx);
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "A task".into(),
+                status: "pending".into(),
+                note: None,
+            }],
+            cx,
+        );
+        cx.notify();
+    });
+    let conversation = |cx: &mut VisualTestContext| {
+        cx.debug_bounds(super::super::view::DROP_TARGET)
+            .expect("the conversation")
+            .size
+            .width
+    };
+    settle(cx);
+    assert_eq!(conversation(cx), px(1400. - PANEL_W), "the column shows");
+
+    view.update(cx, |view, cx| {
+        view.genui.pin("plan", true, None, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let first = conversation(cx);
+    assert!(first >= px(320.), "squeezed to {first:?} for a frame");
+    settle(cx);
+    assert!(conversation(cx) >= px(320.));
+    assert_eq!(panel(cx), 900., "the column gone, the chosen width fits");
     let _ = std::fs::remove_dir_all(dir);
 }
