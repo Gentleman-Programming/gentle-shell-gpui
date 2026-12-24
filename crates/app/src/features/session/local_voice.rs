@@ -116,6 +116,13 @@ impl SessionView {
             .is_some_and(|local| !local.desktop.voice().available())
     }
 
+    /// Whether a press is waiting for this computer's dictation to answer.
+    pub(super) fn voice_press_waits(&self) -> bool {
+        self.local_voice
+            .as_ref()
+            .is_some_and(|local| local.toggle_owed)
+    }
+
     /// The press on a remote tab before this computer's dictation is up:
     /// start the helper once, and run the press when its status arrives.
     pub(super) fn local_voice_press(&mut self, cx: &mut Context<Self>) {

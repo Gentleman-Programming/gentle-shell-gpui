@@ -955,3 +955,33 @@ fn a_remote_tab_ignores_the_lost_helpers_late_timers(cx: &mut TestAppContext) {
     assert_eq!(start.len(), 1);
     assert_eq!(start[0].1, "voice_start");
 }
+
+#[gpui::test]
+fn a_remote_tab_shows_the_press_waiting_for_this_computer(cx: &mut TestAppContext) {
+    // Gentle Shell takes seconds to start here: the press shows as starting
+    // until its first status, then the install confirmation takes over.
+    let (view, cx) = remote_voice_tab(cx);
+    assert!(drawn(cx, "voice-button"));
+    assert!(!drawn(cx, "voice-starting"), "nothing was pressed yet");
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    assert!(
+        drawn(cx, "voice-starting"),
+        "the press shows it is starting"
+    );
+    assert!(!drawn(cx, "voice-button"));
+    dictate_here(&view, cx, false);
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-button"));
+    assert!(drawn(cx, "voice-install-confirm"));
+
+    // A start that fails gives the mic back, for another try.
+    let (view, cx) = remote_voice_tab(cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    assert!(drawn(cx, "voice-starting"));
+    view.update(cx, |view, cx| view.local_voice_ready(false, cx));
+    cx.run_until_parked();
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-button"));
+}
