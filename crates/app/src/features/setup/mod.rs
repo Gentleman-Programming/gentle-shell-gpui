@@ -7,6 +7,7 @@
 //! (`node/`, `npm-global/`, `bin/`); `apply_toolchain_path` puts them first
 //! on pi-rpc's search PATH, so sessions find them on every launch.
 
+mod archive;
 pub mod devices;
 mod extras;
 mod fetch;
@@ -113,6 +114,10 @@ pub struct Words {
     error_read: String,
     error_install: String,
     error_unpack: String,
+    /// Appended to a tar that still fails to unpack on Windows.
+    error_unpack_developer_mode: String,
+    /// Logged for a link inside a tar that can't be unpacked as a copy.
+    error_unpack_link_skipped: String,
     /// What the archive itself refuses, in `app_update`'s words: these
     /// downloads are unpacked by its code.
     extraction: Extraction,
@@ -354,6 +359,8 @@ impl Words {
             error_read: text("setup.error.read"),
             error_install: text("setup.error.install"),
             error_unpack: text("setup.error.unpack"),
+            error_unpack_developer_mode: text("setup.error.unpack_developer_mode"),
+            error_unpack_link_skipped: text("setup.error.unpack_link_skipped"),
             extraction: Extraction::of(&text),
             error_start: text("setup.error.start"),
             error_didnt_finish: text("setup.error.didnt_finish"),

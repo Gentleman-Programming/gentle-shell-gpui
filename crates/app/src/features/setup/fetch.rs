@@ -305,16 +305,29 @@ fn verify(name: &str, actual: &str, sums: &str, words: &Words) -> Result<(), Str
     }
 }
 
-fn extract(archive: &Path, dest: &Path, words: &Words) -> Result<(), String> {
+/// Unpack a download. On Windows a tar's symbolic links are written as
+/// copies (creating one needs Developer Mode there); a tar that still fails
+/// says how to turn that on.
+fn extract(archive: &Path, dest: &Path, log: &Log, words: &Words) -> Result<(), String> {
     let name = archive.file_name().unwrap_or_default().to_string_lossy();
-    let result = if name.ends_with(".zip") {
+    let is_tar = !name.ends_with(".zip");
+    let result = if !is_tar {
         extract_zip(archive, dest, &words.extraction)
+    } else if cfg!(windows) {
+        super::archive::extract_tar_copying_links(archive, dest, log, words)
     } else if name.ends_with(".tar.xz") {
         extract_tar_xz(archive, dest, &words.extraction)
     } else {
         extract_tar_gz(archive, dest)
     };
-    result.map_err(|e| format!("{} {name}: {e}", words.error_unpack))
+    result.map_err(|e| {
+        let hint = if cfg!(windows) && is_tar {
+            format!(" {}", words.error_unpack_developer_mode)
+        } else {
+            String::new()
+        };
+        format!("{} {name}: {e}{hint}", words.error_unpack)
+    })
 }
 
 /// A scratch folder inside the toolchain dir (same volume as the target).
@@ -377,7 +390,7 @@ pub fn install_node(log: &Log, words: &Words) -> Result<(), String> {
     verify(&asset, &digest, &sums, words)?;
     log(words.download_verified.clone());
     let unpacked = staging.0.join("unpacked");
-    extract(&archive, &unpacked, words)?;
+    extract(&archive, &unpacked, log, words)?;
     let root = unpacked.join(
         asset
             .strip_suffix(".tar.gz")
@@ -475,7 +488,7 @@ pub fn download_engram(
         None => log(words.download_no_checksums.clone()),
     }
     let unpacked = staging.0.join("unpacked");
-    extract(&archive, &unpacked, words)?;
+    extract(&archive, &unpacked, log, words)?;
     let exe = if os == "windows" {
         "engram.exe"
     } else {
@@ -555,7 +568,7 @@ pub fn install_merman(log: &Log, words: &Words) -> Result<PathBuf, String> {
     verify(name, &digest, &sums, words)?;
     log(words.download_verified.clone());
     let unpacked = staging.0.join("unpacked");
-    extract(&archive, &unpacked, words)?;
+    extract(&archive, &unpacked, log, words)?;
     let exe = merman_exe();
     let found =
         find_file(&unpacked, exe).ok_or_else(|| format!("{name} {} {exe}.", words.has_no))?;
@@ -647,7 +660,7 @@ pub fn install_java_runtime_into(
     }
     log(words.download_verified.clone());
     let unpacked = staging.0.join("unpacked");
-    extract(&archive, &unpacked, words)?;
+    extract(&archive, &unpacked, log, words)?;
     let target = target.to_path_buf();
     install_root(&unpacked, &target, words.java_runtime.as_str(), words)?;
     log(format!("{} {}.", words.java_installed, target.display()));
@@ -690,7 +703,7 @@ pub fn install_maestro_into(target: &Path, log: &Log, words: &Words) -> Result<(
     verify(NAME, &digest, &get_text(&sums, false, words)?, words)?;
     log(words.download_verified.clone());
     let unpacked = staging.0.join("unpacked");
-    extract(&archive, &unpacked, words)?;
+    extract(&archive, &unpacked, log, words)?;
     let target = target.to_path_buf();
     install_root(&unpacked, &target, "Maestro", words)?;
     log(format!(
@@ -775,7 +788,7 @@ pub fn download_uv(
         return Err(format!("{name} {}", words.error_pinned_checksum));
     }
     let unpacked = staging.0.join("unpacked");
-    extract(&archive, &unpacked, words)?;
+    extract(&archive, &unpacked, log, words)?;
     let uv = find_file(&unpacked, "uv").ok_or_else(|| words.uv_no_executable.clone())?;
     fs::copy(&uv, target).map_err(|e| format!("{} uv: {e}", words.error_install))?;
     #[cfg(unix)]
