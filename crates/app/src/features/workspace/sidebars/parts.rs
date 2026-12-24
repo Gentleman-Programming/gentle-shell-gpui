@@ -115,11 +115,14 @@ impl Workspace {
             .pb_1()
             .justify_between()
             .drag_over::<WorkspaceDrag>(move |style, drag, _, cx| {
+                // The drag carries the workspace's id, not its index: the
+                // list can change while the drag runs, so the grouped
+                // check resolves the id against the live list.
                 let grouped = workspace.upgrade().is_some_and(|ws| {
                     ws.read(cx)
                         .spaces
-                        .get(drag.index)
-                        .is_some_and(|space| space.project_group.is_some())
+                        .iter()
+                        .any(|space| space.id == drag.id && space.project_group.is_some())
                 });
                 if grouped {
                     style.bg(ui::petal().opacity(0.18))
@@ -128,7 +131,18 @@ impl Workspace {
                 }
             })
             .on_drop(cx.listener(|this, drag: &WorkspaceDrag, window, cx| {
-                this.drop_workspace_on_section(drag.index, window, cx);
+                // Resolve the dragged workspace by its id against the live
+                // list: the index it began the drag with may belong to
+                // another workspace by the drop, and the drop cancels
+                // rather than ungroup whatever a stale index points at.
+                let Some(from) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == drag.id)
+                else {
+                    return;
+                };
+                this.drop_workspace_on_section(from, window, cx);
             }))
             .child(ui::section_label(language::text(
                 cx,
@@ -391,11 +405,18 @@ impl Workspace {
         let tip = space.tooltip(cx);
         let index = space.index;
         let name = space.name.clone();
+        // The drag carries the workspace's id, not its index: the list can
+        // change while the drag runs, and the index it began with may
+        // belong to another workspace by the drop. The same id names the
+        // row as a drop target, resolved the same way at the drop.
+        let drag_id = self.spaces[index].id;
+        let target_id = drag_id;
         let fold_label = language::text(cx, "workspace.sidebar.toggle_tabs").replace("{}", &name);
         let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
         h_flex()
             .id((id, space.index))
             .relative()
+            .debug_selector(move || format!("{id}-{index}"))
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -541,7 +562,7 @@ impl Workspace {
             )
             .on_drag(
                 WorkspaceDrag {
-                    index,
+                    id: drag_id,
                     name: name.clone(),
                 },
                 |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
@@ -556,7 +577,28 @@ impl Workspace {
             }))
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.drop_workspace_on_row(drag.index, index, window, cx);
+                // Resolve the dragged and the target workspace each by
+                // its id against the live list: workspaces may have
+                // changed while the drag ran — one removed through the
+                // CLI behind it, without a repaint since — and the
+                // indices their rows rendered with may belong to other
+                // workspaces by the drop. The drop cancels rather than
+                // move whatever a stale index points at now.
+                let Some(from) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == drag.id)
+                else {
+                    return;
+                };
+                let Some(to) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == target_id)
+                else {
+                    return;
+                };
+                this.drop_workspace_on_row(from, to, window, cx);
             }))
     }
 }

@@ -40,6 +40,7 @@ fn open(cx: &mut TestAppContext, root: PathBuf) -> (Entity<PaletteView>, &mut Vi
         workspaces: Vec::new(),
         recent: Vec::new(),
         root,
+        create_root: std::env::temp_dir(),
         category: Category::Commands,
         tab_layout: TabLayout::Horizontal,
         browser_card: None,
