@@ -7,25 +7,28 @@
 //! which is how a pull request is tried without setting providers up again
 //! (docs/development.md, Isolated testing).
 //!
+//! The rule itself lives in `gentle_core::data_dir`, which the headless
+//! server shares when it reads the host's theme choice.
+//!
 //! Unit tests have no app folder unless they set it: the user's settings
 //! (an interface size, a font) would change what the tests draw, and what
 //! a test saved would reach the user's app.
 
 use std::path::PathBuf;
 
-const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
-
 /// Whether this build runs as an isolated copy (`GENTLE_SHELL_GPUI_DATA_DIR`).
 pub fn overridden() -> bool {
-    std::env::var_os(OVERRIDE).is_some_and(|dir| !dir.is_empty())
+    gentle_core::data_dir::is_override(std::env::var_os(gentle_core::data_dir::OVERRIDE).as_deref())
 }
 
 /// The app's folder; `None` when the system has no data directory, and in
 /// unit tests that set none.
 pub fn app() -> Option<PathBuf> {
-    match std::env::var_os(OVERRIDE) {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ if cfg!(test) => None,
-        _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
+    if cfg!(test) && !overridden() {
+        return None;
     }
+    gentle_core::data_dir::resolve(
+        std::env::var_os(gentle_core::data_dir::OVERRIDE).as_deref(),
+        dirs::data_dir(),
+    )
 }

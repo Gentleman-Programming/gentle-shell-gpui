@@ -10,11 +10,12 @@
 //! [`of_app`] what this machine tells another host (the relay's `theme`).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use gentle_core::theme::{
-    Source, builtin_themes, catalog, chosen_name, embedded_gentle, example_themes, is_theme_file,
-    parse_pi_theme, pick_default,
+    Source, builtin_themes, by_name, chosen_name, css_roles, embedded_gentle, example_themes,
+    is_theme_file, parse_pi_theme, pick_default, standard_catalog,
 };
 
 use pi_rpc::remote::relay::THEME_NAME_LIMIT;
@@ -23,15 +24,15 @@ use crate::scene::{self, Scene};
 
 type Theme = gentle_core::theme::Theme<Scene>;
 
-/// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves it:
-/// `GENTLE_SHELL_GPUI_DATA_DIR` when set (an isolated copy beside the
-/// installed one), else the system's `<data dir>/gentle-shell-gpui`.
+/// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves
+/// it: the one rule both share, `gentle_core::data_dir::resolve`
+/// (`GENTLE_SHELL_GPUI_DATA_DIR` when set, else the system's
+/// `<data dir>/gentle-shell-gpui`).
 fn app_data_dir() -> Option<PathBuf> {
-    const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
-    match std::env::var_os(OVERRIDE) {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
-    }
+    gentle_core::data_dir::resolve(
+        std::env::var_os(gentle_core::data_dir::OVERRIDE).as_deref(),
+        dirs::data_dir(),
+    )
 }
 
 /// The `theme` choice in the settings file at `path`; every failure
@@ -49,23 +50,44 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut themes: Vec<Theme> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| is_theme_file(path, source))
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            parse_pi_theme(&text, source, Some(&path), scene::parse)
-        })
-        .collect();
-    themes.sort_by_key(|theme| theme.name.to_lowercase());
-    themes
+    by_name(
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_theme_file(path, source))
+            .filter_map(|path| {
+                let text = std::fs::read_to_string(&path).ok()?;
+                parse_pi_theme(&text, source, Some(&path), scene::parse)
+            })
+            .collect(),
+    )
 }
 
-/// The installed `gentle-pi`'s root, resolved once: finding the launcher can
+/// The installed `gentle-pi`'s root, and when it was last resolved: a
+/// success forever, a failure for [`ROOT_RETRY`]. Finding the launcher can
 /// spawn a login shell (as the app's `themes::init` does off the main
-/// thread), so never per request.
-static GENTLE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// thread), so it is never read per request.
+static GENTLE_ROOT: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+
+/// How long a failed root resolve waits before it is tried again, so a
+/// transient failure or a late gentle-pi install heals without a restart
+/// while an absent gentle-pi is not probed per request.
+const ROOT_RETRY: Duration = Duration::from_secs(60);
+
+/// The root at `now`: the cache's when it holds one — a success forever, a
+/// failure within [`ROOT_RETRY`] of when it was tried — else what `read`
+/// says, which restarts the cooldown when it fails again.
+fn gentle_root_at(now: Instant, read: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let mut cache = GENTLE_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, root)) = cache.as_ref()
+        && (root.is_some() || now.saturating_duration_since(*at) < ROOT_RETRY)
+    {
+        return root.clone();
+    }
+    let root = read();
+    *cache = Some((now, root.clone()));
+    root
+}
 
 /// The app's settings file in `app_dir`, when this machine has the app.
 fn app_settings(app_dir: Option<&Path>) -> Option<PathBuf> {
@@ -90,20 +112,13 @@ fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> 
     if let Some(dir) = app_dir {
         user.extend(read_theme_dir(&dir.join("themes"), Source::App));
     }
-    let catalog = catalog(
-        embedded_gentle(),
-        gentle,
-        user.into_iter()
-            .chain(example_themes(scene::parse))
-            .chain(builtin_themes())
-            .collect(),
-    );
+    let catalog = standard_catalog(gentle, user, example_themes(scene::parse));
     catalog[pick_default(&catalog, persisted.as_deref(), pi.as_deref())].clone()
 }
 
 /// The host's active theme for the phone client.
 pub fn active() -> Theme {
-    let root = GENTLE_ROOT.get_or_init(|| {
+    let root = gentle_root_at(Instant::now(), || {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         pi_rpc::resolve_backend(&home)
             .ok()
@@ -181,20 +196,15 @@ fn vars_of(theme: &Theme) -> serde_json::Value {
     let hex = |color: u32| format!("#{color:06x}");
     // No longer than another host takes it (`relay::parse_theme`).
     let name = &theme.name[..theme.name.floor_char_boundary(THEME_NAME_LIMIT)];
+    // The role names come from core, the one place they are spelled.
+    let vars: serde_json::Map<String, serde_json::Value> = css_roles(theme)
+        .into_iter()
+        .map(|(role, color)| (role.to_string(), serde_json::Value::String(hex(color))))
+        .collect();
     let mut vars = serde_json::json!({
         "name": name,
         "light": theme.light,
-        "vars": {
-            "bg": hex(theme.bg),
-            "fg": hex(theme.fg),
-            "muted": hex(theme.muted),
-            "petal": hex(theme.accent),
-            "raised": hex(theme.raised),
-            "warning": hex(theme.warning),
-            "success": hex(theme.success),
-            "info": hex(theme.info),
-            "error": hex(theme.danger),
-        }
+        "vars": vars,
     });
     if let Some(scene) = &theme.background {
         vars["scene"] = scene.data();
@@ -207,6 +217,26 @@ fn vars_of(theme: &Theme) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_root_is_read_again_after_the_cooldown_and_a_success_never() {
+        GENTLE_ROOT.lock().unwrap().take();
+        let t0 = Instant::now();
+        assert_eq!(gentle_root_at(t0, || None), None);
+        assert_eq!(
+            gentle_root_at(t0 + ROOT_RETRY / 2, || Some(PathBuf::from("/late"))),
+            None
+        );
+        assert_eq!(
+            gentle_root_at(t0 + ROOT_RETRY, || Some(PathBuf::from("/late"))),
+            Some(PathBuf::from("/late"))
+        );
+        assert_eq!(
+            gentle_root_at(t0 + 10 * ROOT_RETRY, || None),
+            Some(PathBuf::from("/late"))
+        );
+        GENTLE_ROOT.lock().unwrap().take();
+    }
+
     use super::*;
     use serde_json::json;
 

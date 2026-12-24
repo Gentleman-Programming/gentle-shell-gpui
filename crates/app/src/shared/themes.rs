@@ -23,7 +23,7 @@ use crate::shared::backdrop::{self, Backdrop};
 use crate::shared::ui;
 
 pub use gentle_core::theme::{
-    DEFAULT_THEME, Source, builtin_themes, embedded_gentle, mix, pick_default, same_name,
+    DEFAULT_THEME, Source, embedded_gentle, mix, pick_default, same_name,
 };
 #[cfg(test)]
 pub use gentle_core::theme::{OLED_THEME, xterm256};
@@ -51,14 +51,14 @@ pub fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut themes: Vec<Theme> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| gentle_core::theme::is_theme_file(p, source))
-        .filter_map(|p| parse_pi_theme(&std::fs::read_to_string(&p).ok()?, source, Some(&p)))
-        .collect();
-    themes.sort_by_key(|t| t.name.to_lowercase());
-    themes
+    gentle_core::theme::by_name(
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| gentle_core::theme::is_theme_file(p, source))
+            .filter_map(|p| parse_pi_theme(&std::fs::read_to_string(&p).ok()?, source, Some(&p)))
+            .collect(),
+    )
 }
 
 // ── Catalog and selection ──────────────────────────────────────────────────
@@ -78,14 +78,7 @@ pub fn example_theme_texts() -> &'static [&'static str] {
 /// user's Pi and app themes, then the example app themes and the popular
 /// schemes. Names are unique, first wins.
 pub fn load_catalog(gentle: Vec<Theme>, user: Vec<Theme>) -> Vec<Theme> {
-    gentle_core::theme::catalog(
-        embedded_gentle(),
-        gentle,
-        user.into_iter()
-            .chain(example_themes())
-            .chain(builtin_themes())
-            .collect(),
-    )
+    gentle_core::theme::standard_catalog(gentle, user, example_themes())
 }
 
 /// The app's own themes folder: `<app data dir>/themes/` (`shared::data_dir`).
@@ -1248,7 +1241,7 @@ mod tests {
         // None hides behind (or hides) a popular scheme's name.
         for example in &examples {
             assert!(
-                !builtin_themes::<Backdrop>()
+                !gentle_core::theme::builtin_themes::<Backdrop>()
                     .iter()
                     .any(|t| same_name(&t.name, &example.name))
             );
