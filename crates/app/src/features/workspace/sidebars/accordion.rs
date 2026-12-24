@@ -33,18 +33,21 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
         let mut matches = 0;
-        let mut spaces = self.sidebar_spaces(cx);
+        // One attribution snapshot for every count and listing below.
+        let listing = self.tab_listing(cx);
+        let mut spaces = self.sidebar_spaces_in(cx, &listing);
         for space in &mut spaces {
-            space.tabs = self.accordion_tab_count(space.index, cx);
+            space.tabs = self.accordion_tab_count_in(space.index, cx, &listing);
         }
+        let listed_current = self.shown_listed_in(&listing);
         let sections = self.sidebar_project_sections();
         for section in &sections {
-            let members = self.section_members(section, searching);
+            let members = self.section_members(section, searching, listed_current);
             let rows = members
                 .iter()
                 .filter_map(|&index| {
                     let space = &spaces[index];
-                    let tabs = self.accordion_tabs(index, cx);
+                    let tabs = self.accordion_tabs_in(index, cx, &listing);
                     let named = space.name.to_lowercase().contains(&query);
                     let sessions: Vec<&Detached> = detached
                         .iter()
@@ -75,7 +78,7 @@ impl Workspace {
             let mut rows_container = v_flex().gap_px().when(grouped, |d| d.pl(rems(10. / 16.)));
             for (space, tabs, sessions) in rows {
                 matches += 1;
-                let open = searching || self.sidebar_space_listed(space.index);
+                let open = searching || self.sidebar_space_listed(space.index, listed_current);
                 rows_container =
                     rows_container.child(self.space_row(space, Some(open), "accordion-space", cx));
                 if !open {
@@ -150,14 +153,36 @@ impl Workspace {
     /// How many tabs workspace `index` lists here, counted once: those
     /// following another machine's session and relay terminals list under
     /// Machines instead.
+    #[cfg(test)]
     pub(super) fn accordion_tab_count(&self, index: usize, cx: &App) -> usize {
-        self.spaces[index]
-            .tabs
+        let listing = self.tab_listing(cx);
+        self.accordion_tab_count_in(index, cx, &listing)
+    }
+
+    /// `accordion_tab_count` over a listing already computed for
+    /// this render ([`Self::tab_listing`]).
+    pub(super) fn accordion_tab_count_in(
+        &self,
+        index: usize,
+        cx: &App,
+        listing: &[Vec<usize>],
+    ) -> usize {
+        // Counted as listed ([`Self::tab_listing`]), as drawn.
+        self.spaces
             .iter()
-            .filter(|tab| {
-                self.tab_machine(&tab.state, cx).is_none()
-                    && !self.tab_lists_under_machine(&tab.state, cx)
+            .enumerate()
+            .fold(0, |count, (storage, space)| {
+                count
+                    + space
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(tab_index, tab)| {
+                            self.tab_machine(&tab.state, cx).is_none()
+                                && !self.tab_lists_under_machine(&tab.state, cx)
+                                && listing[storage][*tab_index] == index
+                        })
+                        .count()
             })
-            .count()
     }
 }
