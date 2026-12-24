@@ -5560,7 +5560,10 @@ async function slowComposer(t, isStreaming = false) {
     if (path !== 'api/restart' && type !== 'prompt' && type !== 'steer') return real(path, request);
     return new Promise((resolve, reject) => held.push({ accept: () => resolve(answer({ success: true })), fail: () => reject(new Error('no network')) }));
   };
-  t.after(() => { globalThis.fetch = real; });
+  t.after(() => {
+    globalThis.fetch = real;
+    for (const x of held) x.fail();
+  });
   stream.fire('snapshot', { messages: [], state: { isStreaming }, questions: [] });
   await settle();
   const form = classed(root, 'composer')[0];
@@ -5711,13 +5714,14 @@ async function sendingFrom(t, { working = false, messages = [], load = true, ...
     const command = path === 'api/command' && JSON.parse(request.body).command;
     if (!['prompt', 'steer', 'abort'].includes(command?.type)) return real(path, request);
     return new Promise((resolve, reject) => {
-      const say = (data) => {
-        resolve(answer(data));
+      const say = (data, status) => {
+        resolve(answer(data, status));
         return settle();
       };
       held.push({
         command,
         take: (disposition = command.type === 'steer' ? 'queued' : 'started') => say({ success: true, data: { disposition } }),
+        reply: say,
         old: () => say({ success: true }),
         refuse: (error) => say({ success: false, error }),
         lose: () => {
@@ -5727,7 +5731,10 @@ async function sendingFrom(t, { working = false, messages = [], load = true, ...
       });
     });
   };
-  t.after(() => { globalThis.fetch = real; });
+  t.after(() => {
+    globalThis.fetch = real;
+    for (const x of held) x.lose();
+  });
   const open = () => {
     const view = app.conversation('m', 'out');
     env.leaves.push(() => view.leave());
@@ -5771,7 +5778,7 @@ const queue = (...steering) => ({ type: 'queue_update', steering, followUp: [] }
 const SENDING = 'Sending…';
 const WAITING = 'Waiting for the agent to start…';
 const QUEUED = 'Queued: the agent reads it at its next step';
-const UNREAD = 'Not sent: the agent stopped without reading it';
+const UNREAD = 'Couldn’t confirm that it arrived: the agent stopped and the conversation doesn’t show it';
 const FAILED = 'RetryEditDiscard';
 
 test('a message sent shows at once, last, with its photo and its state, and the session’s own copy takes its place', async (t) => {
@@ -5834,7 +5841,7 @@ test('two equal messages in a row are two, each taken off by its own copy, live 
   await env.records(queue('more', 'more'), { type: 'agent_settled' });
   assert.deepEqual(env.bubbles(), ['more', `more${QUEUED}`, `more${QUEUED}`]);
   assert.deepEqual(env.queue(), []);
-  await env.records(queue('more'), shows('more', 2));
+  await env.records({ type: 'agent_start' }, queue('more'), shows('more', 2));
   assert.deepEqual(env.bubbles(), ['more', 'more', `more${QUEUED}`]);
   // The same three again: the last is still to come.
   await env.snapshot([user('more', 1), user('more', 2)], { isStreaming: true, pendingMessageCount: 1 });
@@ -5908,14 +5915,15 @@ test('a first message sent before its new conversation loads is the one that con
   assert.deepEqual(env.bubbles(), ['start']);
 });
 
-test('a snapshot that starts after what the phone last saw drops the message the agent took, not one still queued', async (t) => {
+test('a message not in a snapshot that starts after what the phone last saw stays, and says it couldn’t be confirmed', async (t) => {
   const env = await sendingFrom(t, { working: true, messages: [user('go', 1)] });
   await env.send('first');
   await env.held[0].take();
   await env.snapshot([user('much later', 9)], { isStreaming: true, pendingMessageCount: 1, historyBefore: 'e1' });
   assert.deepEqual(env.bubbles(), ['much later', `first${QUEUED}`]);
   await env.snapshot([user('later still', 12)], { isStreaming: true, pendingMessageCount: 0, historyBefore: 'e2' });
-  assert.deepEqual(env.bubbles(), ['later still']);
+  await env.records({ type: 'agent_settled' });
+  assert.deepEqual(env.bubbles(), ['later still', `first${UNREAD}${FAILED}`]);
 });
 
 test('a message not sent stays with the reason: Retry sends it, Edit puts it back before what is written, Discard drops it; nothing is sent by itself', async (t) => {
@@ -5946,11 +5954,12 @@ test('a message not sent stays with the reason: Retry sends it, Edit puts it bac
   assert.equal(env.held.length, 3);
   // Written again instead: its copy is the new one's.
   await env.send('look');
-  await env.held[3].refuse('No model selected.');
+  await env.held[3].lose();
   await env.send('look');
   await env.held[4].take();
   await env.records({ type: 'agent_start' }, shows('look', 1));
-  assert.deepEqual(env.bubbles(), ['look', `lookNot sent: No model selected.${FAILED}`]);
+  assert.equal(env.bubbles().length, 2);
+  assert.match(env.bubbles()[1], /^lookCouldn’t confirm/);
 });
 
 test('a message whose answer was lost goes once the session shows it, and Retry waits for the connection that tells', async (t) => {
@@ -5958,9 +5967,9 @@ test('a message whose answer was lost goes once the session shows it, and Retry 
   await env.send('deploy');
   env.stream().fire('error', {});
   await env.held[0].lose();
-  assert.match(env.bubbles().at(-1), /^deployNot sent: Couldn't reach/);
+  assert.match(env.bubbles().at(-1), /^deployCouldn’t confirm that it arrived: Couldn't reach/);
   assert.equal(buttonNamed(env.root, 'Retry').hasAttribute('disabled'), true);
-  env.stream().fire('open', {});
+  await env.snapshot([user('go', 1)]);
   assert.equal(buttonNamed(env.root, 'Retry').hasAttribute('disabled'), false);
   await env.snapshot([user('go', 1), user('deploy', 2)], { isStreaming: true });
   assert.deepEqual(env.bubbles(), ['go', 'deploy']);
@@ -6048,7 +6057,7 @@ test('another conversation in the session never takes a message for its own', as
   await env.held[0].lose();
   await env.snapshot([user('continue', 5)], { sessionFile: '/b.jsonl' });
   assert.equal(env.bubbles().length, 2);
-  assert.match(env.bubbles()[1], /^continueNot sent/);
+  assert.match(env.bubbles()[1], /^continueCouldn’t confirm/);
 });
 
 test('a command that runs is no message; one written out for the agent gives its place to that', async (t) => {
@@ -6071,6 +6080,175 @@ test('a command that runs is no message; one written out for the agent gives its
   await env.records({ type: 'agent_start' }, shows('theirs', 2));
   await env.held[3].refuse('Agent is already processing.');
   assert.equal(env.bubbles().at(-1), `/skill:review againNot sent: Agent is already processing.${FAILED}`);
+});
+
+test('a message that can no longer be sent is not put back in a composer nobody sees', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('one');
+  await env.held[0].refuse('No model selected.');
+  env.stream().fire('ended', { reason: 'the machine stopped' });
+  await settle();
+  const edit = buttonNamed(env.root, 'Edit');
+  assert.equal(edit.hasAttribute('disabled'), true);
+  await edit.click();
+  assert.deepEqual(env.bubbles(), [`oneNot sent: No model selected.${FAILED}`]);
+});
+
+for (const when of ['before', 'after']) {
+  test(`an answer lost ${when} the first look keeps the message, though an older one has the same words`, async (t) => {
+    const env = await sendingFrom(t, { load: false });
+    await env.send('continue');
+    if (when === 'before') await env.held[0].lose();
+    await env.snapshot([user('continue', 1)]);
+    if (when === 'after') await env.held[0].lose();
+    assert.equal(env.bubbles().length, 2);
+    assert.match(env.bubbles()[1], /^continueCouldn’t confirm that it arrived: Couldn't reach.*RetryEditDiscard$/);
+  });
+}
+
+test('a skill sent goes only for its own message, written out, not for another or another’s words', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.send('/skill:review the diff');
+  await env.records(shows('typed there', 1), shows('<skill name="review">…</skill>\n\nthe docs', 2));
+  assert.deepEqual(env.bubbles().at(-1), `/skill:review the diff${SENDING}`);
+  await env.held[0].lose();
+  assert.match(env.bubbles().at(-1), /^\/skill:review the diffCouldn’t confirm/);
+  await env.records(queue('from there'));
+  assert.deepEqual(env.queue(), ['Queued · from there']);
+  assert.match(env.bubbles().at(-1), /^\/skill:review the diffCouldn’t confirm/);
+  // Its own, in the queue and then read.
+  const written = '<skill name="review" location="/s">\n…\n</skill>\n\nthe diff';
+  await env.records(queue('from there', written));
+  assert.deepEqual(env.queue(), ['Queued · from there']);
+  assert.deepEqual(env.bubbles().at(-1), `/skill:review the diff${QUEUED}`);
+  await env.records(queue(written), shows('from there', 3));
+  assert.deepEqual(env.bubbles().at(-1), `/skill:review the diff${QUEUED}`);
+  await env.records(queue(), shows(written, 4));
+  assert.equal(env.bubbles().length, 4);
+  assert.doesNotMatch(env.bubbles().at(-1), /^\/skill/);
+});
+
+test('any other command, whose written-out words nobody knows, goes for the message its turn starts with; one queued stays', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('/fix the tests');
+  await env.records({ type: 'agent_start' }, shows('Fix this: the tests', 1));
+  assert.deepEqual(env.bubbles(), ['Fix this: the tests']);
+  // It was another's: the one lost comes back.
+  await env.held[0].lose();
+  assert.match(env.bubbles()[1], /^\/fix the testsCouldn’t confirm/);
+  await buttonNamed(env.root, 'Discard').click();
+  await env.send('/fix the docs');
+  await env.records(queue('from there'));
+  assert.deepEqual(env.queue(), ['Queued · from there']);
+  assert.equal(env.bubbles()[1], `/fix the docs${SENDING}`);
+  await env.held[1].take();
+  await env.records(queue('from there', 'Fix this: the docs'), queue('Fix this: the docs'), shows('from there', 2));
+  assert.deepEqual(env.bubbles().slice(1), ['from there', `/fix the docs${QUEUED}`]);
+  // Words that only start like one are known as any others.
+  await env.send('/home/me is full');
+  await env.held[2].take();
+  await env.records(queue('Fix this: the docs', '/home/me is full'), queue('/home/me is full'), queue(), shows('/home/me is full', 3));
+  assert.deepEqual(env.bubbles().slice(2), ['/home/me is full', `/fix the docs${QUEUED}`]);
+  await env.records({ type: 'agent_settled' });
+  assert.equal(env.bubbles().at(-1), `/fix the docs${UNREAD}${FAILED}`);
+});
+
+test('a message taken out of an idle agent’s queue doesn’t say it waits', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.send('one');
+  await env.held[0].take();
+  await env.records(queue('one'), { type: 'agent_end' }, { type: 'agent_settled' });
+  assert.deepEqual(env.bubbles(), [`one${QUEUED}`]);
+  await env.records(queue());
+  assert.deepEqual(env.bubbles(), [`one${UNREAD}${FAILED}`]);
+});
+
+test('an answer that comes late never brings back a message discarded, nor speaks for its Retry', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  const cleared = [queue('one'), queue(), { type: 'agent_end' }, { type: 'agent_settled' }];
+  await env.send('one');
+  await env.records(...cleared);
+  assert.deepEqual(env.bubbles(), [`one${UNREAD}${FAILED}`]);
+  await buttonNamed(env.root, 'Discard').click();
+  await env.held[0].refuse('no');
+  assert.deepEqual(env.bubbles(), []);
+  await env.records({ type: 'agent_start' });
+  await env.send('one');
+  await env.records(...cleared);
+  await buttonNamed(env.root, 'Retry').click();
+  await env.held[1].refuse('no');
+  assert.deepEqual(env.bubbles(), [`one${SENDING}`]);
+});
+
+test('the count of the queue names first the message the agent took, not one whose answer was lost', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: [user('go', 1)] });
+  await env.send('taken');
+  await env.held[0].take();
+  await env.send('lost');
+  await env.held[1].lose();
+  await env.snapshot([user('go', 1)], { isStreaming: true, pendingMessageCount: 1 });
+  assert.equal(env.bubbles()[1], `taken${QUEUED}`);
+  assert.match(env.bubbles()[2], /^lostCouldn’t confirm/);
+});
+
+test('after a lost connection Retry waits for what the session has, not just for the stream to open', async (t) => {
+  const env = await sendingFrom(t, { messages: [user('go', 1)] });
+  await env.send('deploy');
+  await env.held[0].lose();
+  env.stream().fire('error', {});
+  env.stream().fire('open', {});
+  const retry = buttonNamed(env.root, 'Retry');
+  assert.equal(retry.hasAttribute('disabled'), true);
+  await retry.click();
+  assert.equal(env.held.length, 1);
+  await env.snapshot([user('go', 1), user('deploy', 2)], { isStreaming: true });
+  assert.deepEqual(env.bubbles(), ['go', 'deploy']);
+});
+
+test('a queued message whose answer was lost with the stream is known by the count of the queue', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: [user('go', 1)] });
+  await env.records(queue('from there'));
+  await env.send('mine');
+  await env.held[0].lose();
+  assert.match(env.bubbles()[1], /^mineCouldn’t confirm/);
+  await env.snapshot([user('go', 1)], { isStreaming: true, pendingMessageCount: 2 });
+  assert.deepEqual(env.bubbles(), ['go', `mine${QUEUED}`]);
+  assert.deepEqual(env.queue(), ['Queued · from there']);
+  // One the host refused is not in it.
+  await env.send('other');
+  await env.held[1].refuse('no');
+  await env.snapshot([user('go', 1)], { isStreaming: true, pendingMessageCount: 3 });
+  assert.equal(env.bubbles()[2], `otherNot sent: no${FAILED}`);
+});
+
+test('only a refusal says Not sent; an answer lost, cut short or that never comes says it couldn’t be confirmed', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await sendingFrom(t);
+  await env.send('a');
+  await env.held[0].reply({ error: 'there is no such session' }, 404);
+  assert.equal(env.bubbles()[0], `aNot sent: there is no such session${FAILED}`);
+  await env.send('b');
+  await env.held[1].reply({ error: 'the machine did not answer' }, 502);
+  assert.equal(env.bubbles()[1], `bCouldn’t confirm that it arrived: the machine did not answer${FAILED}`);
+  await env.send('c');
+  await env.held[2].reply(null);
+  assert.match(env.bubbles()[2], /^cCouldn’t confirm that it arrived: Couldn't reach/);
+  await env.send('d');
+  t.mock.timers.tick(179_999);
+  await settle();
+  assert.equal(env.bubbles()[3], `d${SENDING}`);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.match(env.bubbles()[3], /^dCouldn’t confirm that it arrived: Couldn't reach/);
+  assert.equal(env.act().disabled, false, 'and the composer is free');
+});
+
+test('a message the host refused stays when another’s with the same words shows', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('continue');
+  await env.held[0].refuse('Agent is already processing.');
+  await env.records({ type: 'agent_start' }, shows('continue', 1));
+  assert.deepEqual(env.bubbles(), ['continue', `continueNot sent: Agent is already processing.${FAILED}`]);
 });
 
 // The working line says what the Inbox says: a session whose agent waits on a
