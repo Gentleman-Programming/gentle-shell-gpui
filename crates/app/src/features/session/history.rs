@@ -377,6 +377,11 @@ impl History {
         delta
     }
 
+    /// Whether the rows on screen are older pages, not the live end.
+    pub(super) fn is_detached(&self) -> bool {
+        self.detached.is_some()
+    }
+
     pub(super) fn detached(&mut self) -> Option<&mut Transcript> {
         self.detached.as_mut()
     }

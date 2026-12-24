@@ -290,9 +290,32 @@ pub(crate) fn is_interrupt(ks: &Keystroke) -> bool {
     key_to_bytes(ks, false).as_deref() == Some(&[0x03])
 }
 
+/// PR #1310, round 5: [`key_to_bytes`] for a program that asked for its
+/// keys disambiguated (`modifyOtherKeys` or the kitty keyboard protocol).
+/// A Ctrl+Shift key is then the `CSI u` form (`ESC[114;6u` for Ctrl+Shift+R):
+/// its control byte (0x12) is Ctrl+R's, so the Shift would be lost, as it
+/// is to a program that asked for nothing.
+pub(crate) fn key_to_bytes_with(
+    ks: &Keystroke,
+    app_cursor: bool,
+    modified: bool,
+) -> Option<Vec<u8>> {
+    let m = &ks.modifiers;
+    // Backspace is no single character: its `CSI u` codepoint is DEL's, 127.
+    let key = match (single_char(&ks.key).filter(char::is_ascii), ks.key.as_str()) {
+        (None, "backspace") => Some(char::from(0x7f)),
+        (key, _) => key,
+    };
+    if let (true, Some(c)) = (modified && m.control && m.shift && !m.platform, key) {
+        let param = modifier_param(ks);
+        return Some(format!("\x1b[{};{param}u", c as u32).into_bytes());
+    }
+    key_to_bytes(ks, app_cursor)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{altgr_composes, is_interrupt, is_text_input, key_to_bytes};
+    use super::{altgr_composes, is_interrupt, is_text_input, key_to_bytes, key_to_bytes_with};
     use gpui_kit::{KeyContext, Keystroke, Modifiers, TestAppContext};
 
     /// The action the app's key map routes `key` to while `contexts` (the
@@ -469,6 +492,32 @@ mod tests {
             key_char: key_char.map(Into::into),
         }
     }
+
+    /// Ctrl+Shift+Backspace is told apart from Ctrl+Backspace when the program
+    /// asked: Backspace has no character of its own, and is codepoint 127
+    /// (DEL) in the `CSI u` form.
+    #[test]
+    fn ctrl_shift_backspace_reaches_the_program_apart_from_ctrl_backspace_when_asked() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let backspace = ks("backspace", None, ctrl_shift);
+        assert_eq!(
+            key_to_bytes_with(&backspace, false, true).unwrap(),
+            b"\x1b[127;6u"
+        );
+        assert_eq!(
+            key_to_bytes_with(&backspace, false, false).unwrap(),
+            b"\x08"
+        );
+        assert_eq!(
+            key_to_bytes_with(&ks("backspace", None, ctrl()), false, true).unwrap(),
+            b"\x08"
+        );
+    }
+
     fn none() -> Modifiers {
         Modifiers::default()
     }
@@ -492,6 +541,32 @@ mod tests {
     }
     fn bytes(k: &Keystroke) -> Vec<u8> {
         key_to_bytes(k, false).expect("mapped")
+    }
+
+    /// PR #1310, round 5: Ctrl+Shift+R is the shell's reverse search with
+    /// the Shift told apart when the program asked for it (`CSI u`), and the
+    /// bare control byte otherwise; Ctrl+R is the control byte either way.
+    #[test]
+    fn ctrl_shift_r_reaches_the_program_apart_from_ctrl_r_when_asked() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let r = ks("r", None, ctrl_shift);
+        assert_eq!(key_to_bytes_with(&r, false, true).unwrap(), b"\x1b[114;6u");
+        assert_eq!(key_to_bytes_with(&r, false, false).unwrap(), b"\x12");
+        assert_eq!(
+            key_to_bytes_with(&ks("r", None, ctrl()), false, true).unwrap(),
+            b"\x12"
+        );
+        assert_eq!(key_to_bytes_with(&r, false, true).unwrap(), b"\x1b[114;6u");
+        // A symbol and a digit follow the same form.
+        let ctrl_shift_6 = ks("6", None, ctrl_shift);
+        assert_eq!(
+            key_to_bytes_with(&ctrl_shift_6, false, true).unwrap(),
+            b"\x1b[54;6u"
+        );
     }
 
     #[test]

@@ -1413,26 +1413,31 @@ impl Workspace {
         self.show_overlay(Overlay::Usage(view), subscription, window, cx);
     }
 
-    /// The Sign in screen for the active agent: another machine's, when it
-    /// follows one of its sessions, else this computer's.
+    /// The Sign in screen for the active agent, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_providers_on(self.active_machine(cx), window, cx);
+        match self.active_session() {
+            Some(session) => self.open_providers_for(&session, window, cx),
+            None => self.open_providers_here(window, cx),
+        }
     }
 
-    /// The Sign in screen of `machine`, else this computer's.
-    pub(super) fn open_providers_on(
+    /// The Sign in screen where `session`'s agent runs: another machine,
+    /// when it follows one of its sessions, else its own backend.
+    pub(super) fn open_providers_for(
         &mut self,
-        machine: Option<crate::features::providers::OnMachine>,
+        session: &Entity<SessionView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match machine {
-            Some(machine) => {
-                let view = cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx));
-                self.attach_providers(view, window, cx);
+        let view = match Self::machine_of(session, cx) {
+            Some(machine) => cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx)),
+            None => {
+                let agent = session.read(cx);
+                let (cwd, backend) = (agent.cwd().clone(), agent.credential_backend());
+                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx))
             }
-            None => self.open_providers_here(window, cx),
-        }
+        };
+        self.attach_providers(view, window, cx);
     }
 
     /// This computer's Sign in screen.
@@ -1450,7 +1455,7 @@ impl Workspace {
     /// The other machine `session`'s agent runs on, when it follows one of
     /// its sessions: its credentials are that machine's. This machine's own
     /// server's sessions use this computer's.
-    pub(super) fn machine_of(
+    fn machine_of(
         session: &Entity<SessionView>,
         cx: &App,
     ) -> Option<crate::features::providers::OnMachine> {
@@ -1948,12 +1953,11 @@ mod tests {
                 Some("GentleWorkspace"),
             )]);
         });
-        let (window, _) = cx
-            .update(|cx| {
-                let workspace = workspace.clone();
-                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         let pane = cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -2033,12 +2037,11 @@ mod tests {
                 Some("GentleWorkspace"),
             )]);
         });
-        let (window, _) = cx
-            .update(|cx| {
-                let workspace = workspace.clone();
-                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -2420,6 +2423,85 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(starts.get(), before + 1, "the canvas' agent restarted");
             drop(agent);
+        }
+
+        /// Changing the saved backend leaves a running agent where it is:
+        /// its Sign in, from its button or the workspace, is that backend's.
+        /// The terminal button would open the saved one, so it isn't offered.
+        #[gpui_kit::test]
+        fn a_sign_in_uses_the_backend_its_agent_runs_on(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use gentle_core::backend::Backend;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "backend", hello);
+            let backend = Backend::Command {
+                prefix: vec!["orb".into(), "-m".into(), "dev".into(), "--".into()],
+            };
+            let agent = cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    let saved = super::super::SavedPane {
+                        kind: super::super::PaneKind::Agent,
+                        cwd: dir.0.join("gone"),
+                        path: None,
+                        session: None,
+                        title: None,
+                        served: None,
+                    };
+                    let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+                    // Set as its start would, before showing it starts it.
+                    let agent = ws.panes[&pane].session.clone().unwrap();
+                    agent.update(cx, |agent, _| agent.set_fork_backend(backend.clone()));
+                    ws.push_pane_tab(pane, window, cx);
+                    assert_eq!(agent.read(cx).credential_backend(), backend);
+                    assert_ne!(
+                        crate::features::backend::for_tab(&saved.cwd),
+                        backend,
+                        "another one is saved"
+                    );
+                    agent
+                })
+            });
+            for from_button in [true, false] {
+                if from_button {
+                    agent.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
+                } else {
+                    cx.update(|window, cx| {
+                        workspace.update(cx, |ws, cx| ws.open_providers(window, cx))
+                    });
+                }
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                    assert_eq!(view.remote_backend(), Some(&backend));
+                    assert!(!view.offers_terminal());
+                });
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// An agent on the backend its folder still opens keeps the terminal
+        /// button; `/login` never had it.
+        #[gpui_kit::test]
+        fn a_sign_in_offers_a_terminal_on_the_backend_it_opens(cx: &mut TestAppContext) {
+            use gentle_core::backend::Backend;
+            use gpui_kit::AppContext as _;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (_workspace, mut cx, _dir, _) = studio(cx, "terminal", hello);
+            let cwd = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app");
+            let backend = Backend::Wsl {
+                distro: "Ubuntu".into(),
+            };
+            assert_eq!(crate::features::backend::for_tab(&cwd), backend);
+            cx.update(|window, cx| {
+                let agent =
+                    cx.new(|cx| ProvidersView::for_agent(cwd.clone(), backend.clone(), window, cx));
+                assert!(agent.read(cx).offers_terminal());
+                let command =
+                    cx.new(|cx| ProvidersView::for_command(cwd, backend, false, window, cx));
+                assert!(!command.read(cx).offers_terminal());
+            });
         }
 
         /// A local tab's Sign in stays this computer's.
