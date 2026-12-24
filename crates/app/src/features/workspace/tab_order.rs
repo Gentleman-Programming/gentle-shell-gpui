@@ -113,6 +113,10 @@ impl Workspace {
         {
             self.anchor_tab_rows(space, id, cx);
         }
+        // A tab's activity changes the order a sorted setting draws, in
+        // whatever workspace it happened: it ends a keyboard cycle's
+        // run, so the next step walks the order drawn then.
+        self.workspace_cycle = None;
         let active = self.next_stamp();
         self.tab_stamps.entry(id).or_default().active = active;
         self.schedule_save(cx);

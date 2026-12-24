@@ -136,6 +136,7 @@ impl Workspace {
             self.spaces[index].name = previous;
             return Unavailable;
         }
+        self.workspace_name_committed(index, cx);
         cx.notify();
         Renamed
     }
@@ -301,10 +302,11 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Create, CreateOutcome, Output, PaneKind, PaneTree, Rename, RenameOutcome,
-        SessionView, Space, protocol, workspaces,
+        Command, Create, CreateOutcome, Output, Overlay, PaneKind, PaneTree, Rename, RenameOutcome,
+        SessionView, Space, Workspace, protocol, workspace_order, workspaces,
     };
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::features::palette::Category;
+    use gpui_kit::{App, AppContext as _, TestAppContext};
     use pi_rpc::workspace_ipc::SelectedWorkspace;
     use std::path::Path;
 
@@ -764,6 +766,140 @@ mod tests {
                 ws.workspace_command(Command::List, window, cx).unwrap(),
                 listed
             );
+        });
+    }
+
+    /// The guarded rename reaches an open switcher like every other one:
+    /// its row takes the new name once saved, and only then.
+    #[gpui::test]
+    fn guarded_workspace_rename_updates_an_open_switcher(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_rename_updates_an_open_switcher",
+        ) {
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        let spaces = vec![
+            Space::new("Before".into(), root.clone()),
+            Space::new("Other".into(), root.join("other")),
+        ];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.open_palette(Category::Workspaces, window, cx);
+            let picked = |ws: &Workspace, cx: &App| match &ws.overlay {
+                Some((Overlay::Palette(view), _)) => view.read(cx).picked(),
+                _ => panic!("the switcher is open"),
+            };
+            assert_eq!(picked(ws, cx), Some((0, "Before".into())));
+            let rename = |name: &str, new_name: &str| Rename {
+                name: name.into(),
+                root: root.to_str().unwrap().into(),
+                new_name: new_name.into(),
+            };
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(rename("Before", "After"), cx),
+                RenameOutcome::Renamed
+            );
+            assert_eq!(picked(ws, cx), Some((0, "After".into())));
+
+            // A save that fails keeps the name, in the switcher too.
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            std::fs::create_dir(file.with_extension("json.tmp")).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(rename("After", "Later"), cx),
+                RenameOutcome::Unavailable
+            );
+            assert_eq!(picked(ws, cx), Some((0, "After".into())));
+        });
+    }
+
+    /// Selecting an existing workspace through the guarded create ends a run
+    /// of Next / Previous, like any other switch: the next step walks the
+    /// order drawn then, from the workspace selected.
+    #[gpui::test]
+    fn guarded_workspace_selection_ends_a_next_workspace_run(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_selection_ends_a_next_workspace_run",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let space = |name: &str, last_active: u64| {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let mut space = Space::new(name.into(), folder);
+            space.last_active = last_active;
+            space
+        };
+        let spaces = vec![space("A", 30), space("B", 20), space("C", 10)];
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            // The run walks A, B, C.
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.spaces[0].last_active = 1;
+            ws.spaces[1].last_active = 2;
+            let target = root.join("C");
+            assert_eq!(
+                ws.guarded_workspace_create(folder(&target), window, cx),
+                selected("C", &target)
+            );
+            assert_eq!(ws.current, 2);
+            ws.step_workspace(true, window, cx);
+            assert_eq!(
+                ws.current, 1,
+                "the order drawn now (C, B, A), not the ended run's"
+            );
+        });
+    }
+
+    /// A workspace created through the guarded create shows in an open
+    /// switcher at once, like any other create, and the keyboard still
+    /// reaches the switcher's rows.
+    #[gpui::test]
+    fn guarded_workspace_create_updates_an_open_switcher(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_updates_an_open_switcher",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target = root.join("New");
+        std::fs::create_dir(&target).unwrap();
+        let spaces = vec![Space::new("Before".into(), root)];
+        let (ws, mut cx) = super::super::render::tests::drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                workspaces::save(&ws.snapshot(cx)).unwrap();
+                assert_eq!(
+                    ws.guarded_workspace_create(folder(&target), window, cx),
+                    selected("New", &target)
+                );
+                assert_eq!(ws.current, 1);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("down");
+        cx.update(|_, cx| {
+            let Some((Overlay::Palette(view), _)) = &ws.read(cx).overlay else {
+                panic!("the switcher is open");
+            };
+            assert_eq!(view.read(cx).picked(), Some((1, "New".into())));
         });
     }
 
