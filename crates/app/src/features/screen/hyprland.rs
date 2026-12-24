@@ -70,22 +70,37 @@ pub fn system(program: &str, args: &[String], limit: Duration) -> std::io::Resul
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(10));
     };
+    // The pipes end only when every process holding them closes them, which
+    // a child the program left behind may never do: the limit bounds this
+    // wait too, and a reader still blocked then is left to end on its own.
+    let collect = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| {
+        pipe.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|_| {
+                std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("output still open after {limit:?}"),
+                )
+            })
+    };
     Ok(Ran {
         ok: status.success(),
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: collect(stdout)?,
+        stderr: collect(stderr)?,
     })
 }
 
-/// A child's pipe, read to its end on a thread of its own.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+/// A child's pipe, read to its end on a thread of its own; what it read
+/// arrives on the returned channel.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sent, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
         if let Some(mut pipe) = pipe {
             let _ = pipe.read_to_end(&mut out);
         }
-        out
-    })
+        let _ = sent.send(out);
+    });
+    read
 }
 
 pub const GRIM_MISSING: &str =
@@ -1272,5 +1287,24 @@ mod tests {
         assert!(r.stdout.starts_with(b"out"));
         assert_eq!(r.stderr, b"err");
         assert!(system("true", &[], LIMIT).unwrap().ok);
+    }
+
+    /// A wrapper that exits while a child it left behind keeps its stdout
+    /// open: collecting the output still ends by the limit.
+    #[test]
+    fn the_limit_also_bounds_output_a_leftover_child_holds_open() {
+        let start = Instant::now();
+        let e = system(
+            "sh",
+            &args(&["-c", "printf out; sleep 5 & exit 0"]),
+            Duration::from_millis(300),
+        )
+        .err();
+        assert_eq!(e.map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }
