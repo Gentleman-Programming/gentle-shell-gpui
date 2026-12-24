@@ -926,6 +926,12 @@ impl Render for Workspace {
                                 .flex_none()
                                 .h_full()
                                 .relative()
+                                // The sidebar holds no selectable text: a press
+                                // here must not start a window text selection that
+                                // follows the pointer over the conversation (#884).
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    gpui_kit::base::GlobalState::suppress_text_selection(cx)
+                                })
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1676,5 +1682,117 @@ pub(super) mod tests {
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
         assert_workspaces(&workspace, &mut cx);
+    }
+
+    /// A pane showing selectable text, as a conversation does.
+    struct Prose(gpui_kit::FocusHandle);
+
+    impl Render for Prose {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = gpui_kit::component::text::TextView::markdown(
+                "pane-prose",
+                "Some conversation text the pointer passes over.",
+            );
+            div().size_full().track_focus(&self.0).child(
+                div()
+                    .debug_selector(|| "pane-prose".into())
+                    .child(text.selectable(true)),
+            )
+        }
+    }
+
+    fn selected_text(cx: &mut VisualTestContext) -> String {
+        draw(cx);
+        cx.update(gpui_kit::base::TextSelection::selected_text)
+    }
+
+    /// #884: a press on the left sidebar is a press on chrome, not on text.
+    /// Carried over the conversation with the button held (as a release
+    /// lost to a workspace switch leaves it), it selects nothing. The
+    /// sidebar's own clicks and tab drags, and the text's own drag
+    /// selection, keep working.
+    #[gpui_kit::test]
+    fn a_press_on_the_sidebar_starts_no_text_selection(cx: &mut TestAppContext) {
+        use super::super::tab_panel::tests::space_with;
+        use crate::shared::pane::{PaneFactories, PaneItem};
+        let spaces = vec![space_with("A", &[1, 2]), space_with("B", &[3])];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| {
+                    let focus = cx.focus_handle();
+                    PaneItem {
+                        kind: PaneKind::Terminal,
+                        view: cx.new(|_| Prose(focus.clone())).into(),
+                        focus,
+                        title: Rc::new(|_| "Terminal".into()),
+                        unsaved: None,
+                    }
+                })),
+                ..Default::default()
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        draw(&mut cx);
+        let at = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector).expect(selector).center()
+        };
+        let text = cx.debug_bounds("pane-prose").expect("the pane's text");
+        let over = point(text.left() + px(120.), text.top() + px(8.));
+        let drag = |cx: &mut VisualTestContext, from, to| {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        };
+
+        // A workspace tile of the compact rail.
+        let tile = at(&mut cx, "compact-workspace-1");
+        drag(&mut cx, tile, over);
+        assert_eq!(
+            selected_text(&mut cx),
+            "",
+            "the sidebar press selected text"
+        );
+        let open =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.sidebar_space_open(1));
+        let before = open(&mut cx);
+        cx.simulate_click(tile, Modifiers::none());
+        assert_eq!(open(&mut cx), !before, "the click folds B's tabs");
+
+        // A tab row of the accordion: its click opens the tab, its drag
+        // reorders, and moves with no button held select nothing.
+        workspace.update(&mut cx, |ws, cx| ws.set_sidebar_compact(false, cx));
+        draw(&mut cx);
+        let second = at(&mut cx, "sidebar-tab-0-1");
+        cx.simulate_click(second, Modifiers::none());
+        draw(&mut cx);
+        assert_eq!(workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id), 2);
+        cx.simulate_mouse_move(over, None, Modifiers::none());
+        assert_eq!(selected_text(&mut cx), "");
+        let (from, to) = (
+            at(&mut cx, "sidebar-tab-0-1"),
+            at(&mut cx, "sidebar-tab-0-0"),
+        );
+        drag(&mut cx, from, to);
+        let order: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|t| t.id).collect()
+        });
+        assert_eq!(order, [2, 1], "the drag reorders the tabs");
+
+        // The text itself still selects with a drag (the wider sidebar moved it).
+        let text = cx.debug_bounds("pane-prose").expect("the pane's text");
+        let (start, end) = (text.left() + px(2.), text.left() + px(120.));
+        drag(&mut cx, point(start, over.y), point(end, over.y));
+        assert!(
+            !selected_text(&mut cx).is_empty(),
+            "a drag on the text selects it"
+        );
     }
 }
