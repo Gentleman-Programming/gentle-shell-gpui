@@ -102,9 +102,11 @@
 //!   run (its port taken, or phone access's), URL, command and key are null
 //!   and `error` says why: whatever holds its port would get the key.
 //!
-//! This machine's entry is `machine` [`THIS`]. What is read is kept for
-//! [`CACHE_FOR`], so a phone asking again doesn't probe again; the titles
-//! known are put in each answer as it goes.
+//! This machine's entry is `machine` [`THIS`]; phone access adds each
+//! other machine of the hub's, as its own server lists itself
+//! ([`Previews::entry`], the relay's `previews`), with the hub's id and name
+//! for it. What is read is kept for [`CACHE_FOR`], so a phone asking again
+//! doesn't probe again; the titles known are put in each answer as it goes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Write as _};
@@ -146,7 +148,9 @@ const READY_READ: Duration = Duration::from_millis(300);
 
 /// How long the device hub may take to list its running devices (it asks
 /// `simctl` and `adb`).
-const DEVICES_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const DEVICES_DEADLINE: Duration = Duration::from_secs(10);
+/// Why its running devices aren't known past that.
+pub(crate) const DEVICES_LATE: &str = "the device hub took too long to list its devices";
 /// The longest device list read.
 const DEVICES_WITHIN: usize = 1024 * 1024;
 
@@ -236,9 +240,11 @@ impl Previews {
 
     /// The answer, this machine named `name`.
     pub fn answer(&self, name: &str) -> Value {
+        let mut this = self.entry();
+        this["name"] = json!(name);
         json!({
             "gateway": self.gateway(),
-            "machines": [self.entry(name)],
+            "machines": [this],
         })
     }
 
@@ -257,10 +263,11 @@ impl Previews {
         part
     }
 
-    /// This machine's entry, named `name`. Its servers' titles are those
-    /// known now: none waits for one; one titled as Maestro's viewer is left
-    /// out.
-    fn entry(&self, name: &str) -> Value {
+    /// This machine's entry, as `machine` and `name` [`THIS`], kept as
+    /// [`Self::answer`] keeps it: what its server answers another machine's
+    /// hub (`previews`). Its servers' titles are those known now: none
+    /// waits for one; one titled as Maestro's viewer is left out.
+    pub fn entry(&self) -> Value {
         let served = cached(&self.this, || self.this_machine());
         let titles = self.titles.lock().unwrap();
         let servers: Vec<Value> = served
@@ -291,7 +298,7 @@ impl Previews {
             .collect();
         json!({
             "machine": THIS,
-            "name": name,
+            "name": THIS,
             "servers": servers,
             "devices": served.devices,
             "error": served.error,
@@ -515,19 +522,6 @@ fn hub_port_in(dir: &Path) -> Result<Option<u16>, String> {
     }
 }
 
-/// Whether device `id` runs on the device hub on `port`, asked now; why
-/// that can't be told.
-pub(crate) fn runs(port: u16, id: &str) -> Result<bool, String> {
-    let running = running_devices(port)?;
-    match (
-        running.booted.iter().any(|on| on["id"] == id),
-        running.error,
-    ) {
-        (false, Some(why)) => Err(why),
-        (runs, _) => Ok(runs),
-    }
-}
-
 /// Whether the device hub on `port` answers `GET /readyz` with 2xx.
 fn hub_ready(port: u16) -> bool {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -548,9 +542,20 @@ fn hub_ready(port: u16) -> bool {
 
 /// The devices running on a device hub, and what it couldn't list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Running {
+pub(crate) struct Running {
     booted: Vec<Value>,
     error: Option<String>,
+}
+
+impl Running {
+    /// Whether device `id` is among them; not there, why it may still run,
+    /// when some couldn't be listed.
+    pub(crate) fn runs(self, id: &str) -> Result<bool, String> {
+        match (self.booted.iter().any(|on| on["id"] == id), self.error) {
+            (false, Some(why)) => Err(why),
+            (runs, _) => Ok(runs),
+        }
+    }
 }
 
 /// The device hub as read in the background ([`hub_devices`]).
@@ -608,43 +613,67 @@ fn read_hub(port: u16) -> Option<Running> {
     })
 }
 
-/// The devices running on the device hub on `port`, as it lists them.
+/// The devices running on the device hub on `port` of this machine, as it
+/// lists them within [`DEVICES_DEADLINE`].
 fn running_devices(port: u16) -> Result<Running, String> {
-    let silent = || "the device hub did not answer".to_string();
+    let silent = |_| DEVICES_SILENT.to_string();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, READY_DEADLINE).map_err(|_| silent())?;
+    let mut stream = TcpStream::connect_timeout(&address, READY_DEADLINE).map_err(silent)?;
     let _ = stream.set_write_timeout(Some(READY_DEADLINE));
+    let mut answer = Until {
+        stream: stream.try_clone().map_err(silent)?,
+        deadline: Instant::now() + DEVICES_DEADLINE,
+    };
+    ask_devices(port, &mut answer, &mut stream)
+}
+
+/// Why nothing is known of the hub's devices when it says nothing.
+const DEVICES_SILENT: &str = "the device hub did not answer";
+
+/// Ask the device hub on `port`, reached by `answer` and `asked`, for the
+/// devices running on it. The caller bounds its time: a read that fails is
+/// taken as past it.
+pub(crate) fn ask_devices(
+    port: u16,
+    answer: &mut impl std::io::Read,
+    asked: &mut impl std::io::Write,
+) -> Result<Running, String> {
     let request = format!("GET /api/devices?booted=1 HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
-    stream.write_all(request.as_bytes()).map_err(|_| silent())?;
+    asked
+        .write_all(request.as_bytes())
+        .map_err(|_| DEVICES_SILENT.to_string())?;
     // HTTP/1.0: the answer ends when the hub closes.
-    let deadline = Instant::now() + DEVICES_DEADLINE;
-    let mut answer = Vec::new();
-    let mut chunk = [0u8; 8192];
-    while answer.len() < DEVICES_WITHIN {
-        let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
-            return Err("the device hub took too long to list its devices".into());
-        };
-        if stream.set_read_timeout(Some(left)).is_err() {
-            return Err(silent());
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => answer.extend_from_slice(&chunk[..read]),
-            Err(_) => return Err("the device hub took too long to list its devices".into()),
-        }
-    }
-    match status_of(&answer) {
-        None => return Err(silent()),
+    let mut said = Vec::new();
+    answer
+        .take(DEVICES_WITHIN as u64)
+        .read_to_end(&mut said)
+        .map_err(|_| DEVICES_LATE.to_string())?;
+    match status_of(&said) {
+        None => return Err(DEVICES_SILENT.into()),
         Some(status) if !(200..300).contains(&status) => {
             return Err(format!("the device hub answered {status} for its devices"));
         }
         Some(_) => {}
     }
-    let (_, body) = split_answer(&answer).ok_or_else(silent)?;
+    let (_, body) = split_answer(&said).ok_or(DEVICES_SILENT)?;
     booted_devices(body)
+}
+
+/// A stream read until `deadline`, all its reads together.
+struct Until {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl std::io::Read for Until {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(into)
+    }
 }
 
 /// Of the device hub's list
@@ -822,7 +851,7 @@ fn candidates(found: Vec<Listener>, excluded: &[u16], own: u32) -> Vec<Listener>
 }
 
 /// In which order the gateway reaches the listeners of one port bound to
-/// `address`, as it dials 127.0.0.1, then ::1 (`gateway::connect`):
+/// `address`, as it dials 127.0.0.1, then ::1 (`tcp::connect_loopback`):
 /// one on 127.0.0.1, on every IPv4 address, on every address, on ::1; none
 /// on any other, another loopback one (127.0.0.2) included: it never does.
 fn reached_first(address: IpAddr) -> Option<u8> {

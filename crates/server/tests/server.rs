@@ -6889,10 +6889,11 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "theme": true,
+        "engram": true, "files": true, "login": true, "tcp": true, "theme": true,
         "terminalSessions": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
+    assert!(plain::runs_tcp(&hello));
     assert!(plain::runs_login(&hello));
     assert!(plain::runs_engram(&hello));
     assert!(plain::runs_files(&hello));

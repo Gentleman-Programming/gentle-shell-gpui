@@ -64,13 +64,17 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
-//! - `GET /api/previews`: what this machine serves for the preview gateway
-//!   (`gateway.rs`) to open (`previews.rs`): `{gateway:{port,url,command,
+//! - `GET /api/previews`: what every machine of the hub serves for the
+//!   preview gateway (`gateway.rs`) to open: `{gateway:{port,url,command,
 //!   key,error},machines:[{machine,name,servers:[{port,title,process,pid,name,
 //!   folder,project,command}],devices,error}]}`, `key` the gateway's own
 //!   (`<state>/gateway-key`, made and kept as the prefix is), which it lets
-//!   in with; `url`, `command` and `key` are null while it doesn't run, and
-//!   `error` says why; `machines` holds this machine only.
+//!   in with; `url`, `command` and `key` are null while this machine's
+//!   gateway doesn't run, and `error` says why. This machine comes first
+//!   (`previews.rs`), then each other as its server lists it (the relay's
+//!   `previews`, waiting at most [`PREVIEWS_DEADLINE`] for all of them at
+//!   once, while this machine lists its own), with no servers and why in
+//!   `error` when it can't say (out of reach, or its server too old).
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -156,6 +160,9 @@ const DESKTOP_METHODS: [&str; 18] = [
 
 /// The most headers a request may have.
 const HEADERS: usize = 64;
+
+/// How long another machine has to list its previews for `api/previews`.
+const PREVIEWS_DEADLINE: Duration = Duration::from_secs(8);
 
 /// How long a request, head and body, may take to arrive in all, and a
 /// write to be taken.
@@ -1375,17 +1382,74 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
     Ok(())
 }
 
-/// `GET /api/previews`: this machine's previews, named as the hub names it.
+/// `GET /api/previews`: every machine's previews, named as the hub names
+/// them: this machine's, then the others', all asked at once, this one's
+/// while the others list theirs.
 fn previews(hub: &Hub, auth: &Auth) -> Value {
     let machines = hub.machines();
-    let name = machines
-        .as_array()
-        .into_iter()
-        .flatten()
+    let listed = machines.as_array().map(Vec::as_slice).unwrap_or_default();
+    let named = |machine: &Value| {
+        (
+            machine["id"].as_str().unwrap_or_default().to_string(),
+            machine["name"].as_str().unwrap_or(THIS).to_string(),
+        )
+    };
+    let name = listed
+        .iter()
         .find(|machine| machine["id"] == THIS)
-        .and_then(|machine| machine["name"].as_str())
-        .unwrap_or(THIS);
-    auth.previews.answer(name)
+        .map_or_else(|| THIS.to_string(), |machine| named(machine).1);
+    let others: Vec<(String, String)> = listed
+        .iter()
+        .filter(|machine| machine["id"] != THIS)
+        .map(named)
+        .collect();
+    let (mut answer, entries) = std::thread::scope(|scope| {
+        let asked: Vec<_> = others
+            .iter()
+            .map(|(id, name)| scope.spawn(move || remote_previews(hub, id, name)))
+            .collect();
+        let answer = auth.previews.answer(&name);
+        let entries: Vec<Value> = asked
+            .into_iter()
+            .zip(&others)
+            .map(|(asked, (id, name))| {
+                asked
+                    .join()
+                    .unwrap_or_else(|_| preview_entry(id, name, Err("could not ask it".into())))
+            })
+            .collect();
+        (answer, entries)
+    });
+    if let Some(list) = answer["machines"].as_array_mut() {
+        list.extend(entries);
+    }
+    answer
+}
+
+/// Machine `id`'s entry in `api/previews`, as its server lists it.
+fn remote_previews(hub: &Hub, id: &str, name: &str) -> Value {
+    let listed = hub
+        .previews(id, PREVIEWS_DEADLINE)
+        .map_err(|failure| match failure {
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why) => why,
+        });
+    preview_entry(id, name, listed)
+}
+
+/// An `api/previews` machine entry: `id` named `name`, with what it serves
+/// (`servers`, `devices`, `error`), or none and why.
+fn preview_entry(id: &str, name: &str, listed: Result<Value, String>) -> Value {
+    let listed = listed.unwrap_or_else(|why| json!({"servers": [], "devices": null, "error": why}));
+    json!({
+        "machine": id,
+        "name": name,
+        "servers": listed["servers"],
+        "devices": listed["devices"],
+        "error": listed["error"],
+    })
 }
 
 /// `POST /api/close` `{machine, session}`: end the session; its agent stops.

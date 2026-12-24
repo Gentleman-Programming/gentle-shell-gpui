@@ -29,7 +29,10 @@
 //! machine's Engram the way the app's Memory does ([`crate::engram`]), and
 //! list and read its files, read-only, the way the app's Files does
 //! ([`crate::files`]), and sign in to model providers here, on this
-//! machine's `auth.json`, the way the app's Sign in does ([`crate::login`]);
+//! machine's `auth.json`, the way the app's Sign in does ([`crate::login`]),
+//! and open byte streams to this machine's loopback ports and list what it
+//! serves for previews, what the host's preview gateway reaches here
+//! through ([`crate::tcp`], [`crate::previews`]);
 //! anyone else is refused all of them
 //! ([`Via::runs_programs`]). Made host
 //! (`make_host`), it keeps the owner's machine list ([`crate::role`]),
@@ -187,6 +190,8 @@ const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
 const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
+const NOT_OWNER_TCP: &str = "only this machine's owner may open its ports";
+const NOT_OWNER_PREVIEWS: &str = "only this machine's owner may list its previews";
 
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
@@ -346,6 +351,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         #[cfg(unix)]
         terminals,
         logins: Arc::default(),
+        tcp: crate::tcp::Streams::new(),
+        previews: Mutex::default(),
         web: Mutex::new(Web {
             switch: web_switch,
             local: options.web_local,
@@ -354,6 +361,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             retry: None,
             gateway_port,
             gateway: None,
+            gateway_hub: None,
             gateway_error: None,
         }),
     });
@@ -472,6 +480,9 @@ pub fn hello(terminals: bool) -> Value {
     hello["files"] = json!(true);
     // It signs in to providers here for the same clients (plain::runs_login).
     hello["login"] = json!(true);
+    // It opens this machine's loopback ports and lists what they serve for
+    // previews, for the same clients (plain::runs_tcp).
+    hello["tcp"] = json!(true);
     // It says what its desktop app wears (wire::supports_theme).
     hello["theme"] = json!(true);
     if terminals {
@@ -540,9 +551,19 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    /// Streams to this machine's ports ([`crate::tcp`]), for the same
+    /// clients.
+    tcp: crate::tcp::Streams,
+    /// What this machine serves for previews, read for the phone access and
+    /// preview gateway ports it was made for.
+    previews: Mutex<Option<KeptPreviews>>,
     // Drop last: detached client workers and other fields may still write.
     _ownership: Option<Arc<std::fs::File>>,
 }
+
+/// What this machine serves for previews, and the phone access and preview
+/// gateway ports it leaves out.
+type KeptPreviews = ((u16, u16), Arc<crate::previews::Previews>);
 
 /// Phone access: how it is switched, and while it serves, where.
 struct Web {
@@ -558,6 +579,8 @@ struct Web {
     gateway_port: u16,
     /// The preview gateway, while it serves with phone access.
     gateway: Option<gateway::Running>,
+    /// The hub the preview gateway serves with, while it does.
+    gateway_hub: Option<Weak<Hub>>,
     /// Why the preview gateway doesn't serve although phone access does.
     gateway_error: Option<String>,
 }
@@ -1846,8 +1869,9 @@ impl Server {
         if let Some(terminals) = &self.terminals {
             terminals.detach(number);
         }
-        // Its sign-in helpers stop with it.
+        // Its sign-in helpers stop with it, and its streams close.
         self.logins.detach(number);
+        self.tcp.detach(number);
         self.state
             .lock()
             .unwrap()
@@ -2040,13 +2064,15 @@ impl Server {
     /// Keep the preview gateway serving exactly while phone access does, as
     /// `web` now stands: started beside it (its port taken, or its key not
     /// kept: tried again with it, every [`WEB_RETRY`]), on phone access's
-    /// port changing started again. Why it doesn't serve is kept for `hosting`; on phone
-    /// access's own port (each saved by another run, or phone access
-    /// switched there) it is never tried, which would only fail again. The
-    /// gateway to stop, out of the lock.
+    /// port or its hub changing started again (with no hub, stopped). Why it
+    /// doesn't serve is kept for `hosting`; on phone access's own port (each
+    /// saved by another run, or phone access switched there) it is never
+    /// tried, which would only fail again. The gateway to stop, out of the
+    /// lock.
     fn apply_gateway(self: &Arc<Self>, web: &mut Web) -> Option<gateway::Running> {
         let Some(phone) = web.running.as_ref().map(|running| running.port) else {
             web.gateway_error = None;
+            web.gateway_hub = None;
             return web.gateway.take();
         };
         if web.gateway_port == phone {
@@ -2061,26 +2087,41 @@ impl Server {
             web.gateway_error = Some(why);
             // Phone access serves: nothing to try again.
             web.retry = None;
+            web.gateway_hub = None;
             return web.gateway.take();
         }
-        if web
-            .gateway
-            .as_ref()
-            .is_some_and(|running| (running.port, running.phone) == (web.gateway_port, phone))
+        // The hub phone access serves, whose machines it previews too.
+        let hub = self.hub.lock().unwrap().clone();
+        let same_hub = match (&web.gateway_hub, &hub) {
+            (Some(serving), Some(hub)) => Weak::ptr_eq(serving, &Arc::downgrade(hub)),
+            _ => false,
+        };
+        if same_hub
+            && web
+                .gateway
+                .as_ref()
+                .is_some_and(|running| (running.port, running.phone) == (web.gateway_port, phone))
         {
             // Both serve: nothing to try again.
             web.retry = None;
             return None;
         }
         // Stopped first: started again, it takes the same port.
+        web.gateway_hub = None;
         if let Some(stale) = web.gateway.take() {
             stale.stop();
         }
-        let started = gateway::bind(web.gateway_port, &self.paths.dir)
-            .and_then(|bound| bound.serve(phone, web.local));
+        let started = hub
+            .ok_or_else(|| anyhow::anyhow!(NOT_HOST))
+            .and_then(|hub| {
+                let running = gateway::bind(web.gateway_port, &self.paths.dir)
+                    .and_then(|bound| bound.serve(phone, web.local, hub.clone()))?;
+                Ok((running, hub))
+            });
         match started {
-            Ok(running) => {
+            Ok((running, hub)) => {
                 web.gateway = Some(running);
+                web.gateway_hub = Some(Arc::downgrade(&hub));
                 web.gateway_error = None;
                 web.retry = None;
             }
@@ -2188,12 +2229,14 @@ impl Server {
         if let Some(terminals) = &self.terminals {
             terminals.stop();
         }
+        self.tcp.stop();
         // Before the local endpoint closes and `stop` (the command) returns,
         // so a server started next can listen on the same port.
         self.pairing.lock().unwrap().close();
         let (serving, gateway) = {
             let mut web = self.web.lock().unwrap();
             web.retry = None;
+            web.gateway_hub = None;
             (web.running.take(), web.gateway.take())
         };
         if let Some(gateway) = gateway {
@@ -3181,6 +3224,40 @@ impl Server {
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
+            // A stream to a port here reaches what runs here: the owner's,
+            // as running a program here is.
+            DeviceMessage::TcpOpen { .. }
+            | DeviceMessage::TcpData { .. }
+            | DeviceMessage::TcpAck { .. }
+            | DeviceMessage::TcpClose { .. } => {
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_TCP.into());
+                }
+                let connection = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .client(number)
+                    .map(|client| client.connection.clone())
+                    .ok_or("the client's connection is closed")?;
+                let own = self.own_ports();
+                self.tcp
+                    .act(number, &connection, &own, message)
+                    .map_err(Refusal::from)
+            }
+            // What runs here, and which processes: the owner's to read,
+            // listed on a thread of its own (it probes each port).
+            DeviceMessage::Previews { id } => {
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_PREVIEWS.into());
+                }
+                let previews = self.previews();
+                self.answer_apart(number, "previews", move |_| {
+                    wire::previews_result(&id, &previews.entry())
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not list them: {error}")))
+            }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
             DeviceMessage::NotifyTest { channel } => {
@@ -3201,11 +3278,32 @@ impl Server {
         }
     }
 
-    /// What this machine serves for previews, without phone access's port
-    /// `phone` and the gateway's `gateway`, whose key it says while that
-    /// runs ([`Self::gateway_key`]). Its projects are this server's
-    /// sessions' ([`Self::session_folders`]).
+    /// The ports this server serves phone access and the preview gateway
+    /// on, as switched: never opened as a stream ([`crate::tcp`]).
+    fn own_ports(&self) -> [u16; 2] {
+        let web = self.web.lock().unwrap();
+        [web.switch.port, web.gateway_port]
+    }
+
+    /// What this machine serves for previews, without its own ports: kept
+    /// a few seconds ([`crate::previews::Previews`]), read anew once those
+    /// ports change.
+    fn previews(self: &Arc<Self>) -> Arc<crate::previews::Previews> {
+        let [phone, gateway] = self.own_ports();
+        self.previews_for(phone, gateway)
+    }
+
+    /// [`Self::previews`] without phone access's port `phone` and the
+    /// gateway's `gateway`, whose key it says while that runs
+    /// ([`Self::gateway_key`]): phone access's `api/previews` shares it. Its
+    /// projects are this server's sessions' ([`Self::session_folders`]).
     fn previews_for(self: &Arc<Self>, phone: u16, gateway: u16) -> Arc<crate::previews::Previews> {
+        let mut kept = self.previews.lock().unwrap();
+        if let Some((ports, previews)) = kept.as_ref()
+            && *ports == (phone, gateway)
+        {
+            return previews.clone();
+        }
         let server = Arc::downgrade(self);
         let key = Box::new(move || match server.upgrade() {
             Some(server) => server.gateway_key(),
@@ -3218,7 +3316,9 @@ impl Server {
                 .map(|server| server.session_folders())
                 .unwrap_or_default()
         });
-        Arc::new(crate::previews::Previews::new(phone, gateway, key, folders))
+        let previews = Arc::new(crate::previews::Previews::new(phone, gateway, key, folders));
+        *kept = Some(((phone, gateway), previews.clone()));
+        previews
     }
 
     /// The key the preview gateway lets in with, while it runs; else why it
@@ -5450,6 +5550,8 @@ mod tests {
             #[cfg(unix)]
             terminals,
             logins: Arc::default(),
+            tcp: crate::tcp::Streams::new(),
+            previews: Mutex::default(),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 local: false,
@@ -5458,6 +5560,7 @@ mod tests {
                 retry: None,
                 gateway_port: gateway::DEFAULT_PORT,
                 gateway: None,
+                gateway_hub: None,
                 gateway_error: None,
             }),
             paths,
@@ -6359,5 +6462,97 @@ mod tests {
         ] {
             assert!(Options::parse(&args(wrong)).is_err(), "{wrong:?}");
         }
+    }
+
+    /// The preview gateway previews the machines of the hub phone access
+    /// serves with now: once the hub is another, the gateway asks the new
+    /// one (it serves again on its port); with no hub, it stops, saying
+    /// why, instead of keeping the hub it started with.
+    #[test]
+    fn the_preview_gateway_follows_the_hub() {
+        use std::io::{Read as _, Write as _};
+        let server = test_server(
+            "gateway-hub",
+            #[cfg(unix)]
+            None,
+        );
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let free = || {
+            std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let (phone, gateway_port) = (free(), free());
+        let idle = Hub::following_none();
+        *server.hub.lock().unwrap() = Some(idle.clone());
+        let previews = server.previews_for(phone, gateway_port);
+        let running = web::bind(phone, &server.paths.dir)
+            .unwrap()
+            .serve(idle, true, previews)
+            .unwrap();
+        let key = {
+            let mut web = server.web.lock().unwrap();
+            (web.local, web.gateway_port, web.running) = (true, gateway_port, Some(running));
+            assert!(server.apply_gateway(&mut web).is_none());
+            assert!(web.gateway.is_some(), "{:?}", web.gateway_error);
+            web.gateway.as_ref().unwrap().key.clone()
+        };
+        // The status `/__gentle/open` answers for a machine `box` follows.
+        let open = || {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", gateway_port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(
+                socket,
+                "GET /__gentle/open?machine=tailscale%3A%2F%2Fbox&port=5173&key={key} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{gateway_port}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = socket.read_to_string(&mut answer);
+            answer.split(' ').nth(1).unwrap_or_default().to_string()
+        };
+        assert_eq!(open(), "404", "the idle hub follows no machine");
+
+        // Another hub, which follows `box` (out of reach, but followed).
+        let following = Hub::start(
+            server.paths.clone(),
+            "test".into(),
+            &[json!({"name": "box", "host": "127.0.0.1", "port": free(),
+                "fingerprint": "tailscale://box"})],
+        );
+        *server.hub.lock().unwrap() = Some(following.clone());
+        let stopped = server.apply_gateway(&mut server.web.lock().unwrap());
+        assert!(stopped.is_none());
+        assert_eq!(open(), "303", "the gateway kept the hub it started with");
+
+        // No hub: the gateway stops.
+        *server.hub.lock().unwrap() = None;
+        let stopped = {
+            let mut web = server.web.lock().unwrap();
+            let stopped = server.apply_gateway(&mut web);
+            assert_eq!(web.gateway_error.as_deref(), Some(NOT_HOST));
+            assert!(web.gateway.is_none());
+            // Not tried again here: the test drives it.
+            web.retry = None;
+            stopped
+        };
+        if let Some(stopped) = stopped {
+            stopped.stop();
+        }
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", gateway_port)).is_err(),
+            "the gateway still serves without a hub"
+        );
+
+        following.stop();
+        let running = server.web.lock().unwrap().running.take();
+        if let Some(running) = running {
+            running.stop();
+        }
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 }

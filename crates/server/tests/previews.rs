@@ -134,7 +134,8 @@ impl Drop for Scratch {
 /// system's ephemeral range (Linux 32768-60999, macOS 49152-65535), where
 /// port 0 and outgoing connections take theirs, so none of those lands on
 /// it meanwhile. The other test files pick theirs apart: gateway.rs
-/// 10000-12499, server.rs 20000-29999. Still only free when looked at: what binds it
+/// 10000-12499, remote_gateway.rs 12500-14999, tcp.rs 17500-19999,
+/// server.rs 20000-29999. Still only free when looked at: what binds it
 /// itself takes another when it was taken first ([`listen`]).
 fn free_port() -> u16 {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -193,6 +194,17 @@ fn serve(
     gateway: u16,
     env: &[(&str, &Path)],
 ) -> (Connection, String) {
+    serve_with(scratch, phone, gateway, env, &[])
+}
+
+/// [`serve`], the host's list of other machines `machines`.
+fn serve_with(
+    scratch: &Scratch,
+    phone: u16,
+    gateway: u16,
+    env: &[(&str, &Path)],
+    machines: &[Value],
+) -> (Connection, String) {
     let started = scratch
         .command("start")
         .arg(format!("--web={phone}"))
@@ -203,7 +215,7 @@ fn serve(
         .unwrap();
     assert!(started.status.success(), "{started:?}");
     let client = scratch.client();
-    client.send(&relay::make_host(&[])).unwrap();
+    client.send(&relay::make_host(machines)).unwrap();
     let web = web_of(&client);
     assert_eq!(web.error, None);
     assert_eq!(web.prefix.len(), 64);
@@ -1564,7 +1576,6 @@ fn previews_list_no_devices_for_a_stale_hub_record() {
 /// A folder of stand-in programs (`name`, its script) the server finds
 /// before any other, as its login shell's PATH says: the PATH and the
 /// login shell (`SHELL`) to start the server with.
-#[cfg(target_os = "macos")]
 fn stand_in_programs(scratch: &Scratch, programs: &[(&str, String)]) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = scratch.0.join("bin");
@@ -1583,6 +1594,39 @@ fn stand_in_programs(scratch: &Scratch, programs: &[(&str, String)]) -> (PathBuf
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     (PathBuf::from(path), shell)
+}
+
+/// How machine `id` stands in the hub, as `GET api/events` first says.
+fn machine_status(phone: u16, prefix: &str, id: &str) -> Value {
+    let mut socket = TcpStream::connect(("127.0.0.1", phone)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let request = format!("GET /{prefix}/api/events HTTP/1.1\r\nHost: 127.0.0.1:{phone}\r\n\r\n");
+    socket.write_all(request.as_bytes()).unwrap();
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&seen).into_owned();
+        if let Some(data) = text
+            .split("event: machines\ndata: ")
+            .nth(1)
+            .and_then(|rest| rest.split_once("\n\n"))
+            .map(|(data, _)| data)
+        {
+            let machines: Value = serde_json::from_str(data).unwrap();
+            return machines
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|machine| machine["id"] == id)
+                .map_or(Value::Null, |machine| machine["status"].clone());
+        }
+        match socket.read(&mut chunk) {
+            Ok(0) | Err(_) => panic!("no machines came: {text}"),
+            Ok(read) => seen.extend_from_slice(&chunk[..read]),
+        }
+    }
 }
 
 /// A port is listed as the listener it is reached on: when one process
@@ -1750,6 +1794,70 @@ fn previews_list_the_device_hub_at_once_and_its_devices_once_read() {
             {"id": "emulator-5554", "name": "Pixel 9", "platform": "android"},
         ]}),
         "{later}"
+    );
+}
+
+/// Another machine whose server never answers `previews` is listed with no
+/// servers and why, once the 8 s it has are up; this machine's own listing
+/// runs meanwhile, not before (here `tailscale serve status` takes 6 s).
+#[test]
+fn previews_list_a_machine_that_never_answers_without_waiting_for_this_one_first() {
+    let _serial = serial();
+    let scratch = Scratch::new("silent");
+    let tailscale = stand_in_tailscale(&scratch, &json!({}));
+    std::fs::write(
+        &tailscale,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in status) cat '{dir}/status.json' ;; \
+             serve) sleep 6; cat '{dir}/serve.json' ;; esac\n",
+            dir = scratch.0.display()
+        ),
+    )
+    .unwrap();
+    // A server of today that says hello, then never answers anything.
+    let ssh = "#!/bin/sh\nread -r hello || exit 1\n\
+               printf '%s\\n' '{\"type\":\"hello\",\"version\":1,\"tcp\":true}'\n\
+               while read -r ignored; do :; done\n";
+    let (path, shell) = stand_in_programs(&scratch, &[("ssh", ssh.to_string())]);
+    let (phone, gateway) = (free_port(), free_port());
+    let silent = json!({"name": "silent", "host": "me@silent", "port": 22,
+        "fingerprint": "ssh://me@silent"});
+    let (_client, prefix) = serve_with(
+        &scratch,
+        phone,
+        gateway,
+        &[
+            ("GENTLE_SHELL_TAILSCALE", &tailscale),
+            ("PATH", &path),
+            ("SHELL", &shell),
+        ],
+        &[silent],
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while machine_status(phone, &prefix, "ssh://me@silent") != "connected" {
+        assert!(Instant::now() < until, "the silent machine never connected");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let asked = Instant::now();
+    let answer = previews(phone, &prefix);
+    let took = asked.elapsed();
+    let machines = answer["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 2, "{answer}");
+    assert_eq!(machines[0]["machine"], "this", "{answer}");
+    assert_eq!(
+        machines[1],
+        json!({"machine": "ssh://me@silent", "name": "silent", "servers": [],
+            "devices": null, "error": "silent is not reachable"}),
+        "{answer}"
+    );
+    assert!(
+        took >= Duration::from_secs(7),
+        "it didn't wait for the machine: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(12),
+        "this machine's listing ran first: {took:?}"
     );
 }
 

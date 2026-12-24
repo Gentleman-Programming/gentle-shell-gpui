@@ -14,8 +14,10 @@
 //! owner (`tailnet.rs`). Made host, it keeps the owner's machine list
 //! (`role.rs`), keeps those machines connected (`hub.rs`) and, with
 //! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`),
-//! and beside it the preview gateway for what projects serve on this
-//! machine (`gateway.rs`). From a
+//! and beside it the preview gateway for what projects serve on its
+//! machines (`gateway.rs`). For its owner it opens byte streams to its own
+//! machine's ports, what a host reaches another machine's previews by
+//! (`tcp.rs`). From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
 //!
@@ -59,6 +61,7 @@ mod saved;
 mod scene;
 mod service;
 mod tailnet;
+mod tcp;
 #[cfg(unix)]
 mod terminal;
 mod theme;
@@ -113,9 +116,9 @@ Options (run, start, install):
   --web-gateway=PORT          The preview gateway's port (47473 by default,
                               not phone access's): while phone access serves,
                               it serves on loopback (127.0.0.1 and ::1) what
-                              your projects serve on this machine (a dev
-                              server, its live reload, a running simulator),
-                              for the phone;
+                              your projects serve on this machine and the
+                              others of its list (a dev server, its live
+                              reload, a running simulator), for the phone;
                               put it behind `tailscale serve --bg
                               --https=<port> http://127.0.0.1:<gateway port>`;
                               only this machine's owner in Tailscale gets in

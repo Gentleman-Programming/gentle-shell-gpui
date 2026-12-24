@@ -88,8 +88,9 @@ impl Drop for Scratch {
 /// A loopback port nothing listens on, from 10000-12499: below every
 /// system's ephemeral range (Linux 32768-60999, macOS 49152-65535), where
 /// port 0 and outgoing connections take theirs, so none of those lands on
-/// it meanwhile. The other test files pick theirs apart: previews.rs
-/// 15000-17499, server.rs 20000-29999. Still only free when looked at: what binds it itself
+/// it meanwhile. The other test files pick theirs apart: remote_gateway.rs
+/// 12500-14999, previews.rs 15000-17499, tcp.rs 17500-19999, server.rs
+/// 20000-29999. Still only free when looked at: what binds it itself
 /// takes [`bind_free`].
 fn free_port() -> u16 {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -219,8 +220,9 @@ fn key_of(scratch: &Scratch) -> String {
     key
 }
 
-/// The `__gentle_target` value that names `port` on `machine`, signed as the
-/// gateway signs it with its `key`: `<machine>:<port>:<signature>`, the signature
+/// The `__gentle_target` value that names `port` on `machine` (its id
+/// percent-encoded as the gateway writes it), signed as the gateway signs it
+/// with its `key`: `<machine>:<port>:<signature>`, the signature
 /// HMAC-SHA256 of `<machine>:<port>` keyed by the key's text, in lowercase
 /// hex.
 fn signed_target(key: &str, machine: &str, port: u16) -> String {
@@ -578,7 +580,7 @@ fn open_and_quiet(socket: &mut TcpStream) {
 /// opens a preview (cookie, 303), its requests reach the dev server
 /// rewritten as if made there, and the answer comes back byte for byte; a
 /// WebSocket upgrade is spliced both ways; ports that aren't previews and
-/// another machine are refused.
+/// machines the host doesn't follow are refused.
 #[test]
 fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     let scratch = Scratch::new("gwowner");
@@ -804,7 +806,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
         );
         assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
     }
-    // Another machine.
+    // A machine the host doesn't follow.
     let answer = get(
         &format!("/__gentle/open?machine=ssh%3A%2F%2Fme%40box&port={up}&key={key}"),
         owner,
@@ -812,7 +814,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     assert_eq!(status(&answer), 404, "{}", text(&answer));
     assert_eq!(
         serde_json::from_str::<Value>(&body(&answer)).unwrap(),
-        json!({"error": "there are no previews of \"ssh://me@box\", only of this machine"})
+        json!({"error": "there is no machine \"ssh://me@box\""})
     );
     let answer = get(
         "/",

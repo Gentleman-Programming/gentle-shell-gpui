@@ -1,7 +1,8 @@
-//! Previews: what a project serves on this machine (a dev server, its HMR
-//! WebSocket) for the phone, over plain HTTP/1.1 on loopback (`127.0.0.1`,
-//! and `::1` when the machine has it; its port taken by another program on
-//! either, it doesn't serve), for `tailscale serve --bg
+//! Previews: what a project serves on this machine or on another machine of
+//! the host's list (a dev server, its HMR WebSocket) for the phone, over
+//! plain HTTP/1.1 on loopback (`127.0.0.1`, and `::1` when the machine has
+//! it; its port taken by another program on either, it doesn't serve), for
+//! `tailscale serve --bg
 //! --https=<port> http://127.0.0.1:<gateway port>` to put HTTPS in front of
 //! on the owner's tailnet. It serves at the root path, so a page's absolute
 //! URLs work without touching the project, on its own port
@@ -37,8 +38,11 @@
 //!   header, any value) gets 403 with nothing forwarded and nothing opened:
 //!   a worker registered at the gateway's root would see the key in the
 //!   phone's next `/__gentle/open`, so a project's service worker never
-//!   runs in a preview. Its port is reached on this machine's loopback.
-//!   The request head is rewritten as if made on this machine
+//!   runs in a preview. A port of this machine ([`crate::hub::THIS`]) is
+//!   reached on its loopback; one of another machine the hub follows,
+//!   through a stream on one of the hub's few connections to that machine's
+//!   server ([`Hub::open_stream`]), which reaches its own loopback. The
+//!   request head is rewritten as if made on the preview's machine
 //!   ([`forward_head`]): `Host: localhost:<port>`, an `Origin`
 //!   `http://localhost:<port>`, no header that says otherwise
 //!   (`Tailscale-*`, `X-Forwarded-*`, `Forwarded`), no [`COOKIE`] nor
@@ -85,12 +89,15 @@
 //!
 //! The desktop app's device hub (`expo-device-hub`), on the port its record
 //! names ([`previews::hub_port`]), is only watched and touched through here,
-//! one running simulator or emulator at a time. It opens only with
+//! one running simulator or emulator at a time. Another machine's server
+//! says whether a port is its hub as it opens each stream
+//! ([`crate::hub::Upstream::device_hub`]), before anything is written to it;
+//! refused, the stream is closed. When a machine has a record that can't be
+//! read, any of its ports may be the hub's: 502 for them all. It opens only with
 //! [`DEVICE_PARAM`]`=<id>` in `/__gentle/open`'s `path`, which the preview's
 //! signed cookie then names too: 403 without one, 400 when it isn't an id
 //! ([`device_id`]), and 403 for a device on any other port, that of a hub
-//! gone since included. When its record is there but can't be read, any port may
-//! be the hub's: 502 for them all. Of it goes on only what [`hub_ask`] lists, whoever
+//! gone since included. Of it goes on only what [`hub_ask`] lists, whoever
 //! asks; the rest gets 403 before anything is forwarded:
 //!
 //! - its page and what that is made of. The page gets, in the picker's
@@ -102,8 +109,10 @@
 //! - the device's state and its video, MJPEG or H.264 over HTTP or, for an
 //!   emulator, on its WebSocket. An iOS simulator's video starts with
 //!   `POST` [`HUB_START`], which starts the simulator too when it is off: it
-//!   goes on only once the hub says this one runs, written by the gateway
-//!   ([`hub_start`]), whatever the browser's named;
+//!   goes on only once the hub, asked right then ([`running`]), says this
+//!   one runs, written by the gateway ([`hub_start`]), whatever the
+//!   browser's named; one that stops in the instant between would start
+//!   again;
 //! - its WebSockets: the list of devices (which the hub only sends: other
 //!   devices' names show in it), and the device's own input. That one
 //!   carries, all alike, touches, keys, text and the buttons (Home, app
@@ -136,12 +145,18 @@
 //! send first: they can't sign it. A request
 //! that names an `Origin` other than the gateway's own as the browser sees
 //! it (the scheme `X-Forwarded-Proto` says, else `http`, and its `Host`)
-//! gets 403, a WebSocket's too. Never previewed (403): port 0, phone
-//! access's port and the gateway's own, so it never forwards to itself or
-//! around phone access's prefix. A machine other than this one
-//! ([`crate::hub::THIS`]) gets 404, before anything is forwarded. A proxy's
-//! request (another host's URL, `CONNECT`, `*`) and a header value that
-//! isn't UTF-8 get 400.
+//! gets 403, a WebSocket's too. Never previewed (403): port 0 of any
+//! machine, and this machine's phone access's port and the gateway's own,
+//! so it never forwards to itself or around phone access's prefix; another
+//! machine's server refuses its own, also 403 ([`refusal_there`]). What
+//! another machine's server says of itself the phone reads said of that
+//! machine. A proxy's request (another host's
+//! URL, `CONNECT`, `*`) and a header value that isn't UTF-8 get 400. A
+//! machine is named by its id in the host's list ([`machine_id`]: printable
+//! ASCII without spaces, 400 otherwise), kept in [`COOKIE`] percent-encoded
+//! so the cookie never carries a separator or a line break; one the hub
+//! doesn't follow gets 404, one whose server is too old to open its ports
+//! 501, both before anything is forwarded.
 //!
 //! Limits: [`CONNECTIONS`] at once, apart from phone access's: one more
 //! gets 503 with `Retry-After: 1` and is closed (past [`REFUSING`] such
@@ -153,13 +168,16 @@
 //! escapes decode as UTF-8 (400 otherwise); a body whose length can't be
 //! told (both framings, another coding, differing lengths) gets 400, and an
 //! upgrade carries none; the dev server reached within [`CONNECT_DEADLINE`]
-//! on `127.0.0.1` or `::1`, answering HTTP/1.x with a head of at most
-//! [`ANSWER_HEAD_LIMIT`] bytes and [`ANSWER_HEADERS`] headers (502
-//! otherwise). Each write to the dev server ends within phone
-//! access's write deadline. A request's body may take as long as it needs
-//! while it keeps coming; with nothing of it for [`BODY_IDLE`] while the
-//! gateway waits for more (not for the dev server to take what came), the
-//! dev server's connection is cut and the client gets 408, or only its
+//! on `127.0.0.1` or `::1` (another machine's as its server reaches it,
+//! the stream opened within the hub's answer deadline; unreached, refused
+//! there or nothing answering, 502 with why), answering HTTP/1.x with a
+//! head of at most [`ANSWER_HEAD_LIMIT`] bytes and [`ANSWER_HEADERS`]
+//! headers (502 otherwise). Each write to the dev server ends within phone
+//! access's write deadline (another machine's stream is cut past it, by the
+//! gateway's own clock, [`Timed`]). A request's body may take as long as it
+//! needs while it keeps coming; with nothing of it for [`BODY_IDLE`] while
+//! the gateway waits for more (not for the dev server to take what came),
+//! the dev server's connection is cut and the client gets 408, or only its
 //! connection closed when the answer began. Once its request is all sent,
 //! body included, the dev server begins its answer (its final head, whatever
 //! interim ones came before, or 101)
@@ -176,8 +194,9 @@
 //! begins there is no deadline for it: its body or a WebSocket lasts as
 //! long as both sides keep it, however quiet, and stopping the gateway cuts every
 //! one, kept connections waiting for a request too. Only a spliced client
-//! that stops sending, or is gone, which looks the same, tells the dev server
-//! so, which may still answer for [`SPLICE_LEFT`]; then it is cut.
+//! that stops sending, or is gone, which looks the same, tells this machine's
+//! dev server so, which may still answer for [`SPLICE_LEFT`]; then it is cut.
+//! Another machine's stream has no half to close and is cut whole at once.
 //! Closing, what the client still sends is read and dropped for up to
 //! [`LINGER`], so the answer isn't lost to a reset.
 
@@ -194,7 +213,9 @@ use anyhow::{Context as _, Result};
 use ring::hmac;
 use serde_json::json;
 
-use crate::hub::THIS;
+use pi_rpc::remote::relay as wire;
+
+use crate::hub::{Failure, Hub, THIS};
 use crate::previews;
 use crate::web::{self, Request, Slot};
 
@@ -202,7 +223,8 @@ use crate::web::{self, Request, Slot};
 pub const DEFAULT_PORT: u16 = 47473;
 
 /// The cookie that names the preview: `<machine>:<port>:<signature>`, the
-/// signature the gateway's key's ([`Target::cookie`]).
+/// machine id percent-encoded and the signature the gateway's key's
+/// ([`Target::cookie`]).
 const COOKIE: &str = "__gentle_target";
 
 /// The cookie that carries the gateway's key ([`Gate::key`]), which every
@@ -316,6 +338,9 @@ const PICKER_TAG: &[u8] = b"<script src=\"/__gentle/picker.js\" defer></script>"
 /// as it came. `tests/gateway.rs` keeps a copy: change both together.
 const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 
+/// The longest machine id a preview names.
+const MACHINE_ID_LIMIT: usize = 512;
+
 /// The query parameter that pins a device hub's page to one device.
 const DEVICE_PARAM: &str = "__gentle_device";
 
@@ -392,20 +417,20 @@ pub fn bind(port: u16, state: &Path) -> Result<Bound> {
 }
 
 impl Bound {
-    /// Serve previews of this machine beside phone access on `phone`;
-    /// `local`: without `Tailscale-User-Login` too (`--web-local`). Failing,
-    /// nothing it started is left listening.
-    pub fn serve(self, phone: u16, local: bool) -> Result<Running> {
+    /// Serve previews of this machine and of `hub`'s beside phone access on
+    /// `phone`; `local`: without `Tailscale-User-Login` too
+    /// (`--web-local`). Failing, nothing it started is left listening.
+    pub fn serve(self, phone: u16, local: bool, hub: Arc<Hub>) -> Result<Running> {
         let gate = Arc::new(Gate {
             port: self.port,
             phone,
             local,
             key: self.key.clone(),
             machine: web::Seen::default(),
+            hub,
             answer_deadline: limit("ANSWER", ANSWER_DEADLINE),
             body_idle: limit("BODY", BODY_IDLE),
-            hub: previews::hub_port,
-            runs: previews::runs,
+            device_hub: previews::hub_port,
         });
         let open = Arc::new(AtomicUsize::new(0));
         let busy = Arc::new(Busy::default());
@@ -454,17 +479,17 @@ struct Gate {
     /// `<state>/gateway-key`.
     key: String,
     machine: web::Seen,
+    /// The machines previews are on.
+    hub: Arc<Hub>,
     /// How long a dev server may take to begin its answer once its request
     /// is all sent: [`ANSWER_DEADLINE`].
     answer_deadline: Duration,
     /// How long a request's body may stop coming: [`BODY_IDLE`].
     body_idle: Duration,
     /// The port of this machine's desktop app's device hub, or why it can't
-    /// be told ([`previews::hub_port`]).
-    hub: fn() -> Result<Option<u16>, String>,
-    /// Whether the device with an id runs on the hub on a port; why that
-    /// can't be told ([`previews::runs`]).
-    runs: fn(u16, &str) -> Result<bool, String>,
+    /// be told ([`previews::hub_port`]). Another machine's server says its
+    /// own as it opens a stream ([`crate::hub::Upstream::device_hub`]).
+    device_hub: fn() -> Result<Option<u16>, String>,
 }
 
 impl Gate {
@@ -480,64 +505,47 @@ impl Gate {
 
     /// Whether `target` may be previewed; the status and why not.
     fn previewable(&self, target: &Target) -> Result<(), (u16, String)> {
-        if [0, self.phone, self.port].contains(&target.port) {
+        let own = target.machine == THIS && [self.phone, self.port].contains(&target.port);
+        if target.port == 0 || own {
             return Err((403, format!("port {} is not a preview", target.port)));
         }
-        if target.machine != THIS {
-            let why = format!(
-                "there are no previews of {:?}, only of this machine",
-                target.machine
-            );
-            return Err((404, why));
-        }
-        Ok(())
+        self.hub.opens_ports(&target.machine).map_err(refusal)
     }
 
-    /// Whether `target` is this machine's device hub opened on a device, or
-    /// anything else opened on none; the status and why not. Whoever asks:
-    /// the hub is never opened but on one device, nor a port that may be it.
-    fn pinned(&self, target: &Target) -> Result<(), (u16, String)> {
-        let hub = (self.hub)().map_err(|why| (502, why))? == Some(target.port);
-        match (&target.device, hub) {
-            (Some(_), true) | (None, false) => Ok(()),
-            (None, true) => Err((403, "the device hub opens only on a running device".into())),
-            (Some(_), false) => Err((
-                403,
-                format!("the device hub isn't on port {} any more", target.port),
-            )),
-        }
+    /// Whether `target`'s port on this machine is its device hub's.
+    fn hub_here(&self, target: &Target) -> Result<bool, String> {
+        (self.device_hub)().map(|port| port == Some(target.port))
     }
 
-    /// What `request`, whose body is `body`, may ask of `target`, and what
-    /// its answer goes out with; the status and why not. Only the device
-    /// hub's are limited ([`hub_ask`]).
-    fn asks<'a>(
-        &self,
-        target: &'a Target,
-        request: &Request,
-        body: Body,
-    ) -> Result<(Option<HubAsk>, Dress<'a>), (u16, String)> {
-        self.pinned(target)?;
-        let Some(id) = &target.device else {
-            return Ok((None, Dress::Picker));
-        };
-        let refused = |why: &str| Err((403, format!("the device hub {why} {id} here")));
-        match hub_ask(request, id) {
-            Some(HubAsk::Page) if body == Body::Empty => {
-                Ok((Some(HubAsk::Page), Dress::Pinned(id)))
-            }
-            Some(HubAsk::Start) => match (self.runs)(target.port, id) {
-                Ok(true) => Ok((Some(HubAsk::Start), Dress::Bare)),
-                Ok(false) => refused("doesn't start"),
-                Err(why) => Err((502, why)),
-            },
-            Some(ask) if body == Body::Empty => Ok((Some(ask), Dress::Bare)),
-            _ => refused("only shows, and passes touches to,"),
-        }
-    }
-
-    /// A connection to `target`'s port on this machine's loopback.
+    /// A connection to `target`'s port: on this machine's loopback, or a
+    /// stream to another machine's through its server; nothing sent on it
+    /// yet. Refused, and closed, when that port is its machine's device hub
+    /// and no device is pinned, or the other way round ([`pinned`]).
     fn reach(&self, target: &Target) -> Result<Preview, (u16, String)> {
+        if target.machine != THIS {
+            let upstream = self
+                .hub
+                .open_stream(&target.machine, target.port)
+                .map_err(refusal_there)?;
+            let cut = upstream.cut.clone();
+            let hub = upstream.device_hub.ok_or_else(|| {
+                let port = target.port;
+                format!("that machine can't tell whether port {port} is its device hub")
+            });
+            if let Err(refused) = pinned(target, hub) {
+                cut();
+                return Err(refused);
+            }
+            let writer = Timed::new(upstream.writer, cut.clone(), web::WRITE_DEADLINE)
+                .map_err(|error| (502, format!("could not reach the preview: {error}")))?;
+            return Ok(Preview {
+                reader: upstream.reader,
+                writer: Box::new(writer),
+                said_all: cut.clone(),
+                cut,
+            });
+        }
+        pinned(target, self.hub_here(target))?;
         let socket = connect(target.port).ok_or_else(|| {
             let why = format!("nothing answers on port {} of this machine", target.port);
             (502, why)
@@ -548,15 +556,134 @@ impl Gate {
                 .try_clone()
                 .map_err(|error| (502, format!("could not use the connection: {error}")))
         };
-        let (reader, cutter) = (cloned()?, cloned()?);
+        let (reader, cutter, closer) = (cloned()?, cloned()?, cloned()?);
         Ok(Preview {
-            reader,
-            writer: socket,
+            reader: Box::new(reader),
+            writer: Box::new(socket),
             cut: Arc::new(move || {
                 let _ = cutter.shutdown(Shutdown::Both);
             }),
+            said_all: Arc::new(move || {
+                let _ = closer.shutdown(Shutdown::Write);
+            }),
         })
     }
+}
+
+/// Whether `target` is its machine's device hub opened on a device, or
+/// anything else opened on none, as that machine says of its port (`hub`);
+/// the status and why not. Whoever asks: the hub is never opened but on one
+/// device, nor a port that may be it.
+fn pinned(target: &Target, hub: Result<bool, String>) -> Result<(), (u16, String)> {
+    match (&target.device, hub) {
+        (_, Err(why)) => Err((502, why)),
+        (Some(_), Ok(true)) | (None, Ok(false)) => Ok(()),
+        (None, Ok(true)) => Err((403, "the device hub opens only on a running device".into())),
+        (Some(_), Ok(false)) => Err((
+            403,
+            format!("the device hub isn't on port {} any more", target.port),
+        )),
+    }
+}
+
+/// What `request`, whose body is `body`, asks of `target`, and what its
+/// answer goes out with; the status and why not. Only the device hub's are
+/// limited ([`hub_ask`]).
+fn asks<'a>(
+    target: &'a Target,
+    request: &Request,
+    body: Body,
+) -> Result<(Option<HubAsk>, Dress<'a>), (u16, String)> {
+    let Some(id) = &target.device else {
+        return Ok((None, Dress::Picker));
+    };
+    match hub_ask(request, id) {
+        Some(HubAsk::Page) if body == Body::Empty => Ok((Some(HubAsk::Page), Dress::Pinned(id))),
+        Some(HubAsk::Start) => Ok((Some(HubAsk::Start), Dress::Bare)),
+        Some(ask) if body == Body::Empty => Ok((Some(ask), Dress::Bare)),
+        _ => Err((
+            403,
+            format!("the device hub only shows, and passes touches to, {id} here"),
+        )),
+    }
+}
+
+/// Whether device `id` runs, as the device hub `target` is says when asked
+/// now, on a connection of the gateway's own ([`Gate::reach`]), closed
+/// however this ends: 403 when it doesn't, 502 when that can't be told
+/// within [`previews::DEVICES_DEADLINE`]. `client` and that connection are
+/// cut when the gateway stops.
+fn running(
+    gate: &Gate,
+    target: &Target,
+    id: &str,
+    client: &TcpStream,
+    stop: &AtomicBool,
+    spliced: &Spliced,
+) -> Result<(), (u16, String)> {
+    let mut hub = gate.reach(target)?;
+    let _cutting = Cutting(hub.cut.clone());
+    let stopping = || (502, "the preview gateway is stopping".to_string());
+    let _kept = spliced
+        .add(stop, client, hub.cut.clone())
+        .ok_or_else(stopping)?;
+    let late = Arc::new(AtomicBool::new(false));
+    let (done, ended) = mpsc::channel::<()>();
+    let (cut, cut_late) = (hub.cut.clone(), late.clone());
+    std::thread::Builder::new()
+        .name("gateway-devices".into())
+        .spawn(move || {
+            let over = ended.recv_timeout(previews::DEVICES_DEADLINE);
+            if over == Err(mpsc::RecvTimeoutError::Timeout) {
+                cut_late.store(true, Ordering::SeqCst);
+                cut();
+            }
+        })
+        .map_err(|error| (502, format!("could not ask the device hub: {error}")))?;
+    let said = previews::ask_devices(target.port, &mut hub.reader, &mut hub.writer);
+    drop(done);
+    if late.load(Ordering::SeqCst) {
+        return Err((502, previews::DEVICES_LATE.into()));
+    }
+    match said.and_then(|running| running.runs(id)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((403, format!("the device hub doesn't start {id} here"))),
+        Err(why) => Err((502, why)),
+    }
+}
+
+/// What the hub's failure to reach a preview answers.
+fn refusal(failure: Failure) -> (u16, String) {
+    match failure {
+        Failure::Unknown(why) => (404, why),
+        Failure::Unsupported(why) => (501, why),
+        Failure::Unreachable(why) | Failure::Refused(why) => (502, why),
+    }
+}
+
+/// What the hub's failure to open a stream to another machine's port
+/// answers: as [`refusal`], but that machine's server refusing one of its
+/// own ports ([`wire::TCP_OWN_PORT`]) is 403, as this machine's own are,
+/// and what that server says of itself is said of that machine.
+fn refusal_there(failure: Failure) -> (u16, String) {
+    match failure {
+        Failure::Refused(why) if why == wire::TCP_OWN_PORT => (403, there(&why)),
+        Failure::Refused(why) => (502, there(&why)),
+        failure => refusal(failure),
+    }
+}
+
+/// `why`, which another machine's server said of itself, said of that
+/// machine.
+fn there(why: &str) -> String {
+    why.replace("this machine", "that machine")
+        .replace("this server", "that machine's server")
+}
+
+/// Whether `id` may name a machine: printable ASCII, no spaces, at most
+/// [`MACHINE_ID_LIMIT`] bytes.
+fn machine_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MACHINE_ID_LIMIT && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// Whether `id` may name a device to pin a hub's page to: a simulator's
@@ -706,10 +833,89 @@ impl Drop for Cutting {
 
 /// The preview's end of a proxied connection.
 struct Preview {
-    reader: TcpStream,
-    writer: TcpStream,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
     /// Close it both ways.
     cut: Cut,
+    /// Tell it the client sends no more, what it sends still coming: this
+    /// machine's port; another machine's stream has no such half, and is
+    /// cut.
+    said_all: Cut,
+}
+
+/// A writer to another machine's stream whose every write ends within a
+/// deadline, as a write deadline ends one to this machine's port: one that
+/// takes longer cuts the stream. Its own thread keeps the time until it is
+/// dropped.
+struct Timed {
+    writer: Box<dyn Write + Send>,
+    clock: Arc<Clock>,
+}
+
+/// When the write under way began, if one is, and whether its writer is
+/// gone.
+#[derive(Default)]
+struct Clock {
+    state: Mutex<(Option<Instant>, bool)>,
+    changed: Condvar,
+}
+
+impl Clock {
+    /// Call `cut` once a write has taken longer than `deadline`; return when
+    /// the writer is gone.
+    fn keep(&self, deadline: Duration, cut: &dyn Fn()) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            state = match *state {
+                (_, true) => return,
+                (None, false) => self.changed.wait(state).unwrap(),
+                (Some(began), false) => {
+                    let left = (began + deadline).saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        drop(state);
+                        cut();
+                        return;
+                    }
+                    self.changed.wait_timeout(state, left).unwrap().0
+                }
+            };
+        }
+    }
+
+    fn set(&self, began: Option<Instant>, gone: bool) {
+        *self.state.lock().unwrap() = (began, gone);
+        self.changed.notify_all();
+    }
+}
+
+impl Timed {
+    fn new(writer: Box<dyn Write + Send>, cut: Cut, deadline: Duration) -> std::io::Result<Self> {
+        let clock = Arc::new(Clock::default());
+        let kept = clock.clone();
+        std::thread::Builder::new()
+            .name("gateway-clock".into())
+            .spawn(move || kept.keep(deadline, &*cut))?;
+        Ok(Self { writer, clock })
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.clock.set(Some(Instant::now()), false);
+        let written = self.writer.write(bytes);
+        self.clock.set(None, false);
+        written
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        self.clock.set(None, true);
+    }
 }
 
 /// A preview: a port on a machine, and, when that is its device hub, the one
@@ -722,6 +928,15 @@ struct Target {
 }
 
 impl Target {
+    /// Where it is, as its errors say.
+    fn place(&self) -> &str {
+        if self.machine == THIS {
+            "this machine"
+        } else {
+            &self.machine
+        }
+    }
+
     /// Its [`COOKIE`] value: [`Self::named`], then `:` and its signature
     /// with the gateway's `key` ([`signer`]), in lowercase hex.
     fn cookie(&self, key: &str) -> String {
@@ -735,12 +950,21 @@ impl Target {
         format!("{named}:{hex}")
     }
 
-    /// What its [`COOKIE`] value names and signs: `<machine>:<port>`, then
-    /// `~<device>` (no [`device_id`] has a `~`).
+    /// What its [`COOKIE`] value names and signs: `<machine>:<port>`, the
+    /// machine id percent-encoded, then `~<device>` (neither a [`device_id`]
+    /// nor an encoded machine has a `~`).
     fn named(&self) -> String {
+        let mut machine = String::new();
+        for byte in self.machine.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._".contains(&byte) {
+                machine.push(byte as char);
+            } else {
+                machine.push_str(&format!("%{byte:02X}"));
+            }
+        }
         let device = self.device.as_ref().map(|id| format!("~{id}"));
         let device = device.unwrap_or_default();
-        format!("{}:{}{device}", self.machine, self.port)
+        format!("{machine}:{}{device}", self.port)
     }
 
     /// The preview `request`'s [`COOKIE`] names: the first of its values
@@ -756,16 +980,24 @@ impl Target {
     /// it is only as [`Self::cookie`] writes it.
     fn signed(value: &str, signer: &hmac::Key) -> Option<Self> {
         let (named, signature) = value.rsplit_once(':')?;
-        let (on, device) = match named.rsplit_once('~') {
+        let (on, device) = match named.split_once('~') {
             Some((on, id)) if device_id(id) => (on, Some(id.to_string())),
-            _ => (named, None),
+            Some(_) => return None,
+            None => (named, None),
         };
         let (machine, port) = on.rsplit_once(':')?;
+        if !machine
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._%".contains(&byte))
+        {
+            return None;
+        }
         let signature = signature_bytes(signature)?;
         // In constant time.
         hmac::verify(signer, named.as_bytes(), &signature).ok()?;
+        let machine = web::decode(machine).filter(|machine| machine_id(machine))?;
         Some(Self {
-            machine: machine.to_string(),
+            machine,
             port: port.parse().ok()?,
             device,
         })
@@ -1346,6 +1578,9 @@ fn open(request: &Request, gate: &Gate) -> Result<(Target, String), (u16, String
         .query("machine")
         .filter(|machine| !machine.is_empty())
         .ok_or((400, "machine is required".to_string()))?;
+    if !machine_id(machine) {
+        return Err((400, "machine must be a machine's id".into()));
+    }
     let port = request
         .query("port")
         .ok_or((400, "port is required".to_string()))?
@@ -1375,7 +1610,11 @@ fn open(request: &Request, gate: &Gate) -> Result<(Target, String), (u16, String
         device,
     };
     gate.previewable(&target)?;
-    gate.pinned(&target)?;
+    // Another machine says whether it is its hub as each request's stream
+    // opens, before anything is forwarded.
+    if target.machine == THIS {
+        pinned(&target, gate.hub_here(&target))?;
+    }
     Ok((target, path.to_string()))
 }
 
@@ -1498,13 +1737,19 @@ fn proxy(
             return Next::Close(None);
         }
     };
-    let (asked, dress) = match gate.asks(&target, request, body) {
+    let (asked, dress) = match asks(&target, request, body) {
         Ok(asked) => asked,
         Err(error) => {
             failed(client, error);
             return Next::Close(None);
         }
     };
+    if let (Some(HubAsk::Start), Some(id)) = (asked, &target.device)
+        && let Err(error) = running(gate, &target, id, client, stop, spliced)
+    {
+        failed(client, error);
+        return Next::Close(None);
+    }
     let page = match dress {
         Dress::Picker => loads_page(request),
         Dress::Pinned(_) => true,
@@ -1536,6 +1781,7 @@ fn proxy(
         reader,
         mut writer,
         cut,
+        said_all,
     } = preview;
     // Kept, so a stop cuts it; and once stopping, nothing is forwarded.
     let Some(_kept) = spliced.add(stop, client, cut.clone()) else {
@@ -1557,7 +1803,11 @@ fn proxy(
     // Done however this ends.
     let _over = Over(watched.clone());
     if writer.write_all(head.as_bytes()).is_err() {
-        let why = format!("port {} of this machine closed the connection", target.port);
+        let why = format!(
+            "port {} of {} closed the connection",
+            target.port,
+            target.place()
+        );
         failed(client, (502, why));
         return Next::Close(None);
     }
@@ -1648,7 +1898,7 @@ fn proxy(
             if let Some(mut writer) = writer
                 && writer.write_all(&rest).is_ok()
             {
-                splice(client, answers.stream, writer, &cut);
+                splice(client, answers.stream, writer, &cut, said_all);
             }
             Next::Close(sending)
         }
@@ -1669,8 +1919,9 @@ fn proxy(
                 Some(Cutoff::Left) => {}
                 Some(Cutoff::Late) => {
                     let why = format!(
-                        "port {} of this machine did not begin its answer within {}",
+                        "port {} of {} did not begin its answer within {}",
                         target.port,
+                        target.place(),
                         said_span(gate.answer_deadline)
                     );
                     failed(client, (504, why));
@@ -2826,7 +3077,13 @@ fn forward_head(request: &Request, port: u16, page: bool) -> String {
 /// `to_upstream`) as they come, until the preview closes, [`SPLICE_LEFT`]
 /// passed since the client did (or said it sends no more), or the gateway
 /// stops; then `cut` the preview.
-fn splice(client: &TcpStream, mut from_upstream: TcpStream, mut to_upstream: TcpStream, cut: &Cut) {
+fn splice(
+    client: &TcpStream,
+    mut from_upstream: Box<dyn Read + Send>,
+    mut to_upstream: Box<dyn Write + Send>,
+    cut: &Cut,
+    said_all: Cut,
+) {
     let Ok(mut from_client) = client.try_clone() else {
         return;
     };
@@ -2845,8 +3102,9 @@ fn splice(client: &TcpStream, mut from_upstream: TcpStream, mut to_upstream: Tcp
                     _ => break,
                 }
             }
+            drop(to_upstream);
             // The client said all it will: the dev server may answer still.
-            let _ = to_upstream.shutdown(Shutdown::Write);
+            said_all();
             if finished.recv_timeout(SPLICE_LEFT) == Err(mpsc::RecvTimeoutError::Timeout) {
                 late();
             }
@@ -2917,7 +3175,7 @@ mod tests {
         )));
     }
 
-    /// `named` (`<machine>:<port>`) signed with [`KEY`], computed
+    /// `named` (`<encoded machine>:<port>`) signed with [`KEY`], computed
     /// here apart from [`Target::cookie`]: HMAC-SHA256 keyed by the key's
     /// text, in lowercase hex, after a `:`.
     fn signed(named: &str) -> String {
@@ -2958,6 +3216,19 @@ mod tests {
                 "Cookie: a=1\r\ncookie: __gentle_target=this:5173:{signature}\r\n"
             )),
             Some(this.clone())
+        );
+        let remote = Target {
+            machine: "ssh://me@box:22".into(),
+            port: 8081,
+            device: None,
+        };
+        assert_eq!(remote.cookie(KEY), signed("ssh%3A%2F%2Fme%40box%3A22:8081"));
+        assert_eq!(
+            of(&format!(
+                "Cookie: __gentle_target={}\r\n",
+                remote.cookie(KEY)
+            )),
+            Some(remote)
         );
 
         // Unsigned, tampered with, or signed with another key: none.
@@ -3025,14 +3296,23 @@ mod tests {
             Some(other)
         );
 
-        // None, or signed but naming no port.
+        // Signed, but not as the gateway writes it: no raw separators,
+        // spaces nor line breaks, encoded or not; a port, a machine.
         for none in [
             String::new(),
             "Cookie: a=1\r\n".into(),
             format!("Cookie: __gentle_target={}\r\n", signed("this")),
             format!("Cookie: __gentle_target={}\r\n", signed("this:x")),
             format!("Cookie: __gentle_target={}\r\n", signed("this:70000")),
+            format!("Cookie: __gentle_target={}\r\n", signed(":5173")),
             format!("Cookie: x__gentle_target={}\r\n", this.cookie(KEY)),
+            format!(
+                "Cookie: __gentle_target={}\r\n",
+                signed("ssh://me@box:22:8081")
+            ),
+            format!("Cookie: __gentle_target={}\r\n", signed("a+b:8081")),
+            format!("Cookie: __gentle_target={}\r\n", signed("a%20b:8081")),
+            format!("Cookie: __gentle_target={}\r\n", signed("a%0D%0Ab:8081")),
         ] {
             assert_eq!(of(&none), None, "{none}");
         }
@@ -3045,10 +3325,10 @@ mod tests {
             local: true,
             key: KEY.into(),
             machine: web::Seen::default(),
+            hub: Hub::following_none(),
             answer_deadline: ANSWER_DEADLINE,
             body_idle: BODY_IDLE,
-            hub: || Ok(Some(51576)),
-            runs: |_, id| Ok(id == PINNED),
+            device_hub: || Ok(Some(51576)),
         }
     }
 
@@ -3098,14 +3378,132 @@ mod tests {
             ("machine=this&port=0", 403),
             ("machine=this&port=47472", 403),
             ("machine=this&port=47473", 403),
-            // Another machine isn't previewed, so its id never gets into the
-            // cookie.
+            // Another machine's port 0 neither; its server refuses its own.
+            ("machine=box&port=0", 403),
             ("machine=box&port=5173", 404),
-            ("machine=THIS&port=5173", 404),
-            ("machine=this%0D%0ASet-Cookie:x&port=5173", 404),
+            ("machine=box%0D%0ASet-Cookie:x&port=5173", 400),
+            ("machine=a+b&port=5173", 400),
+            ("machine=%C3%A9&port=5173", 400),
         ] {
             assert_eq!(open(query).map(|_| ()), Err(status), "{query}");
         }
+        let long = "m".repeat(MACHINE_ID_LIMIT + 1);
+        assert_eq!(
+            open(&format!("machine={long}&port=5173")).map(|_| ()),
+            Err(400)
+        );
+    }
+
+    /// Another machine's server refusing its own port is 403, as this
+    /// machine's own are, matched by the relay's text; what it says of
+    /// itself is said of that machine; the hub's own failures pass as
+    /// they are.
+    #[test]
+    fn another_machines_refusals_are_said_of_that_machine() {
+        assert_eq!(
+            refusal_there(Failure::Refused(wire::TCP_OWN_PORT.into())),
+            (
+                403,
+                "that port is that machine's server's own (phone access or the preview gateway)"
+                    .into()
+            )
+        );
+        assert_eq!(
+            refusal_there(Failure::Refused(
+                "nothing answers on port 5173 of this machine".into()
+            )),
+            (502, "nothing answers on port 5173 of that machine".into())
+        );
+        assert_eq!(
+            refusal_there(Failure::Refused("this server is stopping".into())),
+            (502, "that machine's server is stopping".into())
+        );
+        assert_eq!(
+            refusal_there(Failure::Unsupported(crate::hub::TOO_OLD.into())),
+            (501, crate::hub::TOO_OLD.into())
+        );
+        assert_eq!(
+            refusal_there(Failure::Unknown("there is no machine \"x\"".into())),
+            (404, "there is no machine \"x\"".into())
+        );
+    }
+
+    /// Any machine id the gateway takes comes back from its cookie as it was,
+    /// and the cookie never carries a separator, a space nor a line break
+    /// into the `Set-Cookie` header.
+    #[test]
+    fn a_machine_id_survives_its_cookie_and_never_breaks_the_header() {
+        let every: String = (0x21u8..=0x7e).map(char::from).collect();
+        for (n, machine) in [
+            THIS.to_string(),
+            "ssh://me@box:2222".into(),
+            // What a cookie sets a device apart with.
+            "a~b".into(),
+            "tailscale://box.tail1.ts.net:47471".into(),
+            "a;b,c=d\"e\\f%g:h".into(),
+            "%0D%0A".into(),
+            "m".repeat(MACHINE_ID_LIMIT),
+            every,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(machine_id(&machine), "{machine}");
+            let mut target = Target {
+                machine: machine.clone(),
+                port: 5173,
+                device: None,
+            };
+            // On its device hub, pinned.
+            target.device = Some("192.168.1.5:5555".to_string());
+            let pinned = target.cookie(KEY);
+            let on = format!("GET / HTTP/1.1\r\nCookie: {COOKIE}={pinned}\r\n\r\n");
+            assert_eq!(Target::of(&request(&on), KEY), Some(target.clone()), "{n}");
+            target.device = None;
+            let cookie = target.cookie(KEY);
+            let (named, signature) = cookie.rsplit_once(':').unwrap();
+            assert_eq!(cookie, signed(named));
+            assert!(
+                signature.len() == 64
+                    && signature
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{cookie}"
+            );
+            let (value, port) = named.rsplit_once(':').unwrap();
+            assert_eq!(port, "5173");
+            assert!(
+                value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._%".contains(&byte)),
+                "{cookie}"
+            );
+            for (secure, flag) in [(false, ""), (true, "; Secure")] {
+                let mut head = Vec::new();
+                see_other(&mut head, &target, "/app", KEY, secure).unwrap();
+                let head = String::from_utf8(head).unwrap();
+                assert_eq!(
+                    head,
+                    format!(
+                        "HTTP/1.1 303 See Other\r\nLocation: /app\r\n\
+                         Set-Cookie: {COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Lax\r\n\
+                         Set-Cookie: {KEY_COOKIE}={KEY}; Path=/; HttpOnly; SameSite=Lax{flag}\r\n\
+                         Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                );
+            }
+            let back = Target::of(
+                &request(&format!(
+                    "GET / HTTP/1.1\r\nCookie: a=1; {COOKIE}={cookie}; b=2\r\n\r\n"
+                )),
+                KEY,
+            );
+            assert_eq!(back, Some(target), "{machine}");
+        }
+        for refused in ["", "a b", "a\tb", "a\r\nb", "\u{e9}"] {
+            assert!(!machine_id(refused), "{refused:?}");
+        }
+        assert!(!machine_id(&"m".repeat(MACHINE_ID_LIMIT + 1)));
     }
 
     /// A proxied request needs the key in its own cookie, exactly, in any
@@ -3134,6 +3532,53 @@ mod tests {
         ] {
             assert!(!keyed(&bad), "{bad}");
         }
+    }
+
+    /// A write to another machine's stream that takes past its deadline cuts
+    /// the stream; writes that each end in time never do.
+    #[test]
+    fn a_write_to_another_machine_past_its_deadline_cuts_the_stream() {
+        /// Waits until cut.
+        struct Stalled(Arc<AtomicBool>);
+        impl Write for Stalled {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                while !self.0.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cutter = |flag: &Arc<AtomicBool>| -> Cut {
+            let flag = flag.clone();
+            Arc::new(move || flag.store(true, Ordering::SeqCst))
+        };
+        let deadline = Duration::from_millis(100);
+        let stalled = Arc::new(AtomicBool::new(false));
+        let mut timed = Timed::new(
+            Box::new(Stalled(stalled.clone())),
+            cutter(&stalled),
+            deadline,
+        )
+        .unwrap();
+        let began = Instant::now();
+        assert_eq!(
+            timed.write(b"x").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(began.elapsed() >= deadline);
+
+        let kept = Arc::new(AtomicBool::new(false));
+        let mut quick = Timed::new(Box::new(Vec::new()), cutter(&kept), deadline).unwrap();
+        for _ in 0..4 {
+            quick.write_all(b"ok").unwrap();
+            std::thread::sleep(deadline / 2);
+        }
+        drop(quick);
+        std::thread::sleep(deadline);
+        assert!(!kept.load(Ordering::SeqCst));
     }
 
     /// A client is watched until its answer is all passed on: leaving
@@ -4204,13 +4649,28 @@ mod tests {
             );
         }
 
+        // Where the hub's port can't be told, nothing opens: it may be it.
+        let mut blind = super::tests::gate();
+        blind.device_hub = || Err("hub.json: denied".into());
+        for query in [
+            "machine=this&port=5173".to_string(),
+            format!("machine=this&port=51576&{path}"),
+        ] {
+            let head = format!("GET /__gentle/open?{query}&key={KEY} HTTP/1.1\r\n\r\n");
+            assert_eq!(
+                super::open(&request(&head), &blind).err(),
+                Some((502, "hub.json: denied".into())),
+                "{query}"
+            );
+        }
+
         let on = |port, device: Option<&str>| Target {
             machine: "this".into(),
             port,
             device: device.map(str::to_string),
         };
         let asks = |target: &Target, head: &str, body| {
-            gate.asks(target, &request(&format!("{head}\r\n\r\n")), body)
+            asks(target, &request(&format!("{head}\r\n\r\n")), body)
                 .map(|(ask, _)| ask)
                 .map_err(|(status, _)| status)
         };
@@ -4223,25 +4683,8 @@ mod tests {
             asks(&target, "GET / HTTP/1.1", Body::Empty),
             Ok(Some(HubAsk::Page))
         );
-        // One the hub doesn't say is running.
-        assert_eq!(asks(&on(51576, Some("A-1")), start, Body::Empty), Err(403));
-        let mut mute = super::tests::gate();
-        mute.runs = |_, _| Err("the device hub did not answer".into());
-        assert_eq!(
-            mute.asks(&target, &request(&format!("{start}\r\n\r\n")), Body::Empty),
-            Err((502, "the device hub did not answer".into()))
-        );
-        // A body where none is asked for; the hub on no device; a device on
-        // what isn't the hub (any more).
+        // A body where none is asked for.
         assert_eq!(asks(&target, "GET / HTTP/1.1", Body::Length(1)), Err(403));
-        assert_eq!(
-            asks(&on(51576, None), "GET / HTTP/1.1", Body::Empty),
-            Err(403)
-        );
-        assert_eq!(
-            asks(&on(5173, Some(PINNED)), "GET / HTTP/1.1", Body::Empty),
-            Err(403)
-        );
         // Anything else is asked as before.
         assert_eq!(
             asks(&on(5173, None), "DELETE /x HTTP/1.1", Body::Length(1)),
