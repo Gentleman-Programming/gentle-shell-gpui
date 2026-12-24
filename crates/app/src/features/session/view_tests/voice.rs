@@ -985,3 +985,75 @@ fn a_remote_tab_shows_the_press_waiting_for_this_computer(cx: &mut TestAppContex
     assert!(!drawn(cx, "voice-starting"));
     assert!(drawn(cx, "voice-button"));
 }
+
+#[gpui::test]
+fn esc_drops_a_press_waiting_for_this_computer(cx: &mut TestAppContext) {
+    // With the model here the owed press would open the mic, and without it
+    // the install confirmation: after Esc, neither.
+    for installed in [true, false] {
+        let (view, cx) = remote_voice_tab(cx);
+        view.update(cx, |view, cx| view.toggle_voice(cx));
+        cx.run_until_parked();
+        assert!(drawn(cx, "voice-starting"));
+        view.update_in(cx, |view, window, cx| {
+            view.abort(&super::super::Abort, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!drawn(cx, "voice-starting"), "Esc gives the mic back");
+        assert!(drawn(cx, "voice-button"));
+
+        // The helper kept starting: its status opens nothing by itself.
+        dictate_here(&view, cx, installed);
+        assert!(sent_here(&view, cx).is_empty(), "no voice_start");
+        assert!(!drawn(cx, "voice-starting"));
+        assert!(!drawn(cx, "voice-install-confirm"));
+
+        // The next press finds it up.
+        view.update(cx, |view, cx| view.toggle_voice(cx));
+        cx.run_until_parked();
+        if installed {
+            assert_eq!(sent_here(&view, cx)[0].1, "voice_start");
+        } else {
+            assert!(drawn(cx, "voice-install-confirm"));
+        }
+    }
+}
+
+/// Every voice method the other machine is asked for when its channel
+/// offers dictation and the person presses the mic, accepting the download
+/// when it is offered.
+fn asked_there(installed: bool, cx: &mut TestAppContext) -> Vec<String> {
+    let (view, cx) = remote_voice_tab(cx);
+    let mut asked = Vec::new();
+    let seed = view.update(cx, |view, _| view.desktop.voice_pump().sends);
+    for send in seed {
+        asked.push(send.request.method().as_str().to_string());
+        let request = response(send.request.request_id(), status(installed, false, false));
+        feed(&view, cx, &request);
+    }
+    occupy(&view, cx);
+    view.update(cx, |view, cx| {
+        view.toggle_voice(cx);
+        view.confirm_voice_install(cx);
+    });
+    let sends = view.update(cx, |view, _| {
+        view.desktop.session().abandon();
+        view.desktop.voice_pump().sends
+    });
+    asked.extend(
+        sends
+            .iter()
+            .map(|send| send.request.method().as_str().to_string()),
+    );
+    asked
+}
+
+#[gpui::test]
+fn a_remote_tab_never_asks_the_other_machine_to_record(cx: &mut TestAppContext) {
+    assert_eq!(asked_there(true, cx), Vec::<String>::new());
+}
+
+#[gpui::test]
+fn a_remote_tab_never_asks_the_other_machine_to_install(cx: &mut TestAppContext) {
+    assert_eq!(asked_there(false, cx), Vec::<String>::new());
+}

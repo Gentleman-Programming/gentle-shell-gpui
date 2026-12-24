@@ -208,6 +208,20 @@ impl SessionView {
         });
     }
 
+    /// Esc while a press waits: the press is dropped, so nothing opens when
+    /// the helper answers. The helper keeps starting, for the next press.
+    /// Whether a press was waiting.
+    pub(super) fn local_voice_drop_press(&mut self, cx: &mut Context<Self>) -> bool {
+        let dropped = self
+            .local_voice
+            .as_mut()
+            .is_some_and(|local| std::mem::take(&mut local.toggle_owed));
+        if dropped {
+            cx.notify();
+        }
+        dropped
+    }
+
     /// This computer's Gentle Shell listed (or did not list) the Desktop
     /// command: probe it, or say it can't dictate.
     pub(super) fn local_voice_ready(&mut self, registered: bool, cx: &mut Context<Self>) {

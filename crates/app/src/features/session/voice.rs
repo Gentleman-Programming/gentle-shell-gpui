@@ -87,7 +87,7 @@ impl SessionView {
             self.cancel_voice(cx);
             true
         } else {
-            false
+            self.local_voice_drop_press(cx)
         }
     }
 
