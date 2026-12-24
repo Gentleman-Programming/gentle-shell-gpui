@@ -14,6 +14,7 @@ pub mod gsd;
 pub mod icons;
 pub mod ides;
 pub mod instance;
+mod move_exclusive;
 pub mod power;
 pub mod redirection_guard;
 pub mod shell_idle;
@@ -21,3 +22,5 @@ pub mod shims;
 pub mod trash;
 pub mod underlay;
 pub mod video;
+
+pub(crate) use move_exclusive::move_exclusive;

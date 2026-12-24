@@ -16,30 +16,42 @@ pub fn bundled_runtime_engram(path: &Path) -> bool {
     let Some(file) = parts.next().and_then(|c| c.as_os_str().to_str()) else {
         return false;
     };
-    if !matches!(file, "engram" | "engram.exe") {
+    if !file.eq_ignore_ascii_case("engram") && !file.eq_ignore_ascii_case("engram.exe") {
         return false;
     }
     let Some(folder) = parts.next().and_then(|c| c.as_os_str().to_str()) else {
         return false;
     };
-    let Some(version) = folder.strip_prefix("engram-") else {
+    let Some((name, version)) = folder.split_once('-') else {
         return false;
     };
-    if crate::version::stable_parts(version).is_none() {
+    let matches_dir = |actual: &str, expected: &str| {
+        actual == expected || (cfg!(windows) && actual.eq_ignore_ascii_case(expected))
+    };
+    if !matches_dir(name, "engram") || crate::version::stable_parts(version).is_none() {
         return false;
     }
-    matches!(
-        parts.next().and_then(|c| c.as_os_str().to_str()),
-        Some("runtime")
-    )
+    parts
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|dir| matches_dir(dir, "runtime"))
 }
 
-/// Whether `bytes` (a file's contents) are Engram's own build: its Go build
-/// info names Engram's module. A shim, wrapper script or launcher in front of
-/// Engram doesn't, so an update never replaces one.
+/// Screen out scripts and unrelated binaries before probing `version`. Native
+/// executable magic and Engram's Go module marker are hints, not proof of origin.
 pub fn is_engram_binary(bytes: &[u8]) -> bool {
     const MODULE: &[u8] = b"path\tgithub.com/Gentleman-Programming/engram/";
-    bytes.windows(MODULE.len()).any(|window| window == MODULE)
+    let native = matches!(
+        bytes,
+        [b'M', b'Z', ..] // PE
+            | [0x7f, b'E', b'L', b'F', ..]
+            // Mach-O, thin and universal, in either byte order.
+            | [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..]
+            | [0xce | 0xcf, 0xfa, 0xed, 0xfe, ..]
+            | [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..]
+            | [0xbe | 0xbf, 0xba, 0xfe, 0xca, ..]
+    );
+    native && bytes.windows(MODULE.len()).any(|window| window == MODULE)
 }
 
 /// Whether `path` (canonicalized) is a Homebrew install's Cellar copy: only
@@ -735,7 +747,12 @@ Learned: preload() avoids the N+1.";
                 .join(format!("engram-{version}"))
                 .join(file)
         };
-        for path in [runtime("3.7.2", "engram"), runtime("3.8.0", "engram.exe")] {
+        for path in [
+            runtime("3.7.2", "engram"),
+            runtime("3.8.0", "engram.exe"),
+            runtime("3.8.0", "Engram.exe"),
+            runtime("3.8.0", "ENGRAM.EXE"),
+        ] {
             assert!(bundled_runtime_engram(&path), "{}", path.display());
         }
         for path in [
@@ -768,6 +785,18 @@ Learned: preload() avoids the N+1.";
             b"@\"%~dp0\\..\\apps\\engram\\engram.exe\" %*\r\n"
         ));
         assert!(!is_engram_binary(b"MZ...path\tgithub.com/other/tool\n..."));
+    }
+
+    #[test]
+    fn is_engram_binary_requires_a_native_header() {
+        let module = b"path\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram\n";
+        for header in [b"MZ..", b"\x7fELF", b"\xcf\xfa\xed\xfe"] {
+            assert!(is_engram_binary(&[header.as_slice(), module].concat()));
+        }
+        assert!(!is_engram_binary(module));
+        assert!(!is_engram_binary(
+            b"#!/bin/sh\n# path\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram\necho engram 3.6.2\n"
+        ));
     }
 
     /// A Homebrew install resolves into its Cellar; only `brew` may replace it.

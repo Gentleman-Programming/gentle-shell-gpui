@@ -524,10 +524,9 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
 }
 
 /// The real path of an existing Engram binary: `ENGRAM_BIN` may be a bare
-/// name or a Windows path without `.exe`, resolved the way it is run. Only a
-/// file named `engram` that is Engram's own build
-/// (`gentle_core::engram::is_engram_binary`) and answers `version` counts, so
-/// a shim, wrapper script or launcher in front of Engram is never replaced.
+/// name or a Windows path without `.exe`, resolved the way it is run. Check
+/// the stem (ASCII case-insensitive), native executable magic and Go module
+/// marker before asking the candidate for its version.
 fn upgrade_target(
     path: Option<PathBuf>,
     words: &Words,
@@ -539,7 +538,11 @@ fn upgrade_target(
     if gentle_core::engram::bundled_runtime_engram(&real) {
         return Err(words.engram_managed_by_shell.clone());
     }
-    if real.file_stem().is_none_or(|stem| stem != "engram") {
+    if real
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_none_or(|stem| !stem.eq_ignore_ascii_case("engram"))
+    {
         return Err(invalid());
     }
     let target = fetch::UpgradeTarget::capture(real).map_err(|_| invalid())?;
@@ -881,8 +884,10 @@ mod tests {
 
     const UPDATE_CHILD: &str = "GS_SETUP_ENGRAM_TEST";
     static PROBES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    const OLD: &str = "engram 3.6.2\npath\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram";
-    const NEW: &str = "engram 3.7.2\npath\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram";
+    const OLD: &str =
+        "MZ...path\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram\nengram 3.6.2";
+    const NEW: &str =
+        "MZ...path\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram\nengram 3.7.2";
     pub(super) const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
     const NOTICE: &str = "Engram 3.7.2 is installed. The server still runs an older version. We couldn't verify that it's safe to restart it automatically. Restart it manually.";
 
@@ -894,7 +899,10 @@ mod tests {
         assert!(isolated_update());
         PROBES.lock().unwrap().push(path.to_owned());
         match args {
-            ["version"] => fs::read_to_string(path).ok(),
+            ["version"] => {
+                let text = fs::read_to_string(path).ok()?;
+                Some(text.lines().last()?.trim_start_matches("echo ").to_owned())
+            }
             ["ps"] => fs::read_to_string(path.with_extension("ps")).ok(),
             ["instance-id"] => fs::read_to_string(path.with_extension("id")).ok(),
             _ => panic!("unexpected Engram command: {args:?}"),
@@ -1099,6 +1107,26 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_target_accepts_engram_regardless_of_ascii_case() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::upgrade_target_accepts_engram_regardless_of_ascii_case",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let root = std::env::current_dir().unwrap();
+        for (i, name) in ["Engram.exe", "ENGRAM.EXE"].into_iter().enumerate() {
+            let dir = root.join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join(name);
+            fixture(&path, OLD);
+            let (_, target) = upgrade_target(Some(path.clone()), &Words::english()).unwrap();
+            assert_eq!(target.path, dunce::canonicalize(path).unwrap());
+            assert_eq!(PROBES.lock().unwrap()[i], target.path);
+        }
+    }
+
+    #[test]
     fn setup_never_probes_another_engram_when_the_active_one_is_ineligible() {
         if !isolated_update() {
             return run_update_apart(
@@ -1115,7 +1143,8 @@ mod tests {
         } else {
             "engram"
         });
-        fixture(&active, "wrapper");
+        let wrapper = "#!/bin/sh\n# path\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram\necho engram 3.6.2\n";
+        fixture(&active, wrapper);
         fixture(&other, OLD);
         // The Windows login PATH can precede the inherited one.
         pi_rpc::set_extra_path(vec![other_dir]);
@@ -1129,7 +1158,7 @@ mod tests {
                 active.display()
             ))
         );
-        assert_eq!(fs::read_to_string(&active).unwrap(), "wrapper");
+        assert_eq!(fs::read_to_string(&active).unwrap(), wrapper);
         assert_eq!(fs::read_to_string(&other).unwrap(), OLD);
         assert!(PROBES.lock().unwrap().is_empty());
         assert!(!super::super::toolchain_dir().unwrap().exists());
