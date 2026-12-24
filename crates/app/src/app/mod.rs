@@ -160,6 +160,8 @@ pub fn run(
         workspace::last_tab::init(cx);
         workspace::remote_close::init(cx);
         workspace::tab_order::init(cx);
+        workspace::workspace_order::init(cx);
+        workspace::workspace_group::init(cx);
         crate::features::diagnostics::start(cx);
         crate::features::diagnostics::report::init(cx);
 

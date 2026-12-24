@@ -53,7 +53,7 @@ impl Workspace {
         if !crate::shared::data_dir::app().is_some_and(|dir| dir.is_dir()) {
             return Unavailable;
         }
-        let index = existing.unwrap_or_else(|| self.push_space(name, root));
+        let index = existing.unwrap_or_else(|| self.push_space(name, root, cx));
         if self
             .save_workspace_selection(index, existing.is_none(), window, cx)
             .is_err()
@@ -136,6 +136,7 @@ impl Workspace {
             self.spaces[index].name = previous;
             return Unavailable;
         }
+        self.workspace_name_committed(index, cx);
         cx.notify();
         Renamed
     }
@@ -301,10 +302,12 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Create, CreateOutcome, Output, PaneKind, PaneTree, Rename, RenameOutcome,
-        SessionView, Space, protocol, workspaces,
+        Command, Create, CreateOutcome, Output, Overlay, PaneKind, PaneTree, Rename, RenameOutcome,
+        SessionView, Space, Workspace, protocol, workspace_group, workspace_order, workspaces,
     };
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::features::palette::Category;
+    use crate::features::workspaces::TabLayout;
+    use gpui_kit::{App, AppContext as _, TestAppContext};
     use pi_rpc::workspace_ipc::SelectedWorkspace;
     use std::path::Path;
 
@@ -764,6 +767,334 @@ mod tests {
                 ws.workspace_command(Command::List, window, cx).unwrap(),
                 listed
             );
+        });
+    }
+
+    /// The guarded rename reaches an open switcher like every other one:
+    /// its row takes the new name once saved, and only then.
+    #[gpui::test]
+    fn guarded_workspace_rename_updates_an_open_switcher(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_rename_updates_an_open_switcher",
+        ) {
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        let spaces = vec![
+            Space::new("Before".into(), root.clone()),
+            Space::new("Other".into(), root.join("other")),
+        ];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.open_palette(Category::Workspaces, window, cx);
+            let picked = |ws: &Workspace, cx: &App| match &ws.overlay {
+                Some((Overlay::Palette(view), _)) => view.read(cx).picked(),
+                _ => panic!("the switcher is open"),
+            };
+            assert_eq!(picked(ws, cx), Some((0, "Before".into())));
+            let rename = |name: &str, new_name: &str| Rename {
+                name: name.into(),
+                root: root.to_str().unwrap().into(),
+                new_name: new_name.into(),
+            };
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(rename("Before", "After"), cx),
+                RenameOutcome::Renamed
+            );
+            assert_eq!(picked(ws, cx), Some((0, "After".into())));
+
+            // A save that fails keeps the name, in the switcher too.
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            std::fs::create_dir(file.with_extension("json.tmp")).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(rename("After", "Later"), cx),
+                RenameOutcome::Unavailable
+            );
+            assert_eq!(picked(ws, cx), Some((0, "After".into())));
+        });
+    }
+
+    /// Selecting an existing workspace through the guarded create ends a run
+    /// of Next / Previous, like any other switch: the next step walks the
+    /// order drawn then, from the workspace selected.
+    #[gpui::test]
+    fn guarded_workspace_selection_ends_a_next_workspace_run(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_selection_ends_a_next_workspace_run",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let space = |name: &str, last_active: u64| {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let mut space = Space::new(name.into(), folder);
+            space.last_active = last_active;
+            space
+        };
+        let spaces = vec![space("A", 30), space("B", 20), space("C", 10)];
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            // The run walks A, B, C.
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.spaces[0].last_active = 1;
+            ws.spaces[1].last_active = 2;
+            let target = root.join("C");
+            assert_eq!(
+                ws.guarded_workspace_create(folder(&target), window, cx),
+                selected("C", &target)
+            );
+            assert_eq!(ws.current, 2);
+            ws.step_workspace(true, window, cx);
+            assert_eq!(
+                ws.current, 1,
+                "the order drawn now (C, B, A), not the ended run's"
+            );
+        });
+    }
+
+    /// Three idle workspaces, A, B and C, each in a folder of its own and
+    /// stamped so the grouped sections draw them in that order under Last
+    /// activity. Group by: Status and Last activity are set.
+    fn three_grouped(root: &Path, cx: &mut TestAppContext) -> Vec<Space> {
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        cx.update(|cx| {
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        [("A", 30), ("B", 20), ("C", 10)]
+            .into_iter()
+            .map(|(name, last_active)| {
+                let folder = root.join(name);
+                std::fs::create_dir(&folder).unwrap();
+                let mut space = Space::new(name.into(), folder);
+                space.last_active = last_active;
+                space
+            })
+            .collect()
+    }
+
+    /// While grouped, selecting an existing workspace through the guarded
+    /// create ends a run of Next / Previous too: the next step walks the
+    /// sections drawn then, from the workspace selected.
+    #[gpui::test]
+    fn guarded_workspace_selection_ends_a_grouped_run(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_selection_ends_a_grouped_run",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let spaces = three_grouped(&root, cx);
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            // The grouped walk belongs to the expanded sidebar, so the
+            // fixture draws vertical tabs.
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            assert_eq!(ws.grouped_keyboard_spaces(window, cx), Some(vec![0, 1, 2]));
+            // The run walks A, B, C.
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.spaces[0].last_active = 1;
+            ws.spaces[1].last_active = 2;
+            let target = root.join("C");
+            assert_eq!(
+                ws.guarded_workspace_create(folder(&target), window, cx),
+                selected("C", &target)
+            );
+            assert_eq!(ws.current, 2);
+            ws.step_workspace(true, window, cx);
+            assert_eq!(
+                ws.current, 1,
+                "the section drawn now (C, B, A), not the ended run's"
+            );
+        });
+    }
+
+    /// While grouped, a guarded rename ends a run of Next / Previous once
+    /// it is saved, and only then: one whose save fails changed nothing,
+    /// so the run goes on in the order it captured.
+    #[gpui::test]
+    fn guarded_workspace_rename_ends_a_grouped_run_only_once_saved(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_rename_ends_a_grouped_run_only_once_saved",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let spaces = three_grouped(&root, cx);
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            // The grouped walk belongs to the expanded sidebar, so the
+            // fixture draws vertical tabs.
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            let request = || Rename {
+                name: "A".into(),
+                root: root.join("A").to_str().unwrap().into(),
+                new_name: "Renamed".into(),
+            };
+            let obstruction = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json.tmp");
+
+            // The run walks A, B, C; the section now draws B, A, C.
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.spaces[0].last_active = 5;
+            ws.spaces[2].last_active = 1;
+            assert_eq!(ws.grouped_keyboard_spaces(window, cx), Some(vec![1, 0, 2]));
+            std::fs::create_dir(&obstruction).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(request(), cx),
+                RenameOutcome::Unavailable
+            );
+            assert_eq!(ws.spaces[0].name, "A");
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 2, "a failed rename leaves the run going");
+
+            // The same run, from C, would wrap to A; the section now
+            // draws C, B, A.
+            ws.spaces[0].last_active = 1;
+            ws.spaces[1].last_active = 2;
+            assert_eq!(ws.grouped_keyboard_spaces(window, cx), Some(vec![2, 1, 0]));
+            std::fs::rename(&obstruction, root.join("blocked-save")).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(request(), cx),
+                RenameOutcome::Renamed
+            );
+            assert_eq!(ws.spaces[0].name, "Renamed");
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 1, "a saved rename ends the run");
+        });
+    }
+
+    /// A guarded create whose save fails leaves the sections frozen under
+    /// the pointer as they were: the same rows drawn, and no id of the
+    /// workspace rolled back kept in the freeze.
+    #[gpui::test]
+    fn guarded_workspace_create_that_fails_leaves_the_frozen_sections(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{FrozenSpace, GroupStatus};
+
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_that_fails_leaves_the_frozen_sections",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let fresh = root.join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        let spaces = three_grouped(&root, cx);
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            let sections = |ws: &Workspace, cx: &App| {
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx)
+            };
+            // The pointer over the sidebar freezes A, B, C; the stamps
+            // then change behind the freeze, so losing it would show.
+            ws.workspace_order_hover(true, cx);
+            ws.spaces[2].last_active = 40;
+            let before = sections(ws, cx);
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].status, GroupStatus::Idle);
+            assert_eq!(before[0].spaces, [0, 1, 2], "the freeze holds");
+
+            let obstruction = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json.tmp");
+            std::fs::create_dir(&obstruction).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_create(folder(&fresh), window, cx),
+                CreateOutcome::Unavailable
+            );
+            assert_eq!(ws.spaces.len(), 3);
+            assert_eq!(sections(ws, cx), before);
+
+            // The command never tells the id it rolled back, so its two
+            // steps run here by hand. A key with that id and another
+            // status shows whether the freeze holds it: a held id draws
+            // in the section it froze in, Idle, and an unknown one in the
+            // section its key gives.
+            let frozen_in = |ws: &Workspace, id: u64, cx: &App| {
+                let mut keys = ws.group_keys(cx);
+                keys.retain(|key| key.id != id);
+                keys.push(FrozenSpace {
+                    status: GroupStatus::NeedsYou,
+                    id,
+                });
+                let at = keys.len() - 1;
+                ws.grouped_view
+                    .drawn(&keys, &[])
+                    .into_iter()
+                    .find(|section| section.spaces.contains(&at))
+                    .map(|section| section.status)
+            };
+            let index = ws.push_space(None, fresh.clone(), cx);
+            let id = ws.spaces[index].id;
+            assert_eq!(frozen_in(ws, id, cx), Some(GroupStatus::Idle));
+            assert!(
+                ws.save_workspace_selection(index, true, window, cx)
+                    .is_err()
+            );
+            assert_eq!(
+                frozen_in(ws, id, cx),
+                Some(GroupStatus::NeedsYou),
+                "the freeze forgot the workspace rolled back"
+            );
+            assert_eq!(sections(ws, cx), before);
+        });
+    }
+
+    /// A workspace created through the guarded create shows in an open
+    /// switcher at once, like any other create, and the keyboard still
+    /// reaches the switcher's rows.
+    #[gpui::test]
+    fn guarded_workspace_create_updates_an_open_switcher(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_updates_an_open_switcher",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target = root.join("New");
+        std::fs::create_dir(&target).unwrap();
+        let spaces = vec![Space::new("Before".into(), root)];
+        let (ws, mut cx) = super::super::render::tests::drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                workspaces::save(&ws.snapshot(cx)).unwrap();
+                assert_eq!(
+                    ws.guarded_workspace_create(folder(&target), window, cx),
+                    selected("New", &target)
+                );
+                assert_eq!(ws.current, 1);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("down");
+        cx.update(|_, cx| {
+            let Some((Overlay::Palette(view), _)) = &ws.read(cx).overlay else {
+                panic!("the switcher is open");
+            };
+            assert_eq!(view.read(cx).picked(), Some((1, "New".into())));
         });
     }
 
