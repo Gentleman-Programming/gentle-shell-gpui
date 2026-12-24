@@ -1434,6 +1434,48 @@ const hunkRef = (file: Json, hunk: Json): string => {
 	return `${hunk.id}: ${file.path} @@ -${hunk.oldStart},${oldCount} +${hunk.newStart},${newCount} @@${hunk.header ? ` ${hunk.header}` : ""}`;
 };
 
+/** The diff a review shows, without what the user did with it (decisions,
+ * comments, applied marks): two reviews with the same key propose the same change. */
+function reviewDiffKey(spec: Json): string {
+	const files = (spec as { files: Json[] }).files;
+	return JSON.stringify(
+		files.map((f) => [f.path, f.oldPath ?? null, f.status ?? null, (f.hunks as Json[]).map((h) => [h.id, h.oldStart, h.newStart, h.lines])]),
+	);
+}
+
+/** The review the app showed, rebuilt from the event it sent when the agent no
+ * longer lists it as open: the spec is what the user saw and decided on, at the
+ * version they saw. Only a valid review that carries decisions qualifies. */
+function reviewFromEvent(event: Json, id: string, version: number | undefined): Surface | undefined {
+	if (version === undefined || !SLUG.test(id) || !isObject(event.spec) || !Array.isArray(event.spec.files)) return undefined;
+	if (!Array.isArray(event.changes) || !event.changes.some((c) => isObject(c) && c.op === "decide")) return undefined;
+	try {
+		const title = typeof event.title === "string" && event.title.trim() !== "" ? event.title.trim() : KINDS.review.title;
+		return { id, version, kind: "review", title, spec: normalizeReview(event.spec) };
+	} catch {
+		return undefined;
+	}
+}
+
+/** The accepted hunks with their lines, for a review the agent had to get back
+ * from the app: its own copy of the diff may be gone, so the proposal travels with the decisions. */
+function acceptedHunks(surface: Surface, changes: unknown[]): string[] {
+	const accepted = new Set(changes.flatMap((c) => (isObject(c) && c.op === "decide" && c.decision === "accepted" && typeof c.hunk === "string" ? [c.hunk] : [])));
+	const out: string[] = [];
+	let budget = 400;
+	for (const file of (surface.spec as { files: Json[] }).files) {
+		for (const hunk of file.hunks as Json[]) {
+			if (!accepted.has(hunk.id as string)) continue;
+			const lines = hunk.lines as DiffLine[];
+			const shown = lines.slice(0, Math.max(0, budget));
+			budget -= shown.length;
+			out.push(hunkRef(file, hunk), ...shown.map((l) => `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}${l.text}`));
+			if (shown.length < lines.length) out.push("… (hunk cut here; ask the user to show it again to see the rest)");
+		}
+	}
+	return out;
+}
+
 function summaryReview(surface: Surface): string {
 	const files = (surface.spec as { files: Json[] }).files;
 	const hunks = files.flatMap((f) => f.hunks as Json[]);
@@ -2524,10 +2566,21 @@ export default function gentleUi(pi: ExtensionAPI) {
 				ctx.ui.setWidget(OUTCOME_WIDGET, undefined);
 				return;
 			}
-			const current = surfaces.get(id);
+			let current = surfaces.get(id);
+			// The app still shows a review the agent has lost: the decisions carry the
+			// review itself, exactly as the user saw it, so they reach the agent once
+			// and the review is open again, rather than being thrown away.
+			let restored = false;
+			if (!current) {
+				current = reviewFromEvent(event, id, baseVersion);
+				restored = current !== undefined;
+			}
 			if (!current) {
 				const open = [...surfaces.keys()].join(", ") || "none";
-				answer({ ok: false, error: `The agent no longer has the UI "${id}" open (open: ${open}).` });
+				answer({
+					ok: false,
+					error: `The agent no longer has the UI "${id}" open (open: ${open}). Your edits stay in the app: ask the agent to show it again, then send them again.`,
+				});
 				return;
 			}
 			const def = KINDS[current.kind] ?? KINDS.diagram;
@@ -2573,6 +2626,15 @@ export default function gentleUi(pi: ExtensionAPI) {
 				answer({ ok: false, error: (error as Error).message });
 				return;
 			}
+			// The same id and version can name a different proposal (an id reused after
+			// the review was closed or lost): decisions are only for the diff they were made on.
+			if (current.kind === "review" && reviewDiffKey(spec) !== reviewDiffKey(current.spec)) {
+				answer({
+					ok: false,
+					error: `The review "${id}" now shows a different diff than the one you decided on, so your decisions were not sent. They stay in the app: ask the agent to show the review again and decide on it.`,
+				});
+				return;
+			}
 			const surface: Surface = { ...current, version: current.version + 1, spec };
 			surfaces.set(surface.id, surface);
 			const said = Array.isArray(event.summary) ? event.summary.filter((s): s is string => typeof s === "string") : [];
@@ -2589,6 +2651,14 @@ export default function gentleUi(pi: ExtensionAPI) {
 				].join("\n");
 			} else if (current.kind === "review") {
 				content = `${reviewDecisions(surface, changes, note)}\n${summaryReview(surface)}`;
+				if (restored) {
+					content = [
+						`You no longer had "${surface.title}" (${surface.id}) open, so it was restored from the review exactly as the user saw it (v${current.version}); it is open again as v${surface.version}.`,
+						"Apply only the accepted hunks listed here, with these lines, not an earlier copy of the diff:",
+						...acceptedHunks(surface, changes),
+						content,
+					].join("\n");
+				}
 				// A `wait: true` call gets the decisions as its result instead.
 				const wait = waiting.get(surface.id);
 				if (wait) {
