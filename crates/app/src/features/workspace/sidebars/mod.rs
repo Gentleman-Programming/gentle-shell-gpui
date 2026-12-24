@@ -289,7 +289,7 @@ impl Workspace {
                 tabs: space
                     .tabs
                     .iter()
-                    .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
+                    .filter(|tab| !self.listed_under_machine(&tab.state, cx))
                     .count(),
             })
             .collect()
@@ -485,6 +485,15 @@ impl Workspace {
     /// the one all its panes run on, split or not, with its agent there;
     /// for a tab mixing machines, the one whose session its focused pane
     /// follows.
+    /// Whether a tab lists under Machines instead of its workspace: one
+    /// following another machine's session, except a split tab of one
+    /// machine whose session's row isn't drawn there (unlisted, or hidden
+    /// by the search), which keeps its row here.
+    pub(super) fn listed_under_machine(&self, state: &TabState, cx: &App) -> bool {
+        self.tab_machine(state, cx).is_some()
+            && (self.split_tab_machine(state, cx).is_none() || self.split_tab_nested(state, cx))
+    }
+
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
         let TabState::Built { focused, .. } = state else {
             return None;
@@ -571,7 +580,7 @@ impl Workspace {
         // Another machine's tabs list under it, not here; `entries` stays
         // indexed by tab, as the display order reads it.
         for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
-            if self.tab_machine(&tab.state, cx).is_some() {
+            if self.listed_under_machine(&tab.state, cx) {
                 *entry = None;
             }
         }

@@ -122,7 +122,12 @@ impl Workspace {
     /// The split tab of one machine whose panes nest under `machine`'s
     /// session `session`: the one whose first agent follows it, so a tab
     /// with two of that machine's agents nests once.
-    fn split_session_tab(&self, machine: &str, session: &str, cx: &App) -> Option<(usize, usize)> {
+    pub(super) fn split_session_tab(
+        &self,
+        machine: &str,
+        session: &str,
+        cx: &App,
+    ) -> Option<(usize, usize)> {
         let pane = self.remote_session_pane(machine, session, cx)?;
         let (space, index) = self.pane_location(pane)?;
         let tab = &self.spaces[space].tabs[index];
@@ -133,6 +138,46 @@ impl Workspace {
         (self.split_tab_machine(&tab.state, cx).as_deref() == Some(machine)
             && first_agent == Some(pane))
         .then_some((space, index))
+    }
+
+    /// Whether split tab `state` of one machine nests under its session's
+    /// row in Machines: its machine lists that session and the search
+    /// keeps its row ([`Workspace::session_row_shown`]).
+    pub(super) fn split_tab_nested(&self, state: &TabState, cx: &App) -> bool {
+        let Some(machine) = self.split_tab_machine(state, cx) else {
+            return false;
+        };
+        let TabState::Built { tree, .. } = state else {
+            return false;
+        };
+        let Some(listed) = remote::get(cx).and_then(|state| {
+            state.machines().iter().find(|listed| {
+                listed.saved.fingerprint == machine && machines::in_machines(&listed.saved)
+            })
+        }) else {
+            return false;
+        };
+        let Some(at) = tree
+            .leaves()
+            .into_iter()
+            .find_map(|id| self.pane_agent(id, cx)?.read(cx).remote_session().cloned())
+        else {
+            return false;
+        };
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        listed
+            .sessions
+            .iter()
+            .find(|info| info.id == at.session)
+            .is_some_and(|info| {
+                let session = ListedSession {
+                    id: info.id.clone(),
+                    title: info.title.clone(),
+                    status: None,
+                    cwd: info.cwd.clone(),
+                };
+                self.session_row_shown(&listed.saved, &session, &query, cx)
+            })
     }
 
     /// The panes of the split tab following `machine`'s session `session`,
@@ -238,14 +283,16 @@ impl Workspace {
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
                 // The panes of a split tab of this machine nest under its
-                // session's row while that row lists (also while searching,
-                // as `MachineList::matching` keeps it); its shells don't list
-                // again on their own.
+                // session's row while that row is drawn; its shells don't
+                // list again on their own.
+                let shown: Vec<String> = sessions
+                    .iter()
+                    .filter(|session| self.session_row_shown(&machine.saved, session, &query, cx))
+                    .map(|session| session.id.clone())
+                    .collect();
                 let nested: Vec<PaneId> = sessions
                     .iter()
-                    .filter(|session| {
-                        named || found(&session.title) || session.cwd.as_deref().is_some_and(&found)
-                    })
+                    .filter(|session| shown.contains(&session.id))
                     .filter_map(|session| self.split_session_tab(fingerprint, &session.id, cx))
                     .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
                     .collect();
@@ -271,7 +318,10 @@ impl Workspace {
                 };
                 (named
                     || self.machine_spaces.named_on(fingerprint, found)
-                    || !listing.clone().matching(found).is_empty()
+                    || !listing
+                        .clone()
+                        .matching(found, |session| shown.contains(&session.id))
+                        .is_empty()
                     || machine
                         .bots
                         .listed
@@ -2865,6 +2915,149 @@ pub(super) mod launcher_tests {
         assert_eq!(
             next_record(&mut cx, &relay),
             json!({"type":"terminal_attach", "id":"attach", "terminal":"shell"})
+        );
+    }
+
+    /// Studio's session `s1` (`app`, running in `cwd`; listed by studio
+    /// when `listed`) split with its shell `build-shell`, in a workspace of
+    /// this computer named `local`; with `machine_space`, studio also has a
+    /// workspace named `storefront` at that folder.
+    #[allow(clippy::type_complexity)]
+    fn studio_split_tab(
+        cx: &mut TestAppContext,
+        listed: bool,
+        cwd: &str,
+        machine_space: Option<&str>,
+    ) -> (
+        Scratch,
+        gpui_kit::Entity<crate::features::workspace::Workspace>,
+        VisualTestContext,
+        usize,
+        (Connection, Connection),
+    ) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-split-search-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("local".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let mut app = SessionInfo::named("s1", "app");
+        app.cwd = Some(cwd.to_owned());
+        let sessions = if listed { vec![app] } else { Vec::new() };
+        let (studio, _hello, follower) = studio_with_terminals(&mut cx, &dir, sessions);
+        let (desktop, shell) = relay_pair();
+        let tab = cx.update(|window, cx| {
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: cwd.to_owned(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                if let Some(root) = machine_space {
+                    // Named apart from its folder: only its name matches.
+                    ws.machine_spaces.add(&studio.fingerprint, root);
+                    ws.machine_spaces.list.last_mut().unwrap().name = "storefront".into();
+                }
+                let at = SessionRef {
+                    machine: studio.fingerprint.clone(),
+                    machine_name: studio.name.clone(),
+                    session: "s1".into(),
+                    title: "app".into(),
+                };
+                ws.on_open_remote_session(&OpenSession(at), window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let (fingerprint, title) = (studio.fingerprint.clone(), "build-shell".into());
+                ws.show_relay_terminal(fingerprint, title, terminal, Some(agent), window, cx);
+                ws.tab().unwrap().id
+            })
+        });
+        (dir, workspace, cx, tab, (follower, shell))
+    }
+
+    fn search(
+        workspace: &gpui_kit::Entity<crate::features::workspace::Workspace>,
+        cx: &mut VisualTestContext,
+        text: &str,
+    ) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value(text, window, cx))
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// A split tab whose session its machine doesn't list has no row to
+    /// nest under there, so it keeps its row under its workspace.
+    #[gpui_kit::test]
+    fn a_split_tab_of_an_unlisted_session_stays_under_its_workspace(cx: &mut TestAppContext) {
+        let (_dir, workspace, mut cx, tab, _peers) =
+            studio_split_tab(cx, false, "/home/me/app", None);
+        search(&workspace, &mut cx, "");
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.sidebar_tabs(ws.current, cx).iter().any(|t| t.id == tab),
+                "the split tab of an unlisted session left every list"
+            );
+        });
+    }
+
+    /// Searching for this computer's workspace keeps its split tab of
+    /// another machine whose session's row the search hides.
+    #[gpui_kit::test]
+    fn a_search_for_the_workspace_keeps_its_split_machine_tab(cx: &mut TestAppContext) {
+        let (_dir, workspace, mut cx, tab, _peers) =
+            studio_split_tab(cx, true, "/home/me/app", None);
+        search(&workspace, &mut cx, "loca");
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.visible_tabs(ws.current, cx).iter().any(|t| t.id == tab),
+                "searching for its workspace hid the split tab"
+            );
+        });
+    }
+
+    /// Searching for a nested pane's title shows the session's row with
+    /// the tab's panes nested, and the shell not again on its own.
+    #[gpui_kit::test]
+    fn a_search_for_a_nested_pane_keeps_its_session_row(cx: &mut TestAppContext) {
+        let (_dir, _workspace, mut cx, _tab, _peers) =
+            studio_split_tab(cx, true, "/home/me/app", None);
+        search(&_workspace, &mut cx, "build-sh");
+        assert!(
+            cx.debug_bounds("sidebar-machine-split-pane").is_some(),
+            "searching for a nested pane's title hid its session's row"
+        );
+        assert!(cx.debug_bounds("open-relay-terminal").is_none());
+    }
+
+    /// Searching for a machine workspace's name lists its split tab's
+    /// shell once: nested under its session.
+    #[gpui_kit::test]
+    fn a_search_for_a_machine_workspace_lists_its_split_shell_once(cx: &mut TestAppContext) {
+        let (_dir, workspace, mut cx, _tab, _peers) =
+            studio_split_tab(cx, true, "/srv/shop", Some("/srv/shop"));
+        search(&workspace, &mut cx, "storef");
+        assert!(cx.debug_bounds("sidebar-machine-split-pane").is_some());
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split tab's shell listed twice"
         );
     }
 
