@@ -3045,7 +3045,8 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   // in them is written. Consecutive tool calls in sight are one tight group:
   // their position says where its card starts and ends.
   function drawRuns() {
-    const known = lines;
+    // Every step of a run knows its line: the run can lose its first, or split.
+    const known = new Map([...lines.values()].flatMap((line) => line.names.map((name) => [name, line])));
     lines = new Map();
     const folded = new Set();
     const heads = new Set();
@@ -3053,19 +3054,23 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       const members = c.items.slice(run.start, run.end);
       if (!members[0].el) continue; // not drawn yet
       const names = members.map((item) => `run-${item.id}`);
-      // An earlier page can put steps ahead of the one it was known by.
-      const line = known.get(names.find((name) => known.has(name))) ?? runLine();
+      // An earlier page can put steps ahead of those it was known by. Of two
+      // runs that were one, the first keeps the line.
+      const taken = new Set(lines.values());
+      const line = names.map((name) => known.get(name)).find((each) => each && !taken.has(each)) ?? runLine();
       lines.set(names[0], line);
       heads.add(members[0]);
       line.names = names;
       line.rows = members.map((item) => item.el).filter(Boolean);
       const open = names.some((name) => expanded.has(name));
-      if (!open) for (const item of members) folded.add(item);
+      // Those that joined an open run are open too, should it split.
+      if (open) for (const name of names) expanded.add(name);
+      else for (const item of members) folded.add(item);
       drawLine(line, run, members, open);
       if (members[0].el.previousElementSibling !== line.el) tx.insertBefore(line.el, members[0].el);
     }
     const kept = new Set(lines.values());
-    for (const line of known.values()) if (!kept.has(line)) line.el.remove();
+    for (const line of new Set(known.values())) if (!kept.has(line)) line.el.remove();
     let card = [];
     const deal = () => {
       card.forEach((el, n) => {

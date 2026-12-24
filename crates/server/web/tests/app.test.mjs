@@ -4723,6 +4723,31 @@ test('a step that fails among others keeps the ones after it open too', async (t
   assert.equal(inSight(root).length, 5);
 });
 
+test('steps added to an opened run stay open when it splits, and its line keeps the focus when the first one fails', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  const call = (id) => stream.fire('record', { type: 'tool_execution_start', toolCallId: id, toolName: 'read', args: { path: id } });
+  call('a');
+  await settle();
+  const line = runLine(root);
+  line.focus();
+  await line.click();
+  for (const id of ['b', 'c', 'd', 'e']) call(id);
+  await settle();
+  ends(stream, 'a', { isError: true });
+  await settle();
+  assert.deepEqual(runLines(root), [line], 'the same line stands for the rest');
+  assert.equal(document.activeElement, line);
+  assert.equal(line.getAttribute('aria-expanded'), 'true');
+  ends(stream, 'b');
+  ends(stream, 'c');
+  ends(stream, 'd', { isError: true });
+  await settle();
+  assert.equal(new Set(runLines(root)).size, 2, 'one line each');
+  assert.deepEqual(runLines(root).map((l) => l.getAttribute('aria-expanded')), ['true', 'true']);
+  assert.equal(inSight(root).length, 7, 'the two lines and the five steps');
+});
+
 test('a line drawn again rebuilds no row, moves nothing, and writes only what changed', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [
