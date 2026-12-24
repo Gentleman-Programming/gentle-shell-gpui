@@ -3253,8 +3253,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     h('div', { class: 'ft' }, attachButton, chips, more, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
+  const beside = previewBeside(machineId, sessionId, () => (c.switching || c.replaced ? ui('switching')
+    : c.sending || c.stopping || c.editing ? ui('preview_comment_busy') : ''));
   mount.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), beside.toggle, detailsButton),
     strip,
     h('main', {},
       tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
@@ -3597,6 +3599,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         if (item.el?.isConnected) {
           const focused = focusedThought(item.el);
           item.el.replaceWith(node);
+          if (anchor?.el === item.el) anchor.el = node;
           focusThought(node, focused);
         } else {
           tx.append(node);
@@ -4623,6 +4626,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
 
   drawChrome();
   drawThumbs();
+  beside.draw();
   takeUnsent();
   const stopTick = every(1000, tick);
   // While the agent works, its subagents and processes change on their own.
@@ -4634,7 +4638,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       drawChrome();
       checkGone();
     },
-    revive: () => live.revive(),
+    revive() {
+      live.revive();
+      beside.revive();
+    },
     streamDown: () => !c.linked,
     machine: machineId,
     session: key(machineId, sessionId),
@@ -4649,6 +4656,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       stopTick();
       stopPoll();
       sheetOpen?.();
+      beside.leave();
       resized.disconnect();
       document.removeEventListener('pointerup', release, true);
       document.removeEventListener('pointercancel', release, true);
@@ -6115,9 +6123,12 @@ const commentedLast = new Map();
 // The sheet to write a comment on `picked` and send it to a session of
 // `machineId` in `project`: a prompt, or a steer in the middle of a turn. The
 // sessions asleep wait behind a button, but for the last one commented and,
-// with none awake, the latest. `onSent(name)` once the session took it.
-function commentSheet(machineId, picked, project, onSent) {
-  const sessions = commentSessions(findSession(machineId, '').machine, project);
+// with none awake, the latest. With `sessionId` it goes to that session, with
+// none to choose, and waits while `waits()` says why it can't take one now.
+// `onSent(name)` once the session took it.
+function commentSheet(machineId, picked, { project, sessionId, waits }, onSent) {
+  const sessions = sessionId ? [findSession(machineId, sessionId).session || { id: sessionId }]
+    : commentSessions(findSession(machineId, '').machine, project);
   const nameOf = (x) => x.title?.trim() || basename(x.cwd) || ui('this_session');
   // As the Inbox says it: offline before asleep.
   const stateOf = (session) => {
@@ -6140,8 +6151,7 @@ function commentSheet(machineId, picked, project, onSent) {
       h('code', {}, pickedName(picked)),
       picked.text ? h('p', {}, `«${picked.text}»`) : null,
       h('p', { class: 'hint' }, picked.url)),
-    h('span', { class: 'eyebrow', id: 'pv-comment-session' }, ui('preview_comment_session')),
-    list,
+    sessionId ? null : [h('span', { class: 'eyebrow', id: 'pv-comment-session' }, ui('preview_comment_session')), list],
     h('div', { class: 'gform' }, h('label', { class: 'field', for: 'pv-comment' }, h('span', { class: 'flabel' }, ui('preview_comment_text')), input)));
   const { close } = openSheet(ui('preview_comment_title'), content, { footer, closeLabel: ui('workspace_dismiss'), lang: botLang });
 
@@ -6180,6 +6190,11 @@ function commentSheet(machineId, picked, project, onSent) {
     const session = sessions.find((x) => x.id === chosen);
     const text = input.value.trim();
     if (!session || !text || busy) return;
+    const why = waits?.();
+    if (why) {
+      error.textContent = why;
+      return;
+    }
     busy = true;
     error.textContent = '';
     drawSessions();
@@ -6223,16 +6238,44 @@ function previewsSetup(gateway) {
 
 const previewsLoading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('previews_loading'));
 
-// One row of a list of previews: a link when it can be opened.
-function previewRow(href, name, detail, icn, key) {
+// One row of a list of previews: `open` is the link it follows, or what a tap
+// does; null when it can't be opened.
+function previewRow(open, name, detail, icn, key) {
   const content = [h('span', { class: 'oi' }, icon(icn)), h('span', { class: 'ol' }, h('b', {}, name), detail ? h('span', {}, detail) : null)];
-  return h('li', {}, href
-    ? h('a', { class: 'opt', href, 'data-key': key }, content, icon('chev', 'go'))
-    : h('div', { class: 'opt' }, content));
+  if (!open) return h('li', {}, h('div', { class: 'opt' }, content));
+  return h('li', {}, typeof open === 'string'
+    ? h('a', { class: 'opt', href: open, 'data-key': key }, content, icon('chev', 'go'))
+    : h('button', { class: 'opt', type: 'button', onclick: open, 'data-key': key }, content, icon('chev', 'go')));
 }
 
 // What kind of device a running one is.
 const deviceKind = (d) => ui(d.platform === 'android' ? 'preview_device_android' : d.platform === 'ios' ? 'preview_device_ios' : 'preview_simulators');
+
+// A row for each of `servers`, of machine `m`, and for each device running on
+// its simulator hub, opening the hub pinned to it (never the hub alone, which
+// would start a device of its choosing); one saying they are looked for until
+// the hub was read. `open(target)` is what a row opens, as `previewRow` takes
+// it; none does until the gateway has a URL.
+function previewRows(m, servers, gateway, open) {
+  const opens = (target, port) => (previewOpenUrl(gateway.url, m.machine, port, target.device) ? open({ machine: m.machine, ...target }) : null);
+  return [
+    ...servers.map((x) => {
+      const { main, detail } = previewServerLines(x);
+      return previewRow(opens({ port: x.port }, x.port), main || ui('preview_port', { port: x.port }), detail, 'desk', `pv-${m.machine}-${x.port}`);
+    }),
+    ...(m.devices?.booted || []).map((d) => previewRow(opens({ devices: true, device: d.id }, m.devices.port), d.name, deviceKind(d), 'laptop', `pv-${m.machine}-device-${d.id}`)),
+    ...(m.devices && !m.devices.read ? [previewRow(null, ui('preview_simulators'), ui('preview_simulators_loading'), 'laptop')] : []),
+  ];
+}
+
+// `rows` of machine `m`, with why some may be missing; without any, `none`.
+function previewsOf(m, rows, none) {
+  return [
+    m.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_machine_failed', { error: m.error })) : null,
+    m.devices?.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_devices_failed', { error: m.devices.error })) : null,
+    rows.length ? h('ul', { class: 'opts' }, rows) : m.error ? null : h('p', { class: 'hint' }, none),
+  ];
+}
 
 // Reads api/previews now and, while `repeat()`, every few seconds with the app
 // in front; `onData(model)` or `onError(error)` with each answer, until `stop`.
@@ -6267,34 +6310,12 @@ function previewsFeed({ onData, onError, repeat = () => true }) {
   };
 }
 
-export function previewsScreen() {
-  const body = h('div', { class: 'scroll' });
+// The previews as last read, kept fresh in `body`: `content(model)`, how to
+// publish the gateway before it when it has no URL, or why there are none.
+// `leaves(model)` is asked first with each reading: true when it left this
+// list for something else, which then isn't drawn. Answers their feed.
+function previewsList(body, content, { repeat, leaves = () => false } = {}) {
   const shown = { model: null, missing: false, error: '' };
-  screen.replaceChildren(navbar(ui('previews_title'), ui('back_to_inbox')), h('main', {}, body));
-
-  // A machine's servers and the devices running on its simulator hub, each
-  // opening the hub pinned to it (never the hub alone, which would start a
-  // device of its choosing); links only once the gateway has a URL.
-  function machineBlock(m, gateway) {
-    const href = (port, route = port, device) => (previewOpenUrl(gateway.url, m.machine, port, device) ? previewHref(m.machine, route, device) : null);
-    const portText = (port) => ui('preview_port', { port });
-    const devices = !m.devices ? []
-      : m.devices.booted.length
-        ? m.devices.booted.map((d) => previewRow(href(m.devices.port, 'devices', d.id), d.name, deviceKind(d), 'laptop', `pv-${m.machine}-device-${d.id}`))
-        : [previewRow(null, ui('preview_simulators'), ui(m.devices.read ? 'preview_no_simulators' : 'preview_simulators_loading'), 'laptop')];
-    const rows = [
-      ...m.servers.map((x) => {
-        const { main, detail } = previewServerLines(x);
-        return previewRow(href(x.port), main || portText(x.port), detail, 'desk', `pv-${m.machine}-${x.port}`);
-      }),
-      ...devices,
-    ];
-    return h('section', {},
-      h('h2', { class: 'label eyebrow mhead' }, icon('server'), m.name),
-      m.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_machine_failed', { error: m.error })) : null,
-      m.devices?.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_devices_failed', { error: m.devices.error })) : null,
-      rows.length ? h('ul', { class: 'opts' }, rows) : m.error ? null : h('p', { class: 'hint' }, ui('previews_none_here')));
-  }
 
   function draw() {
     const { model, missing, error } = shown;
@@ -6307,15 +6328,15 @@ export function previewsScreen() {
     refill(body, [
       error ? h('p', { class: 'err', role: 'alert' }, ui('previews_failed', { error })) : null,
       model.gateway.url ? null : previewsSetup(model.gateway),
-      model.empty
-        ? h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('desk')), h('h2', {}, ui('previews_empty_title')), h('p', {}, ui('previews_empty_body')))
-        : model.machines.map((m) => machineBlock(m, model.gateway)),
+      content(model),
     ]);
   }
 
   draw();
   const feed = previewsFeed({
+    repeat,
     onData(model) {
+      if (leaves(model)) return;
       Object.assign(shown, { model, missing: false, error: '' });
       draw();
     },
@@ -6325,6 +6346,24 @@ export function previewsScreen() {
       draw();
     },
   });
+  return feed;
+}
+
+export function previewsScreen() {
+  const body = h('div', { class: 'scroll' });
+  screen.replaceChildren(navbar(ui('previews_title'), ui('back_to_inbox')), h('main', {}, body));
+
+  function machineBlock(m, gateway) {
+    const rows = previewRows(m, m.servers, gateway, (target) => previewHref(target.machine, target.devices ? 'devices' : target.port, target.device));
+    if (m.devices?.read && !m.devices.booted.length) rows.push(previewRow(null, ui('preview_simulators'), ui('preview_no_simulators'), 'laptop'));
+    return h('section', {},
+      h('h2', { class: 'label eyebrow mhead' }, icon('server'), m.name),
+      previewsOf(m, rows, ui('previews_none_here')));
+  }
+
+  const feed = previewsList(body, (model) => (model.empty
+    ? h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('desk')), h('h2', {}, ui('previews_empty_title')), h('p', {}, ui('previews_empty_body')))
+    : model.machines.map((m) => machineBlock(m, model.gateway))));
   return { revive: feed.load, leave: feed.stop };
 }
 
@@ -6333,17 +6372,20 @@ const lineIcon = (...paths) => s('svg', { class: 'i', 'aria-hidden': 'true', vie
 const reloadIcon = () => lineIcon('M20 12a8 8 0 1 1-2.34-5.66', 'M20 4v5h-5');
 const externalIcon = () => lineIcon('M14 4h6v6M20 4l-9 9', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5');
 const commentIcon = () => lineIcon('M4 5h16v11H9l-5 4Z');
+const besideIcon = () => lineIcon('M4 5h16v14H4Z', 'M12 5v14');
 
-// One preview, full screen: the gateway's page for it in a frame. `target` is
+// One preview: the gateway's page for it in a frame. `target` is
 // {machine, port} or {machine, devices, device}: the simulator hub pinned to
 // that running device, or to the only one running (a choice among several;
 // none, never the hub). The hub's own page is no page to comment on. Until it
-// can open it says why, reading again; once open its page is left alone, read
-// again only by Reload or on coming back to the app, which say if the gateway
-// stopped meanwhile.
-export function previewScreen(target) {
+// can open it says why, reading again while `repeat()`; once open its page is
+// left alone, read again only by Reload or `revive`, which say if the gateway
+// stopped meanwhile. `title` says its name; a comment goes to `conversation`
+// ({sessionId, waits}, as `commentSheet` takes them), else to a session chosen
+// in its sheet. Answers its `controls`, for a header, and what goes under it.
+function previewView(target, title, conversation, repeat = () => true) {
   const fallback = target.devices ? ui('preview_simulators') : ui('preview_port', { port: target.port });
-  const title = h('h1', { tabindex: '-1' }, fallback);
+  title.textContent = fallback;
   const body = h('div', { class: 'pv' });
   let url = null;
   let frame = null;
@@ -6364,10 +6406,6 @@ export function previewScreen(target) {
   const comment = target.devices ? null : h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_comment'), 'aria-pressed': 'false', disabled: true,
     onclick: () => askPicker(!picking()) }, commentIcon());
   const note = h('p', { class: 'pv-note', role: 'status', hidden: true });
-  screen.replaceChildren(
-    h('header', { class: 'navbar' }, h('a', { class: 'back', href: '#/previews', 'aria-label': ui('preview_back') }, icon('back')), title, reload, open, comment),
-    h('main', {}, note, body),
-  );
   refill(body, previewsLoading());
 
   // The picker in the frame: `off`, `asking` (no answer yet), `on`, or
@@ -6408,7 +6446,7 @@ export function previewScreen(target) {
       // picking was turned off or the page answered too slowly) is stale.
       if (pick.state !== 'on') return;
       settle('off');
-      pick.sheet = commentSheet(target.machine, message.picked, project, (name) => {
+      pick.sheet = commentSheet(target.machine, message.picked, { project, ...conversation }, (name) => {
         pick.sent = name;
         drawPick();
       });
@@ -6442,7 +6480,7 @@ export function previewScreen(target) {
     return [h('p', { class: 'hint' }, ui(!machine ? 'preview_machine_missing' : target.device ? 'preview_device_gone' : 'preview_no_simulators')), failed];
   }
   const feed = previewsFeed({
-    repeat: () => !frame,
+    repeat: () => !frame && repeat(),
     onData(model) {
       const machine = model.machines.find((m) => m.machine === target.machine);
       if (target.devices) {
@@ -6500,6 +6538,8 @@ export function previewScreen(target) {
     },
   });
   return {
+    controls: [reload, open, comment],
+    content: [note, body],
     revive: feed.load,
     leave() {
       feed.stop();
@@ -6507,6 +6547,152 @@ export function previewScreen(target) {
       // It is over the whole app, not in this screen.
       pick.sheet?.close();
       globalThis.removeEventListener?.('message', heard);
+    },
+  };
+}
+
+// One preview, full screen.
+export function previewScreen(target) {
+  const title = h('h1', { tabindex: '-1' });
+  const view = previewView(target, title);
+  screen.replaceChildren(
+    h('header', { class: 'navbar' }, h('a', { class: 'back', href: '#/previews', 'aria-label': ui('preview_back') }, icon('back')), title, view.controls),
+    h('main', {}, view.content),
+  );
+  return { revive: view.revive, leave: view.leave };
+}
+
+// The preview beside a conversation, on a window with room for both: whether
+// it is open and the `target` it shows (null: the list), by conversation,
+// while the app stays loaded. Until the reader has `chosen` in the list, or
+// gone back to it, the project's only server opens by itself, once it is known
+// that no simulator runs there to choose instead.
+const besides = new Map();
+const BESIDE_ROOM = '(min-width: 40rem)';
+
+// The header's `toggle` for the preview beside conversation `sessionId`, and
+// its pane, in the screen while it is on. A window grown too narrow (a phone
+// folded) only hides the pane, so its page isn't loaded again when it widens;
+// hidden it asks for nothing. A comment's sheet, over the whole app, stays
+// open through both: it goes to this conversation, on screen either way.
+// `waits()`: why the conversation can't take a comment right now, if it can't.
+function previewBeside(machineId, sessionId, waits) {
+  const at = key(machineId, sessionId);
+  const kept = besides.get(at) || { open: false, target: null, chosen: false };
+  besides.set(at, kept);
+  const room = globalThis.matchMedia?.(BESIDE_ROOM);
+  const toggle = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_beside'), onclick: flip }, besideIcon());
+  let pane = null;
+  let shown = null; // what the pane shows: its `revive` and `leave`
+  let missed = false; // whether the app came back while the pane was hidden
+
+  function flip() {
+    kept.open = !kept.open;
+    draw();
+    if (!kept.open) toggle.focus();
+  }
+
+  function draw() {
+    const fits = Boolean(room?.matches);
+    toggle.hidden = !fits;
+    toggle.setAttribute('aria-pressed', String(kept.open));
+    if (!kept.open) {
+      close();
+    } else if (fits && !pane) {
+      pane = h('aside', { class: 'pv-beside', 'aria-label': ui('previews_title'), lang: botLang });
+      screen.append(pane);
+      show(kept.target);
+    }
+    if (pane) pane.hidden = !fits;
+    if (missed) revive();
+    layout(fits && kept.open);
+  }
+
+  const visible = () => Boolean(pane) && !pane.hidden;
+
+  // Back in the app: read again, once shown if it is folded away.
+  function revive() {
+    missed = Boolean(pane) && !visible();
+    if (visible()) shown.revive();
+  }
+
+  function close() {
+    shown?.leave();
+    pane?.remove();
+    shown = pane = null;
+    missed = false;
+  }
+
+  const layout = (on) => document.querySelector('.app').classList.toggle('beside', on);
+
+  // The preview `target` in the pane, or what there is to choose from.
+  function show(target) {
+    const held = pane.contains(document.activeElement);
+    shown?.leave();
+    kept.target = target;
+    const title = h('h2', { tabindex: '-1' }, ui('previews_title'));
+    const view = target ? previewView(target, title, { sessionId, waits }, visible) : choices();
+    shown = view;
+    pane.replaceChildren(h('header', { class: 'navbar' },
+      target ? h('button', { class: 'back', type: 'button', 'aria-label': ui('preview_beside_back'), onclick: () => choose(null) }, icon('back')) : null,
+      title, view.controls,
+      h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_beside_close'), onclick: flip }, icon('x'))), ...view.content);
+    // The control that had the focus went with what was shown.
+    if (held) title.focus();
+  }
+
+  function choose(target) {
+    kept.chosen = true;
+    show(target);
+    pane.querySelector('h2')?.focus();
+  }
+
+  // The servers of the conversation's project and its machine's running
+  // simulators. A server that doesn't say its project (Windows, an older
+  // server) is offered: it may be this one's. With none, the machine's others
+  // are offered apart: the conversation's folder may reach its project through
+  // a link, which only that machine can follow.
+  function choices() {
+    const body = h('div', { class: 'scroll' });
+    const own = (m) => {
+      const cwd = findSession(machineId, sessionId).session?.cwd;
+      return m.servers.filter((x) => !x.project || inFolder(cwd, x.project));
+    };
+    const here = (model) => model.machines.find((x) => x.machine === machineId);
+    const open = (target) => () => choose(target);
+
+    function openOnly(model) {
+      const m = here(model);
+      const servers = m ? own(m) : [];
+      if (kept.chosen || servers.length !== 1 || (m.devices && (!m.devices.read || m.devices.booted.length)) || !previewOpenUrl(model.gateway.url, machineId, servers[0].port)) return false;
+      show({ machine: machineId, port: servers[0].port });
+      return true;
+    }
+
+    function list(model) {
+      const m = here(model);
+      if (!m) return h('p', { class: 'hint' }, ui('preview_machine_missing'));
+      const servers = own(m);
+      const others = servers.length ? [] : previewRows({ ...m, devices: null }, m.servers, model.gateway, open);
+      return [
+        previewsOf(m, previewRows(m, servers, model.gateway, open), ui('preview_beside_none')),
+        others.length ? [h('h3', { class: 'label eyebrow' }, ui('preview_beside_others')), h('ul', { class: 'opts' }, others)] : null,
+      ];
+    }
+
+    const feed = previewsList(body, list, { repeat: visible, leaves: openOnly });
+    return { controls: null, content: [body], revive: feed.load, leave: feed.stop };
+  }
+
+  room?.addEventListener?.('change', draw);
+  return {
+    toggle,
+    draw,
+    revive,
+    leave() {
+      room?.removeEventListener?.('change', draw);
+      close();
+      layout(false);
     },
   };
 }

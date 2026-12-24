@@ -8035,15 +8035,21 @@ test('comment: only the picker in the preview’s frame on the gateway’s origi
   assert.deepEqual(app.commentSessions(null), []);
 });
 
+// Who listens to the window's messages.
+function windowMessages(t) {
+  const heard = new Set();
+  globalThis.addEventListener = (type, fn) => type === 'message' && heard.add(fn);
+  globalThis.removeEventListener = (type, fn) => type === 'message' && heard.delete(fn);
+  t.after(() => { delete globalThis.addEventListener; delete globalThis.removeEventListener; });
+  return heard;
+}
+
 // A preview screen with the picker's frame and the window's messages.
 async function commentPage(t, sessions, command = async () => answer({ success: true }), project = '/Users/me/urbanmate') {
   const posted = [];
   const commands = [];
   let previews = null;
-  const heard = new Set();
-  globalThis.addEventListener = (type, fn) => type === 'message' && heard.add(fn);
-  globalThis.removeEventListener = (type, fn) => type === 'message' && heard.delete(fn);
-  t.after(() => { delete globalThis.addEventListener; delete globalThis.removeEventListener; });
+  const heard = windowMessages(t);
   const env = page(t, [{ id: 'this', name: 'studio', host: true, status: 'connected', sessions }], async (path, request) => {
     if (path === 'api/previews') {
       const payload = previews || previewsPayload();
@@ -8452,8 +8458,621 @@ test('comment: on a server that doesn’t say its project, or with no conversati
   }
 });
 
+// ---------------------------------------------------------------------------
+// The preview beside a conversation, on a window wide enough for both (an
+// open foldable, a tablet).
+
+const projectRoot = '/Users/me/urbanmate';
+const webApp = { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: `${projectRoot}/apps/web`, project: projectRoot, command: 'vite' };
+const nextApp = { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: projectRoot, project: projectRoot, command: 'next-server (v16.3.6)' };
+const otherApp = { port: 4000, title: 'Other', process: 'node', pid: 14, name: 'other', folder: '/Users/me/urbanmate-old', project: '/Users/me/urbanmate-old', command: 'vite' };
+const openUrl = (port) => `${gatewayUrl}/__gentle/open?machine=this&port=${port}`;
+
+// Conversation `id` of machine `this` in a window `wide` or not (null: a
+// browser without matchMedia), the machine serving `env.servers` and
+// `env.booted`. Its page, and what the pane does with the window.
+function besidePage(t, id, { wide = true, servers = [webApp], booted = [], url = gatewayUrl, cwd = `${projectRoot}/apps`, state = 'idle' } = {}) {
+  const heard = windowMessages(t);
+  const env = { servers, booted, url, reads: 0, commands: [], heard, resized: [] };
+  const query = { matches: Boolean(wide), listeners: new Set(), asked: [], addEventListener: (type, fn) => type === 'change' && query.listeners.add(fn), removeEventListener: (type, fn) => query.listeners.delete(fn) };
+  delete globalThis.matchMedia; // an earlier page's of the same test
+  if (wide !== null) globalThis.matchMedia = (asked) => { query.asked.push(asked); return query; };
+  t.after(() => { delete globalThis.matchMedia; });
+  Object.assign(env, page(t, [{ id: 'this', name: 'studio', host: true, status: 'connected', sessions: [
+    { id, title: 'Levanta el proyecto web', cwd, state, since: 5 },
+    { id: `${id}-other`, title: 'Another conversation', cwd: projectRoot, state: 'idle', since: 9 },
+  ] }], async (path, request) => {
+    if (path === 'api/previews') {
+      env.reads++;
+      return answer({ gateway: { port: 47473, url: env.url, command: setupCommand, ...env.gateway }, machines: [
+        { machine: 'this', name: 'studio', servers: env.servers, devices: { port: 51576, booted: env.booted, error: null, ...env.devices }, error: null, ...env.machine }] });
+    }
+    if (path === 'api/desktop') {
+      const { method } = JSON.parse(request.body);
+      return answer(method === 'list_sessions'
+        ? { ok: true, data: { sessions: [{ id: 'past', name: 'Yesterday’s', modified: 5 }] } }
+        : { ok: true, data: method === 'switch_session' ? { changed: true } : {} });
+    }
+    assert.equal(path, 'api/command');
+    env.commands.push(JSON.parse(request.body));
+    return answer({ success: true });
+  }));
+  globalThis.ResizeObserver = class { constructor(fn) { env.resized.push(fn); } observe(el) { this.el = el; } disconnect() { env.resized = []; } };
+  env.query = query;
+  env.enter = (session = id) => {
+    const view = app.conversation('this', session);
+    const leave = view.leave;
+    let left = false;
+    view.leave = () => { if (!left) leave(); left = true; };
+    env.leaves.push(view.leave);
+    return view;
+  };
+  env.view = env.enter();
+  env.toggle = () => buttonNamed(env.root, 'Show the preview beside');
+  env.pane = () => ofClass(env.root, 'pv-beside')[0];
+  env.beside = () => hasClass(env.appEl, 'beside');
+  env.fold = (matches) => { query.matches = matches; for (const fn of query.listeners) fn({ matches }); };
+  env.rows = () => byTag(env.pane(), 'BUTTON').filter((b) => hasClass(b, 'opt'));
+  env.frame = () => byTag(env.root, 'IFRAME')[0];
+  return env;
+}
+
+test('beside: a window under 40rem, or a browser that can’t tell, has no toggle and asks for no previews', async (t) => {
+  for (const wide of [false, null]) {
+    const env = besidePage(t, 'narrow', { wide });
+    await settle();
+    assert.equal(env.toggle().hidden, true, `matchMedia ${wide}`);
+    assert.equal(env.pane(), undefined);
+    assert.equal(env.beside(), false);
+    assert.equal(env.reads, 0);
+    assert.deepEqual(env.query.asked, wide === null ? [] : ['(min-width: 40rem)'], 'one query, where there is one to ask');
+    assert.equal(typeof globalThis.matchMedia, wide === null ? 'undefined' : 'function');
+    env.view.leave();
+  }
+});
+
+test('beside: off by default; the toggle opens the project’s only server beside the conversation, and closes it', async (t) => {
+  // A server of another project, on the same machine, is no choice.
+  const env = besidePage(t, 'only', { servers: [otherApp, webApp] });
+  const [transcript] = ofClass(env.root, 'tx');
+  assert.equal(env.toggle().hidden, false);
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'false');
+  assert.equal(env.pane(), undefined);
+  assert.equal(env.reads, 0, 'nothing asked until it is open');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'true');
+  assert.equal(env.beside(), true);
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  assert.equal(env.frame().getAttribute('title'), 'Vite App');
+  assert.equal(textOf(byTag(env.pane(), 'H2')[0]), 'Vite App');
+  assert.equal(ofClass(env.root, 'tx')[0], transcript, 'the conversation is the same');
+  const open = byTag(env.pane(), 'A').find((a) => a.getAttribute('target') === '_blank');
+  assert.equal(open.getAttribute('href'), openUrl(5173));
+  assert.equal(open.hidden, false);
+  env.frame().setAttribute('src', 'about:blank');
+  await buttonNamed(env.pane(), 'Reload').click();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  assert.ok(buttonNamed(env.pane(), 'Comment'));
+  await buttonNamed(env.pane(), 'Close the preview').click();
+  assert.equal(env.pane(), undefined);
+  assert.equal(env.beside(), false);
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'false');
+  assert.equal(document.activeElement, env.toggle(), 'the focus goes to what opens it again');
+  assert.equal(env.heard.size, 0);
+  // The toggle closes it too.
+  await env.toggle().click();
+  await env.toggle().click();
+  assert.equal(env.pane(), undefined);
+});
+
+test('beside: several choices list the project’s servers and the running simulators, each opening in the pane, with a way back', async (t) => {
+  const env = besidePage(t, 'several', { servers: [webApp, otherApp, nextApp], booted: [pixel] });
+  await env.toggle().click();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.deepEqual(env.rows().map((r) => textOf(ofClass(r, 'ol')[0])), ['urbanmatenext-server (v16.3.6) · :3000', 'Vite Appweb-app · vite · :5173', 'Pixel 9Android emulator']);
+  assert.equal(linksOf(env.root).some((href) => href?.startsWith('#/preview')), false, 'nothing leaves the conversation');
+  await env.rows()[1].click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  await buttonNamed(env.pane(), 'Choose another preview').click();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.equal(env.rows().length, 3);
+  await env.rows()[2].click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), pinnedUrl(pixel.id));
+  assert.equal(textOf(byTag(env.pane(), 'H2')[0]), 'Pixel 9');
+  assert.equal(buttonNamed(env.pane(), 'Comment'), undefined, 'the hub’s own page is no page to comment on');
+  // Back on purpose: the list, even with one thing in it.
+  Object.assign(env, { servers: [webApp], booted: [] });
+  await buttonNamed(env.pane(), 'Choose another preview').click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.equal(env.rows().length, 1);
+});
+
+test('beside: a conversation in no listed project (a linked folder, say) is offered the machine’s servers, apart, none opened by itself', async (t) => {
+  const env = besidePage(t, 'linked', { servers: [webApp], cwd: '/Users/me/link-to-urbanmate' });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined, 'it may not be this project’s');
+  assert.match(textOf(env.pane()), /No project server is running.*Other servers on this machine/s);
+  assert.equal(env.rows().length, 1);
+  await env.rows()[0].click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+test('beside: one simulator alone is a choice, not opened by itself', async (t) => {
+  const env = besidePage(t, 'device', { servers: [], booted: [ipad] });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.deepEqual(env.rows().map((r) => byTag(r, 'B')[0].textContent), [ipad.name]);
+});
+
+test('beside: with no project server it says so, looks again until one starts, then opens it and asks no more; not while folded', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'none', { servers: [otherApp] });
+  const later = async () => { t.mock.timers.tick(5000); await settle(); await settle(); };
+  await env.toggle().click();
+  await settle();
+  assert.match(textOf(env.pane()), /No project server is running/);
+  assert.equal(env.reads, 1);
+  await later();
+  assert.equal(env.reads, 2);
+  env.fold(false);
+  await later();
+  assert.equal(env.reads, 2, 'not while the pane is hidden');
+  env.fold(true);
+  env.servers = [otherApp, webApp];
+  await later();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  const { reads } = env;
+  await later();
+  assert.equal(env.reads, reads, 'a chosen preview isn’t asked about again');
+  // Leaving while it looks stops it.
+  await buttonNamed(env.pane(), 'Choose another preview').click();
+  await settle();
+  const before = env.reads;
+  env.view.leave();
+  await later();
+  assert.equal(env.reads, before);
+});
+
+test('beside: a server that doesn’t say its project is listed; without a gateway URL the pane shows how to publish it and opens nothing', async (t) => {
+  const env = besidePage(t, 'unpublished', { servers: [{ port: 8080 }], url: null });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.ok(byTag(env.pane(), 'CODE').some((code) => code.textContent === setupCommand));
+  assert.match(textOf(env.pane()), /Port 8080/);
+  assert.equal(env.rows().length, 0, 'no row to press yet');
+  assert.equal(env.frame(), undefined);
+});
+
+test('beside: a comment made in the pane goes to this conversation, its sheet without a list to choose from', async (t) => {
+  for (const state of ['idle', 'working']) {
+    const env = besidePage(t, `comment-${state}`, { state });
+    await env.toggle().click();
+    await settle();
+    await settle();
+    const frame = env.frame();
+    frame.contentWindow = { postMessage() {} };
+    await frame.fire('load');
+    const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+    await buttonNamed(env.pane(), 'Comment').click();
+    say({ type: 'gentle-pick-state', on: true });
+    say({ type: 'gentle-picked', ...picked });
+    const sheet = sheetOf(env);
+    assert.equal(radiosOf(sheet).length, 0);
+    assert.equal(othersIn(sheet), undefined);
+    assert.doesNotMatch(textOf(sheet), /Send to|Another conversation|No sessions/);
+    await sendComment(sheet, 'Make it green');
+    assert.deepEqual(env.commands, [{ machine: 'this', session: `comment-${state}`, command: { type: 'prompt', streamingBehavior: 'steer', message: app.commentMessage(picked, 'Make it green') } }]);
+    assert.equal(sheetOf(env), undefined);
+    assert.match(textOf(env.pane()), /Comment sent to Levanta el proyecto web\./);
+    env.view.leave();
+  }
+});
+
+// As the composer and the surfaces: the page may be another conversation's.
+test('beside: a comment waits while /resume changes the conversation', async (t) => {
+  const env = besidePage(t, 'resuming');
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: [], state: {}, questions: [] });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const frame = env.frame();
+  frame.contentWindow = { postMessage() {} };
+  await frame.fire('load');
+  const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+  const pick = async () => {
+    await buttonNamed(env.pane(), 'Comment').click();
+    say({ type: 'gentle-pick-state', on: true });
+    say({ type: 'gentle-picked', ...picked });
+    return sheetOf(env);
+  };
+  const composer = byTag(env.root, 'TEXTAREA')[0];
+  composer.value = '/resume';
+  await ofClass(env.root, 'composer')[0].fire('submit');
+  await settle();
+  await byTag(sheetOf(env), 'BUTTON').find((b) => textOf(b).startsWith('Yesterday’s')).click();
+  await settle();
+  const sheet = await pick();
+  await sendComment(sheet, 'Make it green');
+  const sent = () => env.commands.filter((x) => ['prompt', 'steer'].includes(x.command.type));
+  assert.deepEqual(sent(), [], 'nothing sent to either conversation');
+  assert.match(textOf(sheet), /changing its conversation/);
+  assert.equal(byTag(sheet, 'TEXTAREA')[0].value, 'Make it green', 'the comment is kept');
+  // Its new conversation drawn, the same comment goes.
+  env.sources.filter((s) => s.url.startsWith('api/session')).at(-1).fire('snapshot', { messages: [], state: {}, questions: [] });
+  await settle();
+  await sendComment(sheet, 'Make it green');
+  assert.equal(sent().length, 1);
+});
+
+// As the composer: a comment sent between taking the queue out and stopping the
+// turn, or putting it back, would be run or put ahead of it.
+test('beside: a comment waits while the conversation sends, stops or edits its queue', async (t) => {
+  const env = besidePage(t, 'busy', { state: 'working' });
+  const { fetch } = globalThis;
+  let free = () => {};
+  t.mock.method(globalThis, 'fetch', async (path, request) => {
+    const type = path === 'api/command' && JSON.parse(request.body).command.type;
+    if (type === 'clear_queue' || type === 'steer') await new Promise((resolve) => { free = resolve; });
+    return fetch(path, request);
+  });
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const frame = env.frame();
+  frame.contentWindow = { postMessage() {} };
+  await frame.fire('load');
+  const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+  await buttonNamed(env.pane(), 'Comment').click();
+  say({ type: 'gentle-pick-state', on: true });
+  say({ type: 'gentle-picked', ...picked });
+  const sheet = sheetOf(env);
+  const comments = () => env.commands.filter((x) => x.command.message?.startsWith('Comment on')).length;
+  const composer = byTag(env.root, 'TEXTAREA')[0];
+  for (const start of [
+    () => ofClass(env.root, 'act')[0].click(), // Stop: takes the queue out first
+    () => { composer.value = 'and this'; return ofClass(env.root, 'composer')[0].fire('submit'); },
+  ]) {
+    const done = start();
+    await settle();
+    await sendComment(sheet, 'Make it green');
+    assert.equal(comments(), 0, 'not sent meanwhile');
+    assert.match(textOf(sheet), /still sending, stopping or editing its queue/);
+    assert.equal(byTag(sheet, 'TEXTAREA')[0].value, 'Make it green', 'the comment is kept');
+    free();
+    await done;
+    await settle();
+  }
+  await sendComment(sheet, 'Make it green');
+  assert.equal(comments(), 1);
+});
+
+test('beside: each conversation remembers whether the pane is open and what it shows', async (t) => {
+  const env = besidePage(t, 'kept', { servers: [webApp, nextApp] });
+  await env.toggle().click();
+  await settle();
+  await env.rows()[1].click();
+  await settle();
+  env.view.leave();
+  assert.equal(env.beside(), false, 'leaving removes the layout');
+  const other = env.enter('kept-other');
+  await settle();
+  assert.equal(env.pane(), undefined, 'another conversation has its own');
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'false');
+  other.leave();
+  env.enter();
+  await settle();
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'true');
+  assert.equal(env.beside(), true);
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  // Closed and opened again: the same preview.
+  await env.toggle().click();
+  await env.toggle().click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+test('beside: folding hides the pane and unfolding shows it, the frame never reloaded and the draft kept; the transcript follows its end', async (t) => {
+  const env = besidePage(t, 'fold');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const [frame, pane] = [env.frame(), env.pane()];
+  const [input] = byTag(env.root, 'TEXTAREA');
+  input.value = 'half a thought';
+  frame.setAttribute('src', 'where the reader went');
+  const [tx] = ofClass(env.root, 'tx');
+  for (const [matches, height] of [[false, 900], [true, 1400]]) {
+    env.fold(matches);
+    assert.equal(env.toggle().hidden, !matches);
+    assert.equal(pane.hidden, !matches);
+    assert.equal(env.beside(), matches);
+    assert.equal(env.frame(), frame);
+    assert.equal(env.pane(), pane);
+    assert.equal(frame.getAttribute('src'), 'where the reader went');
+    assert.equal(byTag(env.root, 'TEXTAREA')[0], input);
+    assert.equal(input.value, 'half a thought');
+    tx.scrollHeight = height;
+    for (const fn of env.resized) fn();
+    assert.equal(tx.scrollTop, height, 'still at its end');
+  }
+});
+
+// The width changes how the text wraps, above the reader as below: as when the
+// phone turns, the line at the bottom of the box stays there.
+test('beside: the pane opening, closing or folding away keeps the line the reader was at', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = besidePage(t, 'place', { state: 'working' });
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: Array.from({ length: 10 }, (_, i) => ({ role: 'user', content: `line ${i}` })), state: { isStreaming: true }, questions: [] });
+  await settle();
+  const [tx] = ofClass(env.root, 'tx');
+  // Ten lines of 300 px at 800 px wide, 600 px at 400. One of them is hidden,
+  // as an answer without text is.
+  tx.children[4].setAttribute('hidden', '');
+  let top = 0;
+  const size = { width: 800, box: 700 };
+  const lines = () => tx.children.filter((el) => !el.hidden);
+  const tall = () => 240000 / size.width;
+  for (const [name, get] of [['clientWidth', () => size.width], ['clientHeight', () => size.box],
+    ['scrollHeight', () => Math.max(size.box, lines().length * tall())]]) Object.defineProperty(tx, name, { get });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - size.box)); } });
+  tx.bounds = { top: 52, bottom: 752 };
+  const place = (el) => { const at = lines().indexOf(el); return { top: 52 + at * tall() - top, bottom: 52 + (at + 1) * tall() - top }; };
+  for (const el of tx.children) Object.defineProperty(el, 'bounds', { configurable: true, get: () => (el.hidden ? undefined : place(el)) });
+  const turned = async (width) => {
+    size.width = width;
+    // The browser may clamp the scroll and say so before the resize is seen.
+    tx.scrollTop = top;
+    await tx.fire('scroll');
+    for (const fn of env.resized) fn();
+    await tx.fire('scroll');
+    t.mock.timers.tick(1000);
+  };
+  await turned(800);
+  assert.equal(top, 2000, 'at its end');
+  await turned(400);
+  assert.equal(top, 4700, 'and it follows it');
+  await turned(800);
+  // The reader scrolls up: the box ends 250 px into the eighth line drawn.
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 1650;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  for (const [width, at] of [[400, 4000], [800, 1650], [1600, 475], [3200, 0], [400, 4000]]) {
+    await turned(width);
+    assert.equal(top, at, `that part of that line at the bottom, ${width} px wide (3200 px: it all fits)`);
+  }
+  // A line arriving in the frame that changes the width goes below them.
+  size.width = 800;
+  events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and one more' } });
+  await settle();
+  for (const fn of env.resized) fn();
+  assert.equal(lines().length, 10);
+  assert.equal(top, 1650);
+});
+
+test('beside: opened on a folded phone, the remembered pane waits for the window to be wide', async (t) => {
+  const env = besidePage(t, 'later');
+  await env.toggle().click();
+  env.view.leave();
+  env.query.matches = false;
+  env.reads = 0;
+  env.enter();
+  await settle();
+  assert.equal(env.pane(), undefined);
+  assert.equal(env.reads, 0);
+  env.fold(true);
+  await settle();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+test('beside: leaving the conversation stops listening to the window and the page', async (t) => {
+  const env = besidePage(t, 'left');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.query.listeners.size, 1);
+  assert.equal(env.heard.size, 1);
+  env.view.leave();
+  assert.equal(env.query.listeners.size, 0);
+  assert.equal(env.heard.size, 0);
+  assert.equal(env.beside(), false);
+});
+
+test('beside: the conversation keeps 20rem and the preview takes the larger part of the whole window', () => {
+  assert.match(rule('.app.beside'), /max-width: none/);
+  assert.match(rule('.app'), /max-width: 60rem/, 'only with the pane');
+  assert.match(rule('.beside .screen'), /grid-template-columns: minmax\(20rem, 1fr\) minmax\(0, 1\.2fr\)/);
+});
+
+test('beside: every part of the conversation’s screen has its place in the grid', async (t) => {
+  const env = besidePage(t, 'grid');
+  await env.toggle().click();
+  await settle();
+  for (const part of env.root.children) {
+    const name = part.tagName === 'MAIN' ? 'main' : `.${part.className.split(' ')[0]}`;
+    assert.match(rule(name === '.pv-beside' ? name : `.beside .screen > ${name}`), /grid-area: /, name);
+  }
+});
+
+// What the full-screen preview does while the gateway doesn't serve, the pane
+// does too: the same code.
+test('beside: with the gateway stopped the pane says why, ends the picking, and opens by itself once it serves', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'gateway');
+  const later = async () => { t.mock.timers.tick(5000); await settle(); await settle(); };
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const first = env.frame();
+  first.contentWindow = { postMessage() {} };
+  await first.fire('load');
+  await buttonNamed(env.pane(), 'Comment').click();
+  for (const fn of env.heard) fn({ data: { type: 'gentle-pick-state', on: true, ask: 1 }, origin: gatewayAt, source: first.contentWindow });
+  assert.equal(buttonNamed(env.pane(), 'Comment').getAttribute('aria-pressed'), 'true');
+  // Open, it isn't asked about; back in the app it is.
+  const { reads } = env;
+  await later();
+  assert.equal(env.reads, reads);
+  Object.assign(env, { url: null, gateway: { command: null, error: gatewayWhy }, servers: [] });
+  env.view.revive();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.ok(textOf(env.pane()).includes(`Previews can’t open now: ${gatewayWhy}`));
+  assert.equal(textOf(byTag(env.pane(), 'H2')[0]), 'Vite App', 'its name stays while it is not listed');
+  const comment = buttonNamed(env.pane(), 'Comment');
+  assert.equal(comment.hasAttribute('disabled'), true);
+  assert.equal(comment.getAttribute('aria-pressed'), 'false');
+  // It looks again, but not while folded away.
+  await later();
+  assert.equal(env.reads, reads + 2);
+  env.fold(false);
+  await later();
+  assert.equal(env.reads, reads + 2, 'not while the pane is hidden');
+  env.fold(true);
+  Object.assign(env, { url: gatewayUrl, gateway: null });
+  await later();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  const after = env.reads;
+  await later();
+  assert.equal(env.reads, after, 'open again: nothing more to wait for');
+});
+
+test('beside: coming back to the app with the pane folded away reads once it is shown, its page never loaded again', async (t) => {
+  const env = besidePage(t, 'revived');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const frame = env.frame();
+  frame.setAttribute('src', 'where the reader went');
+  const { reads } = env;
+  env.fold(false);
+  env.view.revive();
+  await settle();
+  assert.equal(env.reads, reads);
+  env.fold(true);
+  await settle();
+  assert.equal(env.reads, reads + 1);
+  env.fold(false);
+  env.fold(true);
+  await settle();
+  assert.equal(env.reads, reads + 1, 'folding alone asks for nothing');
+  assert.equal(env.frame(), frame);
+  assert.equal(frame.getAttribute('src'), 'where the reader went');
+});
+
+test('beside: the project’s only server waits to open by itself until it is known whether a simulator runs', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'unread');
+  env.devices = { read: false };
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.match(textOf(env.pane()), /Vite App.*Looking for running simulators…/s);
+  assert.equal(env.rows().length, 1, 'the server can be opened meanwhile');
+  env.devices = { read: true };
+  env.booted = [pixel];
+  t.mock.timers.tick(5000);
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined, 'a choice');
+  assert.equal(env.rows().length, 2);
+  // None running, or its machine has no hub: it opens.
+  env.booted = [];
+  t.mock.timers.tick(5000);
+  await settle();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+// The sheet is over the whole app, and its comment goes to the conversation on
+// screen either way.
+test('beside: a comment being written stays through folding and is sent from there; it closes with what it comments on', async (t) => {
+  const env = besidePage(t, 'sheet', { servers: [webApp, nextApp] });
+  await env.toggle().click();
+  await settle();
+  const pick = async () => {
+    await env.rows()[1].click();
+    await settle();
+    const frame = env.frame();
+    frame.contentWindow = { postMessage() {} };
+    await frame.fire('load');
+    const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+    await buttonNamed(env.pane(), 'Comment').click();
+    say({ type: 'gentle-pick-state', on: true });
+    say({ type: 'gentle-picked', ...picked });
+    return sheetOf(env);
+  };
+  const sheet = await pick();
+  const frame = env.frame();
+  byTag(sheet, 'TEXTAREA')[0].value = 'half a comment';
+  for (const wide of [false, true, false]) {
+    env.fold(wide);
+    assert.equal(sheetOf(env), sheet);
+    assert.equal(byTag(sheet, 'TEXTAREA')[0].value, 'half a comment');
+    assert.equal(env.frame(), frame);
+  }
+  await sendComment(sheet, 'Make it green');
+  assert.equal(env.commands.length, 1, 'sent while folded');
+  assert.equal(sheetOf(env), undefined);
+  env.fold(true);
+  assert.match(textOf(env.pane()), /Comment sent to/);
+  // Another preview chosen, the pane closed, the conversation left.
+  for (const end of [
+    () => buttonNamed(env.pane(), 'Choose another preview').click(),
+    async () => { await buttonNamed(env.pane(), 'Close the preview').click(); await env.toggle().click(); await settle(); await buttonNamed(env.pane(), 'Choose another preview').click(); },
+    () => env.view.leave(),
+  ]) {
+    if (env.frame()) await buttonNamed(env.pane(), 'Choose another preview').click();
+    await settle();
+    assert.ok(await pick());
+    await end();
+    await settle();
+    assert.equal(sheetOf(env), undefined);
+  }
+});
+
+test('beside: a server that opens by itself while the pane had the focus keeps it there', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'focus', { servers: [] });
+  await env.toggle().click();
+  await settle();
+  buttonNamed(env.pane(), 'Close the preview').focus();
+  env.servers = [webApp];
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(document.activeElement, byTag(env.pane(), 'H2')[0]);
+});
+
 test('a previewed page without a background of its own is on white, whatever the theme', () => {
   assert.match(rule('.pv-frame'), /background: white/);
+});
+
+test('beside: the toggle in Spanish', (t) => {
+  const env = besidePage(t, 'es');
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  env.enter();
+  assert.ok(buttonNamed(env.root, 'Ver la vista previa al lado'));
 });
 
 // ---------------------------------------------------------------------------
@@ -8958,6 +9577,81 @@ test('the theme editor fits a 320 px phone: two color columns, 44 px fields', ()
   assert.match(rule('.theme-colors'), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
   assert.match(rule('.gform input'), /min-height: 44px/);
   assert.match(rule('.opt'), /min-height: 52px/);
+});
+
+// A shorter box (a question card, the keyboard) ends at the same line: a later
+// width change keeps that one.
+test('beside: the pane opening after the transcript got shorter keeps the line at its bottom', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = besidePage(t, 'shorter', { state: 'working' });
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: Array.from({ length: 10 }, (_, i) => ({ role: 'user', content: `line ${i}` })), state: { isStreaming: true }, questions: [] });
+  await settle();
+  const [tx] = ofClass(env.root, 'tx');
+  let top = 0;
+  const size = { width: 800, box: 700 };
+  const tall = () => 240000 / size.width;
+  for (const [name, get] of [['clientWidth', () => size.width], ['clientHeight', () => size.box],
+    ['scrollHeight', () => tx.children.length * tall()]]) Object.defineProperty(tx, name, { get });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - size.box)); } });
+  tx.bounds = { top: 0, bottom: 700 };
+  [...tx.children].forEach((el, i) => Object.defineProperty(el, 'bounds', { configurable: true, get: () => ({ top: i * tall() - top, bottom: (i + 1) * tall() - top }) }));
+  const resize = async (change) => {
+    Object.assign(size, change);
+    for (const fn of env.resized) fn();
+    await tx.fire('scroll');
+    t.mock.timers.tick(1000);
+  };
+  await resize({});
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 900;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  await resize({ box: 300 });
+  assert.equal(top, 1300, 'the same lines stay at the bottom of the shorter box');
+  await resize({ width: 400 });
+  assert.equal(top, 2900, 'and so does the narrower one');
+  await resize({ width: 800 });
+  assert.equal(top, 1300);
+  await resize({ box: 700 });
+  assert.equal(top, 900, 'back where they were');
+});
+
+// While the agent writes, its message is drawn anew many times a second: also
+// in the frame that opens the pane, before the new width is seen.
+test('beside: the pane opening as the message being read is drawn again keeps its place', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = besidePage(t, 'redrawn', { state: 'working' });
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: [{ role: 'user', content: 'go' }], state: { isStreaming: true }, questions: [] });
+  events.fire('record', { type: 'message_start', message: { role: 'assistant', content: [{ type: 'text', text: 'a long answer' }] } });
+  await settle();
+  const [tx] = ofClass(env.root, 'tx');
+  // The question takes 100 px; the answer 2400 px at 800 px wide, 4800 at 400.
+  let top = 0;
+  const size = { width: 800 };
+  const tall = () => 100 + 1920000 / size.width;
+  for (const [name, get] of [['clientWidth', () => size.width], ['clientHeight', () => 700], ['scrollHeight', tall]]) Object.defineProperty(tx, name, { get });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tall() - 700)); } });
+  tx.bounds = { top: 0, bottom: 700 };
+  const boxes = () => tx.children.forEach((el, i) => Object.defineProperty(el, 'bounds', { configurable: true, get: () => ({ top: (i ? 100 : 0) - top, bottom: (i ? tall() : 100) - top }) }));
+  boxes();
+  for (const fn of env.resized) fn();
+  t.mock.timers.tick(1000);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 600; // the box ends halfway down the answer
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  size.width = 400;
+  const [, before] = tx.children;
+  events.fire('record', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: '.' } });
+  await settle();
+  assert.notEqual(tx.children[1], before, 'drawn again');
+  boxes();
+  for (const fn of env.resized) fn();
+  assert.equal(top, 1800, 'still halfway down it');
 });
 
 // ---------------------------------------------------------------------------

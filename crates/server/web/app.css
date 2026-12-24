@@ -178,11 +178,11 @@ code, pre, .mono { font-family: var(--mono) }
 .back svg { width: 1.25rem; height: 1.25rem }
 .topbar, .navbar { flex: none; display: flex; align-items: center; gap: var(--gutter); min-height: 52px; padding: 0 var(--gap) 0 var(--section) }
 .navbar { padding-left: var(--gutter) }
-.topbar h1, .navbar h1 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--title-size); font-weight: 650 }
+.topbar h1, .navbar h1, .navbar h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--title-size); font-weight: 650 }
 .topbar h1 .sub { display: inline; margin-left: var(--gap); color: var(--muted); font-weight: 400; font-size: var(--tab-size); letter-spacing: 0 }
 .navbar .pad { width: 0; flex: none }
 /* Headings take focus on a screen change only to announce it. */
-h1:focus { outline: none }
+h1:focus, .navbar h2:focus { outline: none }
 /* The one primary of the Inbox: a pill, bigger to touch than it looks. */
 .pri { min-height: 44px; display: inline-flex; align-items: center; flex: none }
 .pri > span { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 10px; border-radius: 999px; background: var(--petal); color: var(--bg); font-weight: 650; font-size: var(--tab-size) }
@@ -964,6 +964,15 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .pv-picked code { font-size: var(--tab-size); overflow-wrap: anywhere }
 .pv-picked p { margin: 0; overflow-wrap: anywhere }
 .pv-picked .hint { margin: 0; overflow-wrap: anywhere }
+
+/* A preview beside the conversation: the whole window, the conversation at
+   least 20rem of it and the preview the larger part. */
+.app.beside { max-width: none }
+.beside .screen { display: grid; grid-template-columns: minmax(20rem, 1fr) minmax(0, 1.2fr); grid-template-rows: auto auto minmax(0, 1fr) }
+.beside .screen > .convhead { grid-area: 1 / 1 }
+.beside .screen > .strip { grid-area: 2 / 1 }
+.beside .screen > main { grid-area: 3 / 1 }
+.pv-beside { grid-area: 1 / 2 / -1; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--edge) }
 
 /* A wide screen: the same screens with the room used on purpose. The lists
    run in two columns, a conversation keeps its reading column, a folder
