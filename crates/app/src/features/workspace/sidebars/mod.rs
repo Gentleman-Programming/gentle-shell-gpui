@@ -747,14 +747,19 @@ impl Workspace {
     }
 
     /// The ids a selection range can span: every tab stored in `storage`,
-    /// in the order the sidebar draws it across its open headings (the
-    /// search's matches while searching), over a listing already computed
-    /// for this render. Tabs they merely list beside, stored in another
-    /// workspace, are not in the range.
+    /// in the order the sidebar draws it across its drawn headings (the
+    /// search's matches while searching in the Accordion), over a listing
+    /// already computed for this render. Tabs they merely list beside,
+    /// stored in another workspace, are not in the range. The rail draws
+    /// its open headings' tabs unfiltered and ignores the search (no
+    /// search field there, though the query survives compacting), so
+    /// neither the fold bypass nor the query filter applies to it: a tab
+    /// under a folded heading is not drawn there and cannot be selected
+    /// between two drawn endpoints.
     fn selection_range_tabs(&self, storage: usize, cx: &App, listing: &[Vec<usize>]) -> Vec<usize> {
-        let searching = self.searching(cx);
-        let listed_current = self.shown_listed_in(listing);
         let rail = self.tab_list.rail_shown.get();
+        let searching = self.searching(cx) && !rail;
+        let listed_current = self.shown_listed_in(listing);
         self.sidebar_project_sections()
             .iter()
             .flat_map(|section| self.section_members(section, searching, listed_current))
@@ -762,7 +767,7 @@ impl Workspace {
             .filter(|space| searching || self.sidebar_space_listed(*space, listed_current))
             .flat_map(|space| {
                 if rail {
-                    self.visible_tabs_in(space, cx, listing)
+                    self.sidebar_tabs_in(space, cx, listing)
                 } else {
                     self.accordion_tabs_in(space, cx, listing)
                 }

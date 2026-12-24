@@ -484,8 +484,15 @@ impl Workspace {
             TabLayout::Horizontal if space == self.current => {
                 (self.tab_list.strip.clone(), TabListKind::Strip, None)
             }
-            // A folded listing workspace draws no rows to keep.
-            TabLayout::Vertical if !self.sidebar_space_listed(listed, shown_listed) => return,
+            // A folded listing workspace draws no rows to keep — unless
+            // a search displays it (the Accordion forces matching
+            // workspaces open while searching; the rail does not).
+            TabLayout::Vertical
+                if !self.sidebar_space_listed(listed, shown_listed)
+                    && !(self.searching(cx) && !self.tab_list.rail_shown.get()) =>
+            {
+                return;
+            }
             // The rail as drawn, also when the window compacted it.
             TabLayout::Vertical if self.tab_list.rail_shown.get() => {
                 (self.tab_list.rail.clone(), TabListKind::Rail, None)
@@ -1491,12 +1498,146 @@ mod tests {
             ids
         });
         assert!(
-            selected.contains(&11) && selected.contains(&13),
-            "range spans the headings: {selected:?}"
+            selected.contains(&11) && selected.contains(&12) && selected.contains(&13),
+            "range spans the headings, including tab 12 stored in A between the endpoints: {selected:?}"
         );
         assert!(
             !selected.contains(&21) && !selected.contains(&22),
             "no tab stored in B is selected: {selected:?}"
+        );
+    }
+
+    /// With a search active, a tab stored in A but listed under folded B
+    /// is drawn (the search forces B open), so its activity anchors the
+    /// scrolling search list instead of moving the rows being read.
+    #[::gpui::test]
+    fn search_anchor_keeps_rows_when_listing_workspace_is_folded(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let (_, b_root) = mismatch_roots(&ws, cx);
+        store_mismatched(&ws, cx, &b_root, 13, 0);
+        ws.update(cx, |ws, _| {
+            ws.spaces[1].tabs.extend((30..80).map(saved));
+            ws.spaces[1].sidebar_expanded = false;
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                // "b" matches workspace B by name, so every tab listed
+                // under B (tab 13 included) is in the drawn search list.
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("b", window, cx))
+            })
+        });
+        draw(cx);
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.scroll.clone());
+        list.set_offset(point(px(0.), px(-200.)));
+        draw(cx);
+        let (id, before) = first_in_view(&ws, 1, &list, cx);
+        ws.update(cx, |ws, cx| ws.touch_tab(13, cx));
+        draw(cx);
+        draw(cx);
+        assert_eq!(order(&ws, 1, cx)[0], 13);
+        let (still, after) = first_in_view(&ws, 1, &list, cx);
+        assert_eq!(still, id);
+        assert!((after - before).abs() < px(0.5), "{before:?} -> {after:?}");
+    }
+
+    /// In the compact rail the search query is not drawn, but it survives
+    /// compacting: a Shift-click range follows the drawn (unfiltered)
+    /// rail tiles, so a clicked tile the query would filter out is in
+    /// the range instead of clearing the selection.
+    #[::gpui::test]
+    fn rail_shift_click_includes_a_tab_the_search_would_filter_out(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("b", window, cx))
+            })
+        });
+        ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(cx);
+        let click = |cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, modifiers);
+            draw(cx);
+        };
+        click(cx, "sidebar-tab-0-0", Modifiers::default());
+        click(
+            cx,
+            "sidebar-tab-0-1",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let selected = ws.read_with(cx, |ws, _| {
+            let mut ids: Vec<usize> = ws.selected_tab_ids(0);
+            ids.sort_unstable();
+            ids
+        });
+        assert_eq!(selected, vec![11, 12], "the drawn rail range: {selected:?}");
+    }
+
+    /// In the compact rail with a search still active, the range follows
+    /// the drawn headings only: an A-owned tab listed under folded B is
+    /// not drawn, so it cannot fall between two drawn same-owner
+    /// endpoints (in A and in open C) and reach the bulk actions.
+    #[::gpui::test]
+    fn rail_search_range_excludes_a_tab_under_a_folded_heading(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let (_, b_root) = mismatch_roots(&ws, cx);
+        let c_dir = std::env::temp_dir().join(format!(
+            "gentle-keys-mismatch-c-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&c_dir).unwrap();
+        let c_root = crate::features::workspaces::root_key(c_dir);
+        ws.update(cx, |ws, _| {
+            ws.spaces.push(Space::new("C".into(), c_root.clone()));
+        });
+        store_mismatched(&ws, cx, &b_root, 13, 1);
+        store_mismatched(&ws, cx, &c_root, 14, 0);
+        ws.update(cx, |ws, _| ws.spaces[1].sidebar_expanded = false);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("b", window, cx))
+            })
+        });
+        ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(cx);
+        let click = |cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, modifiers);
+            draw(cx);
+        };
+        // Tab 11: stored in A, listed under open A. Tab 14 is spaces[0]
+        // index 3: stored in A, listed under open C.
+        click(cx, "sidebar-tab-0-0", Modifiers::default());
+        click(
+            cx,
+            "sidebar-tab-0-3",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let selected = ws.read_with(cx, |ws, _| {
+            let mut ids: Vec<usize> = ws.selected_tab_ids(0);
+            ids.sort_unstable();
+            ids
+        });
+        assert!(
+            selected.contains(&11) && selected.contains(&14),
+            "range reaches the drawn endpoints: {selected:?}"
+        );
+        assert!(
+            !selected.contains(&13),
+            "the tab under the folded heading is not drawn, so not selected: {selected:?}"
         );
     }
 }
