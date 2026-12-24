@@ -15,7 +15,10 @@ mod paste;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
-use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
+use card::{
+    Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, Shown, hovered_path, paint_card,
+    wraps_in,
+};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
 use link_menu::{Choice, Menu, MenuEvent, System, choices, labels, web_labels};
 use links::{Links, ask, repository_root_of};
@@ -57,6 +60,7 @@ use rio_vt::performer::handler::Processor;
 use rio_vt::selection::{Selection, SelectionType};
 use rio_vt::teletypewriter;
 
+use crate::features::browser::external;
 use crate::features::files::FileDrag;
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
@@ -1846,7 +1850,7 @@ impl TerminalView {
     }
 
     /// S6: a clicked link opens where its kind says: a web page in the
-    /// system's browser, a folder in the file manager, any other file in
+    /// browser ([`open_web`]), a folder in the file manager, any other file in
     /// the app's viewer at its line, as an agent's file opens.
     fn open_link(&self, link: usize, cx: &mut Context<Self>) {
         let Some(span) = self.links.borrow().span(link) else {
@@ -1863,10 +1867,7 @@ impl TerminalView {
                 cx.emit(TerminalEvent::OpenPath { path, line })
             }
             links::Target::System(_) => {}
-            // PR #1310, round 5 (S5): a web link in the browser, an `http` or
-            // `https` address only; another scheme opens nothing.
-            links::Target::Web(url) if links::opens_in_browser(&url) => cx.open_url(&url),
-            links::Target::Web(_) => {}
+            links::Target::Web(url) => open_web(&url, cx),
             links::Target::Reveal(path) => cx.reveal_path(&path),
             // S7, an ordinary link: the viewer reads the file on the UI
             // thread, so it too is given a regular file or a folder only.
@@ -1994,9 +1995,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if let (Choice::OpenLink, links::Target::Web(url)) = (choice, target) {
-            if links::opens_in_browser(url) {
-                cx.open_url(url);
-            }
+            open_web(url, cx);
             return;
         }
         match choice {
@@ -2322,6 +2321,14 @@ struct CellMetrics {
 /// proportional font.
 const MONOSPACE_PROBES: [char; 3] = ['i', 'W', '.'];
 
+/// Open a terminal's web link, clicked or chosen in its menu, in the
+/// browser the user chose; an address that is no web link opens nothing.
+fn open_web(url: &str, cx: &mut App) {
+    if links::opens_in_browser(url) {
+        external::open(url, cx);
+    }
+}
+
 /// Whether every probed advance matches the cell width (within rounding).
 fn same_advance(width: Pixels, probes: &[Pixels]) -> bool {
     let width = f32::from(width);
@@ -2603,7 +2610,17 @@ fn build_frame(
             .and_then(|extras| extras.hyperlink.as_ref())
             .map(|hyperlink| hyperlink.uri().to_string())
     };
-    for (link, span) in paths.links.get(&rows, uri_of).iter().enumerate() {
+    let marks = |id: u16| {
+        extras
+            .get(&id)
+            .map_or(&[] as &[char], |extra| extra.zerowidth.as_slice())
+    };
+    let shown = Shown {
+        concealed: &concealed,
+        marks: &marks,
+        wraps_in: wraps_in(term),
+    };
+    for (link, span) in paths.links.get(&rows, &shown, uri_of).iter().enumerate() {
         for &(row, col, count) in &span.parts {
             // Each run of shown cells of the link's run, `from` to `column`.
             let mut from = None;
@@ -8027,10 +8044,9 @@ bind '"\C-v": "handed\n"'
     }
 
     /// PR #1310, round 5 (S2, S5): a program's OSC 8 hyperlink is a web
-    /// link on its cells, to its URI, whichever the scheme; a changed URI on
-    /// the same text is other rows, so its links are read again; and its
-    /// menu's entry opens it in the browser for `https` only, opening
-    /// nothing for another scheme.
+    /// link on its cells, to its URI, for a web address only: another scheme
+    /// is no link, with no menu, and a click on it opens nothing; a changed
+    /// URI on the same text is other rows, so its links are read again.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn an_osc_8_link_opens_in_the_browser_for_http_schemes_only(cx: &mut gpui::TestAppContext) {
@@ -8061,22 +8077,20 @@ bind '"\C-v": "handed\n"'
             cx.run_until_parked();
         };
 
-        // Another scheme: a link with its menu, whose entry opens nothing.
+        // Another scheme: no link, no menu, and a click opens nothing.
         program_wrote(
             &view,
             &mut cx,
             linked("ftp://e.com/f", "word", 2).as_bytes(),
         );
         in_folder(&view, &mut cx, &dir);
-        let (_, span) = web_link(&view, &cx, "ftp://e.com/f").expect("a link of any scheme");
-        assert_eq!(span.parts, [(1, 0, 4)], "on the word's cells alone");
+        assert!(web_link(&view, &cx, "ftp://e.com/f").is_none(), "no link");
         let at = cell_point(&view, &cx, 1, 1);
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(
-            open_link_menu_labels(&view, &cx),
-            ["Open link"],
-            "its menu has the entry too"
+        assert!(
+            open_link_menu_labels(&view, &cx).is_empty(),
+            "and it has no menu"
         );
         click(&mut cx, at);
         assert_eq!(cx.opened_url(), None, "another scheme opens nothing");

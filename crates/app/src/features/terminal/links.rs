@@ -14,7 +14,7 @@ use gentle_core::system_open::safe_to_open;
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::square::Square;
 
-use super::card::{LogicalLine, link_lines, runs, spans_key};
+use super::card::{LogicalLine, Shown, link_key, link_lines, runs};
 
 /// S11 (orca-hyperlinks T8; Orca's `terminal-path-exists-cache.ts`): how
 /// long a miss stands: a file made after a miss is a link at the first scan
@@ -382,15 +382,17 @@ impl Links {
         }
     }
 
-    /// The links of `rows`: looked for again when the rows or the folders
-    /// change, or since a batch of the disk's answers was stored.
+    /// The links of `rows`: looked for again when the rows, the folders or
+    /// what they are `shown` with change, or since a batch of the disk's
+    /// answers was stored.
     pub(super) fn get(
         &mut self,
         rows: &[Row<Square>],
+        shown: &Shown,
         uri_of: impl Fn(u16) -> Option<String>,
     ) -> &[LinkSpan] {
-        let key = spans_key(rows, &[]);
-        let lines = link_lines(rows);
+        let key = link_key(rows, shown);
+        let lines = link_lines(rows, shown);
         if self.outdated(key, Instant::now()) {
             self.scan(&lines, Instant::now());
             self.key = Some(key);
@@ -553,13 +555,8 @@ pub(super) fn cut(text: &[char]) -> Readings {
     // PR #1310, round 5 (S2, S5): a bare web address is read before the
     // paths, and its characters are blanked for them: what only trails it
     // in prose is left off, as a `file:` URI's. Only `http` and `https`.
-    let whole: String = text.iter().collect();
-    let mut web = Vec::new();
-    for found in WEB_ADDRESS.find_iter(&whole) {
-        let from = whole[..found.start()].chars().count();
-        let token = trimmed_uri(found.as_str());
-        let to = from + token.chars().count();
-        web.push((from, to));
+    let web = web_addresses(text);
+    for &(from, to) in &web {
         blanked[from..to].fill(' ');
     }
     let text: &[char] = blanked.as_slice();
@@ -747,6 +744,30 @@ pub(super) fn cut(text: &[char]) -> Readings {
     }
     readings.web = web;
     readings
+}
+
+/// PR #1310, round 5 (S2, S5): the bare web addresses in `text`, without
+/// what only trails them in prose.
+fn web_addresses(text: &[char]) -> Vec<(usize, usize)> {
+    let whole: String = text.iter().collect();
+    WEB_ADDRESS
+        .find_iter(&whole)
+        .map(|found| {
+            let from = whole[..found.start()].chars().count();
+            (from, from + trimmed_uri(found.as_str()).chars().count())
+        })
+        .collect()
+}
+
+/// The text of `line` that may name a web address by itself: the label of an
+/// OSC 8 hyperlink reads as blanks, as the hyperlink says where it opens. The
+/// paths read the label too (`ls --hyperlink` links a file to its `file:`
+/// URI, which is no web link).
+fn web_text(line: &LogicalLine) -> Vec<char> {
+    let cells = line.text.iter().zip(&line.hyperlinks);
+    cells
+        .map(|(&c, hyperlink)| if hyperlink.is_some() { ' ' } else { c })
+        .collect()
 }
 
 /// S6: the path a git header names at `from`, as Orca reads it: to the end
@@ -1274,48 +1295,142 @@ pub(super) fn repository_root_of(folders: &[PathBuf]) -> Option<PathBuf> {
     folders.iter().find_map(|folder| repository_root(folder))
 }
 
-/// PR #1310, round 5 (S5): whether a web link opens by itself: only an
-/// `http` or `https` address (as written, in any case), and one with no
-/// control character in it. Any other scheme a program's OSC 8 link names
-/// opens nothing: the opener step decides, not the program.
+/// PR #1310, round 5 (S5): whether `url` may be a web link and open in the
+/// browser: only an absolute `http` or `https` address, its scheme in
+/// lowercase as the browser routing accepts it, with a well-formed
+/// authority. A host outside ASCII is refused: it can pass for another; its
+/// punycode form (`xn--`) is plain ASCII and opens. So is an authority with
+/// `@` (userinfo), which can disguise the real host. Nothing else a
+/// program's OSC 8 link names is a link: this decides, not the program.
 pub(super) fn opens_in_browser(url: &str) -> bool {
-    ["http://", "https://"].iter().any(|scheme| {
-        url.get(..scheme.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-    }) && !url.chars().any(char::is_control)
+    let scheme = url.starts_with("https://") || url.starts_with("http://");
+    if !scheme
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '<' | '>'))
+    {
+        return false;
+    }
+    let authority = authority(url);
+    if authority.contains('@') {
+        return false;
+    }
+    let Ok(parsed) = authority.parse::<ureq::http::uri::Authority>() else {
+        return false;
+    };
+    if parsed.host().is_empty() {
+        return false;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        // An IPv6 address alone, or followed by a `:port`: anything else
+        // after `]` (`https://[::1]foo/x`) is not a host the way it reads.
+        return bracketed.split_once(']').is_some_and(|(address, tail)| {
+            address.parse::<std::net::Ipv6Addr>().is_ok()
+                && (tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port))
+        });
+    }
+    authority
+        .split_once(':')
+        .is_none_or(|(_, port)| valid_port(port))
+}
+
+/// A port reads as digits only: `+80` parses as a u16, but it is not a
+/// port the way it reads.
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// What `url` names between `://` and its path, query or fragment.
+fn authority(url: &str) -> &str {
+    url.split_once("://").map_or("", |(_, rest)| {
+        rest.split(['/', '?', '#']).next().unwrap_or("")
+    })
 }
 
 /// PR #1310, round 5 (S2, S5): the links the program's OSC 8 hyperlinks
 /// name in `lines`: one web link per run of cells under the same hyperlink
 /// (its `extras` id), to the URI `uri_of` gives it, on the run's cells
-/// across a soft wrap; a run whose URI is unknown is none.
+/// across a soft wrap. A run is none when its URI is unknown or does not open
+/// in the browser ([`opens_in_browser`]), when it shows nothing (blank or
+/// concealed cells alone), or when its label shows another host
+/// ([`names_only_host_of`]). The label is every cell in a row to the same
+/// URI, whatever ids the program split it into; one the view may cut is not
+/// known whole, so it is no link either.
 pub(super) fn hyperlink_spans(
     lines: &[LogicalLine],
     uri_of: &dyn Fn(u16) -> Option<String>,
 ) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
     for line in lines {
-        // Each run of cells under one hyperlink, and the cells before it.
-        let mut run: Option<(u16, usize, usize)> = None;
-        let close = |run: Option<(u16, usize, usize)>, spans: &mut Vec<LinkSpan>| {
-            if let Some((id, from, to)) = run
-                && let Some(uri) = uri_of(id)
-            {
-                spans.push(web_link(&uri, &line.cells[from..to]));
-            }
-        };
+        // Each run of cells under one hyperlink.
+        let mut runs: Vec<(u16, usize, usize)> = Vec::new();
         for (at, id) in line.hyperlinks.iter().enumerate() {
-            match (run, *id) {
-                (Some((open, from, _)), Some(id)) if open == id => run = Some((id, from, at + 1)),
-                (open, _) => {
-                    close(open, &mut spans);
-                    run = id.map(|id| (id, at, at + 1));
+            let Some(id) = *id else { continue };
+            match runs.last_mut() {
+                Some((open, _, to)) if *open == id && *to == at => *to = at + 1,
+                _ => runs.push((id, at, at + 1)),
+            }
+        }
+        let runs: Vec<(String, usize, usize)> = runs
+            .into_iter()
+            .filter_map(|(id, from, to)| Some((uri_of(id)?, from, to)))
+            .collect();
+        for label in runs.chunk_by(|run, next| run.0 == next.0 && run.2 == next.1) {
+            let (Some((uri, from, _)), Some((_, _, to))) = (label.first(), label.last()) else {
+                continue;
+            };
+            let cut = (line.cut_above && *from == 0) || (line.cut_below && *to == line.text.len());
+            if cut || !names_only_host_of(&line.text[*from..*to], uri) {
+                continue;
+            }
+            for (uri, from, to) in label {
+                if line.text[*from..*to].iter().any(|c| !c.is_whitespace()) {
+                    spans.extend(web_link(uri, &line.cells[*from..*to]));
                 }
             }
         }
-        close(run, &mut spans);
     }
     spans
+}
+
+/// Whether every web address the shown `label` of a hyperlink names is on the
+/// host of `uri`: a label that shows one site and opens another is a trap.
+/// The first `://` of a word names a host; a later one is in the path or the
+/// query of the first. A word ends at whitespace, and at a character outside
+/// ASCII that is no letter or number (a divider, a Braille blank, `。`). A
+/// label with no `://` names no host.
+fn names_only_host_of(label: &[char], uri: &str) -> bool {
+    let without_root = |host: &str| host.strip_suffix('.').unwrap_or(host).to_string();
+    let host = authority(uri)
+        .parse::<ureq::http::uri::Authority>()
+        .ok()
+        .map(|parsed| without_root(&parsed.host().to_ascii_lowercase()));
+    let label = label.iter().collect::<String>().to_ascii_lowercase();
+    label
+        .split(|c: char| c.is_whitespace() || !(c.is_ascii() || c.is_alphanumeric()))
+        .filter(|word| word.contains("://"))
+        .all(|word| {
+            let named = without_root(label_host(word));
+            !named.is_empty() && Some(named) == host
+        })
+}
+
+/// The host a label's `word` names after its first `://`: without a
+/// `user@` part, a port, or the prose that trails it. An IPv6 address keeps
+/// its brackets.
+fn label_host(word: &str) -> &str {
+    let authority = authority(word);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    // Punctuation outside ASCII (`」`, `，`) already ended the word.
+    host.split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([')', ']', '>', ',', '.', ';', ':', '!', '?', '\'', '"'])
 }
 
 /// The links of `lines` under `folders`, and under the repository's `root`
@@ -1336,7 +1451,13 @@ pub(super) fn spans(
     let disk = !folders.is_empty();
     // Each line is read once: its links as written are its own links, and
     // its readings feed the row joins.
-    let readings: Vec<Readings> = lines.iter().map(|line| cut(&line.text)).collect();
+    let readings: Vec<Readings> = lines
+        .iter()
+        .map(|line| Readings {
+            web: web_addresses(&web_text(line)),
+            ..cut(&line.text)
+        })
+        .collect();
     for (line, readings) in lines.iter().zip(&readings) {
         let before = spans.len();
         // Each link pushed, with its reading and whether a guess made it.
@@ -1367,10 +1488,13 @@ pub(super) fn spans(
         }
         yield_to_whole(&mut spans, before, &made);
         // PR #1310, round 5 (S5): a web address is a link as written, on its
-        // cells: the disk is not asked.
+        // cells: the disk is not asked. One the view cuts would open short.
         for &(from, to) in &readings.web {
+            if runs_out_of_view(line, from) {
+                continue;
+            }
             let url: String = line.text[from..to].iter().collect();
-            spans.push(web_link(&url, &line.cells[from..to]));
+            spans.extend(web_link(&url, &line.cells[from..to]));
         }
     }
     // S5: a TUI wraps a line itself, so the row carries no wrap flag, and
@@ -1456,6 +1580,19 @@ pub(super) fn spans(
     spans
 }
 
+/// Whether the web address at `from` in `line` may go on out of the visible
+/// rows: nothing that ends an address ([`WEB_ADDRESS`]) stands between it
+/// and an end of the line the view cuts.
+fn runs_out_of_view(line: &LogicalLine, from: usize) -> bool {
+    let text = web_text(line);
+    let unbroken = |text: &[char]| {
+        !text
+            .iter()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>' | '|'))
+    };
+    (line.cut_below && unbroken(&text[from..])) || (line.cut_above && unbroken(&text[..from]))
+}
+
 /// S8: a guess that is a link takes its whole range alone (`docs/My
 /// Folder/a.txt`, quoted): the readings inside it, a folder `docs/My` that
 /// exists too, are no links, as the first of them would open on a click.
@@ -1481,16 +1618,17 @@ fn yield_to_whole(spans: &mut Vec<LinkSpan>, from: usize, made: &[((usize, usize
     spans.extend(kept);
 }
 
-/// PR #1310, round 5: a web link to `url` on `cells`.
-fn web_link(url: &str, cells: &[(usize, usize, usize)]) -> LinkSpan {
-    LinkSpan {
+/// PR #1310, round 5: a web link to `url` on `cells`; none when `url` does
+/// not open in the browser ([`opens_in_browser`]).
+fn web_link(url: &str, cells: &[(usize, usize, usize)]) -> Option<LinkSpan> {
+    opens_in_browser(url).then(|| LinkSpan {
         path: PathBuf::new(),
         line: None,
         dir: false,
         system: false,
         web: Some(url.to_string()),
         parts: runs(cells),
-    }
+    })
 }
 
 /// A candidate, the line's `reading` `(from, to)`, as a link when the disk
@@ -1896,6 +2034,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use rio_vt::crosswords::grid::Scroll;
+    use rio_vt::crosswords::style::StyleFlags;
+    use rio_vt::crosswords::{Crosswords, CrosswordsSize};
+    use rio_vt::event::{TerminalDamage, WindowId};
+    use rio_vt::performer::handler::Processor;
+
+    use super::super::card::wraps_in;
+    use super::super::{DEFAULT_CURSOR, Listener, SCROLLBACK_LINES};
     use super::*;
 
     /// A scratch folder, unique per call: the files a line names.
@@ -1925,6 +2071,8 @@ mod tests {
             text: text.chars().collect(),
             cells: text.chars().enumerate().map(|(i, _)| (0, i, 1)).collect(),
             hyperlinks: vec![None; text.chars().count()],
+            cut_above: false,
+            cut_below: false,
         }
     }
 
@@ -2159,6 +2307,8 @@ mod tests {
                 text: text.chars().collect(),
                 cells,
                 hyperlinks: hyperlinks.to_vec(),
+                cut_above: false,
+                cut_below: false,
             }
         };
         let uri_of = |id: u16| (id == 1).then(|| "https://e.com/a".to_string());
@@ -2183,6 +2333,502 @@ mod tests {
         let spans = hyperlink_spans(&[marked(text, Some(5), &marks)], &uri_of);
         assert_eq!(spans.len(), 1, "one link over both rows");
         assert_eq!(spans[0].parts, [(0, 2, 3), (1, 0, 1)]);
+    }
+
+    /// The links of `url` as bare text, and those of an OSC 8 hyperlink to
+    /// it on the word `text`, as the addresses they open.
+    fn web_targets(url: &str) -> (Vec<Target>, Vec<Target>) {
+        let targets =
+            |spans: Vec<LinkSpan>| -> Vec<Target> { spans.iter().map(LinkSpan::target).collect() };
+        let word = "text";
+        let marked = LogicalLine {
+            text: word.chars().collect(),
+            cells: (0..word.len()).map(|col| (0, col, 1)).collect(),
+            hyperlinks: vec![Some(1); word.len()],
+            cut_above: false,
+            cut_below: false,
+        };
+        (
+            targets(found(url, &PathBuf::new())),
+            targets(hyperlink_spans(&[marked], &|_| Some(url.to_string()))),
+        )
+    }
+
+    fn assert_web_link(url: &str) {
+        let link = vec![Target::Web(url.to_string())];
+        assert!(opens_in_browser(url), "{url}");
+        assert_eq!(web_targets(url), (link.clone(), link), "{url}");
+    }
+
+    fn assert_no_web_link(url: &str) {
+        assert!(!opens_in_browser(url), "{url}");
+        assert_eq!(web_targets(url), (Vec::new(), Vec::new()), "{url}");
+    }
+
+    /// A terminal of `columns` by 4 rows after `input` reached it.
+    fn terminal(input: &str, columns: usize) -> Crosswords<Listener> {
+        let (events, _) = async_channel::unbounded();
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(columns, 4),
+            DEFAULT_CURSOR,
+            Listener {
+                events,
+                relay: false,
+            },
+            WindowId::from(0),
+            0,
+            SCROLLBACK_LINES,
+        );
+        write(&mut term, input);
+        term
+    }
+
+    fn write(term: &mut Crosswords<Listener>, input: &str) {
+        Processor::default().advance(term, input.as_bytes());
+    }
+
+    /// A web link as a test reads it: the address it opens and its cells.
+    type ShownLink = (String, Vec<(usize, usize, usize)>);
+
+    /// The web links `links` finds in what `term` shows, as a frame asks for
+    /// them: the address each opens and its cells.
+    fn shown_links(links: &mut Links, term: &mut Crosswords<Listener>) -> Vec<ShownLink> {
+        let (mut rows, mut styles, mut extras) = (Vec::new(), Vec::new(), Default::default());
+        term.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        let concealed =
+            |row: usize, col: usize| styles[row][col].flags.contains(StyleFlags::HIDDEN);
+        let marks = |id: u16| {
+            extras
+                .get(&id)
+                .map_or(&[] as &[char], |extra| extra.zerowidth.as_slice())
+        };
+        let shown = Shown {
+            concealed: &concealed,
+            marks: &marks,
+            wraps_in: wraps_in(term),
+        };
+        let uri_of = |id: u16| {
+            let link = extras.get(&id)?.hyperlink.as_ref()?;
+            Some(link.uri().to_string())
+        };
+        links
+            .get(&rows, &shown, uri_of)
+            .iter()
+            .filter_map(|span| Some((span.web.clone()?, span.parts.clone())))
+            .collect()
+    }
+
+    /// The addresses the web links of `input` open, on 60 columns.
+    fn opened(input: &str) -> Vec<String> {
+        shown_links(&mut Links::default(), &mut terminal(input, 60))
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect()
+    }
+
+    /// `label` under an OSC 8 hyperlink to `uri`.
+    fn osc_8(uri: &str, label: &str) -> String {
+        format!("\x1b]8;;{uri}\x07{label}\x1b]8;;\x07")
+    }
+
+    /// The text under an OSC 8 hyperlink is no plain web address: a label
+    /// that shows one opens the hyperlink's own or nothing, and ends the
+    /// plain address it touches.
+    #[test]
+    fn an_osc_8_label_is_never_a_web_address_of_its_own() {
+        let label = osc_8("https://good.test/real", "https://good.test/shown");
+        assert_eq!(
+            shown_links(&mut Links::default(), &mut terminal(&label, 60)),
+            [("https://good.test/real".to_string(), vec![(0, 0, 23)])]
+        );
+        let glued = format!("https://a.test/x{}", osc_8("https://real.test/", "yz"));
+        assert_eq!(
+            shown_links(&mut Links::default(), &mut terminal(&glued, 60)),
+            [
+                ("https://a.test/x".to_string(), vec![(0, 0, 16)]),
+                ("https://real.test/".to_string(), vec![(0, 16, 2)]),
+            ]
+        );
+        assert!(
+            opened(&osc_8("ftp://real.test/", "https://good.test")).is_empty(),
+            "a hyperlink that does not open leaves its label no link"
+        );
+    }
+
+    /// `ls --hyperlink` and ripgrep put a file's path under a `file:` URI:
+    /// no web link, but the path it shows is a file's link as any other.
+    #[test]
+    fn an_osc_8_file_label_keeps_its_file_path_link() {
+        let dir = folder("osc-file", &["src/main.rs"]);
+        let label = "src/main.rs";
+        let uri = format!("file://host{}/{label}", dir.display());
+        let mut term = terminal(&osc_8(&uri, label), 60);
+        let mut links = Links::in_folder(Some(dir.clone()));
+        assert!(shown_links(&mut links, &mut term).is_empty(), "no web link");
+        assert_eq!(links.spans.len(), 1, "{:?}", links.spans);
+        assert_eq!(links.spans[0].path, dir.join(label));
+        assert_eq!(links.spans[0].parts, [(0, 0, label.len())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Asserts that `label` under a hyperlink to `uri` opens it, on every
+    /// cell of the label.
+    fn assert_label_opens(uri: &str, label: &str) {
+        let links = shown_links(
+            &mut Links::default(),
+            &mut terminal(&osc_8(uri, label), 100),
+        );
+        let cells = vec![(0, 0, label.chars().count())];
+        assert_eq!(links, [(uri.to_string(), cells)], "{label}");
+    }
+
+    fn assert_label_refused(uri: &str, label: &str) {
+        let links = shown_links(
+            &mut Links::default(),
+            &mut terminal(&osc_8(uri, label), 100),
+        );
+        assert!(links.is_empty(), "{label}: {links:?}");
+    }
+
+    #[test]
+    fn an_osc_8_label_naming_another_host_is_no_link() {
+        for label in [
+            "https://github.com/login",
+            " https://github.com/login ",
+            "HTTPS://GITHUB.COM/x",
+            "https://user@github.com/",
+            "https://evil.test:password@github.com/",
+            "https://github.com/login \u{2197}",
+            "sign in at https://github.com/login",
+            "https://evil.test/ https://github.com/",
+            "https://www.evil.test/",
+            "ssh://github.com/x",
+            "https://",
+            "https:///login",
+        ] {
+            assert_label_refused("https://evil.test/", label);
+        }
+    }
+
+    #[test]
+    fn an_osc_8_label_of_plain_words_or_the_same_host_is_a_link() {
+        let uri = "https://dest.test/x";
+        for label in [
+            uri,
+            "click here",
+            "dest.test",
+            "https://dest.test/other",
+            "HTTPS://DEST.test/other",
+            "https://dest.test:8443/y",
+            "https://user@dest.test/",
+            "https://dest.test/x \u{2197}",
+        ] {
+            assert_label_opens(uri, label);
+        }
+    }
+
+    #[test]
+    fn prose_around_an_osc_8_labels_host_still_opens_it() {
+        for label in [
+            "Docs (https://dest.test)",
+            "see https://dest.test, then",
+            "is it \"https://dest.test\"?!",
+            "<https://dest.test>.",
+        ] {
+            assert_label_opens("https://dest.test/", label);
+        }
+        for end in "\u{3001}\u{3002}\u{ff0c}\u{300d}\u{ff09}".chars() {
+            let label = osc_8("https://dest.test/", &format!("https://dest.test{end}"));
+            assert_eq!(opened(&label), ["https://dest.test/"], "{end}");
+        }
+    }
+
+    #[test]
+    fn an_osc_8_label_with_an_ipv6_host_opens_its_own() {
+        let url = "http://[::1]:8080/path";
+        assert_label_opens(url, url);
+        assert_label_opens(url, "(http://[::1])");
+        assert_label_refused(url, "http://[::2]:8080/path");
+    }
+
+    #[test]
+    fn a_later_scheme_in_an_osc_8_labels_word_names_no_host() {
+        let archive = "https://web.archive.org/web/2020/https://example.com/";
+        assert_label_opens(archive, archive);
+        assert_label_opens(
+            "https://app.test/x",
+            "https://app.test/x?next=https://other.test/",
+        );
+    }
+
+    #[test]
+    fn a_trailing_root_dot_names_the_same_host() {
+        assert_label_opens("https://dest.test./", "https://dest.test./");
+        assert_label_opens("https://dest.test./", "https://dest.test/");
+        assert_label_opens("https://dest.test/", "https://dest.test./");
+    }
+
+    #[test]
+    fn a_character_that_is_no_letter_separates_an_osc_8_labels_words() {
+        for label in [
+            "a://evil.test/\u{2800}\u{2800}https://github.com/login",
+            "https://evil.test:443\u{2502}https://github.com/",
+        ] {
+            assert_label_refused("https://evil.test/", label);
+        }
+        // U+3007 is a number: it is part of the host.
+        let label = osc_8("https://dest.test/", "https://dest.test\u{3007}/");
+        assert!(opened(&label).is_empty());
+    }
+
+    #[test]
+    fn a_spoofed_osc_8_label_over_a_soft_wrap_is_no_link_on_either_row() {
+        let spoofed = osc_8("https://evil.test/", "https://github.com/login");
+        let mut term = terminal(&spoofed, 12);
+        assert!(shown_links(&mut Links::default(), &mut term).is_empty());
+        // The same wrap on the destination's own host is one link over both.
+        let honest = osc_8("https://github.com/", "https://github.com/login");
+        let mut term = terminal(&honest, 12);
+        assert_eq!(
+            shown_links(&mut Links::default(), &mut term),
+            [(
+                "https://github.com/".to_string(),
+                vec![(0, 0, 12), (1, 0, 12)]
+            )]
+        );
+    }
+
+    /// The rows out of the view may name a host the rest of the label does
+    /// not show.
+    #[test]
+    fn an_osc_8_label_the_view_cuts_is_no_link() {
+        // Rows of 20: the label over the first two, then three more.
+        let label = "https://github.com/ sign in";
+        let input = format!("{}\r\n\r\n\r\n", osc_8("https://evil.test/", label));
+        let mut term = terminal(&input, 20);
+        assert!(scrolled(&mut term, 1).is_empty(), "whole, and spoofed");
+        assert!(scrolled(&mut term, 0).is_empty(), "`sign in` alone");
+        let input = format!(
+            "a\r\nb\r\nc\r\n{}\r\n\r\n\r\n",
+            osc_8(
+                "https://evil.test/",
+                "sign in right now at https://github.com/"
+            )
+        );
+        let mut term = terminal(&input, 20);
+        assert!(scrolled(&mut term, 4).is_empty(), "its first row alone");
+        // One that ends before the edge is whole, though its line goes on.
+        let input = format!(
+            "a\r\nb\r\nc\r\n{} and more words after\r\n\r\n\r\n",
+            osc_8("https://dest.test/", "click")
+        );
+        let mut term = terminal(&input, 20);
+        assert_eq!(scrolled(&mut term, 4), ["https://dest.test/"]);
+    }
+
+    #[test]
+    fn concealed_cells_around_a_spoofed_osc_8_url_do_not_hide_it() {
+        for label in [
+            "\x1b[8mx\x1b[28mhttps://github.com/login",
+            "https://evil.test/\x1b[8mxxx\x1b[28mhttps://github.com/login",
+        ] {
+            let links = opened(&osc_8("https://evil.test/", label));
+            assert!(links.is_empty(), "{label:?}");
+        }
+        // What is concealed shows no host.
+        let label = "click\x1b[8m https://github.com\x1b[28m";
+        assert_eq!(
+            opened(&osc_8("https://evil.test/", label)),
+            ["https://evil.test/"]
+        );
+    }
+
+    #[test]
+    fn an_osc_8_label_split_into_ids_is_read_whole() {
+        let part =
+            |id: &str, uri: &str, text: &str| format!("\x1b]8;id={id};{uri}\x07{text}\x1b]8;;\x07");
+        let evil = "https://evil.test/";
+        let spoofed = part("one", evil, "https://") + &part("two", evil, "github.com/login");
+        assert!(opened(&spoofed).is_empty());
+        // A run that shows nothing beside one that does stays no link.
+        let beside = part("one", evil, "Go") + &part("two", evil, "   ");
+        assert_eq!(
+            shown_links(&mut Links::default(), &mut terminal(&beside, 60)),
+            [(evil.to_string(), vec![(0, 0, 2)])]
+        );
+    }
+
+    #[test]
+    fn an_osc_8_label_that_shows_nothing_is_no_link() {
+        for label in [
+            "   ",
+            "\x1b[8mhidden\x1b[28m",
+            " \x1b[8mhidden\x1b[28m",
+            "\u{10EEEE}\u{10EEEE}",
+        ] {
+            let links = opened(&osc_8("https://dest.test/x", label));
+            assert!(links.is_empty(), "{label:?}");
+        }
+    }
+
+    /// The web links of `term` scrolled back `offset` rows.
+    fn scrolled(term: &mut Crosswords<Listener>, offset: i32) -> Vec<String> {
+        term.scroll_display(Scroll::Bottom);
+        term.scroll_display(Scroll::Delta(offset));
+        assert_eq!(term.display_offset(), offset as usize);
+        shown_links(&mut Links::default(), term)
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect()
+    }
+
+    #[test]
+    fn a_url_that_goes_on_below_the_view_is_no_link() {
+        // Rows of 20: a, b, c, the address over three, then three more.
+        let url = format!("https://good.test/{}", "a".repeat(32));
+        let mut term = terminal(&format!("a\r\nb\r\nc\r\n{url}\r\n\r\n\r\n"), 20);
+        assert_eq!(scrolled(&mut term, 3), [url], "whole in the view");
+        assert!(scrolled(&mut term, 4).is_empty(), "its last row is below");
+        assert!(scrolled(&mut term, 5).is_empty(), "its last two are");
+        // The line goes on below, the address does not.
+        let mut term = terminal(
+            "a\r\nb\r\nc\r\nhttps://good.test/a and more\r\n\r\n\r\n",
+            20,
+        );
+        assert_eq!(scrolled(&mut term, 4), ["https://good.test/a"]);
+        // What prose trims at the edge may be the address's own.
+        let mut term = terminal("a\r\nb\r\nc\r\nhttps://good.test/a.html\r\n\r\n\r\n", 20);
+        assert!(scrolled(&mut term, 4).is_empty());
+    }
+
+    #[test]
+    fn a_url_inside_one_that_starts_above_the_view_is_no_link() {
+        let (outer, inner) = ("https://out.test/?u=", "https://in.test/a");
+        let mut term = terminal(&format!("{outer}{inner}\r\n\r\n\r\n"), 20);
+        assert_eq!(scrolled(&mut term, 1), [format!("{outer}{inner}")]);
+        assert!(scrolled(&mut term, 0).is_empty(), "the rest of another");
+        // The line starts above, the address does not.
+        let mut term = terminal("twenty letters here, x https://a.test\r\n\r\n\r\n", 20);
+        assert_eq!(scrolled(&mut term, 0), ["https://a.test"]);
+    }
+
+    /// A concealed cell (SGR 8) shows nothing, so it is a blank: its text is
+    /// in no address, and concealing a shown address takes its link.
+    #[test]
+    fn concealed_cells_never_join_a_url() {
+        let conceal = |text: &str| format!("\x1b[8m{text}\x1b[28m");
+        let url = "https://good.test/a";
+        assert_eq!(opened(&format!("{url}{}", conceal("evil"))), [url]);
+        assert_eq!(
+            opened(&format!("{url}{}b", conceal("evil"))),
+            [url],
+            "nor what stands after the gap"
+        );
+        assert!(opened(&conceal(url)).is_empty());
+
+        let (mut links, mut term) = (Links::default(), terminal(url, 60));
+        assert_eq!(shown_links(&mut links, &mut term).len(), 1);
+        write(&mut term, &format!("\r{}", conceal(url)));
+        assert!(
+            shown_links(&mut links, &mut term).is_empty(),
+            "the same text, now concealed, is read again"
+        );
+    }
+
+    #[test]
+    fn a_url_with_a_combining_mark_opens_as_shown() {
+        let url = "https://x.test/cafe\u{301}/b";
+        assert_eq!(
+            shown_links(&mut Links::default(), &mut terminal(url, 60)),
+            [(url.to_string(), vec![(0, 0, 21)])],
+            "the mark takes no cell"
+        );
+        let last = "https://x.test/cafe\u{301}";
+        assert_eq!(
+            shown_links(&mut Links::default(), &mut terminal(last, 60)),
+            [(last.to_string(), vec![(0, 0, 19)])]
+        );
+        assert!(
+            opened("https://x\u{301}.test/").is_empty(),
+            "a host with a mark is not the host without it"
+        );
+    }
+
+    #[test]
+    fn a_web_link_needs_a_lowercase_scheme() {
+        assert_web_link("https://x.test");
+        assert_web_link("http://x.test/a?b=c#d");
+        for url in ["HTTPS://x.test", "Http://x.test", "hTTps://x.test/a"] {
+            assert_no_web_link(url);
+        }
+    }
+
+    #[test]
+    fn an_idn_host_is_a_web_link_only_as_punycode() {
+        assert_web_link("https://xn--mnchen-3ya.example/a");
+        assert_no_web_link("https://m\u{fc}nchen.example/a");
+        // A Cyrillic `a` that passes for the Latin one.
+        assert_no_web_link("https://\u{430}pple.com/");
+    }
+
+    #[test]
+    fn a_web_address_with_userinfo_is_no_link() {
+        for url in [
+            "http://user@x.test",
+            "https://user:pass@x.test/a",
+            "https://good.test@evil.test/",
+        ] {
+            assert_no_web_link(url);
+        }
+        assert_web_link("https://x.test/@user");
+    }
+
+    #[test]
+    fn a_web_address_with_a_malformed_port_or_host_is_no_link() {
+        assert_web_link("http://localhost:8080/a");
+        assert_web_link("http://x.test:65535/");
+        for url in [
+            "http://x.test:/a",
+            "http://x.test:+80/a",
+            "http://x.test:80a/a",
+            "http://x.test:65536/a",
+            "http://x.test:80:80/a",
+            "http:///a",
+            "http://:80/a",
+        ] {
+            assert_no_web_link(url);
+        }
+    }
+
+    #[test]
+    fn a_bracketed_ipv6_host_is_a_web_link() {
+        assert_web_link("http://[::1]:8080/");
+        assert_web_link("http://[::1]/a");
+        for url in [
+            "http://[::1]foo/a",
+            "http://[::1]:x/a",
+            "http://[nope]/a",
+            "http://[::1/a",
+        ] {
+            assert_no_web_link(url);
+        }
+    }
+
+    #[test]
+    fn an_osc_8_link_to_a_non_web_destination_is_no_link() {
+        for url in [
+            "ftp://e.com/f",
+            "mailto:a@e.com",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "--flag",
+            "",
+            "https://e.com/a b",
+            "https://e.com/\u{7}",
+        ] {
+            assert!(!opens_in_browser(url), "{url:?}");
+            assert!(web_targets(url).1.is_empty(), "{url:?}");
+        }
     }
 
     /// PR #1310, round 3: a word and a colon before a path is no URL
@@ -2366,6 +3012,8 @@ mod tests {
                 (1, 4, 1),
             ],
             hyperlinks: vec![None; 11],
+            cut_above: false,
+            cut_below: false,
         };
         let mut seen = Seen::blocking();
         let spans = spans(&[folded], std::slice::from_ref(&dir), None, None, &mut seen);
@@ -2390,6 +3038,8 @@ mod tests {
             text: format!("{text:<width$}", width = WIDTH).chars().collect(),
             cells: (0..WIDTH).map(|col| (index, col, 1)).collect(),
             hyperlinks: vec![None; WIDTH],
+            cut_above: false,
+            cut_below: false,
         }
     }
 

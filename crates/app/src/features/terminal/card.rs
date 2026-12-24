@@ -7,11 +7,14 @@ use gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Corners, Pixels, Point, RenderImage, ShapedLine, Size,
     TextAlign, Window, point, px, quad, size,
 };
+use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
+use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::row::Row;
-use rio_vt::crosswords::square::{Square, Wide};
+use rio_vt::crosswords::pos::Line;
+use rio_vt::crosswords::square::{ExtrasId, Square, Wide};
 
 use super::paste::PastedImage;
-use super::{RunStyle, colors};
+use super::{Listener, RunStyle, colors};
 use crate::shared::{language, ui};
 /// A pasted image's path as the visible rows show it: for each row it runs
 /// through, `(row, first column, cells)`.
@@ -83,6 +86,45 @@ pub(super) fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
     hash.finish()
 }
 
+/// What the links read of a frame besides its rows.
+pub(super) struct Shown<'a> {
+    /// Whether the cell (`row`, `column`) is concealed (SGR 8).
+    pub(super) concealed: &'a dyn Fn(usize, usize) -> bool,
+    /// The zero-width characters (combining marks) of a cell's `extras` id.
+    pub(super) marks: &'a dyn Fn(ExtrasId) -> &'a [char],
+    /// Whether the first row continues a row above the view ([`wraps_in`]).
+    pub(super) wraps_in: bool,
+}
+
+/// Whether the row above the visible ones soft-wraps into the first of them.
+pub(super) fn wraps_in(term: &Crosswords<Listener>) -> bool {
+    let offset = term.display_offset();
+    offset < term.history_size()
+        && term.grid[Line(-(offset as i32) - 1)]
+            .inner
+            .last()
+            .is_some_and(|square| square.wrapline())
+}
+
+/// What `link_lines` reads of the rows: the rows' own key, and what they are
+/// shown with. The same key means the same links.
+pub(super) fn link_key(rows: &[Row<Square>], shown: &Shown) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher as _};
+    let mut hash = DefaultHasher::new();
+    spans_key(rows, &[]).hash(&mut hash);
+    shown.wraps_in.hash(&mut hash);
+    for (row, cells) in rows.iter().enumerate() {
+        for (col, square) in cells.inner.iter().enumerate() {
+            (shown.concealed)(row, col).hash(&mut hash);
+            // An `extras` id is reused once its cells are gone.
+            if let Some(id) = square.extras_id_checked() {
+                (shown.marks)(id).hash(&mut hash);
+            }
+        }
+    }
+    hash.finish()
+}
+
 /// Space around the card of a pasted picture.
 const CARD_PADDING: f32 = 3.;
 
@@ -104,6 +146,10 @@ pub(super) struct LogicalLine {
     /// PR #1310, round 5: the hyperlink (an OSC 8 link's `extras` id) each
     /// character's cell carries, or `None`.
     pub(super) hyperlinks: Vec<Option<u16>>,
+    /// Whether the line starts above the visible rows, and whether it goes
+    /// on below them: its text is then not whole at that end.
+    pub(super) cut_above: bool,
+    pub(super) cut_below: bool,
 }
 
 /// S5: a joined line is read for links up to this many rows and this many
@@ -119,11 +165,17 @@ pub(super) fn logical_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
 /// The visible rows as logical lines, for the links: a line that joins
 /// more rows or characters than the caps is left out. The pasted paths
 /// read every row (`logical_lines`).
-pub(super) fn link_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
-    joined(rows, Some((MAX_LINK_ROWS, MAX_LINK_CHARS)))
+///
+/// The text is what the pane shows: a concealed cell and one that holds a
+/// picture's place read as blanks, and a cell's combining marks follow its
+/// character.
+pub(super) fn link_lines(rows: &[Row<Square>], shown: &Shown) -> Vec<LogicalLine> {
+    joined(rows, Some(shown))
 }
 
-fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine> {
+/// The rows joined over their soft wraps: as their cells hold them, or, for
+/// the links, as they are `shown` and within the caps.
+fn joined(rows: &[Row<Square>], shown: Option<&Shown>) -> Vec<LogicalLine> {
     let mut lines = Vec::new();
     let mut first = 0;
     while first < rows.len() {
@@ -132,6 +184,7 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
         let mut hyperlinks = Vec::new();
         let mut last = first;
         let mut over = false;
+        let mut cut_below = false;
         loop {
             for (col, square) in rows[last].inner.iter().enumerate() {
                 if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
@@ -144,17 +197,33 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
                 } else {
                     1
                 };
-                text.push(if c.is_control() { ' ' } else { c });
+                let blank = c.is_control()
+                    || shown.is_some_and(|shown| {
+                        c == KITTY_PLACEHOLDER || (shown.concealed)(last, col)
+                    });
+                text.push(if blank { ' ' } else { c });
                 cells.push((last, col, width));
-                hyperlinks.push(square.has_hyperlink().then(|| square.extras_id()).flatten());
+                let hyperlink = square.has_hyperlink().then(|| square.extras_id()).flatten();
+                hyperlinks.push(hyperlink);
+                if let Some(shown) = shown.filter(|_| !blank)
+                    && let Some(id) = square.extras_id_checked()
+                {
+                    // A mark takes no cell of its own: it stands, with no
+                    // width, where its character's cells end.
+                    for &mark in (shown.marks)(id) {
+                        text.push(mark);
+                        cells.push((last, col + width, 0));
+                        hyperlinks.push(hyperlink);
+                    }
+                }
             }
             let mut wrapped = rows[last]
                 .inner
                 .last()
                 .is_some_and(|square| square.wrapline());
             last += 1;
-            if let Some((max_rows, max_chars)) = cap {
-                over = last - first > max_rows || text.len() > max_chars;
+            if shown.is_some() {
+                over = last - first > MAX_LINK_ROWS || text.len() > MAX_LINK_CHARS;
                 if over {
                     // The line has no links at all: its other rows are no
                     // new line.
@@ -169,6 +238,7 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
                 }
             }
             if !wrapped || last == rows.len() {
+                cut_below = wrapped;
                 break;
             }
         }
@@ -177,6 +247,8 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
                 text,
                 cells,
                 hyperlinks,
+                cut_above: first == 0 && shown.is_some_and(|shown| shown.wraps_in),
+                cut_below,
             });
         }
         first = last;
@@ -347,6 +419,12 @@ mod tests {
                 })
                 .collect()
         };
+        let shown = Shown {
+            concealed: &|_, _| false,
+            marks: &|_| &[],
+            wraps_in: false,
+        };
+        let link_lines = |rows: &[Row<Square>]| link_lines(rows, &shown);
         assert_eq!(logical_lines(&wrapped(201, 4)).len(), 1);
         assert!(link_lines(&wrapped(200, 4)).len() == 1);
         assert!(link_lines(&wrapped(200, 100)).len() == 1);
