@@ -1495,6 +1495,107 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_failed_publication_retries_only_after_local_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("windows-first-host-publication-retry");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}}), cx);
+        });
+        recovery_message(&peer, "machines", cx);
+        assert!(!cx.update(|cx| super::super::super::machines::can_stop_waiting_first_host(cx)));
+
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let newer = Saved::over_ssh(&remote_machines::SshAddress::parse("me@newer").unwrap());
+        let publication =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]});
+        let blocked = scratch
+            .0
+            .join("remote")
+            .join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        let incoming = peer.incoming();
+        let check_messages = |expected_refreshes: usize, cx: &mut TestAppContext| {
+            let marker = json!({"type":"test_marker"});
+            source.send(&marker).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut refreshes = 0;
+            loop {
+                if let Ok(message) = incoming.try_recv() {
+                    if message == marker {
+                        break;
+                    }
+                    assert_ne!(message["type"], "put_machines", "sharing before adoption");
+                    if message["type"] == "machines" {
+                        refreshes += 1;
+                    }
+                }
+                assert!(Instant::now() < deadline, "marker not received");
+                tick(cx);
+            }
+            assert_eq!(refreshes, expected_refreshes);
+        };
+        for _ in 0..2 {
+            cx.update(|cx| {
+                super::super::super::machines::test_route_from(key, &publication, &source, cx)
+            });
+            assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+            check_messages(0, cx);
+        }
+        assert_eq!(saved(&scratch), vec![far.clone()]);
+        cx.update(|cx| rename_machine(&far.fingerprint, "renamed", cx))
+            .unwrap();
+        let mut renamed = far.clone();
+        renamed.name = "renamed".into();
+        assert_eq!(saved(&scratch), vec![renamed.clone()]);
+        check_messages(1, cx);
+
+        // A failed response to that refresh must not start a retry loop.
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        check_messages(0, cx);
+        std::fs::remove_dir(&blocked).unwrap();
+        let fresh =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far, newer]});
+        cx.update(|cx| super::super::super::machines::test_route_from(key, &fresh, &source, cx));
+        let put = recovery_message(&peer, "put_machines", cx);
+        assert_eq!(put["machines"], json!([renamed, newer]));
+        assert_eq!(saved(&scratch), vec![renamed.clone(), newer.clone()]);
+        cx.update(|cx| rename_machine(&renamed.fingerprint, "shared", cx))
+            .unwrap();
+        renamed.name = "shared".into();
+        let put = recovery_message(&peer, "put_machines", cx);
+        assert_eq!(put["machines"], json!([renamed, newer]));
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_stopped_add_waits_for_current_publication(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-stopped-publication");
         start(&scratch, cx);

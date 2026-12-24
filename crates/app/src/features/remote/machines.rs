@@ -2627,7 +2627,11 @@ fn adopt(heard: Vec<Saved>, release: bool, cx: &mut App) {
     if release && saved {
         machines.first_host_awaiting_publication = false;
     }
-    if shared != heard {
+    let machines = &cx.global::<Remote>().machines;
+    if shared != heard
+        && !(machines.first_host_awaiting_publication
+            && machines.host.as_deref() == Some(remote_machines::THIS_MACHINE))
+    {
         share(&shared, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
@@ -2694,14 +2698,16 @@ fn entries(list: &[Saved]) -> Vec<Value> {
 /// A change to the list made here, `list` now, goes to the host, which
 /// every computer reads it from. Unreachable, the host misses it.
 fn share(list: &[Saved], cx: &App) {
-    let connection = cx.try_global::<Remote>().and_then(|remote| {
-        (!(remote.machines.first_host_awaiting_publication
-            && remote.machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)))
-        .then(|| remote.machines.host_connection())
-        .flatten()
-    });
-    if let Some(connection) = connection {
-        let _ = connection.send(&wire::put_machines(&entries(list)));
+    if let Some(remote) = cx.try_global::<Remote>()
+        && let Some(connection) = remote.machines.host_connection()
+    {
+        if remote.machines.first_host_awaiting_publication
+            && remote.machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)
+        {
+            let _ = connection.send(&wire::machines());
+        } else {
+            let _ = connection.send(&wire::put_machines(&entries(list)));
+        }
     }
 }
 
