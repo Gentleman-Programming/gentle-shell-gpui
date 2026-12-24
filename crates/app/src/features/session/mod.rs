@@ -825,6 +825,14 @@ impl SessionView {
         self.attach_only = attach_only;
     }
 
+    /// Whether this tab was restored from an exact-attach pane (see
+    /// [`Self::set_attach_only`]). Read when saving, so a restored
+    /// pane stays attach-only across save-restore-save cycles
+    /// (CR 5049366909).
+    pub fn attach_only(&self) -> bool {
+        self.attach_only
+    }
+
     /// Whether the tab follows another machine's session.
     pub fn is_remote(&self) -> bool {
         self.remote.is_some()
