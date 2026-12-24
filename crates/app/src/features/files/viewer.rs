@@ -2173,6 +2173,65 @@ fn local_target(dir: &Path, url: &str) -> Option<PathBuf> {
     (!path.is_empty()).then(|| dir.join(path))
 }
 
+/// An image destination on this computer: a `file:` URL, a drive-absolute
+/// path (`C:/…`), a POSIX-absolute path, or a relative path joined to
+/// `base`. `None` for a URL with another scheme (`https:`, `data:`), for
+/// a bare anchor, and for a network share (`//host/share`, `\\host\share`).
+///
+/// The disk is not asked here: the file is read off the UI thread, and a
+/// missing file reads as the broken-image fallback.
+pub fn local_image_path(base: &Path, url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    let rest = match url.get(..5) {
+        Some(head) if head.eq_ignore_ascii_case("file:") => file_rest(&url[5..])?,
+        _ => {
+            if has_scheme(url) {
+                return None;
+            }
+            url
+        }
+    };
+    let rest = percent_decode(rest);
+    // A query or an anchor says nothing about the file.
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let path = &rest[..end];
+    if path.is_empty() {
+        return None;
+    }
+    // A share is another computer's, not this one's.
+    if path.starts_with("//") || path.starts_with("\\\\") {
+        return None;
+    }
+    // `file:///C:/x.png` names the drive, not a path under it.
+    let path = path
+        .strip_prefix('/')
+        .filter(|rest| is_drive(rest))
+        .unwrap_or(path);
+    if path.starts_with('/') || is_drive(path) {
+        return Some(PathBuf::from(path));
+    }
+    Some(base.join(path))
+}
+
+/// The path a `file:` URL names: `file:///C:/x.png` is the drive's,
+/// `file://host/share` a share (refused).
+fn file_rest(rest: &str) -> Option<&str> {
+    match rest.strip_prefix("//") {
+        Some(host) if host.starts_with('/') || is_drive(host) => Some(host),
+        Some(_) => None,
+        None => Some(rest),
+    }
+}
+
+/// A drive-absolute path: `C:/x.png`, `C:\x.png`.
+fn is_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
 /// `url` starts with a URL scheme (`https:`, `mailto:`). A single letter is
 /// a Windows drive, not a scheme.
 fn has_scheme(url: &str) -> bool {
@@ -2587,14 +2646,15 @@ fn status_tint(status: DiffFileStatus) -> Hsla {
 mod tests {
     use std::fs;
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
     use super::{
         EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        local_image_path, local_target, looks_binary, offline_image, outside_write, parse_patch,
+        percent_decode, read_text, rope_lines, save_rope, scroll_share, status_key,
+        untracked_patch,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2652,6 +2712,79 @@ index 3b18e51..a1c2d3e 100644
  }
  
 ";
+
+    /// S1: an image destination on this computer is a local path: a
+    /// `file:` URL, a drive-absolute path, a POSIX-absolute path, or a
+    /// relative path against the session's folder.
+    #[test]
+    fn an_image_destination_resolves_to_a_local_path() {
+        let base = Path::new("/work");
+        assert_eq!(
+            local_image_path(base, "C:/Users/me/pic.png"),
+            Some(PathBuf::from("C:/Users/me/pic.png"))
+        );
+        assert_eq!(
+            local_image_path(base, "C:\\Users\\me\\pic.png"),
+            Some(PathBuf::from("C:\\Users\\me\\pic.png"))
+        );
+        assert_eq!(
+            local_image_path(base, "file:///C:/Users/me/pic.png"),
+            Some(PathBuf::from("C:/Users/me/pic.png"))
+        );
+        assert_eq!(
+            local_image_path(base, "file:///tmp/pic.png"),
+            Some(PathBuf::from("/tmp/pic.png"))
+        );
+        assert_eq!(
+            local_image_path(base, "pic.png"),
+            Some(base.join("pic.png"))
+        );
+        assert_eq!(
+            local_image_path(base, "figures/pic.png?v=2"),
+            Some(base.join("figures/pic.png"))
+        );
+        // Markdown escapes the separators.
+        assert_eq!(
+            local_image_path(base, "C:%5CUsers%5Cme%5Cpic.png"),
+            Some(PathBuf::from("C:\\Users\\me\\pic.png"))
+        );
+        // The scheme's case doesn't matter.
+        assert_eq!(
+            local_image_path(base, "FILE:///C:/Users/me/pic.png"),
+            local_image_path(base, "file:///C:/Users/me/pic.png")
+        );
+    }
+
+    /// A destination with a multi-byte character doesn't cut a character
+    /// in half.
+    #[test]
+    fn an_image_destination_with_a_multi_byte_character_resolves() {
+        let base = Path::new("/work");
+        assert_eq!(
+            local_image_path(base, "abc€.png"),
+            Some(base.join("abc€.png"))
+        );
+    }
+
+    /// S2: a URL with another scheme, an anchor and a share name no file
+    /// on this computer.
+    #[test]
+    fn an_image_destination_with_a_scheme_or_a_share_is_not_local() {
+        let base = Path::new("/work");
+        for url in [
+            "https://example.com/pic.png",
+            "http://example.com/pic.png",
+            "data:image/png;base64,AAA",
+            "mermaid:12",
+            "#anchor",
+            "?v=2",
+            "\\\\server\\share\\pic.png",
+            "//server/share/pic.png",
+            "file://server/share/pic.png",
+        ] {
+            assert_eq!(local_image_path(base, url), None, "{url}");
+        }
+    }
 
     #[test]
     fn modified_patch_counts_changes() {
