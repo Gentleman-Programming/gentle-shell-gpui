@@ -2573,6 +2573,7 @@ class Dom extends FakeElement {
   get isConnected() { let n = this; while (n) { if (n.isRoot) return true; n = n.parent; } return false; }
   get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
   get parentNode() { return this.parent; }
+  get previousElementSibling() { const kids = this.parent?.children ?? []; return kids[kids.indexOf(this) - 1] ?? null; }
   get classList() {
     const el = this;
     const names = () => String(el.className || '').split(' ').filter(Boolean);
@@ -4490,43 +4491,335 @@ test('a question waiting says so under the header, and the strip stays away once
   assert.equal(strip.hidden, true, 'over: the card above the composer explains');
 });
 
-test('a run of tool calls is one card: the count heads it and folds the rows, which keep their 44 px', async (t) => {
-  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
-  stream.fire('snapshot', {
-    messages: [{ role: 'assistant', content: [
-      { type: 'toolCall', id: 't1', name: 'read', arguments: { path: 'a.css' } },
-      { type: 'toolCall', id: 't2', name: 'bash', arguments: { command: 'cargo test' } },
-    ] }, { role: 'toolResult', toolCallId: 't1', content: 'x' }],
-    state: { isStreaming: true }, questions: [],
-  });
+// The runs of steps, by the rules the desktop app folds them with
+// (crates/core/src/transcript/steps.rs, whose cases these are).
+const step = (name, status = 'done', extra = {}) => ({ kind: 'tool', id: name, name, args: {}, status, images: [], ...extra });
+const wrote = (blocks, extra = {}) => ({ kind: 'assistant', blocks, streaming: false, error: null, ...extra });
+const called = { type: 'toolCall', text: '' };
+const texted = (text) => ({ type: 'text', text });
+const thoughtBlock = (text) => ({ type: 'thinking', text });
+const onlyCalls = () => wrote([called]);
+const saidAll = (text) => wrote([texted(text)]);
+const noted = (text) => wrote([texted(text), called]);
+const thoughtOnly = (text) => wrote([thoughtBlock(text), called]);
+const writing = (...blocks) => wrote(blocks, { streaming: true });
+const spans = (items, thinking = true, running = false) => app.stepRuns(items, thinking, running).map((run) => [run.start, run.end]);
+const titled = (items, thinking = true) => app.stepRuns(items, thinking, true).at(-1)?.title;
+
+test('a run covers the steps and the notes between them', () => {
+  const items = [saidAll('looking'), onlyCalls(), step('read'), noted('Now the tests.'), step('read'), thoughtOnly('which file next?'), step('bash'), saidAll('done')];
+  for (const thoughts of [true, false]) assert.deepEqual(spans(items, thoughts), [[1, 7]]);
+});
+
+test('what stays in view breaks a run', () => {
+  for (const breaker of [
+    saidAll('so far so good'),
+    noted('a long answer '.repeat(30)),
+    wrote([texted('Trying.'), called], { error: 'overloaded' }),
+    { kind: 'user', text: 'hi', images: [] },
+    step('browser', 'done', { images: [{ mimeType: 'image/png', data: 'AA==' }] }),
+    step('gentle_ui'),
+    step('bash', 'failed'),
+    { kind: 'shell', id: 'shell-1', status: 'done' },
+    { kind: 'custom', id: 'custom-1' },
+    { kind: 'notice', text: 'Retrying' },
+    { kind: 'trail', verb: 'approved' },
+  ]) {
+    assert.deepEqual(spans([step('read'), step('grep'), breaker, step('edit'), step('ls')]), [[0, 2], [3, 5]], breaker.name ?? breaker.kind);
+  }
+  // 300 characters are still a note, however many places each takes.
+  assert.deepEqual(spans([noted(` ${'🙂'.repeat(300)}\n`), step('read')]), [[0, 2]]);
+  assert.deepEqual(spans([noted('🙂'.repeat(301)), step('read')]), []);
+  // A long answer is out as it is written; until then it may be a note.
+  const answer = (length) => [step('read'), step('read'), writing(thoughtBlock('w'.repeat(900)), texted('a'.repeat(length)))];
+  assert.deepEqual(spans(answer(300), true, true), [[0, 3]]);
+  assert.deepEqual(spans(answer(301), true, true), [[0, 2]]);
+});
+
+test('a finished run needs more than one row and a step', () => {
+  assert.deepEqual(spans([saidAll('a'), onlyCalls(), step('read'), onlyCalls(), saidAll('b')]), []);
+  assert.deepEqual(spans([noted('Reading it.'), step('read'), saidAll('b')]), [[0, 2]]);
+  assert.deepEqual(spans([noted('Reading it.'), step('read', 'failed'), saidAll('b')]), []);
+});
+
+test('the turn works on the last run from its first row', () => {
+  assert.deepEqual(spans([saidAll('a'), writing()], true, true), [[1, 2]]);
+  const items = [saidAll('a'), onlyCalls(), step('read', 'running')];
+  assert.deepEqual(spans(items, true, true), [[1, 3]]);
+  assert.equal(app.stepRuns(items, true, true)[0].live, true);
+  assert.deepEqual(spans(items.slice(0, 2), true, true), [], 'only what shows nothing: no line yet');
+  const settled = [saidAll('a'), onlyCalls(), step('read')];
+  assert.deepEqual(spans(settled, true, true), [[1, 3]]);
+  assert.deepEqual(spans(settled), [], 'a step alone goes back to its own line');
+  assert.equal(app.stepRuns([step('read'), step('read'), saidAll('b')], true, true)[0].live, false, 'an answer ends the work on it');
+});
+
+test('a live title is the latest note, then a thought, then the step', () => {
+  const items = [onlyCalls(), step('read'), step('bash', 'running')];
+  assert.deepEqual(titled(items), { step: items[2] });
+  items.push(thoughtOnly('**Reading**\n\nhmm\n\n**Checking the scroll**\n\nso'));
+  assert.deepEqual(titled(items), { said: 'Checking the scroll' });
+  assert.deepEqual(titled(items, false), { step: items[2] }, 'hidden thoughts name nothing');
+  items.push(noted('Voy a mirar `view.rs`. Después sigo.'), step('read'), thoughtOnly('**Something else**'));
+  assert.deepEqual(titled(items), { said: 'Voy a mirar view.rs' });
+  // The next note takes over once its first sentence is written.
+  items.push(writing(texted('Ahora los te')));
+  assert.deepEqual(titled(items), { said: 'Voy a mirar view.rs' });
+  items.push(writing(texted('Ahora los tests: ')));
+  assert.deepEqual(titled(items), { said: 'Ahora los tests' });
+  assert.equal(titled([writing()]), null);
+});
+
+test('a title reads plain', () => {
+  const title = (text) => titled([noted(text)])?.said;
+  assert.equal(title('**Fix** the wheel\nThen'), 'Fix the wheel');
+  assert.equal(title('\n## Bump to 1.2.3!'), 'Bump to 1.2.3!');
+  assert.equal(titled([noted(' \n '), step('read')]).said, undefined);
+});
+
+test('a summary counts steps by kind in first-seen order', () => {
+  const items = [step('read'), onlyCalls(), ...['bash', 'read', 'web_search', 'grep', 'subagent_run', 'web_fetch', 'write', 'todo'].map((name) => step(name))];
+  assert.deepEqual(app.stepRuns(items, true, false)[0].counts, [['read', 2], ['command', 1], ['search', 2], ['delegate', 1], ['web', 1], ['edit', 1], ['tool', 1]]);
+});
+
+test('kinds come from tool names', () => {
+  const kinds = { ls: 'search', web_search: 'search', browser: 'web', fetch_url: 'web', subagent_spawn: 'delegate', monitor: 'command', screen: 'tool' };
+  for (const [name, kind] of Object.entries(kinds)) assert.deepEqual(app.stepRuns([step(name), step(name)], true, false)[0].counts, [[kind, 2]], name);
+});
+
+// The line of each run, and the rows a tap shows under it.
+const runLines = (root) => ofClass(ofClass(root, 'tx')[0], 'steps');
+const runLine = (root) => runLines(root).at(-1);
+const labelOf = (line) => textOf(ofClass(line, 'lbl')[0]);
+const inSight = (root) => ofClass(root, 'tx')[0].children.filter((el) => !el.hidden && !hasClass(el, 'collapsed'));
+const starts = (stream, id, name, args) => stream.fire('record', { type: 'tool_execution_start', toolCallId: id, toolName: name, args });
+const ends = (stream, id, extra) => stream.fire('record', { type: 'tool_execution_end', toolCallId: id, isError: false, result: { content: [{ type: 'text', text: 'ok' }] }, ...extra });
+const speaks = (stream, ...content) => {
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  stream.fire('record', { type: 'message_end', message: { role: 'assistant', content } });
+};
+const calling = (id, name, args = {}) => ({ type: 'toolCall', id, name, arguments: args });
+
+test('the agent’s work is one line whose title moves on; a tap shows its rows, and at the end it sums them up over the answer', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100_000 });
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', since: 95_000, cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'go' }], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
   await settle();
-  const header = () => ofClass(root, 'steps')[0];
-  const rows = () => ofClass(root, 'tool');
-  assert.equal(header().tagName, 'BUTTON', 'the count is the card header, and it folds');
-  assert.equal(textOf(header()), '2 steps · 1 done · 1 running');
-  assert.equal(header().getAttribute('aria-expanded'), 'true');
-  assert.deepEqual(rows().map((row) => hasClass(row, 'collapsed')), [false, false]);
-  await header().click();
-  assert.equal(header().getAttribute('aria-expanded'), 'false');
-  assert.deepEqual(rows().map((row) => hasClass(row, 'collapsed')), [true, true], 'one card, folded');
-  assert.equal(textOf(header()), '2 steps · 1 done · 1 running', 'the count stays while folded');
-  await header().click();
-  assert.deepEqual(rows().map((row) => hasClass(row, 'collapsed')), [false, false]);
-  // The card's own chevron turns with the fold, and the rows stay thumb-sized.
-  assert.equal(ofClass(header(), 'tw').length, 1);
-  assert.equal(rule('.tool-line').includes('min-height: 44px'), true);
-  assert.match(rule('.steps'), /border-radius: var\(--row-radius\) var\(--row-radius\) 0 0/);
-  assert.match(rule('.steps + .tool[data-pos=first]'), /border-radius: 0/);
+  const line = runLine(root);
+  assert.equal(line.tagName, 'BUTTON');
+  assert.equal(labelOf(line), 'Working…', 'nothing to name yet');
+  assert.equal(line.getAttribute('aria-expanded'), 'false');
+  assert.equal(textOf(ofClass(line, 'took')[0]), '5s', 'the turn’s time');
+  assert.equal(ofClass(line, 'took')[0].getAttribute('aria-hidden'), 'true', 'its ticking is not read out');
+  t.mock.timers.tick(2000);
+  assert.equal(textOf(ofClass(line, 'took')[0]), '7s');
+  stream.fire('record', { type: 'message_end', message: { role: 'assistant', content: [calling('t1', 'read', { path: '/a/b/view.rs' })] } });
+  starts(stream, 't1', 'read', { path: '/a/b/view.rs' });
+  await settle();
+  assert.equal(labelOf(line), 'Reading view.rs');
+  t.mock.timers.tick(1500);
+  ends(stream, 't1');
+  starts(stream, 't2', 'bash', { command: 'cargo test', description: 'Run the tests' });
+  await settle();
+  assert.equal(labelOf(line), 'Run the tests', 'a command’s own description');
+  speaks(stream, { type: 'text', text: 'Now the docs. Then I am done.' }, calling('t3', 'read', { path: 'docs.md' }));
+  await settle();
+  assert.equal(labelOf(line), 'Now the docs');
+  assert.deepEqual(runLines(root), [line], 'one line, the same button all along');
+  assert.deepEqual(inSight(root).map((el) => el.className.split(' ')[0]), ['prompt', 'steps']);
+
+  await line.click();
+  assert.equal(line.getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(inSight(root).slice(2).map(textOf).map((x) => x.replace(/^●/, '')), ['Readview.rsRead 1 line, done', 'Bashcargo testRunning…, running', 'Now the docs. Then I am done.']);
+  starts(stream, 't3', 'read', { path: 'docs.md' });
+  await settle();
+  assert.equal(line.getAttribute('aria-expanded'), 'true', 'open while the work goes on');
+  assert.equal(inSight(root).length, 6);
+  await line.click();
+  assert.deepEqual(inSight(root).map((el) => el.className.split(' ')[0]), ['prompt', 'steps']);
+
+  t.mock.timers.tick(500);
+  ends(stream, 't2');
+  ends(stream, 't3', { durationMs: 62_000 });
+  speaks(stream, { type: 'text', text: 'All done.' });
+  stream.fire('record', { type: 'agent_settled' });
+  await settle();
+  assert.deepEqual(runLines(root), [line]);
+  assert.equal(labelOf(line), 'Read 2 files · Ran 1 command');
+  assert.equal(textOf(ofClass(line, 'took')[0]), '1m 4s', 'how long its steps took');
+  assert.deepEqual(inSight(root).slice(1).map(textOf).slice(1), ['All done.', 'Worked for 9s'], 'over the answer');
+});
+
+test('the line says its words in the page’s language', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  stream.fire('snapshot', { messages: [{ role: 'assistant', content: [calling('t1', 'read', { path: 'a.css' })] }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  assert.equal(labelOf(runLine(root)), 'Leyendo a.css');
+  ends(stream, 't1');
+  starts(stream, 't2', 'grep', { pattern: '$&' });
+  await settle();
+  assert.equal(labelOf(runLine(root)), 'Buscando $&');
+  stream.fire('record', { type: 'agent_end' });
+  ends(stream, 't2');
+  await settle();
+  assert.equal(labelOf(runLine(root)), 'Leyó 1 archivo · Buscó 1 vez');
+});
+
+test('each kind of step names what it works on as the desktop does', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'go' }], state: { isStreaming: true }, questions: [] });
+  let n = 0;
+  for (const [name, args, title] of [
+    ['write', { path: 'C:\\w\\notes.md' }, 'Editing notes.md'],
+    ['bash', { command: 'cargo test\nls' }, 'Running cargo test'],
+    ['web_search', { query: 'gpui' }, 'Searching gpui'],
+    ['subagent_run', {}, 'Delegating a task'],
+    ['browser', { op: 'click', tab: 'app', target: 'text/Save' }, 'Fetching click app · text/Save'],
+    ['mem_save', { title: 'x' }, 'Using Mem save'],
+    ['ls', {}, 'Working…'],
+  ]) {
+    starts(stream, `k${n++}`, name, args);
+    await settle();
+    assert.equal(labelOf(runLine(root)), title);
+  }
+});
+
+test('what always stays in view ends the line’s run, and the work after it starts another', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  const long = `${'A long answer. '.repeat(25)}`;
+  stream.fire('snapshot', { messages: [
+    { role: 'user', content: 'go' },
+    { role: 'assistant', content: [calling('a', 'read', { path: 'a' }), calling('b', 'read', { path: 'b' }), calling('bad', 'bash', { command: 'false' }), calling('c', 'read', { path: 'c' }), calling('d', 'edit', { path: 'd' })] },
+    { role: 'toolResult', toolCallId: 'a', content: 'x' }, { role: 'toolResult', toolCallId: 'b', content: 'x' },
+    { role: 'toolResult', toolCallId: 'bad', content: 'nope', isError: true },
+    { role: 'toolResult', toolCallId: 'c', content: 'x' }, { role: 'toolResult', toolCallId: 'd', content: 'x' },
+  ], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  stream.fire('record', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: long } });
+  await settle();
+  const seen = () => inSight(root).map((el) => (hasClass(el, 'steps') ? labelOf(el) : el.className));
+  assert.deepEqual(seen(), ['prompt', 'Read 2 files', 'tool failed', 'Read 1 file · Edited 1 file', 'say'], 'a long text shows while it is written');
+  const failed = ofClass(root, 'failed')[0];
+  assert.equal(failed.getAttribute('data-pos'), 'only', 'a card of its own, with a line on each side');
+  stream.fire('record', { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: long }, calling('e', 'read', { path: 'e' })] } });
+  starts(stream, 'e', 'read', { path: 'e' });
+  await settle();
+  assert.deepEqual(seen(), ['prompt', 'Read 2 files', 'tool failed', 'Read 1 file · Edited 1 file', 'say', 'Reading e']);
+  await runLines(root)[1].click();
+  assert.deepEqual(seen(), ['prompt', 'Read 2 files', 'tool failed', 'Read 1 file · Edited 1 file', 'tool done', 'tool done', 'say', 'Reading e']);
+  assert.deepEqual(ofClass(root, 'done').map((row) => row.getAttribute('data-pos')).slice(-2), ['first', 'last']);
+});
+
+test('a step that fails among others keeps the ones after it open too', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [{ role: 'assistant', content: ['a', 'b', 'c', 'd'].map((id) => calling(id, 'read', { path: id })) }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  await runLine(root).click();
+  ends(stream, 'b', { isError: true });
+  await settle();
+  assert.deepEqual(runLines(root).map((line) => line.getAttribute('aria-expanded')), ['true']);
+  assert.equal(inSight(root).length, 5);
+});
+
+test('a line drawn again rebuilds no row, moves nothing, and writes only what changed', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [calling('a', 'read', { path: 'a' }), calling('b', 'read', { path: 'b' })] },
+    { role: 'toolResult', toolCallId: 'a', content: 'x' }, { role: 'toolResult', toolCallId: 'b', content: 'x' },
+    { role: 'user', content: 'go on' },
+    { role: 'assistant', content: [calling('c', 'bash', { command: 'make' })] },
+  ], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(root, 'tx')[0];
+  const before = [...tx.children];
+  const labels = runLines(root).map((line) => ofClass(line, 'lbl')[0]);
+  let moved = 0;
+  const insert = tx.insertBefore;
+  tx.insertBefore = (...args) => { moved++; return insert.apply(tx, args); };
+  for (let i = 0; i < 3; i++) {
+    stream.fire('record', { type: 'tool_execution_update', toolCallId: 'c', partialResult: { content: [{ type: 'text', text: `line ${i}` }] } });
+    await settle();
+  }
+  assert.equal(moved, 0);
+  assert.deepEqual(tx.children.map((el, i) => el === before[i]), before.map((_, i) => i < before.length - 1), 'only the call that changed is drawn again');
+  assert.deepEqual(runLines(root).map((line) => ofClass(line, 'lbl')[0] === labels.shift()), [true, true]);
+});
+
+test('hidden thoughts are neither in the line nor its title', async (t) => {
+  t.after(() => app.showThoughts(true));
+  const messages = [{ role: 'user', content: 'go' }, { role: 'assistant', content: [{ type: 'thinking', thinking: '**Checking the scroll**' }, calling('a', 'read', { path: 'a.rs' })] }];
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  const seen = async () => {
+    stream.fire('snapshot', { messages, state: { isStreaming: true }, questions: [] });
+    await settle();
+    return [labelOf(runLine(root)), thoughtRows(root).length];
+  };
+  assert.deepEqual(await seen(), ['Checking the scroll', 1]);
+  app.showThoughts(false);
+  assert.deepEqual(await seen(), ['Reading a.rs', 0]);
+});
+
+test('a line opened stays open and focused in a snapshot that starts at the same place', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const shows = async (sessionFile, a = 'a', b = 'b') => {
+    const messages = [{ role: 'user', content: 'go' }, { role: 'assistant', content: [{ type: 'text', text: 'Reading.' }, calling(a, 'read'), calling(b, 'read')] },
+      { role: 'toolResult', toolCallId: a, content: 'x' }, { role: 'toolResult', toolCallId: b, content: 'x' }];
+    stream.fire('snapshot', { messages, state: { sessionFile }, questions: [] });
+    await settle();
+  };
+  await shows('/a.jsonl');
+  runLine(root).focus();
+  await runLine(root).click();
+  // A browser takes the focus from what leaves the page.
+  const tx = ofClass(root, 'tx')[0];
+  const empty = tx.replaceChildren;
+  tx.replaceChildren = (...nodes) => { document.activeElement = null; return empty.apply(tx, nodes); };
+  await shows('/a.jsonl');
+  assert.equal(runLine(root).getAttribute('aria-expanded'), 'true');
+  assert.equal(document.activeElement, runLine(root));
+  await shows('/b.jsonl', 'c', 'd');
+  assert.equal(runLine(root).getAttribute('aria-expanded'), 'false', 'another conversation opens none');
+  assert.equal(document.activeElement, null);
+});
+
+test('opening a line far above the end keeps the reader there while the work goes on', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  const reads = (...ids) => [{ role: 'assistant', content: ids.map((id) => calling(id, 'read')) }, ...ids.map((id) => ({ role: 'toolResult', toolCallId: id, content: 'x' }))];
+  stream.fire('snapshot', { messages: [...reads('a', 'b', 'c'), { role: 'user', content: 'go on' }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(root, 'tx')[0];
+  let top = 0;
+  Object.defineProperty(tx, 'clientHeight', { get: () => 200 });
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(200, 100 * inSight(root).length) });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - 200)); } });
+  await runLine(root).click();
+  assert.equal(tx.scrollTop, 0);
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  await settle();
+  assert.equal(tx.scrollTop, 0, 'not taken to the end');
+});
+
+test('the line is 44 px tall, its title gives way in a narrow box and its summary is never cut', () => {
+  assert.match(rule('.steps'), /min-height: 44px/);
+  assert.match(rule('.steps'), /flex: none/, 'a summary of two lines is not squeezed into one');
+  assert.match(rule('.steps.live .lbl'), /text-overflow: ellipsis/);
+  assert.doesNotMatch(rule('.steps .lbl'), /nowrap|ellipsis/);
+  assert.match(rule('.steps .lbl.next'), /animation: appear/, 'the title that takes over comes in, unless motion is reduced');
+  assert.match(rule('.tx > .collapsed'), /display: none/);
 });
 
 test('opening transcript disclosures reveals only their content; closing does not scroll', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
-  stream.fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  const calls = turn[1].content.map(({ id }) => id);
+  stream.fire('snapshot', { messages: [...turn.slice(0, 2), ...calls.map((id) => ({ role: 'toolResult', toolCallId: id, content: 'x' }))], state: { isStreaming: true }, questions: [] });
   await settle();
   const tx = ofClass(root, 'tx')[0];
   const header = () => ofClass(root, 'steps')[0];
   const rows = ofClass(root, 'tool');
   tx.bounds = { top: 100, bottom: 600 };
+  await header().click();
   tx.scrollTop = 500;
   await header().click();
   assert.equal(tx.scrollTop, 500);
@@ -5219,19 +5512,34 @@ test('without a cursor the transcript ends where the snapshot does', async (t) =
   assert.equal(ofClass(tx, 'earlier').length, 0);
 });
 
-test('a folded run of calls stays folded when its first ones come from an earlier page', async (t) => {
+test('a run of steps opened stays open, and focused, when its first ones come from an earlier page', async (t) => {
+  const done = (...ids) => ids.map((id) => ({ role: 'toolResult', toolCallId: id, content: 'x' }));
   const calls = (...ids) => ({ role: 'assistant', content: ids.map((id) => ({ type: 'toolCall', id, name: 'read', arguments: { path: id } })) });
-  const { root, stream, tx, rest } = await compacted(t, { pages: [pageOf([calls('a', 'b')], null)] });
-  stream.fire('snapshot', { messages: [calls('c', 'd')], state: {}, questions: [] });
+  let arrive;
+  const pages = [() => new Promise((resolve) => { arrive = () => resolve(answer(pageOf([calls('a', 'b'), ...done('a', 'b')], null))); })];
+  const { root, stream, tx, rest } = await compacted(t, { pages });
+  const latest = { messages: [calls('c', 'd'), ...done('c', 'd')], state: {}, questions: [] };
+  const folded = () => ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed'));
+  stream.fire('snapshot', latest);
   await settle();
-  await ofClass(root, 'steps')[0].click();
-  stream.fire('snapshot', { messages: [calls('c', 'd')], state: {}, questions: [], historyBefore: 'e3' });
+  assert.deepEqual(folded(), [true, true]);
+  await runLine(root).click();
+  stream.fire('snapshot', { ...latest, historyBefore: 'e3' });
   await settle();
+  const line = runLine(root);
+  line.focus();
+  // A browser takes the focus from what moves.
+  const move = tx.insertBefore;
+  tx.insertBefore = (node, at) => { if (node === document.activeElement) document.activeElement = null; return move.call(tx, node, at); };
+  arrive();
   await rest();
-  assert.equal(ofClass(tx, 'tool').length, 4);
-  assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [true, true, true, true]);
-  await ofClass(root, 'steps')[0].click();
-  assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [false, false, false, false]);
+  assert.deepEqual(folded(), [false, false, false, false]);
+  assert.deepEqual(runLines(root), [line]);
+  assert.equal(tx.children[0], line, 'above the first of them');
+  assert.equal(document.activeElement, line);
+  assert.equal(labelOf(line), 'Read 4 files');
+  await line.click();
+  assert.deepEqual(folded(), [true, true, true, true]);
 });
 
 test('the images of an earlier page take their room before they load', () => {
@@ -6350,7 +6658,8 @@ test('each status colour is defined once, with no stray duplicate of a rule', ()
 });
 
 test('the client only reads the catalogs the host injects into it', async () => {
-  // The host sends the phone bot, phone UI and bot status catalogs and nothing
+  // The host sends the phone bot, phone UI and bot status catalogs, the words of
+  // the steps the desktop has (`session.steps.`, `session.view.working`) and nothing
   // else (crates/server/src/web.rs, `localized_index`); a literal key from any
   // other family renders as "undefined" on the screen and no other test sees it.
   const { readFileSync } = await import('node:fs');
