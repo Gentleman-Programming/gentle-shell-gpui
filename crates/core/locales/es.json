@@ -1544,6 +1544,8 @@
   "genui.panel.hint.kanban_bot": "Arrastra una tarjeta a una columna marcada con un bot: el agente inicia un subagente para ella",
   "genui.pinned.unpin": "Desfijar",
   "genui.pinned.expanded": "Abierta en la vista ampliada",
+  "genui.pinned.show": "Mostrar lo fijado",
+  "genui.pinned.hide": "Ocultar lo fijado",
   "genui.share.pin": "Fijar al panel lateral",
   "genui.share.unpin": "Desfijar del panel lateral",
   "genui.share.export": "Exportar",

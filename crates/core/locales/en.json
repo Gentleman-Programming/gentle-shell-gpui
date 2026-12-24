@@ -1544,6 +1544,8 @@
   "genui.panel.hint.kanban_bot": "Drag a card into a column marked with a bot: the agent starts a subagent on it",
   "genui.pinned.unpin": "Unpin",
   "genui.pinned.expanded": "Open in the expanded view",
+  "genui.pinned.show": "Show what's pinned",
+  "genui.pinned.hide": "Hide what's pinned",
   "genui.share.pin": "Pin to the side panel",
   "genui.share.unpin": "Unpin from the side panel",
   "genui.share.export": "Export",

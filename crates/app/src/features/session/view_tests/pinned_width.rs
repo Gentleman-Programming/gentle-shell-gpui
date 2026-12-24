@@ -22,7 +22,7 @@ use crate::features::genui::StoreDir;
 const HANDLE: &str = "genui-pinned-resize";
 
 /// A data folder with `settings` as its `settings.json`.
-fn data_dir(name: &str, settings: Option<&str>) -> PathBuf {
+pub(super) fn data_dir(name: &str, settings: Option<&str>) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("gs-pinned-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -33,7 +33,7 @@ fn data_dir(name: &str, settings: Option<&str>) -> PathBuf {
 }
 
 /// The settings file as JSON; `None` when there is no file.
-fn settings(dir: &std::path::Path) -> Option<Value> {
+pub(super) fn settings(dir: &std::path::Path) -> Option<Value> {
     let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
     Some(serde_json::from_str(&text).unwrap())
 }
@@ -69,7 +69,7 @@ fn session(window: &mut Window, cx: &mut gpui_kit::App) -> Entity<SessionView> {
 }
 
 /// The app started on `dir`, that session in a pane `width` px wide.
-fn start<'a>(
+pub(super) fn start<'a>(
     cx: &'a mut TestAppContext,
     dir: &std::path::Path,
     width: f32,
@@ -89,7 +89,7 @@ fn start<'a>(
 }
 
 /// Deliver frames until the layout asks for no more.
-fn settle(cx: &mut VisualTestContext) {
+pub(super) fn settle(cx: &mut VisualTestContext) {
     for _ in 0..12 {
         cx.run_until_parked();
         if cx.update(|window, cx| window.simulate_next_frame(cx)) == 0 {
@@ -99,7 +99,7 @@ fn settle(cx: &mut VisualTestContext) {
     panic!("the session kept asking for frames");
 }
 
-fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+pub(super) fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
     settle(cx);
     cx.debug_bounds(selector)
         .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
@@ -109,7 +109,7 @@ fn panel(cx: &mut VisualTestContext) -> f32 {
     bounds(cx, "genui-pinned").size.width.as_f32().round()
 }
 
-fn resize(root: &Entity<SizedSession>, cx: &mut VisualTestContext, width: f32) {
+pub(super) fn resize(root: &Entity<SizedSession>, cx: &mut VisualTestContext, width: f32) {
     root.update(cx, |root, cx| {
         root.width = width;
         cx.notify();
@@ -162,6 +162,10 @@ fn with_no_value_the_panel_is_a_share_of_the_session(cx: &mut TestAppContext) {
     for scale in [0.8, 1., 1.5] {
         cx.update(|window, _| window.set_rem_size(px(16. * scale)));
         for width in [500., 1000., 1200., 2400.] {
+            // Under both minimums it folds (`pinned_fold.rs`).
+            if width < 620. * scale {
+                continue;
+            }
             resize(&root, cx, width);
             let expected = (width * 0.4).clamp(300. * scale, 560. * scale).round();
             assert_eq!(panel(cx), expected, "{width} at {scale}");
@@ -189,7 +193,7 @@ fn dragging_resizes_live_and_writes_once_when_it_ends(cx: &mut TestAppContext) {
     resize(&root, cx, 900.);
     assert_eq!(panel(cx), 580., "the conversation keeps 320");
     resize(&root, cx, 500.);
-    assert_eq!(panel(cx), 300., "too narrow for both: as with no value");
+    assert_eq!(cx.debug_bounds("genui-pinned"), None, "folded");
     resize(&root, cx, 1400.);
     assert_eq!(panel(cx), 760., "the chosen width is back");
     assert_eq!(settings(&dir), None);

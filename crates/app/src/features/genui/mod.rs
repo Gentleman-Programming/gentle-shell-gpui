@@ -62,6 +62,7 @@ pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
 pub use panel::PanelView;
+use pinned::Place;
 #[cfg(test)]
 pub use store::StoreDir;
 pub use templates::{TemplatesEvent, TemplatesView};
@@ -255,6 +256,12 @@ pub struct GenUi {
     pinned_shown: Option<String>,
     /// The measured width the conversation and the side panel share.
     session_width: Rc<Cell<Pixels>>,
+    /// The session's whole measured width: whether the side panel folds.
+    row_width: Rc<Cell<Pixels>>,
+    /// The folded side panel was opened over the conversation; never saved.
+    pinned_open: bool,
+    /// The keyboard's place on the button that opens it.
+    pinned_focus: Option<FocusHandle>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
     /// Templates being inserted, by the id asked for: an error outcome for
@@ -524,9 +531,78 @@ impl GenUi {
         &self.pins
     }
 
+    /// How many surfaces the side panel has a tab for.
+    pub fn pinned_count(&self) -> usize {
+        let open = |id: &&String| self.surfaces.contains_key(*id);
+        self.pins.iter().filter(open).count()
+    }
+
+    /// Where the side panel goes this frame. One that has room again, has
+    /// nothing left or gave way to an expanded surface won't be open the
+    /// next time it folds.
+    pub fn place_pinned(&mut self, rem_size: Pixels) -> Place {
+        let folds = pinned::folds(self.row_width.get(), rem_size);
+        self.pinned_open &= folds && self.expanded.is_none() && self.pinned_count() > 0;
+        match (folds, self.pinned_open) {
+            (false, _) => Place::Beside,
+            (true, false) => Place::Folded,
+            (true, true) => Place::Over,
+        }
+    }
+
+    /// Open the folded side panel over the conversation, or fold it. It
+    /// changes nothing where the panel has its room ([`Self::place_pinned`]).
+    pub fn set_pinned_open(&mut self, open: bool) {
+        self.pinned_open = open;
+    }
+
+    pub fn pinned_open(&self) -> bool {
+        self.pinned_open
+    }
+
+    /// Whether the side panel's shown surface has the keyboard.
+    pub fn pinned_has_focus(&self, window: &Window, cx: &App) -> bool {
+        let shown = self.pinned_shown.as_ref().or(self.pins.last());
+        shown
+            .and_then(|id| self.surfaces.get(id))
+            .is_some_and(|surface| surface.has_focus(window, cx))
+    }
+
+    /// Whether the keyboard is on something `place` keeps out of sight: the
+    /// folded panel's surface, or the button where there is none.
+    pub fn pinned_lost_focus(&self, place: Place, window: &Window, cx: &App) -> bool {
+        let button = place != Place::Beside && self.expanded.is_none() && self.pinned_count() > 0;
+        if button {
+            place == Place::Folded && self.pinned_has_focus(window, cx)
+        } else {
+            self.toggle_focused(window)
+        }
+    }
+
+    /// Whether the keyboard is on the button that opens the side panel.
+    pub fn toggle_focused(&self, window: &Window) -> bool {
+        let focus = self.pinned_focus.as_ref();
+        focus.is_some_and(|focus| focus.is_focused(window))
+    }
+
+    /// The button that opens the folded side panel ([`pinned::toggle`]).
+    pub fn pinned_toggle(&mut self, cx: &mut App) -> Stateful<Div> {
+        let focus = self
+            .pinned_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        pinned::toggle(self.pinned_count(), self.pinned_open, &focus, cx)
+    }
+
     /// The side panel with the pinned surfaces (tabs when there are
     /// several); `None` when nothing pinned is open.
-    pub fn render_pinned(&self, owner: EntityId, rem_size: Pixels, cx: &App) -> Option<AnyElement> {
+    pub fn render_pinned(
+        &self,
+        owner: EntityId,
+        place: Place,
+        rem_size: Pixels,
+        cx: &App,
+    ) -> Option<Stateful<Div>> {
         let pinned: Vec<(String, Surface, String)> = self
             .pins
             .iter()
@@ -549,9 +625,13 @@ impl GenUi {
             &pinned,
             &shown,
             self.expanded.as_deref(),
-            owner,
-            &self.session_width,
-            rem_size,
+            pinned::Frame {
+                owner,
+                place,
+                shared: self.session_width.clone(),
+                row: self.row_width.get(),
+                rem_size,
+            },
             cx,
         ))
     }
@@ -560,12 +640,17 @@ impl GenUi {
     /// the conversation once the task list's column has its `column`; a panel
     /// drawn for another width is drawn again.
     pub fn measure_session(&self, owner: EntityId, column: Pixels, cx: &App) -> impl IntoElement {
-        let width = self.session_width.clone();
-        let follow = !self.pins.is_empty() && pinned::chosen(cx).is_some();
+        let (width, row) = (self.session_width.clone(), self.row_width.clone());
+        let pinned = !self.pins.is_empty();
+        let chosen = pinned::chosen(cx).is_some();
         canvas(
             move |bounds, window, _| {
-                let shared = (bounds.size.width - column).max(px(0.));
-                if width.replace(shared) != shared && follow {
+                let (now, rem) = (bounds.size.width, window.rem_size());
+                let shared = (now - column).max(px(0.));
+                let shares = width.replace(shared) != shared && chosen;
+                let was = row.replace(now);
+                let folds = pinned::folds(was, rem) || pinned::folds(now, rem);
+                if pinned && (shares || (was != now && folds)) {
                     window.on_next_frame(move |_, cx| cx.notify(owner));
                 }
             },

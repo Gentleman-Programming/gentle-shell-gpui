@@ -1347,7 +1347,8 @@ impl SessionView {
     }
 
     /// Esc: close what's open (the session information card, the effort
-    /// picker, the Agents panel, then a dialog, then an
+    /// picker, the Agents panel, the pinned surfaces' panel open over the
+    /// conversation, then a dialog, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
     /// with nothing open stop the running turn or `!command` on a double
@@ -1377,6 +1378,16 @@ impl SessionView {
             true
         } else if self.agents_panel.open {
             self.close_agents(cx);
+            true
+        } else if self.genui.pinned_open() {
+            // Its surface's own Esc (a selection, a field) goes first; one
+            // it doesn't use closes the panel (`render_pinned_panel`).
+            if self.genui.pinned_has_focus(window, cx) {
+                cx.propagate();
+                return;
+            }
+            self.genui.set_pinned_open(false);
+            cx.notify();
             true
         } else if !self.extension.dialogs.is_empty() {
             // A held Esc, or one right after an Esc that closed something

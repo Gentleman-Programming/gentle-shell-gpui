@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use super::super::GenUi;
 use super::super::diagram::DiagramEvent;
 use super::super::panel::PanelView;
+use super::super::pinned::Place;
 use super::super::share::{self, Action, RefState};
 use super::super::store::{self, StoreDir};
 use super::super::templates::{TemplatesEvent, TemplatesView};
@@ -267,11 +268,12 @@ fn pins_show_in_the_side_panel_and_come_back_with_the_session(cx: &mut TestAppCo
         genui.set_root(&root, cx);
         genui.sync(&items, 0, true, cx);
         let owner = cx.new(|_| Empty).entity_id();
-        assert!(genui.render_pinned(owner, px(16.), cx).is_none());
+        let beside = Place::Beside;
+        assert!(genui.render_pinned(owner, beside, px(16.), cx).is_none());
         genui.pin("plan", true, Some(&session), cx);
         genui.pin("board", true, Some(&session), cx);
         assert_eq!(genui.pins(), ["plan", "board"]);
-        assert!(genui.render_pinned(owner, px(16.), cx).is_some());
+        assert!(genui.render_pinned(owner, beside, px(16.), cx).is_some());
         genui.pin("board", false, Some(&session), cx);
         assert_eq!(genui.pins(), ["plan"]);
 

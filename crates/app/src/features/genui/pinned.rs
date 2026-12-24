@@ -5,6 +5,9 @@
 //!
 //! Its left edge drags to change its width, one for the whole app, kept in
 //! `settings.json` ([`SETTINGS_KEY`]).
+//!
+//! In a session too narrow for both it folds ([`Place`]): a button opens it
+//! over the conversation, and it goes back beside it once there is room.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -26,6 +29,8 @@ const SETTINGS_KEY: &str = "genuiPinnedWidth";
 const MIN: f32 = 300.;
 const DEFAULT_MAX: f32 = 560.;
 const CONVERSATION_MIN: f32 = 320.;
+/// The conversation a panel open over it leaves in sight (px at 100 %).
+const PEEK: f32 = 48.;
 /// Wider than any screen: more in the file is not a width.
 const SAVED_MAX: f32 = 10_000.;
 
@@ -98,6 +103,34 @@ pub fn save_when_dropped(cx: &App) {
     }
 }
 
+/// Where the panel goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Beside the conversation.
+    Beside,
+    /// Out of sight, behind its button.
+    Folded,
+    /// Over the conversation's right side, opened with the button.
+    Over,
+}
+
+/// Whether a session `row` px wide (`0` when not measured yet) is under both
+/// minimums. Its whole width counts: the task list's column yields to the
+/// panel, so the same width always gives the same answer, whatever is drawn
+/// now. Half a pixel of slack absorbs rounding at the limit.
+pub fn folds(row: Pixels, rem: Pixels) -> bool {
+    let row = row / (rem / px(16.));
+    row > px(0.) && row + px(0.5) < px(CONVERSATION_MIN + MIN)
+}
+
+/// The width of a panel over a conversation `row` px wide: its own, less
+/// what leaves some of the conversation in sight.
+fn over_width(chosen: Option<f32>, row: Pixels, rem: Pixels) -> Pixels {
+    let scale = rem / px(16.);
+    let own = chosen.unwrap_or((row.as_f32() / scale * 0.4).clamp(MIN, DEFAULT_MAX));
+    px(own * scale).min((row - px(PEEK * scale)).max(px(0.)))
+}
+
 /// The most a chosen width may take of a `session` px wide (at 100 %).
 fn room(session: f32) -> f32 {
     session - CONVERSATION_MIN
@@ -166,19 +199,89 @@ fn divider(owner: EntityId, cx: &App) -> impl IntoElement {
         .test_support()
 }
 
+/// The strip over the conversation that holds the folded panel's button, as
+/// tall as the open panel's tabs, which has it at the same place (px at
+/// 100 %).
+pub const STRIP: f32 = 40.;
+/// What the button takes of the strip's right end, count and air included.
+const BUTTON_ROOM: f32 = 64.;
+
+/// The button that opens the folded panel over the conversation and, `open`,
+/// folds it again, with how many surfaces it holds when several. The caller
+/// places it and adds the click.
+pub fn toggle(count: usize, open: bool, focus: &FocusHandle, cx: &App) -> Stateful<Div> {
+    let mut label = language::text(
+        cx,
+        if open {
+            "genui.pinned.hide"
+        } else {
+            "genui.pinned.show"
+        },
+    );
+    if count > 1 {
+        label = format!("{label} ({count})");
+    }
+    let tip = label.clone();
+    h_flex()
+        .id("genui-pinned-toggle")
+        .debug_selector(|| "genui-pinned-toggle".into())
+        .track_focus(focus)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_expanded(open)
+        .h(rems(28. / 16.))
+        .min_w(rems(28. / 16.))
+        .px(rems(7. / 16.))
+        .gap_1()
+        .justify_center()
+        .rounded_full()
+        .bg(ui::popover_bg())
+        .border_1()
+        .border_color(ui::border())
+        .text_size(rems(11.5 / 16.))
+        .text_color(if open { ui::accent() } else { ui::muted() })
+        .cursor_pointer()
+        .hover(|d| d.text_color(ui::fg()).bg(ui::surface_hover()))
+        .focus_visible(|d| d.border_color(ui::petal()))
+        .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+        .child(Icon::new(IconName::Pin).xsmall())
+        .when(count > 1, |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "genui-pinned-count".into())
+                    .child(count.to_string()),
+            )
+        })
+}
+
+/// Where a panel is drawn, and the measures that size it.
+pub struct Frame {
+    /// The session it is drawn in.
+    pub owner: EntityId,
+    pub place: Place,
+    /// The width it shares with the conversation.
+    pub shared: Rc<Cell<Pixels>>,
+    /// The session's whole width.
+    pub row: Pixels,
+    pub rem_size: Pixels,
+}
+
 /// `pinned` as (id, surface, title), `shown` the tab on top; a surface
 /// shown expanded gets a note in its place (a view is drawn in one place).
-/// `owner` is the session it is drawn in, `session` that session's measured
-/// width.
 pub fn panel(
     pinned: &[(String, Surface, String)],
     shown: &str,
     expanded: Option<&str>,
-    owner: EntityId,
-    session: &Rc<Cell<Pixels>>,
-    rem_size: Pixels,
+    frame: Frame,
     cx: &App,
-) -> AnyElement {
+) -> Stateful<Div> {
+    let Frame {
+        owner,
+        place,
+        shared,
+        row,
+        rem_size,
+    } = frame;
     let unpin_tip = language::text(cx, "genui.pinned.unpin");
     let tabs = h_flex()
         .id("genui-pinned-tabs")
@@ -261,54 +364,62 @@ pub fn panel(
                     .into_any_element()
             }
         });
-    v_flex()
+    let panel = v_flex()
         .id("genui-pinned")
         .debug_selector(|| "genui-pinned".into())
-        .relative()
-        .map(
-            |d| match chosen_width(chosen(cx), session.get(), rem_size) {
-                Some(width) => d.w(width),
-                None => d
-                    .w(relative(0.4))
-                    .min_w(rems(MIN / 16.))
-                    .max_w(rems(DEFAULT_MAX / 16.)),
-            },
-        )
-        .on_drag_move({
-            let session = session.clone();
-            move |event: &DragMoveEvent<PanelDrag>, window, cx| {
-                if event.drag(cx).0 != owner {
-                    return;
-                }
-                // Let go where the window didn't hear of it.
-                if event.event.pressed_button != Some(MouseButton::Left) {
-                    cx.stop_active_drag(window);
-                    return;
-                }
-                let before = cx
-                    .try_global::<PinnedWidth>()
-                    .and_then(|width| width.drag.borrow().and_then(|(_, before)| before));
-                // The pointer keeps the middle of the divider: 6 px wide at
-                // 100 %, inside the panel's hairline.
-                let rem = window.rem_size();
-                let middle = px(1.) + rem * (3. / 16.);
-                let asked = event.bounds.right() - event.event.position.x + middle;
-                choose(dragged_to(before, asked, session.get(), rem), cx);
-            }
-        })
         .flex_shrink_0()
         .h_full()
         .border_l_1()
         .border_color(ui::border())
-        .child(tabs)
-        .child(div().flex_1().min_h_0().px_2().pb_2().children(body))
+        .child(tabs.when(place != Place::Beside, |d| {
+            d.h(rems(STRIP / 16.)).mr(rems(BUTTON_ROOM / 16.))
+        }))
+        .child(div().flex_1().min_h_0().px_2().pb_2().children(body));
+    if place != Place::Beside {
+        return panel
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(over_width(chosen(cx), row, rem_size))
+            .bg(ui::popover_bg())
+            .rounded_r_xl()
+            .shadow_lg()
+            .occlude();
+    }
+    panel
+        .relative()
+        .map(|d| match chosen_width(chosen(cx), shared.get(), rem_size) {
+            Some(width) => d.w(width),
+            None => d
+                .w(relative(0.4))
+                .min_w(rems(MIN / 16.))
+                .max_w(rems(DEFAULT_MAX / 16.)),
+        })
+        .on_drag_move(move |event: &DragMoveEvent<PanelDrag>, window, cx| {
+            if event.drag(cx).0 != owner {
+                return;
+            }
+            // Let go where the window didn't hear of it.
+            if event.event.pressed_button != Some(MouseButton::Left) {
+                cx.stop_active_drag(window);
+                return;
+            }
+            let before = cx
+                .try_global::<PinnedWidth>()
+                .and_then(|width| width.drag.borrow().and_then(|(_, before)| before));
+            // The pointer keeps the middle of the divider: 6 px wide at
+            // 100 %, inside the panel's hairline.
+            let rem = window.rem_size();
+            let middle = px(1.) + rem * (3. / 16.);
+            let asked = event.bounds.right() - event.event.position.x + middle;
+            choose(dragged_to(before, asked, shared.get(), rem), cx);
+        })
         .child(divider(owner, cx))
-        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{chosen_width, dragged_to, saved};
+    use super::{chosen_width, dragged_to, folds, over_width, saved};
     use gpui_kit::px;
     use serde_json::json;
 
@@ -335,6 +446,22 @@ mod tests {
             assert_eq!(shown(Some(900.), 610.), None);
             // Not measured yet.
             assert_eq!(shown(Some(420.), 0.), Some(420.));
+        }
+    }
+
+    #[test]
+    fn a_session_folds_under_both_minimums_and_the_open_panel_leaves_some_in_sight() {
+        for rem in REMS {
+            let at = |v: f32| px(v * rem / 16.);
+            for (row, folded) in [(0., false), (320., true), (619., true), (620., false)] {
+                assert_eq!(folds(at(row), px(rem)), folded, "{row} at {rem}");
+            }
+            let over =
+                |chosen, row| (over_width(chosen, at(row), px(rem)).as_f32() / rem * 16.).round();
+            assert_eq!(over(None, 600.), 300.);
+            assert_eq!(over(Some(400.), 600.), 400.);
+            assert_eq!(over(Some(900.), 600.), 552.);
+            assert_eq!(over(None, 320.), 272.);
         }
     }
 

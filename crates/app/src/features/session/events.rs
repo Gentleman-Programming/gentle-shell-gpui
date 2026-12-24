@@ -972,6 +972,10 @@ impl SessionView {
             DiagramEvent::Pin(on) => {
                 let (id, session) = (surface.id(cx), self.session_file());
                 self.genui.pin(&id, *on, session.as_deref(), cx);
+                // Where the panel folds, what was just pinned is in sight.
+                if *on {
+                    self.genui.set_pinned_open(true);
+                }
                 cx.notify();
             }
             DiagramEvent::Request(command) => {
