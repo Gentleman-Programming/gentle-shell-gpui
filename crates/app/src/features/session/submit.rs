@@ -458,6 +458,9 @@ impl SessionView {
             builtins::Builtin::Reload => self.reload(cx),
             builtins::Builtin::Web(url) => self.open_web(url, cx),
             builtins::Builtin::UiTemplate(name) => self.ui_template(&name, cx),
+            // The pane's own ×: the same close, with its confirmations and
+            // its undo window.
+            builtins::Builtin::Exit => cx.emit(SessionEvent::CloseRequested),
         }
     }
 
@@ -723,7 +726,7 @@ impl SessionView {
                 }
             });
         }
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
         true
     }
@@ -752,7 +755,7 @@ impl SessionView {
                 state.insert(text.clone(), window, cx);
             }
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         let start = region.map_or(cursor, |(start, _)| start);
         self.voice_provisional = Some(super::voice::Provisional {
             start,
@@ -778,7 +781,7 @@ impl SessionView {
             state.set_selected_range(provisional.start..end, cx);
             state.replace("", window, cx);
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
     }
 
