@@ -2696,6 +2696,44 @@ pub fn sessions(list: &[SessionInfo]) -> Value {
     json!({"type": "sessions", "sessions": list})
 }
 
+/// `sessions` with, on each entry `confirm` names, `confirmQuestion`: the
+/// id of the yes/no question that entry waits on, read by the host from
+/// the same state that says it is `waiting`, so a reader can bind an
+/// action to the question its snapshot observed. Entries `confirm`
+/// doesn't name carry no such field.
+pub fn sessions_with_confirm_questions(
+    list: &[SessionInfo],
+    confirm: impl Fn(&str) -> Option<String>,
+) -> Value {
+    let mut message = sessions(list);
+    if let Some(entries) = message["sessions"].as_array_mut() {
+        for entry in entries.iter_mut() {
+            if let Some(id) = entry["id"].as_str()
+                && let Some(question) = confirm(id)
+            {
+                entry["confirmQuestion"] = json!(question);
+            }
+        }
+    }
+    message
+}
+
+/// The `(session, confirmQuestion)` pairs a `sessions` message carries;
+/// entries without one are left out.
+pub fn parse_confirm_questions(message: &Value) -> Vec<(String, String)> {
+    message["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                entry["id"].as_str()?.to_string(),
+                entry["confirmQuestion"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// A `sessions` message's entries; those without a text id and title are
 /// skipped, and an unknown `state` is read as none.
 pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
@@ -4450,6 +4488,29 @@ mod tests {
             {"title": "no id"},
         ]});
         assert_eq!(parse_sessions(&odd), [SessionInfo::named("c", "t")]);
+    }
+
+    #[test]
+    fn a_sessions_message_can_carry_the_confirm_question_each_entry_waits_on() {
+        let list = [
+            SessionInfo::named("a", "web"),
+            SessionInfo::named("b", "api"),
+        ];
+        let sent =
+            sessions_with_confirm_questions(&list, |id| (id == "b").then(|| "q1".to_string()));
+        assert_eq!(sent["sessions"][0].get("confirmQuestion"), None);
+        assert_eq!(sent["sessions"][1]["confirmQuestion"], json!("q1"));
+        assert_eq!(
+            parse_confirm_questions(&sent),
+            [("b".to_string(), "q1".to_string())]
+        );
+        // Without the binding nothing is claimed, and entries stay as
+        // `sessions` sent them.
+        assert_eq!(
+            parse_confirm_questions(&sessions(&list)),
+            Vec::<(String, String)>::new()
+        );
+        assert_eq!(parse_sessions(&sent), list);
     }
 
     /// An absolute folder on the system the tests run on.

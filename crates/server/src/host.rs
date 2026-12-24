@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiRequest};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiMethod, UiRequest};
 use serde_json::{Value, json};
 
 use crate::activations;
@@ -693,6 +693,15 @@ impl Session {
         }
     }
 
+    /// The id of the first yes/no question this session waits on, if
+    /// any: the question [`Self::current`]'s `Waiting` is waiting on.
+    fn confirm_question(&self) -> Option<String> {
+        self.questions
+            .iter()
+            .find(|question| matches!(question.method, UiMethod::Confirm { .. }))
+            .map(|question| question.id.clone())
+    }
+
     /// Whether an agent of it runs now.
     fn awake(&self) -> bool {
         self.process.is_some()
@@ -1139,23 +1148,38 @@ impl State {
     }
 
     fn sessions(&self) -> Value {
+        // The list and each entry's confirm question are read in this
+        // one pass over `self.sessions`, under the caller's state lock:
+        // the id named is the question the listed session waits on at
+        // list-build time, never a later replacement.
+        let mut confirm: Vec<(String, String)> = Vec::new();
         let list: Vec<SessionInfo> = self
             .sessions
             .iter()
-            .map(|s| SessionInfo {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                cwd: Some(s.cwd.display().to_string()),
-                activity: Some(s.activity),
-                since: Some(s.since),
-                error: s.ended.clone(),
-                restored: s.restored,
-                closed: s.closed.is_some(),
-                hibernated: !s.awake(),
-                session_file: s.session_file.clone(),
+            .map(|s| {
+                if let Some(question) = s.confirm_question() {
+                    confirm.push((s.id.clone(), question));
+                }
+                SessionInfo {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    cwd: Some(s.cwd.display().to_string()),
+                    activity: Some(s.activity),
+                    since: Some(s.since),
+                    error: s.ended.clone(),
+                    restored: s.restored,
+                    closed: s.closed.is_some(),
+                    hibernated: !s.awake(),
+                    session_file: s.session_file.clone(),
+                }
             })
             .collect();
-        wire::sessions(&list)
+        wire::sessions_with_confirm_questions(&list, |id| {
+            confirm
+                .iter()
+                .find(|(session, _)| session == id)
+                .map(|(_, question)| question.clone())
+        })
     }
 
     /// Bring session `id`'s listed activity up to date; whether it changed,
@@ -4851,6 +4875,70 @@ mod tests {
         session.work.defer_probe();
         assert!(session.work.skip_probe());
         assert!(!session.work.skip_probe());
+    }
+
+    #[test]
+    fn a_listed_waiting_session_carries_its_confirm_question_and_no_other_does() {
+        // The list a host sends must name, on the waiting session's own
+        // entry, the confirm question it waits on — read from the same
+        // state the list was built from — so a reader can bind an action
+        // to that question. A session waiting on any other kind of
+        // question, or on none, carries no such field (fail closed).
+        fn listed(id: &str, questions: Vec<UiRequest>) -> Session {
+            Session {
+                id: id.into(),
+                title: id.into(),
+                cwd: PathBuf::new(),
+                process: None,
+                generation: 0,
+                wake: Arc::default(),
+                launch: None,
+                bot_id: None,
+                questions,
+                running: false,
+                background: Default::default(),
+                ended: None,
+                closing: false,
+                closed: None,
+                activity: Activity::Waiting,
+                since: 0,
+                awake_since: Instant::now(),
+                last_activity: None,
+                work: Work::default(),
+                session_file: None,
+                restored: false,
+                named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
+            }
+        }
+        let confirm = UiRequest {
+            id: "q1".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Confirm {
+                title: String::new(),
+                message: String::new(),
+            },
+        };
+        let input = UiRequest {
+            id: "q2".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Input {
+                title: String::new(),
+                placeholder: None,
+            },
+        };
+        let mut state = State::default();
+        state
+            .sessions
+            .push(listed("waiting-confirm", vec![confirm]));
+        state.sessions.push(listed("waiting-input", vec![input]));
+        state.sessions.push(listed("waiting-none", vec![]));
+        let sent = state.sessions();
+        assert_eq!(sent["sessions"][0]["state"], json!("waiting"));
+        assert_eq!(sent["sessions"][0]["confirmQuestion"], json!("q1"));
+        assert_eq!(sent["sessions"][1].get("confirmQuestion"), None);
+        assert_eq!(sent["sessions"][2].get("confirmQuestion"), None);
     }
 
     /// A client admitted to `server` as `via`: its connection, the `hello`

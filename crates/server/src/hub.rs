@@ -124,6 +124,11 @@ struct Seen {
     os: Option<String>,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
+    /// The yes/no question each listed session waited on when it listed
+    /// them, by session id: read from the same list, so a snapshot that
+    /// says `waiting` also says which question, and no later read can
+    /// substitute a replacement the snapshot never saw.
+    confirm_questions: HashMap<String, String>,
 }
 
 impl Seen {
@@ -133,6 +138,7 @@ impl Seen {
             last_seen: None,
             os: None,
             sessions: Vec::new(),
+            confirm_questions: HashMap::new(),
         }
     }
 
@@ -144,8 +150,12 @@ impl Seen {
         }
     }
 
-    fn listed(&mut self, sessions: Vec<SessionInfo>) {
+    fn listed(&mut self, sessions: Vec<SessionInfo>, confirm_questions: Vec<(String, String)>) {
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
+        self.confirm_questions = confirm_questions
+            .into_iter()
+            .filter(|(id, _)| self.sessions.iter().any(|s| &s.id == id))
+            .collect();
     }
 
     /// Its connection is gone, or reaching it failed: what it said last
@@ -180,6 +190,9 @@ impl Seen {
                 });
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
+                }
+                if let Some(question) = self.confirm_questions.get(&session.id) {
+                    entry["confirmQuestion"] = json!(question);
                 }
                 entry
             })
@@ -1129,10 +1142,10 @@ fn notify(hub: &Weak<Hub>) {
 /// Take `message` from `link`'s server: its sessions, or an answer.
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "sessions" {
-        link.seen
-            .lock()
-            .unwrap()
-            .listed(wire::parse_sessions(message));
+        link.seen.lock().unwrap().listed(
+            wire::parse_sessions(message),
+            wire::parse_confirm_questions(message),
+        );
         notify(hub);
         return;
     }
@@ -1337,14 +1350,17 @@ mod tests {
         );
 
         seen.connected(1_000, Some("linux".into()));
-        seen.listed(vec![
-            session("a", Activity::Working),
-            session("b", Activity::Waiting),
-            SessionInfo {
-                closed: true,
-                ..session("c", Activity::Idle)
-            },
-        ]);
+        seen.listed(
+            vec![
+                session("a", Activity::Working),
+                session("b", Activity::Waiting),
+                SessionInfo {
+                    closed: true,
+                    ..session("c", Activity::Idle)
+                },
+            ],
+            vec![],
+        );
         let entry = seen.to_json("ssh://me@box", "box", false);
         assert_eq!(entry["status"], "connected");
         assert_eq!(entry["os"], "linux");
@@ -1385,13 +1401,17 @@ mod tests {
     fn the_phone_feed_only_marks_hibernated_sessions() {
         let mut seen = Seen::new();
         seen.connected(1_000, None);
-        seen.listed(wire::parse_sessions(&json!({
+        let listed = json!({
             "type": "sessions",
             "sessions": [
                 {"id": "asleep", "title": "Asleep", "state": "idle", "hibernated": true},
                 {"id": "awake", "title": "Awake", "state": "idle"},
             ],
-        })));
+        });
+        seen.listed(
+            wire::parse_sessions(&listed),
+            wire::parse_confirm_questions(&listed),
+        );
 
         let entry = seen.to_json(THIS, "studio", true);
         let sessions = entry["sessions"].as_array().unwrap();
@@ -1402,6 +1422,27 @@ mod tests {
         assert_eq!(sessions[1]["id"], "awake");
         assert_eq!(sessions[1]["state"], "idle");
         assert_eq!(sessions[1].get("hibernated"), None);
+    }
+
+    #[test]
+    fn a_listed_confirm_question_is_carried_on_the_machine_snapshot() {
+        // The identity the host lists with the waiting session must
+        // survive onto the snapshot push reads, so a notification can
+        // carry the question seen at the transition, that one alone.
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        let listed = json!({
+            "type": "sessions",
+            "sessions": [
+                {"id": "s1", "title": "S", "state": "waiting", "confirmQuestion": "q1"},
+            ],
+        });
+        seen.listed(
+            wire::parse_sessions(&listed),
+            wire::parse_confirm_questions(&listed),
+        );
+        let entry = seen.to_json(THIS, "studio", true);
+        assert_eq!(entry["sessions"][0]["confirmQuestion"], json!("q1"));
     }
 
     #[test]

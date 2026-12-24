@@ -287,9 +287,13 @@ pub enum Change {
     Finished,
 }
 
-/// The sessions' states in a `machines` list: (machine, session) → (state,
-/// title, machine name).
-pub type States = std::collections::HashMap<(String, String), (String, String, String)>;
+/// The sessions' states in a `machines` list: (machine, session) →
+/// (state, title, machine name, confirm question). The question is the
+/// one the snapshot itself listed the session waiting on, never a later
+/// read: a notification built from this snapshot answers that question
+/// alone, and carries no Approve/Deny when the snapshot names none.
+pub type States =
+    std::collections::HashMap<(String, String), (String, String, String, Option<String>)>;
 
 pub fn states(machines: &Value) -> States {
     let mut out = States::new();
@@ -320,7 +324,12 @@ pub fn states(machines: &Value) -> States {
                     id.to_string(),
                     session["id"].as_str().unwrap_or_default().to_string(),
                 ),
-                (state.to_string(), title, name.to_string()),
+                (
+                    state.to_string(),
+                    title,
+                    name.to_string(),
+                    session["confirmQuestion"].as_str().map(str::to_string),
+                ),
             );
         }
     }
@@ -329,10 +338,14 @@ pub fn states(machines: &Value) -> States {
 
 /// What changed between `before` and `after` that is worth a notification:
 /// a session now waiting for its owner, stopped with an error, or done
-/// working. A session first seen says nothing.
-pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change)> {
+/// working. A session first seen says nothing. A `NeedsYou` carries the
+/// confirm question `after` listed the session waiting on — the identity
+/// observed at the transition itself, bound here so no later snapshot
+/// can substitute a replacement question; `None` there means the
+/// notification carries no Approve/Deny.
+pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change, Option<String>)> {
     let mut out = Vec::new();
-    for (key, (state, ..)) in after {
+    for (key, (state, _, _, question)) in after {
         let Some((was, ..)) = before.get(key) else {
             continue;
         };
@@ -342,7 +355,10 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
             ("working", "idle") => Change::Finished,
             _ => continue,
         };
-        out.push((key.clone(), change));
+        let bound = (change == Change::NeedsYou)
+            .then(|| question.clone())
+            .flatten();
+        out.push((key.clone(), change, bound));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
@@ -495,12 +511,11 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                 .ntfy
                 .as_ref()
                 .and_then(|_| crate::notify::tailnet_name());
-            for (key, change) in found {
-                let (_, title, machine_name) = &after[&key];
-                // Approve and Deny on the notification for a yes/no question.
-                let question = (change == Change::NeedsYou)
-                    .then(|| hub.confirm_question(&key.0, &key.1))
-                    .flatten();
+            for (key, change, question) in found {
+                let (_, title, machine_name, _) = &after[&key];
+                // Approve and Deny answer the question the `after`
+                // snapshot listed, bound by `changes`; a replacement
+                // asked since is never put on this notification.
                 let message = message(&key, (title, machine_name), &change, question.as_deref());
                 let urgent = change == Change::NeedsYou;
                 crate::notify::fan_out(&targets, |channel| match channel {
@@ -550,15 +565,16 @@ mod tests {
         let at = |state| states(&machines(state));
         assert_eq!(
             changes(&at("working"), &at("waiting")),
-            vec![(key.clone(), Change::NeedsYou)]
+            vec![(key.clone(), Change::NeedsYou, None)],
+            "a snapshot naming no question binds none: no Approve/Deny"
         );
         assert_eq!(
             changes(&at("waiting"), &at("error")),
-            vec![(key.clone(), Change::Failed)]
+            vec![(key.clone(), Change::Failed, None)]
         );
         assert_eq!(
             changes(&at("working"), &at("idle")),
-            vec![(key.clone(), Change::Finished)]
+            vec![(key.clone(), Change::Finished, None)]
         );
         assert_eq!(changes(&at("waiting"), &at("working")), vec![]);
         assert_eq!(changes(&at("idle"), &at("idle")), vec![]);
@@ -569,7 +585,7 @@ mod tests {
         );
         // Its title is its folder's name when it has none; title and state only.
         let after = at("waiting");
-        let (_, title, name) = &after[&key];
+        let (_, title, name, _) = &after[&key];
         let message = message(&key, (title, name), &Change::NeedsYou, Some("q1"));
         assert_eq!(message["title"], "gentle-pi");
         assert_eq!(message["body"], "Needs you · mac");
@@ -581,6 +597,37 @@ mod tests {
         let mut gone = machines("waiting");
         gone[0]["status"] = json!("unreachable");
         assert_eq!(changes(&at("working"), &states(&gone)), vec![]);
+    }
+
+    #[test]
+    fn a_waiting_transition_binds_the_question_its_snapshot_observed() {
+        // The snapshot that says `waiting` also names the question it
+        // waits on; the notification answers that one alone, even if a
+        // replacement is asked before anything re-reads the session.
+        let key = ("mac".to_string(), "s1".to_string());
+        let waiting_on = |question: &str| {
+            let mut value = machines("waiting");
+            value[0]["sessions"][0]["confirmQuestion"] = json!(question);
+            states(&value)
+        };
+        let found = changes(&states(&machines("working")), &waiting_on("q1"));
+        assert_eq!(
+            found,
+            vec![(key.clone(), Change::NeedsYou, Some("q1".to_string()))]
+        );
+        let (_, _, bound) = &found[0];
+        let after = waiting_on("q1");
+        let (_, title, name, _) = &after[&key];
+        let message = message(&key, (title, name), &Change::NeedsYou, bound.as_deref());
+        assert_eq!(
+            (&message["confirm"], &message["question"]),
+            (&json!(true), &json!("q1")),
+            "the earlier transition's question, not a replacement's"
+        );
+        // A snapshot waiting with no confirm question fails closed: the
+        // notification carries no Approve/Deny at all.
+        let found = changes(&states(&machines("working")), &states(&machines("waiting")));
+        assert_eq!(found, vec![(key.clone(), Change::NeedsYou, None)]);
     }
 
     #[test]
