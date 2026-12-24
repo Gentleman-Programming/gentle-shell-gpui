@@ -778,10 +778,10 @@ impl ExplorerView {
     fn render_crumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // In the distro: its name, then the Linux path's folders.
         // On another machine: its own path format, whatever this computer's.
-        // On Windows' folders it starts with This PC (no path: the drives).
+        // On Windows' folders This PC leads, outside the path (on This PC,
+        // it is the path).
         let dir = self.dir.to_string_lossy();
-        let this_pc = crate::shared::language::text(cx, "explorer.this_pc");
-        let mut crumbs: Vec<(String, Option<PathBuf>)> = if self.this_pc {
+        let mut crumbs: Vec<(String, PathBuf)> = if self.this_pc {
             Vec::new()
         } else {
             match &self.remote {
@@ -791,17 +791,11 @@ impl ExplorerView {
                 }
             }
             .into_iter()
-            .map(|crumb| (crumb.label, Some(PathBuf::from(crumb.path))))
+            .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
             .collect()
         };
-        if self.offers_this_pc() {
-            crumbs.insert(0, (this_pc.clone(), None));
-        }
-        let full = SharedString::from(if self.this_pc {
-            this_pc
-        } else {
-            self.display_path(&self.dir).display().to_string()
-        });
+        let this_pc = self.offers_this_pc().then(|| self.render_this_pc(cx));
+        let full = SharedString::from(self.display_path(&self.dir).display().to_string());
         let current = crumbs.pop().map(|(label, path)| {
             self.render_crumb(crumbs.len(), label, path, Some(full), cx)
                 // Never yields to the earlier segments, only to the row.
@@ -816,6 +810,7 @@ impl ExplorerView {
             .overflow_hidden()
             .gap_0p5()
             .text_size(rems(13. / 16.))
+            .children(this_pc.map(|crumb| crumb.h(height)))
             .child(
                 // One row pinned to its end: when the path is longer than
                 // the room, the first segments run off the left edge and
@@ -836,14 +831,48 @@ impl ExplorerView {
             .children(current.map(|crumb| crumb.h(height)))
     }
 
+    /// This PC, ahead of the path and never clipped with it: a click lists
+    /// the drives. A chevron follows it while a folder shows.
+    fn render_this_pc(&self, cx: &mut Context<Self>) -> Div {
+        let label = crate::shared::language::text(cx, "explorer.this_pc");
+        let current = self.this_pc;
+        h_flex()
+            .flex_none()
+            .gap_0p5()
+            .child(
+                div()
+                    .id("explorer-this-pc")
+                    .debug_selector(|| "explorer-this-pc".into())
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(if current { ui::fg() } else { ui::muted() })
+                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                    .on_click(cx.listener(|this, _, window, cx| this.go_this_pc(window, cx)))
+                    .child(label)
+                    .test_support(),
+            )
+            .when(!current, |d| {
+                d.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .flex_none()
+                        .text_color(ui::muted()),
+                )
+            })
+    }
+
     /// Segment `i` of the path: a chevron after the first, then its label,
-    /// with the full path in a tooltip when given. A click goes to `path`,
-    /// or to This PC without one.
+    /// with the full path in a tooltip when given.
     fn render_crumb(
         &self,
         i: usize,
         label: String,
-        path: Option<PathBuf>,
+        path: PathBuf,
         full: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -872,9 +901,8 @@ impl ExplorerView {
                     .cursor_pointer()
                     .text_color(if current { ui::fg() } else { ui::muted() })
                     .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .on_click(cx.listener(move |this, _, window, cx| match &path {
-                        Some(path) => this.load(path.clone(), None, window, cx),
-                        None => this.go_this_pc(window, cx),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.load(path.clone(), None, window, cx)
                     }))
                     .when_some(full, |d, full| {
                         d.tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))

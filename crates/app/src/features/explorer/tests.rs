@@ -424,8 +424,8 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
     deep.push("the-current-folder");
     std::fs::create_dir_all(&deep).unwrap();
     // One crumb less than components on Windows: the drive prefix and the
-    // root merge into a single `C:\` crumb, after a This PC one.
-    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1 + usize::from(cfg!(windows));
+    // root merge into a single `C:\` crumb.
+    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1;
     let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
     let (view, cx) = open(cx, deep);
 
@@ -449,14 +449,18 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
             "first crumb still shown at {at}"
         );
         // ...without leaving room empty: the first crumb still showing sits
-        // at the left edge, cut or after its chevron, not further in.
+        // at the left edge (after This PC on Windows), cut or after its
+        // chevron, not further in.
+        let left = cx
+            .debug_bounds("explorer-this-pc")
+            .map_or(crumbs.left(), |this_pc| this_pc.right());
         let first_shown = CRUMB_SELECTORS[..last]
             .iter()
             .map(|selector| bounds(selector, cx))
-            .find(|b| b.right() > crumbs.left())
+            .find(|b| b.right() > left)
             .expect("a crumb before the current one shows");
         assert!(
-            first_shown.left() <= crumbs.left() + px(1.5 * rem),
+            first_shown.left() <= left + px(1.5 * rem),
             "empty room before the crumbs at {at}"
         );
     }
@@ -828,8 +832,9 @@ fn up_from_a_drive_root_lists_the_drives_under_this_pc(cx: &mut TestAppContext) 
     });
     assert!(opens(&view, cx).is_empty());
     assert!(!drawn("explorer-open-agent", cx));
-    assert!(drawn("explorer-crumb-0", cx));
-    assert!(!drawn("explorer-crumb-1", cx));
+    // The path is This PC alone.
+    assert!(drawn("explorer-this-pc", cx));
+    assert!(!drawn("explorer-crumb-0", cx));
 
     // Up from This PC goes nowhere.
     cx.simulate_keystrokes("-");
@@ -859,7 +864,7 @@ fn the_this_pc_crumb_and_the_up_button_list_the_drives(cx: &mut TestAppContext) 
     let (view, cx) = open(cx, alpha.0.clone());
     with_drives(&view, vec![root.clone(), other.0.clone()], cx);
 
-    let crumb = bounds("explorer-crumb-0", cx).center();
+    let crumb = bounds("explorer-this-pc", cx).center();
     cx.simulate_click(crumb, gpui_kit::Modifiers::none());
     cx.run_until_parked();
     assert!(this_pc(&view, cx));
@@ -871,6 +876,53 @@ fn the_this_pc_crumb_and_the_up_button_list_the_drives(cx: &mut TestAppContext) 
     assert!(!this_pc(&view, cx));
     let up = bounds("explorer-up", cx).center();
     cx.simulate_click(up, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+}
+
+/// However long the path, This PC stays in view at its start, whole, and
+/// a click on it lists the drives; the current folder still shows whole.
+#[gpui_kit::test]
+fn this_pc_stays_clickable_on_a_deep_path(cx: &mut TestAppContext) {
+    let root = temp("pc-deep");
+    let mut deep = root.0.clone();
+    for i in 0..12 {
+        deep.push(format!("a-rather-long-folder-name-{i}"));
+    }
+    deep.push("the-current-folder");
+    std::fs::create_dir_all(&deep).unwrap();
+    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1;
+    let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
+    let drive = deep.ancestors().last().unwrap().to_path_buf();
+    let (view, cx) = open(cx, deep);
+    with_drives(&view, vec![drive], cx);
+
+    for (rem, width) in [(12.8, 1920.), (16., 1920.), (24., 1920.), (24., 800.)] {
+        zoom(&view, rem, width, cx);
+        let at = format!("{rem} px rem, {width} px window");
+        let crumbs = bounds("explorer-crumbs", cx);
+        let this_pc = bounds("explorer-this-pc", cx);
+        assert!(inside(this_pc, crumbs), "This PC clipped at {at}");
+        assert!(
+            this_pc.size.width >= crumb_text_width("This PC", cx),
+            "This PC truncated at {at}"
+        );
+        // The path between gives way, under This PC.
+        assert!(
+            !inside(bounds("explorer-crumb-0", cx), crumbs),
+            "the path didn't overflow at {at}"
+        );
+        let shown = bounds(current, cx);
+        assert!(inside(shown, crumbs), "current folder clipped at {at}");
+        assert!(
+            this_pc.right() <= shown.left(),
+            "This PC over the folder at {at}"
+        );
+    }
+
+    zoom(&view, 16., 1920., cx);
+    let crumb = bounds("explorer-this-pc", cx).center();
+    cx.simulate_click(crumb, gpui_kit::Modifiers::none());
     cx.run_until_parked();
     assert!(this_pc(&view, cx));
 }
