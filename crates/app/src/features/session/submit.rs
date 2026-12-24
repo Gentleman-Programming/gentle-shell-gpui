@@ -458,6 +458,9 @@ impl SessionView {
             builtins::Builtin::Reload => self.reload(cx),
             builtins::Builtin::Web(url) => self.open_web(url, cx),
             builtins::Builtin::UiTemplate(name) => self.ui_template(&name, cx),
+            // The pane's own ×: the same close, with its confirmations and
+            // its undo window.
+            builtins::Builtin::Exit => cx.emit(SessionEvent::CloseRequested),
         }
     }
 
