@@ -473,7 +473,7 @@ impl Drop for FlightGuard<'_> {
 
 impl Auth {
     fn machine(&self) -> Result<Machine, String> {
-        self.machine_at(Instant::now(), || {
+        self.machine_at(Instant::now, || {
             let status = Tailscale::find()
                 .and_then(|tailscale| tailscale.status())
                 .map_err(|error| format!("{error:#}"))?;
@@ -485,7 +485,11 @@ impl Auth {
         })
     }
 
-    /// What was read within [`MACHINE_FOR`] of `now`, else what `read` says.
+    /// What was read within [`MACHINE_FOR`] of the clock read under
+    /// the machine lock, else what `read` says. The clock is read
+    /// after the lock is taken (and re-read after each wait), so a
+    /// stall before lock acquisition cannot make an entry that
+    /// expired during the stall look fresh.
     /// Concurrent misses share one flight: the first caller runs `read`
     /// outside the lock while later callers wait for that flight and
     /// take its result — resolved, unresolved, or failed — instead of
@@ -497,11 +501,13 @@ impl Auth {
     /// as a failure (`FlightGuard`) instead of stranding its waiters.
     fn machine_at(
         &self,
-        now: Instant,
+        clock: impl Fn() -> Instant,
         read: impl FnOnce() -> Result<Machine, String>,
     ) -> Result<Machine, String> {
         let mut state = self.machine.lock().unwrap();
+        let mut now;
         loop {
+            now = clock();
             if let Some((at, machine)) = state.cached.as_ref()
                 && now.saturating_duration_since(*at) < MACHINE_FOR
             {
@@ -1701,17 +1707,72 @@ mod tests {
                 machine(owner, true)
             }
         };
-        assert_eq!(auth.machine_at(start, read("a@x")).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, read("a@x")).unwrap().owner, "a@x");
         let later = start + MACHINE_FOR - Duration::from_secs(1);
-        assert_eq!(auth.machine_at(later, read("b@x")).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| later, read("b@x")).unwrap().owner, "a@x");
         assert_eq!(reads.get(), 1);
         let stale = start + MACHINE_FOR;
-        assert_eq!(auth.machine_at(stale, read("b@x")).unwrap().owner, "b@x");
+        assert_eq!(auth.machine_at(|| stale, read("b@x")).unwrap().owner, "b@x");
         assert_eq!(reads.get(), 2);
         // A failed read keeps nothing.
         let failed = stale + MACHINE_FOR;
-        assert!(auth.machine_at(failed, || Err("down".to_string())).is_err());
-        assert_eq!(auth.machine_at(failed, read("c@x")).unwrap().owner, "c@x");
+        assert!(
+            auth.machine_at(|| failed, || Err("down".to_string()))
+                .is_err()
+        );
+        assert_eq!(
+            auth.machine_at(|| failed, read("c@x")).unwrap().owner,
+            "c@x"
+        );
+    }
+
+    #[test]
+    fn the_cache_age_clock_is_read_after_the_machine_lock_is_taken() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        // Seed the cache at `start`.
+        assert_eq!(
+            auth.machine_at(|| start, || machine("a@x", true))
+                .unwrap()
+                .owner,
+            "a@x"
+        );
+        // Hold the machine lock: a caller must wait for it before its
+        // clock is read, so the clock cannot report an instant from
+        // before a stall. The bounded negative wait is deterministic
+        // for a correct caller — with the lock held it cannot signal.
+        let held = auth.machine.lock().unwrap();
+        let (clock_tx, clock_rx) = std::sync::mpsc::channel();
+        let expired = start + MACHINE_FOR;
+        let caller = {
+            let auth = Arc::clone(&auth);
+            std::thread::spawn(move || {
+                auth.machine_at(
+                    move || {
+                        let _ = clock_tx.send(());
+                        expired
+                    },
+                    || machine("b@x", true),
+                )
+            })
+        };
+        assert!(
+            matches!(
+                clock_rx.recv_timeout(Duration::from_millis(200)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the clock was read before the machine lock was taken"
+        );
+        drop(held);
+        // After the lock, the expired clock reading re-reads instead
+        // of serving the entry cached at `start`.
+        assert_eq!(caller.join().unwrap().unwrap().owner, "b@x");
     }
 
     #[test]
@@ -1732,15 +1793,15 @@ mod tests {
             reads.set(reads.get() + 1);
             machine("", true)
         };
-        assert_eq!(auth.machine_at(start, unresolved).unwrap().owner, "");
-        assert_eq!(auth.machine_at(start, unresolved).unwrap().owner, "");
+        assert_eq!(auth.machine_at(|| start, unresolved).unwrap().owner, "");
+        assert_eq!(auth.machine_at(|| start, unresolved).unwrap().owner, "");
         assert_eq!(reads.get(), 2);
         let resolved = || {
             reads.set(reads.get() + 1);
             machine("a@x", true)
         };
-        assert_eq!(auth.machine_at(start, resolved).unwrap().owner, "a@x");
-        assert_eq!(auth.machine_at(start, resolved).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, resolved).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, resolved).unwrap().owner, "a@x");
         assert_eq!(reads.get(), 3);
     }
 
@@ -1808,11 +1869,14 @@ mod tests {
                 let reads = Arc::clone(&reads);
                 let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    auth.machine_at(start, move || {
-                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        latch.wait_open();
-                        machine("a@x", true)
-                    })
+                    auth.machine_at(
+                        || start,
+                        move || {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            machine("a@x", true)
+                        },
+                    )
                     .unwrap()
                     .owner
                 })
@@ -1844,11 +1908,14 @@ mod tests {
                 let reads = Arc::clone(&reads);
                 let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    auth.machine_at(start, move || {
-                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        latch.wait_open();
-                        machine("", true)
-                    })
+                    auth.machine_at(
+                        || start,
+                        move || {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            machine("", true)
+                        },
+                    )
                     .unwrap()
                     .owner
                 })
@@ -1868,8 +1935,8 @@ mod tests {
             reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             machine("a@x", true)
         };
-        assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
-        assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, later).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, later).unwrap().owner, "a@x");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -1891,11 +1958,14 @@ mod tests {
                 let reads = Arc::clone(&reads);
                 let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    auth.machine_at(start, move || {
-                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        latch.wait_open();
-                        Err("down".to_string())
-                    })
+                    auth.machine_at(
+                        || start,
+                        move || {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            Err("down".to_string())
+                        },
+                    )
                 })
             })
             .collect();
@@ -1909,7 +1979,7 @@ mod tests {
             reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             machine("a@x", true)
         };
-        assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, later).unwrap().owner, "a@x");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -1938,11 +2008,14 @@ mod tests {
                 let latch = Arc::clone(&latch);
                 let entered = Arc::clone(&entered);
                 std::thread::spawn(move || {
-                    auth.machine_at(start, move || -> Result<Machine, String> {
-                        entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        latch.wait_open();
-                        Err("flight-n".to_string())
-                    })
+                    auth.machine_at(
+                        || start,
+                        move || -> Result<Machine, String> {
+                            entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            Err("flight-n".to_string())
+                        },
+                    )
                 })
             };
             // Confirm (bounded) the designated provider entered its
@@ -1963,7 +2036,7 @@ mod tests {
                 .map(|_| {
                     let auth = Arc::clone(&auth);
                     std::thread::spawn(move || {
-                        auth.machine_at(start, || machine("waiter-provider@x", true))
+                        auth.machine_at(|| start, || machine("waiter-provider@x", true))
                     })
                 })
                 .collect();
@@ -1981,7 +2054,7 @@ mod tests {
                 std::thread::yield_now();
             }
             assert_eq!(
-                auth.machine_at(start, || machine("later@x", true))
+                auth.machine_at(|| start, || machine("later@x", true))
                     .unwrap()
                     .owner,
                 "later@x"
@@ -2015,11 +2088,14 @@ mod tests {
             let latch = Arc::clone(&latch);
             let entered = Arc::clone(&entered);
             std::thread::spawn(move || {
-                auth.machine_at(start, move || -> Result<Machine, String> {
-                    entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    latch.wait_open();
-                    panic!("the provider exploded");
-                })
+                auth.machine_at(
+                    || start,
+                    move || -> Result<Machine, String> {
+                        entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        latch.wait_open();
+                        panic!("the provider exploded");
+                    },
+                )
             })
         };
         // Confirm (bounded) that the designated thread entered the
@@ -2042,7 +2118,7 @@ mod tests {
             let auth = Arc::clone(&auth);
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(auth.machine_at(start, || machine("a@x", true)));
+                let _ = tx.send(auth.machine_at(|| start, || machine("a@x", true)));
             });
         }
         drop(tx);
@@ -2060,7 +2136,7 @@ mod tests {
         assert!(leader.join().is_err());
         // The flight was cleared on unwind: a later call retries.
         let retry = || machine("a@x", true);
-        assert_eq!(auth.machine_at(start, retry).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, retry).unwrap().owner, "a@x");
     }
 
     fn request(headers: &[(&str, &str)]) -> Request {
