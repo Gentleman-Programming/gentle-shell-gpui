@@ -29,6 +29,10 @@ function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
   return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), text);
 }
+// One of the desktop's own texts, whose `{}` says where `value` goes.
+function shared(key, value = '') {
+  return ((words || botTexts)?.[key] ?? key).replace('{}', () => String(value));
+}
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -2481,6 +2485,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         } else {
           c.tools.set(r.toolCallId, push({ kind: 'tool', id: r.toolCallId, name: r.toolName, args: r.args || {}, status: 'running', output: '', images: [], details: null }));
         }
+        c.tools.get(r.toolCallId).startedAt = Date.now();
         remember(toolLatest(r.toolName, r.args));
         break;
       }
@@ -2496,6 +2501,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const tool = c.tools.get(r.toolCallId);
         if (tool) {
           tool.status = r.isError ? 'failed' : 'done';
+          // How long it took, unless it was running before this page saw it.
+          tool.ms = r.durationMs ?? (tool.startedAt ? Date.now() - tool.startedAt : 0);
           tool.output = textOf(r.result?.content);
           tool.images = imagesOf(r.result?.content);
           tool.details = r.result?.details || null;
@@ -2539,6 +2546,104 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   return { c, loadSnapshot, applyRecord, answered, prepend };
 }
 
+// Past this many characters, what the agent wrote before calling a tool is an
+// answer to read, not a note on what it does next.
+const NOTE_MAX = 300;
+
+// What a tool step did, for a run's line.
+function stepKind(called) {
+  const name = String(called || '');
+  if (name === 'read') return 'read';
+  if (['grep', 'find', 'ls'].includes(name)) return 'search';
+  if (['edit', 'write'].includes(name)) return 'edit';
+  if (['bash', 'bash_background', 'monitor', 'codemode'].includes(name)) return 'command';
+  if (name.startsWith('subagent')) return 'delegate';
+  if (name.includes('search')) return 'search';
+  return name.startsWith('web') || name.includes('fetch') || name.includes('browser') ? 'web' : 'tool';
+}
+
+// The first sentence of a note as a title: no Markdown marks around it, no
+// closing stop. While it is still being written, only once the sentence is over.
+function opening(text, streaming) {
+  const [first, ...more] = text.trimStart().split('\n', 2);
+  const line = first.replace(/^[#>\-* ]+/, '');
+  const stop = /[.!?:…](?=\s)/.exec(line);
+  if (streaming && !stop && !more.length) return '';
+  return (stop ? line.slice(0, stop.index + 1) : line).replace(/\*\*|`/g, '').trim().replace(/[.:…]+$/, '').trimEnd();
+}
+
+// The last line of a thought that is only a bold heading ("**Checking the scroll**").
+function heading(text) {
+  if (!text.includes('**')) return '';
+  return text.split('\n').reverse().map((line) => /^\*\*(.+)\*\*$/.exec(line.trim())?.[1].trim())
+    .find((inner) => inner && !inner.includes('**')) ?? '';
+}
+
+// The runs of steps among `items`: the tools an agent calls and the short notes
+// it writes between them, which one line stands for. The rules are the desktop
+// app's (crates/core/src/transcript/steps.rs), but for a message being written,
+// which the desktop shows once it is over and the phone as it comes: past
+// NOTE_MAX it is out of the run at once. Each covers the items from `start`
+// up to `end`. The `live` one, the last while the turn is `running`, has the
+// `title` of what goes on: the agent's own words ({said}), else the latest {step},
+// else null. A finished one has the `counts` of its steps by kind, in first-seen order.
+export function stepRuns(items, thinking, running) {
+  // A failed step, one with pictures and a live card stay in view.
+  const step = (item) => item.kind === 'tool' && item.status !== 'failed' && !item.images?.length && item.name !== 'gentle_ui';
+  // A character takes one place or two.
+  const long = (text) => text.length > 2 * NOTE_MAX || [...text].length > NOTE_MAX;
+  const note = (item) => item.kind === 'assistant' && !item.error && (item.streaming || item.blocks.some((b) => b.type === 'toolCall'))
+    && !long(item.blocks.map((b) => (b.type === 'text' ? b.text.trim() : '')).join(''));
+  const visible = (item) => item.kind !== 'assistant' || item.streaming || Boolean(item.error)
+    || item.blocks.some((b) => (b.type === 'text' || (b.type === 'thinking' && thinking)) && b.text.trim());
+  const titleOf = (members) => {
+    const back = [...members].reverse();
+    const latest = (type, read) => {
+      for (const item of back) {
+        for (const b of item.kind === 'assistant' ? [...item.blocks].reverse() : []) {
+          const said = b.type === type && read(b.text, item.streaming);
+          if (said) return { said };
+        }
+      }
+      return null;
+    };
+    const last = back.find(step);
+    return latest('text', opening) ?? (thinking ? latest('thinking', heading) : null) ?? (last ? { step: last } : null);
+  };
+  const runs = [];
+  for (let start = 0, end; start < items.length; start = end + 1) {
+    end = start;
+    while (end < items.length && (step(items[end]) || note(items[end]) || !visible(items[end]))) end++;
+    const members = items.slice(start, end);
+    const steps = members.filter(step);
+    const shown = members.filter(visible).length;
+    if (running && end === items.length) {
+      if (shown) runs.push({ start, end, live: true, title: titleOf(members) });
+    } else if (steps.length && shown > 1) {
+      const counts = new Map();
+      for (const { name } of steps) counts.set(stepKind(name), (counts.get(stepKind(name)) ?? 0) + 1);
+      runs.push({ start, end, live: false, counts: [...counts] });
+    }
+  }
+  return runs;
+}
+
+// What a step at work is doing, as a title: a command's own description, else
+// its kind and what it works on ("Reading view.rs"). '' when there is nothing to name.
+function stepNow({ name, args }) {
+  const a = args || {};
+  const kind = stepKind(name);
+  if (kind === 'command' && typeof a.description === 'string' && a.description.trim()) return firstLine(a.description, 80);
+  let subject = toolSubject(name, a);
+  if (kind === 'read' || kind === 'edit') subject = basename(subject);
+  else if (kind === 'tool') subject = toolTitle(name);
+  else if (name === 'browser') {
+    const detail = [a.url, a.target, a.js, a.text].find((v) => typeof v === 'string' && v);
+    subject = firstLine([[a.op, a.tab].filter(Boolean).join(' '), detail].filter(Boolean).join(' · '));
+  }
+  return subject || kind === 'delegate' ? shared(`session.steps.now.${kind}`, subject) : '';
+}
+
 export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
   const mount = screen;
   let left = false;
@@ -2558,8 +2663,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     asked: null, // the questions as last drawn
     stick: true, // the transcript follows its end until the reader scrolls up
   });
-  const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
-  const collapsedTools = new Set(); // the runs of calls the reader folded, by their first
+  const expanded = new Set(); // the tool calls, thoughts and runs of steps the reader opened, by id
   // The composer bar: what the agent runs with, and what the session's
   // Gentle Shell extension reports (null: not asked yet; `desktop` false:
   // the session has no extension that answers).
@@ -2915,43 +3019,107 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     if (!left && !frame) frame = requestAnimationFrame(flush);
   }
 
-  // Consecutive tool calls are one tight group: their position says where its
-  // card starts and ends, and a line above counts them.
-  function groupTools() {
-    for (const el of [...tx.children]) if (el.className === 'steps') el.remove();
-    const has = (el, name) => String(el.className).split(' ').includes(name);
-    const rows = [...tx.children].filter((el) => !el.hidden);
-    for (let i = 0; i < rows.length; i++) {
-      if (!has(rows[i], 'tool')) continue;
-      let end = i;
-      while (end + 1 < rows.length && has(rows[end + 1], 'tool')) end++;
-      const run = rows.slice(i, end + 1);
-      run.forEach((el, n) => el.setAttribute('data-pos', run.length === 1 ? 'only' : n === 0 ? 'first' : n === run.length - 1 ? 'last' : 'mid'));
-      if (run.length > 1) {
-        const running = run.filter((el) => has(el, 'running')).length;
-        const done = run.filter((el) => has(el, 'done')).length;
-        // A page can put earlier calls ahead of the one it was folded by.
-        const ids = (collapsedTools.size ? run : [run[0]]).map((el) => el.querySelector('.tool-detail')?.id || '');
-        const shut = ids.some((id) => collapsedTools.has(id));
-        for (const el of run) el.classList.toggle('collapsed', shut);
-        run[0].before(h('button', {
-          class: 'steps', type: 'button', 'aria-expanded': String(!shut),
-          onclick: () => {
-            if (shut) for (const id of ids) collapsedTools.delete(id);
-            else collapsedTools.add(ids[0]);
-            groupTools();
-            if (shut) reveal(run[0], run.at(-1));
-          },
-        }, h('span', { class: 'lbl' }, ui('steps', { n: run.length }), ' ',
-        h('span', { class: 'm' }, `· ${ui('steps_done', { n: done })}${running ? ` · ${ui('steps_running', { n: running })}` : ''}`)),
-        icon('chev', 'tw m')));
+  let lines = new Map(); // the line of each run of steps, by its first item's name
+
+  function runLine() {
+    const line = { label: h('span', { class: 'lbl' }), took: h('span', { class: 'took', 'aria-hidden': 'true' }) };
+    line.el = h('button', { class: 'steps', type: 'button', onclick: () => {
+      const open = !line.names.some((name) => expanded.has(name));
+      for (const name of line.names) {
+        if (open) expanded.add(name);
+        else expanded.delete(name);
       }
-      i = end;
+      drawRuns();
+      const rows = line.rows.filter((el) => !el.hidden);
+      if (open && rows.length) reveal(rows[0], rows.at(-1));
+      // Rows came or went between the reader and the end, with no scroll to say so.
+      if (!scrolls()) return;
+      measure();
+      c.stick = gap < 80;
+    } }, h('span', { class: 'flower', 'aria-hidden': 'true' }, '✿'), line.label, line.took, icon('chev', 'tw'));
+    return line;
+  }
+
+  // Each run of steps is one line, over its rows, which show once the reader
+  // opens it. From one record to the next the lines stay, and only what changed
+  // in them is written. Consecutive tool calls in sight are one tight group:
+  // their position says where its card starts and ends. `held` had the focus
+  // before the rows around it were taken out.
+  function drawRuns(held = document.activeElement) {
+    // Every step of a run knows its line: the run can lose its first, or split.
+    const known = new Map([...lines.values()].flatMap((line) => line.names.map((name) => [name, line])));
+    lines = new Map();
+    const taken = new Set();
+    const folded = new Set();
+    const heads = new Set();
+    for (const run of stepRuns(c.items, thoughtsShown(), c.working)) {
+      const members = c.items.slice(run.start, run.end);
+      if (!members[0].el) continue; // not drawn yet
+      const names = members.map((item) => `run-${item.id}`);
+      // An earlier page can put steps ahead of those it was known by. Of two
+      // runs that were one, the first keeps the line.
+      const line = names.map((name) => known.get(name)).find((each) => each && !taken.has(each)) ?? runLine();
+      taken.add(line);
+      lines.set(names[0], line);
+      heads.add(members[0]);
+      line.names = names;
+      line.rows = members.map((item) => item.el).filter(Boolean);
+      const open = names.some((name) => expanded.has(name));
+      // Those that joined an open run are open too, should it split.
+      if (open) for (const name of names) expanded.add(name);
+      else for (const item of members) folded.add(item);
+      drawLine(line, run, members, open);
+      if (members[0].el.previousElementSibling !== line.el) tx.insertBefore(line.el, members[0].el);
     }
+    for (const line of new Set(known.values())) {
+      if (taken.has(line)) continue;
+      // Its steps joined another run: that one's line takes the focus.
+      const heir = line.el === held && [...taken].find((each) => line.names.some((name) => each.names.includes(name)));
+      line.el.remove();
+      if (heir) heir.el.focus({ preventScroll: true });
+    }
+    let card = [];
+    const deal = () => {
+      card.forEach((el, n) => {
+        const pos = card.length === 1 ? 'only' : n === 0 ? 'first' : n === card.length - 1 ? 'last' : 'mid';
+        if (el.getAttribute('data-pos') !== pos) el.setAttribute('data-pos', pos);
+      });
+      card = [];
+    };
+    for (const item of c.items) {
+      if (heads.has(item)) deal();
+      if (!item.el) continue;
+      item.el.classList.toggle('collapsed', folded.has(item));
+      if (item.el.hidden || folded.has(item)) continue;
+      if (item.el.classList.contains('tool')) card.push(item.el);
+      else deal();
+    }
+    deal();
+  }
+
+  function drawLine(line, run, members, open) {
+    const text = run.live
+      ? run.title?.said || (run.title && stepNow(run.title.step)) || shared('session.view.working')
+      : run.counts.map(([kind, n]) => shared(`session.steps.${kind}.${n === 1 ? 'one' : 'other'}`, n)).join(' · ');
+    if (line.text !== text) {
+      // A new element, so that a title that takes over another comes in.
+      const label = h('span', { class: run.live && line.text ? 'lbl next' : 'lbl' }, text);
+      line.label.replaceWith(label);
+      line.label = label;
+      line.text = text;
+    }
+    line.el.classList.toggle('live', run.live);
+    if (line.el.getAttribute('aria-expanded') !== String(open)) line.el.setAttribute('aria-expanded', String(open));
+    line.live = run.live;
+    if (run.live) return; // `tick` writes the turn's time
+    const ms = members.reduce((sum, item) => sum + (item.ms >= 50 ? item.ms : 0), 0);
+    const took = !ms ? '' : ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : elapsed(ms);
+    if (line.took.textContent !== took) line.took.textContent = took;
   }
 
   function flush() {
     frame = 0;
+    const held = document.activeElement;
     if (c.reset) {
       c.stick = true;
       const focused = focusedThought(tx);
@@ -2967,7 +3135,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
           const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
           for (const item of c.older) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
           drawEarlier();
-          groupTools();
+          drawRuns(held);
         });
       }
       tx.querySelector(':scope > .line.first')?.remove();
@@ -2986,7 +3154,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     c.dirty.clear();
     c.older = [];
     if (c.replaced === 'loaded') c.replaced = null;
-    groupTools();
+    drawRuns(held);
+    // A line put back, or in another place, keeps the keyboard's focus.
+    if (held !== document.activeElement && [...lines.values()].some((line) => line.el === held)) held.focus({ preventScroll: true });
     drawChrome();
     nearTop();
   }
@@ -3114,6 +3284,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
 
   function tick() {
     elapsedText.textContent = isWorking() && c.startedAt ? elapsed(Date.now() - c.startedAt) : '';
+    for (const line of lines.values()) if (line.live) line.took.textContent = elapsedText.textContent;
   }
 
   function askCard(q) {

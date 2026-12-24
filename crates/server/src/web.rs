@@ -254,6 +254,7 @@ fn localized_index(template: &[u8]) -> &[u8] {
                     key.starts_with("phone.bots.")
                         || key.starts_with("phone.ui.")
                         || key.starts_with("bots.status.")
+                        || key.starts_with("session.steps.")
                         || matches!(
                             key.as_str(),
                             "bots.title"
@@ -262,6 +263,7 @@ fn localized_index(template: &[u8]) -> &[u8] {
                                 | "bots.loading"
                                 | "bots.list_failed"
                                 | "bots.empty"
+                                | "session.view.working"
                         )
                 });
                 (language, catalog)
@@ -1480,6 +1482,22 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_carries_the_words_of_the_steps_in_every_language() {
+        let page = std::str::from_utf8(localized_index(b"<!--BOT_TEXT-->")).unwrap();
+        let texts: Value = serde_json::from_str(page).unwrap();
+        for language in ["en", "es"] {
+            let texts = texts[language].as_object().unwrap();
+            let shared: Vec<&String> = (texts.keys())
+                .filter(|key| key.starts_with("session."))
+                .collect();
+            // Seven kinds of step: one, several, and at work.
+            assert_eq!(shared.len(), 7 * 3 + 1, "{shared:?}");
+            assert!(texts.contains_key("session.steps.now.read"));
+            assert!(texts.contains_key("session.view.working"));
+        }
+    }
 
     fn machine(owner: &str) -> Result<Machine, String> {
         Ok(Machine {
