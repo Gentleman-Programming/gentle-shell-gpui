@@ -693,10 +693,10 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle) -> gpui_kit::component::scroll
 }
 
 /// A scroll area under the window's scrollbar, for an area that keeps no
-/// scroll handle of its own: in place of `overflow_y_scroll()` /
-/// `overflow_scroll()`. An area that keeps one (a picker that scrolls to its
-/// cursor) tracks it and gets `.vertical_scrollbar(&handle)` on a
-/// `relative()` parent instead, as Engram does.
+/// scroll handle of its own: in place of `overflow_y_scroll()`. An area that
+/// keeps one (a picker that scrolls to its cursor) tracks it and gets
+/// `.vertical_scrollbar(&handle)` on a `relative()` parent instead, as
+/// Engram does.
 ///
 /// The bar follows the theme's [`ScrollbarMode`](gpui_kit::component::scroll::ScrollbarMode)
 /// like every other one. The edge bounce stays off: it would hold the wheel
@@ -710,11 +710,6 @@ pub trait ScrollArea: gpui_kit::component::scroll::ScrollableElement + Sized {
     #[track_caller]
     fn scroll_y(self) -> gpui_kit::component::scroll::Scrollable<Self> {
         self.overflow_y_scrollbar().scroll_bounce(false)
-    }
-
-    #[track_caller]
-    fn scroll_xy(self) -> gpui_kit::component::scroll::Scrollable<Self> {
-        self.overflow_scrollbar().scroll_bounce(false)
     }
 }
 
