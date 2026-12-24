@@ -560,15 +560,9 @@ impl SessionsView {
         } else {
             session.cwd.clone()
         };
-        let backend = crate::features::backend::for_tab(&cwd);
-        if let Some(owner) = owner.filter(|owner| !owner.keeps_conversation_on(&backend)) {
-            let owner_name = owner.label_text(&|key| language::text(cx, key));
-            let backend_name = backend.label_text(&|key| language::text(cx, key));
-            self.error = Some(
-                language::text(cx, "sessions.error.other_backend")
-                    .replace("{owner}", &owner_name)
-                    .replace("{backend}", &backend_name),
-            );
+        if let Some(reason) = owner.and_then(|owner| super::other_backend_refusal(owner, &cwd, cx))
+        {
+            self.error = Some(reason);
             cx.notify();
             return;
         }

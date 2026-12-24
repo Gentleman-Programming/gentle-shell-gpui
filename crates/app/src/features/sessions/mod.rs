@@ -57,20 +57,27 @@ pub fn file_title(path: &Path) -> Option<String> {
 }
 
 /// The saved sessions of `cwd`'s project, newest first, with their files
-/// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
+/// resolved so a tab's spelling of one still matches, the backend `cwd`'s
 /// agents run on (whose own spelling of an open tab's file
-/// [`newest_unopened`] maps back), listed with `app_home` (the home the app
-/// reads and its owner, one `backend::app_agent_home` snapshot) when it is
-/// the backend's own. Blocking: call off the UI thread.
+/// [`newest_unopened`] maps back), and the owner of the store that listed
+/// them (`SessionStore::home`, the backend that keeps its sessions;
+/// `cwd`'s backend only when its own home was found), listed with `app_home`
+/// (the home the app reads and its owner, one `backend::app_agent_home`
+/// snapshot) when it is the backend's own. Blocking: call off the UI thread.
 pub(crate) fn project_sessions(
     app_home: &(PathBuf, gentle_core::backend::Backend),
     cwd: &Path,
-) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
+) -> (
+    Vec<SessionSummary>,
+    gentle_core::backend::Backend,
+    gentle_core::backend::Backend,
+) {
     // Resolved once: the listing, the store and the open-path mapping use
     // the same one.
     let backend = crate::features::backend::for_tab(cwd);
     let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
     let store = discovery::SessionStore::for_backend(app_home, &backend);
+    let owner = store.home().1;
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let sessions = discovery::list_project_sessions(&store, &project, Scope::Project)
         .into_iter()
@@ -79,7 +86,28 @@ pub(crate) fn project_sessions(
             session
         })
         .collect();
-    (sessions, backend)
+    (sessions, backend, owner)
+}
+
+/// Why a conversation kept by a store owned by `owner` cannot open in `cwd`:
+/// its folder would run on another backend ([`Backend::keeps_conversation_on`]),
+/// naming both and how to open it there. `None` when it can open.
+pub(crate) fn other_backend_refusal(
+    owner: &gentle_core::backend::Backend,
+    cwd: &Path,
+    cx: &App,
+) -> Option<String> {
+    let backend = crate::features::backend::for_tab(cwd);
+    if owner.keeps_conversation_on(&backend) {
+        return None;
+    }
+    let owner_name = owner.label_text(&|key| crate::shared::language::text(cx, key));
+    let backend_name = backend.label_text(&|key| crate::shared::language::text(cx, key));
+    Some(
+        crate::shared::language::text(cx, "sessions.error.other_backend")
+            .replace("{owner}", &owner_name)
+            .replace("{backend}", &backend_name),
+    )
 }
 
 /// An open tab's session file as this computer spells it: a tab on

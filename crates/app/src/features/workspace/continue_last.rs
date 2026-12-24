@@ -45,7 +45,7 @@ impl Workspace {
             .map(|tab| tab.host_file(cx))
             .collect();
         cx.spawn_in(window, async move |this, cx| {
-            let (sessions, resolved, backend) = cx
+            let (sessions, resolved, backend, owner) = cx
                 .background_executor()
                 .spawn(async move {
                     // All of it may read files or ask the folder's backend
@@ -53,9 +53,9 @@ impl Workspace {
                     // thread. The app's home is the saved backend's first,
                     // read with its owner as one snapshot.
                     let app = crate::features::backend::app_agent_home();
-                    let (sessions, backend) = project_sessions(&app, &root);
+                    let (sessions, backend, owner) = project_sessions(&app, &root);
                     let resolved = resolved_open_paths(&open_snapshot, &backend);
-                    (sessions, resolved, backend)
+                    (sessions, resolved, backend, owner)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -77,7 +77,9 @@ impl Workspace {
                     .map(|tab| tab.host_file(cx))
                     .collect();
                 match newest_unopened(&sessions, &open, &resolved, &backend) {
-                    Some(session) => this.open_continued_session(index, session, window, cx),
+                    Some(session) => {
+                        this.open_continued_session(index, session, &owner, window, cx)
+                    }
                     None => this.notice_no_session(window, cx),
                 }
             });
@@ -111,14 +113,29 @@ impl Workspace {
             })
     }
 
-    /// Open `session` as a new agent tab of workspace `index`.
+    /// Open `session` as a new agent tab of workspace `index`, or say why it
+    /// cannot when its folder would open on another backend than the store
+    /// `owner` that keeps it.
     fn open_continued_session(
         &mut self,
         index: usize,
         session: gentle_core::sessions::SessionSummary,
+        owner: &gentle_core::backend::Backend,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(root) = self.spaces.get(index).map(|space| space.root.clone()) else {
+            return;
+        };
+        let cwd = if session.cwd.as_os_str().is_empty() {
+            root
+        } else {
+            session.cwd.clone()
+        };
+        if let Some(reason) = crate::features::sessions::other_backend_refusal(owner, &cwd, cx) {
+            window.push_notification(Notification::info(reason), cx);
+            return;
+        }
         if index != self.current {
             self.switch_workspace(index, window, cx);
         }
@@ -126,14 +143,179 @@ impl Workspace {
             return;
         };
         space.sidebar_expanded = true;
-        let root = space.root.clone();
-        let cwd = if session.cwd.as_os_str().is_empty() {
-            root
-        } else {
-            session.cwd
-        };
         self.open_tab(PaneKind::Agent, cwd, None, Some(session.path), window, cx);
         self.schedule_save(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::super::view::tests::workspace_window;
+    use super::super::{PaneKind, Workspace};
+    use crate::features::session::InertTestBackend;
+    use crate::features::sessions::other_backend_refusal as other_backend_reason;
+    use gentle_core::backend::Backend;
+    use gentle_core::sessions::SessionSummary;
+
+    fn summary(path: &str, cwd: &str) -> SessionSummary {
+        SessionSummary {
+            path: PathBuf::from(path),
+            id: "abc".into(),
+            cwd: PathBuf::from(cwd),
+            name: None,
+            first_message: Some("Fix".into()),
+            modified_ms: 0,
+            message_count: 1,
+            truncated: false,
+            model: None,
+        }
+    }
+
+    fn workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+        (workspace, cx)
+    }
+
+    /// S33: a session kept by a WSL distro's store whose folder would open
+    /// on another backend is refused as a notification: no agent tab opens,
+    /// the current workspace and its tabs stay, no workspace switches and no
+    /// sidebar expands.
+    #[gpui::test]
+    fn a_continued_session_owned_by_another_distro_is_refused(cx: &mut TestAppContext) {
+        let (workspace, mut wcx) = workspace(cx);
+        let owner = Backend::Wsl {
+            distro: "NoSuchGsDistroUbuntu".into(),
+        };
+        let session = summary(
+            r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\sessions\a.jsonl",
+            r"C:\work-app",
+        );
+        wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = false;
+                ws.spaces[1].sidebar_expanded = false;
+                let root = ws.spaces[0].root.clone();
+                ws.open_tab(PaneKind::Agent, root, None, None, window, cx);
+            });
+        });
+        wcx.run_until_parked();
+        let before = wcx.update(|window, cx| {
+            let notices = window.notifications(cx).len();
+            let ws = workspace.read(cx);
+            (
+                notices,
+                ws.current,
+                ws.spaces[0].tabs.len(),
+                ws.spaces[1].tabs.len(),
+                ws.panes.len(),
+            )
+        });
+        let expected_reason = wcx
+            .update(|_, cx| other_backend_reason(&owner, &session.cwd, cx))
+            .expect("the Windows folder opens on another backend");
+        assert!(!expected_reason.is_empty());
+
+        wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_continued_session(1, session, &owner, window, cx);
+            });
+        });
+        wcx.run_until_parked();
+        let after = wcx.update(|window, cx| {
+            let notices = window.notifications(cx).len();
+            let ws = workspace.read(cx);
+            (
+                ws.current,
+                ws.spaces[0].tabs.len(),
+                ws.spaces[1].tabs.len(),
+                ws.panes.len(),
+                ws.spaces[0].sidebar_expanded,
+                ws.spaces[1].sidebar_expanded,
+                notices,
+            )
+        });
+        assert_eq!(
+            (after.0, after.1, after.2, after.3),
+            (before.1, before.2, before.3, before.4),
+            "no agent tab opens and the current workspace keeps its tabs"
+        );
+        assert!(!after.4, "the current workspace's sidebar stays as it was");
+        assert!(!after.5, "the target workspace's sidebar stays collapsed");
+        assert_eq!(
+            after.6,
+            before.0 + 1,
+            "the refusal's reason is shown as a notification"
+        );
+    }
+
+    /// S33 preserved: a session owned by this computer opens as before, with
+    /// the same path and cwd.
+    #[gpui::test]
+    fn a_continued_local_session_opens_with_the_same_path_and_cwd(cx: &mut TestAppContext) {
+        let (workspace, mut wcx) = workspace(cx);
+        let session = summary(r"C:\Users\me\sessions\a.jsonl", r"C:\work\app");
+        let expected_cwd = session.cwd.clone();
+        let expected_path = session.path.clone();
+        wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_continued_session(1, session, &Backend::Local, window, cx);
+            });
+        });
+        wcx.run_until_parked();
+        wcx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.current, 1);
+            assert!(ws.spaces[1].sidebar_expanded);
+            let pane = ws
+                .panes
+                .values()
+                .find(|pane| pane.item.kind == PaneKind::Agent)
+                .expect("an agent tab opened");
+            assert_eq!(pane.cwd, expected_cwd);
+            assert_eq!(pane.session_file.as_ref(), Some(&expected_path));
+        });
+    }
+
+    /// S33 preserved: a session in its own distro's folder opens as before,
+    /// with the same path and cwd.
+    #[gpui::test]
+    fn a_continued_session_in_its_own_distro_opens_with_the_same_path_and_cwd(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut wcx) = workspace(cx);
+        let owner = Backend::Wsl {
+            distro: "NoSuchGsDistroUbuntu".into(),
+        };
+        let session = summary(
+            r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\proj\sessions\a.jsonl",
+            r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\proj",
+        );
+        let expected_cwd = session.cwd.clone();
+        let expected_path = session.path.clone();
+        wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_continued_session(1, session, &owner, window, cx);
+            });
+        });
+        wcx.run_until_parked();
+        wcx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.current, 1);
+            assert!(ws.spaces[1].sidebar_expanded);
+            let pane = ws
+                .panes
+                .values()
+                .find(|pane| pane.item.kind == PaneKind::Agent)
+                .expect("an agent tab opened");
+            assert_eq!(pane.cwd, expected_cwd);
+            assert_eq!(pane.session_file.as_ref(), Some(&expected_path));
+        });
     }
 }

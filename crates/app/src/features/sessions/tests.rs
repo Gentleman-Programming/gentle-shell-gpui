@@ -33,7 +33,9 @@ use super::view::{
     Row, Target, choose_source, current_rows, opens_elsewhere, session_path_for_tab, switch_scope,
 };
 use super::{Scope, SessionsEvent, SessionsView, Source};
-use super::{newest_unopened, project_sessions, resolved_open_paths, tab_file_on_host};
+use super::{
+    newest_unopened, other_backend_refusal, project_sessions, resolved_open_paths, tab_file_on_host,
+};
 use crate::features::session::{ReadFailure, ReadSupport};
 
 /// `agent` as the home the app reads, this computer's own.
@@ -775,7 +777,7 @@ fn continue_last_session_skips_sessions_open_by_another_spelling() {
             user("u", "newer", 2_000_000),
         ],
     );
-    let (sessions, _) = project_sessions(&local(&agent), &cwd);
+    let (sessions, _, _) = project_sessions(&local(&agent), &cwd);
     assert_eq!(
         sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["new", "old"]
@@ -2315,4 +2317,76 @@ fn a_row_without_a_known_home_opens_as_before(cx: &mut TestAppContext) {
     assert_eq!(opened, vec![expected]);
     assert_eq!(closed, 0);
     assert_eq!(error, None);
+}
+
+/// S33: `project_sessions` reports the owner of the store it listed, not the
+/// folder's backend. A store owned by a WSL distro lists a session in the
+/// workspace's own folder without refusal, while a lossy directory-name
+/// collision that reads back as a Windows folder is still owned by the
+/// distro and is refused.
+#[gpui::test]
+fn project_sessions_reports_the_store_owner_for_a_lossy_directory_collision(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::backend::Backend;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = TempDir::new("project-owner");
+    let app_home = tmp.0.join("app-home");
+    let distro = "NoSuchGsDistroUbuntu";
+    let owner = Backend::Wsl {
+        distro: distro.into(),
+    };
+    let workspace = PathBuf::from(format!(r"\\wsl.localhost\{distro}\mnt\c\work\app"));
+    let dir = app_home
+        .join("sessions")
+        .join(session_dir_name(Path::new("/mnt/c/work/app")));
+    write_session(
+        &dir,
+        "inside.jsonl",
+        &[header("inside", "/mnt/c/work/app", "2024-01-01T00:00:00Z")],
+    );
+    write_session(
+        &dir,
+        "wrong.jsonl",
+        &[header("wrong", "/mnt/c/work-app", "2024-01-02T00:00:00Z")],
+    );
+
+    // An app home owned by the distro keeps the store in that home without
+    // probing a real distro.
+    let app = (app_home, owner.clone());
+    let (sessions, backend, store_owner) = project_sessions(&app, &workspace);
+    assert_eq!(backend, owner);
+    assert_eq!(store_owner, owner);
+    // Another backend's folder listing that same store: the owner is still
+    // the store's, not the folder's backend.
+    let (_, elsewhere, store_owner) = project_sessions(&app, Path::new(r"C:\work\app"));
+    assert_ne!(elsewhere, owner);
+    assert_eq!(
+        store_owner, owner,
+        "the store's owner, not the folder's backend"
+    );
+    let inside = sessions
+        .iter()
+        .find(|s| s.id == "inside")
+        .expect("the session in the workspace folder");
+    let wrong = sessions
+        .iter()
+        .find(|s| s.id == "wrong")
+        .expect("the session in the colliding directory");
+    assert_eq!(inside.cwd, workspace);
+    assert_eq!(wrong.cwd, Path::new(r"C:\work-app"));
+    cx.update(|cx| {
+        assert_eq!(
+            other_backend_refusal(&store_owner, &inside.cwd, cx),
+            None,
+            "the workspace's own distro keeps its session"
+        );
+        let reason = other_backend_refusal(&store_owner, &wrong.cwd, cx)
+            .expect("a Windows folder would open on another backend");
+        assert_eq!(reason, other_backend_error(&store_owner, &wrong.cwd, cx));
+    });
 }
