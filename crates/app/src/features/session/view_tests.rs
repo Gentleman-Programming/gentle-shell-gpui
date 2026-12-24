@@ -3,6 +3,7 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod pinned_width;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;

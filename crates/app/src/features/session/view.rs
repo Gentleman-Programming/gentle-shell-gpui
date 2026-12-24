@@ -2876,6 +2876,7 @@ impl Render for SessionView {
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
         self.watch_surfaces(window, cx);
+        crate::features::genui::pinned::save_when_dropped(cx);
         self.step_glide(window, cx);
         // Timed effects (the composer's, answers fading) ask for each next
         // frame only while they play.
@@ -3196,7 +3197,8 @@ impl Render for SessionView {
             .when(!todo_floats, |d| {
                 d.children(self.render_todo_panel(rem_size, false, cx))
             })
-            .children(self.genui.render_pinned(cx))
+            .child(self.genui.measure_session(view, cx))
+            .children(self.genui.render_pinned(view, rem_size, cx))
             .children(self.render_link_menu())
     }
 }

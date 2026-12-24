@@ -553,6 +553,8 @@ impl SessionView {
             input_style::follow(cx),
             // Configuration › Appearance › Conversation width changed.
             chat_width::follow(cx),
+            // The pinned panel's divider was dragged, here or in another tab.
+            crate::features::genui::pinned::follow(cx),
             // Configuration › Appearance › Task list changed: show it so.
             todo_style::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
