@@ -523,7 +523,7 @@ pub(crate) fn encode(
                     ks,
                     cp,
                     Some(press),
-                    false,
+                    alternates,
                     associated_text(ks, keyboard, press),
                 )
             })
@@ -2702,6 +2702,42 @@ mod tests {
             ),
             b"\x1b[97;5:2u",
             "a Ctrl chord carries no text"
+        );
+    }
+
+    /// A repeat and a release report the alternate keys too, with every key
+    /// as escape codes and the alternate keys asked for: they are part of
+    /// the key's encoding, not of its press alone.
+    #[test]
+    fn repeats_and_releases_report_the_alternate_keys() {
+        let modes = KeyboardModes::REPORT_ALL_KEYS_AS_ESC
+            | KeyboardModes::REPORT_EVENT_TYPES
+            | KeyboardModes::REPORT_ALTERNATE_KEYS
+            | KeyboardModes::REPORT_ASSOCIATED_TEXT;
+        let shift_a = ks("a", Some("A"), shift());
+        assert_eq!(
+            encode(&shift_a, false, modes, KeyPress::Down, true, false),
+            b"\x1b[97:65:97;2;65u"
+        );
+        assert_eq!(
+            encode(&shift_a, false, modes, KeyPress::Repeat, true, false),
+            b"\x1b[97:65:97;2:2;65u"
+        );
+        assert_eq!(
+            encode(&shift_a, false, modes, KeyPress::Release, true, false),
+            b"\x1b[97:65:97;2:3u"
+        );
+        // A chord without Shift has no alternate keys to report.
+        assert_eq!(
+            encode(
+                &ks("a", None, ctrl()),
+                false,
+                modes,
+                KeyPress::Repeat,
+                true,
+                false
+            ),
+            b"\x1b[97;5:2u"
         );
     }
 }
