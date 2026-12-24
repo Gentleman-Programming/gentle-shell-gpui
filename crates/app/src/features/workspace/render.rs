@@ -107,12 +107,12 @@ impl Workspace {
     /// Terminal first; a click turns it on and off for that pane alone, and
     /// the pane keeps its choice when the keyboard leaves it.
     /// The title bar's "leader" chip, always there: on (the accent) while a
-    /// leader sequence waits for its key or the leader's keys are shown, off
-    /// otherwise. A click shows or hides the keys that continue the leader.
-    fn leader_click(&mut self, cx: &mut Context<Self>) {
-        if self.leader_status.is_some() {
-            self.leader_status = None;
-            cx.notify();
+    /// leader sequence waits for its key, off otherwise. A click starts the
+    /// sequence as the leader's key does, with the guide taking the next
+    /// key; a click while it waits cancels it.
+    fn leader_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leader.is_some() {
+            self.cancel_leader(window, cx);
             return;
         }
         let Some(prefix) = crate::app::leader(cx) else {
@@ -121,21 +121,21 @@ impl Workspace {
         // `Keystroke::parse` takes a static string; a click is rare, so the
         // leader's few bytes stay for the run.
         let prefix: &'static str = Box::leak(prefix.into_boxed_str());
-        self.leader_status = Keystroke::parse(prefix).ok();
-        cx.notify();
+        let Some(key) = Keystroke::parse(prefix).ok() else {
+            return;
+        };
+        self.start_leader(&key, window, cx);
     }
 
     fn render_leader_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let waiting = self.leader.is_some();
-        let on = waiting || self.leader_status.is_some();
+        let on = waiting;
         let configured = crate::app::leader(cx).is_some();
         let label = language::text(cx, "workspace.leader");
         let tip = language::text(
             cx,
             if waiting {
                 "workspace.leader_tip_waiting"
-            } else if self.leader_status.is_some() {
-                "workspace.leader_tip_on"
             } else {
                 "workspace.leader_tip"
             },
@@ -153,8 +153,8 @@ impl Workspace {
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(configured, |chip| {
-                chip.on_click(cx.listener(|this, _, _, cx| {
-                    this.leader_click(cx);
+                chip.on_click(cx.listener(|this, _, window, cx| {
+                    this.leader_click(window, cx);
                 }))
             })
             .child(ui::chip(label, color))
@@ -389,14 +389,6 @@ impl Render for Workspace {
                 gentle_core::terminal_shortcuts::Policy::AppFirst,
                 cx,
             );
-        }
-        // The leader's status pane shows what continues the leader the keymap
-        // was bound with: once its stored prefix is no longer the live one (the
-        // keymap reloaded with another leader, or `null`), the pane is closed.
-        if let Some(stored) = &self.leader_status
-            && !crate::app::leader(cx).is_some_and(|live| crate::app::matches_leader(stored, &live))
-        {
-            self.leader_status = None;
         }
         self.sync_sidebar_cwd(cx);
         self.sync_docked(window, cx);
@@ -849,11 +841,12 @@ impl Render for Workspace {
                                     })
                                     // First in this group, which never shrinks: the
                                     // tabs to its left yield before it does.
-                                    .child(self.render_leader_chip(cx))
-                                    // Left of Host, while a terminal pane has the keyboard.
+                                    // All keys sits left of Shortcuts, while a
+                                    // terminal pane has the keyboard.
                                     .children(
                                         self.render_terminal_focus_chip(terminal_has_keyboard, cx),
                                     )
+                                    .child(self.render_leader_chip(cx))
                                     .children(self.render_host_chip(cx))
                                     // Tern keeps pane layout in the title bar, so
                                     // panes carry no header: one menu acts on the
@@ -2009,6 +2002,15 @@ pub(super) mod tests {
         assert_eq!(policy(&mut cx), Policy::AppFirst);
         draw(&mut cx);
         assert!(cx.debug_bounds("terminal-focus-chip").is_some());
+        // All keys sits left of Shortcuts in the title bar.
+        let all_keys = cx.debug_bounds("terminal-focus-chip").unwrap();
+        let shortcuts = cx
+            .debug_bounds("leader-chip")
+            .expect("the leader chip is always in the title bar");
+        assert!(
+            all_keys.right() <= shortcuts.left(),
+            "All keys {all_keys:?} sits left of Shortcuts {shortcuts:?}"
+        );
 
         // A click on the chip: Terminal first, for the focused pane.
         focus_terminal(&mut cx);
@@ -2159,11 +2161,13 @@ pub(super) mod tests {
         cx.run_until_parked();
         assert_eq!(pressed(&mut cx), 0, "and nothing is saved Terminal first");
     }
-    /// The title bar's "leader" chip is always there, off; a click shows
-    /// every key that continues the leader as a panel and turns the chip on,
-    /// and a second click hides both. The click never starts the leader.
+    /// The title bar's "leader" chip is always there, off. A click starts the
+    /// leader sequence as its key does: the chip turns on, the guide shows
+    /// every key that continues the leader, the next key reaches it (Esc
+    /// cancels and gives focus back), and a click while it waits cancels it
+    /// too. With no leader configured the chip starts nothing.
     #[gpui::test]
-    fn the_leader_chip_toggles_the_leader_status_pane(cx: &mut TestAppContext) {
+    fn the_leader_chip_starts_the_leader_sequence(cx: &mut TestAppContext) {
         let space = Space::new("A workspace".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
         // A click needs an active window; an inactive one ends the leader on
@@ -2183,67 +2187,47 @@ pub(super) mod tests {
         };
         let waiting =
             |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.leader.is_some());
-        draw(&mut cx);
-        let chip = cx
-            .debug_bounds("leader-chip")
-            .expect("the leader chip is always in the title bar");
-        assert!(!waiting(&mut cx));
-        assert!(cx.debug_bounds("which-key").is_none());
-        let shown = |cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |ws, _| ws.leader_status.is_some())
+        let guide = |cx: &mut VisualTestContext| cx.debug_bounds("which-key").is_some();
+        let chip_click = |cx: &mut VisualTestContext| {
+            let chip = cx
+                .debug_bounds("leader-chip")
+                .expect("the leader chip is in the title bar");
+            cx.simulate_click(chip.center(), Modifiers::none());
+            cx.run_until_parked();
+            draw(cx);
         };
-
-        cx.simulate_click(chip.center(), Modifiers::none());
-        cx.run_until_parked();
         draw(&mut cx);
-        assert!(shown(&mut cx), "a click shows the leader status");
-        assert!(
-            cx.debug_bounds("which-key").is_some(),
-            "the leader's keys are a panel"
-        );
-        assert!(!waiting(&mut cx), "the click never starts the leader");
-
-        cx.simulate_click(chip.center(), Modifiers::none());
-        cx.run_until_parked();
-        draw(&mut cx);
-        assert!(!shown(&mut cx), "a second click hides it");
-        assert!(cx.debug_bounds("which-key").is_none());
         assert!(!waiting(&mut cx));
+        assert!(!guide(&mut cx));
 
-        // S18: the panel open, the leader changed under it (the keymap is
-        // reloaded): a stored prefix that is no longer the leader is closed,
-        // as a click would close it. With the leader turned off (`null`) the
-        // chip opens nothing.
-        let leader = |cx: &mut VisualTestContext, prefix: Option<&str>| {
-            cx.update(|_, cx| {
-                *crate::app::native_leader_setting(cx).borrow_mut() = prefix.map(str::to_string);
-            })
-        };
-        cx.simulate_click(chip.center(), Modifiers::none());
+        chip_click(&mut cx);
+        assert!(waiting(&mut cx), "a click starts the leader");
+        assert!(guide(&mut cx), "the leader's keys are the guide's panel");
+
+        // The next key reaches the sequence: Esc cancels it.
+        cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         draw(&mut cx);
-        assert!(shown(&mut cx), "a third click shows it again");
-        leader(&mut cx, Some("ctrl-a"));
-        draw(&mut cx);
+        assert!(!waiting(&mut cx), "Esc reaches the started sequence");
+        assert!(!guide(&mut cx));
         assert!(
-            cx.debug_bounds("which-key").is_none(),
-            "a stored prefix that is no longer the leader shows nothing"
+            cx.update(|window, cx| workspace.read(cx).focus.is_focused(window)),
+            "Esc gives focus back to where the click found it"
         );
-        assert!(!shown(&mut cx), "its state is cleared with it");
 
-        leader(&mut cx, Some("ctrl-space"));
-        cx.simulate_click(chip.center(), Modifiers::none());
-        cx.run_until_parked();
-        draw(&mut cx);
-        assert!(shown(&mut cx), "the default leader opens it again");
-        leader(&mut cx, None);
-        draw(&mut cx);
-        assert!(cx.debug_bounds("which-key").is_none());
-        assert!(!shown(&mut cx), "with no leader the panel is closed");
-        cx.simulate_click(chip.center(), Modifiers::none());
-        cx.run_until_parked();
-        draw(&mut cx);
-        assert!(!shown(&mut cx), "and the chip opens nothing");
-        assert!(!waiting(&mut cx));
+        // A click while the sequence waits cancels it.
+        chip_click(&mut cx);
+        assert!(waiting(&mut cx));
+        chip_click(&mut cx);
+        assert!(!waiting(&mut cx), "a second click cancels the leader");
+        assert!(!guide(&mut cx));
+
+        // With the leader turned off (`null`) the chip starts nothing.
+        cx.update(|_, cx| {
+            *crate::app::native_leader_setting(cx).borrow_mut() = None;
+        });
+        chip_click(&mut cx);
+        assert!(!waiting(&mut cx), "with no leader the chip starts nothing");
+        assert!(!guide(&mut cx));
     }
 }

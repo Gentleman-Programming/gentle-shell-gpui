@@ -63,19 +63,6 @@ pub(super) fn sequence_hint(
     })
 }
 
-/// The panel for every key that continues `leader` in the workspace, for the
-/// chip's status pane.
-pub(super) fn leader_status_hint(leader: &Keystroke, cx: &App) -> Option<WhichKey> {
-    let contexts = [KeyContext::parse("GentleWorkspace").ok()?];
-    let mut hint = sequence_hint(
-        std::slice::from_ref(leader),
-        &contexts,
-        &cx.key_bindings().borrow(),
-    )?;
-    hint.footer = "workspace.which_key.leader_shortcuts";
-    Some(hint)
-}
-
 /// The panel for the input GPUI holds pending in `window` (`g` of `gg`).
 pub(super) fn pending_hint(window: &Window, cx: &App) -> Option<WhichKey> {
     let input = window.pending_input_keystrokes()?;
@@ -99,16 +86,11 @@ pub(super) fn pane_mode_hint(map: &Keymap) -> Option<WhichKey> {
 }
 
 impl Workspace {
-    /// What the panel shows now: the leader's keys first, then a sequence
-    /// GPUI holds pending, then pane mode's keys.
+    /// What the panel shows now: the leader's sequence, then one GPUI holds
+    /// pending, then pane mode's keys.
     pub(super) fn which_key_hint(&self, cx: &App) -> Option<WhichKey> {
         if let Some((_, selection)) = &self.leader {
             return selection.hint(&cx.key_bindings().borrow());
-        }
-        if let Some(leader) = &self.leader_status
-            && let Some(hint) = leader_status_hint(leader, cx)
-        {
-            return Some(hint);
         }
         self.which_key.clone().or_else(|| {
             self.pane_mode
@@ -277,20 +259,17 @@ mod tests {
         let pane_mode = pane_mode_hint(&map).unwrap();
         let keys = [
             sequence.footer,
-            "workspace.which_key.leader_shortcuts",
             pane_mode.footer,
             pane_mode.title_key.unwrap(),
         ];
         cx.update(|cx| {
             assert_eq!(language::text(cx, keys[0]), "Esc cancels");
-            assert_eq!(language::text(cx, keys[2]), "Esc exits");
-            assert_eq!(language::text(cx, keys[3]), "Pane mode");
-            assert_eq!(language::text(cx, keys[1]), "Leader shortcuts");
+            assert_eq!(language::text(cx, keys[1]), "Esc exits");
+            assert_eq!(language::text(cx, keys[2]), "Pane mode");
             language::use_for_test("es", cx);
             assert_eq!(language::text(cx, keys[0]), "Esc cancela");
-            assert_eq!(language::text(cx, keys[1]), "Atajos del líder");
-            assert_eq!(language::text(cx, keys[2]), "Esc sale");
-            assert_eq!(language::text(cx, keys[3]), "Modo de panel");
+            assert_eq!(language::text(cx, keys[1]), "Esc sale");
+            assert_eq!(language::text(cx, keys[2]), "Modo de panel");
         });
     }
 
