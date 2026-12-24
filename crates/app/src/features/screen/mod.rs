@@ -47,7 +47,8 @@ pub fn install_extension() -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-/// Hyprland's windows and pictures (`hyprctl`, `grim`) for `linux.rs`;
+/// Hyprland's windows, pictures and native-window keys (`hyprctl`, `grim`,
+/// `wtype`) for `linux.rs`;
 /// plain Rust, so its tests run on every OS.
 #[cfg(any(test, target_os = "linux"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

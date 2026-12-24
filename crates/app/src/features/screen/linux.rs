@@ -2,7 +2,8 @@
 //! the window manager's client list, captures are the root window's pixels
 //! under a window (what a compositor shows), and input is XTEST. Under
 //! Hyprland, windows and pictures come from `hyprctl` and `grim` instead
-//! (`hyprland.rs`), and input reaches XWayland windows only.
+//! (`hyprland.rs`): XWayland windows still take XTEST input, and native
+//! Wayland ones take typing and keys through `wtype`.
 
 use std::time::{Duration, Instant};
 
@@ -314,8 +315,18 @@ pub fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Ok when the X server takes fake input (XTEST).
+/// Ok when the X server takes fake input (XTEST). Under Hyprland a missing
+/// X server isn't fatal: native windows take keys through `wtype`, and
+/// with no XWayland there are no X11 windows to send XTEST to.
 pub fn input_ready() -> Result<(), String> {
+    let ready = xtest_ready();
+    if ready.is_err() && on_hyprland() {
+        return Ok(());
+    }
+    ready
+}
+
+fn xtest_ready() -> Result<(), String> {
     let d = connect()?;
     let xtest = d
         .conn
@@ -408,7 +419,10 @@ pub fn scroll(w: &Window, x_: f64, y: f64, dy: f64) -> Result<(), String> {
 /// nothing here). Characters the keyboard lacks go on spare keycodes a run
 /// at a time, so the wait for apps to read the new mapping is paid once per
 /// run, not once per character.
-pub fn type_text(_: &Window, text: &str, _per_key: bool) -> Result<(), String> {
+pub fn type_text(w: &Window, text: &str, per_key: bool) -> Result<(), String> {
+    if on_hyprland() && hyprland::type_text(&hyprland::system, w, text, per_key)? {
+        return Ok(());
+    }
     let d = connect()?;
     let keyboard = Keyboard::load(&d)?;
     let syms: Vec<u32> = text
@@ -437,7 +451,10 @@ pub fn type_text(_: &Window, text: &str, _per_key: bool) -> Result<(), String> {
 }
 
 /// Press `chord`'s modifiers and key, then release them in reverse.
-pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
+pub fn key(w: &Window, chord: &Chord) -> Result<(), String> {
+    if on_hyprland() && hyprland::key(&hyprland::system, w, chord)? {
+        return Ok(());
+    }
     let d = connect()?;
     let keyboard = Keyboard::load(&d)?;
     let m = chord.modifiers;

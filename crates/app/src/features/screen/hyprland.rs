@@ -3,6 +3,9 @@
 //! and XWayland can't read the screen (`GetImage` answers `Match`). Here
 //! windows come from `hyprctl clients -j` (native and XWayland alike, so ids
 //! stay consistent) and pictures from `grim` (wlr-screencopy) as PNG.
+//! Typing and keys reach native Wayland windows through `wtype`
+//! (zwp_virtual_keyboard) once Hyprland focuses them; XWayland windows take
+//! every input through XTEST (`linux.rs`).
 //!
 //! Window ids are the client's Hyprland address (`"0x55d0c8a1b2c0"`, a hex
 //! pointer) read as a number, so `0x{id:x}` names it back to `hyprctl`.
@@ -12,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use gentle_core::screen::{Window, in_front};
+use gentle_core::screen::{Chord, Key, Window, in_front};
 use image::RgbImage;
 use serde_json::Value;
 
@@ -41,8 +44,9 @@ pub fn system(program: &str, args: &[String]) -> std::io::Result<Ran> {
 
 pub const GRIM_MISSING: &str =
     "screen capture on Wayland needs `grim` (wlr-screencopy); install it";
-pub const NATIVE_INPUT: &str =
-    "input to native Wayland windows isn't supported yet; it works for XWayland windows";
+pub const POINTER_INPUT: &str = "clicking and scrolling native Wayland windows isn't supported yet; type and key work, and XWayland windows take all input";
+pub const WTYPE_MISSING: &str =
+    "typing into native Wayland windows needs `wtype` (virtual-keyboard); install it";
 pub const WAYLAND_CAPTURE: &str = "screen capture isn't supported on this Wayland session: it needs the wlr-screencopy protocol (Hyprland, through `grim`), and XWayland can't read the screen here";
 
 /// Which path `gentle-screen` takes on Linux.
@@ -175,19 +179,23 @@ pub fn parse_clients(clients: &str, shown: Option<&[i64]>) -> Result<Vec<Client>
     Ok(found.into_iter().map(|f| f.3).collect())
 }
 
+/// What a failed command printed: stderr, then stdout (hyprctl prints its
+/// own errors there).
+fn printed(r: &Ran) -> String {
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    let stdout = String::from_utf8_lossy(&r.stdout);
+    [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn hyprctl(run: Run, list: &[&str]) -> Result<String, String> {
     let what = format!("hyprctl {}", list.join(" "));
     let r = run("hyprctl", &args(list)).map_err(|e| format!("{what} couldn't run: {e}"))?;
     if !r.ok {
-        // hyprctl prints its own errors on stdout.
-        let stderr = String::from_utf8_lossy(&r.stderr);
-        let stdout = String::from_utf8_lossy(&r.stdout);
-        let detail = [stderr.trim(), stdout.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!("{what} failed: {detail}"));
+        return Err(format!("{what} failed: {}", printed(&r)));
     }
     Ok(String::from_utf8_lossy(&r.stdout).into_owned())
 }
@@ -254,9 +262,10 @@ pub fn active(json: &str) -> Option<u64> {
     window_id(value["address"].as_str()?)
 }
 
-/// Focus `w` (only an XWayland one: input is XTEST), and `w` as it is once
-/// Hyprland reports it focused and, for input at `point`, no other app's
-/// window covers it there; `failed` when that doesn't hold within `wait`.
+/// Focus `w`, and `w` as it is once Hyprland reports it focused and, for
+/// input at `point` (a click or a scroll, so only on an XWayland window:
+/// that is XTEST), no other app's window covers it there; `failed` when
+/// that doesn't hold within `wait`.
 pub fn focus(
     run: Run,
     w: &Window,
@@ -267,7 +276,7 @@ pub fn focus(
     let listed = clients(run)?;
     match listed.iter().find(|c| c.window.id == w.id) {
         None => return Err("no such window (see `gentle-screen windows`)".into()),
-        Some(c) if !c.xwayland => return Err(NATIVE_INPUT.into()),
+        Some(c) if !c.xwayland && point.is_some() => return Err(POINTER_INPUT.into()),
         Some(_) => {}
     }
     let target = format!("address:{}", address(w.id));
@@ -295,6 +304,137 @@ pub fn focus(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether window `id` is a native Wayland one (else XWayland).
+fn native(run: Run, id: u64) -> Result<bool, String> {
+    clients(run)?
+        .iter()
+        .find(|c| c.window.id == id)
+        .map(|c| !c.xwayland)
+        .ok_or_else(|| "no such window (see `gentle-screen windows`)".into())
+}
+
+/// The wait between keys for `per_key` (wtype sends none by default).
+const PER_KEY_MS: &str = "15";
+
+/// `wtype`'s arguments typing `text`: newlines (`\n`, `\r\n`, `\r`) as
+/// Return and tabs as Tab, and a text's leading dashes as `minus` keys, so
+/// no piece reads as an option (or `-` as stdin). Nothing for empty text.
+pub fn wtype_text_args(text: &str, per_key: bool) -> Vec<String> {
+    let mut list = Vec::new();
+    let mut piece = String::new();
+    let flush = |piece: &mut String, list: &mut Vec<String>| {
+        let rest = piece.trim_start_matches('-');
+        for _ in 0..piece.len() - rest.len() {
+            list.extend(args(&["-k", "minus"]));
+        }
+        if !rest.is_empty() {
+            list.push(rest.to_string());
+        }
+        piece.clear();
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let key = match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                "Return"
+            }
+            '\n' => "Return",
+            '\t' => "Tab",
+            c => {
+                piece.push(c);
+                continue;
+            }
+        };
+        flush(&mut piece, &mut list);
+        list.extend(args(&["-k", key]));
+    }
+    flush(&mut piece, &mut list);
+    if per_key && !list.is_empty() {
+        list.splice(0..0, args(&["-d", PER_KEY_MS]));
+    }
+    list
+}
+
+/// `wtype`'s arguments for `chord`: its modifiers held (cmd as the logo
+/// key, in the X11 path's order), the key, then the modifiers released in
+/// reverse. Keys are xkb keysym names; characters other than letters and
+/// digits go by code point (`U002F`).
+pub fn wtype_key_args(chord: &Chord) -> Vec<String> {
+    let m = chord.modifiers;
+    let held: Vec<&str> = [
+        (m.cmd, "logo"),
+        (m.ctrl, "ctrl"),
+        (m.alt, "alt"),
+        (m.shift, "shift"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    let key = match chord.key {
+        Key::Char(c) if c.is_ascii_alphanumeric() => c.to_string(),
+        Key::Char(c) => format!("U{:04X}", u32::from(c)),
+        Key::Enter => "Return".into(),
+        Key::Tab => "Tab".into(),
+        Key::Escape => "Escape".into(),
+        Key::Backspace => "BackSpace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Space => "space".into(),
+        Key::Left => "Left".into(),
+        Key::Up => "Up".into(),
+        Key::Right => "Right".into(),
+        Key::Down => "Down".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "Page_Up".into(),
+        Key::PageDown => "Page_Down".into(),
+        Key::F(n) => format!("F{}", n.max(1)),
+    };
+    let mut list = Vec::new();
+    for name in &held {
+        list.extend(args(&["-M", name]));
+    }
+    list.extend(["-k".to_string(), key]);
+    for name in held.iter().rev() {
+        list.extend(args(&["-m", name]));
+    }
+    list
+}
+
+fn wtype(run: Run, list: &[String]) -> Result<(), String> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    let r = run("wtype", list).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => WTYPE_MISSING.to_string(),
+        _ => format!("wtype couldn't run: {e}"),
+    })?;
+    if !r.ok {
+        return Err(format!("wtype couldn't type: {}", printed(&r)));
+    }
+    Ok(())
+}
+
+/// Type `text` into `w` (already focused) through `wtype` when it's a
+/// native Wayland window: whether it did; `false` leaves an XWayland one
+/// to XTEST.
+pub fn type_text(run: Run, w: &Window, text: &str, per_key: bool) -> Result<bool, String> {
+    if !native(run, w.id)? {
+        return Ok(false);
+    }
+    wtype(run, &wtype_text_args(text, per_key))?;
+    Ok(true)
+}
+
+/// Press `chord` in `w` (already focused), as `type_text` does.
+pub fn key(run: Run, w: &Window, chord: &Chord) -> Result<bool, String> {
+    if !native(run, w.id)? {
+        return Ok(false);
+    }
+    wtype(run, &wtype_key_args(chord))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -575,18 +715,224 @@ mod tests {
         );
     }
 
+    const FOOT: u64 = 0x55d0_c8a1_b2c0;
+    const CALCULATOR: u64 = 0x55d0_c8a1_f000;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        args(list)
+    }
+
     #[test]
-    fn input_to_native_wayland_windows_is_refused_before_focusing() {
+    fn clicks_and_scrolls_on_native_wayland_windows_are_refused_before_focusing() {
         let calls = RefCell::new(Vec::new());
         let run = hyprland(&calls, r#"{"address":"0x55d0c8a1b2c0"}"#);
-        let foot = window(&run, 0x55d0_c8a1_b2c0).unwrap().unwrap();
+        let foot = window(&run, FOOT).unwrap().unwrap();
         calls.borrow_mut().clear();
-        let e = focus(&run, &foot, None, Duration::ZERO, "failed").unwrap_err();
+        let e = focus(&run, &foot, Some((5., 5.)), Duration::ZERO, "failed").unwrap_err();
         assert_eq!(
             e,
-            "input to native Wayland windows isn't supported yet; it works for XWayland windows"
+            "clicking and scrolling native Wayland windows isn't supported yet; type and key work, and XWayland windows take all input"
         );
         assert!(!calls.borrow().iter().any(|c| c.contains("dispatch")));
+    }
+
+    #[test]
+    fn native_wayland_windows_are_focused_for_keyboard_input() {
+        let calls = RefCell::new(Vec::new());
+        let run = hyprland(&calls, r#"{"address":"0x55d0c8a1b2c0"}"#);
+        let foot = window(&run, FOOT).unwrap().unwrap();
+        let now = focus(&run, &foot, None, Duration::ZERO, "x").unwrap();
+        assert_eq!(now, foot);
+        assert!(
+            calls
+                .borrow()
+                .contains(&"hyprctl dispatch focuswindow address:0x55d0c8a1b2c0".to_string())
+        );
+        let elsewhere = hyprland(&calls, r#"{"address":"0x55d0c8a1f000"}"#);
+        let e = focus(&elsewhere, &foot, None, Duration::ZERO, "not in front");
+        assert_eq!(e.unwrap_err(), "not in front");
+    }
+
+    #[test]
+    fn wtype_types_text_with_dashes_newlines_and_tabs_as_keys() {
+        assert_eq!(wtype_text_args("hello", false), strings(&["hello"]));
+        assert_eq!(wtype_text_args("", false), Vec::<String>::new());
+        assert_eq!(wtype_text_args("hi", true), strings(&["-d", "15", "hi"]));
+        // A leading '-' would read as an option (and "-" alone as stdin).
+        assert_eq!(
+            wtype_text_args("-rf x", false),
+            strings(&["-k", "minus", "rf x"])
+        );
+        assert_eq!(
+            wtype_text_args("--", false),
+            strings(&["-k", "minus", "-k", "minus"])
+        );
+        assert_eq!(wtype_text_args("a-b", false), strings(&["a-b"]));
+        assert_eq!(
+            wtype_text_args("a\nb\r\nc\rd", false),
+            strings(&[
+                "a", "-k", "Return", "b", "-k", "Return", "c", "-k", "Return", "d"
+            ])
+        );
+        assert_eq!(
+            wtype_text_args("\tx\n-flag\n", false),
+            strings(&[
+                "-k", "Tab", "x", "-k", "Return", "-k", "minus", "flag", "-k", "Return"
+            ])
+        );
+        assert_eq!(
+            wtype_text_args("héllo 🎉 日本", false),
+            strings(&["héllo 🎉 日本"])
+        );
+    }
+
+    fn chord(text: &str) -> Chord {
+        gentle_core::screen::parse_chord(text).unwrap()
+    }
+
+    #[test]
+    fn wtype_presses_chords_modifiers_first_released_in_reverse() {
+        assert_eq!(wtype_key_args(&chord("enter")), strings(&["-k", "Return"]));
+        assert_eq!(
+            wtype_key_args(&chord("ctrl+shift+tab")),
+            strings(&[
+                "-M", "ctrl", "-M", "shift", "-k", "Tab", "-m", "shift", "-m", "ctrl"
+            ])
+        );
+        assert_eq!(
+            wtype_key_args(&chord("cmd+alt+s")),
+            strings(&[
+                "-M", "logo", "-M", "alt", "-k", "s", "-m", "alt", "-m", "logo"
+            ])
+        );
+        assert_eq!(
+            wtype_key_args(&chord("alt+f4")),
+            strings(&["-M", "alt", "-k", "F4", "-m", "alt"])
+        );
+        assert_eq!(
+            wtype_key_args(&chord("ctrl+/")),
+            strings(&["-M", "ctrl", "-k", "U002F", "-m", "ctrl"])
+        );
+        let names: Vec<String> = [
+            "escape",
+            "backspace",
+            "delete",
+            "space",
+            "left",
+            "up",
+            "right",
+            "down",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "1",
+        ]
+        .iter()
+        .map(|k| wtype_key_args(&chord(k))[1].clone())
+        .collect();
+        assert_eq!(
+            names,
+            strings(&[
+                "Escape",
+                "BackSpace",
+                "Delete",
+                "space",
+                "Left",
+                "Up",
+                "Right",
+                "Down",
+                "Home",
+                "End",
+                "Page_Up",
+                "Page_Down",
+                "1",
+            ])
+        );
+    }
+
+    #[test]
+    fn keyboard_input_goes_through_wtype_only_for_native_windows() {
+        let calls = RefCell::new(Vec::new());
+        let run = hyprland(&calls, "{}");
+        let foot = window(&run, FOOT).unwrap().unwrap();
+        let calculator = window(&run, CALCULATOR).unwrap().unwrap();
+        calls.borrow_mut().clear();
+        assert_eq!(type_text(&run, &foot, "-x\n", false), Ok(true));
+        assert_eq!(key(&run, &foot, &chord("ctrl+s")), Ok(true));
+        let wtype: Vec<String> = calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("wtype"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            wtype,
+            ["wtype -k minus x -k Return", "wtype -M ctrl -k s -m ctrl"]
+        );
+        calls.borrow_mut().clear();
+        // XWayland windows keep XTEST: nothing runs wtype.
+        assert_eq!(type_text(&run, &calculator, "hi", false), Ok(false));
+        assert_eq!(key(&run, &calculator, &chord("enter")), Ok(false));
+        assert!(!calls.borrow().iter().any(|c| c.starts_with("wtype")));
+        // Empty text sends nothing.
+        assert_eq!(type_text(&run, &foot, "", false), Ok(true));
+        assert!(!calls.borrow().iter().any(|c| c.starts_with("wtype")));
+        let gone = Window { id: 0x1234, ..foot };
+        assert_eq!(
+            type_text(&run, &gone, "x", false).unwrap_err(),
+            "no such window (see `gentle-screen windows`)"
+        );
+    }
+
+    #[test]
+    fn wtype_errors_name_what_is_missing_and_what_it_printed() {
+        fn with_wtype(
+            wtype: impl Fn() -> std::io::Result<Ran>,
+        ) -> impl Fn(&str, &[String]) -> std::io::Result<Ran> {
+            move |program, list| {
+                if program == "wtype" {
+                    return wtype();
+                }
+                hyprland(&RefCell::new(Vec::new()), "{}")(program, list)
+            }
+        }
+        let foot = Window {
+            id: FOOT,
+            pid: 4242,
+            app: "foot".into(),
+            title: String::new(),
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+        };
+        let missing = with_wtype(|| Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(
+            type_text(&missing, &foot, "x", false).unwrap_err(),
+            "typing into native Wayland windows needs `wtype` (virtual-keyboard); install it"
+        );
+        assert_eq!(
+            key(&missing, &foot, &chord("enter")).unwrap_err(),
+            WTYPE_MISSING
+        );
+        let refused = with_wtype(|| {
+            Ok(Ran {
+                ok: false,
+                stdout: b"partial\n".to_vec(),
+                stderr: b"Compositor does not support the virtual keyboard protocol\n".to_vec(),
+            })
+        });
+        assert_eq!(
+            type_text(&refused, &foot, "x", false).unwrap_err(),
+            "wtype couldn't type: Compositor does not support the virtual keyboard protocol; partial"
+        );
+        let denied = with_wtype(|| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(
+            key(&denied, &foot, &chord("enter"))
+                .unwrap_err()
+                .starts_with("wtype couldn't run: "),
+        );
     }
 
     /// Hyprland 0.57 with a Lua config refuses the classic dispatcher
