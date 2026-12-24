@@ -1291,6 +1291,7 @@ mod tests {
 
     /// A wrapper that exits while a child it left behind keeps its stdout
     /// open: collecting the output still ends by the limit.
+    #[cfg(unix)]
     #[test]
     fn the_limit_also_bounds_output_a_leftover_child_holds_open() {
         let start = Instant::now();
