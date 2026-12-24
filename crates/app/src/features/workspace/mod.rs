@@ -665,8 +665,7 @@ pub struct Workspace {
     /// the rest wait in the title bar's instance tray.
     stages: Vec<Stage>,
     next_stage: u64,
-    /// Where each workspace's folder leads, links resolved.
-    resolved_roots: std::collections::HashMap<PathBuf, PathBuf>,
+    roots: stages::Roots,
     /// Pages agents opened in the browser outside the app, so one a tool
     /// keeps printing opens there once.
     opened_outside: std::collections::HashSet<String>,
@@ -933,7 +932,7 @@ impl Workspace {
             surge_runs: 0,
             stages: Vec::new(),
             next_stage: 1,
-            resolved_roots: Default::default(),
+            roots: Default::default(),
             opened_outside: Default::default(),
             canvas_outside: Default::default(),
             browser_dock_drag: None,

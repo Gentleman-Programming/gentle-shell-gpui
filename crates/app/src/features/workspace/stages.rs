@@ -37,6 +37,21 @@ impl BrowserDockRoom {
     }
 }
 
+/// Where the workspaces' folders lead, links resolved.
+#[derive(Default)]
+pub(super) struct Roots {
+    resolved: std::collections::HashMap<PathBuf, PathBuf>,
+    looking: std::collections::HashSet<PathBuf>,
+}
+
+/// A command's request for a page.
+struct Caller {
+    folder: PathBuf,
+    created: bool,
+    /// The workspaces the page got from it.
+    given: Vec<u64>,
+}
+
 /// One web page, shown (floating, or docked in the window's right column) or
 /// kept in the tray.
 pub(super) struct Stage {
@@ -51,6 +66,8 @@ pub(super) struct Stage {
     origin: Option<PaneId>,
     /// The workspaces it belongs to ([`Space::id`]); empty while unknown.
     spaces: Vec<u64>,
+    /// Requests for it whose workspaces a running lookup may still change.
+    callers: Vec<Caller>,
     /// Out of view in the shown workspace: not drawn, its page kept alive.
     elsewhere: bool,
     /// Shown while out of view, so it still has no place among the cards.
@@ -131,42 +148,107 @@ impl Workspace {
     }
 
     /// Learn where the workspaces' folders lead: a command reports the folder
-    /// a link leads to, while a workspace may be the link. Each is looked up
-    /// once, off the window's thread, so a request never touches the disk;
-    /// until it is known the folder counts as written.
-    fn resolve_roots(&mut self, cx: &mut Context<Self>) {
-        let mut new = Vec::new();
+    /// a link leads to, while a workspace may be the link. A new workspace's
+    /// is looked up when it is first drawn, all of them `again` on each
+    /// request (a link may change, a drive come back). A dead drive can hold
+    /// a lookup for good, so they run on threads of their own, one per folder.
+    fn resolve_roots(&mut self, again: bool, window: &mut Window, cx: &mut Context<Self>) {
         for space in &self.spaces {
-            if !self.resolved_roots.contains_key(&space.root) {
-                self.resolved_roots
-                    .insert(space.root.clone(), space.root.clone());
-                new.push(space.root.clone());
+            let root = &space.root;
+            if (!again && self.roots.resolved.contains_key(root))
+                || !self.roots.looking.insert(root.clone())
+            {
+                continue;
             }
-        }
-        for root in new {
-            let lookup = cx.background_executor().spawn({
-                let root = root.clone();
-                async move { dunce::canonicalize(root) }
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(resolved) = lookup.await {
-                    let _ = this.update(cx, |this, _| this.resolved_roots.insert(root, resolved));
-                }
+            let root = root.clone();
+            let path = root.clone();
+            let lookup = cx
+                .background_executor()
+                .scheduler_executor()
+                .spawn_dedicated(move |_| async move { dunce::canonicalize(path) });
+            cx.spawn_in(window, async move |this, cx| {
+                let found = lookup.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.roots.looking.remove(&root);
+                    // Without an answer, what was known holds, or the folder
+                    // as written, until a request looks again.
+                    if let Ok(found) = found {
+                        this.roots.resolved.insert(root, found);
+                    } else if !this.roots.resolved.contains_key(&root) {
+                        this.roots.resolved.insert(root.clone(), root);
+                    }
+                    this.settle_callers(window, cx);
+                });
             })
             .detach();
         }
     }
 
+    /// The page `id` was asked for from `folder`: it belongs to the workspaces
+    /// holding it, as known now, and again when the lookups end. `created`:
+    /// the page is new, so its Repository profile is that workspace's folder.
+    fn claim_for_caller(
+        &mut self,
+        id: u64,
+        folder: Option<PathBuf>,
+        created: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(folder), Some(stage)) =
+            (folder, self.stages.iter_mut().find(|stage| stage.id == id))
+        {
+            stage.callers.push(Caller {
+                folder,
+                created,
+                given: Vec::new(),
+            });
+            self.resolve_roots(true, window, cx);
+        }
+        self.settle_callers(window, cx);
+    }
+
+    /// Give each page still waiting for a lookup the workspaces of its
+    /// callers' folders, in place of those it got before.
+    fn settle_callers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.roots.looking.is_empty();
+        for index in 0..self.stages.len() {
+            let mut callers = std::mem::take(&mut self.stages[index].callers);
+            for caller in &mut callers {
+                let owners = self.spaces_at(&caller.folder);
+                let stage = &mut self.stages[index];
+                stage.spaces.retain(|id| !caller.given.contains(id));
+                caller.given = owners;
+                caller.given.retain(|id| !stage.spaces.contains(id));
+                stage.spaces.extend(&caller.given);
+                if caller.created
+                    && let Some(space) = self
+                        .spaces
+                        .iter()
+                        .find(|space| caller.given.contains(&space.id))
+                {
+                    let root = space.root.display().to_string();
+                    stage
+                        .panel
+                        .update(cx, |panel, _| panel.set_repository(Some(root)));
+                }
+            }
+            if !last {
+                self.stages[index].callers = callers;
+            }
+        }
+        self.sync_page_scope(window, cx);
+        cx.notify();
+    }
+
     /// The workspaces a command run in `folder` belongs to.
-    fn spaces_at(&self, folder: Option<&Path>) -> Vec<u64> {
-        let Some(folder) = folder else {
-            return Vec::new();
-        };
+    fn spaces_at(&self, folder: &Path) -> Vec<u64> {
         let roots: Vec<_> = self
             .spaces
             .iter()
             .map(|space| {
-                self.resolved_roots
+                self.roots
+                    .resolved
                     .get(&space.root)
                     .unwrap_or(&space.root)
                     .to_string_lossy()
@@ -204,6 +286,10 @@ impl Workspace {
             return;
         };
         for space in spaces {
+            // Asked for here, so no lookup takes it back.
+            for caller in &mut stage.callers {
+                caller.given.retain(|given| *given != space);
+            }
             if !stage.spaces.contains(&space) {
                 stage.spaces.push(space);
                 cx.notify();
@@ -224,7 +310,7 @@ impl Workspace {
         let outside = external::agent_pages(cx).outside();
         self.open_agent_page(url.clone(), None, false, window, cx);
         if !outside && let Some((id, _)) = self.stage_for(&url, cx) {
-            self.claim_stage(id, self.spaces_at(from.as_deref()), window, cx);
+            self.claim_for_caller(id, from, false, window, cx);
         }
     }
 
@@ -244,7 +330,7 @@ impl Workspace {
     /// Put each page in or out of view for the shown workspace and the
     /// "Show pages" setting.
     pub(super) fn sync_page_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resolve_roots(cx);
+        self.resolve_roots(false, window, cx);
         let scoped = external::page_scope(cx) == PageScope::Workspace;
         let current = self.space().map(|space| space.id);
         let elsewhere: Vec<bool> = self
@@ -547,6 +633,7 @@ impl Workspace {
             shown: false,
             origin,
             spaces: spaces.into_iter().collect(),
+            callers: Vec::new(),
             elsewhere: false,
             untiled: false,
             summary,
@@ -881,7 +968,7 @@ impl Workspace {
             (None, Some(url)) => self.stage_for(url, cx),
             _ => None,
         };
-        let owners = self.spaces_at(from.as_deref());
+        let mut created = false;
         let (id, panel) = match (found, same) {
             (Some((id, panel)), _) => {
                 panel.update(cx, |panel, cx| {
@@ -916,14 +1003,8 @@ impl Workspace {
                     let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
                     return;
                 };
-                // Its Repository profile is its own workspace's folder.
-                let root = self
-                    .spaces
-                    .iter()
-                    .find(|space| owners.contains(&space.id))
-                    .map_or_else(|| self.root(), |space| space.root.clone())
-                    .display()
-                    .to_string();
+                created = true;
+                let root = self.root().display().to_string();
                 let panel = cx.new(|cx| {
                     let mut panel = BrowserPanel::new(url, None, cx);
                     panel.set_name(name.clone(), cx);
@@ -937,7 +1018,7 @@ impl Workspace {
                 (id, panel)
             }
         };
-        self.claim_stage(id, owners, window, cx);
+        self.claim_for_caller(id, from, created, window, cx);
         // Showing a page in a pane goes to that pane: not from another
         // workspace, where the user is doing something else.
         let away = panel.read(cx).pane().is_some()
@@ -2047,7 +2128,7 @@ mod tests {
                     _surge_end: None,
                     stages: Vec::new(),
                     next_stage: 1,
-                    resolved_roots: Default::default(),
+                    roots: Default::default(),
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
@@ -4289,11 +4370,9 @@ mod tests {
         let (real, link) = (base.join("real"), base.join("link"));
         std::fs::create_dir_all(real.join("src")).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        act(&ws, &mut cx, |w, _, cx| {
+        act(&ws, &mut cx, |w, _, _| {
             w.spaces[0].root = base.clone();
             w.spaces[1].root = link;
-            // The window draws a workspace before a command runs in it.
-            cx.notify();
         });
         ask(
             &ws,
@@ -4389,6 +4468,51 @@ mod tests {
         });
         switch(&ws, &mut cx, 1);
         assert_eq!(shown(&mut cx), true);
+    }
+
+    /// A folder that couldn't be read, or a link that changed, is looked up
+    /// again by the next request, and its page corrected.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn each_request_looks_the_workspaces_folders_up_again(cx: &mut TestAppContext) {
+        if scoped("each_request_looks_the_workspaces_folders_up_again") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let scratch = crate::TestDir::new();
+        let base = scratch.0.canonicalize().unwrap();
+        let link = base.join("link");
+        let [first, second] = ["first", "second"].map(|name| {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            base.join(name)
+        });
+        act(&ws, &mut cx, |w, _, cx| {
+            w.spaces[1].root = link.clone();
+            cx.notify();
+        });
+        let open = |name: &str| {
+            let url = format!("http://localhost:3000/{name}");
+            serde_json::json!({"op": "open", "url": url, "name": name})
+        };
+        let owned = |cx: &mut VisualTestContext, index: usize| {
+            act(&ws, cx, |w, _, _| {
+                w.stages[index].spaces == [w.spaces[1].id]
+            })
+        };
+        for (index, target) in [first, second].into_iter().enumerate() {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            ask(&ws, &mut cx, Some(target), open(&format!("page-{index}")));
+            assert!(owned(&mut cx, index));
+            let repository = act(&ws, &mut cx, |w, _, cx| {
+                w.stages[index]
+                    .panel
+                    .read(cx)
+                    .repository()
+                    .map(String::from)
+            });
+            assert_eq!(repository.as_deref(), link.to_str());
+        }
     }
 
     /// An open is settled when it is asked: another workspace's page never

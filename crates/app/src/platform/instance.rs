@@ -221,13 +221,15 @@ fn browser_at(
 ) -> Result<serde_json::Value, String> {
     let record = read_record(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
+    // Read before connecting: the app waits for a connected command's request.
+    let from = (op["op"] == "open").then(caller_folder).flatten();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
         .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
     let _ = stream.set_read_timeout(Some(timeout));
     let message = Message {
         token: record.token,
         request: OpenRequest {
-            from: caller_folder(),
+            from,
             ..Default::default()
         },
         browser: Some(op.clone()),
@@ -672,7 +674,7 @@ mod tests {
         let client = std::thread::spawn(move || {
             super::browser_at(
                 &path,
-                &serde_json::json!({"op": "tabs"}),
+                &serde_json::json!({"op": "open"}),
                 std::time::Duration::from_secs(5),
             )
         });
