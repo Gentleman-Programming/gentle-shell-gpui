@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use super::checklist::{MAX_ITEMS, Status};
 use super::diagram::{Errors, truncate};
 use super::edits::{format_number, fresh_id, number};
+use super::kanban::MAX_CARDS;
 
 /// Seconds between reads of a git source, and of a command, by default.
 pub const DEFAULT_GIT_INTERVAL: u32 = 10;
@@ -18,6 +19,8 @@ pub const DEFAULT_COMMAND_INTERVAL: u32 = 30;
 pub const MIN_INTERVAL: u32 = 5;
 pub const MAX_INTERVAL: u32 = 3600;
 pub const MAX_COMMAND: usize = 500;
+/// The tag of a todo task the agent dropped, on the todo list's board.
+pub const DROPPED: &str = "dropped";
 pub const MAX_PATH: usize = 200;
 /// A command's output past this many bytes is an error (and the command is stopped).
 pub const OUTPUT_CAP: usize = 1024 * 1024;
@@ -617,8 +620,9 @@ fn ids(records: &[&Value], map: &Mapping, fallback: impl Fn(usize) -> String) ->
     seen
 }
 
-/// `spec` (a table, chart or checklist's wire JSON) with what `data` holds
-/// in place of its rows, values or items; other kinds are returned as they are.
+/// `spec` (a table, chart or checklist's wire JSON, or the todo list's
+/// board) with what `data` holds in place of its rows, values, items or
+/// cards; other kinds are returned as they are.
 pub fn fill(kind: &str, spec: &Value, live: &Live, data: &Value) -> Value {
     let mut out = spec.clone();
     let records = records(&live.map, data);
@@ -629,6 +633,7 @@ pub fn fill(kind: &str, spec: &Value, live: &Live, data: &Value) -> Value {
         "table" => fill_table(map, &live.map, &records),
         "chart" => fill_chart(map, &live.map, &records),
         "checklist" => fill_checklist(map, &live.map, &records),
+        "kanban" => fill_todo_board(map, &live.map, &records),
         _ => {}
     }
     out
@@ -710,9 +715,9 @@ fn fill_chart(spec: &mut Map<String, Value>, map: &Mapping, records: &[&Value]) 
     spec.insert("series".into(), Value::Array(series));
 }
 
-fn fill_checklist(spec: &mut Map<String, Value>, map: &Mapping, records: &[&Value]) {
-    let records = &records[..records.len().min(MAX_ITEMS)];
-    let labels: Vec<String> = records
+/// What each record is called, on a checklist or a board.
+fn labels(records: &[&Value], map: &Mapping) -> Vec<String> {
+    records
         .iter()
         .enumerate()
         .map(|(n, record)| {
@@ -723,7 +728,12 @@ fn fill_checklist(spec: &mut Map<String, Value>, map: &Mapping, records: &[&Valu
             )
             .unwrap_or_else(|| format!("Item {}", n + 1))
         })
-        .collect();
+        .collect()
+}
+
+fn fill_checklist(spec: &mut Map<String, Value>, map: &Mapping, records: &[&Value]) {
+    let records = &records[..records.len().min(MAX_ITEMS)];
+    let labels = labels(records, map);
     let ids = ids(records, map, |n| fresh_id(&labels[n], "item", |_| false));
     let items: Vec<Value> = records
         .iter()
@@ -744,6 +754,40 @@ fn fill_checklist(spec: &mut Map<String, Value>, map: &Mapping, records: &[&Valu
         })
         .collect();
     spec.insert("items".into(), Value::Array(items));
+}
+
+/// The todo list's tasks as cards of the columns `pending`, `in_progress`,
+/// `blocked` and `done`, in the list's order. A dropped task is settled,
+/// like a done one, and tagged [`DROPPED`].
+fn fill_todo_board(spec: &mut Map<String, Value>, map: &Mapping, records: &[&Value]) {
+    let records = &records[..records.len().min(MAX_CARDS)];
+    let labels = labels(records, map);
+    let ids = ids(records, map, |n| fresh_id(&labels[n], "item", |_| false));
+    let cards: Vec<Value> = records
+        .iter()
+        .zip(ids)
+        .zip(&labels)
+        .map(|((record, id), label)| {
+            let word = pick_text(record, map.status.as_ref(), &["status"]).unwrap_or_default();
+            let status = status_word(&word);
+            let column = match status {
+                Status::Done | Status::Skipped => "done",
+                Status::Running => "in_progress",
+                Status::Failed => "blocked",
+                Status::Pending if word == "blocked" => "blocked",
+                Status::Pending => "pending",
+            };
+            let mut card = json!({"id": id, "title": label, "column": column});
+            if status == Status::Skipped {
+                card["tags"] = json!([DROPPED]);
+            }
+            if let Some(note) = pick_text(record, map.note.as_ref(), &["note"]) {
+                card["description"] = json!(note);
+            }
+            card
+        })
+        .collect();
+    spec.insert("cards".into(), Value::Array(cards));
 }
 
 /// A status word from any source as a checklist status: done, completed,
@@ -1072,6 +1116,82 @@ mod tests {
             ]
         );
         assert_eq!(list.items[1].note.as_deref(), Some("on it"));
+    }
+
+    #[test]
+    fn fills_a_board_with_the_todo_list() {
+        use crate::genui::edits::Editable as _;
+        use crate::genui::kanban::Board;
+
+        let todo = Live::parse(&json!("todo")).unwrap();
+        let spec = json!({"columns": [
+            {"id": "pending", "label": "Pending"},
+            {"id": "in_progress", "label": "In progress"},
+            {"id": "blocked", "label": "Blocked"},
+            {"id": "done", "label": "Done"}
+        ]});
+        let fill_board = |spec: &Value, data: Value| {
+            Board::parse(&fill("kanban", spec, &todo, &data)).expect("a board")
+        };
+        let cards = |board: &Board| -> Vec<(String, String)> {
+            board
+                .cards
+                .iter()
+                .map(|c| (c.id.clone(), c.column.clone()))
+                .collect()
+        };
+        let at = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(id, column)| (id.to_string(), column.to_string()))
+                .collect()
+        };
+        let board = fill_board(
+            &spec,
+            json!([
+                {"title": "Read", "status": "done"},
+                {"title": "Ship", "status": "pending"},
+                {"title": "Ship", "status": "blocked", "note": "no key"},
+                {"title": "Write", "status": "in_progress", "note": "half way"},
+                {"title": "Old idea", "status": "dropped"},
+                {"title": "Plan", "status": "someday"},
+                {"title": " ", "status": "pending"},
+                {"status": "pending"}
+            ]),
+        );
+        assert_eq!(
+            cards(&board),
+            at(&[
+                ("ship", "pending"),
+                ("plan", "pending"),
+                ("item-7", "pending"),
+                ("item-8", "pending"),
+                ("write", "in_progress"),
+                ("ship-2", "blocked"),
+                ("read", "done"),
+                ("old-idea", "done"),
+            ])
+        );
+        let card = |id: &str| board.card(id).unwrap();
+        assert_eq!(card("write").title, "Write");
+        assert_eq!(card("write").description.as_deref(), Some("half way"));
+        assert_eq!(card("ship-2").description.as_deref(), Some("no key"));
+        assert_eq!(card("ship").description, None);
+        // A dropped task is told from a finished one.
+        assert_eq!(card("old-idea").tags, ["dropped"]);
+        assert!(card("read").tags.is_empty());
+
+        // The next list takes the place of what the board holds.
+        let spec = board.to_value();
+        let next = fill_board(&spec, json!([{"title": "Ship", "status": "done"}]));
+        assert_eq!(cards(&next), at(&[("ship", "done")]));
+        let none = fill_board(&spec, json!([]));
+        assert!(none.cards.is_empty());
+        assert_eq!(none.columns.len(), 4);
+        // More tasks than a board holds: the first ones.
+        let many: Vec<Value> = (0..400)
+            .map(|n| json!({"title": format!("T{n}")}))
+            .collect();
+        assert_eq!(fill_board(&spec, json!(many)).cards.len(), 300);
     }
 
     #[test]

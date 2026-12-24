@@ -60,6 +60,8 @@ pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
 pub use panel::PanelView;
+#[cfg(test)]
+pub use store::StoreDir;
 pub use templates::{TemplatesEvent, TemplatesView};
 
 use crate::shared::language;
@@ -67,6 +69,8 @@ use crate::shared::language;
 /// The id of the app's own todo checklist (never a `gentle_ui` id: those
 /// are slugs without ":").
 pub const TODO_SURFACE: &str = "app:todo";
+/// The id of the same list as a board, the app's own surface too.
+pub const TODO_BOARD: &str = "app:todo-board";
 
 /// One surface's live view, of any kind. Every kind emits [`DiagramEvent`].
 #[derive(Clone)]
@@ -261,6 +265,8 @@ pub struct GenUi {
     /// The agent's todo list as a checklist ("Show as checklist"), the
     /// app's own surface: no tool call, never in the transcript.
     todo: Option<Surface>,
+    /// The same list as a board ("Show as board"), which can be pinned.
+    todo_board: Option<Surface>,
 }
 
 /// Whether `item` carries a surface version (or will).
@@ -370,9 +376,18 @@ impl GenUi {
         if self
             .expanded
             .as_ref()
-            .is_some_and(|id| !self.surfaces.contains_key(id) && id != TODO_SURFACE)
+            .is_some_and(|id| self.surface(id).is_none())
         {
             self.expanded = None;
+        }
+    }
+
+    /// The surface `id`: the agent's, or one of the app's own.
+    fn surface(&self, id: &str) -> Option<&Surface> {
+        match id {
+            TODO_SURFACE => self.todo.as_ref(),
+            TODO_BOARD => self.todo_board.as_ref(),
+            _ => self.surfaces.get(id),
         }
     }
 
@@ -380,6 +395,7 @@ impl GenUi {
         self.surfaces
             .values()
             .chain(&self.todo)
+            .chain(&self.todo_board)
             .filter_map(|surface| match surface {
                 Surface::Panel(view) => Some(view),
                 _ => None,
@@ -416,13 +432,33 @@ impl GenUi {
     pub fn show_todo(&mut self, cx: &mut App) {
         if self.todo.is_none() {
             let view = cx.new(|cx| PanelView::todo_list(TODO_SURFACE, cx));
-            let env = self.live.clone();
-            view.update(cx, |view, cx| view.attach(env, cx));
-            let surface = Surface::Panel(view);
-            self.fresh.push(surface.clone());
-            self.todo = Some(surface);
+            self.todo = Some(self.own(view, cx));
         }
         self.set_expanded(Some(TODO_SURFACE.to_string()), cx);
+    }
+
+    /// The Todos island's "Show as board": the agent's todo list as a
+    /// board, live and read-only, pinned to the side panel (in front when
+    /// it was pinned already) of the conversation saved at `session`.
+    pub fn show_todo_board(&mut self, session: Option<&Path>, cx: &mut App) {
+        self.open_todo_board(cx);
+        self.pin(TODO_BOARD, true, session, cx);
+    }
+
+    fn open_todo_board(&mut self, cx: &mut App) {
+        if self.todo_board.is_none() {
+            let view = cx.new(|cx| PanelView::todo_board(TODO_BOARD, cx));
+            self.todo_board = Some(self.own(view, cx));
+        }
+    }
+
+    /// One of the app's own surfaces, joined to the conversation's live data.
+    fn own(&mut self, view: Entity<PanelView>, cx: &mut App) -> Surface {
+        let env = self.live.clone();
+        view.update(cx, |view, cx| view.attach(env, cx));
+        let surface = Surface::Panel(view);
+        self.fresh.push(surface.clone());
+        surface
     }
 
     /// The extension's answer to a surface's sent edits (its
@@ -468,7 +504,7 @@ impl GenUi {
                 self.pinned_shown = self.pins.last().cloned();
             }
         }
-        if let Some(surface) = self.surfaces.get(id) {
+        if let Some(surface) = self.surface(id) {
             surface.set_env(self.root.as_deref(), on, cx);
         }
         if had != on {
@@ -510,6 +546,14 @@ impl GenUi {
         for (id, surface) in &self.surfaces {
             surface.set_env(self.root.as_deref(), self.pins.contains(id), cx);
         }
+        // The app's own board isn't in the transcript: its pin brings it back.
+        let board = self.pins.iter().any(|id| id == TODO_BOARD);
+        if board {
+            self.open_todo_board(cx);
+        }
+        if let Some(surface) = &self.todo_board {
+            surface.set_env(self.root.as_deref(), board, cx);
+        }
     }
 
     /// The ids pinned to the side panel, in pin order.
@@ -525,7 +569,7 @@ impl GenUi {
             .pins
             .iter()
             .filter_map(|id| {
-                let surface = self.surfaces.get(id)?;
+                let surface = self.surface(id)?;
                 Some((id.clone(), surface.clone(), surface.title(cx)))
             })
             .collect();
@@ -599,22 +643,17 @@ impl GenUi {
             surface.set_obscured(self.obscured, cx);
             surface.set_expanded(on, cx);
         }
-        if let Some(todo) = &self.todo {
-            todo.set_obscured(self.obscured, cx);
-            todo.set_expanded(id.as_deref() == Some(TODO_SURFACE), cx);
+        for (own, surface) in [(TODO_SURFACE, &self.todo), (TODO_BOARD, &self.todo_board)] {
+            if let Some(surface) = surface {
+                surface.set_obscured(self.obscured, cx);
+                surface.set_expanded(id.as_deref() == Some(own), cx);
+            }
         }
-        self.expanded = id.filter(|id| {
-            self.surfaces.contains_key(id) || (id == TODO_SURFACE && self.todo.is_some())
-        });
+        self.expanded = id.filter(|id| self.surface(id).is_some());
     }
 
     pub fn expanded(&self) -> Option<Surface> {
-        let id = self.expanded.as_ref()?;
-        match self.surfaces.get(id) {
-            Some(surface) => Some(surface.clone()),
-            None if id == TODO_SURFACE => self.todo.clone(),
-            None => None,
-        }
+        self.surface(self.expanded.as_ref()?).cloned()
     }
 
     /// Esc in the session: back to the conversation when a surface is

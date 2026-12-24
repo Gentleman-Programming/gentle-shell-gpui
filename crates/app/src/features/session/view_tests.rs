@@ -7,6 +7,7 @@ mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
+mod todo_board;
 mod todo_panel_layout;
 mod voice;
 

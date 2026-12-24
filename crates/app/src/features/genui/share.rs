@@ -262,6 +262,28 @@ fn save_template<V>(source: &Source, cx: &mut Context<V>) -> Result<String, Stri
     ))
 }
 
+/// The toolbar's pin button for view `V`.
+pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> ActionButton {
+    let pinned = env.pinned;
+    let tip = if pinned {
+        language::text(cx, "genui.share.unpin")
+    } else {
+        language::text(cx, "genui.share.pin")
+    };
+    ActionButton::new("genui-pin")
+        .debug_selector(|| "genui-pin".into())
+        .ghost()
+        .xsmall()
+        .text_color(if pinned { ui::accent() } else { ui::muted() })
+        .icon(Icon::new(if pinned {
+            IconName::PinOff
+        } else {
+            IconName::Pin
+        }))
+        .tooltip(tip)
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))))
+}
+
 /// The toolbar's pin button and Export menu for view `V`; `source` reads
 /// what the view shows when a menu entry is picked.
 pub fn tools<V: EventEmitter<DiagramEvent>>(
@@ -270,15 +292,9 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     source: fn(&V) -> Source,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
-    let pinned = env.pinned;
     let weak = cx.entity().downgrade();
     let formats = export::formats(kind);
     let has_docs = export::docs_format(kind).is_some();
-    let pin_tip = if pinned {
-        language::text(cx, "genui.share.unpin")
-    } else {
-        language::text(cx, "genui.share.pin")
-    };
     let export_tip = language::text(cx, "genui.share.export");
     let copy_label = language::text(cx, "genui.share.copy");
     let save_label = language::text(cx, "genui.share.save");
@@ -298,20 +314,7 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     h_flex()
         .flex_shrink_0()
         .gap_0p5()
-        .child(
-            ActionButton::new("genui-pin")
-                .debug_selector(|| "genui-pin".into())
-                .ghost()
-                .xsmall()
-                .text_color(if pinned { ui::accent() } else { ui::muted() })
-                .icon(Icon::new(if pinned {
-                    IconName::PinOff
-                } else {
-                    IconName::Pin
-                }))
-                .tooltip(pin_tip)
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned)))),
-        )
+        .child(pin(env, cx))
         .child(
             ActionButton::new("genui-export")
                 .debug_selector(|| "genui-export".into())

@@ -152,12 +152,56 @@ impl SessionView {
                     }))
                     .test_support(),
             )
+            // And as a board, at the conversation's side.
             .child(
-                Icon::new(IconName::ChevronDown)
-                    .xsmall()
+                div()
+                    .id("todo-island-board")
+                    .debug_selector(|| "todo-island-board".into())
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "session.todo.show_as_board"))
+                    .tab_index(0)
+                    .size(rems(22. / 16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
                     .text_color(ui::faint())
-                    // Folded the card opens down; open, it collapses back up.
-                    .rotate(gpui_kit::radians(std::f32::consts::PI * t)),
+                    .hover(|d| d.text_color(ui::fg()).bg(ui::surface_hover()))
+                    .focus_visible(|d| d.text_color(ui::fg()).bg(ui::surface_hover()))
+                    .child(Icon::new(IconName::SquareKanban).xsmall())
+                    .tooltip(|window, cx| {
+                        Tooltip::element(|_, cx| {
+                            div()
+                                .debug_selector(|| "todo-island-board-tip".into())
+                                .child(language::text(cx, "session.todo.show_as_board"))
+                        })
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        // The composer keeps the keyboard.
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let session = this.session_file();
+                        this.genui.show_todo_board(session.as_deref(), cx);
+                        cx.notify();
+                    }))
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "todo-island-chevron".into())
+                    .flex_shrink_0()
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .xsmall()
+                            .text_color(ui::faint())
+                            // Folded the card opens down; open, it collapses back up.
+                            .rotate(gpui_kit::radians(std::f32::consts::PI * t)),
+                    ),
             )
             .test_support();
 
@@ -196,6 +240,7 @@ impl SessionView {
             });
 
         let card = div()
+            .debug_selector(|| "todo-island".into())
             .absolute()
             .top(rems(TODO_TOP / 16.))
             .left(rems(left / 16.))
@@ -314,7 +359,7 @@ const TODO_WIDE: f32 = 800.;
 /// Right inset when the island is docked.
 const TODO_EDGE: f32 = 24.;
 /// Folded width; it widens toward its card width as it unfolds.
-const TODO_PILL_W: f32 = 200.;
+const TODO_PILL_W: f32 = 252.;
 const TODO_CARD_W: f32 = 420.;
 /// The list never gets taller than this; past it, it scrolls.
 pub(super) const TODO_MAX_BODY: f32 = 288.;
