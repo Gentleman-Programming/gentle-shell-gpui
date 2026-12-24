@@ -4,7 +4,10 @@
 //! connection per machine it can reach: this machine through its own
 //! local endpoint, as any program of its owner, and each machine of the
 //! list added by its SSH or tailnet address the way the app reaches it
-//! (`pi_rpc::remote::ssh`, `pi_rpc::remote::tailnet`). A paired machine is
+//! (`pi_rpc::remote::ssh`, `pi_rpc::remote::tailnet`). A Windows host also
+//! follows running WSL distros with the local `pi_rpc::remote::wsl` bridge,
+//! exposing them as execution runtimes of the host, never saved machines.
+//! A paired machine is
 //! skipped: its key is the app's, not this server's. A list entry whose
 //! server turns out to be this one (its `hello` carries this run's
 //! `instance`) is this machine, already shown. A connection that fails or
@@ -64,6 +67,10 @@ const VIEW_BACKLOG: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     This,
+    /// A runtime of the local Windows host, not a configured machine.
+    Wsl {
+        distro: String,
+    },
     Ssh {
         destination: String,
         port: Option<u16>,
@@ -369,6 +376,7 @@ pub struct Hub {
     /// The phone's attachments, so a command reuses one already open.
     viewers: Mutex<Vec<Weak<Viewer>>>,
     counter: AtomicU64,
+    stopped: AtomicBool,
 }
 
 impl Hub {
@@ -382,9 +390,13 @@ impl Hub {
             watchers: Mutex::default(),
             viewers: Mutex::default(),
             counter: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         });
         hub.spawn(THIS.into(), String::new(), Target::This);
         hub.set_machines(machines);
+        if cfg!(windows) {
+            hub.discover_wsl();
+        }
         hub
     }
 
@@ -401,7 +413,7 @@ impl Hub {
         {
             let mut links = self.links.lock().unwrap();
             links.retain(|link| {
-                let kept = link.target == Target::This
+                let kept = matches!(link.target, Target::This | Target::Wsl { .. })
                     || wanted
                         .iter()
                         .any(|(id, _, target)| *id == link.id && *target == link.target);
@@ -423,8 +435,47 @@ impl Hub {
         self.changed();
     }
 
+    /// WSL belongs to the signed-in Windows account, not to the shared
+    /// machine list. Discover only running distros; a failed listing must
+    /// neither wake a distro nor erase previously observed sessions.
+    fn discover_wsl(self: &Arc<Self>) {
+        let hub = Arc::downgrade(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("hub-wsl-discovery".into())
+            .spawn(move || {
+                loop {
+                    let Some(strong) = hub.upgrade() else { return };
+                    if strong.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(running) = pi_rpc::remote::wsl::running_distros() {
+                        strong.set_wsl_distros(&running);
+                    }
+                    drop(strong);
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            })
+        {
+            eprintln!("hub: could not discover WSL runtimes: {error}");
+        }
+    }
+
+    fn set_wsl_distros(self: &Arc<Self>, running: &[String]) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let (new, changed) = reconcile_wsl_links(&mut self.links.lock().unwrap(), running);
+        for (id, distro, seen) in new {
+            self.spawn_seen(id, distro.clone(), Target::Wsl { distro }, seen);
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
     /// Let go of every machine.
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         for link in self.links.lock().unwrap().drain(..) {
             link.stop();
         }
@@ -439,14 +490,13 @@ impl Hub {
         let list: Vec<Value> = links
             .iter()
             .filter(|link| !link.itself.load(Ordering::SeqCst))
-            .map(|link| {
-                let this = link.target == Target::This;
-                let name = if this {
-                    this_name.clone()
-                } else {
-                    link.name.lock().unwrap().clone()
+            .filter_map(|link| {
+                let name = match &link.target {
+                    Target::This => this_name.clone(),
+                    Target::Wsl { distro } => format!("{this_name} · WSL · {distro}"),
+                    _ => link.name.lock().unwrap().clone(),
                 };
-                link.seen.lock().unwrap().to_json(&link.id, &name, this)
+                phone_machine(&link.seen.lock().unwrap(), &link.id, &name, &link.target)
             })
             .collect();
         Value::Array(list)
@@ -777,7 +827,10 @@ impl Hub {
             .lock()
             .unwrap()
             .iter()
-            .filter(|link| link.target != Target::This && !link.itself.load(Ordering::SeqCst))
+            .filter(|link| {
+                !matches!(link.target, Target::This | Target::Wsl { .. })
+                    && !link.itself.load(Ordering::SeqCst)
+            })
             .cloned()
             .collect();
         std::thread::scope(|scope| {
@@ -1086,19 +1139,29 @@ impl Hub {
 
     /// Keep `target` connected on a thread of its own.
     fn spawn(self: &Arc<Self>, id: String, name: String, target: Target) {
+        self.spawn_seen(id, name, target, Seen::new());
+    }
+
+    fn spawn_seen(self: &Arc<Self>, id: String, name: String, target: Target, seen: Seen) {
         let (wake, woken) = mpsc::channel();
         let link = Arc::new(Link {
             id,
             name: Mutex::new(name),
             target,
-            seen: Mutex::new(Seen::new()),
+            seen: Mutex::new(seen),
             connection: Mutex::default(),
             pending: Pending::default(),
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
             itself: AtomicBool::new(false),
         });
-        self.links.lock().unwrap().push(link.clone());
+        {
+            let mut links = self.links.lock().unwrap();
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            links.push(link.clone());
+        }
         let hub = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
             .name("hub-link".into())
@@ -1119,10 +1182,69 @@ impl Hub {
                     .ok_or_else(|| anyhow!("this machine's server did not answer"))?;
                 Ok((connection, hello))
             }
+            Target::Wsl { distro } => pi_rpc::remote::wsl::connect_running(distro),
             Target::Ssh { destination, port } => pi_rpc::remote::ssh::connect(destination, *port),
             Target::Tailnet { host, port } => pi_rpc::remote::tailnet::connect(host, *port),
         }
     }
+}
+
+/// Stop links for distros no longer running, retaining their most recent
+/// seen state, and return the runtimes that need a new connection. This
+/// never modifies explicit machine links or launches anything itself.
+fn reconcile_wsl_links(
+    links: &mut Vec<Arc<Link>>,
+    running: &[String],
+) -> (Vec<(String, String, Seen)>, bool) {
+    let mut new = Vec::new();
+    let mut changed = false;
+    for link in links.iter() {
+        if let Target::Wsl { distro } = &link.target
+            && !running.contains(distro)
+            && !link.stopped.load(Ordering::SeqCst)
+        {
+            link.stop();
+            link.seen.lock().unwrap().lost(now_ms());
+            changed = true;
+        }
+    }
+    for distro in running {
+        let id = pi_rpc::remote::wsl::label(distro);
+        if new.iter().any(|(listed, _, _)| *listed == id) {
+            continue;
+        }
+        if let Some(index) = links.iter().position(|link| link.id == id) {
+            if !links[index].stopped.load(Ordering::SeqCst) {
+                continue;
+            }
+            let old = links.remove(index);
+            let seen = old.seen.lock().unwrap().clone();
+            new.push((id, distro.clone(), seen));
+        } else {
+            new.push((id, distro.clone(), Seen::new()));
+        }
+    }
+    changed |= !new.is_empty();
+    (new, changed)
+}
+
+/// An internal WSL route carries its parent Windows host on the phone feed.
+/// A running distro without a Gentle Shell server has never answered and
+/// is not exposed as a selectable runtime. Keep observed offline sessions.
+fn phone_machine(seen: &Seen, id: &str, name: &str, target: &Target) -> Option<Value> {
+    let wsl = match target {
+        Target::Wsl { distro } => Some(distro),
+        _ => None,
+    };
+    if wsl.is_some() && seen.last_seen.is_none() {
+        return None;
+    }
+    let mut entry = seen.to_json(id, name, *target == Target::This);
+    if let Some(distro) = wsl {
+        entry["parentMachine"] = json!(THIS);
+        entry["wslDistro"] = json!(distro);
+    }
+    Some(entry)
 }
 
 /// The machines of the list the hub follows, by fingerprint: their id,
@@ -1286,6 +1408,9 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                 let name = link.name.lock().unwrap().clone();
                 eprintln!("hub: could not reach {}: {error:#}", name);
             }
+        }
+        if link.stopped.load(Ordering::SeqCst) {
+            return;
         }
         link.seen.lock().unwrap().lost(now_ms());
         notify(hub);
@@ -1610,6 +1735,91 @@ mod tests {
         assert_eq!(sessions[1]["id"], "awake");
         assert_eq!(sessions[1]["state"], "idle");
         assert_eq!(sessions[1].get("hibernated"), None);
+    }
+
+    #[test]
+    fn wsl_discovery_retains_offline_sessions_reconnects_once_and_leaves_explicit_links() {
+        let fake = |id: &str, target: Target| {
+            let mut seen = Seen::new();
+            seen.connected(5, Some("linux".into()));
+            seen.listed(vec![session("same", Activity::Working)]);
+            Arc::new(Link {
+                id: id.into(),
+                name: Mutex::new(id.into()),
+                target,
+                seen: Mutex::new(seen),
+                connection: Mutex::default(),
+                pending: Pending::default(),
+                wake: Mutex::default(),
+                stopped: AtomicBool::new(false),
+                itself: AtomicBool::new(false),
+            })
+        };
+        let wsl = fake(
+            "wsl://Ubuntu",
+            Target::Wsl {
+                distro: "Ubuntu".into(),
+            },
+        );
+        let remote = fake(
+            "ssh://other",
+            Target::Ssh {
+                destination: "other".into(),
+                port: None,
+            },
+        );
+        let mut links = vec![wsl.clone(), remote.clone()];
+        let (planned, changed) = reconcile_wsl_links(&mut links, &["Ubuntu".into()]);
+        assert!(planned.is_empty() && !changed);
+        let (planned, changed) = reconcile_wsl_links(&mut links, &[]);
+        assert!(planned.is_empty() && changed);
+        assert!(wsl.stopped.load(Ordering::SeqCst));
+        assert_eq!(wsl.seen.lock().unwrap().status, Status::Unreachable);
+        assert_eq!(wsl.seen.lock().unwrap().sessions.len(), 1);
+        assert!(!remote.stopped.load(Ordering::SeqCst));
+        let (planned, changed) = reconcile_wsl_links(
+            &mut links,
+            &["Ubuntu".into(), "Ubuntu".into(), "Debian".into()],
+        );
+        assert!(changed);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, "ssh://other");
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].0, "wsl://Ubuntu");
+        assert_eq!(planned[0].2.sessions.len(), 1);
+        assert_eq!(planned[1].0, "wsl://Debian");
+        assert!(planned[1].2.sessions.is_empty());
+    }
+
+    #[test]
+    fn wsl_runtime_is_a_child_not_a_configured_machine_and_retains_its_own_route() {
+        let target = Target::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let mut seen = Seen::new();
+        assert!(phone_machine(&seen, "wsl://Ubuntu", "Ubuntu", &target).is_none());
+        seen.connected(10, Some("linux".into()));
+        seen.listed(vec![session("same", Activity::Working)]);
+        let live = phone_machine(&seen, "wsl://Ubuntu", "Ubuntu", &target).unwrap();
+        assert_eq!(live["parentMachine"], THIS);
+        assert_eq!(live["wslDistro"], "Ubuntu");
+        assert_eq!(live["id"], "wsl://Ubuntu");
+        assert_eq!(live["host"], false);
+        assert_eq!(live["sessions"][0]["id"], "same");
+        let windows = phone_machine(&seen, THIS, "PC", &Target::This).unwrap();
+        assert_eq!(windows["host"], true);
+        assert!(windows.get("parentMachine").is_none());
+        assert_eq!(windows["sessions"][0]["id"], "same");
+        seen.lost(20);
+        let offline = phone_machine(&seen, "wsl://Ubuntu", "Ubuntu", &target).unwrap();
+        assert_eq!(offline["status"], "unreachable");
+        assert_eq!(offline["sessions"][0]["state"], "idle");
+        assert!(
+            wanted(&[
+                json!({"name":"Ubuntu","host":"Ubuntu","port":0,"fingerprint":"wsl://Ubuntu"})
+            ])
+            .is_empty()
+        );
     }
 
     #[test]

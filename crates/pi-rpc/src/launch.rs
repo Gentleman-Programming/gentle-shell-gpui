@@ -1661,6 +1661,16 @@ pub fn output_within(
     command: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> Option<(bool, String)> {
+    output_bytes_within(command, timeout)
+        .map(|(ok, bytes)| (ok, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The same bounded process output without decoding it as UTF-8 first.
+/// WSL versions that emit UTF-16 need the original bytes.
+pub(crate) fn output_bytes_within(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<(bool, Vec<u8>)> {
     use std::io::Read as _;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::Instant;
@@ -1719,7 +1729,7 @@ pub fn output_within(
         out.extend_from_slice(&chunk);
     }
     let (status, _) = exited?;
-    Some((status.success(), String::from_utf8_lossy(&out).into_owned()))
+    Some((status.success(), out))
 }
 
 static EXTRA_PATH: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());

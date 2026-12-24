@@ -2464,6 +2464,8 @@
   "phone.ui.need_many": "{n} need you",
   "phone.ui.working_n": "{n} working",
   "phone.ui.filter_label": "Machine filter",
+  "phone.ui.runtime_wsl": "WSL · {distro}",
+  "phone.ui.start_runtime": "Run in",
   "phone.ui.filter_all": "All",
   "phone.ui.group_need": "Needs you",
   "phone.ui.group_error": "Error",
