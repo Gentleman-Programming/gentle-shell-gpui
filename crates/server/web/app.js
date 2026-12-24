@@ -3043,8 +3043,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   // Each run of steps is one line, over its rows, which show once the reader
   // opens it. From one record to the next the lines stay, and only what changed
   // in them is written. Consecutive tool calls in sight are one tight group:
-  // their position says where its card starts and ends.
-  function drawRuns() {
+  // their position says where its card starts and ends. `held` had the focus
+  // before the rows around it were taken out.
+  function drawRuns(held = document.activeElement) {
     // Every step of a run knows its line: the run can lose its first, or split.
     const known = new Map([...lines.values()].flatMap((line) => line.names.map((name) => [name, line])));
     lines = new Map();
@@ -3073,7 +3074,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     for (const line of new Set(known.values())) {
       if (taken.has(line)) continue;
       // Its steps joined another run: that one's line takes the focus.
-      const heir = line.el === document.activeElement && [...taken].find((each) => line.names.some((name) => each.names.includes(name)));
+      const heir = line.el === held && [...taken].find((each) => line.names.some((name) => each.names.includes(name)));
       line.el.remove();
       if (heir) heir.el.focus({ preventScroll: true });
     }
@@ -3134,7 +3135,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
           const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
           for (const item of c.older) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
           drawEarlier();
-          drawRuns();
+          drawRuns(held);
         });
       }
       tx.querySelector(':scope > .line.first')?.remove();
@@ -3153,7 +3154,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     c.dirty.clear();
     c.older = [];
     if (c.replaced === 'loaded') c.replaced = null;
-    drawRuns();
+    drawRuns(held);
     // A line put back, or in another place, keeps the keyboard's focus.
     if (held !== document.activeElement && [...lines.values()].some((line) => line.el === held)) held.focus({ preventScroll: true });
     drawChrome();

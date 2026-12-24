@@ -4764,6 +4764,20 @@ test('two runs that become one leave the focus on its line', async (t) => {
   assert.equal(document.activeElement, first);
 });
 
+test('two runs that a reconnection brings as one leave the focus on its line', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  const says = async (failed) => {
+    stream.fire('snapshot', { messages: [{ role: 'assistant', content: ['a', 'b', 'c', 'd', 'e'].map((id) => calling(id, 'read', { path: id })) },
+      ...['a', 'b', 'c', 'd', 'e'].map((id) => ({ role: 'toolResult', toolCallId: id, content: 'x', isError: failed && id === 'c' }))], state: { isStreaming: true }, questions: [] });
+    await settle();
+  };
+  await says(true);
+  runLines(root)[1].focus();
+  await says(false);
+  assert.equal(runLines(root).length, 1);
+  assert.equal(document.activeElement, runLine(root));
+});
+
 test('a line drawn again rebuilds no row, moves nothing, and writes only what changed', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [
