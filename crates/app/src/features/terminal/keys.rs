@@ -518,7 +518,15 @@ pub(crate) fn encode(
     }
     if press == KeyPress::Release || (events && press == KeyPress::Repeat) {
         return if events {
-            key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, Some(press), false, None))
+            key_codepoint(ks).map_or_else(Vec::new, |cp| {
+                csi_u(
+                    ks,
+                    cp,
+                    Some(press),
+                    false,
+                    associated_text(ks, keyboard, press),
+                )
+            })
         } else {
             Vec::new()
         };
@@ -532,15 +540,21 @@ pub(crate) fn encode(
     // The kitty protocol's disambiguate flag: Esc and a Ctrl chord are told
     // apart from text, as `CSI u` reports. Ctrl+C keeps its byte: it is the
     // interrupt every program reads raw, and the pane's own double press.
+    // A functional key keeps its letter or tilde form: its number is a
+    // parameter of that form, not a codepoint.
     if disambiguate && !ks.modifiers.platform {
         if ks.key == "escape" {
             return escape_report(ks, event);
         }
-        if ks.modifiers.control
-            && !is_interrupt(ks)
-            && let Some(cp) = key_codepoint(ks)
-        {
-            return csi_u(ks, cp, event, alternates, None);
+        if ks.modifiers.control && !is_interrupt(ks) {
+            if let Some(bytes) =
+                legacy_letter_key(ks, event).or_else(|| legacy_tilde_key(ks, event))
+            {
+                return bytes;
+            }
+            if let Some(cp) = key_codepoint(ks) {
+                return csi_u(ks, cp, event, alternates, None);
+            }
         }
     }
     match key_to_bytes_with(ks, app_cursor, disambiguate) {
@@ -2627,5 +2641,67 @@ mod tests {
             assert_eq!(key_to_bytes(&ks(base, Some(""), alt()), false), None);
         }
         assert_eq!(bytes(&ks("b", None, alt())), b"\x1bb");
+    }
+
+    /// With the disambiguate flag alone, a Ctrl chord of a functional key
+    /// keeps its letter or tilde form, as before the flag: the key's kitty
+    /// number is a parameter of that form, not a codepoint for `CSI u`.
+    #[test]
+    fn disambiguate_alone_keeps_ctrl_functional_keys_in_their_legacy_forms() {
+        let kitty = KeyboardModes::DISAMBIGUATE_ESC_CODES;
+        for (key, report) in [
+            ("home", b"\x1b[1;5H".to_vec()),
+            ("pageup", b"\x1b[5;5~".to_vec()),
+        ] {
+            let key_stroke = ks(key, None, ctrl());
+            assert_eq!(
+                encode(&key_stroke, false, kitty, KeyPress::Down, true, false),
+                report,
+                "Ctrl+{key} with the flag alone"
+            );
+        }
+        // An ordinary Ctrl chord is still a `CSI u` report.
+        assert_eq!(
+            encode(
+                &ks("a", None, ctrl()),
+                false,
+                kitty,
+                KeyPress::Down,
+                true,
+                false
+            ),
+            b"\x1b[97;5u"
+        );
+    }
+
+    /// A repeat of a plain key carries its associated text too, with every
+    /// key as escape codes; the release alone carries none.
+    #[test]
+    fn a_repeated_plain_key_reports_its_associated_text() {
+        let modes = KeyboardModes::REPORT_ALL_KEYS_AS_ESC
+            | KeyboardModes::REPORT_EVENT_TYPES
+            | KeyboardModes::REPORT_ASSOCIATED_TEXT;
+        let shift_a = ks("a", Some("A"), shift());
+        assert_eq!(
+            encode(&shift_a, false, modes, KeyPress::Repeat, true, false),
+            b"\x1b[97;2:2;65u"
+        );
+        assert_eq!(
+            encode(&shift_a, false, modes, KeyPress::Release, true, false),
+            b"\x1b[97;2:3u",
+            "a release carries no text"
+        );
+        assert_eq!(
+            encode(
+                &ks("a", None, ctrl()),
+                false,
+                modes,
+                KeyPress::Repeat,
+                true,
+                false
+            ),
+            b"\x1b[97;5:2u",
+            "a Ctrl chord carries no text"
+        );
     }
 }
