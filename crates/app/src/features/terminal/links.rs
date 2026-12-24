@@ -11,9 +11,14 @@ use regex::Regex;
 
 use gentle_core::markdown::paths;
 use gentle_core::system_open::safe_to_open;
+use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
 use rio_vt::crosswords::grid::row::Row;
-use rio_vt::crosswords::square::Square;
+use rio_vt::crosswords::pos::Line;
+use rio_vt::crosswords::square::{Hyperlink, Square, Wide};
+use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::{Crosswords, Mode};
 
+use super::Listener;
 use super::card::{LogicalLine, Shown, link_key, link_lines, runs};
 
 /// S11 (orca-hyperlinks T8; Orca's `terminal-path-exists-cache.ts`): how
@@ -2064,6 +2069,201 @@ fn probe(text: &str, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> 
             .and_then(|span| on_disk(span.path, span.line))
             .or_else(|| known.then(|| on_disk(cwd.join(name), line)).flatten())
     })
+}
+
+/// What the grid shows of a link, read when a frame paints it and again when
+/// a click is to open it: the link's own cells, one character on each side of
+/// them (a whole wide one), and whether each of its rows soft-wraps. The rest
+/// of its rows is left out, so a neighbor in a split or a clock may change.
+#[derive(Clone, PartialEq)]
+pub(super) struct PaintedLink {
+    /// The line of the view's first row, counted from the first ever
+    /// printed: scrolling keeps the lines counted so in place.
+    top: i64,
+    /// The screen it was read on: whether it is the alternate one, its
+    /// columns and its rows. Another one's lines are other text.
+    screen: (bool, usize, usize),
+    /// The link's runs, `(line, first column, cells)`.
+    parts: Vec<(i64, usize, usize)>,
+    rows: Vec<PaintedRow>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PaintedRow {
+    line: i64,
+    wraps: bool,
+    cells: Vec<PaintedCell>,
+}
+
+#[derive(Clone)]
+struct PaintedCell {
+    column: usize,
+    wide: bool,
+    concealed: bool,
+    /// The character and its combining marks; a space for a cell that
+    /// paints none.
+    text: char,
+    marks: Vec<char>,
+    hyperlink: Option<Hyperlink>,
+}
+
+/// A hyperlink is its destination: one printed without an `id` gets a new
+/// id each time, so the same link printed again is still the same.
+impl PartialEq for PaintedCell {
+    fn eq(&self, other: &Self) -> bool {
+        let key = |cell: &Self| (cell.column, cell.wide, cell.concealed, cell.text);
+        key(self) == key(other)
+            && self.marks == other.marks
+            && self.hyperlink.as_ref().map(Hyperlink::uri)
+                == other.hyperlink.as_ref().map(Hyperlink::uri)
+    }
+}
+
+/// The line of the live screen's first row, counted from the first line ever
+/// printed.
+fn screen_top(term: &Crosswords<Listener>) -> i64 {
+    term.lines_evicted() as i64 + term.history_size() as i64
+}
+
+/// The line of the view's first row.
+fn view_top(term: &Crosswords<Listener>) -> i64 {
+    screen_top(term) - term.display_offset() as i64
+}
+
+impl PaintedLink {
+    /// The link a frame draws on `parts`, `(row, first column, cells)` of the
+    /// view. The frame holds the terminal, so the grid is what it draws.
+    pub(super) fn new(
+        term: &Crosswords<Listener>,
+        parts: &[(usize, usize, usize)],
+    ) -> Option<Self> {
+        let top = view_top(term);
+        let parts = parts
+            .iter()
+            .map(|&(row, col, count)| (top + row as i64, col, count))
+            .collect();
+        Self::read(term, top, parts)
+    }
+
+    /// Whether a press may take the link from the frame: the view didn't
+    /// scroll since, and the grid still shows what the frame drew.
+    pub(super) fn is_current(&self, term: &Crosswords<Listener>) -> bool {
+        view_top(term) == self.top && self.still_shown(term)
+    }
+
+    /// Whether the grid still holds the link as the frame drew it, wherever
+    /// the view is now.
+    pub(super) fn still_shown(&self, term: &Crosswords<Listener>) -> bool {
+        Self::read(term, self.top, self.parts.clone()).as_ref() == Some(self)
+    }
+
+    /// `parts` as the grid shows them now; none when it no longer holds one
+    /// of their lines.
+    fn read(
+        term: &Crosswords<Listener>,
+        top: i64,
+        parts: Vec<(i64, usize, usize)>,
+    ) -> Option<Self> {
+        let screen = (
+            term.mode().contains(Mode::ALT_SCREEN),
+            term.columns(),
+            term.screen_lines(),
+        );
+        let view = top..top + term.screen_lines() as i64;
+        let row_at = |line: i64| {
+            let line = line - screen_top(term);
+            let held = -(term.history_size() as i64)..term.screen_lines() as i64;
+            held.contains(&line).then(|| &term.grid[Line(line as i32)])
+        };
+        let wraps = |row: &Row<Square>| row.inner.last().is_some_and(|square| square.wrapline());
+        let mut rows = Vec::new();
+        for &(line, from, count) in &parts {
+            let row = row_at(line)?;
+            let to = from + count;
+            let cells = &row.inner;
+            let before = (0..from.min(cells.len()))
+                .rev()
+                .find(|&at| starts(cells[at]));
+            let after = (to..cells.len()).find(|&at| starts(cells[at]));
+            // At the row's edge the character beside the link is on the row
+            // it wraps from or into, when it does; the text of a row that
+            // doesn't wrap is another line's.
+            if before.is_none() && view.contains(&(line - 1)) {
+                let above = row_at(line - 1)?;
+                let last = above.inner.iter().rposition(|square| starts(*square));
+                let wraps = wraps(above);
+                rows.push(PaintedRow {
+                    line: line - 1,
+                    wraps,
+                    cells: last
+                        .filter(|_| wraps)
+                        .map(|at| painted_cell(term, above, at))
+                        .into_iter()
+                        .collect(),
+                });
+            }
+            let shown = before.unwrap_or(from)..after.map_or(cells.len(), |at| at + 1);
+            rows.push(PaintedRow {
+                line,
+                wraps: wraps(row),
+                cells: shown
+                    .filter(|&at| starts(cells[at]))
+                    .map(|at| painted_cell(term, row, at))
+                    .collect(),
+            });
+            if after.is_none() && wraps(row) && view.contains(&(line + 1)) {
+                let below = row_at(line + 1)?;
+                let first = below.inner.iter().position(|square| starts(*square));
+                rows.push(PaintedRow {
+                    line: line + 1,
+                    // Where the row below ends is no edge of the link.
+                    wraps: false,
+                    cells: first
+                        .map(|at| painted_cell(term, below, at))
+                        .into_iter()
+                        .collect(),
+                });
+            }
+        }
+        Some(Self {
+            top,
+            screen,
+            parts,
+            rows,
+        })
+    }
+}
+
+/// Whether a character starts in the cell: it is no second cell of a wide
+/// one, nor the blank a wide one leaves where it didn't fit.
+fn starts(square: Square) -> bool {
+    !matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer)
+}
+
+/// The cell at `column` of `row`, as the pane paints it: a concealed one
+/// (SGR 8) and one with no character of its own read as blanks.
+fn painted_cell(term: &Crosswords<Listener>, row: &Row<Square>, column: usize) -> PaintedCell {
+    let square = row.inner[column];
+    let c = square.c();
+    let concealed = term
+        .grid
+        .style_of(&square)
+        .flags
+        .contains(StyleFlags::HIDDEN);
+    let blank = concealed || square.is_bg_only() || c.is_control() || c == KITTY_PLACEHOLDER;
+    let extras = square
+        .extras_id_checked()
+        .and_then(|id| term.grid.extras_table.get(id));
+    PaintedCell {
+        column,
+        wide: matches!(square.wide(), Wide::Wide),
+        concealed,
+        text: if blank { ' ' } else { c },
+        marks: extras
+            .filter(|_| !blank)
+            .map_or_else(Vec::new, |extras| extras.zerowidth.clone()),
+        hyperlink: extras.and_then(|extras| extras.hyperlink.clone()),
+    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use card::{
 };
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
 use link_menu::{Choice, Menu, MenuEvent, System, choices, labels, web_labels};
-use links::{Links, ask, repository_root_of};
+use links::{Links, PaintedLink, ask, repository_root_of};
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
     paste_sends_ctrl_v, pasted_paths_text, save_images,
@@ -250,6 +250,14 @@ struct RemoteShell {
     ending_detached: bool,
 }
 
+/// A press on a link: what it opens, what the frame drew of it, and the cell
+/// the press went down on.
+struct PressedLink {
+    target: links::Target,
+    painted: PaintedLink,
+    cell: (Pos, Side),
+}
+
 pub struct TerminalView {
     term: Arc<FairMutex<Crosswords<Listener>>>,
     pty: Option<MachineSender<Msg>>,
@@ -298,15 +306,17 @@ pub struct TerminalView {
     links: Rc<RefCell<Links>>,
     /// Where the last frame painted each link, for the pointer.
     link_bounds: Rc<RefCell<PathBounds>>,
+    /// What the last frame drew of each link, by its index: a click opens
+    /// one only while the grid still shows it.
+    painted_links: Rc<RefCell<Vec<Option<PaintedLink>>>>,
     /// The link under the pointer, if any: painted in the accent.
     hovered_link: Rc<Cell<Option<usize>>>,
     /// S12: the menu over the link under the pointer, while the pointer is
     /// on the link or on the menu.
     link_menu: Option<LinkMenu>,
-    /// The link a plain press went down on, what it opens, and the cell it
-    /// went down on: released on the same link, opening the same thing,
-    /// without leaving that cell, it opens (S15 of PR #1310).
-    pressed_link: Option<(usize, links::Target, Pos, Side)>,
+    /// The link a plain press went down on: released on a link that opens
+    /// the same thing, without leaving the cell, it opens (S15 of PR #1310).
+    pressed_link: Option<PressedLink>,
     /// Where the pointer is, while it is over the pane: the hover follows
     /// a path that moves under it.
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
@@ -811,6 +821,7 @@ impl TerminalView {
             spans: Rc::new(RefCell::new(PathSpans::default())),
             links: Rc::new(RefCell::new(Links::default())),
             link_bounds: Rc::new(RefCell::new(Vec::new())),
+            painted_links: Default::default(),
             hovered_link: Rc::new(Cell::new(None)),
             link_menu: None,
             pressed_link: None,
@@ -1668,15 +1679,21 @@ impl TerminalView {
         if selecting {
             let (point, side) = self.grid_point(event.position);
             // A plain press on a link may open it: released on the same
-            // link, without leaving the cell it went down on.
+            // link, without leaving the cell it went down on. The link is
+            // the last frame's: when the program wrote over it since, the
+            // user pressed on what is no longer there, and nothing opens.
             self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
                 .then(|| hovered_path(&self.link_bounds.borrow(), event.position))
                 .flatten()
                 .and_then(|(link, _)| {
-                    self.links
-                        .borrow()
-                        .span(link)
-                        .map(|span| (link, span.target(), point, side))
+                    let target = self.links.borrow().span(link)?.target();
+                    let painted = self.painted_links.borrow().get(link)?.clone()?;
+                    let current = painted.is_current(&self.term.lock());
+                    current.then_some(PressedLink {
+                        target,
+                        painted,
+                        cell: (point, side),
+                    })
                 });
             let mut term = self.term.lock();
             match term.selection.as_mut() {
@@ -1789,7 +1806,7 @@ impl TerminalView {
         if self
             .pressed_link
             .as_ref()
-            .is_some_and(|(_, _, at, on)| (*at, *on) != (point, side))
+            .is_some_and(|pressed| pressed.cell != (point, side))
         {
             self.pressed_link = None;
         }
@@ -1826,24 +1843,22 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
-        let link = self.pressed_link.take().filter(|(link, target, ..)| {
+        let link = self.pressed_link.take().and_then(|pressed| {
             // The link in the pressed cell is the pressed one only while it
-            // opens what the pressed one opened.
-            hovered_path(&self.link_bounds.borrow(), event.position).is_some_and(|(over, _)| {
-                over == *link
-                    && self
-                        .links
-                        .borrow()
-                        .span(over)
-                        .is_some_and(|span| span.target() == *target)
-            })
+            // opens what the pressed one opened, and the grid still shows it
+            // as it was pressed. Its index may be another: a link elsewhere
+            // in the pane came or went since.
+            let (over, _) = hovered_path(&self.link_bounds.borrow(), event.position)?;
+            let target = self.links.borrow().span(over)?.target();
+            let shown = pressed.painted.still_shown(&self.term.lock());
+            (shown && target == pressed.target).then_some(over)
         });
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             term.selection = None;
         }
         drop(term);
-        if let Some((link, ..)) = link {
+        if let Some(link) = link {
             self.open_link(link, cx);
         }
         cx.notify();
@@ -2379,6 +2394,8 @@ struct Frame {
     hovered: Option<Hovered>,
     /// Where the frame painted each link, with its link.
     link_bounds: PathBounds,
+    /// What the frame draws of each link, by its index.
+    painted_links: Vec<Option<PaintedLink>>,
     /// The link under the pointer, as this frame's hitboxes have it.
     hovered_link: Option<usize>,
     /// Images the engine dropped since the last repaint; their textures
@@ -2561,6 +2578,7 @@ fn build_frame(
         paths: Vec::new(),
         path_bounds: Vec::new(),
         link_bounds: Vec::new(),
+        painted_links: Vec::new(),
         hovered_link: None,
         hovered: hovered.pasted,
         freed: std::mem::take(&mut images.dropped),
@@ -2621,6 +2639,9 @@ fn build_frame(
         wraps_in: wraps_in(term),
     };
     for (link, span) in paths.links.get(&rows, &shown, uri_of).iter().enumerate() {
+        frame
+            .painted_links
+            .push(PaintedLink::new(term, &span.parts));
         for &(row, col, count) in &span.parts {
             // Each run of shown cells of the link's run, `from` to `column`.
             let mut from = None;
@@ -3094,6 +3115,7 @@ impl Render for TerminalView {
         let spans = self.spans.clone();
         let links = self.links.clone();
         let link_bounds = self.link_bounds.clone();
+        let painted_links = self.painted_links.clone();
         let link_hovered = self.hovered_link.clone();
         let selecting = self.selecting;
         // A remote shell's paths are on another computer: never links.
@@ -3180,6 +3202,7 @@ impl Render for TerminalView {
                 }
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
                 *link_bounds.borrow_mut() = frame.link_bounds.clone();
+                *painted_links.borrow_mut() = std::mem::take(&mut frame.painted_links);
                 // S11 (orca-hyperlinks T8): the candidates the frame has no
                 // answer for are asked off the UI thread, in one batch; the
                 // answers are kept, and the pane repaints to show them.
@@ -8142,6 +8165,229 @@ bind '"\C-v": "handed\n"'
             "read again by the frame"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pane drawn again with what the program wrote.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn repaint(view: &Entity<super::TerminalView>, cx: &mut VisualTestContext) {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+
+    /// What a click at `at` opens in the browser.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn click_opens(
+        cx: &mut VisualTestContext,
+        at: gpui::Point<gpui::Pixels>,
+        held: impl FnOnce(&mut VisualTestContext),
+    ) -> Option<String> {
+        // The opener keeps the last address: this one means none since.
+        const NONE: &str = "none:";
+        cx.update(|_, cx| cx.open_url(NONE));
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        held(cx);
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.opened_url().filter(|url| url != NONE)
+    }
+
+    /// Each case, `(name, painted, change, opens)`: the pane paints
+    /// `painted`, with a link to `url` under column 10 of row 2.
+    /// A click opens it; one with `change` written before the press, or
+    /// while the button is held (repainted before the release or not), opens
+    /// it only when `opens`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_clicks(
+        cx: &mut gpui::TestAppContext,
+        url: &str,
+        cases: &[(&str, String, String, bool)],
+    ) {
+        let (view, mut cx, _rx) = reporting_pane(cx);
+        let cx = &mut cx;
+        let at = cell_point(&view, cx, 2, 10);
+        for (name, painted, change, opens) in cases {
+            let paint = |cx: &mut VisualTestContext| {
+                program_wrote(&view, cx, b"\x1b[0m\x1b[2J");
+                program_wrote(&view, cx, painted.as_bytes());
+                repaint(&view, cx);
+            };
+            let expected = opens.then_some(url);
+            paint(cx);
+            let unchanged = click_opens(cx, at, |_| {});
+            assert_eq!(unchanged.as_deref(), Some(url), "{name}: unchanged");
+            paint(cx);
+            program_wrote(&view, cx, change.as_bytes());
+            let opened = click_opens(cx, at, |_| {});
+            assert_eq!(opened.as_deref(), expected, "{name}: before the press");
+            for repainted in [false, true] {
+                paint(cx);
+                let opened = click_opens(cx, at, |cx| {
+                    program_wrote(&view, cx, change.as_bytes());
+                    if repainted {
+                        repaint(&view, cx);
+                    }
+                });
+                assert_eq!(
+                    opened.as_deref(),
+                    expected,
+                    "{name}: while held, repainted: {repainted}"
+                );
+            }
+        }
+    }
+
+    /// A web address opens only while the grid shows what the frame drew of
+    /// it: its cells and the ones beside them. The rest of its row may change.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_web_address_the_program_wrote_over_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let row = "\x1b[3;1Hsee https://e.com/a now and then";
+        let concealed = "\x1b[3;1Hsee https://e.com/a\x1b[8mbc\x1b[0m now";
+        let cases = [
+            ("replaced", row, "\x1b[3;5Hhttps://e.com/b", false),
+            ("trailing edge", row, "\x1b[3;20Hb", false),
+            ("leading edge", row, "\x1b[3;4H(", false),
+            ("combining mark", row, "\x1b[3;19Ha\u{301}", false),
+            ("revealed", concealed, "\x1b[3;20Hbc", false),
+            (
+                "still concealed",
+                concealed,
+                "\x1b[3;20H\x1b[8mxy\x1b[0m",
+                true,
+            ),
+            ("same text", row, row, true),
+            ("elsewhere on the row", row, "\x1b[3;1Hx\x1b[3;22Hxyz", true),
+            ("a link above", row, "\x1b[1;1Hhttps://e.com/z", true),
+        ];
+        let cases = cases.map(|(name, painted, change, opens)| {
+            (name, painted.to_string(), change.to_string(), opens)
+        });
+        assert_clicks(cx, "https://e.com/a", &cases);
+    }
+
+    /// The same for an OSC 8 hyperlink, between wide characters: its
+    /// destination and its extent count, its identity does not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_osc_8_link_the_program_wrote_over_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The label is on columns 4 to 16, a wide character on each side.
+        let link = |uri: &str, label: &str| format!("\x1b]8;;{uri}\x07{label}\x1b]8;;\x07");
+        let same = link("https://e.com/a", "documentation");
+        let row = format!("\x1b[3;1Hab\u{754c}{same}\u{754c} then");
+        let other = link("https://e.com/b", "documentation");
+        let grown = link("https://e.com/a", "\u{754c}");
+        let cases = [
+            ("destination", format!("\x1b[3;5H{other}"), false),
+            ("shrunk", "\x1b[3;17Hn".to_string(), false),
+            ("grown", format!("\x1b[3;18H{grown}"), false),
+            ("leading wide", "\x1b[3;3H\u{8a9e}".to_string(), false),
+            ("trailing wide", "\x1b[3;18H\u{8a9e}".to_string(), false),
+            ("leading made narrow", "\x1b[3;3H  ".to_string(), false),
+            ("reprinted without an id", format!("\x1b[3;5H{same}"), true),
+            (
+                "elsewhere on the row",
+                "\x1b[3;1Hxy\x1b[3;21Hx".to_string(),
+                true,
+            ),
+        ];
+        let cases = cases.map(|(name, change, opens)| (name, row.clone(), change, opens));
+        assert_clicks(cx, "https://e.com/a", &cases);
+    }
+
+    /// The same at a row's edge: the rows a link wraps over, and whether a
+    /// row wraps into or out of the link's, are part of it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_web_address_whose_wrap_changed_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let columns = {
+            let (view, cx, _rx) = reporting_pane(cx);
+            view.read_with(&cx, |view, _| view.term.lock().columns())
+        };
+        // The place `back` cells before the end of row 1.
+        let end = |back: usize| format!("\x1b[2;{}H", columns - back + 1);
+        let above = format!("{}x\r\nhttps://e.com/a", end(1));
+        let cases = [
+            (
+                "wrapped into",
+                above.clone(),
+                format!("{}xhttps://e.com/a", end(1)),
+                false,
+            ),
+            ("another line above", above, format!("{}y", end(1)), true),
+        ];
+        assert_clicks(cx, "https://e.com/a", &cases);
+
+        // An address over rows 1 and 2, clicked on row 2.
+        let (head, tail) = ("https://e.com/", "a".repeat(20));
+        let url = format!("{head}{tail}");
+        let start = end(head.len());
+        let wrapped = format!("{start}{url}");
+        let cases = [
+            ("same text", wrapped.clone(), wrapped.clone(), true),
+            (
+                "unwrapped",
+                wrapped.clone(),
+                format!("{start}{head}\r\n{tail}"),
+                false,
+            ),
+            (
+                "another row of the link",
+                wrapped.clone(),
+                format!("{start}https://f.com/{tail}"),
+                false,
+            ),
+            (
+                "elsewhere on its rows",
+                wrapped,
+                "\x1b[2;1Hxyz\x1b[3;30Hxyz".to_string(),
+                true,
+            ),
+        ];
+        assert_clicks(cx, &url, &cases);
+
+        // An address that fills row 2, over a row it doesn't wrap into.
+        let url = format!("{head}{}", "a".repeat(columns - head.len()));
+        let cases = [(
+            "wrapped out of",
+            format!("\x1b[3;1H{url}\r\ntail"),
+            format!("\x1b[3;1H{url}tail"),
+            false,
+        )];
+        assert_clicks(cx, &url, &cases);
+    }
+
+    /// A view that scrolled since its last frame has other text under the
+    /// pointer than the user sees, even where the rows read the same:
+    /// nothing opens until it is painted again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_the_view_scrolled_under_opens_nothing_until_repainted(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, _rx) = reporting_pane(cx);
+        let row = "\r\nsee https://e.com/a now";
+        program_wrote(&view, &mut cx, row.repeat(200).as_bytes());
+        repaint(&view, &mut cx);
+        let at = cell_point(&view, &cx, 2, 10);
+        let opened = Some("https://e.com/a".to_string());
+        assert_eq!(click_opens(&mut cx, at, |_| {}), opened, "unchanged");
+        program_wrote(&view, &mut cx, row.as_bytes());
+        assert_eq!(click_opens(&mut cx, at, |_| {}), None, "output scrolled it");
+        assert_eq!(click_opens(&mut cx, at, |_| {}), opened, "painted again");
+        view.read_with(&cx, |view, _| {
+            let up = rio_vt::crosswords::grid::Scroll::Delta(1);
+            view.term.lock().scroll_display(up);
+        });
+        assert_eq!(
+            click_opens(&mut cx, at, |_| {}),
+            None,
+            "the user scrolled it"
+        );
+        assert_eq!(click_opens(&mut cx, at, |_| {}), opened, "painted again");
     }
 
     /// S10: a link spelled as a full path to a file outside the pane's folder
