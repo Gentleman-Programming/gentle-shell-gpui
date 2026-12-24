@@ -354,6 +354,20 @@ fn shifted_char(ks: &Keystroke) -> Option<char> {
     }
 }
 
+/// The shifted key of the alternate-key report: for an Alt chord of an
+/// ASCII letter, the letter's uppercase, since what the platform composes
+/// (macOS Option+Shift+A, `Å`) is no shifted key; for any other key, the
+/// character Shift types on it.
+fn shifted_alternate(ks: &Keystroke) -> Option<char> {
+    if ks.modifiers.alt
+        && let Some(base) = single_char(&ks.key)
+        && base.is_ascii_alphabetic()
+    {
+        return Some(base.to_ascii_uppercase());
+    }
+    shifted_char(ks)
+}
+
 /// The kitty `CSI u` form: `ESC [ key[:shifted[:base]] ; modifiers[:event][;text] u`.
 /// The shifted and base keys are reported only under Shift: a character
 /// another modifier composes (macOS Option+B, `∫`) is no shifted key.
@@ -367,7 +381,7 @@ fn csi_u(
     let mut key = codepoint.to_string();
     if alternates
         && ks.modifiers.shift
-        && let (Some(shifted), Some(base)) = (shifted_char(ks), single_char(&ks.key))
+        && let (Some(shifted), Some(base)) = (shifted_alternate(ks), single_char(&ks.key))
         && shifted != base
     {
         key.push_str(&format!(":{}:{}", shifted as u32, base as u32));
@@ -2738,6 +2752,48 @@ mod tests {
                 false
             ),
             b"\x1b[97;5:2u"
+        );
+    }
+
+    /// With the alternate keys asked for, an Alt chord of a letter reports
+    /// the letter's shifted form from the base key, not the glyph Option
+    /// composes on macOS (Option+Shift+A, `Å`); a shifted symbol the
+    /// platform gives (Shift+Alt+2, `@`) is reported as is, on press, repeat
+    /// and release alike.
+    #[test]
+    fn alt_shift_letters_report_the_base_letters_shifted_alternate() {
+        let modes = KeyboardModes::REPORT_ALL_KEYS_AS_ESC
+            | KeyboardModes::REPORT_EVENT_TYPES
+            | KeyboardModes::REPORT_ALTERNATE_KEYS;
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let option_shift_a = ks("a", Some("Å"), alt_shift);
+        assert_eq!(
+            encode(&option_shift_a, false, modes, KeyPress::Down, true, false),
+            b"\x1b[97:65:97;4u"
+        );
+        assert_eq!(
+            encode(&option_shift_a, false, modes, KeyPress::Repeat, true, false),
+            b"\x1b[97:65:97;4:2u"
+        );
+        assert_eq!(
+            encode(
+                &option_shift_a,
+                false,
+                modes,
+                KeyPress::Release,
+                true,
+                false
+            ),
+            b"\x1b[97:65:97;4:3u"
+        );
+        let alt_shift_2 = ks("2", Some("@"), alt_shift);
+        assert_eq!(
+            encode(&alt_shift_2, false, modes, KeyPress::Down, true, false),
+            b"\x1b[50:64:50;4u"
         );
     }
 }
