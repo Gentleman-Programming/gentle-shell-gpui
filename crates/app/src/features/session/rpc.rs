@@ -389,7 +389,10 @@ impl SessionView {
                 cx.background_executor()
                     .timer(desktop::sections::QUESTION_GRACE)
                     .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_chrome(cx);
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -1258,6 +1261,8 @@ impl SessionView {
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
+        } else {
+            self.run_pending_prompt(cx);
         }
     }
 

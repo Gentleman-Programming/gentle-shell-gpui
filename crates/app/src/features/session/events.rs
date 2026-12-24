@@ -330,6 +330,7 @@ impl SessionView {
             self.extension.dialogs.push_back(Dialog {
                 id: request.id,
                 method: request.method,
+                arrived: Instant::now(),
             });
             if first {
                 if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
@@ -770,6 +771,35 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         self.answer_dialog_at(0, answer, window, cx);
+    }
+
+    /// Answer the question `id` ([`Self::question`]) if it is still the one in
+    /// front and `answer` fits it. Otherwise, or when the backend can't take
+    /// the answer, nothing changes and it returns false.
+    #[allow(dead_code)]
+    pub(crate) fn answer_question(
+        &mut self,
+        id: &str,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let fits = self
+            .extension
+            .dialogs
+            .front()
+            .is_some_and(|dialog| dialog.id == id && dialog.method.accepts(&answer));
+        let delivered = fits
+            && self
+                .link()
+                .is_some_and(|link| link.respond_ui(id, answer).is_ok());
+        if delivered {
+            self.extension.dialogs.pop_front();
+            self.prepare_dialog(window, cx);
+            self.sync_chrome(cx);
+            cx.notify();
+        }
+        delivered
     }
 
     fn answer_dialog_at(

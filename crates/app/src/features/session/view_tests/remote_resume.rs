@@ -701,6 +701,17 @@ fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext)
                     assert!(v.live.relay.is_none(), "{kind}");
                 });
             }
+            // Read from outside, the session said what its live end does.
+            view.update_in(cx, |v, w, cx| {
+                let said = ["message_start", "message_end"].map(|kind| {
+                    let content = json!([{"type": "text", "text": "Live"}]);
+                    let message = json!({"role": "assistant", "content": content});
+                    Incoming::Event(json!({"type": kind, "message": message}))
+                });
+                v.handle_batch(said, w, cx);
+                assert!(v.history.is_detached());
+                assert_eq!(v.last_said(), Some("Live"));
+            });
         }
     }
 }

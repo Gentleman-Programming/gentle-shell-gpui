@@ -1,0 +1,603 @@
+//! What the Command center reads of a session and sends to it from outside
+//! its tab (`command_center.rs`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gentle_core::transcript::Item;
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
+use serde_json::{Value, json};
+
+#[cfg(unix)]
+use super::{Backend, composer_text, read_commands, type_in_composer};
+use super::{SessionView, response, seed, tab, widget};
+use crate::features::session::SessionEvent;
+use crate::features::session::command_center::{QuestionKind, SubagentState};
+use crate::features::session::state::desktop::sections::QUESTION_GRACE;
+use crate::features::session::state::{BackendStatus, Preload};
+
+fn select(options: &[&str]) -> UiMethod {
+    UiMethod::Select {
+        title: "Pick one".into(),
+        options: options.iter().map(|option| (*option).into()).collect(),
+    }
+}
+
+fn ask(view: &Entity<SessionView>, cx: &mut VisualTestContext, id: &str, method: UiMethod) {
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: id.into(),
+                timeout: None,
+                method,
+            },
+            window,
+            cx,
+        );
+    });
+}
+
+fn events(view: &Entity<SessionView>, cx: &mut VisualTestContext, events: &[Value]) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(events.iter().cloned().map(Incoming::Event), window, cx);
+    });
+}
+
+fn question_id(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |view, _| view.question().map(|question| question.id))
+}
+
+/// The answers the backend was given: which question, and its value.
+#[cfg(unix)]
+fn answers(backend: &Backend) -> Vec<(String, String)> {
+    read_commands(backend)
+        .iter()
+        .filter(|command| command["type"] == "extension_ui_response")
+        .map(|command| {
+            let text = |key: &str| command[key].as_str().unwrap_or_default().to_string();
+            (text("id"), text("value"))
+        })
+        .collect()
+}
+
+/// The front question, as each kind is answered, and the next one's arrival
+/// after the first's.
+#[gpui::test]
+fn the_question_says_how_it_is_answered(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    assert_eq!(question_id(&view, cx), None);
+    let kinds = [
+        (
+            select(&["Yes", "No"]),
+            "Pick one",
+            QuestionKind::Choose(vec!["Yes".into(), "No".into()]),
+        ),
+        (
+            UiMethod::Confirm {
+                title: "Push?".into(),
+                message: "To main".into(),
+            },
+            "Push?",
+            QuestionKind::Confirm {
+                message: "To main".into(),
+            },
+        ),
+        (
+            UiMethod::Input {
+                title: "Name".into(),
+                placeholder: Some("yours".into()),
+            },
+            "Name",
+            QuestionKind::Write {
+                placeholder: Some("yours".into()),
+            },
+        ),
+        (
+            UiMethod::Editor {
+                title: "Edit".into(),
+                prefill: None,
+            },
+            "Edit",
+            QuestionKind::OpenSession,
+        ),
+        // Each choice of a multi-select asks the same list again.
+        (
+            select(&["[ ] Rust", "[x] Go", "Done"]),
+            "Pick one",
+            QuestionKind::OpenSession,
+        ),
+    ];
+    for (n, (method, ..)) in kinds.iter().enumerate() {
+        ask(&view, cx, &n.to_string(), method.clone());
+    }
+    let mut before = None;
+    for (n, (_, title, kind)) in kinds.into_iter().enumerate() {
+        view.update_in(cx, |view, window, cx| {
+            let question = view.question().expect("a question");
+            assert_eq!(question.id, n.to_string());
+            assert_eq!(question.title, title);
+            assert_eq!(question.kind, kind);
+            assert!(before.is_none_or(|before| before <= question.arrived));
+            before = Some(question.arrived);
+            view.answer_dialog(UiAnswer::Cancelled, window, cx);
+        });
+    }
+    assert_eq!(question_id(&view, cx), None);
+}
+
+/// A question the app gets no dialog for opens its session, once its grace
+/// ran out, and the window hears of it then.
+#[gpui::test]
+fn a_question_for_the_terminal_opens_its_session(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        let probe = view.desktop.ready(true).sends.remove(0);
+        let snapshot = view
+            .desktop
+            .ui(&response(
+                probe.request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot"], "events": ["session_snapshot"],
+                }),
+            ))
+            .sends
+            .remove(0);
+        view.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {"session": {}}}),
+        ));
+        let question = widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": 2, "event": "session_snapshot",
+            "data": {"sections": {"pendingQuestion": {
+                "kind": "consent", "tool": null, "toolCallId": null,
+                "question": "Allow the push?", "header": null, "options": [], "multi": false,
+                "custom": false, "questions": [], "promptKind": null, "terminalOnly": true,
+                "openedAt": "2026-11-17T10:00:00Z",
+            }}},
+        }));
+        view.receive_ui(question, window, cx);
+        assert!(view.question().is_none(), "its dialog may still come");
+    });
+    let (changes, _changes) = chrome_changes(&view, cx);
+    std::thread::sleep(QUESTION_GRACE);
+    cx.executor().advance_clock(QUESTION_GRACE);
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let question = view.question().expect("a question");
+        assert_eq!(question.title, "Allow the push?");
+        assert_eq!(question.kind, QuestionKind::OpenSession);
+    });
+    assert_eq!(*changes.borrow(), 1);
+}
+
+/// How many times the window was told the chrome changed, while the
+/// subscription lives.
+fn chrome_changes(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+) -> (Rc<RefCell<usize>>, gpui_kit::Subscription) {
+    let count: Rc<RefCell<usize>> = Rc::default();
+    let seen = count.clone();
+    let subscription = cx.cx.update(|cx| {
+        cx.subscribe(view, move |_, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::ChromeChanged) {
+                *seen.borrow_mut() += 1;
+            }
+        })
+    });
+    (count, subscription)
+}
+
+/// The session needs the user before and after: only the question changed.
+#[gpui::test]
+fn the_window_hears_when_one_question_follows_another(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    ask(&view, cx, "a", select(&["Yes"]));
+    ask(&view, cx, "b", select(&["Yes"]));
+    let (changes, _changes) = chrome_changes(&view, cx);
+    events(
+        &view,
+        cx,
+        &[json!({"type": pi_rpc::remote::RESOLVED, "id": "a"})],
+    );
+    assert_eq!(question_id(&view, cx).as_deref(), Some("b"));
+    assert_eq!(*changes.borrow(), 1);
+    // Nothing the window shows changed: it is not told again.
+    events(&view, cx, &[json!({"type": "queue_update"})]);
+    assert_eq!(*changes.borrow(), 1);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_answer_reaches_only_the_question_it_was_for(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    ask(&view, cx, "a", select(&["Yes", "No"]));
+    ask(
+        &view,
+        cx,
+        "b",
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        },
+    );
+    let answer = |cx: &mut VisualTestContext, id: &str, value: &str| {
+        view.update_in(cx, |view, window, cx| {
+            view.answer_question(id, UiAnswer::Value(value.into()), window, cx)
+        })
+    };
+    assert!(!answer(cx, "b", "early"), "b waits behind a");
+    assert_eq!(question_id(&view, cx).as_deref(), Some("a"));
+    assert!(answer(cx, "a", "No"));
+
+    // `b` is in front now, with something typed: a late answer to `a`
+    // neither answers it nor clears what was typed.
+    view.update_in(cx, |view, window, cx| {
+        view.dialog_input
+            .update(cx, |state, cx| state.set_value("half", window, cx));
+    });
+    let shown = view.read_with(cx, |view, _| view.question());
+    assert!(!answer(cx, "a", "Yes"));
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.question(), shown);
+        assert_eq!(view.dialog_text(cx), "half");
+    });
+
+    backend.settle(&view, cx, |_| true);
+    assert_eq!(answers(&backend), [("a".to_string(), "No".to_string())]);
+    backend.stop(&view, cx);
+}
+
+/// With no backend to take it, the answer isn't delivered and the question
+/// stays.
+#[gpui::test]
+fn an_answer_nobody_takes_leaves_the_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    ask(&view, cx, "a", select(&["Yes"]));
+    let delivered = view.update_in(cx, |view, window, cx| {
+        view.answer_question("a", UiAnswer::Value("Yes".into()), window, cx)
+    });
+    assert!(!delivered);
+    assert_eq!(question_id(&view, cx).as_deref(), Some("a"));
+}
+
+/// The dialog's own controls still answer whatever is in front.
+#[cfg(unix)]
+#[gpui::test]
+fn answer_dialog_still_answers_the_front_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    for id in ["a", "b"] {
+        ask(&view, cx, id, select(&["Yes", "No"]));
+    }
+    for (value, next) in [("Yes", Some("b")), ("No", None)] {
+        view.update_in(cx, |view, window, cx| {
+            view.answer_dialog(UiAnswer::Value(value.into()), window, cx)
+        });
+        assert_eq!(question_id(&view, cx).as_deref(), next);
+    }
+    backend.settle(&view, cx, |_| true);
+    let sent = answers(&backend);
+    backend.stop(&view, cx);
+    assert_eq!(
+        sent,
+        [("a", "Yes"), ("b", "No")].map(|(id, value)| (id.to_string(), value.to_string()))
+    );
+}
+
+#[gpui::test]
+fn the_subagents_say_their_state_and_step(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    // The structured channel's.
+    seed(&view, &[], cx);
+    view.read_with(cx, |view, _| {
+        let subagents = view.subagents();
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0].id, "agent-1");
+        assert_eq!(subagents[0].agent, "worker");
+        assert_eq!(subagents[0].label, None);
+        assert_eq!(subagents[0].state, SubagentState::Running);
+        assert_eq!(subagents[0].doing.as_deref(), Some("writing"));
+    });
+}
+
+/// The `gentle-agents` widget's, of a Shell without the channel.
+#[gpui::test]
+fn the_widgets_subagents_say_their_state_and_step(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let states = [
+        ("running", SubagentState::Running),
+        ("queued", SubagentState::Waiting),
+        ("waiting", SubagentState::Waiting),
+        ("completed", SubagentState::Finished),
+        ("failed", SubagentState::Failed),
+        ("timed_out", SubagentState::Failed),
+        ("cancelled", SubagentState::Stopped),
+    ];
+    let tasks: Vec<Value> = states
+        .iter()
+        .map(|(status, _)| {
+            json!({"summary": {"id": status, "agent": "explore", "label": "Map auth",
+                               "status": status, "lastStep": "reading auth.ts"}})
+        })
+        .collect();
+    let document = json!({"schema": "gentle-agents.activity/v1", "summary": {}, "tasks": tasks});
+    ask(
+        &view,
+        cx,
+        "w",
+        UiMethod::SetWidget {
+            key: "gentle-agents".into(),
+            lines: Some(vec![document.to_string()]),
+            placement: None,
+        },
+    );
+    view.read_with(cx, |view, _| {
+        let subagents = view.subagents();
+        assert_eq!(subagents.len(), states.len());
+        for (status, state) in states {
+            let subagent = subagents.iter().find(|s| s.id == status).unwrap();
+            assert_eq!(subagent.state, state, "{status}");
+            assert_eq!(subagent.label.as_deref(), Some("Map auth"));
+            assert_eq!(subagent.doing.as_deref(), Some("reading auth.ts"));
+        }
+    });
+}
+
+#[gpui::test]
+fn the_last_thing_said_follows_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let said = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.last_said().map(str::to_string))
+    };
+    let message = |kind: &str, content: Value| json!({"type": kind, "message": {"role": "assistant", "content": content}});
+    let text = |text: &str| json!([{"type": "text", "text": text}]);
+    assert_eq!(said(cx), None);
+
+    events(
+        &view,
+        cx,
+        &[
+            message("message_start", json!([])),
+            message("message_end", text("First.")),
+        ],
+    );
+    assert_eq!(said(cx).as_deref(), Some("First."));
+
+    // Tools, notices, and an answer with no text yet leave it.
+    events(
+        &view,
+        cx,
+        &[
+            json!({"type": "tool_execution_start", "toolCallId": "t", "toolName": "read", "args": {}}),
+            message("message_start", json!([])),
+        ],
+    );
+    view.update(cx, |view, cx| view.note("noted".into(), cx));
+    assert_eq!(said(cx).as_deref(), Some("First."));
+
+    // What streams is said as it comes.
+    events(
+        &view,
+        cx,
+        &[json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "text_delta", "contentIndex": 0, "delta": "Sec"}})],
+    );
+    assert_eq!(said(cx).as_deref(), Some("Sec"));
+    // It ended with no text after all: back to the one before.
+    events(&view, cx, &[message("message_end", json!([]))]);
+    assert_eq!(said(cx).as_deref(), Some("First."));
+
+    // Another conversation.
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        view.sync_view(cx);
+    });
+    assert_eq!(said(cx), None);
+}
+
+/// Reading it looks at one message, however long the conversation: a change
+/// the tab was not told of is not found by a search.
+#[gpui::test]
+fn reading_the_last_thing_said_searches_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![gentle_core::transcript::Block::Text("Unseen".into())],
+            streaming: false,
+            error: None,
+        });
+        assert_eq!(view.last_said(), None);
+    });
+}
+
+/// A message goes as typing it would: a prompt, a steer while a turn runs,
+/// a `!command` to the shell. The composer keeps its draft.
+#[cfg(unix)]
+#[gpui::test]
+fn a_message_goes_as_the_composer_sends_it(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    type_in_composer(&view, cx, "draft");
+    let send = |cx: &mut VisualTestContext, text: &str| {
+        view.update_in(cx, |view, window, cx| view.send_message(text, window, cx))
+    };
+    assert!(!send(cx, "  \n"), "nothing to send");
+    assert!(send(cx, "go on"));
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
+    view.update(cx, |view, _| view.transcript.running = true);
+    assert!(send(cx, "faster"));
+    assert!(send(cx, "!ls"));
+    // Another conversation is opening: it would land in the wrong one.
+    view.update(cx, |view, _| view.fork_pending = true);
+    assert!(!send(cx, "lost?"));
+    let sent: Vec<Value> = {
+        // `Backend::settle` reads up to its first marker: wait on the log.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !read_commands(&backend).iter().any(|c| c["type"] == "bash") {
+            assert!(std::time::Instant::now() < deadline);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        read_commands(&backend)
+            .into_iter()
+            .filter(|c| matches!(c["type"].as_str(), Some("prompt" | "bash")))
+            .collect()
+    };
+    assert_eq!(composer_text(&view, cx), "draft");
+    backend.stop(&view, cx);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["type"], "prompt");
+    assert_eq!(sent[0]["message"], "go on");
+    assert_eq!(sent[0]["streamingBehavior"], Value::Null);
+    assert_eq!(sent[1]["streamingBehavior"], "steer");
+    assert_eq!(sent[1]["message"], "faster");
+    assert_eq!(sent[2]["command"], "ls");
+}
+
+/// A session still starting keeps the message for when it is up, one at a
+/// time; one that stopped, or whose folder is gone, takes none.
+#[gpui::test]
+fn a_message_waits_for_the_start_or_is_refused(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        assert!(view.send_message("first", window, cx));
+        assert_eq!(view.backend.pending_prompt.as_deref(), Some("first"));
+        assert!(!view.send_message("second", window, cx));
+        assert_eq!(view.backend.pending_prompt.take().as_deref(), Some("first"));
+
+        for status in [
+            BackendStatus::Exited(None),
+            BackendStatus::Failed("no".into()),
+            BackendStatus::FolderMissing,
+        ] {
+            view.backend.status = status;
+            assert!(!view.send_message("hello", window, cx));
+            assert_eq!(view.backend.pending_prompt, None);
+        }
+
+        // Not started: its start says at once that the folder is gone.
+        view.backend.started = false;
+        view.cwd = std::env::temp_dir().join("gs-command-center-no-such-folder");
+        assert!(!view.send_message("hello", window, cx));
+        assert!(view.backend.started);
+        assert_eq!(view.backend.pending_prompt, None);
+    });
+}
+
+/// A Select takes one of its options and nothing else: its server would
+/// refuse the rest and keep waiting.
+#[cfg(unix)]
+#[gpui::test]
+fn an_answer_that_does_not_fit_leaves_the_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    ask(&view, cx, "a", select(&["Yes", "No"]));
+    for answer in [UiAnswer::Value("Maybe".into()), UiAnswer::Confirmed(true)] {
+        let delivered = view.update_in(cx, |view, window, cx| {
+            view.answer_question("a", answer, window, cx)
+        });
+        assert!(!delivered);
+        assert_eq!(question_id(&view, cx).as_deref(), Some("a"));
+    }
+    backend.settle(&view, cx, |_| true);
+    let sent = answers(&backend);
+    backend.stop(&view, cx);
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// Answered from outside, the next question is ready in its tab and the
+/// window hears of it.
+#[cfg(unix)]
+#[gpui::test]
+fn an_answer_brings_the_next_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    ask(&view, cx, "a", select(&["Yes"]));
+    let edit = UiMethod::Editor {
+        title: "Edit".into(),
+        prefill: Some("to edit".into()),
+    };
+    ask(&view, cx, "b", edit);
+    let (changes, _changes) = chrome_changes(&view, cx);
+    assert!(view.update_in(cx, |view, window, cx| {
+        view.answer_question("a", UiAnswer::Value("Yes".into()), window, cx)
+    }));
+    assert_eq!(*changes.borrow(), 1);
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.dialog_text(cx)),
+        "to edit"
+    );
+    backend.stop(&view, cx);
+}
+
+/// A tab in the background shows its file's conversation without being drawn.
+#[gpui::test]
+fn the_last_thing_said_is_the_preloaded_files(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let say =
+        |text: &str| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![say("oldest"), say("newest")], cx);
+        assert_eq!(view.last_said(), Some("newest"));
+    });
+}
+
+/// A `!` with no command runs nothing, now or once the session is up.
+#[cfg(unix)]
+#[gpui::test]
+fn a_shell_message_without_a_command_is_refused(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let refused = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            for text in ["!", "!!", " ! "] {
+                assert!(!view.send_message(text, window, cx), "{text:?}");
+            }
+            assert_eq!(view.backend.pending_prompt, None);
+        });
+    };
+    refused(cx);
+    let backend = Backend::start(&view, cx);
+    refused(cx);
+    backend.stop(&view, cx);
+}
+
+/// While an edited message waits for the queue, a send could get ahead of the
+/// ones that go back in it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_message_is_refused_while_a_queued_one_is_edited(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.activity.editing = view.link().map(|link| link.downgrade());
+        assert!(!view.send_message("hello", window, cx));
+    });
+    backend.stop(&view, cx);
+}
+
+/// A connection still owing its first snapshot could lose what it is sent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_message_waits_for_the_workspaces_first_snapshot(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.awaiting_workspace_snapshot = true;
+        assert!(view.send_message("hello", window, cx));
+        assert_eq!(view.backend.pending_prompt.as_deref(), Some("hello"));
+    });
+    backend.settle(&view, cx, |_| true);
+    let sent = read_commands(&backend);
+    backend.stop(&view, cx);
+    assert!(
+        sent.iter().all(|command| command["type"] != "prompt"),
+        "{sent:?}"
+    );
+}

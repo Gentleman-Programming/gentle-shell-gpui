@@ -21,6 +21,7 @@ mod agents_dock;
 mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
+pub(crate) mod command_center;
 mod events;
 mod fork;
 mod history;
@@ -90,7 +91,7 @@ pub enum SessionEvent {
         message: String,
     },
     /// Something the window chrome shows may have changed: [`SessionView::title`],
-    /// [`SessionView::is_running`], [`SessionView::session_file`],
+    /// [`SessionView::is_running`], [`SessionView::question`], [`SessionView::session_file`],
     /// [`SessionView::conversation`], [`SessionView::cwd`] or
     /// [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
@@ -164,6 +165,9 @@ struct Chrome {
     title: String,
     running: bool,
     needs_you: bool,
+    /// The question in front, by id: one can follow another with
+    /// `needs_you` unchanged.
+    question: Option<String>,
     session_file: Option<PathBuf>,
     conversation: u64,
     models: u64,
@@ -189,6 +193,8 @@ pub struct SessionView {
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
     history: history::History,
+    /// The live item [`Self::last_said`] reads.
+    said_at: Option<usize>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -261,7 +267,8 @@ pub struct SessionView {
     end_remote: bool,
     /// The last snapshot of that session: how many of its messages were
     /// settled (all but the last, which may have been mid-turn), and a hash
-    /// of its session id and them (`rpc::conversation_key`).
+    /// of its session id and them (`rpc::conversation_key`). `None` until the
+    /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
@@ -587,6 +594,7 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
             history: Default::default(),
+            said_at: None,
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -1248,6 +1256,7 @@ impl SessionView {
             title: self.title(),
             running: self.is_running(),
             needs_you: self.needs_you(),
+            question: self.question().map(|question| question.id),
             session_file: self.session_file(),
             conversation: self.conversation(),
             models: self.models.rev,

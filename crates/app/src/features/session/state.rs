@@ -372,6 +372,7 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
+    pub(super) arrived: Instant,
 }
 
 /// What extensions put on screen through UI requests.

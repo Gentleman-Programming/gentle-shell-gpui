@@ -763,6 +763,10 @@ impl SessionView {
         if let Some(path) = self.backend.pending_session.clone() {
             self.open_session(path, cx);
         }
+        self.run_pending_prompt(cx);
+    }
+
+    pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.backend.pending_prompt.take() {
             self.run_text(prompt, cx);
         }
@@ -775,6 +779,7 @@ impl SessionView {
             return;
         };
         self.reconnecting = false;
+        self.remote_shown = None;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {
             Ok((session, rx)) => {
@@ -876,6 +881,8 @@ impl SessionView {
             seeded: self.prompt_history.clone(),
         });
         self.backend.startup.file_shown();
+        // A tab in the background isn't drawn, which would do it.
+        self.sync_view(cx);
         cx.notify();
     }
 

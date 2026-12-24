@@ -113,21 +113,27 @@ impl SessionView {
         }
 
         if self.reconnecting {
-            // The connection may still be down, or the normal reattach
-            // may already be awaiting its snapshot. Only send an attach
-            // if the reconnect deliberately left this follower out.
-            if let Some((machine, session)) = self.served_session() {
-                let attached = crate::features::remote::attach_deferred(machine, session, cx);
-                if attached && asleep {
-                    self.start_waking(cx);
-                }
-            }
+            self.attach_deferred(cx);
             return;
         }
 
         if !self.wake_asked && self.sleep().wakes_on_show() {
             self.ask_to_wake(cx);
         }
+    }
+
+    /// The connection may still be down, or the normal reattach may already
+    /// be awaiting its snapshot. Only send an attach, which wakes the
+    /// session, if the reconnect deliberately left this follower out;
+    /// whether it did.
+    pub(super) fn attach_deferred(&mut self, cx: &mut Context<Self>) -> bool {
+        let attached = self.served_session().is_some_and(|(machine, session)| {
+            crate::features::remote::attach_deferred(machine, session, cx)
+        });
+        if attached && self.asleep {
+            self.start_waking(cx);
+        }
+        attached
     }
 
     /// Keep a silent relay from leaving the wake indicator on indefinitely.

@@ -55,6 +55,7 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(super) use dialogs::checkbox_option;
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -293,6 +294,7 @@ impl SessionView {
             self.transcript.touch_all();
         }
         let dirty = self.transcript.take_dirty();
+        self.sync_last_said(dirty);
         if let Some(dirty) = dirty {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();

@@ -382,6 +382,11 @@ impl History {
         self.detached.is_some()
     }
 
+    /// The live end, while the rows on screen are older pages.
+    pub(super) fn live(&self) -> Option<&Transcript> {
+        self.detached.as_ref()
+    }
+
     pub(super) fn detached(&mut self) -> Option<&mut Transcript> {
         self.detached.as_mut()
     }

@@ -175,6 +175,11 @@ impl Sections {
         (now.saturating_duration_since(*seen) >= QUESTION_GRACE).then_some(question)
     }
 
+    /// When the question on record was first seen.
+    pub(in crate::features::session) fn question_since(&self) -> Option<Instant> {
+        self.question_seen.as_ref().map(|(_, seen)| *seen)
+    }
+
     /// The `ask_user_question` questionnaire the session waits on, right
     /// away: its dialogs are already open, so no grace applies.
     pub(in crate::features::session) fn questionnaire(&self) -> Option<&SessionPendingQuestion> {

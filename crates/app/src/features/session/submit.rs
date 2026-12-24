@@ -48,6 +48,17 @@ fn no_arguments(name: &str, cx: &App) -> String {
     )
 }
 
+/// The shell command in what follows a message's first `!`, and whether its
+/// output stays out of context. Pi's TUI convention: `!cmd` shares it, `!!cmd`
+/// does not. `None` without a command.
+pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
+    let (command, exclude) = match text.strip_prefix('!') {
+        Some(rest) => (rest.trim(), true),
+        None => (text.trim(), false),
+    };
+    (!command.is_empty()).then_some((command, exclude))
+}
+
 impl SessionView {
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
@@ -303,16 +314,12 @@ impl SessionView {
         }
     }
 
-    /// Pi's TUI convention: `!cmd` runs and shares output, `!!cmd` keeps it
-    /// out of context. `command` is what follows the first `!`.
+    /// `command` is what follows the first `!`.
     fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
-        let (command, exclude) = match command.strip_prefix('!') {
-            Some(rest) => (rest.trim().to_string(), true),
-            None => (command.trim().to_string(), false),
-        };
-        if command.is_empty() {
+        let Some((command, exclude)) = shell_command(command) else {
             return;
-        }
+        };
+        let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
         self.request(
