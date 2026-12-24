@@ -16,11 +16,12 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 /// The folder of the program in the foreground of the terminal whose master
 /// side is `master`: the one the terminal's foreground process group runs
 /// (`tcgetpgrp`); when no group can be read, or once the group's leader
-/// has exited and only other members remain, process `shell`, the shell
-/// typed into. `None` as for [`process_cwd`].
+/// has exited and only other members remain (its folder can no longer be
+/// read), process `shell`, the shell typed into. `None` when neither's
+/// folder can be read, as for [`process_cwd`].
 #[cfg(unix)]
 pub fn foreground_cwd(master: RawFd, shell: u32) -> Option<PathBuf> {
-    process_cwd(foreground(master, shell))
+    process_cwd(foreground(master, shell)).or_else(|| process_cwd(shell))
 }
 
 /// The process of the terminal's foreground process group, or the shell's.
@@ -191,5 +192,154 @@ mod tests {
         let _ = shell.kill();
         let _ = shell.wait();
         assert_eq!(found, None);
+    }
+
+    use std::ffi::CStr;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    /// A pseudo-terminal: its master and slave ends.
+    #[cfg(unix)]
+    fn pty() -> Option<(OwnedFd, OwnedFd)> {
+        // SAFETY: every call sets up the new pty and nothing else.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            if master < 0 || libc::grantpt(master) != 0 || libc::unlockpt(master) != 0 {
+                if master >= 0 {
+                    libc::close(master);
+                }
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            let name = {
+                let mut buf = [0u8; 1024];
+                if libc::ptsname_r(master, buf.as_mut_ptr().cast(), buf.len()) != 0 {
+                    libc::close(master);
+                    return None;
+                }
+                CStr::from_bytes_until_nul(&buf).ok()?.to_owned()
+            };
+            #[cfg(target_os = "macos")]
+            let name = {
+                let ptr = libc::ptsname(master);
+                if ptr.is_null() {
+                    libc::close(master);
+                    return None;
+                }
+                CStr::from_ptr(ptr).to_owned()
+            };
+            let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            if slave < 0 {
+                libc::close(master);
+                return None;
+            }
+            Some((OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)))
+        }
+    }
+
+    /// A job whose leader has exited while its other processes remain (a
+    /// pipeline such as `true | (cd x; long)`) is still the foreground group,
+    /// but its folder can no longer be read: the shell's own folder is given
+    /// then. Skipped without `/bin/bash`, the shell that runs a job with the
+    /// terminal unattended.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_group_leader_gives_the_shells_folder() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        if !std::path::Path::new("/bin/bash").exists() {
+            eprintln!("skipped: no /bin/bash");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pi-rpc-leader-{}", std::process::id()));
+        let shell_dir = dir.join("shell here");
+        let job_dir = dir.join("job here");
+        std::fs::create_dir_all(&shell_dir).unwrap();
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let program = CString::new("/bin/bash").unwrap();
+        let args = [
+            CString::new("bash").unwrap(),
+            CString::new("-c").unwrap(),
+            CString::new("set -m; true | (cd \"$1\" && echo ready && exec /bin/sleep 30)").unwrap(),
+            CString::new("bash").unwrap(),
+            CString::new(job_dir.to_str().unwrap()).unwrap(),
+        ];
+        let (master, slave) = pty().expect("a pty");
+        let slave_fd = slave.as_raw_fd();
+        let folder = CString::new(shell_dir.to_str().unwrap()).unwrap();
+        let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        argv.push(std::ptr::null());
+        // SAFETY: the child makes the slave its controlling terminal and
+        // runs bash; the parent keeps `pid`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            // SAFETY: a session of its own with the slave as its terminal,
+            // then bash in the shell's folder. No allocation, no unwinding.
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0);
+                for fd in 0..=2 {
+                    libc::dup2(slave_fd, fd);
+                }
+                libc::chdir(folder.as_ptr());
+                libc::execv(program.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
+            }
+        }
+        drop(slave);
+        let master_fd = master.as_raw_fd();
+        let mut output = Vec::new();
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !output.windows(5).any(|w| w == b"ready") {
+            assert!(
+                Instant::now() < deadline,
+                "no ready from the job: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            let mut poller = libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` waits on the master alone.
+            if unsafe { libc::poll(&mut poller, 1, 1000) } <= 0 {
+                continue;
+            }
+            // SAFETY: reads what the job wrote, into `buf`.
+            let read = unsafe { libc::read(master_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            assert!(
+                read > 0,
+                "the pty closed: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            output.extend_from_slice(&buf[..read as usize]);
+        }
+        // SAFETY: reads the foreground group of the pty.
+        let group = u32::try_from(unsafe { libc::tcgetpgrp(master_fd) }).unwrap();
+        let shell = u32::try_from(pid).unwrap();
+        assert_ne!(group, shell, "the job did not get the terminal");
+        // The leader goes once bash reaps it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while super::process_cwd(group).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the job's leader is still running"
+            );
+        }
+        let found = super::foreground_cwd(master_fd, shell);
+        // SAFETY: ends the job and the shell; their ids are ours.
+        unsafe {
+            libc::kill(-(group as i32), libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+        drop(master);
+        let expected = shell_dir.canonicalize().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(expected));
     }
 }
