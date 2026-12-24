@@ -498,27 +498,38 @@ impl Workspace {
             None => d,
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            let attach = this.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
-                if !terminal.can_reattach() {
-                    return None;
-                }
-                remote::get(cx)?
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
-                    .terminals
-                    .as_ref()?
-                    .iter()
-                    .find(|info| terminal.follows_terminal(owner, &info.terminal))
-                    .map(|info| (owner.to_owned(), info.terminal.clone()))
-            });
-            if let Some((owner, id)) = attach {
-                this.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
-            } else {
-                this.reveal_pane(pane, window, cx);
-            }
+            this.reveal_or_reattach(pane, window, cx);
         }))
         .test_support()
+    }
+
+    /// Shows pane `pane`, or attaches it again when it is a relay terminal
+    /// whose connection dropped and its machine still lists it.
+    pub(super) fn reveal_or_reattach(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let attach = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
+            if !terminal.can_reattach() {
+                return None;
+            }
+            remote::get(cx)?
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
+                .terminals
+                .as_ref()?
+                .iter()
+                .find(|info| terminal.follows_terminal(owner, &info.terminal))
+                .map(|info| (owner.to_owned(), info.terminal.clone()))
+        });
+        if let Some((owner, id)) = attach {
+            self.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
+        } else {
+            self.reveal_pane(pane, window, cx);
+        }
     }
 
     /// This machine's sessions no tab holds, each with where it lists, in
@@ -2777,6 +2788,84 @@ pub(super) mod launcher_tests {
         workspace.read_with(&cx, |ws, cx| {
             assert!(ws.sidebar_tabs(ws.current, cx).iter().any(|t| t.id == tab));
         });
+    }
+
+    /// A disconnected shell nested under its machine's session attaches
+    /// again on click, as its standalone row does, instead of only showing
+    /// its old screen.
+    #[gpui_kit::test]
+    fn a_split_tabs_disconnected_shell_reattaches_on_click(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-split-reattach-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("app".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (studio, hello, _follower) =
+            studio_with_terminals(&mut cx, &dir, vec![SessionInfo::named("s1", "app")]);
+        let (desktop, shell_peer) = relay_pair();
+        let (shell, view) = cx.update(|window, cx| {
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/home/me".into(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                let at = SessionRef {
+                    machine: studio.fingerprint.clone(),
+                    machine_name: studio.name.clone(),
+                    session: "s1".into(),
+                    title: "app".into(),
+                };
+                ws.on_open_remote_session(&OpenSession(at), window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let (fingerprint, title) = (studio.fingerprint.clone(), "studio".into());
+                ws.show_relay_terminal(fingerprint, title, terminal, Some(agent), window, cx);
+                let shell = ws.focused_pane().unwrap();
+                let view = ws.panes[&shell].terminal_view().unwrap();
+                ws.reveal_pane(agent, window, cx);
+                (shell, view)
+            })
+        });
+        drop(shell_peer);
+        redraw_until(&mut cx, |cx| view.read_with(cx, |v, _| v.can_reattach()));
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("sidebar-machine-split-pane").is_some()
+        });
+        let view = view.entity_id();
+        let relay = queue_terminal(&mut cx, &hello);
+        // Several nested rows share the selector; its bounds are the last
+        // one's, the shell's.
+        let at = cx
+            .debug_bounds("sidebar-machine-split-pane")
+            .unwrap()
+            .center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.panes[&shell].item.view.entity_id(), view);
+            assert!(
+                cx.global::<remote::TestTerminalConnections>().0.is_empty(),
+                "clicking the disconnected nested shell revealed stale scrollback instead of attaching"
+            );
+        });
+        assert_eq!(
+            next_record(&mut cx, &relay),
+            json!({"type":"terminal_attach", "id":"attach", "terminal":"shell"})
+        );
     }
 
     /// History's Open terminal on another machine's repository opens a
