@@ -16,6 +16,7 @@ pub struct Role {
     receipts: BTreeMap<String, bool>,
     receipts_unknown: bool,
     recovery_epoch: Option<String>,
+    retained_receipts_verified: bool,
     publication_ambiguous: bool,
     #[cfg(test)]
     fail_after_publication: bool,
@@ -64,6 +65,7 @@ impl Role {
             .as_ref()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         let mut recovery = false;
+        let mut retained_receipts_verified = false;
         let loaded = match std::fs::read_to_string(&file) {
             Ok(text) => serde_json::from_str::<Value>(&text).ok().and_then(|value| {
                 let list = wire::parse_machine_list(&value)?;
@@ -96,16 +98,33 @@ impl Role {
                     && !preparation_failed
                     && wire::strict_rollback_legacy(&text)
                     && validate_legacy(&value).is_ok();
+                // The previous server preserves receipts and the unknown flag,
+                // but drops the recovery mode when it writes an owner update.
+                // Validate the original JSON with the strict wire parser after
+                // restoring only that missing field, retaining duplicate checks.
+                let strict_recovered = if value.get("firstHostRecoveryMode").is_none() {
+                    text.trim_end().strip_suffix('}').is_some_and(|prefix| {
+                        wire::strict_recovered_role(&format!(
+                            "{prefix},\"firstHostRecoveryMode\":\"epoch-v1\"}}"
+                        ))
+                    })
+                } else {
+                    wire::strict_recovered_role(&text)
+                        && value.get("firstHostRecoveryMode")
+                            == Some(&Value::String("epoch-v1".into()))
+                };
                 let recovered = marker_matches
-                    && wire::strict_recovered_role(&text)
+                    && strict_recovered
                     && unknown
-                    && value.get("firstHostRecoveryMode")
-                        == Some(&Value::String("epoch-v1".into()))
                     && receipts.len() <= 1024
                     && receipts
                         .keys()
                         .all(|key| wire::first_host_recovery_key_epoch(key).is_some());
-                recovery = legacy_rollback || recovered;
+                retained_receipts_verified = recovered
+                    && value.get("firstHostRecoveryMode").is_none()
+                    && !receipts.is_empty();
+                recovery =
+                    legacy_rollback || (recovered && value.get("firstHostRecoveryMode").is_some());
                 Some((
                     list,
                     receipts,
@@ -129,6 +148,7 @@ impl Role {
             receipts,
             receipts_unknown,
             recovery_epoch: recovery.then(|| format!("{}{}", saved::new_id(), saved::new_id())),
+            retained_receipts_verified,
             publication_ambiguous: preparation_failed,
             #[cfg(test)]
             fail_after_publication: false,
@@ -270,6 +290,7 @@ impl Role {
     fn check_key(&self, key: &str) -> Result<(), String> {
         if self.publication_ambiguous
             || (self.receipts_unknown
+                && !(self.retained_receipts_verified && self.receipts.contains_key(key))
                 && !self.recovery_epoch.as_deref().is_some_and(|epoch| {
                     self.receipts.contains_key(key)
                         || wire::first_host_recovery_key_epoch(key) == Some(epoch)
@@ -955,6 +976,85 @@ mod tests {
         assert!(role.resolve_or_cancel("attempt").is_err());
         role.make_host(vec![]).unwrap();
         assert!(Role::load(&dir.0).resolve_or_cancel("attempt").is_err());
+    }
+
+    #[test]
+    fn missing_recovery_mode_never_enables_fresh_attempts() {
+        let dir = Scratch::new();
+        let mut initial = Role::load(&dir.0);
+        initial.resolve_or_cancel("old").unwrap();
+        let file = dir.0.join("machines.json");
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        value["firstHostReceipts"] = serde_json::json!({});
+        value["firstHostReceiptsUnknown"] = Value::Bool(true);
+        let before = value.to_string();
+        std::fs::write(&file, &before).unwrap();
+        let mut role = Role::load(&dir.0);
+        assert!(role.recovery_epoch().is_none());
+        let fresh =
+            wire::first_host_recovery_key("0123456789abcdef0123456789abcdef", "0123456789abcdef")
+                .unwrap();
+        assert!(role.resolve_or_cancel(&fresh).is_err());
+        assert!(role.apply_first_host(&fresh, vec![]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn rollback_owner_update_preserves_recovery_receipt() {
+        let dir = Scratch::new();
+        let mut role = Role::load(&dir.0);
+        role.resolve_or_cancel("old").unwrap();
+        let file = dir.0.join("machines.json");
+        std::fs::write(&file, r#"{"host":false,"hostMoved":null,"machines":[]}"#).unwrap();
+        let mut role = Role::load(&dir.0);
+        let key = wire::first_host_recovery_key(role.recovery_epoch().unwrap(), "0123456789abcdef")
+            .unwrap();
+        assert_eq!(
+            role.apply_first_host(&key, vec![]).unwrap(),
+            FirstHostOutcome::Applied
+        );
+        // 80a17ec9 reloads the role and writes its known fields on owner update.
+        let mut old: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("firstHostRecoveryMode");
+        old["machines"] = serde_json::json!([{ "id": "updated" }]);
+        std::fs::write(&file, old.to_string()).unwrap();
+        let mut upgraded = Role::load(&dir.0);
+        assert_eq!(
+            upgraded.list().machines,
+            vec![serde_json::json!({"id":"updated"})]
+        );
+        assert_eq!(
+            upgraded.resolve_or_cancel(&key).unwrap(),
+            FirstHostOutcome::Applied
+        );
+        let saved = std::fs::read(&file).unwrap();
+        assert!(upgraded.recovery_epoch().is_none());
+        let fresh =
+            wire::first_host_recovery_key("0123456789abcdef0123456789abcdef", "fedcba9876543210")
+                .unwrap();
+        assert!(upgraded.resolve_or_cancel(&fresh).is_err());
+        assert!(upgraded.apply_first_host(&fresh, vec![]).is_err());
+        assert!(upgraded.resolve_or_cancel("unknown").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        for invalid in [
+            old.to_string().replace(
+                "\"firstHostReceiptsUnknown\":true",
+                "\"firstHostReceiptsUnknown\":false",
+            ),
+            old.to_string().replace(
+                "\"firstHostGeneration\":",
+                "\"firstHostGeneration\":\"wrong\",\"firstHostGeneration\":",
+            ),
+            old.to_string().replace(
+                &format!("\"{key}\":true"),
+                &format!("\"{key}\":true,\"{key}\":true"),
+            ),
+        ] {
+            std::fs::write(&file, &invalid).unwrap();
+            let mut rejected = Role::load(&dir.0);
+            assert!(rejected.resolve_or_cancel(&key).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+        }
     }
 
     #[test]
