@@ -20,7 +20,7 @@ AppName=Gentle Shell
 AppVersion={#AppVersion}
 AppVerName=Gentle Shell {#AppVersion}
 AppPublisher=Ismael Osuna
-AppPublisherURL=https://github.com/Gentleman-Programming/gentle-shell-gpui
+AppPublisherURL=https://gentlemanprogramming.com/gentle-shell-desktop/
 AppSupportURL=https://github.com/Gentleman-Programming/gentle-shell-gpui/issues
 AppUpdatesURL=https://github.com/Gentleman-Programming/gentle-shell-gpui/releases
 ; The same product name and version as the programs, as code signing requires.
