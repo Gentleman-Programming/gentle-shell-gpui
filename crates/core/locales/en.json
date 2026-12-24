@@ -2614,6 +2614,7 @@
   "explorer.goes_to": "↵ goes to {}",
   "explorer.empty_folder": "Empty folder",
   "explorer.no_matches": "No matches",
+  "explorer.this_pc": "This PC",
   "palette.activity.needs_you": "needs you",
   "palette.activity.needs_you_other": "need you",
   "palette.activity.working": "working",

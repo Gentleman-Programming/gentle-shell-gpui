@@ -5,6 +5,8 @@
 //! With agents running in a WSL distro it browses the distro's tree, read as
 //! Linux paths (`/home/me`), the way an editor attached to WSL does; a header
 //! button crosses to Windows folders and back.
+//! On Windows, up from a drive's root (or the path's first segment) lists
+//! this computer's drives under This PC; ↵ on one browses its root.
 //! ⌘↵ / Ctrl+↵ opens an agent tab in the selected folder (or the one shown),
 //! ⌥↵ / Alt+↵ a terminal; both show the workspace rooted there, creating it,
 //! like `gsd <folder>`. The folders last opened or closed as workspaces top
@@ -38,6 +40,7 @@ use gentle_core::explorer::{
 
 use crate::shared::ui;
 
+mod drives;
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +106,12 @@ pub struct ExplorerView {
     filter: Entity<InputState>,
     /// Why `dir` couldn't be listed.
     error: Option<String>,
+    /// This computer's drives, read when This PC shows: on Windows only,
+    /// where up from a drive's root lists them.
+    drives: Option<drives::Drives>,
+    /// Showing This PC: the drives are the entries (`dir` stays the folder
+    /// left), and there is no folder to open.
+    this_pc: bool,
     scroll: UniformListScrollHandle,
     /// The folder being read off the UI thread; a newer navigation replaces
     /// it, which drops the older read.
@@ -203,12 +212,15 @@ impl ExplorerView {
                 }
             },
         );
+        let drives = remote.is_none().then(drives::local).flatten();
         Self {
             start,
             recent,
             recent_shown: 0,
             backend,
             remote,
+            drives,
+            this_pc: false,
             pick: false,
             pick_listed: false,
             typed: None,
@@ -371,6 +383,7 @@ impl ExplorerView {
         if self.start.as_os_str().is_empty() {
             self.start = dir.clone();
         }
+        self.this_pc = false;
         self.dir = dir;
         self.entries = entries;
         self.repos = repos;
@@ -414,7 +427,7 @@ impl ExplorerView {
             }
             (true, None) => Vec::new(),
         };
-        self.recent_shown = if filter.is_empty() && self.dir == self.start {
+        self.recent_shown = if filter.is_empty() && self.dir == self.start && !self.this_pc {
             self.recent.len()
         } else {
             0
@@ -479,7 +492,7 @@ impl ExplorerView {
     /// while a path is typed and no folder of it is selected (↵ goes there
     /// first).
     fn target(&self) -> Option<PathBuf> {
-        if self.dir.as_os_str().is_empty() {
+        if self.dir.as_os_str().is_empty() || self.this_pc {
             return None;
         }
         if self.typed.is_some() {
@@ -501,7 +514,10 @@ impl ExplorerView {
     /// it reads paths ([`gentle_core::remote_path::join`]), never with this
     /// computer's separator, so a backslash stays part of the name.
     fn child(&self, name: &str) -> PathBuf {
-        if self.remote.is_some() {
+        // On This PC an entry is a drive's root, whole.
+        if self.this_pc {
+            PathBuf::from(name)
+        } else if self.remote.is_some() {
             PathBuf::from(gentle_core::remote_path::join(
                 &self.dir.to_string_lossy(),
                 name,
@@ -545,6 +561,10 @@ impl ExplorerView {
     }
 
     fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // This PC is the top.
+        if self.this_pc {
+            return;
+        }
         // Another machine's folder: the crumb before its own, `/` its only
         // separator (a backslash too in a Windows server's `C:\Users`) and its
         // drive (`C:/`) or share (`//server/share/`) whole ([`remote_crumbs`]).
@@ -556,7 +576,11 @@ impl ExplorerView {
             }
             return;
         }
+        // A drive's root: This PC, where there is one (Windows' folders).
         let Some(parent) = self.dir.parent().map(Path::to_path_buf) else {
+            if !self.dir.as_os_str().is_empty() && !self.in_distro() {
+                self.go_this_pc(window, cx);
+            }
             return;
         };
         let from = self
@@ -564,6 +588,42 @@ impl ExplorerView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
         self.load(parent, from, window, cx);
+    }
+
+    /// List this computer's drives as This PC, the one left selected; the
+    /// folder on its way, if any, is dropped. Nothing happens without
+    /// drives (off Windows).
+    fn go_this_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drives) = self.drives.as_ref().map(|read| read()) else {
+            return;
+        };
+        if drives.is_empty() {
+            return;
+        }
+        self.listing = Task::ready(());
+        self.pick_listed = false;
+        self.keep_filter = false;
+        self.asked = None;
+        self.this_pc = true;
+        self.entries = drives
+            .iter()
+            .map(|drive| Entry {
+                name: drive.display().to_string(),
+                is_dir: true,
+            })
+            .collect();
+        self.repos.clear();
+        self.error = None;
+        let from = self.dir.display().to_string();
+        self.filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.refilter(Some(from), window, cx);
+    }
+
+    /// Whether the path starts with This PC: Windows' folders, not a WSL
+    /// distro's (nor another machine's, which has no drives here).
+    fn offers_this_pc(&self) -> bool {
+        self.drives.is_some() && !self.dir.as_os_str().is_empty() && !self.in_distro()
     }
 
     /// `~`: the home of the tree shown, the distro's, the remote machine's
@@ -718,15 +778,30 @@ impl ExplorerView {
     fn render_crumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // In the distro: its name, then the Linux path's folders.
         // On another machine: its own path format, whatever this computer's.
+        // On Windows' folders it starts with This PC (no path: the drives).
         let dir = self.dir.to_string_lossy();
-        let mut crumbs: Vec<(String, PathBuf)> = match &self.remote {
-            Some(_) => remote_crumbs(&dir),
-            None => distro_crumbs(&dir, &self.backend).unwrap_or_else(|| local_crumbs(&self.dir)),
+        let this_pc = crate::shared::language::text(cx, "explorer.this_pc");
+        let mut crumbs: Vec<(String, Option<PathBuf>)> = if self.this_pc {
+            Vec::new()
+        } else {
+            match &self.remote {
+                Some(_) => remote_crumbs(&dir),
+                None => {
+                    distro_crumbs(&dir, &self.backend).unwrap_or_else(|| local_crumbs(&self.dir))
+                }
+            }
+            .into_iter()
+            .map(|crumb| (crumb.label, Some(PathBuf::from(crumb.path))))
+            .collect()
+        };
+        if self.offers_this_pc() {
+            crumbs.insert(0, (this_pc.clone(), None));
         }
-        .into_iter()
-        .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
-        .collect();
-        let full = SharedString::from(self.display_path(&self.dir).display().to_string());
+        let full = SharedString::from(if self.this_pc {
+            this_pc
+        } else {
+            self.display_path(&self.dir).display().to_string()
+        });
         let current = crumbs.pop().map(|(label, path)| {
             self.render_crumb(crumbs.len(), label, path, Some(full), cx)
                 // Never yields to the earlier segments, only to the row.
@@ -762,12 +837,13 @@ impl ExplorerView {
     }
 
     /// Segment `i` of the path: a chevron after the first, then its label,
-    /// with the full path in a tooltip when given.
+    /// with the full path in a tooltip when given. A click goes to `path`,
+    /// or to This PC without one.
     fn render_crumb(
         &self,
         i: usize,
         label: String,
-        path: PathBuf,
+        path: Option<PathBuf>,
         full: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -796,8 +872,9 @@ impl ExplorerView {
                     .cursor_pointer()
                     .text_color(if current { ui::fg() } else { ui::muted() })
                     .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.load(path.clone(), None, window, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| match &path {
+                        Some(path) => this.load(path.clone(), None, window, cx),
+                        None => this.go_this_pc(window, cx),
                     }))
                     .when_some(full, |d, full| {
                         d.tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
@@ -914,6 +991,7 @@ impl ExplorerView {
     ) -> Stateful<Div> {
         let repo = entry.is_dir && self.repos.contains(&entry.name);
         let icon = match (entry.is_dir, repo) {
+            _ if self.this_pc => IconName::HardDrive,
             (true, true) => IconName::FolderGit,
             (true, false) => IconName::Folder,
             _ => IconName::File,
@@ -934,7 +1012,8 @@ impl ExplorerView {
                     .whitespace_nowrap()
                     .text_size(px(14.))
                     .text_color(if entry.is_dir { ui::fg() } else { ui::muted() })
-                    .child(if entry.is_dir {
+                    // A drive's root reads as it is (`C:\`).
+                    .child(if entry.is_dir && !self.this_pc {
                         format!("{}/", entry.name)
                     } else {
                         entry.name.clone()
@@ -1188,6 +1267,7 @@ impl Render for ExplorerView {
                         ActionButton::new("explorer-up")
                             .ghost()
                             .xsmall()
+                            .debug_selector(|| "explorer-up".into())
                             .icon(Icon::new(IconName::ArrowUp))
                             .tooltip(crate::shared::language::text(cx, "explorer.parent_tip"))
                             .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
@@ -1195,7 +1275,8 @@ impl Render for ExplorerView {
                     .child(self.render_crumbs(cx))
                     .children(self.render_switch(cx))
                     .children(show_in_tab)
-                    .child(
+                    // This PC is no folder to open.
+                    .children((!self.this_pc).then(|| {
                         open_here
                             .xsmall()
                             .flex_none()
@@ -1218,8 +1299,8 @@ impl Render for ExplorerView {
                                         cx.emit(ExplorerEvent::OpenAgent(this.dir.clone()));
                                     }
                                 }
-                            })),
-                    ),
+                            }))
+                    })),
             )
             .child(
                 h_flex()
