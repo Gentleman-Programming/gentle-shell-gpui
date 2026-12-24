@@ -179,8 +179,15 @@ fn hyprctl(run: Run, list: &[&str]) -> Result<String, String> {
     let what = format!("hyprctl {}", list.join(" "));
     let r = run("hyprctl", &args(list)).map_err(|e| format!("{what} couldn't run: {e}"))?;
     if !r.ok {
-        let detail = String::from_utf8_lossy(&r.stderr);
-        return Err(format!("{what} failed: {}", detail.trim()));
+        // hyprctl prints its own errors on stdout.
+        let stderr = String::from_utf8_lossy(&r.stderr);
+        let stdout = String::from_utf8_lossy(&r.stdout);
+        let detail = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("{what} failed: {detail}"));
     }
     Ok(String::from_utf8_lossy(&r.stdout).into_owned())
 }
@@ -264,7 +271,12 @@ pub fn focus(
         Some(_) => {}
     }
     let target = format!("address:{}", address(w.id));
-    hyprctl(run, &["dispatch", "focuswindow", &target])?;
+    // The classic dispatcher; Hyprland 0.57 with a Lua config only takes
+    // `hl.dsp.focus`, so that is tried when the first one is refused.
+    if let Err(classic) = hyprctl(run, &["dispatch", "focuswindow", &target]) {
+        let lua = format!("hl.dsp.focus({{ window = \"{target}\" }})");
+        hyprctl(run, &["dispatch", &lua]).map_err(|lua| format!("{classic}; {lua}"))?;
+    }
     let until = Instant::now() + wait;
     loop {
         let front = hyprctl(run, &["activewindow", "-j"])
@@ -575,6 +587,50 @@ mod tests {
             "input to native Wayland windows isn't supported yet; it works for XWayland windows"
         );
         assert!(!calls.borrow().iter().any(|c| c.contains("dispatch")));
+    }
+
+    /// Hyprland 0.57 with a Lua config refuses the classic dispatcher
+    /// (`dispatch in lua is a shorthand for hl.dispatch(...)`, on stdout,
+    /// exit 7); focus then goes through `hl.dsp.focus`.
+    #[test]
+    fn a_lua_configured_hyprland_is_focused_through_hl_dsp_focus() {
+        let calls = RefCell::new(Vec::new());
+        let base = hyprland(&calls, r#"{"address":"0x55d0c8a1f000"}"#);
+        let run = |program: &str, list: &[String]| {
+            if list.first().map(String::as_str) == Some("dispatch")
+                && list.get(1).map(String::as_str) == Some("focuswindow")
+            {
+                base(program, list)?;
+                return Ok(Ran {
+                    ok: false,
+                    stdout: b"error: 3 ')' expected near 'address'\n \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...)\n".to_vec(),
+                    stderr: Vec::new(),
+                });
+            }
+            base(program, list)
+        };
+        let calculator = window(&run, 0x55d0_c8a1_f000).unwrap().unwrap();
+        let now = focus(&run, &calculator, None, Duration::ZERO, "x").unwrap();
+        assert_eq!(now, calculator);
+        assert!(calls.borrow().contains(
+            &r#"hyprctl dispatch hl.dsp.focus({ window = "address:0x55d0c8a1f000" })"#.to_string()
+        ));
+    }
+
+    /// A failing hyprctl names what it printed, even when that is on stdout.
+    #[test]
+    fn a_failing_hyprctl_reports_its_output() {
+        let run = |_: &str, _: &[String]| {
+            Ok(Ran {
+                ok: false,
+                stdout: b"error: no such dispatcher\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        assert_eq!(
+            hyprctl(&run, &["dispatch", "x"]).unwrap_err(),
+            "hyprctl dispatch x failed: error: no such dispatcher"
+        );
     }
 
     #[test]
