@@ -2500,6 +2500,8 @@
   "phone.ui.strip_working": "Working",
   "phone.ui.strip_needs": "Needs you",
   "phone.ui.strip_waiting_answer": "waiting for an answer",
+  "phone.ui.composer_loading": "Loading photo…",
+  "phone.ui.composer_sending": "Sending…",
   "phone.ui.composer_waits": "Answer the question or write to the agent…",
   "phone.ui.bar_label": "Session options, scrolls sideways",
   "phone.ui.question": "Question",

@@ -2625,11 +2625,15 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     }
   } }, icon('up'));
   const sendError = h('p', { class: 'err', role: 'alert' });
+  const sendNote = h('span', { class: 'sendnote', role: 'status' });
+  let loading = 0; // picked photos still being read
+  let noting = ''; // what the note says, or will once it is due
+  let noteTimer = 0;
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
   } }, thumbs, h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
-    h('div', { class: 'ft' }, attachButton, chips, more, act)), sendError, picker);
+    h('div', { class: 'ft' }, attachButton, chips, more, sendNote, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
@@ -3098,7 +3102,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   function drawAct() {
     const { machine } = meta();
     const blocked = Boolean(c.ended) || c.gone || machine?.status === 'unreachable';
-    const empty = !input.value.trim() && !images.length;
+    const empty = !input.value.trim() && !images.length && !loading;
     const working = isWorking() && !blocked;
     // Approve and Deny are the screen's one primary while a question waits.
     const waits = [...c.questions.values()].some((q) => !q.done);
@@ -3107,9 +3111,26 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' && (blocked || c.sending || c.switching || c.replaced);
+    act.disabled = mode === 'send' && (blocked || c.sending || loading > 0 || c.switching || c.replaced);
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
+  }
+
+  // Says that a photo is being read or a message sent once either takes more
+  // than a moment: most are done sooner, and a flash would only distract.
+  function drawNote() {
+    const name = left ? '' : c.sending && !c.reloading ? 'composer_sending' : loading ? 'composer_loading' : '';
+    if (name === noting) return;
+    noting = name;
+    clearTimeout(noteTimer);
+    sendNote.replaceChildren();
+    edge();
+    if (name) {
+      noteTimer = setTimeout(() => {
+        sendNote.replaceChildren(icon('spin', 'spin'), ui(name));
+        edge();
+      }, 300);
+    }
   }
 
   function tick() {
@@ -3184,13 +3205,14 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
 
   async function send() {
     const text = input.value.trim();
-    if ((!text && !images.length) || c.sending || c.switching || c.replaced || input.disabled) return;
+    if ((!text && !images.length) || c.sending || loading || c.switching || c.replaced || input.disabled) return;
     // Alone, as on the desktop; with anything more it is a message.
     if (!images.length && text === '/resume') return showResume();
     if (!images.length && text === '/reload') return reload();
     const steer = isWorking();
     c.sending = true;
     sendError.textContent = '';
+    drawNote();
     drawChrome();
     const sent = images.slice();
     const cmd = { type: steer ? 'steer' : 'prompt', message: text };
@@ -3205,6 +3227,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       sendError.textContent = error.message;
     }
     c.sending = false;
+    drawNote();
     drawChrome();
   }
 
@@ -3378,6 +3401,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
 
   async function addImages(files) {
     sendError.textContent = '';
+    loading += files.length;
+    drawNote();
+    drawAct();
     for (const file of files) {
       try {
         images.push(await readImage(file));
@@ -3385,6 +3411,8 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         sendError.textContent = error.message;
       }
     }
+    loading -= files.length;
+    drawNote();
     drawThumbs();
   }
 
@@ -3853,6 +3881,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     streamDown: () => !c.linked,
     leave() {
       left = true;
+      drawNote();
       live.close();
       stopTick();
       stopPoll();
