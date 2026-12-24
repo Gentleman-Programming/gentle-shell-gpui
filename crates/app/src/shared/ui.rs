@@ -6,6 +6,7 @@
 //! Views use these instead of ad-hoc colors so every screen looks alike.
 
 use crate::shared::button::ActionButton;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -18,11 +19,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
-    ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, canvas, div,
-    ease_out_quint, point, px, rems, rgb,
+    Animation, AnimationElement, AnimationExt as _, AnyView, App, AppContext as _,
+    AsKeystroke as _, Bounds, BoxShadow, Context, Div, ElementId, EntityId, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyContext, ParentElement as _, Pixels, Rems, Render,
+    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
+    Window, canvas, div, ease_out_quint, point, px, rems, rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -1108,6 +1109,35 @@ pub fn tooltip(text: impl Into<SharedString>) -> Tooltip {
             spread_radius: px(0.),
             inset: false,
         }])
+}
+
+/// `tip` as GPUI shows it (same placement and lifetime), reporting to
+/// `record` the window bounds it is drawn at each frame, including when the
+/// window edge forces it to the other side. Native web views draw above
+/// everything GPUI draws, so whoever owns one hides it under these bounds.
+pub fn measured_tooltip(
+    tip: AnyView,
+    record: impl Fn(Bounds<Pixels>) + 'static,
+    cx: &mut App,
+) -> AnyView {
+    let record: Rc<dyn Fn(Bounds<Pixels>)> = Rc::new(record);
+    cx.new(|_| MeasuredTooltip { tip, record }).into()
+}
+
+struct MeasuredTooltip {
+    tip: AnyView,
+    record: Rc<dyn Fn(Bounds<Pixels>)>,
+}
+
+impl Render for MeasuredTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let record = self.record.clone();
+        div().relative().child(self.tip.clone()).child(
+            canvas(move |bounds, _, _| record(bounds), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
+    }
 }
 
 /// Corner radius (px at 100 %) of a row inside an [`island`] with 6 px

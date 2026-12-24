@@ -596,15 +596,18 @@ impl Render for Workspace {
             .top(px(shake_y))
             // Prepaint has measured every card and the active tooltip by the
             // time paint runs. Moving a float must not use last frame's bounds.
-            .when(!self.stages.is_empty(), |root| {
+            .when(!self.stages.is_empty() || self.has_tower(), |root| {
                 root.child(
                     canvas(
                         {
-                            // First child: runs before any card measures itself.
+                            // First child: runs before any card or tooltip
+                            // measures itself (tooltips lay out after the root).
                             let workspace = workspace.clone();
                             move |_, _, cx| {
-                                let _ =
-                                    workspace.update(cx, |this, cx| this.forget_card_bounds(cx));
+                                let _ = workspace.update(cx, |this, cx| {
+                                    this.rail_tooltip.set(None);
+                                    this.forget_card_bounds(cx);
+                                });
                             }
                         },
                         move |_, _, _, cx| {
@@ -616,6 +619,7 @@ impl Render for Workspace {
                                     browser_pane_zoom,
                                     cx,
                                 );
+                                this.set_towers_under_tooltip(cx);
                                 // A screen or dialog over the window covers the cards.
                                 if covered {
                                     this.forget_card_bounds(cx);

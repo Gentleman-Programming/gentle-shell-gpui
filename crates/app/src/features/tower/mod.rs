@@ -13,9 +13,11 @@
 //! Shell costs that one extra start once.
 
 use crate::shared::button::ActionButton;
+use std::cell::Cell;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gentle_core::tower::{ready_url, refused_json_flag};
@@ -168,6 +170,11 @@ pub struct TowerView {
     shown: bool,
     /// A screen, dialog or popover of the window is over it.
     covered: bool,
+    /// A tooltip of the window's chrome (a rail's) is drawn over the page.
+    under_tooltip: bool,
+    /// Where GPUI last drew the page, in window coordinates. The pane is a
+    /// cached view, so a frame that reuses it keeps these bounds.
+    page: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: FocusHandle,
     _start: Task<()>,
     _quit: Subscription,
@@ -192,12 +199,45 @@ impl TowerView {
             // The workspace shows it once its tab is on screen.
             shown: false,
             covered: false,
+            under_tooltip: false,
+            page: Rc::default(),
             focus: cx.focus_handle(),
             _start: Task::ready(()),
             _quit: quit,
         };
         this.start(cx);
         this
+    }
+
+    /// A tab already serving `url`, with no server behind it (tests).
+    #[cfg(test)]
+    pub(crate) fn serving(url: String, cx: &mut Context<Self>) -> Self {
+        Self {
+            cwd: std::env::temp_dir(),
+            state: State::Ready(cx.new(|_| WebSurface::new(url, None))),
+            server: None,
+            shown: false,
+            covered: false,
+            under_tooltip: false,
+            page: Rc::default(),
+            focus: cx.focus_handle(),
+            _start: Task::ready(()),
+            _quit: cx.on_app_quit(|_, _| async {}),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn surface(&self) -> Option<&Entity<WebSurface>> {
+        match &self.state {
+            State::Ready(surface) => Some(surface),
+            _ => None,
+        }
+    }
+
+    /// Where the page was last drawn.
+    #[cfg(test)]
+    pub(crate) fn page_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.page.get()
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -213,7 +253,7 @@ impl TowerView {
                 match started {
                     Ok((server, url)) => {
                         this.server = Some(server);
-                        let (shown, covered) = (this.shown, this.covered);
+                        let (shown, covered) = (this.shown, this.concealed());
                         let surface = cx.new(|cx| {
                             let mut surface = WebSurface::new(url, None);
                             surface.set_covered(covered, cx);
@@ -281,9 +321,10 @@ impl TowerView {
         let was_shown = self.shown;
         self.shown = shown;
         self.covered = covered;
+        let concealed = self.concealed();
         if let State::Ready(surface) = &self.state {
             surface.update(cx, |surface, cx| {
-                surface.set_covered(covered, cx);
+                surface.set_covered(concealed, cx);
                 match (was_shown, shown) {
                     (false, true) => surface.show(cx),
                     (true, false) => surface.hide(cx),
@@ -292,6 +333,28 @@ impl TowerView {
             });
         }
     }
+
+    /// The window's chrome drew `tooltip` this frame (or none): the page
+    /// hides while it overlaps the tooltip, which it would otherwise cover.
+    /// Called every frame, after layout; only changes reach the page.
+    pub fn set_tooltip(&mut self, tooltip: Option<Bounds<Pixels>>, cx: &mut Context<Self>) {
+        let over = self.shown
+            && tooltip
+                .zip(self.page.get())
+                .is_some_and(|(tooltip, page)| tooltip.intersects(&page));
+        if over == self.under_tooltip {
+            return;
+        }
+        self.under_tooltip = over;
+        let concealed = self.concealed();
+        if let State::Ready(surface) = &self.state {
+            surface.update(cx, |surface, cx| surface.set_covered(concealed, cx));
+        }
+    }
+
+    fn concealed(&self) -> bool {
+        self.covered || self.under_tooltip
+    }
 }
 
 impl Render for TowerView {
@@ -299,10 +362,17 @@ impl Render for TowerView {
         crate::shared::diagnostics::render("TowerView");
         let body = match &self.state {
             State::Ready(surface) => {
+                let page = self.page.clone();
                 return div()
                     .track_focus(&self.focus)
                     .size_full()
+                    .relative()
                     .child(surface.clone())
+                    .child(
+                        canvas(move |bounds, _, _| page.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
                     .into_any_element();
             }
             State::Starting => v_flex()
@@ -391,5 +461,50 @@ impl Render for TowerView {
             .p_6()
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TowerView;
+    use gpui_kit::{AppContext as _, Bounds, TestAppContext, point, px, size};
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui_kit::Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    /// A tooltip of the window's chrome hides the page only while it is
+    /// drawn over it, on the tab on screen, and never uncovers a page a
+    /// screen still covers.
+    #[gpui::test]
+    fn a_chrome_tooltip_hides_the_page_only_where_it_overlaps(cx: &mut TestAppContext) {
+        let tower = cx.new(|cx| TowerView::serving("http://127.0.0.1:1/".into(), cx));
+        cx.update(|cx| {
+            tower.update(cx, |tower, cx| {
+                tower.page.set(Some(rect(0., 40., 800., 500.)));
+                tower.set_shown(true, false, cx);
+                let covered = |tower: &TowerView, cx: &gpui_kit::App| {
+                    tower.surface().unwrap().read(cx).is_covered()
+                };
+                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
+                assert!(covered(tower, cx), "a tooltip over the page hides it");
+                tower.set_tooltip(Some(rect(810., 60., 80., 22.)), cx);
+                assert!(!covered(tower, cx), "a tooltip clear of the page leaves it");
+                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
+                tower.set_tooltip(None, cx);
+                assert!(!covered(tower, cx), "a dismissed tooltip reveals it");
+
+                tower.set_shown(true, true, cx);
+                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
+                tower.set_tooltip(None, cx);
+                assert!(covered(tower, cx), "a screen over the page still covers it");
+                tower.set_shown(true, false, cx);
+                assert!(!covered(tower, cx));
+
+                tower.set_shown(false, false, cx);
+                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
+                assert!(!tower.under_tooltip, "a hidden tab ignores tooltips");
+            });
+        });
     }
 }

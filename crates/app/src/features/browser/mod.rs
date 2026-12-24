@@ -669,22 +669,6 @@ impl CardGeometry {
     }
 }
 
-/// Keep GPUI's tooltip placement and lifetime; measure the element it actually
-/// draws (including when the window edge forces it to the other side).
-struct HeaderTooltip {
-    tip: AnyView,
-    geometry: Rc<CardGeometry>,
-}
-
-impl Render for HeaderTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().relative().child(self.tip.clone()).child(
-            self.geometry
-                .measure(|g, bounds| g.tooltip.set(Some(bounds))),
-        )
-    }
-}
-
 impl EventEmitter<BrowserEvent> for BrowserPanel {}
 
 impl Focusable for BrowserPanel {
@@ -1266,11 +1250,8 @@ impl BrowserPanel {
             .child(control)
             .tooltip(move |window, cx| {
                 let tip = ui::tooltip(label.clone()).build(window, cx);
-                cx.new(|_| HeaderTooltip {
-                    tip,
-                    geometry: geometry.clone(),
-                })
-                .into()
+                let geometry = geometry.clone();
+                ui::measured_tooltip(tip, move |bounds| geometry.tooltip.set(Some(bounds)), cx)
             })
     }
 

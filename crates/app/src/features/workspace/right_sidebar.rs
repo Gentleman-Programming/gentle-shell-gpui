@@ -8,6 +8,18 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 #[derive(Clone, Copy)]
 struct ShortcutDrag(LayoutTool);
 
+/// A shortcut's tooltip that records where it is drawn in `drawn`
+/// ([`Workspace::rail_tooltip`]): it opens over the panes, and a native page
+/// there (Tower, a browser card) would otherwise cover it.
+fn measured_rail_tooltip(
+    tip: AnyView,
+    drawn: &Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    cx: &mut App,
+) -> AnyView {
+    let drawn = drawn.clone();
+    ui::measured_tooltip(tip, move |bounds| drawn.set(Some(bounds)), cx)
+}
+
 impl Workspace {
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
         if self.sidebar_history_active {
@@ -730,6 +742,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.shortcut_selected(tool, cx);
+        let drawn = self.rail_tooltip.clone();
         let size = if placement == ToolPlacement::Title {
             28.
         } else {
@@ -752,7 +765,8 @@ impl Workspace {
                     .hover(|d| d.bg(ui::surface_hover()))
             })
             .tooltip(move |window, cx| {
-                Tooltip::new(language::text(cx, tool.label_key())).build(window, cx)
+                let tip = Tooltip::new(language::text(cx, tool.label_key())).build(window, cx);
+                measured_rail_tooltip(tip, &drawn, cx)
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -834,9 +848,11 @@ impl Workspace {
                     "workspace.rail.show_panel"
                 },
             );
+            let drawn = self.rail_tooltip.clone();
             rail = rail.child(
                 h_flex()
                     .id("right-sidebar-toggle")
+                    .debug_selector(|| "right-sidebar-toggle".into())
                     .role(Role::Button)
                     .aria_label(toggle_label)
                     .size(rems(34. / 16.))
@@ -848,7 +864,7 @@ impl Workspace {
                     .text_color(ui::muted())
                     .hover(|d| d.bg(ui::surface_hover()))
                     .tooltip(move |window, cx| {
-                        Tooltip::new(language::text(
+                        let tip = Tooltip::new(language::text(
                             cx,
                             if panel_open {
                                 "workspace.rail.hide_panels"
@@ -856,7 +872,8 @@ impl Workspace {
                                 "workspace.rail.show_panel"
                             },
                         ))
-                        .build(window, cx)
+                        .build(window, cx);
+                        measured_rail_tooltip(tip, &drawn, cx)
                     })
                     .on_click(
                         cx.listener(|this, _, window, cx| this.toggle_rail_panels(window, cx)),
