@@ -67,7 +67,7 @@
 //! - `GET /api/previews`: what this machine serves for the preview gateway
 //!   (`gateway.rs`) to open (`previews.rs`): `{gateway:{port,url,command,
 //!   key,error},machines:[{machine,name,servers:[{port,title,process,pid,name,
-//!   folder,command}],error}]}`, `key` the gateway's own
+//!   folder,project,command}],error}]}`, `key` the gateway's own
 //!   (`<state>/gateway-key`, made and kept as the prefix is), which it lets
 //!   in with; `url`, `command` and `key` are null while it doesn't run, and
 //!   `error` says why; `machines` holds this machine only.

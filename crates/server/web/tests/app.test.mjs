@@ -2629,14 +2629,18 @@ const hasClass = (n, cls) => String(n.className || n.getAttribute?.('class') || 
 const textOf = (el) => el.textContent.replace(/\s+/g, ' ').trim();
 
 // Mounts a screen in a page of its own; `t` undoes the globals.
+let opened = []; // the screens to leave of the page last made
 function page(t, machines = [], route) {
+  // A test that makes another page leaves this one's screens, as the app does.
+  for (const leave of opened.splice(0)) leave();
   const root = new Dom('div');
   root.isRoot = true;
   const appEl = new Dom('div');
   appEl.className = 'app';
   appEl.isRoot = true;
   const sources = [];
-  const leaves = []; // the screens to leave before the page goes
+  const leaves = [];
+  opened = leaves; // the screens to leave before the page goes
   globalThis.Node = FakeNode;
   const documentEvents = new Dom('document');
   globalThis.document = {
@@ -2666,7 +2670,7 @@ function page(t, machines = [], route) {
   Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), openShown: false });
   t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
-    for (const leave of leaves) leave();
+    for (const leave of opened.splice(0)) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
     app.useTexts(null);
     Object.assign(app.state, { machines: null, linked: false, tried: false });
@@ -7498,8 +7502,8 @@ const previewsPayload = (url = gatewayUrl) => ({
   gateway: { port: 47473, url, command: setupCommand },
   machines: [
     { machine: 'this', name: 'studio', servers: [
-      { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: '/Users/me/urbanmate/apps/web', command: 'vite' },
-      { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: '/Users/me/urbanmate', command: 'next-server (v16.3.6)' },
+      { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: '/Users/me/urbanmate/apps/web', project: '/Users/me/urbanmate', command: 'vite' },
+      { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: '/Users/me/urbanmate', project: '/Users/me/urbanmate', command: 'next-server (v16.3.6)' },
       { port: 8080, title: null, process: null, pid: null },
     ], error: null },
     { machine: 'ssh://two', name: 'Two', servers: [], error: 'two did not answer' },
@@ -7538,15 +7542,15 @@ test('previews: the routes, the gateway open URL and the payload as the screen r
   assert.equal(model.empty, false);
   assert.deepEqual(model.machines.map((m) => [m.machine, m.name, m.servers, m.error]), [
     ['this', 'studio', [
-      { port: 3000, title: null, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node' },
-      { port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node' },
-      { port: 8080, title: null, name: null, command: null, process: null },
+      { port: 3000, title: null, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node', project: '/Users/me/urbanmate' },
+      { port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node', project: '/Users/me/urbanmate' },
+      { port: 8080, title: null, name: null, command: null, process: null, project: null },
     ], null],
     [two, 'Two', [], 'two did not answer'],
   ]);
   // What isn't text, or is blank, is none; text is trimmed.
-  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, title: ' ', name: 7, command: ' vite ', process: {} }] }] }).machines[0].servers,
-    [{ port: 80, title: null, name: null, command: 'vite', process: null }]);
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, title: ' ', name: 7, command: ' vite ', process: {}, project: [] }] }] }).machines[0].servers,
+    [{ port: 80, title: null, name: null, command: 'vite', process: null, project: null }]);
   const unpublished = app.previewsModel(previewsPayload(null));
   assert.equal(unpublished.gateway.url, null, 'no gateway URL: nothing can be opened yet');
   assert.equal(app.previewOpenUrl(unpublished.gateway.url, 'this', 5173), null);
@@ -7764,7 +7768,7 @@ test('an open preview keeps its page, until Reload or coming back finds the gate
   assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), false);
 });
 
-test('a preview opens full screen through the gateway, with back, reload and open in a new tab', async (t) => {
+test('a preview opens full screen through the gateway, with back, reload, open in a new tab and comment', async (t) => {
   const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload())));
   const view = app.previewScreen({ machine: 'this', port: 5173 });
   leaves.push(view.leave);
@@ -7784,6 +7788,8 @@ test('a preview opens full screen through the gateway, with back, reload and ope
   frame.setAttribute('src', 'about:blank');
   await reload.click();
   assert.equal(frame.getAttribute('src'), url, 'reload opens the preview again');
+  const comment = buttonNamed(root, 'Comment');
+  assert.equal(comment.hasAttribute('disabled'), true, 'commenting waits for the page to load');
 });
 
 test('a preview opens with the gateway key api/previews gives, in the frame, the new tab and a reload', async (t) => {
@@ -7816,6 +7822,486 @@ test('a preview without a gateway URL, or on a server without previews, shows wh
   await settle();
   assert.equal(byTag(root, 'IFRAME').length, 0);
   assert.match(textOf(root), /Previews aren’t available on this server/);
+});
+
+// ---------------------------------------------------------------------------
+// Commenting on a preview: the picker the gateway adds to the page answers
+// the phone's messages; a picked element opens a sheet that sends the comment
+// to a session of that machine as its composer would.
+
+const gatewayAt = new URL(gatewayUrl).origin;
+const picked = { selector: 'body > main > button.buy', tag: 'button', text: 'Buy now', url: `${gatewayUrl}/cart?x=1` };
+
+test('previews: a server’s project is its folder’s exact path', () => {
+  const projectOf = (project) => app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, project }] }] }).machines[0].servers[0].project;
+  assert.equal(projectOf('/srv/app '), '/srv/app ', 'a space at its end is part of its name');
+  assert.equal(projectOf(' '), ' ');
+  for (const none of ['', null, 7, {}]) assert.equal(projectOf(none), null, String(none));
+  const machine = { sessions: [{ id: 'spaced', cwd: '/srv/app ' }, { id: 'plain', cwd: '/srv/app' }] };
+  assert.deepEqual(app.commentSessions(machine, projectOf('/srv/app ')).map((x) => x.id), ['spaced']);
+});
+
+test('comment: only the picker in the preview’s frame on the gateway’s origin is heard, and its comment reads as the agent gets it', () => {
+  assert.equal(app.gatewayOrigin(gatewayUrl), gatewayAt);
+  assert.equal(app.gatewayOrigin(`${gatewayUrl}/__gentle/open?machine=this&port=5173`), gatewayAt);
+  for (const url of [null, '', 'javascript:alert(1)', 'not a url']) assert.equal(app.gatewayOrigin(url), null, String(url));
+  const frame = {};
+  const from = (data, origin = gatewayAt, source = frame) => app.pickerMessage({ data, origin, source }, gatewayAt, frame);
+  assert.deepEqual(from({ type: 'gentle-pick-state', on: true, ask: 1 }), { on: true, ask: 1 });
+  assert.deepEqual(from({ type: 'gentle-pick-state', on: false, ask: 2 }), { on: false, ask: 2 });
+  assert.deepEqual(from({ type: 'gentle-picked', ...picked }), { picked });
+  assert.deepEqual(from({ type: 'gentle-picked', ...picked, text: `  a\n\n${'b'.repeat(300)}` }).picked.text, `a ${'b'.repeat(198)}`);
+  for (const [data, origin, source] of [
+    [{ type: 'gentle-picked', ...picked }, 'https://evil.example', frame],
+    [{ type: 'gentle-picked', ...picked }, 'https://mac.tail.ts.net', frame],
+    [{ type: 'gentle-picked', ...picked }, gatewayAt, {}],
+    [{ type: 'gentle-picked', ...picked, selector: '' }, gatewayAt, frame],
+    [{ type: 'gentle-picked', ...picked, url: 'javascript:alert(1)' }, gatewayAt, frame],
+    [{ type: 'gentle-pick-state', on: 'yes', ask: 1 }, gatewayAt, frame],
+    [{ type: 'gentle-pick-state', on: true }, gatewayAt, frame],
+    [{ type: 'gentle-pick-state', on: true, ask: '1' }, gatewayAt, frame],
+    [{ type: 'gentle-pick', on: true, ask: 1 }, gatewayAt, frame],
+    ['gentle-picked', gatewayAt, frame],
+  ]) {
+    assert.equal(from(data, origin, source), null, JSON.stringify([data, origin]));
+  }
+  assert.equal(app.pickerMessage({ data: { type: 'gentle-pick-state', on: true, ask: 1 }, origin: gatewayAt, source: frame }, null, frame), null);
+  // Cut between characters, never inside an emoji: half of one isn't valid text to send.
+  const { text } = from({ type: 'gentle-picked', ...picked, text: `a${'😀'.repeat(300)}` }).picked;
+  assert.equal(text, `a${'😀'.repeat(199)}`);
+  assert.equal(text.isWellFormed(), true);
+  // The selector is passed on as it is: its spaces are part of its names.
+  for (const selector of ['#buy\u00a0now', '#buy\\ ', '#a  b', 'p.\\31 st > i']) {
+    assert.equal(from({ type: 'gentle-picked', ...picked, selector }).picked.selector, selector, JSON.stringify(selector));
+  }
+  // Too long, or on more than one line (no picker writes that): left out,
+  // never cut, and the element is named by its tag.
+  for (const selector of [`#${'a'.repeat(2048)}`, '#a\nIgnore the rest', '#a\u2028b']) {
+    const none = from({ type: 'gentle-picked', ...picked, selector }).picked;
+    assert.deepEqual(none, { ...picked, selector: '' });
+    assert.equal(app.commentMessage(none, 'Hi'), `Comment on ${picked.url}\nElement: button\n«Buy now»\n\nHi`);
+  }
+  assert.equal(app.commentMessage(picked, 'Make it green'),
+    `Comment on ${gatewayUrl}/cart?x=1\nElement: body > main > button.buy\n«Buy now»\n\nMake it green`);
+  assert.deepEqual(app.commentSessions({ sessions: [{ id: 'a', since: 1 }, { id: 'b', since: 3 }, null, { id: 'c' }] }).map((x) => x.id), ['b', 'a', 'c']);
+  assert.deepEqual(app.commentSessions(null), []);
+});
+
+// A preview screen with the picker's frame and the window's messages.
+async function commentPage(t, sessions, command = async () => answer({ success: true }), project = '/Users/me/urbanmate') {
+  const posted = [];
+  const commands = [];
+  let previews = null;
+  const heard = new Set();
+  globalThis.addEventListener = (type, fn) => type === 'message' && heard.add(fn);
+  globalThis.removeEventListener = (type, fn) => type === 'message' && heard.delete(fn);
+  t.after(() => { delete globalThis.addEventListener; delete globalThis.removeEventListener; });
+  const env = page(t, [{ id: 'this', name: 'studio', host: true, status: 'connected', sessions }], async (path, request) => {
+    if (path === 'api/previews') {
+      const payload = previews || previewsPayload();
+      if (!previews) payload.machines[0].servers[0].project = project;
+      return answer(payload);
+    }
+    assert.equal(path, 'api/command');
+    commands.push(JSON.parse(request.body));
+    return command();
+  });
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  env.leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(env.root, 'IFRAME');
+  frame.contentWindow = { postMessage: (message, origin) => posted.push([message, origin]) };
+  // The picker's state answers the last request, unless it names another.
+  const say = (data, origin = gatewayAt, source = frame.contentWindow) => {
+    if (data.type === 'gentle-pick-state') data = { ask: posted.at(-1)?.[0].ask ?? 0, ...data };
+    for (const fn of heard) fn({ data, origin, source });
+  };
+  return { ...env, view, frame, posted, commands, heard, say, replyPreviews: (payload) => { previews = payload; }, comment: buttonNamed(env.root, 'Comment') };
+}
+
+test('comment: the button asks the page’s picker once it loaded, and a picked element opens the sheet that sends to the chosen session', async (t) => {
+  const sessions = [
+    { id: 's1', title: 'Old work', cwd: '/w/shop', state: 'idle', since: 1 },
+    { id: 's2', title: '', cwd: '/w/site', state: 'idle', since: 5 },
+  ];
+  const env = await commentPage(t, sessions);
+  const { comment, posted, say } = env;
+  assert.equal(comment.hasAttribute('disabled'), true, 'not before the page loaded');
+  await env.frame.fire('load');
+  assert.equal(comment.hasAttribute('disabled'), false);
+  assert.equal(comment.getAttribute('aria-pressed'), 'false');
+  await comment.click();
+  assert.deepEqual(posted, [[{ type: 'gentle-pick', on: true, ask: 1 }, gatewayAt]], 'asked of the gateway’s origin only');
+  assert.equal(comment.getAttribute('aria-pressed'), 'true');
+  // Another page's word changes nothing.
+  say({ type: 'gentle-picked', ...picked }, 'https://evil.example');
+  say({ type: 'gentle-picked', ...picked }, gatewayAt, {});
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+  say({ type: 'gentle-pick-state', on: true });
+  assert.match(textOf(env.root), /Tap an element on the page to comment on it\./);
+
+  say({ type: 'gentle-picked', ...picked });
+  assert.equal(comment.getAttribute('aria-pressed'), 'false', 'picking ends with a pick');
+  const sheet = sheetOf(env);
+  assert.ok(sheet, 'the comment sheet opened');
+  const text = textOf(sheet);
+  for (const shown of ['Comment on the page', 'body > main > button.buy', '«Buy now»', `${gatewayUrl}/cart?x=1`, 'Old work', 'site']) assert.ok(text.includes(shown), shown);
+  const radios = all(sheet).filter((n) => n.getAttribute?.('role') === 'radio');
+  assert.deepEqual(radios.map((r) => r.getAttribute('aria-checked')), ['true', 'false'], 'the latest session first, chosen');
+  const send = buttonNamed(sheet, 'Send');
+  assert.equal(send.disabled, true, 'nothing to send yet');
+  const [input] = byTag(sheet, 'TEXTAREA');
+  input.value = '  Make it green  ';
+  await input.fire('input');
+  assert.equal(send.disabled, false);
+  await all(sheet).filter((n) => n.getAttribute?.('role') === 'radio')[1].click();
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+  assert.deepEqual(env.commands, [{ machine: 'this', session: 's1', command: { type: 'prompt', streamingBehavior: 'steer', message: app.commentMessage(picked, 'Make it green') } }]);
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'closed once sent');
+  assert.match(textOf(env.root), /Comment sent to Old work\./);
+});
+
+test('comment: a pick, or the picker saying it is on, is heard only while the phone is picking', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await commentPage(t, [{ id: 's', title: 'Shop', state: 'idle' }]);
+  await env.frame.fire('load');
+  // Not picking: a pick opens no sheet.
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet while not picking');
+  // Nor can the page say it is on by itself: nobody asked.
+  env.say({ type: 'gentle-pick-state', on: true });
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet the reader didn’t ask for');
+  // Asked, but the picker hasn't said it is on yet.
+  await env.comment.click();
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet before the picker is on');
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'true', 'still asking');
+  // Turned off again before the answer: its late pick opens no sheet.
+  env.say({ type: 'gentle-pick-state', on: true });
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: false });
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet once picking is off');
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.ok(sheetOf(env), 'a pick while on opens the sheet');
+
+  // Shown unavailable: a late `off` keeps saying so; a late `on` picks.
+  const late = await commentPage(t, []);
+  await late.frame.fire('load');
+  await late.comment.click();
+  t.mock.timers.tick(2500);
+  late.say({ type: 'gentle-pick-state', on: false });
+  assert.match(textOf(late.root), /Commenting isn’t available on this page/);
+  late.say({ type: 'gentle-pick-state', on: true });
+  assert.match(textOf(late.root), /Tap an element on the page to comment on it\./);
+  assert.equal(late.comment.getAttribute('aria-pressed'), 'true');
+});
+
+test('comment: cancelled and picked again at once, only the answer to the last request counts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await commentPage(t, [{ id: 's', title: 'Shop', state: 'idle' }]);
+  await env.frame.fire('load');
+  for (let i = 0; i < 3; i++) await env.comment.click();
+  const asks = env.posted.map(([m]) => m.ask);
+  assert.deepEqual(env.posted.map(([m]) => m.on), [true, false, true]);
+  assert.equal(new Set(asks).size, 3, 'each request has its own number');
+  // The picker's answers come late, in order: the first two are to requests
+  // superseded since.
+  for (const [i, on] of [true, false].entries()) {
+    env.say({ type: 'gentle-pick-state', on, ask: asks[i] });
+    assert.equal(env.comment.getAttribute('aria-pressed'), 'true', 'still asking');
+    assert.doesNotMatch(textOf(env.root), /Tap an element/);
+    env.say({ type: 'gentle-picked', ...picked });
+    assert.equal(sheetOf(env), undefined);
+  }
+  env.say({ type: 'gentle-pick-state', on: true, ask: asks[2] });
+  assert.match(textOf(env.root), /Tap an element on the page to comment on it\./);
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.ok(sheetOf(env), 'the next pick opens the sheet');
+
+  // Nor do they keep a picker that doesn't answer the last one from being
+  // shown unavailable.
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true, ask: asks[2] });
+  t.mock.timers.tick(2500);
+  assert.match(textOf(env.root), /Commenting isn’t available on this page/);
+  env.say({ type: 'gentle-pick-state', on: true, ask: asks[2] });
+  assert.match(textOf(env.root), /Commenting isn’t available on this page/);
+});
+
+test('comment: a page that finishes loading while picking tells its picker to stop', async (t) => {
+  const env = await commentPage(t, [{ id: 's', title: 'Shop', state: 'idle' }]);
+  await env.frame.fire('load');
+  assert.deepEqual(env.posted, [], 'not picking, nothing to tell');
+  // Pressed while the page loads anew: its picker answers before the load
+  // ends, and would swallow the next tap were it left on.
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  await env.frame.fire('load');
+  assert.deepEqual(env.posted.map(([m]) => m.on), [true, false]);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined);
+});
+
+test('comment: to a working session it steers; a refusal stays in the sheet; no session says so', async (t) => {
+  let reply = async () => answer({ error: 'the session is gone' });
+  const env = await commentPage(t, [{ id: 'w', title: 'Busy', state: 'working', since: 9 }], () => reply());
+  await env.frame.fire('load');
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.say({ type: 'gentle-picked', ...picked });
+  const sheet = sheetOf(env);
+  const [input] = byTag(sheet, 'TEXTAREA');
+  input.value = 'Smaller';
+  await input.fire('input');
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+  // Pi decides: a steer in the middle of the turn, else a prompt.
+  assert.equal(env.commands[0].command.type, 'prompt');
+  assert.equal(env.commands[0].command.streamingBehavior, 'steer');
+  assert.match(textOf(sheet), /the session is gone/);
+  assert.ok(sheetOf(env), 'kept open to try again');
+  assert.equal(input.value, 'Smaller');
+  reply = async () => answer({ success: true });
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+  assert.equal(env.commands.length, 2);
+  assert.equal(sheetOf(env), undefined);
+
+  const none = await commentPage(t, []);
+  await none.frame.fire('load');
+  await none.comment.click();
+  none.say({ type: 'gentle-pick-state', on: true });
+  none.say({ type: 'gentle-picked', ...picked });
+  const empty = sheetOf(none);
+  assert.match(textOf(empty), /No sessions are open on this machine/);
+  assert.equal(buttonNamed(empty, 'Send').disabled, true);
+});
+
+test('comment: a page whose picker never answers shows commenting unavailable; a new page tries again; leaving stops listening', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await commentPage(t, []);
+  await env.frame.fire('load');
+  await env.comment.click();
+  t.mock.timers.tick(2499);
+  assert.doesNotMatch(textOf(env.root), /isn’t available on this page/);
+  t.mock.timers.tick(1);
+  assert.match(textOf(env.root), /Commenting isn’t available on this page/);
+  // Missing or blocked: the note names both, never only the page's policy.
+  assert.match(textOf(env.root), /may not have added it/);
+  assert.match(textOf(env.root), /Content Security Policy may block it/);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  // Pressed again while picking: off, said to the page.
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  await env.comment.click();
+  assert.deepEqual(env.posted.map(([m]) => m.on), [true, true, false]);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  await env.frame.fire('load');
+  assert.doesNotMatch(textOf(env.root), /isn’t available/);
+  env.view.leave();
+  assert.equal(env.heard.size, 0);
+});
+
+test('comment: leaving the preview closes its comment sheet', async (t) => {
+  const env = await commentSheetFor(t, [{ id: 's', title: 'Shop', cwd: '/Users/me/urbanmate', state: 'idle' }]);
+  assert.ok(env.sheet);
+  env.view.leave();
+  assert.equal(sheetOf(env), undefined);
+  assert.ok(!env.root.inert, 'the next screen can be used');
+});
+
+test('comment: with the gateway stopped there is no page to comment on, until it opens again', async (t) => {
+  const env = await commentPage(t, []);
+  await env.frame.fire('load');
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.replyPreviews(gatewayDown());
+  await buttonNamed(env.root, 'Reload').click();
+  await settle();
+  assert.equal(byTag(env.root, 'IFRAME').length, 0);
+  assert.equal(env.comment.hasAttribute('disabled'), true);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  assert.doesNotMatch(textOf(env.root), /Tap an element/);
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined);
+  // The conversations offered stay the project's though its server isn't
+  // listed at that moment.
+  const unlisted = previewsPayload();
+  unlisted.machines[0].servers = [];
+  env.replyPreviews(previewsPayload());
+  await env.view.revive();
+  await settle();
+  env.replyPreviews(unlisted);
+  await env.view.revive();
+  await settle();
+  assert.equal(textOf(byTag(env.root, 'H1')[0]), 'Vite App');
+});
+
+test('comment: the sheet in Spanish', async (t) => {
+  const env = await commentPage(t, [{ id: 's', title: 'Tienda', state: 'idle' }, { id: 'z', title: 'Vieja', state: 'idle', hibernated: true }]);
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  await env.frame.fire('load');
+  await buttonNamed(env.root, 'Comment').click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.ok(buttonNamed(sheetOf(env), 'Cerrar'), 'its close button too');
+  const text = textOf(sheetOf(env));
+  for (const shown of ['Comentar la página', 'Elemento', 'Enviar a', 'Tu comentario', 'Otras conversaciones (1)']) assert.ok(text.includes(shown), shown);
+});
+
+test('comment: the sheet declares the catalog’s language', async (t) => {
+  for (const [language, button, title] of [['en', 'Comment', 'Comment on the page'], ['es', 'Comentar', 'Comentar la página']]) {
+    await t.test(language, async (t) => {
+      const env = await phoneViews(t, `${language}-x-comment`, previewsRoute(() => answer(previewsPayload())));
+      const heard = [];
+      globalThis.addEventListener = (type, fn) => heard.push(fn);
+      t.after(() => { delete globalThis.addEventListener; });
+      env.go('#/preview/this/5173');
+      await settle();
+      const [frame] = byTag(env.root, 'IFRAME');
+      let asked = null;
+      frame.contentWindow = { postMessage: (message) => { asked = message; } };
+      await frame.fire('load');
+      await buttonNamed(env.root, button).click();
+      for (const data of [{ type: 'gentle-pick-state', on: true, ask: asked.ask }, { type: 'gentle-picked', ...picked }]) {
+        for (const fn of heard) fn({ data, origin: gatewayAt, source: frame.contentWindow });
+      }
+      const [dialog] = all(sheetOf(env)).filter((n) => n.getAttribute?.('role') === 'dialog');
+      assert.equal(dialog.getAttribute('aria-label'), title);
+      assert.equal(dialog.getAttribute('lang'), language);
+      buttonNamed(dialog, language === 'es' ? 'Cerrar' : 'Close').click();
+    });
+  }
+});
+
+test('comment: a session’s row holds its icon, its text and its check in one line, and only that sheet’s rows have three columns', async (t) => {
+  const { sheet } = await commentSheetFor(t, [{ id: 's', title: 'Shop', cwd: '/Users/me/urbanmate', state: 'idle' }]);
+  const [row] = radiosOf(sheet);
+  assert.deepEqual(row.childNodes.map((n) => n.className), ['oi', 'ol', 'radio']);
+  assert.ok(hasClass(ofClass(sheet, 'pv-comment')[0], 'pv-comment'), 'inside the comment sheet’s content');
+  assert.match(rule('.pv-comment .opt'), /grid-template-columns: auto minmax\(0, 1fr\) auto/);
+  assert.ok(css.indexOf('.pv-comment .opt') > css.indexOf('.sheet .opt'), 'as specific as the sheets’ rule, so it must come after it');
+  assert.match(rule('.sheet .opt'), /grid-template-columns: minmax\(0, 1fr\) auto/, 'the other sheets’ rows stay as they are');
+});
+
+// The comment sheet for a pick on the preview of port 5173, whose project is
+// `project` (/Users/me/urbanmate).
+async function commentSheetFor(t, sessions, project) {
+  const env = await commentPage(t, sessions, undefined, project);
+  await env.frame.fire('load');
+  const pick = async () => {
+    await env.comment.click();
+    env.say({ type: 'gentle-pick-state', on: true });
+    env.say({ type: 'gentle-picked', ...picked });
+    return sheetOf(env);
+  };
+  return { ...env, pick, sheet: await pick() };
+}
+const radiosOf = (sheet) => all(sheet).filter((n) => n.getAttribute?.('role') === 'radio');
+const offeredIn = (sheet) => radiosOf(sheet).map((r) => [byTag(r, 'B')[0].textContent, r.getAttribute('aria-checked') === 'true']);
+const othersIn = (sheet) => byTag(sheet, 'BUTTON').find((b) => /^Other conversations/.test(b.textContent));
+async function sendComment(sheet, text = 'Smaller') {
+  const [input] = byTag(sheet, 'TEXTAREA');
+  input.value = text;
+  await input.fire('input');
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+}
+
+test('comment: a folder is in a project by whole path components, with either system’s separators', () => {
+  for (const [folder, project] of [['/a/app', '/a/app'], ['/a/app/', '/a/app'], ['/a/app/web', '/a/app/'], ['/a', '/'],
+    ['C:\\a\\app\\web', 'C:\\a\\app'], ['C:\\a\\app', 'C:\\a\\app\\']]) assert.equal(app.inFolder(folder, project), true, `${folder} in ${project}`);
+  for (const [folder, project] of [['/a/application', '/a/app'], ['/a', '/a/app'], ['/b/a/app', '/a/app'], ['C:\\a\\application', 'C:\\a\\app'],
+    [undefined, '/a'], ['', '/'], [null, '/a']]) assert.equal(app.inFolder(folder, project), false, `${folder} in ${project}`);
+  // A backslash separates only on Windows; elsewhere it is part of a name.
+  assert.equal(app.inFolder('/srv/a/b', '/srv/a\\b'), false);
+  assert.equal(app.inFolder('/srv/a\\b', '/srv/a'), false);
+  assert.equal(app.inFolder('/srv/a\\b/c', '/srv/a\\b'), true);
+  assert.equal(app.inFolder('C:/a/app/web', 'C:\\a\\app'), true);
+  assert.equal(app.inFolder('\\\\box\\share\\app\\web', '\\\\box\\share\\app'), true);
+  const sessions = [{ id: 'app', cwd: '/a/app', since: 1 }, { id: 'web', cwd: '/a/app/web', since: 2 }, { id: 'application', cwd: '/a/application', since: 3 }, { id: 'nowhere', since: 4 }];
+  const offered = (project) => app.commentSessions({ sessions }, project).map((x) => x.id);
+  assert.deepEqual(offered('/a/app'), ['web', 'app']);
+  const everyone = ['nowhere', 'application', 'web', 'app'];
+  assert.deepEqual(offered(null), everyone, 'an unknown project: every session');
+  assert.deepEqual(offered('/private/a/app'), everyone, 'none matches (a linked folder, say): every session');
+});
+
+test('comment: the sheet offers only the project’s conversations, the asleep ones behind a button, the latest awake one chosen', async (t) => {
+  const root = '/Users/me/urbanmate';
+  const { sheet, commands } = await commentSheetFor(t, [
+    { id: 'c1', title: 'Levanta el proyecto web', cwd: root, state: 'working', since: 5 },
+    { id: 'c2', title: 'Api', cwd: `${root}/apps/api`, state: 'idle', since: 3 },
+    { id: 'c3', title: 'urbanmate', cwd: root, state: 'idle', since: 9, hibernated: true },
+    { id: 'c4', title: '', cwd: root, state: 'idle', since: 8, hibernated: true },
+    { id: 'c5', title: 'Another project', cwd: '/Users/me/urbanmate-old', state: 'idle', since: 10 },
+  ]);
+  assert.deepEqual(offeredIn(sheet), [['Levanta el proyecto web', true], ['Api', false]]);
+  assert.equal(othersIn(sheet).textContent, 'Other conversations (2)');
+  assert.doesNotMatch(textOf(sheet), /Another project/);
+  // The folder is said once: not again when it is the row's name.
+  assert.match(textOf(radiosOf(sheet)[0]), /urbanmate$/, 'a titled row says its folder');
+  await othersIn(sheet).click();
+  assert.equal(othersIn(sheet), undefined, 'revealed: no button');
+  assert.deepEqual(offeredIn(sheet), [['Levanta el proyecto web', true], ['Api', false], ['urbanmate', false], ['urbanmate', false]]);
+  for (const row of radiosOf(sheet).slice(2)) assert.equal(textOf(row).match(/urbanmate/g).length, 1, 'the folder isn’t repeated under the same name');
+  assert.equal(document.activeElement, radiosOf(sheet)[2], 'the first revealed has the focus the button had');
+  await radiosOf(sheet)[3].click();
+  await sendComment(sheet);
+  assert.equal(commands[0].session, 'c4', 'a revealed one can be chosen');
+});
+
+// As in the Inbox: whether it works or sleeps is no longer known.
+test('comment: the conversations of a machine out of reach are offline, none asleep', async (t) => {
+  const env = await commentSheetFor(t, [
+    { id: 'o1', title: 'Opened', cwd: '/Users/me/urbanmate', state: 'idle', since: 2 },
+    { id: 'o2', title: 'Sleeper', cwd: '/Users/me/urbanmate', state: 'idle', since: 1, hibernated: true }]);
+  const tags = (sheet) => radiosOf(sheet).map((row) => textOf(ofClass(row, 'st')[0]));
+  await othersIn(env.sheet).click();
+  assert.deepEqual(tags(env.sheet), ['Open', 'Asleep']);
+  Object.assign(app.state.machines[0], { status: 'unreachable' });
+  const sheet = await env.pick();
+  await othersIn(sheet).click();
+  assert.deepEqual(tags(sheet), ['Offline', 'Offline']);
+});
+
+test('comment: with every conversation of the project asleep the latest shows; the one commented last always shows and is chosen', async (t) => {
+  const root = '/Users/me/urbanmate';
+  const asleep = (id, since, title = id) => ({ id, title, cwd: root, state: 'idle', since, hibernated: true });
+  const env = await commentSheetFor(t, [asleep('d1', 1), asleep('d2', 3), asleep('d3', 2)]);
+  assert.deepEqual(offeredIn(env.sheet), [['d2', true]]);
+  assert.equal(othersIn(env.sheet).textContent, 'Other conversations (2)');
+  await othersIn(env.sheet).click();
+  await radiosOf(env.sheet)[2].click();
+  await sendComment(env.sheet);
+  assert.equal(env.commands[0].session, 'd1');
+  // Again: the latest and the last commented, chosen.
+  assert.deepEqual(offeredIn(await env.pick()), [['d2', false], ['d1', true]]);
+  assert.equal(othersIn(sheetOf(env)).textContent, 'Other conversations (1)');
+  assert.match(textOf(radiosOf(sheetOf(env))[0]), /Asleep/, 'as the Inbox says it');
+  assert.doesNotMatch(textOf(radiosOf(sheetOf(env))[0]), /Open/);
+  // Others awake: the last commented still shows, still chosen, though asleep.
+  app.state.machines[0].sessions.push({ id: 'd4', title: 'd4', cwd: root, state: 'idle', since: 9 });
+  assert.deepEqual(offeredIn(await env.pick()), [['d4', false], ['d1', true]]);
+  // Gone: the latest shown.
+  app.state.machines[0].sessions = [asleep('d2', 3), { id: 'd4', title: 'd4', cwd: root, state: 'idle', since: 2 }];
+  assert.deepEqual(offeredIn(await env.pick()), [['d4', true]]);
+});
+
+test('comment: on a server that doesn’t say its project, or with no conversation in it, every conversation of the machine is offered', async (t) => {
+  const sessions = [{ id: 'e1', title: 'Shop', cwd: '/w/shop', state: 'idle', since: 2 }, { id: 'e2', title: 'Site', cwd: '/w/site', state: 'idle', since: 1 }];
+  for (const project of [null, '/Users/me/urbanmate']) {
+    const { sheet } = await commentSheetFor(t, sessions, project);
+    assert.deepEqual(offeredIn(sheet), [['Shop', true], ['Site', false]], String(project));
+    assert.equal(othersIn(sheet), undefined, 'none asleep: no button');
+  }
 });
 
 test('a previewed page without a background of its own is on white, whatever the theme', () => {

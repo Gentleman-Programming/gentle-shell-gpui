@@ -392,6 +392,14 @@ fn folder_of(dir: &Path) -> String {
     dir.to_str().unwrap().to_string()
 }
 
+/// This package's repository, resolved: the `project` of a server working
+/// in this package's folder.
+fn here_project() -> String {
+    let here = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let repo = here.ancestors().find(|dir| dir.join(".git").exists());
+    folder_of(repo.expect("this package is in a repository"))
+}
+
 /// The `name` of a server working in this package's folder: no folder from
 /// it up to its repository has a `package.json`, so its folder from the
 /// repository's parent (`<repository>/crates/server`).
@@ -655,7 +663,7 @@ fn previews_list_this_machines_http_servers_and_the_published_gateway() {
         json!({"port": titled_port, "title": "Stub App", "process": titled["process"],
             "pid": std::process::id(), "name": here_name(),
             "folder": folder_of(&std::env::current_dir().unwrap()),
-            "command": this_command()})
+            "project": here_project(), "command": this_command()})
     );
     let untitled = server_on(this, untitled_port).expect("the untitled server is listed");
     assert_eq!(untitled["title"], Value::Null, "{untitled}");
@@ -735,7 +743,7 @@ fn previews_list_only_the_servers_of_this_machines_projects() {
         listed,
         json!({"port": inside.port, "title": "Project App", "process": listed["process"],
             "pid": inside.pid(), "name": "repo/web", "folder": folder_of(&web),
-            "command": this_command()})
+            "project": folder_of(&repo), "command": this_command()})
     );
     for absent in [outside.port, here_port] {
         assert_eq!(server_on(this, absent), None, "port {absent}: {this}");
@@ -786,7 +794,7 @@ fn previews_name_each_server_and_leave_maestro_s_out() {
         listed,
         json!({"port": app.port, "title": "Web App", "process": listed["process"],
             "pid": app.pid(), "name": "web-app", "folder": folder_of(&web),
-            "command": this_command()})
+            "project": folder_of(&repo), "command": this_command()})
     );
     let listed = server_on(this, unpackaged.port).expect("the api is listed");
     assert_eq!(listed["name"], "urbanmate/apps/api", "{listed}");
@@ -958,7 +966,7 @@ fn previews_list_a_slow_server_at_once_and_its_title_once_it_comes() {
         json!({"port": slow_port, "title": null, "process": listed["process"],
             "pid": std::process::id(), "name": here_name(),
             "folder": folder_of(&std::env::current_dir().unwrap()),
-            "command": this_command()}),
+            "project": here_project(), "command": this_command()}),
         "untitled until its title comes: {this}"
     );
     assert!(classified.load(Ordering::SeqCst) >= 1, "told by its 400");
@@ -1317,7 +1325,7 @@ fn previews_list_a_port_as_the_listener_it_is_reached_on() {
         listed,
         json!({"port": four.port, "title": "Four", "process": listed["process"],
             "pid": four.pid(), "name": "repo/web", "folder": folder_of(&web),
-            "command": this_command()})
+            "project": folder_of(&repo), "command": this_command()})
     );
 }
 
@@ -1452,6 +1460,13 @@ fn previews_list_the_servers_of_saved_and_kept_bot_sessions() {
         server_on(this, in_bot.port).unwrap()["folder"],
         folder_of(&bot)
     );
+    // Neither one's folder is in a repository: each is its own project.
+    for (port, project) in [(in_saved.port, &saved), (in_bot.port, &bot)] {
+        assert_eq!(
+            server_on(this, port).unwrap()["project"],
+            folder_of(project)
+        );
+    }
 }
 
 /// When the folders this machine's servers work in can't be read (`lsof`

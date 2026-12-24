@@ -21,6 +21,9 @@
 //!   another, 404 before its other parameters are looked at (once let in,
 //!   its form and method checked), and nothing is set.
 //! - `GET /__gentle/health`: `{"ok":true}`.
+//! - `GET /__gentle/picker.js`: the element picker ([`PICKER`]) that lets
+//!   the phone comment on an element of a page; it does nothing until the
+//!   phone app framing the page asks it to.
 //! - Any other path under `/__gentle/` is 404 (another method, 405): never
 //!   the preview's.
 //! - Everything else goes to the chosen preview, only with the key's cookie
@@ -64,6 +67,21 @@
 //!   `Connection: close` and both connections close. Only an upgrade the dev
 //!   server accepts (101) splices the two connections, bytes both ways until
 //!   either side closes; an upgrade refused closes too.
+//! - A page the browser loads ([`loads_page`]: `Sec-Fetch-Dest` `document`,
+//!   `iframe` or `frame`, or a GET without it that accepts `text/html`) is
+//!   asked for with `Accept-Encoding: identity`. When its answer is 2xx
+//!   `text/html` in plain bytes, in an encoding that reads ASCII as such,
+//!   its body is held, up to [`PAGE_LIMIT`] bytes, and passed on with
+//!   [`PICKER_TAG`] right after its `<head>` (else before its `</head>`, else
+//!   at its start, past a doctype), by `Content-Length` (no longer chunked,
+//!   its trailers dropped). A longer one, one not whole within [`PAGE_WAIT`]
+//!   (a page rendered as it streams: what came is passed on then, the rest
+//!   as it comes), one that sets a Content Security Policy by a `<meta>`,
+//!   which would not bind a script before it, or may (one in or after a
+//!   `<template>`, say: [`unsure_after`]), and any other answer pass as
+//!   they came, without the picker. Its own headers stay, a Content Security
+//!   Policy too: a page whose policy keeps the picker from
+//!   running is one the phone can't comment on.
 //!
 //! Who gets in: whom phone access lets in (`web::admit`): only connections
 //! from this machine, naming it or its own MagicDNS name, with
@@ -176,6 +194,14 @@ const KEEP_IDLE: Duration = Duration::from_secs(5);
 /// all sent for the connection to carry another request; else it closes.
 const BODY_SETTLE: Duration = Duration::from_secs(1);
 
+/// How long a page's answer may take to come whole to get the picker:
+/// past it, what came is passed on as it came and the rest as it comes (a
+/// page rendered as it streams shows while it does).
+const PAGE_WAIT: Duration = Duration::from_secs(2);
+
+/// The most parts of a page read ahead of the one passing them on.
+const PAGE_PARTS: usize = 8;
+
 /// How long the dev server may take to take a connection.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -241,6 +267,16 @@ const HOP_BY_HOP: [&str; 3] = ["connection", "keep-alive", "proxy-connection"];
 /// The headers that say how long an answer may be reused, never passed on
 /// ([`AnswerHead::for_preview`]).
 const CACHING: [&str; 3] = ["cache-control", "expires", "pragma"];
+
+/// The element picker, served at `/__gentle/picker.js`.
+const PICKER: &[u8] = include_bytes!("../web/picker.js");
+
+/// What a page gets to load [`PICKER`].
+const PICKER_TAG: &[u8] = b"<script src=\"/__gentle/picker.js\" defer></script>";
+
+/// The longest page body held to add [`PICKER_TAG`] to; a longer one passes
+/// as it came. `tests/gateway.rs` keeps a copy: change both together.
+const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Close a preview's connection, from any thread.
 type Cut = Arc<dyn Fn() + Send + Sync>;
@@ -1020,6 +1056,9 @@ fn answer(
         Some("health") => {
             let _ = web::reply(client, 200, &json!({"ok": true}));
         }
+        Some("picker.js") => {
+            let _ = web::send(client, 200, "text/javascript; charset=utf-8", PICKER, true);
+        }
         Some("open") => match open(request, gate) {
             Ok((target, path)) => {
                 let secure = scheme(request) == "https";
@@ -1309,17 +1348,13 @@ fn proxy(
     let mut answers = Incoming::new(reader, Vec::new());
     // Kept only when its body, if any, was all sent once the answer came.
     let keep = || persistent && !upgrade && !watched.sending();
-    let relayed = relay(
-        client,
-        &mut answers,
-        request,
-        target.port,
-        upgrade,
-        &keep,
-        &mut || {
-            watched.answered();
-        },
-    );
+    let began = || watched.answered();
+    let on = On {
+        keep: &keep,
+        began: &began,
+        cut: &*cut,
+    };
+    let relayed = relay(client, &mut answers, request, target.port, upgrade, &on);
     // Before anything else reads from the client.
     watched.over();
     match relayed {
@@ -1411,29 +1446,37 @@ enum Relayed {
     Upgraded,
 }
 
+/// What [`relay`] asks and says as the answer comes.
+struct On<'a> {
+    /// Whether the connection may carry another request after this one;
+    /// asked once the final head came.
+    keep: &'a dyn Fn() -> bool,
+    /// The final answer's head (or 101) came.
+    began: &'a dyn Fn(),
+    /// Cut the dev server's connection, so a read of it ends.
+    cut: &'a dyn Fn(),
+}
+
 /// Pass the dev server's answer to `request`, from `answers`, on to
 /// `client`: interim answers (1xx) as they came, then the final one, as the
 /// preview on `port` gives it ([`AnswerHead::for_preview`]), with its body by
-/// its framing; or its 101, when `upgrade`. `keep`, asked once the
-/// final head came: the connection may carry another request after it,
-/// which it does (`Answered(true)`,
-/// without `Connection: close`) when the dev server answers in HTTP/1.1 and
-/// its framing tells where the answer ends; else `Connection: close`. `began`
-/// once the final answer's head (or 101) came. Failing, why, while nothing
-/// of that one was passed on yet.
+/// its framing; or its 101, when `upgrade`. The connection carries another
+/// request after it (`Answered(true)`, without `Connection: close`) when
+/// `on` lets it ([`On::keep`]), the dev server answers in HTTP/1.1 and its
+/// framing tells where the answer ends; else `Connection: close`. Failing,
+/// why, while nothing of the final answer was passed on yet.
 fn relay(
     client: &mut impl Write,
-    answers: &mut Incoming<impl Read>,
+    answers: &mut Incoming<impl Read + Send>,
     request: &Request,
     port: u16,
     upgrade: bool,
-    keep: &dyn Fn() -> bool,
-    began: &mut dyn FnMut(),
+    on: &On,
 ) -> Result<Relayed, Option<String>> {
     loop {
         let mut head = answers.answer_head().map_err(Some)?;
         if (head.status == 101 && upgrade) || !(100..200).contains(&head.status) {
-            began();
+            (on.began)();
         }
         match head.status {
             101 if upgrade => {
@@ -1457,11 +1500,160 @@ fn relay(
             head.body.clone().map_err(Some)?
         };
         head.for_preview(port);
-        let kept = body != Body::ToClose && head.line.starts_with(b"HTTP/1.1 ") && keep();
+        let kept = body != Body::ToClose && head.line.starts_with(b"HTTP/1.1 ") && (on.keep)();
+        if body != Body::Empty && loads_page(request) && head.is_page() {
+            return pass_page(client, answers, &head, body, kept, on.cut);
+        }
         client.write_all(&head.passed(kept)).map_err(|_| None)?;
         answers.copy_body(body, client).map_err(|_| None)?;
         let _ = client.flush();
         return Ok(Relayed::Answered(kept));
+    }
+}
+
+/// Pass a page, its `body` from `answers`, on to `client` with
+/// [`PICKER_TAG`] in it: held whole to add it and count its length anew, by
+/// `Content-Length`. One longer than [`PAGE_LIMIT`], or not whole within
+/// [`PAGE_WAIT`] (rendered as it streams), passes as it came: what was
+/// held, then the rest as it comes; as does one cut short, and one
+/// [`with_tag`] leaves as it is. `kept`: the connection carries another
+/// request after it. `cut` the dev server's connection once the client
+/// takes no more.
+fn pass_page(
+    client: &mut impl Write,
+    answers: &mut Incoming<impl Read + Send>,
+    head: &AnswerHead,
+    body: Body,
+    kept: bool,
+    cut: &dyn Fn(),
+) -> Result<Relayed, Option<String>> {
+    let as_it_came = head.passed(kept);
+    std::thread::scope(|scope| {
+        // Read on a thread of its own, so its time is kept here.
+        let (parts, came) = mpsc::sync_channel::<Vec<u8>>(PAGE_PARTS);
+        let reader = std::thread::Builder::new()
+            .name("gateway-page".into())
+            .spawn_scoped(scope, move || answers.copy_body(body, &mut Parts(parts)))
+            .map_err(|error| Some(format!("could not read the page: {error}")))?;
+        let until = Instant::now() + PAGE_WAIT;
+        let mut held = Vec::new();
+        // Passing on as it comes: past the limit, or late.
+        let mut passing = false;
+        let mut written = Ok(());
+        loop {
+            if !passing && Instant::now() >= until {
+                passing = true;
+                written = client
+                    .write_all(&as_it_came)
+                    .and_then(|()| client.write_all(&std::mem::take(&mut held)))
+                    .and_then(|()| client.flush());
+                if written.is_err() {
+                    break;
+                }
+            }
+            let part = if passing {
+                came.recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                came.recv_timeout(until.saturating_duration_since(Instant::now()))
+            };
+            match part {
+                Ok(part) if passing => {
+                    written = client.write_all(&part).and_then(|()| client.flush());
+                }
+                Ok(part) if held.len() + part.len() <= PAGE_LIMIT => {
+                    held.extend_from_slice(&part);
+                }
+                Ok(part) => {
+                    passing = true;
+                    held.extend_from_slice(&part);
+                    written = client
+                        .write_all(&as_it_came)
+                        .and_then(|()| client.write_all(&std::mem::take(&mut held)));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if written.is_err() {
+                break;
+            }
+        }
+        // Ends the reader, should it still have more to give: waiting for
+        // the dev server, only its connection being cut does.
+        drop(came);
+        if written.is_err() {
+            cut();
+        }
+        let copied = matches!(reader.join(), Ok(Ok(())));
+        if written.is_err() {
+            return Err(None);
+        }
+        if passing {
+            let _ = client.flush();
+            return if copied {
+                Ok(Relayed::Answered(kept))
+            } else {
+                Err(None)
+            };
+        }
+        let content = match (copied, body) {
+            (false, _) => None,
+            (true, Body::Chunked) => dechunk(&held).map(std::borrow::Cow::Owned),
+            (true, _) => Some(std::borrow::Cow::Borrowed(held.as_slice())),
+        };
+        match content.and_then(|content| with_tag(&content, PICKER_TAG)) {
+            Some(page) => client
+                .write_all(&head.framed(page.len(), kept))
+                .and_then(|()| client.write_all(&page))
+                .map_err(|_| None)?,
+            // As it came: cut short (closed), or a page to leave as it is.
+            None => client
+                .write_all(&head.passed(copied && kept))
+                .and_then(|()| client.write_all(&held))
+                .map_err(|_| None)?,
+        }
+        let _ = client.flush();
+        if copied {
+            Ok(Relayed::Answered(kept))
+        } else {
+            Err(None)
+        }
+    })
+}
+
+/// What a page's reader writes, handed as parts to whoever passes them on.
+struct Parts(mpsc::SyncSender<Vec<u8>>);
+
+impl Write for Parts {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .send(bytes.to_vec())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether `request` is the browser loading a page, one to add the picker
+/// to: a document or a frame's by its `Sec-Fetch-Dest`, or without it a GET
+/// that accepts `text/html`; never a HEAD nor an upgrade.
+fn loads_page(request: &Request) -> bool {
+    if request.method == "HEAD" || upgrades(request) {
+        return false;
+    }
+    match request.header("sec-fetch-dest") {
+        Some(dest) => ["document", "iframe", "frame"]
+            .iter()
+            .any(|page| dest.trim().eq_ignore_ascii_case(page)),
+        None => {
+            request.method == "GET"
+                && request
+                    .header("accept")
+                    .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"))
+        }
     }
 }
 
@@ -1473,6 +1665,294 @@ fn chunk_size(line: &[u8]) -> Option<u64> {
         .map(str::trim)
         .filter(|size| !size.is_empty() && size.len() <= 16)
         .and_then(|size| u64::from_str_radix(size, 16).ok())
+}
+
+/// What a chunked body (`raw`, to its trailers) carries, without its
+/// framing; none when it isn't one.
+fn dechunk(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut content = Vec::new();
+    let mut rest = raw;
+    loop {
+        let end = rest.iter().position(|byte| *byte == b'\n')?;
+        let size = usize::try_from(chunk_size(&rest[..=end])?).ok()?;
+        rest = &rest[end + 1..];
+        if size == 0 {
+            return Some(content);
+        }
+        content.extend_from_slice(rest.get(..size)?);
+        // Its data, and the line end after it (CRLF, or a bare LF as any
+        // line here may end), nothing else.
+        let after = &rest[size..];
+        rest = after
+            .strip_prefix(b"\r\n")
+            .or_else(|| after.strip_prefix(b"\n"))?;
+    }
+}
+
+/// A tag of a page: where it starts and ends (past its `>`), whether it
+/// closes, its name, and its attributes as written, quotes aside.
+pub(crate) struct Tag<'a> {
+    start: usize,
+    pub(crate) end: usize,
+    pub(crate) closing: bool,
+    pub(crate) name: &'a [u8],
+    attributes: Vec<(&'a [u8], &'a [u8])>,
+}
+
+/// The elements whose content is text: no tag is in it but their own end.
+const RAW_TEXT: [&[u8]; 9] = [
+    b"script",
+    b"style",
+    b"title",
+    b"textarea",
+    b"noscript",
+    b"iframe",
+    b"xmp",
+    b"noembed",
+    b"noframes",
+];
+
+/// Whether `byte` is white space in HTML.
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+}
+
+/// Where the first byte of `page` at or after `from` that `is` so is.
+fn next(page: &[u8], from: usize, is: impl Fn(u8) -> bool) -> Option<usize> {
+    let after = page.get(from..)?;
+    Some(from + after.iter().position(|byte| is(*byte))?)
+}
+
+/// The tag whose `<` is at `start` in `page`, which a name follows; none
+/// when the page ends within it.
+fn tag_at(page: &[u8], start: usize) -> Option<Tag<'_>> {
+    let closing = page.get(start + 1) == Some(&b'/');
+    let named = start + 1 + usize::from(closing);
+    let mut at = next(page, named, |b| is_space(b) || b == b'/' || b == b'>')?;
+    let name = &page[named..at];
+    let mut attributes = Vec::new();
+    loop {
+        at = next(page, at, |b| !is_space(b) && b != b'/')?;
+        if page[at] == b'>' {
+            return Some(Tag {
+                start,
+                end: at + 1,
+                closing,
+                name,
+                attributes,
+            });
+        }
+        let ends = |b| is_space(b) || matches!(b, b'/' | b'>' | b'=');
+        let end = next(page, at + 1, ends)?;
+        let attribute = &page[at..end];
+        let mut value = &page[..0];
+        at = next(page, end, |b| !is_space(b))?;
+        if page[at] == b'=' {
+            at = next(page, at + 1, |b| !is_space(b))?;
+            let quote = page[at];
+            let (from, to) = if quote == b'"' || quote == b'\'' {
+                (at + 1, next(page, at + 1, |b| b == quote)?)
+            } else {
+                (at, next(page, at, |b| is_space(b) || b == b'>')?)
+            };
+            value = &page[from..to];
+            // Past its closing quote.
+            at = to + (from - at);
+        }
+        attributes.push((attribute, value));
+    }
+}
+
+/// Where the comment whose `<!--` is at `start` in `page` ends; none when
+/// the page does first.
+fn comment_end(page: &[u8], start: usize) -> Option<usize> {
+    // `<!-->` and `<!--->` are whole ones.
+    let ended = |at: usize| {
+        if page[at..].starts_with(b"-->") {
+            Some(at + 3)
+        } else {
+            (at >= start + 4 && page[at..].starts_with(b"--!>")).then_some(at + 4)
+        }
+    };
+    (start + 2..page.len()).find_map(ended)
+}
+
+/// Give `each` the tags of `page`, in order, while it says to go on: not
+/// what looks like one in a comment, in an attribute or in the text of a
+/// [`RAW_TEXT`] element.
+pub(crate) fn each_tag<'a>(page: &'a [u8], mut each: impl FnMut(&Tag<'a>) -> bool) {
+    let mut at = 0;
+    while let Some(start) = next(page, at, |b| b == b'<') {
+        let after = &page[start + 1..];
+        let end = if after.starts_with(b"!--") {
+            comment_end(page, start)
+        } else if after
+            .strip_prefix(b"/")
+            .unwrap_or(after)
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        {
+            let Some(tag) = tag_at(page, start) else {
+                return;
+            };
+            if !each(&tag) {
+                return;
+            }
+            if !tag.closing
+                && RAW_TEXT
+                    .iter()
+                    .any(|raw| tag.name.eq_ignore_ascii_case(raw))
+            {
+                raw_text_end(page, tag.end, tag.name)
+            } else {
+                Some(tag.end)
+            }
+        } else if matches!(after.first(), Some(b'!' | b'?' | b'/')) {
+            // A doctype, or what browsers take as a comment.
+            next(page, start, |b| b == b'>').map(|end| end + 1)
+        } else {
+            Some(start + 1)
+        };
+        let Some(end) = end else {
+            return;
+        };
+        at = end;
+    }
+}
+
+/// Where the closing tag of the `name` element whose text starts at `from`
+/// in `page` is; none when it is never closed.
+pub(crate) fn raw_text_end(page: &[u8], from: usize, name: &[u8]) -> Option<usize> {
+    let closes = |at: &usize| {
+        page[*at..].starts_with(b"</")
+            && page
+                .get(at + 2..at + 2 + name.len())
+                .is_some_and(|named| named.eq_ignore_ascii_case(name))
+            && page
+                .get(at + 2 + name.len())
+                .is_some_and(|byte| is_space(*byte) || matches!(byte, b'/' | b'>'))
+    };
+    (from..page.len()).find(closes)
+}
+
+/// Whether `tag`, a `<meta>`, sets the page's Content Security Policy; one
+/// whose `http-equiv` has a character reference may, so it counts.
+fn sets_policy(tag: &Tag) -> bool {
+    tag.attributes
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case(HTTP_EQUIV) && names_policy(value))
+}
+
+const HTTP_EQUIV: &[u8] = b"http-equiv";
+const POLICY: &[u8] = b"content-security-policy";
+
+/// Whether an `http-equiv` of `value` is, or may be, a policy's.
+fn names_policy(value: &[u8]) -> bool {
+    value.contains(&b'&') || value.trim_ascii().eq_ignore_ascii_case(POLICY)
+}
+
+/// Whether any `http-equiv` in `text`, be it in a tag or not, has a policy's
+/// value ([`names_policy`]), as far as that name is long: nothing is read
+/// again.
+fn may_set_policy(text: &[u8]) -> bool {
+    text.windows(HTTP_EQUIV.len())
+        .enumerate()
+        .filter(|(_, name)| name.eq_ignore_ascii_case(HTTP_EQUIV))
+        .any(|(at, name)| {
+            let around = |b: u8| is_space(b) || matches!(b, b'=' | b'"' | b'\'');
+            next(text, at + name.len(), |b| !around(b)).is_some_and(|from| {
+                let value = &text[from..text.len().min(from + POLICY.len())];
+                let end = next(value, 0, |b| around(b) || b == b'>');
+                names_policy(&value[..end.unwrap_or(value.len())])
+            })
+        })
+}
+
+/// Whether what follows `tag`, open in `page`, may not be what
+/// [`each_tag`] says: a `<template>` holds tags of its own, closed by its
+/// end even within a text, as `<noscript>` may; and a script that opens a
+/// comment may go on past its `</script>`.
+fn unsure_after(page: &[u8], tag: &Tag) -> bool {
+    let is = |name: &[u8]| !tag.closing && tag.name.eq_ignore_ascii_case(name);
+    is(b"template")
+        || is(b"noscript")
+        || is(b"script") && {
+            let end = raw_text_end(page, tag.end, tag.name).unwrap_or(page.len());
+            page[tag.end..end].windows(4).any(|text| text == b"<!--")
+        }
+}
+
+/// `page` with `tag` right after its `<head>`, else just before its
+/// `</head>`, else at its start, past a byte order mark, comments and a
+/// doctype (which must stay first, or the page renders in quirks mode). None
+/// for a page to leave as it is: one that sets a policy of its own in its
+/// head ([`sets_policy`]), which binds only what comes after it, so the
+/// picker would get past it; one that may, where the scan can't be sure
+/// ([`unsure_after`], [`may_set_policy`]); or one in UTF-16, as its byte
+/// order mark says.
+fn with_tag(page: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
+    if page.starts_with(b"\xFE\xFF") || page.starts_with(b"\xFF\xFE") {
+        return None;
+    }
+    let (mut opened, mut closed, mut policy) = (None, None, false);
+    // To its body: after `</head>` too, a `<meta>` goes in the head.
+    each_tag(page, |found| {
+        let is = |name: &[u8]| found.name.eq_ignore_ascii_case(name);
+        if is(b"head") && !found.closing {
+            opened = opened.or(Some(found.end));
+        } else if is(b"head") {
+            closed = closed.or(Some(found.start));
+        } else if is(b"meta") && !found.closing {
+            policy |= sets_policy(found);
+        }
+        if unsure_after(page, found) {
+            policy = may_set_policy(&page[found.end..]);
+            return false;
+        }
+        !policy && !is(b"body")
+    });
+    if policy {
+        return None;
+    }
+    let at = opened.or(closed).unwrap_or_else(|| first_place(page));
+    let mut picked = Vec::with_capacity(page.len() + tag.len());
+    picked.extend_from_slice(&page[..at]);
+    picked.extend_from_slice(tag);
+    picked.extend_from_slice(&page[at..]);
+    Some(picked)
+}
+
+/// Where a page with no `<head>` tag may take one more first: past a byte
+/// order mark, white space, comments and a doctype.
+fn first_place(page: &[u8]) -> usize {
+    let mut at = if page.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    loop {
+        let Some(start) = next(page, at, |b| !is_space(b)) else {
+            return at;
+        };
+        let after = &page[start..];
+        let doctype = after
+            .get(..9)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"<!doctype"));
+        let end = if after.starts_with(b"<!--") {
+            comment_end(page, start)
+        } else if doctype {
+            next(page, start, |b| b == b'>').map(|end| end + 1)
+        } else {
+            None
+        };
+        match end {
+            Some(end) => at = end,
+            None => return at,
+        }
+        if doctype {
+            return at;
+        }
+    }
 }
 
 /// How a message's body is framed.
@@ -1603,6 +2083,12 @@ impl AnswerHead {
         } else {
             &[]
         };
+        self.rebuilt(left_out, "", kept)
+    }
+
+    /// Its status line and headers but its connection's own and `left_out`,
+    /// then `added`, and `Connection: close` unless `kept`.
+    fn rebuilt(&self, left_out: &[&str], added: &str, kept: bool) -> Vec<u8> {
         let mut head = self.line.clone();
         for (name, value) in &self.headers {
             if HOP_BY_HOP
@@ -1614,12 +2100,102 @@ impl AnswerHead {
             }
             write_header(&mut head, name, value);
         }
+        head.extend_from_slice(added.as_bytes());
         if !kept {
             head.extend_from_slice(b"Connection: close\r\n");
         }
         head.extend_from_slice(b"\r\n");
         head
     }
+
+    /// As passed on with a body of `length` bytes in place of its own.
+    fn framed(&self, length: usize, kept: bool) -> Vec<u8> {
+        self.rebuilt(
+            &["content-length", "transfer-encoding"],
+            &format!("Content-Length: {length}\r\n"),
+            kept,
+        )
+    }
+
+    /// The values of its headers called `name`.
+    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+        self.headers
+            .iter()
+            .filter(move |(given, _)| given.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
+    }
+
+    /// Whether it answers with a whole page the picker can be added to: 2xx
+    /// with a body of its own (not 204, 205 nor a part, 206), one
+    /// `Content-Type` `text/html` in an encoding ASCII is part of
+    /// ([`reads_ascii`]), in plain bytes: neither its content coded nor its
+    /// transfer, but in chunks.
+    fn is_page(&self) -> bool {
+        let mut kinds = self.values("content-type");
+        let html = match (kinds.next(), kinds.next()) {
+            (Some(kind), None) => {
+                let mut parts = kind.split(|byte| *byte == b';');
+                parts
+                    .next()
+                    .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"text/html"))
+                    && reads_ascii(parts)
+            }
+            _ => false,
+        };
+        let mut transfer = self
+            .values("transfer-encoding")
+            .flat_map(|codings| codings.split(|byte| *byte == b','))
+            .map(<[u8]>::trim_ascii)
+            .filter(|coding| !coding.is_empty());
+        let chunked = transfer
+            .next()
+            .is_none_or(|coding| coding.eq_ignore_ascii_case(b"chunked"))
+            && transfer.next().is_none();
+        let plain = self.values("content-encoding").all(|coding| {
+            let coding = coding.trim_ascii();
+            coding.is_empty() || coding.eq_ignore_ascii_case(b"identity")
+        });
+        (200..300).contains(&self.status)
+            && !matches!(self.status, 204..=206)
+            && html
+            && plain
+            && chunked
+    }
+}
+
+/// The encodings of a page that read ASCII bytes as ASCII, by how their
+/// names start; any other (UTF-16, ISO-2022-JP…) may not.
+const ASCII_CHARSETS: [&str; 14] = [
+    "utf-8",
+    "utf8",
+    "us-ascii",
+    "ascii",
+    "iso-8859-",
+    "iso8859-",
+    "latin1",
+    "windows-",
+    "euc-",
+    "gb",
+    "big5",
+    "shift_jis",
+    "koi8-",
+    "macintosh",
+];
+
+/// Whether a page with the `Content-Type` `parameters` reads ASCII bytes as
+/// ASCII, so some can be added to it: its `charset` is one of
+/// [`ASCII_CHARSETS`], or it names none.
+fn reads_ascii<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) -> bool {
+    let charset = parameters.find_map(|parameter| {
+        let parameter = String::from_utf8_lossy(parameter).to_ascii_lowercase();
+        let (name, value) = parameter.split_once('=')?;
+        (name.trim() == "charset").then(|| value.trim().trim_matches('"').to_string())
+    });
+    charset.is_none_or(|charset| {
+        ASCII_CHARSETS
+            .iter()
+            .any(|known| charset.starts_with(known))
+    })
 }
 
 /// Add the header `name` with `value`, as it is, to `head`.
@@ -1882,6 +2458,8 @@ fn forward_head(request: &Request, port: u16) -> String {
     let named = named_by_connection(fields(request), upgrade);
     // Of any other method, they say when to write.
     let reads = matches!(request.method.as_str(), "GET" | "HEAD");
+    // A page is asked for in plain bytes, so the picker can be added to it.
+    let page = loads_page(request);
     let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
     for (name, value) in &request.headers {
         let lower = name.to_ascii_lowercase();
@@ -1906,6 +2484,7 @@ fn forward_head(request: &Request, port: u16) -> String {
                 kept.join("; ")
             }
             "connection" | "keep-alive" | "proxy-connection" if !upgrade => continue,
+            "accept-encoding" if page => continue,
             "forwarded" => continue,
             "if-none-match" | "if-modified-since" if reads => continue,
             proxy if proxy.starts_with("tailscale-") || proxy.starts_with("x-forwarded-") => {
@@ -1914,6 +2493,9 @@ fn forward_head(request: &Request, port: u16) -> String {
             _ => value.clone(),
         };
         head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if page {
+        head.push_str("Accept-Encoding: identity\r\n");
     }
     if !upgrade {
         head.push_str("Connection: close\r\n");
@@ -1981,14 +2563,14 @@ mod tests {
              X-Forward: kept\r\nIf-Match: \"b\"\r\n\
              Origin: https://box.tail1.ts.net:8443\r\nCookie: a=1; __gentle_target=this:5173\r\n\
              cookie: __gentle_target=x:1; __gentle_key=k\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\n\
-             Accept: text/html\r\nAccept-Encoding: gzip\r\n\r\n",
+             Accept: */*\r\n\r\n",
         );
         assert_eq!(
             forward_head(&plain, 5173),
             "GET /a%20b?x=%2F HTTP/1.1\r\nhost: localhost:5173\r\n\
              X-Forward: kept\r\nIf-Match: \"b\"\r\n\
-             Origin: http://localhost:5173\r\nCookie: a=1\r\nAccept: text/html\r\n\
-             Accept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+             Origin: http://localhost:5173\r\nCookie: a=1\r\nAccept: */*\r\n\
+             Connection: close\r\n\r\n"
         );
         let upgrade = request(
             "GET /hmr HTTP/1.1\r\nHost: localhost:47473\r\nConnection: keep-alive, Upgrade\r\n\
@@ -2512,22 +3094,23 @@ mod tests {
             let request = request(&format!("{method} / HTTP/1.1\r\nHost: x\r\n\r\n"));
             let mut incoming = Incoming::new(answer, Vec::new());
             let mut client = Vec::new();
-            let mut began = 0;
+            let began = std::cell::Cell::new(0);
             let relayed = relay(
                 &mut client,
                 &mut incoming,
                 &request,
                 5173,
                 upgrade,
-                &|| keep,
-                &mut || {
-                    began += 1;
+                &On {
+                    keep: &|| keep,
+                    began: &|| began.set(began.get() + 1),
+                    cut: &|| {},
                 },
             );
             // Once the final head or 101 came, never for a 1xx alone.
             let untold = Err(Some("a body whose length can't be told".into()));
             assert_eq!(
-                began,
+                began.get(),
                 usize::from(relayed.is_ok() || relayed == untold),
                 "{relayed:?}"
             );
@@ -2636,6 +3219,476 @@ mod tests {
             (Err(Some(_)), s) if s.is_empty()
         ));
         assert!(matches!(relayed(b"", "GET", false, false), (Err(Some(_)), s) if s.is_empty()));
+    }
+
+    #[test]
+    fn the_picker_goes_after_head_else_before_its_end_else_first() {
+        let picked =
+            |page: &str| String::from_utf8(with_tag(page.as_bytes(), PICKER_TAG).unwrap()).unwrap();
+        let tag = std::str::from_utf8(PICKER_TAG).unwrap();
+        for (page, at) in [
+            (
+                "<html><head><title>x</title></head>",
+                "<html><head>|<title>x</title></head>",
+            ),
+            (
+                "<HTML><Head\n lang=en>t</head>",
+                "<HTML><Head\n lang=en>|t</head>",
+            ),
+            ("<header><head/>x", "<header><head/>|x"),
+            (
+                "<html><header>a</header></head>",
+                "<html><header>a</header>|</head>",
+            ),
+            (
+                "<html><title>t</title></HEAD >",
+                "<html><title>t</title>|</HEAD >",
+            ),
+            ("<p>no head</p>", "|<p>no head</p>"),
+            (
+                "\u{feff}\n<!DOCTYPE html><p>x",
+                "\u{feff}\n<!DOCTYPE html>|<p>x",
+            ),
+            ("<header>x</header>", "|<header>x</header>"),
+            ("", "|"),
+            ("<head", "|<head"),
+        ] {
+            assert_eq!(picked(page), at.replacen('|', tag, 1), "{page:?}");
+        }
+    }
+
+    /// What [`relay`] passes on of `answer` to a page load, as text.
+    fn paged(answer: &[u8]) -> String {
+        let mut incoming = Incoming::new(answer, Vec::new());
+        let mut client = Vec::new();
+        let relayed = relay(
+            &mut client,
+            &mut incoming,
+            &request("GET / HTTP/1.1\r\nSec-Fetch-Dest: document\r\n\r\n"),
+            5173,
+            false,
+            &On {
+                keep: &|| false,
+                began: &|| {},
+                cut: &|| {},
+            },
+        );
+        assert_eq!(relayed, Ok(Relayed::Answered(false)));
+        String::from_utf8_lossy(&client).into_owned()
+    }
+
+    /// The page `body` as a dev server answers it, by its length, of
+    /// Content-Type `kind`.
+    fn page_of(kind: &str, body: &[u8]) -> Vec<u8> {
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(body);
+        answer
+    }
+
+    /// A `<head>` in a comment, a script, a title or an attribute is none:
+    /// the picker goes in the page's own, past what comes before it.
+    #[test]
+    fn the_picker_goes_in_the_page_s_own_head() {
+        let tag = std::str::from_utf8(PICKER_TAG).unwrap();
+        for page in [
+            "<!-- <head> --><html><head>|<title>x</title></head>",
+            "<!doctype html><!--><html data-x='<head>'><head class=\">\">|</head>",
+            "<html title=\"</head>\"><head>|<script>'</head><head>'</script></head>",
+            "<script>\"<head>\"</script><head>|</head>",
+            "<title><head></title><style><head></STYLE ><head>|</head>",
+            "<textarea></head></textarea>|</head>",
+            "<!-- a page --><!doctype html>|<p>no head",
+            "<? x ><head>|</head>",
+            "a < b <head>|</head>",
+        ] {
+            let passed = paged(&page_of("text/html", page.replacen('|', "", 1).as_bytes()));
+            let body = passed.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body, page.replacen('|', tag, 1), "{page}");
+        }
+    }
+
+    /// A page that sets a Content Security Policy in its head by a `<meta>`,
+    /// which binds only what comes after it, passes as it came: the picker
+    /// neither gets past the policy nor loads in spite of it. A `<meta>`
+    /// that sets none, or isn't one, is no matter.
+    #[test]
+    fn a_page_with_a_policy_of_its_own_gets_no_picker() {
+        for meta in [
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">",
+            "<META content='x' HTTP-EQUIV = content-security-policy />",
+            "<title>t</title><script>1</script><meta http-equiv='content-security-policy'>",
+            "<meta http-equiv=\"Content&#45;Security-Policy\" content=\"\">",
+        ] {
+            for page in [
+                format!("<html><head>{meta}</head><body>"),
+                format!("<!doctype html>{meta}<p>x"),
+                format!("<head></head>{meta}<body>"),
+            ] {
+                let passed = paged(&page_of("text/html", page.as_bytes()));
+                let (head, body) = passed.split_once("\r\n\r\n").unwrap();
+                assert_eq!(body, page);
+                assert!(
+                    head.contains(&format!("\r\nContent-Length: {}\r\n", page.len())),
+                    "{head}"
+                );
+            }
+        }
+        // Chunked, its framing as it came too.
+        let chunks =
+            "32\r\n<head><meta http-equiv=content-security-policy></h\r\n4\r\nead>\r\n0\r\n\r\n";
+        let passed = paged(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}"
+            )
+            .as_bytes(),
+        );
+        assert!(passed.ends_with(&format!("\r\n\r\n{chunks}")), "{passed}");
+        for page in [
+            "<head><meta http-equiv=refresh content=5><meta name=content-security-policy></head>",
+            "<head><!-- <meta http-equiv=content-security-policy> --></head>",
+            "<head><script>'<meta http-equiv=content-security-policy>'</script></head>",
+            "<head></head><body><meta http-equiv=content-security-policy>",
+        ] {
+            let passed = paged(&page_of("text/html", page.as_bytes()));
+            assert!(passed.contains("/__gentle/picker.js"), "{page}");
+        }
+    }
+
+    /// What a `<template>` or `<noscript>` before the page's body holds, or
+    /// a script that opens a comment, doesn't end where the scan would say:
+    /// a policy that may be the page's there or after it leaves the page as
+    /// it came, however it is written. Anything else there is no matter, nor
+    /// is a policy past a body that is the page's for sure.
+    #[test]
+    fn a_page_whose_policy_can_t_be_placed_gets_no_picker() {
+        let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">";
+        let pages = [
+            "<head><template><body></template>|</head><body>",
+            "<head><TEMPLATE id=t></body></template>|</head><body>",
+            "<template><p></template><head>|</head><body>",
+            "<head><template>|</template></head><body>",
+            "<head><template><svg><style></template>|</style></head><body>",
+            "<head><template><script></template>|</head><body>",
+            "<head><template><p title=\"</template>|</head><body>",
+            "<head><noscript><body></noscript>|</head><body>",
+            "<head><noscript>|</noscript></head><body>",
+            "<head><script><!--<script></script><body>--></script>|</head><body>",
+        ];
+        let written = [
+            meta,
+            "<META content=x HTTP-EQUIV = ' content-security-policy'>",
+            "<meta http-equiv=content&#45;security-policy>",
+            "<meta http-equiv=&#0000000000000000000000000000000000000067;ontent-security-policy>",
+        ];
+        for page in pages {
+            for policy in written {
+                let page = page.replacen('|', policy, 1);
+                let passed = paged(&page_of("text/html", page.as_bytes()));
+                assert_eq!(
+                    passed,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Cache-Control: no-store\r\nConnection: close\r\n\r\n{page}",
+                        page.len()
+                    )
+                );
+            }
+        }
+        let tag = std::str::from_utf8(PICKER_TAG).unwrap();
+        for page in [
+            "<head>|<template><body></template><meta http-equiv=refresh content='5;url=/?a&b'></head>",
+            "<head>|<noscript><meta http-equiv=\"refresh\" content=0></noscript></head><body>",
+            "<head>|<template></template>http-equiv=x content-security-policy</head>",
+            "<head>|<script><!-- x --></script></head><body>",
+            &format!("<head>|</head><body><template><body></template>{meta}"),
+            &format!("<head>|</head><body><noscript></noscript>{meta}"),
+        ] {
+            let passed = paged(&page_of("text/html", page.replacen('|', "", 1).as_bytes()));
+            let body = passed.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body, page.replacen('|', tag, 1), "{page}");
+        }
+    }
+
+    /// However a page is made, it is read about once: one that made the
+    /// scan start over at each tag would take hours here.
+    #[test]
+    fn a_page_is_scanned_in_one_pass() {
+        let began = Instant::now();
+        for piece in [
+            "<",
+            "<!--",
+            "<!-->",
+            "<a ",
+            "<a b=\"",
+            "<meta http-equiv=",
+            "<script>",
+            "<script><!--</script>",
+            "</script",
+            "<template>",
+            "http-equiv",
+            "http-equiv=",
+            "http-equiv =\"",
+            " ",
+        ] {
+            for before in ["", "<template>", "<script>", "<template>http-equiv="] {
+                let page = format!("{before}{}", piece.repeat(1024 * 1024 / piece.len()));
+                let _ = std::hint::black_box(with_tag(page.as_bytes(), PICKER_TAG));
+            }
+        }
+        assert!(began.elapsed() < Duration::from_secs(300));
+    }
+
+    /// The picker is ASCII text: a page in an encoding that isn't ASCII's
+    /// (UTF-16), or compressed on its way (`Transfer-Encoding: gzip,
+    /// chunked`), passes byte for byte as it came.
+    #[test]
+    fn only_a_page_in_ascii_s_own_bytes_gets_the_picker() {
+        let page = b"<html><head></head>";
+        for kind in [
+            "text/html",
+            "text/html;",
+            "text/html; charset=UTF-8",
+            "Text/HTML ; Charset = \"utf-8\"",
+            "text/html; charset=ISO-8859-1",
+            "text/html;charset=windows-1252",
+            "text/html;charset=us-ascii; x=y",
+            "text/html;charset=Shift_JIS",
+        ] {
+            let passed = paged(&page_of(kind, page));
+            assert!(passed.contains("/__gentle/picker.js"), "{kind}");
+        }
+        for kind in [
+            "text/html; charset=UTF-16LE",
+            "text/html;charset='utf-16'",
+            "text/html; x=y; charset=\"UTF-32\"",
+            "text/html; charset=iso-2022-jp",
+            "text/html; charset=utf-7",
+            "text/html; charset=nobody-knows",
+        ] {
+            let passed = paged(&page_of(kind, page));
+            assert!(passed.ends_with("\r\n\r\n<html><head></head>"), "{kind}");
+        }
+        for wide in [&b"\xff\xfe<\0h\0t\0"[..], b"\xfe\xff\0<\0h"] {
+            let answer = page_of("text/html", wide);
+            let passed = paged(&answer);
+            let body = String::from_utf8_lossy(wide).into_owned();
+            assert!(passed.ends_with(&format!("\r\n\r\n{body}")), "{passed}");
+        }
+        for codings in [
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: gzip\r\n",
+        ] {
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{codings}\r\n6\r\n<head>\r\n0\r\n\r\n"
+            );
+            let passed = paged(answer.as_bytes());
+            assert!(!passed.contains("picker"), "{codings}: {passed}");
+            assert!(passed.contains(codings), "{codings}: {passed}");
+            assert!(
+                passed.ends_with("\r\n\r\n6\r\n<head>\r\n0\r\n\r\n"),
+                "{passed}"
+            );
+        }
+    }
+
+    /// A page whose client can't be written to any more is given up at once:
+    /// its dev server's connection is cut, though it stays open and quiet.
+    #[test]
+    fn a_page_its_client_stopped_taking_is_given_up() {
+        /// A client that takes nothing.
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut dev = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        dev.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 50\r\n\r\n<head>",
+        )
+        .unwrap();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let cutter = stream.try_clone().unwrap();
+            let relayed = relay(
+                &mut Gone,
+                &mut Incoming::new(stream, Vec::new()),
+                &request("GET / HTTP/1.1\r\nSec-Fetch-Dest: document\r\n\r\n"),
+                5173,
+                false,
+                &On {
+                    keep: &|| false,
+                    began: &|| {},
+                    cut: &|| {
+                        let _ = cutter.shutdown(Shutdown::Both);
+                    },
+                },
+            );
+            let _ = done.send(relayed);
+        });
+        // Past PAGE_WAIT, when what came is passed on, and some slack.
+        assert_eq!(
+            ended.recv_timeout(PAGE_WAIT + Duration::from_secs(10)),
+            Ok(Err(None))
+        );
+        drop(dev);
+    }
+
+    #[test]
+    fn a_chunked_page_is_read_without_its_framing() {
+        assert_eq!(
+            dechunk(b"4;x=1\r\nWiki\r\nA\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\n").as_deref(),
+            Some(&b"Wiki0123456789"[..])
+        );
+        assert_eq!(dechunk(b"0\r\n\r\n").as_deref(), Some(&b""[..]));
+        // A bare LF ends a line as CRLF does.
+        assert_eq!(
+            dechunk(b"4\nWiki\n1\r\n!\n0\n\n").as_deref(),
+            Some(&b"Wiki!"[..])
+        );
+        // A chunk's data followed by anything but its line end: none.
+        for bad in [
+            &b"4\r\nWi"[..],
+            b"zz\r\n",
+            b"",
+            b"4\r\nWikiXY0\r\n\r\n",
+            b"4\r\nWiki\rX0\r\n\r\n",
+            b"4\r\nWiki0\r\n\r\n",
+        ] {
+            assert_eq!(dechunk(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_page_the_browser_loads_is_asked_for_in_plain_bytes() {
+        let loads = |head: &str| loads_page(&request(&format!("{head}\r\n\r\n")));
+        for page in [
+            "GET / HTTP/1.1\r\nSec-Fetch-Dest: document",
+            "GET / HTTP/1.1\r\nsec-fetch-dest: IFRAME",
+            "POST / HTTP/1.1\r\nSec-Fetch-Dest: frame",
+            "GET / HTTP/1.1\r\nAccept: application/xhtml+xml, Text/HTML;q=0.9",
+        ] {
+            assert!(loads(page), "{page}");
+        }
+        for not in [
+            "GET / HTTP/1.1\r\nSec-Fetch-Dest: empty\r\nAccept: text/html",
+            "GET / HTTP/1.1\r\nSec-Fetch-Dest: script",
+            "GET / HTTP/1.1\r\nAccept: */*",
+            "GET / HTTP/1.1",
+            "POST / HTTP/1.1\r\nAccept: text/html",
+            "HEAD / HTTP/1.1\r\nSec-Fetch-Dest: document",
+            "GET / HTTP/1.1\r\nSec-Fetch-Dest: document\r\nUpgrade: websocket\r\nConnection: Upgrade",
+        ] {
+            assert!(!loads(not), "{not}");
+        }
+        let page = request(
+            "GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip, br\r\nIf-None-Match: \"a\"\r\n\
+             If-Modified-Since: Thu, 01 Jan 2026 00:00:00 GMT\r\nX-Forwarded-Proto: https\r\n\
+             Sec-Fetch-Dest: document\r\n\r\n",
+        );
+        assert_eq!(
+            forward_head(&page, 5173),
+            "GET / HTTP/1.1\r\nHost: localhost:5173\r\nSec-Fetch-Dest: document\r\n\
+             Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn a_page_is_passed_on_with_the_picker_and_anything_else_as_it_came() {
+        let page = "GET / HTTP/1.1\r\nSec-Fetch-Dest: document\r\n\r\n";
+        let relayed = |head: &str, answer: &[u8]| {
+            let mut incoming = Incoming::new(answer, Vec::new());
+            let mut client = Vec::new();
+            let began = std::cell::Cell::new(0);
+            let relayed = relay(
+                &mut client,
+                &mut incoming,
+                &request(head),
+                5173,
+                false,
+                &On {
+                    keep: &|| false,
+                    began: &|| began.set(began.get() + 1),
+                    cut: &|| {},
+                },
+            );
+            // Once its final head came, whether its page came whole or not.
+            let begun = !matches!(relayed, Err(Some(_)));
+            assert_eq!(began.get(), usize::from(begun), "{relayed:?}");
+            (relayed, String::from_utf8_lossy(&client).into_owned())
+        };
+        let tag = std::str::from_utf8(PICKER_TAG).unwrap();
+        let html = |status: &str, more: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{more}Content-Length: 13\r\n\r\n<head></head>"
+            )
+        };
+        assert_eq!(
+            relayed(page, html("200 OK", "").as_bytes()),
+            (
+                Ok(Relayed::Answered(false)),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n<head>{tag}</head>",
+                    13 + tag.len()
+                )
+            )
+        );
+        for (status, more) in [
+            ("200 OK", "Content-Encoding: br\r\n"),
+            ("200 OK", "Content-Type: text/plain\r\n"),
+            ("206 Partial Content", ""),
+            ("500 Oops", ""),
+        ] {
+            let answer = html(status, more);
+            let (relayed, passed) = relayed(page, answer.as_bytes());
+            assert_eq!(relayed, Ok(Relayed::Answered(false)));
+            assert_eq!(
+                passed,
+                answer.replacen(
+                    "\r\n\r\n",
+                    "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    1
+                ),
+                "{status} {more}"
+            );
+        }
+        // After an interim answer too; and why nothing came after one.
+        let interim = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        let (after, passed) = relayed(page, format!("{interim}{}", html("200 OK", "")).as_bytes());
+        assert_eq!(after, Ok(Relayed::Answered(false)));
+        assert!(passed.starts_with(&format!("{interim}HTTP/1.1 200 OK\r\n")));
+        assert!(passed.contains(tag), "{passed}");
+        assert_eq!(
+            relayed(page, interim.as_bytes()),
+            (
+                Err(Some(
+                    "the dev server closed the connection without answering".into()
+                )),
+                interim.into()
+            )
+        );
+        // Cut short: what came, as it came.
+        let (relayed, passed) = relayed(
+            page,
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 50\r\n\r\n<head>",
+        );
+        assert_eq!(relayed, Err(None));
+        assert_eq!(
+            passed,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 50\r\n\
+             Cache-Control: no-store\r\nConnection: close\r\n\r\n<head>"
+        );
     }
 
     #[test]

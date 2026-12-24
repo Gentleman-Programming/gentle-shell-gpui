@@ -270,9 +270,21 @@ const CHUNKED_WITH_LENGTH: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\
 const PAGE: &str = "<!doctype html><html lang=\"en\"><HEAD data-x=\"1\">\n\
     <title>Page</title></head><body><header>hi</header></body></html>";
 
+/// [`PAGE`] with the picker the gateway adds to it.
+const PICKED_PAGE: &str = "<!doctype html><html lang=\"en\"><HEAD data-x=\"1\">\
+    <script src=\"/__gentle/picker.js\" defer></script>\n\
+    <title>Page</title></head><body><header>hi</header></body></html>";
+
+/// The longest page the gateway adds the picker to: a copy of `PAGE_LIMIT`
+/// in `crates/server/src/gateway.rs`, which this file can't import (the
+/// server is a binary). Change both together.
+const PAGE_LIMIT: usize = 8 * 1024 * 1024;
+
 /// What the stub dev server answers the page paths with, kept open: `/doc`
 /// ([`PAGE`] by length), `/doc-chunked` (in two chunks, with a trailer),
-/// `/doc-gzip` (compressed) and `/doc-missing` (404); none for another.
+/// `/doc-gzip` (compressed though identity was asked), `/doc-json`,
+/// `/doc-missing` (404) and `/doc-big` (a page one byte past
+/// [`PAGE_LIMIT`]); none for another.
 fn page_answer(method: &str, path: &str) -> Option<Vec<u8>> {
     let by_length = |status: &str, kind: &str, more: &str, body: &[u8]| {
         let mut answer = format!(
@@ -305,7 +317,13 @@ fn page_answer(method: &str, path: &str) -> Option<Vec<u8>> {
             "Content-Encoding: gzip\r\n",
             b"\x1f\x8b\x08gz",
         ),
+        "/doc-json" => by_length("200 OK", "application/json", "", br#"{"html":"<head>"}"#),
         "/doc-missing" => by_length("404 Not Found", html, "", PAGE.as_bytes()),
+        "/doc-big" => {
+            let mut body = b"<html><head></head><body>".to_vec();
+            body.resize(PAGE_LIMIT + 1, b'a');
+            by_length("200 OK", html, "", &body)
+        }
         _ => return None,
     })
 }
@@ -1499,48 +1517,157 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
     );
 }
 
-/// A page the browser loads comes back as the dev server gives it, byte for
-/// byte but for its connection's own headers and `no-store`, asked with the browser's own
-/// `Accept-Encoding`.
+/// A page the browser loads (a document, or one without `Sec-Fetch-Dest`
+/// asking for HTML) is asked of the dev server uncompressed and gets the
+/// picker added in its head, framed anew by its length; anything else, and a
+/// page that isn't 2xx HTML within 8 MiB in plain bytes, passes as it came.
 #[test]
-fn the_gateway_passes_pages_on_as_they_came() {
-    let scratch = Scratch::new("gwpage");
+fn the_gateway_adds_the_picker_to_the_pages_it_loads_and_only_to_them() {
+    let scratch = Scratch::new("gwpick");
     let upstream = Upstream::start();
     let (_client, gateway) = serve_local(&scratch);
+    let up = upstream.port;
     let key = key_of(&scratch);
-    let chosen = signed_target(&key, "this", upstream.port);
-    for (method, path) in [
-        ("GET", "/doc"),
-        ("GET", "/doc-chunked"),
-        ("GET", "/doc-gzip"),
-        ("GET", "/doc-missing"),
-        ("HEAD", "/doc"),
-    ] {
-        let answer = closed(
+    let chosen = signed_target(&key, "this", up);
+    let get = |method: &str, path: &str, more: &str| {
+        closed(
             gateway,
             format!(
                 "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-                 Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n\
-                 Sec-Fetch-Dest: document\r\nAccept: text/html,*/*;q=0.8\r\n\
-                 Accept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n"
+                 Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n{more}\
+                 Connection: close\r\n\r\n"
             )
             .as_bytes(),
-        );
-        let came = page_answer(method, path).unwrap();
-        let head = came.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let mut expected = text(&came[..head])
-            .replacen("\r\nConnection: keep-alive", "", 1)
-            .into_bytes();
-        expected.extend_from_slice(b"\r\nCache-Control: no-store\r\nConnection: close");
-        expected.extend_from_slice(&came[head..]);
-        assert!(answer == expected, "{method} {path}: {}", text(&answer));
-        let asked = upstream.next();
+        )
+    };
+    let navigate = "Sec-Fetch-Dest: document\r\nAccept: text/html,*/*;q=0.8\r\n\
+                    Accept-Encoding: gzip, deflate, br\r\n";
+    let picked = |more: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{more}\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PICKED_PAGE}",
+            PICKED_PAGE.len()
+        )
+    };
+
+    // A document by its length: asked uncompressed, the picker added once,
+    // right after <head>, and the length counted again.
+    let answer = get("GET", "/doc", navigate);
+    assert_eq!(text(&answer), picked("ETag: \"p1\"\r\n"));
+    let asked = upstream.next();
+    assert!(
+        asked.contains("\r\nAccept-Encoding: identity\r\n"),
+        "{asked}"
+    );
+    assert!(!asked.contains("gzip"), "{asked}");
+    assert_eq!(text(&answer).matches("/__gentle/picker.js").count(), 1);
+    // Chunked, in a frame: one body by its length, without the trailers.
+    let answer = get(
+        "GET",
+        "/doc-chunked",
+        "Sec-Fetch-Dest: iframe\r\nAccept-Encoding: gzip\r\n",
+    );
+    assert_eq!(
+        text(&answer),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML\r\nCache-Control: no-store\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{PICKED_PAGE}",
+            PICKED_PAGE.len()
+        )
+    );
+    assert!(
+        upstream
+            .next()
+            .contains("\r\nAccept-Encoding: identity\r\n")
+    );
+    // A browser without Sec-Fetch-Dest loading a page.
+    let answer = get("GET", "/doc", "Accept: text/html\r\n");
+    assert_eq!(text(&answer), picked("ETag: \"p1\"\r\n"));
+    assert!(
+        upstream
+            .next()
+            .contains("\r\nAccept-Encoding: identity\r\n")
+    );
+
+    // Not a page load: a fetch, an XHR, a HEAD. As it came, and its
+    // Accept-Encoding too.
+    let page = |more: &str, body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+             ETag: \"p1\"\r\n{more}Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            PAGE.len()
+        )
+    };
+    let fetch = "Sec-Fetch-Dest: empty\r\nAccept: text/html\r\nAccept-Encoding: gzip\r\n";
+    assert_eq!(text(&get("GET", "/doc", fetch)), page("", PAGE));
+    assert!(upstream.next().contains("\r\nAccept-Encoding: gzip\r\n"));
+    for more in [
+        "",
+        "Accept: */*\r\n",
+        "X-Requested-With: XMLHttpRequest\r\n",
+    ] {
+        assert_eq!(text(&get("GET", "/doc", more)), page("", PAGE), "{more}");
+        assert!(!upstream.next().contains("identity"));
+    }
+    assert_eq!(text(&get("HEAD", "/doc", navigate)), page("", ""));
+    upstream.next();
+
+    // A page load whose answer isn't 2xx HTML in plain bytes within 8 MiB:
+    // byte for byte as it came, but for its connection.
+    let passed = |answer: Vec<u8>| {
+        let text = String::from_utf8_lossy(&answer)
+            .replacen("Connection: keep-alive\r\n", "", 1)
+            .replacen(
+                "\r\n\r\n",
+                "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                1,
+            );
+        let head = text.find("\r\n\r\n").unwrap() + 4;
+        let body = answer.len() - (answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4);
+        let mut passed = text.as_bytes()[..head].to_vec();
+        passed.extend_from_slice(&answer[answer.len() - body..]);
+        passed
+    };
+    for path in ["/doc-json", "/doc-gzip", "/doc-missing", "/doc-big"] {
+        let answer = get("GET", path, navigate);
+        let expected = passed(page_answer("GET", path).unwrap());
         assert!(
-            asked.contains("\r\nAccept-Encoding: gzip, deflate, br\r\n"),
-            "{asked}"
+            answer == expected,
+            "{path}: {}",
+            text(&answer[..answer.len().min(400)])
+        );
+        assert!(
+            upstream
+                .next()
+                .contains("\r\nAccept-Encoding: identity\r\n")
         );
     }
     upstream.untouched();
+}
+
+/// The picker is the gateway's own script, served at `/__gentle/picker.js`.
+#[test]
+fn the_gateway_serves_the_picker_script() {
+    let scratch = Scratch::new("gwscript");
+    let (_client, gateway) = serve_local(&scratch);
+    let answer = closed(
+        gateway,
+        format!("GET /__gentle/picker.js HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    let said = text(&answer);
+    assert!(
+        said.contains("\r\nContent-Type: text/javascript; charset=utf-8\r\n"),
+        "{said}"
+    );
+    let script =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/web/picker.js")).unwrap();
+    assert_eq!(body(&answer), script);
+    let answer = closed(
+        gateway,
+        format!("POST /__gentle/picker.js HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(status(&answer), 405, "{}", text(&answer));
 }
 
 fn read_some(socket: &mut TcpStream, end: &str) -> String {
@@ -1631,7 +1758,7 @@ fn the_gateway_checks_origins_as_tailscale_serve_sends_them() {
 /// the key's cookie beside the preview's (`Secure` behind HTTPS). Every
 /// proxied request needs that cookie, a WebSocket's too, else 404 with
 /// nothing forwarded; it never reaches the dev server, other cookies do.
-/// Health needs none. The key stays across restarts and is
+/// Health and the picker need none. The key stays across restarts and is
 /// made anew once its file is deleted.
 #[test]
 fn the_gateway_lets_in_only_with_its_key() {
@@ -1739,8 +1866,10 @@ fn the_gateway_lets_in_only_with_its_key() {
         );
     }
     upstream.untouched();
-    // Health reveals nothing: no key needed.
+    // Health and the picker reveal nothing: no key needed.
     let answer = get("/__gentle/health", "");
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    let answer = get("/__gentle/picker.js", "");
     assert_eq!(status(&answer), 200, "{}", text(&answer));
 
     // With the key: forwarded without it, other cookies kept; in a Cookie
@@ -2724,8 +2853,9 @@ fn the_gateway_lets_a_body_that_keeps_coming_take_its_time() {
     assert_eq!(read_exactly(&mut socket, kept.len()), kept);
 }
 
-/// A page the dev server sends as it renders it comes to the client as it
-/// goes, not once whole.
+/// A page that doesn't come whole within 2 s (a server rendering it as it
+/// goes) isn't held longer: what came of it is passed on then, as it came
+/// and without the picker, and the rest as it comes.
 #[test]
 fn the_gateway_passes_a_slow_page_on_as_it_comes() {
     let scratch = Scratch::new("gwslow");
@@ -2783,9 +2913,10 @@ fn the_gateway_passes_a_slow_page_on_as_it_comes() {
         first.len()
     );
     let mut socket = connect(gateway);
+    let began = Instant::now();
     socket.write_all(page("/slow").as_bytes()).unwrap();
     assert_eq!(read_exactly(&mut socket, begun.len()), begun);
-    // Only now does the dev server send the rest.
+    assert!(began.elapsed() >= Duration::from_millis(1500));
     release.send(()).unwrap();
     let mut more = Vec::new();
     socket.read_to_end(&mut more).unwrap();
@@ -3416,7 +3547,7 @@ fn the_gateway_passes_an_answer_s_header_that_is_not_text() {
     );
 }
 
-/// A stream gone quiet (server-sent events, a body cut short) is let go
+/// A stream gone quiet (server-sent events, a body or a page cut short) is let go
 /// once its client leaves: the dev server's connection is closed and the
 /// gateway's slot freed, so 128 of them left behind keep no other out. With
 /// its client still there it is never cut, however long past the deadline
@@ -3430,6 +3561,8 @@ fn the_gateway_lets_go_of_quiet_streams_their_clients_left() {
             "/until-closed" => format!("{events}\r\n"),
             "/chunked" => format!("{events}Transfer-Encoding: chunked\r\n\r\n"),
             "/length" => format!("{events}Content-Length: 9\r\n\r\n"),
+            // A page, which the gateway holds a while to add its picker.
+            "/page" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<head>".into(),
             other => panic!("{other}"),
         }
         .into_bytes()
@@ -3451,14 +3584,14 @@ fn the_gateway_lets_go_of_quiet_streams_their_clients_left() {
         write!(
             socket,
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
+             Cookie: __gentle_key={key}; __gentle_target={}\r\nAccept: text/html\r\n\r\n",
             signed_target(&key, "this", port)
         )
         .unwrap();
         socket
     };
-    let paths = ["/until-closed", "/chunked", "/length"];
-    let mut streams: Vec<TcpStream> = (0..128).map(|at| open(paths[at % 3])).collect();
+    let paths = ["/until-closed", "/chunked", "/length", "/page"];
+    let mut streams: Vec<TcpStream> = (0..128).map(|at| open(paths[at % 4])).collect();
     for socket in &mut streams {
         let head = read_some(socket, "\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");

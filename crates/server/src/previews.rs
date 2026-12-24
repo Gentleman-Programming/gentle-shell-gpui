@@ -9,7 +9,7 @@
 //!  "machines":[{"machine":"this","name":"box","servers":[{"port":5173,
 //!   "title":"Vite App"|null,"process":"node"|null,"pid":123|null,
 //!   "name":"web-app"|null,"folder":"/Users/me/urbanmate/apps/web"|null,
-//!   "command":"vite"|null}],
+//!   "project":"/Users/me/urbanmate"|null,"command":"vite"|null}],
 //!   "error":null|"why"}]}
 //! ```
 //!
@@ -42,13 +42,13 @@
 //!   Each server says which it is: `name`, the `name` of
 //!   the nearest `package.json` from its process's folder up to its project
 //!   ([`server_name`]), else that folder from the project's parent
-//!   (`urbanmate/apps/web`); `folder`, that folder, resolved; `command`,
-//!   short ([`short_command`]): the title a process gave itself
+//!   (`urbanmate/apps/web`); `folder`, that folder, resolved; `project`,
+//!   its project's, resolved; `command`, short ([`short_command`]): the title a process gave itself
 //!   (`next-server (v16.3.6)`), an interpreter's script and the argument
 //!   after it (`vite`, `next dev`; past the interpreter's options and their
 //!   values, none for code given inline), else its program; its process's
-//!   name without a command line. On Windows `name` and `folder` are null
-//!   and `command` is its process's name. Each left is told apart
+//!   name without a command line. On Windows `name`, `folder` and `project`
+//!   are null and `command` is its process's name. Each left is told apart
 //!   ([`CLASSIFY_DEADLINE`] each, [`PROBES_AT_ONCE`] at once) with a request
 //!   no HTTP server takes ([`classifying`]), which its HTTP layer refuses
 //!   by itself (400) before any app sees it, so a slow app (`next-server`
@@ -97,6 +97,7 @@ use anyhow::{Result, anyhow};
 use pi_rpc::remote::phone_serve::{GatewayRoute, gateway_route};
 use serde_json::{Value, json};
 
+use crate::gateway::{each_tag, raw_text_end};
 use crate::hub::THIS;
 
 /// How long what was read is answered again.
@@ -248,6 +249,7 @@ impl Previews {
                     "pid": listener.pid,
                     "name": identity.name,
                     "folder": identity.folder,
+                    "project": identity.project,
                     "command": identity.command.or_else(|| listener.process.clone()),
                 }))
             })
@@ -1047,6 +1049,7 @@ fn package_name(file: &Path) -> Option<String> {
 struct Identity {
     name: Option<String>,
     folder: Option<String>,
+    project: Option<String>,
     command: Option<String>,
 }
 
@@ -1065,6 +1068,7 @@ fn identities(
             let identity = Identity {
                 name: place.and_then(|(folder, root)| server_name(folder, root)),
                 folder: place.map(|(folder, _)| folder.to_string_lossy().into_owned()),
+                project: place.map(|(_, root)| root.to_string_lossy().into_owned()),
                 command: lines
                     .get(&pid)
                     .and_then(|args| short_command(args, server.process.as_deref())),
@@ -1385,88 +1389,19 @@ fn is_html(head: &[u8], body: &[u8]) -> Option<bool> {
     (!still).then_some(false)
 }
 
-/// The elements whose content is text, in which no tag is one.
-const TEXT_ELEMENTS: [&[u8]; 8] = [
-    b"script",
-    b"style",
-    b"textarea",
-    b"noscript",
-    b"iframe",
-    b"noembed",
-    b"noframes",
-    b"xmp",
-];
-
-/// What the first `<title>` element in `body` holds, once it ended: past
-/// comments, tags with their attributes, and [`TEXT_ELEMENTS`]. What is
-/// left open there (a comment, say) ends the search, so nothing is read
+/// What the first `<title>` element in `body` holds, once it ended. What is
+/// left open before it (a comment, say) ends the search, so nothing is read
 /// again.
 fn title_element(body: &[u8]) -> Option<&[u8]> {
-    let html = body.to_ascii_lowercase();
-    let mut at = 0;
-    loop {
-        at += find(&html[at..], b"<")?;
-        let tag = &html[at + 1..];
-        if tag.starts_with(b"!--") {
-            // From its own dashes on: `<!-->` is a whole comment.
-            at += 2;
-            at += find(&html[at..], b"-->")? + 3;
-            continue;
+    let mut title = None;
+    each_tag(body, |tag| {
+        let found = !tag.closing && tag.name.eq_ignore_ascii_case(b"title");
+        if found {
+            title = raw_text_end(body, tag.end, tag.name).map(|end| &body[tag.end..end]);
         }
-        if !tag
-            .first()
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || b"/!?".contains(byte))
-        {
-            at += 1;
-            continue;
-        }
-        let name = tag.iter().position(|byte| ends_name(*byte))?;
-        let name = &tag[..name];
-        at = tag_end(&html, at)?;
-        if name == b"title" {
-            return Some(&body[at..closing_tag(&html, at, name)?]);
-        }
-        if TEXT_ELEMENTS.contains(&name) {
-            at = closing_tag(&html, at, name)?;
-        }
-    }
-}
-
-/// Whether `byte` ends a tag's name.
-fn ends_name(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || b"/>".contains(&byte)
-}
-
-/// Where the tag at `from` of `html` ends: past its `>`, but one in an
-/// attribute's quotes.
-fn tag_end(html: &[u8], from: usize) -> Option<usize> {
-    let mut quote = None;
-    let mut value = false;
-    for (at, byte) in html.iter().copied().enumerate().skip(from) {
-        match quote {
-            Some(open) if open == byte => quote = None,
-            Some(_) => {}
-            None if byte == b'>' => return Some(at + 1),
-            // Only where a value starts: elsewhere it is no quote.
-            None if value && b"\"'".contains(&byte) => quote = Some(byte),
-            None => {}
-        }
-        value = byte == b'=' || value && byte.is_ascii_whitespace();
-    }
-    None
-}
-
-/// Where, from `from` on, element `name` of `html` (in lowercase) is closed.
-fn closing_tag(html: &[u8], mut from: usize, name: &[u8]) -> Option<usize> {
-    let close = [b"</", name].concat();
-    loop {
-        from += find(&html[from..], &close)?;
-        let after = html.get(from + close.len());
-        if after.is_none_or(|byte| ends_name(*byte)) {
-            return Some(from);
-        }
-        from += close.len();
-    }
+        !found
+    });
+    title
 }
 
 /// The text of the first `<title>` element in `body` ([`title_element`]),

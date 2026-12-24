@@ -5984,7 +5984,8 @@ export function previewOpenUrl(gatewayUrl, machine, port, key) {
 // api/previews as the screens draw it; anything malformed is left out. The
 // gateway's `error` says why nothing opens, with no URL nor command then. A
 // server keeps its page `title`, its package's (or folder's) `name`, its
-// short `command` and its `process`, each text or null.
+// short `command` and its `process`, each text or null, and its `project`'s
+// root: a path, so exactly as it came.
 export function previewsModel(data) {
   const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
   const gateway = { url: text(data?.gateway?.url), command: text(data?.gateway?.command) || '', key: text(data?.gateway?.key), error: text(data?.gateway?.error) };
@@ -5992,7 +5993,7 @@ export function previewsModel(data) {
     machine: m.machine,
     name: text(m.name) || m.machine,
     servers: (Array.isArray(m.servers) ? m.servers : []).filter((x) => validPort(x?.port))
-      .map((x) => ({ port: x.port, title: text(x.title), name: text(x.name), command: text(x.command), process: text(x.process) }))
+      .map((x) => ({ port: x.port, title: text(x.title), name: text(x.name), command: text(x.command), process: text(x.process), project: typeof x.project === 'string' && x.project ? x.project : null }))
       .sort((a, b) => a.port - b.port),
     error: text(m.error),
   }));
@@ -6011,6 +6012,172 @@ export function previewServerLines(server) {
 // The server answered that it has no previews at all: one from before them.
 export function previewsMissing(error) {
   return error?.status === 404;
+}
+
+// Commenting on a page: the gateway adds its picker (picker.js) to every page
+// it serves. Asked with `{type: 'gentle-pick', on, ask}`, it answers
+// `{type: 'gentle-pick-state', on, ask}` (`ask` numbers the request, so an
+// answer to one superseded isn't taken for the last one's), outlines what the
+// finger touches and posts `{type: 'gentle-picked', selector, tag, text, url}` for the element
+// tapped. A page without the picker never answers: the gateway didn't add it
+// (it adds it only to a whole HTML answer it can read: not one too large,
+// compressed, of another status or type) or the page's Content Security
+// Policy keeps it from running. Past PICK_WAIT, picking there is shown as
+// unavailable.
+const PICK_WAIT = 2500;
+const PICKED_TEXT = 200;
+const PICKED_FIELD = 2048;
+
+// The origin the gateway's pages are on, which alone may talk to the picker.
+export function gatewayOrigin(gatewayUrl) {
+  try {
+    const url = new URL(gatewayUrl);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+// What a message posted to the phone says, when it comes from the picker in
+// the preview's frame (`source`) on the gateway's `origin`: `{on, ask}` for its
+// state, `{picked}` for an element tapped; null for anything else.
+export function pickerMessage(event, origin, source) {
+  if (!origin || !source || event?.origin !== origin || event.source !== source) return null;
+  const data = event.data;
+  if (data?.type === 'gentle-pick-state' && typeof data.on === 'boolean' && Number.isInteger(data.ask)) return { on: data.on, ask: data.ask };
+  if (data?.type !== 'gentle-picked') return null;
+  // By character, as the picker: a cut inside an emoji isn't valid text.
+  const field = (v, max = PICKED_FIELD) => (typeof v === 'string' ? [...v.replace(/\s+/g, ' ').trim()].slice(0, max).join('') : '');
+  if (typeof data.selector !== 'string' || !data.selector) return null;
+  // A selector's spaces are part of its names and a cut one names something
+  // else: as it came, or left out when too long or on more than one line,
+  // as the picker never writes it.
+  const selector = data.selector.length <= PICKED_FIELD && !/[\u0000-\u001f\u007f\u2028\u2029]/.test(data.selector) ? data.selector : '';
+  const picked = { selector, tag: field(data.tag, 64), text: field(data.text, PICKED_TEXT), url: field(data.url) };
+  return /^https?:\/\//i.test(picked.url) ? { picked } : null;
+}
+
+// What an element picked is called: its selector, else its tag.
+const pickedName = (picked) => picked.selector || picked.tag;
+
+// What the agent gets for a comment on the element `picked`.
+export function commentMessage(picked, comment) {
+  return `Comment on ${picked.url}\nElement: ${pickedName(picked)}\n«${picked.text}»\n\n${comment}`;
+}
+
+// Whether `folder` is `project` or below it, by whole path components:
+// `/a/app/web` is in `/a/app`, `/a/application` isn't. A backslash separates
+// them only in a Windows path (`C:\…`, `\\server\…`); in any other it is
+// part of a name.
+export function inFolder(folder, project) {
+  const parts = (path) => String(path || '').split(/^([a-z]:|\\\\)/i.test(path) ? /[\\/]/ : '/').filter(Boolean);
+  const at = parts(folder);
+  return Boolean(folder) && parts(project).every((part, i) => part === at[i]);
+}
+
+// The sessions of `machine` a comment can go to, the latest first: those in
+// `project`, or all of them when it is unknown or none is in it (a session's
+// folder reached through a link, say).
+export function commentSessions(machine, project) {
+  const all = (Array.isArray(machine?.sessions) ? machine.sessions : []).filter((x) => x?.id)
+    .slice().sort((a, b) => sinceOf(b) - sinceOf(a));
+  const inside = project ? all.filter((x) => inFolder(x.cwd, project)) : [];
+  return inside.length ? inside : all;
+}
+
+// The session a comment went to last, by machine, chosen first next time.
+const commentedLast = new Map();
+
+// The sheet to write a comment on `picked` and send it to a session of
+// `machineId` in `project`: a prompt, or a steer in the middle of a turn. The
+// sessions asleep wait behind a button, but for the last one commented and,
+// with none awake, the latest. `onSent(name)` once the session took it.
+function commentSheet(machineId, picked, project, onSent) {
+  const sessions = commentSessions(findSession(machineId, '').machine, project);
+  const nameOf = (x) => x.title?.trim() || basename(x.cwd) || ui('this_session');
+  // As the Inbox says it: offline before asleep.
+  const stateOf = (session) => {
+    const group = sessionGroup({ machine: findSession(machineId, '').machine || { status: 'unreachable' }, session });
+    return session.hibernated && group !== 'offline' ? h('span', { class: 'st' }, ui('tag_asleep')) : stateTag(group);
+  };
+  const last = sessions.find((x) => x.id === commentedLast.get(machineId));
+  const latest = sessions.find((x) => !x.hibernated) || sessions[0];
+  let shown = sessions.filter((x) => !x.hibernated || x === last || x === latest);
+  let chosen = (last || latest)?.id ?? null;
+  let busy = false;
+  const list = h('div', {});
+  const input = h('textarea', { id: 'pv-comment', rows: '4', maxlength: 8192, placeholder: ui('preview_comment_placeholder'), oninput: drawFoot });
+  const error = h('p', { class: 'err', role: 'alert' });
+  const send = h('button', { class: 'btn primary', type: 'button', onclick: go }, ui('preview_comment_send'));
+  const footer = h('div', { class: 'foot' }, error, send);
+  const content = h('div', { class: 'pv-comment' },
+    h('section', { class: 'pv-picked', 'aria-label': ui('preview_comment_element') },
+      h('span', { class: 'eyebrow' }, ui('preview_comment_element')),
+      h('code', {}, pickedName(picked)),
+      picked.text ? h('p', {}, `«${picked.text}»`) : null,
+      h('p', { class: 'hint' }, picked.url)),
+    h('span', { class: 'eyebrow', id: 'pv-comment-session' }, ui('preview_comment_session')),
+    list,
+    h('div', { class: 'gform' }, h('label', { class: 'field', for: 'pv-comment' }, h('span', { class: 'flabel' }, ui('preview_comment_text')), input)));
+  const { close } = openSheet(ui('preview_comment_title'), content, { footer, closeLabel: ui('workspace_dismiss'), lang: botLang });
+
+  function reveal() {
+    const from = shown.length;
+    shown = [...shown, ...sessions.filter((x) => !shown.includes(x))];
+    drawSessions();
+    list.querySelectorAll('.opt')[from]?.focus();
+  }
+
+  function drawSessions() {
+    const others = sessions.length - shown.length;
+    refill(list, shown.length
+      ? [h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'pv-comment-session' }, shown.map((x) => h('li', {},
+        h('button', { class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(x.id === chosen), 'data-key': `pv-s-${x.id}`, disabled: busy,
+          onclick: () => {
+            chosen = x.id;
+            drawSessions();
+            drawFoot();
+          } },
+        h('span', { class: 'oi' }, icon('inbox')),
+        h('span', { class: 'ol' }, h('b', {}, nameOf(x)), h('span', {}, stateOf(x),
+          x.cwd && basename(x.cwd) !== nameOf(x) ? ` ${basename(x.cwd)}` : null)),
+        h('span', { class: 'radio' }))))),
+      others ? h('button', { class: 'btn sec small', type: 'button', disabled: busy, onclick: reveal }, ui('preview_comment_others', { n: others })) : null]
+      : h('p', { class: 'hint' }, ui('preview_comment_no_sessions')));
+  }
+
+  function drawFoot() {
+    send.disabled = busy || !chosen || !input.value.trim();
+    send.textContent = ui(busy ? 'preview_comment_sending' : 'preview_comment_send');
+    input.disabled = busy;
+  }
+
+  async function go() {
+    const session = sessions.find((x) => x.id === chosen);
+    const text = input.value.trim();
+    if (!session || !text || busy) return;
+    busy = true;
+    error.textContent = '';
+    drawSessions();
+    drawFoot();
+    try {
+      // Nobody tells this screen for sure whether a turn runs: Pi decides, a
+      // steer in the middle of one, else a prompt.
+      await request('api/command', { machine: machineId, session: session.id, command: { type: 'prompt', streamingBehavior: 'steer', message: commentMessage(picked, text) } });
+      commentedLast.set(machineId, session.id);
+      close();
+      onSent(nameOf(session));
+    } catch (err) {
+      error.textContent = err.message;
+      busy = false;
+      drawSessions();
+      drawFoot();
+    }
+  }
+
+  drawSessions();
+  drawFoot();
+  return { close };
 }
 
 function previewsUnavailable() {
@@ -6127,6 +6294,7 @@ export function previewsScreen() {
 const lineIcon = (...paths) => s('svg', { class: 'i', 'aria-hidden': 'true', viewBox: '0 0 24 24' }, paths.map((d) => s('path', { d })));
 const reloadIcon = () => lineIcon('M20 12a8 8 0 1 1-2.34-5.66', 'M20 4v5h-5');
 const externalIcon = () => lineIcon('M14 4h6v6M20 4l-9 9', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5');
+const commentIcon = () => lineIcon('M4 5h16v11H9l-5 4Z');
 
 // One preview ({machine, port}), full screen: the gateway's page for it in a
 // frame. Until it can open it says why, reading again; once open its page is
@@ -6139,6 +6307,7 @@ export function previewScreen(target) {
   let url = null;
   let frame = null;
   let said = null; // what `say` shows, not drawn (nor announced) again
+  let project = null; // the previewed server's
   // The frame is another origin: opening it again is its reload, and it
   // selects this preview again should another one have been opened since.
   const reload = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_reload'), disabled: true,
@@ -6148,11 +6317,67 @@ export function previewScreen(target) {
       feed.load();
     } }, reloadIcon());
   const open = h('a', { class: 'iconbtn', target: '_blank', rel: 'noopener', 'aria-label': ui('preview_open_tab'), hidden: true }, externalIcon());
+  // Comment: pick an element of the page, then write to a session about it.
+  // Usable once the page loaded; pressed while picking.
+  const comment = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_comment'), 'aria-pressed': 'false', disabled: true,
+    onclick: () => askPicker(!picking()) }, commentIcon());
+  const note = h('p', { class: 'pv-note', role: 'status', hidden: true });
   screen.replaceChildren(
-    h('header', { class: 'navbar' }, h('a', { class: 'back', href: '#/previews', 'aria-label': ui('preview_back') }, icon('back')), title, reload, open),
-    h('main', {}, body),
+    h('header', { class: 'navbar' }, h('a', { class: 'back', href: '#/previews', 'aria-label': ui('preview_back') }, icon('back')), title, reload, open, comment),
+    h('main', {}, note, body),
   );
   refill(body, previewsLoading());
+
+  // The picker in the frame: `off`, `asking` (no answer yet), `on`, or
+  // `unavailable` (it never answered); `ask` numbers the last request, `sent`
+  // names where a comment went, and `sheet` is where the last one was written.
+  const pick = { origin: null, state: 'off', ask: 0, timer: 0, sent: '', sheet: null };
+  const picking = () => pick.state === 'asking' || pick.state === 'on';
+  function drawPick() {
+    comment.setAttribute('aria-pressed', String(picking()));
+    const text = pick.state === 'on' ? ui('preview_pick_hint')
+      : pick.state === 'unavailable' ? ui('preview_pick_unavailable')
+        : pick.sent ? ui('preview_comment_sent', { session: pick.sent }) : '';
+    note.className = pick.state === 'unavailable' ? 'pv-note bad' : 'pv-note';
+    note.textContent = text;
+    note.hidden = !text;
+  }
+  function settle(state) {
+    clearTimeout(pick.timer);
+    pick.state = state;
+    drawPick();
+  }
+  function askPicker(on) {
+    if (!frame || !pick.origin) return;
+    pick.sent = '';
+    settle(on ? 'asking' : 'off');
+    frame.contentWindow?.postMessage({ type: 'gentle-pick', on, ask: ++pick.ask }, pick.origin);
+    if (on) {
+      pick.timer = setTimeout(() => {
+        if (pick.state === 'asking') settle('unavailable');
+      }, PICK_WAIT);
+    }
+  }
+  function heard(event) {
+    const message = pickerMessage(event, pick.origin, frame?.contentWindow);
+    if (!message) return;
+    if (message.picked) {
+      // Only while picking is on: a pick that comes otherwise (late, after
+      // picking was turned off or the page answered too slowly) is stale.
+      if (pick.state !== 'on') return;
+      settle('off');
+      pick.sheet = commentSheet(target.machine, message.picked, project, (name) => {
+        pick.sent = name;
+        drawPick();
+      });
+    } else if (message.on && message.ask === pick.ask && pick.state !== 'off') {
+      // The answer to the last request, late or not: a picker slower than
+      // PICK_WAIT picks. Turned off, nobody waits for an answer, and an `on`
+      // is one the page's own scripts could send with nobody asking.
+      settle('on');
+    }
+  }
+  globalThis.addEventListener?.('message', heard);
 
   const say = (what, draw) => {
     if (said === what) return;
@@ -6164,23 +6389,37 @@ export function previewScreen(target) {
     onData(model) {
       const machine = model.machines.find((m) => m.machine === target.machine);
       const server = machine?.servers.find((x) => x.port === target.port);
-      const name = server && previewServerLines(server).main;
-      title.textContent = name || fallback;
+      // Kept as last listed: a list that lacks it for a moment changes nothing.
+      if (server) {
+        project = server.project;
+        title.textContent = previewServerLines(server).main || fallback;
+      }
       const next = previewOpenUrl(model.gateway.url, target.machine, target.port, model.gateway.key);
       open.hidden = !next;
       if (!next) {
         reload.setAttribute('disabled', '');
+        comment.setAttribute('disabled', '');
         frame = null;
+        pick.sent = '';
+        settle('off');
         return say(JSON.stringify(model.gateway), () => previewsSetup(model.gateway));
       }
       reload.removeAttribute('disabled');
       open.setAttribute('href', next);
+      pick.origin = gatewayOrigin(next);
       if (!frame) {
         said = null;
-        frame = h('iframe', { class: 'pv-frame', src: next });
+        frame = h('iframe', { class: 'pv-frame', src: next,
+          // A page loaded anew has its picker off, unless asked while it
+          // loaded: told so too, else it would swallow the next tap.
+          onload: () => {
+            comment.removeAttribute('disabled');
+            if (picking()) askPicker(false);
+            else settle('off');
+          } });
         refill(body, frame);
       } else if (next !== url) frame.setAttribute('src', next);
-      frame.setAttribute('title', name || fallback);
+      frame.setAttribute('title', title.textContent);
       url = next;
     },
     onError(error) {
@@ -6190,7 +6429,16 @@ export function previewScreen(target) {
         h('button', { class: 'btn sec small', type: 'button', onclick: () => feed.load() }, ui('previews_retry'))]);
     },
   });
-  return { revive: feed.load, leave: feed.stop };
+  return {
+    revive: feed.load,
+    leave() {
+      feed.stop();
+      clearTimeout(pick.timer);
+      // It is over the whole app, not in this screen.
+      pick.sheet?.close();
+      globalThis.removeEventListener?.('message', heard);
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
