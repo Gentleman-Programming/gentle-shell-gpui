@@ -54,6 +54,16 @@ fn saved(name: &str) -> PathBuf {
     path
 }
 
+/// The session file `name` as the launch spells its path and as the server
+/// does (WSL).
+fn saved_twice(name: &str) -> (PathBuf, PathBuf) {
+    let launched = saved(name);
+    let answered = data().join("wsl").join(name);
+    std::fs::create_dir_all(answered.parent().unwrap()).unwrap();
+    std::fs::copy(&launched, &answered).unwrap();
+    (launched, answered)
+}
+
 /// What an earlier run of the app left pinned in the conversation `file`.
 fn keep_pinned(file: &Path, ids: &[&str]) {
     let pins = json!({"sessions": {file.to_string_lossy(): ids}});
@@ -171,7 +181,7 @@ fn pins_kept_under_the_servers_path_come_back(cx: &mut TestAppContext) {
     ) {
         return;
     }
-    let (launched, answered) = (saved("launched.jsonl"), saved("answered.jsonl"));
+    let (launched, answered) = saved_twice("a.jsonl");
     keep_pinned(&answered, &["plan"]);
     let (view, cx) = tab(cx);
     preload(&view, &launched, cx);
@@ -259,7 +269,7 @@ fn a_pin_made_while_starting_is_saved_under_the_servers_path(cx: &mut TestAppCon
     ) {
         return;
     }
-    let (launched, answered) = (saved("launched.jsonl"), saved("answered.jsonl"));
+    let (launched, answered) = saved_twice("a.jsonl");
     let (view, cx) = tab(cx);
     preload(&view, &launched, cx);
     view.update(cx, |view, cx| {
@@ -284,7 +294,7 @@ fn changes_saved_under_the_launch_path_hold_under_the_servers(cx: &mut TestAppCo
     ) {
         return;
     }
-    let (launched, answered) = (saved("launched.jsonl"), saved("answered.jsonl"));
+    let (launched, answered) = saved_twice("a.jsonl");
     let kept_ids = json!(["old", "plan"]);
     let pins = json!({"sessions": {
         launched.to_string_lossy(): kept_ids, answered.to_string_lossy(): kept_ids,
@@ -308,4 +318,83 @@ fn changes_saved_under_the_launch_path_hold_under_the_servers(cx: &mut TestAppCo
     answer(&view, Some(&answered), cx);
     assert!(!drawn(cx, PANEL), "the answer pinned it again");
     assert_eq!(kept(&answered), json!(["old", "new"]));
+}
+
+/// The first answer never came and the tab moves to another conversation:
+/// what changed in the first one stays there.
+#[gpui::test]
+fn changes_of_a_start_without_an_answer_stay_with_it(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::changes_of_a_start_without_an_answer_stay_with_it",
+    ) {
+        return;
+    }
+    let (file, other) = (saved("a.jsonl"), saved("b.jsonl"));
+    let pins = json!({"sessions": {
+        file.to_string_lossy(): ["plan"], other.to_string_lossy(): ["plan"],
+    }});
+    std::fs::write(data().join("genui-pins.json"), pins.to_string()).unwrap();
+    let (view, cx) = tab(cx);
+    preload(&view, &file, cx);
+    view.update(cx, |view, cx| {
+        view.session_file = Some(file.clone());
+        view.genui.pin("plan", false, Some(&file), cx);
+        view.genui.pin("mine", true, Some(&file), cx);
+    });
+    answer(&view, Some(&other), cx);
+    assert!(drawn(cx, PANEL), "its own pin");
+    assert_eq!(kept(&other), json!(["plan"]));
+    assert_eq!(kept(&file), json!(["mine"]));
+}
+
+/// The saved conversation wasn't shown (too long to read first): a pin made
+/// once the launch has its path joins the ones kept there, and holds under
+/// the server's spelling of it.
+#[gpui::test]
+fn a_pin_made_before_the_saved_ones_are_read_joins_them(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_pin_made_before_the_saved_ones_are_read_joins_them",
+    ) {
+        return;
+    }
+    let (launched, answered) = saved_twice("a.jsonl");
+    let pins = json!({"sessions": {
+        launched.to_string_lossy(): ["old"], answered.to_string_lossy(): ["old", "gone"],
+    }});
+    std::fs::write(data().join("genui-pins.json"), pins.to_string()).unwrap();
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.session_file = Some(launched.clone());
+        view.genui.pin("plan", true, Some(&launched), cx);
+    });
+    assert_eq!(kept(&launched), json!(["old", "plan"]));
+    answer(&view, Some(&answered), cx);
+    assert!(drawn(cx, PANEL));
+    assert_eq!(kept(&answered), json!(["old", "gone", "plan"]));
+}
+
+/// The server answers for the conversation it opened by itself while the tab
+/// waits to resume another: nothing changed here is settled as that one's.
+#[gpui::test]
+fn a_resume_still_waiting_keeps_its_own_pins(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_resume_still_waiting_keeps_its_own_pins",
+    ) {
+        return;
+    }
+    let (resumed, fresh) = (saved("a.jsonl"), saved("fresh.jsonl"));
+    keep_pinned(&resumed, &["plan"]);
+    let (view, cx) = tab(cx);
+    preload(&view, &resumed, cx);
+    view.update(cx, |view, cx| {
+        view.backend.pending_session = Some(resumed.clone());
+        view.genui.pin("plan", false, None, cx);
+        let state = json!({"sessionFile": fresh});
+        view.apply_session_file(&state, cx);
+        view.backend.pending_session = None;
+        view.apply_session_file(&json!({"sessionFile": resumed}), cx);
+    });
+    assert!(!drawn(cx, PANEL), "unpinned while it waited");
+    assert_eq!(kept(&resumed), Value::Null);
+    assert_eq!(kept(&fresh), Value::Null);
 }

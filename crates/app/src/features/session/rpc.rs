@@ -1080,7 +1080,7 @@ impl SessionView {
     /// The server names the file the conversation is saved in. Its pinned
     /// surfaces are kept by that file, and the saved conversation can be on
     /// screen already, with an answer that changes no row.
-    fn apply_session_file(&mut self, state: &Value, cx: &mut Context<Self>) {
+    pub(super) fn apply_session_file(&mut self, state: &Value, cx: &mut Context<Self>) {
         self.session_file = state["sessionFile"].as_str().map(PathBuf::from);
         let session = self.session_file();
         self.genui.settle_pins(session.as_deref(), cx);

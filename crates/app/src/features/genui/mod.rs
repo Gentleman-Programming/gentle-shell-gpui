@@ -251,9 +251,10 @@ pub struct GenUi {
     pinned_shown: Option<String>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
-    /// The pins read with the saved conversation, until the server names its
-    /// file: what differs from them was pinned or unpinned meanwhile.
-    pins_read: Option<Vec<String>>,
+    /// The first pins read while the tab starts and the session file they
+    /// were read for, until the server names it: what differs from them was
+    /// pinned or unpinned meanwhile.
+    pins_read: Option<(PathBuf, Vec<String>)>,
     /// Templates being inserted, by the id asked for: an error outcome for
     /// one is reported, as no surface waits for it.
     inserting: HashSet<String>,
@@ -459,6 +460,8 @@ impl GenUi {
     /// Pin `id` to the side panel and show it there (`false`: unpin), and
     /// remember it for the conversation saved at `session`.
     pub fn pin(&mut self, id: &str, on: bool, session: Option<&Path>, cx: &mut App) {
+        // Next to the ones kept there, when they weren't read yet.
+        self.restore_pins(session, cx);
         let had = self.pins.iter().any(|p| p == id);
         if on {
             if !had {
@@ -497,12 +500,20 @@ impl GenUi {
         if self.pins_for.as_deref() == Some(session) {
             return;
         }
-        // Saved under the launch's path only, the server can still name another.
-        let unsaved = self.pins_for.is_none() || self.pins_read.is_some();
-        let read = self.pins_read.clone().unwrap_or_default();
+        // The same conversation, though its path can be spelled in another
+        // way (a WSL launch): a session file's name is unique.
+        let read = self.pins_read.take();
+        let same = |(from, _): &(PathBuf, _)| from.file_name() == session.file_name();
+        let unsaved = read.as_ref().map_or(self.pins_for.is_none(), same);
         self.pins_for = Some(session.to_path_buf());
         let Some(dir) = store::dir(cx) else { return };
         let kept = store::pins(&dir, session);
+        let first = read.filter(same);
+        let read = first
+            .as_ref()
+            .map(|(_, ids)| ids.clone())
+            .unwrap_or_default();
+        self.pins_read = first.or_else(|| Some((session.to_path_buf(), kept.clone())));
         let before = std::mem::replace(&mut self.pins, kept.clone());
         let shown = self.pinned_shown.take();
         if unsaved {
@@ -544,7 +555,7 @@ impl GenUi {
                 self.pins.push(id.clone());
             }
         }
-        self.pins_read = Some(read);
+        self.pins_read = Some((session.to_path_buf(), read));
         self.show_pins(cx);
     }
 
