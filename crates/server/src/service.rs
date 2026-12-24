@@ -685,6 +685,7 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
         .output()
         .context("could not run reg to read the current sign-in entry")?;
     // `reg query` exits 1 when the value does not exist.
+    // `previous`: `None` is absent, `Some(None)` is present but not captured.
     let previous = match out.status.code() {
         Some(0) => Some(parse_run_entry(&out.stdout, RUN_VALUE)?),
         Some(1) => None,
@@ -705,7 +706,8 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
             )
         },
         || match &previous {
-            Some((kind, data)) => run(
+            Some(None) => bail!("the previous entry could not be captured; the new one was kept"),
+            Some(Some((kind, data))) => run(
                 "reg",
                 &[
                     "add", RUN_KEY, "/v", RUN_VALUE, "/t", kind, "/d", data, "/f",
@@ -718,8 +720,9 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     Ok(())
 }
 
-/// The previous `Run` value as `reg query` printed it: its type and data.
-fn parse_run_entry(out: &[u8], name: &str) -> Result<(String, String)> {
+/// The previous `Run` value as `reg query` printed it: its type and data, or
+/// `None` when its text is not ASCII and cannot be captured exactly.
+fn parse_run_entry(out: &[u8], name: &str) -> Result<Option<(String, String)>> {
     let start = out
         .windows(name.len())
         .position(|w| w == name.as_bytes())
@@ -739,9 +742,9 @@ fn parse_run_entry(out: &[u8], name: &str) -> Result<(String, String)> {
     // reg prints OEM-encoded text; only ASCII is certain to round-trip.
     let data = data.strip_prefix(b"    ").unwrap_or(data);
     if !data.is_ascii() {
-        bail!("the existing sign-in entry has non-ASCII text, which install cannot keep");
+        return Ok(None);
     }
-    Ok((kind, String::from_utf8_lossy(data).into_owned()))
+    Ok(Some((kind, String::from_utf8_lossy(data).into_owned())))
 }
 
 /// The entry goes first, so a denied write leaves the running server alone;
@@ -892,7 +895,8 @@ mod tests {
     }
 
     fn entry(out: &str) -> Result<(String, String)> {
-        parse_run_entry(out.as_bytes(), "Gentle Shell Server")
+        let got = parse_run_entry(out.as_bytes(), "Gentle Shell Server")?;
+        Ok(got.expect("ASCII data is captured"))
     }
 
     #[test]
@@ -907,16 +911,18 @@ mod tests {
     }
 
     #[test]
+    fn a_non_ascii_run_value_does_not_stop_the_install() {
+        let got = parse_run_entry(
+            b"    Gentle Shell Server    REG_SZ    C:\\Usu\xa0rios\\x.exe\r\n",
+            "Gentle Shell Server",
+        );
+        assert_eq!(got.unwrap(), None);
+    }
+
+    #[test]
     fn a_run_value_that_cannot_be_kept_as_it_is_is_an_error() {
         let head = "\r\n    Gentle Shell Server    ";
         assert!(entry(&format!("{head}REG_BINARY    0102\r\n")).is_err());
-        assert!(
-            parse_run_entry(
-                b"    Gentle Shell Server    REG_SZ    C:\\\xa3\r\n",
-                "Gentle Shell Server"
-            )
-            .is_err()
-        );
         assert!(entry("nothing useful").is_err());
     }
 
