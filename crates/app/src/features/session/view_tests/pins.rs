@@ -1,0 +1,276 @@
+//! A conversation's pinned surfaces when its tab starts: the saved
+//! conversation is drawn before the server answers, and its pins
+//! (`genui-pins.json`, kept by session file) with it.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use pi_rpc::{Incoming, remote::SNAPSHOT};
+use serde_json::{Value, json};
+
+use super::super::SessionView;
+use super::{click, drawn, tab};
+use crate::features::workspace::isolate_test_homes;
+
+const PANEL: &str = "genui-pinned";
+
+/// The saved conversation: the agent showed the checklist `plan`.
+fn messages() -> Vec<Value> {
+    let args = json!({"action": "show", "id": "plan", "kind": "checklist"});
+    vec![
+        json!({"role": "user", "content": "plan it"}),
+        json!({"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "t1", "name": gentle_core::genui::TOOL, "arguments": args},
+        ]}),
+        json!({"role": "toolResult", "toolCallId": "t1", "isError": false,
+            "content": [{"type": "text", "text": "ok"}],
+            "details": {"id": "plan", "version": 1, "kind": "checklist", "title": "Plan",
+                "spec": {"items": ["One"]}}}),
+    ]
+}
+
+/// The app's data folder of this (isolated) test.
+fn data() -> PathBuf {
+    let dir = crate::shared::data_dir::app().expect("an isolated data folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A session file holding [`messages`].
+fn saved(name: &str) -> PathBuf {
+    let path = data().join(name);
+    let mut lines = vec![
+        json!({"type": "session", "version": 3, "id": name, "cwd": "/w",
+        "timestamp": "2026-01-01T00:00:00.000Z"}),
+    ];
+    for (ix, message) in messages().into_iter().enumerate() {
+        let parent = ix.checked_sub(1).map(|ix| ix.to_string());
+        lines.push(
+            json!({"type": "message", "id": ix.to_string(), "parentId": parent, "message": message}),
+        );
+    }
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// What an earlier run of the app left pinned in the conversation `file`.
+fn keep_pinned(file: &Path, ids: &[&str]) {
+    let pins = json!({"sessions": {file.to_string_lossy(): ids}});
+    std::fs::write(data().join("genui-pins.json"), pins.to_string()).unwrap();
+}
+
+/// The ids `genui-pins.json` lists for `file`.
+fn kept(file: &Path) -> Value {
+    let text = std::fs::read_to_string(data().join("genui-pins.json")).unwrap();
+    let pins: Value = serde_json::from_str(&text).unwrap();
+    pins["sessions"][file.to_string_lossy().as_ref()].clone()
+}
+
+/// The saved conversation shows while the backend is still starting.
+fn preload(view: &Entity<SessionView>, file: &Path, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| view.preload_session(file.into(), cx));
+    assert!(drawn(cx, "user-text-0"), "the saved conversation is drawn");
+}
+
+/// The backend's first answer: the same conversation, saved in `file`.
+fn answer(view: &Entity<SessionView>, file: Option<&Path>, cx: &mut VisualTestContext) {
+    let snapshot = json!({
+        "type": SNAPSHOT, "messages": messages(), "questions": [],
+        "state": {"sessionId": "s1", "sessionFile": file},
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.awaiting_workspace_snapshot = true;
+        view.handle_batch([Incoming::Event(snapshot)], window, cx);
+        assert_eq!(view.session_file().as_deref(), file);
+    });
+}
+
+/// Every row derives again.
+fn redraw(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.transcript.touch_all();
+        cx.notify();
+    });
+}
+
+/// The saved conversation is drawn with its pins, without waiting for the
+/// server, whose answer changes nothing. Unpinned then, it stays so.
+#[gpui::test]
+fn a_pin_is_in_place_from_the_first_drawing(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_pin_is_in_place_from_the_first_drawing",
+    ) {
+        return;
+    }
+    let file = saved("a.jsonl");
+    keep_pinned(&file, &["plan"]);
+    let (view, cx) = tab(cx);
+    preload(&view, &file, cx);
+    assert!(drawn(cx, PANEL), "the pin waits for the server");
+    answer(&view, Some(&file), cx);
+    assert!(drawn(cx, PANEL), "the server's answer dropped it");
+    assert_eq!(kept(&file), json!(["plan"]));
+
+    click(cx, "genui-unpin-plan");
+    assert!(!drawn(cx, PANEL), "unpinned");
+    assert_eq!(kept(&file), Value::Null);
+    redraw(&view, cx);
+    assert!(!drawn(cx, PANEL), "a redraw pinned it again");
+    answer(&view, Some(&file), cx);
+    assert!(!drawn(cx, PANEL), "the same file pinned it again");
+}
+
+/// Unpinned before the server answers, it isn't pinned again by the answer.
+#[gpui::test]
+fn a_surface_unpinned_while_starting_stays_unpinned(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_surface_unpinned_while_starting_stays_unpinned",
+    ) {
+        return;
+    }
+    let file = saved("a.jsonl");
+    keep_pinned(&file, &["old", "plan"]);
+    let (view, cx) = tab(cx);
+    preload(&view, &file, cx);
+    click(cx, "genui-unpin-plan");
+    answer(&view, Some(&file), cx);
+    assert!(!drawn(cx, PANEL), "the answer pinned it again");
+    assert_eq!(kept(&file), json!(["old"]));
+}
+
+/// Pinned once the launch has set the file and before the server answers:
+/// the pins kept there stay.
+#[gpui::test]
+fn a_pin_made_while_starting_keeps_the_earlier_ones(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_pin_made_while_starting_keeps_the_earlier_ones",
+    ) {
+        return;
+    }
+    let file = saved("a.jsonl");
+    keep_pinned(&file, &["old"]);
+    let (view, cx) = tab(cx);
+    preload(&view, &file, cx);
+    view.update(cx, |view, cx| {
+        view.session_file = Some(file.clone());
+        view.genui.pin("plan", true, Some(&file), cx);
+        cx.notify();
+    });
+    answer(&view, Some(&file), cx);
+    assert!(drawn(cx, PANEL));
+    assert_eq!(kept(&file), json!(["old", "plan"]));
+}
+
+/// The server can spell the path differently from the launch (WSL), with an
+/// answer that changes no row: the pins kept under its path come back.
+#[gpui::test]
+fn pins_kept_under_the_servers_path_come_back(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::pins_kept_under_the_servers_path_come_back",
+    ) {
+        return;
+    }
+    let (launched, answered) = (saved("launched.jsonl"), saved("answered.jsonl"));
+    keep_pinned(&answered, &["plan"]);
+    let (view, cx) = tab(cx);
+    preload(&view, &launched, cx);
+    assert!(!drawn(cx, PANEL), "nothing is kept under the launch path");
+    answer(&view, Some(&answered), cx);
+    assert!(
+        drawn(cx, PANEL),
+        "the pin was not restored once the server named the file"
+    );
+}
+
+/// A server already running answers before the file is read: the pin comes
+/// back too.
+#[gpui::test]
+fn a_pin_comes_back_when_the_backend_answers_first(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_pin_comes_back_when_the_backend_answers_first",
+    ) {
+        return;
+    }
+    let file = saved("a.jsonl");
+    keep_pinned(&file, &["plan"]);
+    let (view, cx) = tab(cx);
+    answer(&view, Some(&file), cx);
+    assert!(drawn(cx, PANEL));
+}
+
+/// Another conversation's pins stay its own, though both hold a surface of
+/// the same id: neither applied when this one starts, nor carried over when
+/// the tab moves from one to the other.
+#[gpui::test]
+fn pins_of_another_conversation_are_never_applied(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::pins_of_another_conversation_are_never_applied",
+    ) {
+        return;
+    }
+    let (file, other) = (saved("a.jsonl"), saved("b.jsonl"));
+    keep_pinned(&other, &["plan"]);
+    let (view, cx) = tab(cx);
+    preload(&view, &file, cx);
+    answer(&view, Some(&file), cx);
+    assert!(!drawn(cx, PANEL), "the other conversation's pin");
+
+    answer(&view, Some(&other), cx);
+    assert!(drawn(cx, PANEL), "its own pin");
+    answer(&view, Some(&file), cx);
+    assert!(!drawn(cx, PANEL), "carried over");
+    assert_eq!(kept(&other), json!(["plan"]));
+    assert_eq!(kept(&file), Value::Null);
+}
+
+/// A conversation with no file restores nothing; what is pinned in it
+/// meanwhile is kept, and saved once it has a file.
+#[gpui::test]
+fn a_conversation_without_a_file_keeps_its_pins_until_it_has_one(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_conversation_without_a_file_keeps_its_pins_until_it_has_one",
+    ) {
+        return;
+    }
+    let file = saved("a.jsonl");
+    let (view, cx) = tab(cx);
+    preload(&view, &file, cx);
+    answer(&view, None, cx);
+    assert!(!drawn(cx, PANEL));
+
+    view.update(cx, |view, cx| {
+        view.genui.pin("plan", true, None, cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, PANEL));
+    answer(&view, Some(&file), cx);
+    assert!(drawn(cx, PANEL), "dropped when the file was known");
+    assert_eq!(kept(&file), json!(["plan"]));
+}
+
+/// The path a tab was launched with can be spelled differently from the
+/// server's (WSL): what was pinned before any file was known is saved under
+/// the server's, next to the pins kept there.
+#[gpui::test]
+fn a_pin_made_while_starting_is_saved_under_the_servers_path(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_pin_made_while_starting_is_saved_under_the_servers_path",
+    ) {
+        return;
+    }
+    let (launched, answered) = (saved("launched.jsonl"), saved("answered.jsonl"));
+    let (view, cx) = tab(cx);
+    preload(&view, &launched, cx);
+    view.update(cx, |view, cx| {
+        view.genui.pin("plan", true, None, cx);
+        // What `start` does once the process is up, before it answers.
+        view.session_file = Some(launched.clone());
+        cx.notify();
+    });
+    assert!(drawn(cx, PANEL));
+
+    answer(&view, Some(&answered), cx);
+    assert!(drawn(cx, PANEL), "dropped for the server's path");
+    assert_eq!(kept(&answered), json!(["plan"]));
+}

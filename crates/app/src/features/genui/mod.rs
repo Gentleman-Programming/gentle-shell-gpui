@@ -251,6 +251,9 @@ pub struct GenUi {
     pinned_shown: Option<String>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
+    /// The pins read with the saved conversation, until the server names its
+    /// file: what differs from them was pinned or unpinned meanwhile.
+    pins_read: Option<Vec<String>>,
     /// Templates being inserted, by the id asked for: an error outcome for
     /// one is reported, as no surface waits for it.
     inserting: HashSet<String>,
@@ -495,18 +498,51 @@ impl GenUi {
             return;
         }
         let unsaved = self.pins_for.is_none();
+        let read = self.pins_read.take().unwrap_or_default();
         self.pins_for = Some(session.to_path_buf());
         let Some(dir) = store::dir(cx) else { return };
-        let before = std::mem::replace(&mut self.pins, store::pins(&dir, session));
-        if unsaved && before.iter().any(|id| !self.pins.contains(id)) {
+        let kept = store::pins(&dir, session);
+        let before = std::mem::replace(&mut self.pins, kept.clone());
+        let shown = self.pinned_shown.take();
+        if unsaved {
+            self.pins
+                .retain(|id| before.contains(id) || !read.contains(id));
             for id in before {
-                if !self.pins.contains(&id) {
+                if !read.contains(&id) && !self.pins.contains(&id) {
                     self.pins.push(id);
                 }
             }
-            self.save_pins(Some(session), cx);
+            if self.pins != kept {
+                self.save_pins(Some(session), cx);
+            }
+            self.pinned_shown = shown.filter(|id| self.pins.contains(id));
         }
-        self.pinned_shown = self.pins.last().cloned();
+        self.show_pins(cx);
+    }
+
+    /// Show the pins kept for the conversation saved at `session` along with
+    /// it, while its tab starts. The server can name another path for it, so
+    /// [`Self::restore_pins`] still has the last word.
+    pub fn preload_pins(&mut self, session: &Path, cx: &mut App) {
+        let Some(dir) = store::dir(cx).filter(|_| self.pins_for.is_none()) else {
+            return;
+        };
+        let read = store::pins(&dir, session);
+        for id in &read {
+            if !self.pins.contains(id) {
+                self.pins.push(id.clone());
+            }
+        }
+        self.pins_read = Some(read);
+        self.show_pins(cx);
+    }
+
+    /// The pins changed as a whole: the side panel shows the last one, unless
+    /// it shows one already.
+    fn show_pins(&mut self, cx: &mut App) {
+        if self.pinned_shown.is_none() {
+            self.pinned_shown = self.pins.last().cloned();
+        }
         for (id, surface) in &self.surfaces {
             surface.set_env(self.root.as_deref(), self.pins.contains(id), cx);
         }
