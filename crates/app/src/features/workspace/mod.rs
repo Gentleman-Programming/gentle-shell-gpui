@@ -623,6 +623,9 @@ pub struct Workspace {
         crate::features::git::Folder,
         Entity<crate::features::history::HistoryView>,
     )>,
+    /// The docked history's scope and graph mode per repository, kept across
+    /// sidebar re-mounts (workspace switches).
+    history_choices: crate::features::history::Choices,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -687,9 +690,9 @@ pub struct Workspace {
     /// open opens a tab, one open only once.
     canvas_outside: gentle_core::web_browsers::OutsideCanvas,
     /// The docked browser column's divider is being dragged: where the
-    /// pointer went down (x), the column's width then, and the room it
-    /// shares with the conversation.
-    browser_dock_drag: Option<(f32, f32, f32)>,
+    /// pointer went down (x), the column's width then, the room it shares
+    /// with the conversation, and the saved width then.
+    browser_dock_drag: Option<(f32, f32, f32, f32)>,
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
     browser_dock_room: Rc<stages::BrowserDockRoom>,
@@ -983,6 +986,7 @@ impl Workspace {
             sidebar_agents: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
+            history_choices: Vec::new(),
             sidebar_visible: presentation.sidebar_visible,
             layout_profiles,
             tabs_sidebar_motion: Default::default(),
@@ -1033,6 +1037,7 @@ impl Workspace {
             machine_spaces: sidebars::MachineSpaces::restored(
                 saved.machine_workspaces,
                 saved.machine_pins,
+                saved.folded_machines,
             ),
             music,
             devices,
@@ -1156,7 +1161,15 @@ impl Workspace {
             device,
         } = request;
         if let Some(folder) = folder {
+            // Only a folder opens nothing to type in: `gsd` typed in the
+            // floating terminal leaves the keyboard there.
+            let typed_in = (prompt.is_none() && url.is_none() && device.is_none())
+                .then(|| self.focused_floating_terminal(window, cx))
+                .flatten();
             self.show_folder(folder, window, cx);
+            if let Some(terminal) = typed_in {
+                terminal.focus(window, cx);
+            }
         }
         if let Some(prompt) = prompt {
             let root = self.root();
@@ -1246,7 +1259,7 @@ impl Workspace {
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
-        self.sidebar_history = None;
+        self.drop_sidebar_history(cx);
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {

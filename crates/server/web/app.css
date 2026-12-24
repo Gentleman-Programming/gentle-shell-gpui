@@ -65,6 +65,44 @@ html.keyboard .app { padding-bottom: 0 }
 /* Fixed backdrops do not inherit the resized body's height. */
 html.keyboard .sheet-back { bottom: auto; height: var(--vvh) }
 html.keyboard .sheet { max-height: 100%; padding-bottom: 0 }
+/* On its side an installed iPhone's keyboard is not fitted and leaves only the
+   top of the page in sight (html.blind, set by fitKeyboard while a field is
+   being edited): the composer leads the conversation, a question being
+   answered above it and no taller than what every phone keeps in sight there, the other questions, the stop error and the queue right
+   under it; the header, the working strip and the task pill step aside. A
+   sheet opens from the top, so its header and field stay in sight. */
+html.blind .asks:focus-within, html.blind .asks.answering { order: -3; max-height: 110px }
+html.blind .composer { order: -2 }
+html.blind .asks, html.blind .stopwrap, html.blind .queued { order: -1 }
+html.blind .convhead, html.blind .strip, html.blind .todo-pill { display: none }
+html.blind .thumbs img { width: 2rem; height: 2rem }
+html.blind .sheet-back { align-items: flex-start }
+/* Typing with a finger above a short visible area (a phone on its side with
+   its keyboard; html.short, set by fitKeyboard): the header, the working strip
+   and the task pill step aside so the transcript shows; the composer stays at
+   the bottom above the keyboard. */
+html.short .convhead, html.short .strip, html.short .todo-pill { display: none }
+/* Nothing empty adds height there: the keyboard covers the home indicator's
+   gap, and an empty queue keeps no padding (queued messages keep theirs). */
+html.short .app { padding-bottom: 0 }
+html.short .queued:empty { padding-bottom: 0 }
+/* Under a very short visible area (html.tight, set with html.short: Android
+   Chrome on its side keeps ~66 px) the composer is one row, 54 px tall: the
+   message, one line that scrolls inside itself (max-height caps the height
+   the composer sets as it grows), and Send. Attach, the bar of options, the
+   images, the queue and the stop error come back when the field is left. */
+html.tight .composer { padding-top: 2px; padding-bottom: 2px }
+html.tight .composer .box { flex-direction: row; align-items: center }
+html.tight .composer textarea { max-height: 44px; padding: 10px var(--inset) }
+html.tight .composer .ft { flex: none; padding: 2px }
+html.tight .queued, html.tight .stopwrap, html.tight .composer .thumbs, html.tight .composer .attach, html.tight .composer .cbar, html.tight .composer .more { display: none }
+/* At that size the transcript's own vertical padding (6 + 12 px) would push
+   the one-row composer under the keyboard: the composer ends at the bottom. */
+html.tight .tx { padding-top: 0; padding-bottom: 0 }
+/* A question being answered and the composer do not both fit there, nor with
+   the composer at the top: the question has the room until its field is left. */
+html.tight .asks:focus-within ~ .composer { display: none }
+html.blind .asks:focus-within ~ .composer, html.blind .asks.answering ~ .composer { display: none }
 body {
   background: var(--panel);
   color: var(--fg);
@@ -458,6 +496,8 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .convhead .more { margin-left: auto }
 .tx { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: var(--gutter) max(var(--gap), calc((100% - var(--col)) / 2)) var(--inset); display: flex; flex-direction: column; gap: var(--gap); font-size: var(--body-size); -webkit-mask-image: linear-gradient(180deg, transparent, var(--panel) 24px); mask-image: linear-gradient(180deg, transparent, var(--panel) 24px) }
 .tx > :first-child { margin-top: auto }
+.earlier { flex: none; min-height: 44px; display: flex; flex-wrap: wrap; gap: var(--gap); align-items: center; justify-content: center; color: var(--muted) }
+.earlier .loading { padding: 0 }
 .prompt { display: flex; gap: var(--gap); background: var(--raised); border-radius: var(--row-radius); padding: var(--gap) var(--inset); line-height: 1.5; margin-top: var(--gap) }
 .prompt::before { content: ">"; font-family: var(--mono); color: var(--petal); font-weight: 700 }
 .prompt span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere }
@@ -466,10 +506,16 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .tool > .shots { margin: var(--gutter) var(--inset) var(--gutter) }
 .shot { display: block; padding: 0; border-radius: var(--row-radius); overflow: hidden; border: 1px solid var(--edge) }
 .shot img { display: block; max-width: min(100%, 240px); max-height: 180px; object-fit: contain }
+.shots.held .shot img { width: 240px; height: 180px; object-fit: scale-down }
 .shot-full { display: block; width: 100%; height: auto }
 /* The agent's words: plain, no bullet; the structure is the markdown's own. */
 .say { line-height: 1.55; padding: var(--gutter) var(--gutter) 0; min-width: 0 }
 .say > div { display: grid; gap: var(--gap); min-width: 0 }
+.say > .thought + .thought, .say > .thought + .md, .say > .md + .thought { margin-top: var(--gap) }
+/* What the agent thinks or says between its tools: quieter than an answer. */
+.thought { display: grid; gap: 2px; width: 100%; min-height: 44px; min-width: 0; color: var(--muted); line-height: 1.5 }
+.thought-text { white-space: pre-wrap; overflow-wrap: anywhere }
+.thought[aria-expanded=false] .thought-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden }
 .say p { white-space: pre-wrap; overflow-wrap: anywhere }
 .say code { background: var(--well); border-radius: var(--small-radius); padding: 0 4px; font-size: .9em; overflow-wrap: break-word }
 .say pre { margin: 0; padding: var(--inset); border-radius: var(--row-radius); background: var(--well); font: var(--tab-size)/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere }
@@ -537,8 +583,10 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .ended .btn { width: auto; justify-self: start }
 .ended:not(.card) { margin-left: max(var(--gap), calc((100% - var(--col)) / 2)); margin-right: max(var(--gap), calc((100% - var(--col)) / 2)) }
 
-/* A pending question or permission */
-.asks { flex: none; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 max(var(--gap), calc((100% - var(--col)) / 2)); display: grid; gap: var(--gutter) }
+/* A pending question or permission. It gives way when the column runs short
+   (the keyboard up, a phone on its side): the composer stays in sight and the
+   cards scroll inside themselves. */
+.asks { flex: 0 1 auto; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 max(var(--gap), calc((100% - var(--col)) / 2)); display: grid; gap: var(--gutter) }
 .ask { display: grid; gap: var(--gap); padding: var(--inset); border-radius: var(--panel-radius); background: var(--surface); border: 1px solid color-mix(in srgb, var(--warning) 42%, transparent) }
 .ask .qh { display: flex; align-items: center; gap: 6px; font-size: var(--meta-size); font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--warning) }
 .ask .q { font-size: var(--title-size); font-weight: 650; line-height: 1.3; overflow-wrap: anywhere }

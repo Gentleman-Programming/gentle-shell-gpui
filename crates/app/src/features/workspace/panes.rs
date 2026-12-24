@@ -320,7 +320,7 @@ impl Workspace {
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
-            SessionEvent::OpenProviders => self.open_providers(window, cx),
+            SessionEvent::OpenProviders => self.open_providers_for(session, window, cx),
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
@@ -479,6 +479,10 @@ impl Workspace {
                             TerminalEvent::Exited => this.close_pane_now(id, window, cx),
                             TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
                             TerminalEvent::TitleChanged => {}
+                            // A clicked file link opens like an agent's file.
+                            TerminalEvent::OpenPath { path, line } => {
+                                this.open_file_at(path.clone(), *line, window, cx)
+                            }
                             // It may have moved (`cd`): the docked panels
                             // follow the focused shell without a redraw.
                             TerminalEvent::ShellWrote => {
@@ -674,6 +678,9 @@ impl Workspace {
                         }
                     }
                     TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                    TerminalEvent::OpenPath { path, line } => {
+                        this.open_file_at(path.clone(), *line, window, cx)
+                    }
                     // Only a shell of this computer tells it.
                     TerminalEvent::ShellWrote => {}
                 },
