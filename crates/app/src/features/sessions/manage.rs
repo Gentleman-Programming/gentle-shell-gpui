@@ -207,6 +207,11 @@ impl SessionHome {
                 .map(|(agent, owner)| (agent.as_path(), owner)),
         )
     }
+
+    /// The backend the store this home came from belongs to.
+    pub(super) fn owner(&self) -> &Backend {
+        &self.owner
+    }
 }
 
 /// Whether a snapshot's pid in a home owned by `owner` is a process of this

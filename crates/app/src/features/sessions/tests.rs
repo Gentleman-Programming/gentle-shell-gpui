@@ -5,7 +5,9 @@
 
 // Not `super::*`: that re-exports `gpui_kit::*`, whose `test` attribute
 // shadows the built-in one and recurses.
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gentle_core::sessions::manage::DeleteBlocker;
@@ -1050,6 +1052,100 @@ fn listed_as(file: &Path, listed: PathBuf) -> SessionSummary {
     summary
 }
 
+/// Recorded `Open` events as `(path, cwd)`.
+type Opens = Rc<RefCell<Vec<(PathBuf, PathBuf)>>>;
+/// Recorded `Close` events.
+type Closes = Rc<RefCell<usize>>;
+
+/// The opens and closes `view` emits, recorded until the subscription drops.
+fn watch_open(
+    view: &Entity<SessionsView>,
+    cx: &mut gpui_kit::VisualTestContext,
+) -> (Opens, Closes, Subscription) {
+    let opens = Rc::new(RefCell::new(Vec::new()));
+    let closes = Rc::new(RefCell::new(0));
+    let seen_opens = opens.clone();
+    let seen_closes = closes.clone();
+    let subscription = cx.update(|_, cx| {
+        cx.subscribe(view, move |_, event: &SessionsEvent, _| match event {
+            SessionsEvent::Open { path, cwd } => {
+                seen_opens.borrow_mut().push((path.clone(), cwd.clone()))
+            }
+            SessionsEvent::Close => *seen_closes.borrow_mut() += 1,
+            _ => {}
+        })
+    });
+    (opens, closes, subscription)
+}
+
+/// A file row found in a WSL distro's own store, with the home of that
+/// store.
+fn wsl_file_row(
+    tmp: &TempDir,
+    distro: &str,
+    recorded_cwd: &str,
+) -> (SessionSummary, (PathBuf, gentle_core::backend::Backend)) {
+    use gentle_core::backend::Backend;
+
+    let owner = Backend::Wsl {
+        distro: distro.into(),
+    };
+    let agent = tmp.0.join("distro-store");
+    let dir = agent
+        .join("sessions")
+        .join(session_dir_name(Path::new(recorded_cwd)));
+    write_session(
+        &dir,
+        "2024-12-03T14-00-00-000Z_abc.jsonl",
+        &[header("abc", recorded_cwd, "2024-12-03T14:00:00.000Z")],
+    );
+    let stores = [SessionStore::read(agent, &owner, || None)];
+    let (session, store) = find_session_in(&stores, "abc").unwrap();
+    (session, store.home())
+}
+
+/// The message for a refused open, built from the backend `cwd` opens on
+/// right now (another test may change the saved backend).
+fn other_backend_error(
+    owner: &gentle_core::backend::Backend,
+    cwd: &Path,
+    cx: &gpui_kit::App,
+) -> String {
+    let label = |key: &'static str| crate::shared::language::text(cx, key);
+    crate::shared::language::text(cx, "sessions.error.other_backend")
+        .replace("{owner}", &owner.label_text(&label))
+        .replace(
+            "{backend}",
+            &crate::features::backend::for_tab(cwd).label_text(&label),
+        )
+}
+
+/// Open one file row through `open_target`: the opens and closes it emitted
+/// and the error it left on screen.
+fn open_file_row(
+    cx: &mut TestAppContext,
+    session: SessionSummary,
+    home: Option<SessionHome>,
+) -> (Vec<(PathBuf, PathBuf)>, usize, Option<String>) {
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = SessionsView::empty(PathBuf::from("/w"), None, None, window, cx);
+        view.sessions = vec![session];
+        view.files_home = home;
+        view
+    });
+    let (opens, closes, _subscription) = watch_open(&view, cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let target = view.target(Row::File(&view.sessions[0]));
+            view.open_target(&target, cx);
+        });
+    });
+    cx.run_until_parked();
+    let error = cx.update(|_, cx| view.read(cx).error_text().map(str::to_string));
+    (opens.borrow().clone(), *closes.borrow(), error)
+}
+
 /// Which listed rows are drawn as the current session.
 fn marked(view: &Entity<SessionsView>, cx: &mut gpui_kit::VisualTestContext) -> Vec<bool> {
     cx.update(|_, cx| {
@@ -2085,4 +2181,138 @@ fn the_corrupt_snapshot_name_gate_stays_conservative() {
     assert_eq!(check("abc", "abc.json"), unverified);
     assert_eq!(check("abc", "abd.json"), None);
     assert_eq!(check("A-b_9", "A-b_9.json"), unverified);
+}
+
+/// S32: a file row kept by a WSL distro's store whose recorded folder reads
+/// back as a Windows folder (opening on another backend) is refused before
+/// any Open is emitted, and the reason names both backends.
+#[gpui::test]
+fn a_distro_row_that_would_open_on_another_backend_is_refused(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = TempDir::new("refuse-row");
+    let (session, home) = wsl_file_row(&tmp, "NoSuchGsDistroUbuntu", "/mnt/c/work/app");
+    assert_eq!(session.cwd, Path::new(r"C:\work\app"));
+    let cwd = session.cwd.clone();
+    let app = local(&tmp.0.join("app"));
+    let (opened, closed, error) =
+        open_file_row(cx, session, Some(SessionHome::new(home.clone(), &app)));
+    assert!(opened.is_empty(), "an Open event was emitted: {opened:?}");
+    let expected = cx.update(|cx| other_backend_error(&home.1, &cwd, cx));
+    assert_eq!(closed, 0);
+    assert_eq!(error, Some(expected));
+}
+
+/// S32: opening through `open_from_file`'s result (the session and the home
+/// `find_session` returned) applies the same refusal.
+#[gpui::test]
+fn a_distro_session_found_by_id_that_would_open_on_another_backend_is_refused(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = TempDir::new("refuse-found");
+    let (session, home) = wsl_file_row(&tmp, "NoSuchGsDistroUbuntu", "/mnt/c/work/app");
+    let cwd = session.cwd.clone();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        SessionsView::empty(PathBuf::from("/w"), None, None, window, cx)
+    });
+    let (opens, closes, _subscription) = watch_open(&view, cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.open_found(Some((session, home.clone())), cx);
+        });
+    });
+    cx.run_until_parked();
+    let opened = opens.borrow().clone();
+    assert!(opened.is_empty(), "an Open event was emitted: {opened:?}");
+    let error = cx.update(|_, cx| view.read(cx).error_text().map(str::to_string));
+    let expected = cx.update(|_, cx| other_backend_error(&home.1, &cwd, cx));
+    assert_eq!(*closes.borrow(), 0);
+    assert_eq!(error, Some(expected));
+}
+
+/// S32 preserved: a distro-owned row whose cwd is in that distro's share
+/// still opens on it, under either share spelling and any case of the name.
+#[gpui::test]
+fn a_distro_row_opens_in_its_own_distro_share_whatever_spelling(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = TempDir::new("open-own-distro");
+    let (base, home) = wsl_file_row(&tmp, "NoSuchGsDistroUbuntu", "/home/me/w");
+    let app = local(&tmp.0.join("app"));
+    for cwd in [
+        r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\w",
+        r"\\wsl$\NoSuchGsDistroUbuntu\home\me\w",
+        r"\\wsl.localhost\nosuchgsdistroUBUNTU\home\me\w",
+    ] {
+        let mut session = base.clone();
+        session.cwd = PathBuf::from(cwd);
+        let expected = (session.path.clone(), session.cwd.clone());
+        let (opened, closed, error) =
+            open_file_row(cx, session, Some(SessionHome::new(home.clone(), &app)));
+        assert_eq!(opened, vec![expected], "{cwd}");
+        assert_eq!(closed, 0, "{cwd}");
+        assert_eq!(error, None, "{cwd}");
+    }
+}
+
+/// S32 preserved: a row owned by this computer never blocks its open.
+#[gpui::test]
+fn a_row_kept_by_this_computer_opens_as_before(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = TempDir::new("open-local-row");
+    let session = SessionSummary {
+        path: PathBuf::from(r"C:\Users\me\.gentle-shell\agent\sessions\a.jsonl"),
+        id: "abc".into(),
+        cwd: PathBuf::from(r"C:\work\app"),
+        name: None,
+        first_message: Some("Fix".into()),
+        modified_ms: 0,
+        message_count: 1,
+        truncated: false,
+        model: None,
+    };
+    let home = SessionHome::new(local(&tmp.0.join("store")), &local(&tmp.0.join("app")));
+    let expected = (session.path.clone(), session.cwd.clone());
+    let (opened, closed, error) = open_file_row(cx, session, Some(home));
+    assert_eq!(opened, vec![expected]);
+    assert_eq!(closed, 0);
+    assert_eq!(error, None);
+}
+
+/// S32 preserved: a row with no known home (store owner unknown) opens as
+/// before.
+#[gpui::test]
+fn a_row_without_a_known_home_opens_as_before(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let session = SessionSummary {
+        path: PathBuf::from(r"C:\Users\me\.gentle-shell\agent\sessions\a.jsonl"),
+        id: "abc".into(),
+        cwd: PathBuf::from(r"C:\work\app"),
+        name: None,
+        first_message: Some("Fix".into()),
+        modified_ms: 0,
+        message_count: 1,
+        truncated: false,
+        model: None,
+    };
+    let expected = (session.path.clone(), session.cwd.clone());
+    let (opened, closed, error) = open_file_row(cx, session, None);
+    assert_eq!(opened, vec![expected]);
+    assert_eq!(closed, 0);
+    assert_eq!(error, None);
 }

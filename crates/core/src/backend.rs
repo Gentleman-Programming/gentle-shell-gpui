@@ -190,6 +190,20 @@ impl Backend {
         format!(r"\\wsl.localhost\{distro}{}", path.replace('/', r"\"))
     }
 
+    /// Whether a conversation kept by `self` can open on `opens`, the
+    /// backend its folder runs on: a WSL distro keeps its own only in that
+    /// distro (the name compared as [`Self::distro_path`] does); this
+    /// computer and a command never stop an open.
+    pub fn keeps_conversation_on(&self, opens: &Backend) -> bool {
+        match self {
+            Self::Wsl { distro } => matches!(
+                opens,
+                Self::Wsl { distro: there } if there.eq_ignore_ascii_case(distro)
+            ),
+            Self::Local | Self::Command { .. } => true,
+        }
+    }
+
     /// A short name for the backend: "This computer", "WSL · Ubuntu",
     /// "orb -m dev --".
     pub fn label(&self) -> String {
@@ -678,6 +692,36 @@ mod tests {
             r"\\?\C:\Users\ana\s\a.jsonl",
         ] {
             assert_eq!(ubuntu.host_path(host), host, "{host}");
+        }
+    }
+
+    /// S32: a WSL store keeps its conversation only when its folder opens
+    /// on the same distro (case-insensitive, as `distro_path`); this
+    /// computer's and a command's store never stop an open.
+    #[test]
+    fn a_wsl_store_keeps_its_conversation_only_on_the_same_distro() {
+        let ubuntu = wsl();
+        let ubuntu_upper = Backend::Wsl {
+            distro: "UBUNTU".into(),
+        };
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        let orb = Backend::Command {
+            prefix: vec!["orb".into()],
+        };
+        // The folder opens on the saved backend, the same distro: keeps it.
+        assert!(ubuntu.keeps_conversation_on(&ubuntu));
+        assert!(ubuntu.keeps_conversation_on(&ubuntu_upper));
+        // Another distro, this computer or a command: lost.
+        assert!(!ubuntu.keeps_conversation_on(&debian));
+        assert!(!ubuntu.keeps_conversation_on(&Backend::Local));
+        assert!(!ubuntu.keeps_conversation_on(&orb));
+        // Local and command owners never block an open.
+        for owner in [&Backend::Local, &orb] {
+            for opens in [&Backend::Local, &ubuntu, &debian, &orb] {
+                assert!(owner.keeps_conversation_on(opens), "{owner:?} on {opens:?}");
+            }
         }
     }
 

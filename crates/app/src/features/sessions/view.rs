@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gentle_core::backend::Backend;
 use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -532,12 +533,19 @@ impl SessionsView {
 
     pub(super) fn open_target(&mut self, target: &Target, cx: &mut Context<Self>) {
         match target {
-            Target::File(session, _) => self.open(session, cx),
+            Target::File(session, home) => {
+                self.open(session, home.as_ref().map(SessionHome::owner), cx)
+            }
             Target::Shell(entry) => self.open_entry(entry, cx),
         }
     }
 
-    pub(super) fn open(&mut self, session: &SessionSummary, cx: &mut Context<Self>) {
+    pub(super) fn open(
+        &mut self,
+        session: &SessionSummary,
+        owner: Option<&Backend>,
+        cx: &mut Context<Self>,
+    ) {
         // Not `is_current`: a session found by id may not be listed.
         if self
             .current
@@ -552,6 +560,18 @@ impl SessionsView {
         } else {
             session.cwd.clone()
         };
+        let backend = crate::features::backend::for_tab(&cwd);
+        if let Some(owner) = owner.filter(|owner| !owner.keeps_conversation_on(&backend)) {
+            let owner_name = owner.label_text(&|key| language::text(cx, key));
+            let backend_name = backend.label_text(&|key| language::text(cx, key));
+            self.error = Some(
+                language::text(cx, "sessions.error.other_backend")
+                    .replace("{owner}", &owner_name)
+                    .replace("{backend}", &backend_name),
+            );
+            cx.notify();
+            return;
+        }
         // The active tab of this folder switches to it, and reads the path
         // where its agent runs; a new tab converts it as it launches.
         let path = if self.session.is_some() && cwd == self.cwd {
@@ -629,16 +649,26 @@ impl SessionsView {
                 .background_executor()
                 .spawn(async move {
                     let app = crate::features::backend::app_agent_home();
-                    find_session(&app, &cwd, &id).map(|(session, _)| session)
+                    find_session(&app, &cwd, &id)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| match found {
-                Some(session) => this.open(&session, cx),
-                None => {
-                    this.error = Some(language::text(cx, "sessions.error.file_not_found"));
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.open_found(found, cx));
         });
+    }
+
+    /// Open `found`, the session `open_from_file` looked up with the home of
+    /// the store it was found in, or say its file was not found.
+    pub(super) fn open_found(
+        &mut self,
+        found: Option<(SessionSummary, (PathBuf, Backend))>,
+        cx: &mut Context<Self>,
+    ) {
+        match found {
+            Some((session, (_, owner))) => self.open(&session, Some(&owner), cx),
+            None => {
+                self.error = Some(language::text(cx, "sessions.error.file_not_found"));
+                cx.notify();
+            }
+        }
     }
 }
