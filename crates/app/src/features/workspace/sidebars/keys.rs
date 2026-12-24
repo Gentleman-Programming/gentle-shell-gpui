@@ -520,7 +520,12 @@ impl Workspace {
         let candidates: Vec<usize> = if horizontal {
             self.spaces[space].tabs.iter().map(|tab| tab.id).collect()
         } else if kind == TabListKind::Rail {
-            self.visible_tabs_in(listed, cx, &listing)
+            // The rail draws its open headings' tabs unfiltered (the
+            // query survives compacting but is not drawn there), so
+            // its anchor candidates are the unfiltered drawn tabs,
+            // as in selection_range_tabs; the search-filtered list
+            // would leave a scrolled rail with no anchor at all.
+            self.sidebar_tabs_in(listed, cx, &listing)
                 .iter()
                 .map(|tab| tab.id)
                 .collect()
@@ -1639,5 +1644,50 @@ mod tests {
             !selected.contains(&13),
             "the tab under the folded heading is not drawn, so not selected: {selected:?}"
         );
+    }
+
+    /// In the compact rail with a search still active, the drawn tiles
+    /// are unfiltered, so scroll anchoring must take its candidates
+    /// from the drawn (unfiltered) list: activity in an older A tab
+    /// below the reader moves it to the front without moving the rows
+    /// being read, even though the query excludes A by name and title.
+    #[::gpui::test]
+    fn rail_anchor_keeps_rows_when_search_excludes_the_workspace(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].tabs.extend((30..80).map(saved));
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                // The query matches neither A's name ("A") nor any of
+                // its tabs' titles, so the search-filtered list for A
+                // is empty while the rail draws A unfiltered.
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("zzz", window, cx))
+            })
+        });
+        ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(cx);
+        assert!(
+            ws.read_with(cx, |ws, cx| {
+                let listing = ws.tab_listing(cx);
+                ws.visible_tabs_in(0, cx, &listing).is_empty()
+            }),
+            "precondition: the search filters A out entirely"
+        );
+        let rail = ws.read_with(cx, |ws, _| ws.tab_list.rail.clone());
+        rail.set_offset(point(px(0.), px(-200.)));
+        draw(cx);
+        let (id, before) = first_in_view(&ws, 0, &rail, cx);
+        // Tab 12 is last in A's drawn order, below the reader; its
+        // activity moves it to the front, above the rows being read.
+        ws.update(cx, |ws, cx| ws.touch_tab(12, cx));
+        draw(cx);
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx)[0], 12);
+        let (still, after) = first_in_view(&ws, 0, &rail, cx);
+        assert_eq!(still, id);
+        assert!((after - before).abs() < px(0.5), "{before:?} -> {after:?}");
     }
 }
