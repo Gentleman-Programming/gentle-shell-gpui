@@ -5424,7 +5424,16 @@ mod tests {
             .unwrap();
         assert!(contender.try_lock().is_err());
         drop(worker);
-        contender.try_lock().unwrap();
+        // A process another test is starting holds a copy of the lock until it
+        // execs, so it may be released a moment later.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = contender.try_lock() {
+            assert!(
+                matches!(error, std::fs::TryLockError::WouldBlock) && Instant::now() < deadline,
+                "ownership not released with the last server reference: {error}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(contender);
         std::fs::remove_dir_all(dir).unwrap();
     }
