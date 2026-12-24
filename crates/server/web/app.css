@@ -502,6 +502,10 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .prompt::before { content: ">"; font-family: var(--mono); color: var(--petal); font-weight: 700 }
 .prompt span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere }
 .prompt-body { min-width: 0; display: grid; gap: var(--gap) }
+/* What the reader sent and the session hasn't shown yet: the same bubbles, their state under them. */
+.outbox { flex: none; display: grid; gap: var(--gap) }
+.outbox .line { display: flex; align-items: center; gap: var(--gap) }
+.outbox .acts { display: flex; flex-wrap: wrap; gap: var(--gap) }
 .shots { display: flex; flex-wrap: wrap; gap: var(--gap) }
 .tool > .shots { margin: var(--gutter) var(--inset) var(--gutter) }
 .shot { display: block; padding: 0; border-radius: var(--row-radius); overflow: hidden; border: 1px solid var(--edge) }
