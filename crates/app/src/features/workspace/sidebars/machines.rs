@@ -3168,6 +3168,7 @@ mod tests {
                     session: None,
                     title: Some(served.into()),
                     served: Some(served.into()),
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -3851,6 +3852,7 @@ mod tests {
                     session: None,
                     title: Some("held".into()),
                     served: Some("held".into()),
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4015,6 +4017,7 @@ mod tests {
             session: None,
             title: Some(served.into()),
             served: Some(served.into()),
+            attach_only: false,
         };
         let mut space = Space::new("app".into(), root.clone());
         space.tabs.push(Tab {
@@ -4134,6 +4137,21 @@ mod tests {
             assert_eq!(session.read(cx).served(), None);
             let at = session.read(cx).remote_session().expect("exact attach");
             assert_eq!(at.session, "bot-started");
+        });
+        // While that exact-attach pane is focused, the tab's bot icon
+        // reads the same this-machine session the held list uses, so
+        // icon and tooltip agree (CR 5048840166).
+        workspace.read_with(&cx, |ws, cx| {
+            let focused = ws.focused_pane().unwrap();
+            let tab = (0..ws.spaces.len())
+                .flat_map(|i| ws.sidebar_tabs(i, cx))
+                .find(|tab| tab.pane == Some(focused))
+                .expect("the focused bot tab");
+            assert_eq!(
+                tab.bot.as_deref(),
+                Some("bot-1"),
+                "focused exact-attach bot icon"
+            );
         });
         // Splitting that tab focuses a plain new pane, yet the tab's
         // tooltip still attributes the bot-started pane it holds: the
@@ -4815,6 +4833,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5211,6 +5230,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5319,6 +5339,7 @@ mod tests {
                 session: None,
                 title: Some("here".into()),
                 served: None,
+                attach_only: false,
             })
         };
         let mut space = Space::new("app".into(), root.clone());
@@ -5623,6 +5644,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,

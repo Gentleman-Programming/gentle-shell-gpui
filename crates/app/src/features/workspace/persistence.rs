@@ -277,16 +277,18 @@ impl Workspace {
         }
         // Another machine's session is that machine's to keep; this
         // machine's exact-attach (remote) session persists as its served
-        // id, so its tab survives restart like a plain local tab
-        // (CR 5040272305). Bots-row local assignment tabs share that
-        // shape. The close/undo slot follows saved_pane, so such a pane
-        // now reopens through the same served path as a restored tab.
-        let saved_served = match &pane.session {
+        // id with attach_only set, so its tab survives restart and the
+        // restored pane follows that exact session or fails, never
+        // launching a new one (CR 5040272305, 5048840156). Bots-row
+        // local assignment tabs share that shape. The close/undo slot
+        // follows saved_pane, so such a pane reopens through the same
+        // served path as a restored tab, flag included.
+        let (saved_served, attach_only) = match &pane.session {
             Some(session) => {
                 let view = session.read(cx);
                 persisted_served(view.served(), view.remote_session())?
             }
-            None => None,
+            None => (None, false),
         };
         Some(SavedPane {
             kind: pane.item.kind,
@@ -303,6 +305,7 @@ impl Workspace {
                 .as_ref()
                 .and_then(|session| session.read(cx).named_title()),
             served: saved_served,
+            attach_only,
         })
     }
 
@@ -440,19 +443,22 @@ impl Workspace {
 
 /// What a session pane persists as: `None` when the pane must not be
 /// saved at all (another machine's session is that machine's to keep),
-/// else the `served` id to save — its own, or, for this machine's
-/// exact-attach session (held as a remote one here), that session's:
-/// on restore it round-trips through the served path (`follow_served`)
-/// like any local tab, no new restore branch (CR 5040272305).
+/// else the `served` id to save with whether it was opened
+/// exact-attach only — its own id without the flag, or, for this
+/// machine's exact-attach session (held as a remote one here), that
+/// session's id with the flag: on restore it round-trips through the
+/// served path (`follow_served`) and the flag makes the launch fail
+/// closed instead of starting a new session when the exact one is
+/// gone (CR 5040272305, 5048840156).
 fn persisted_served(
     served: Option<&str>,
     remote: Option<&crate::features::remote::SessionRef>,
-) -> Option<Option<String>> {
+) -> Option<(Option<String>, bool)> {
     match (served, remote) {
         (_, Some(at)) if at.machine != gentle_core::remote_machines::THIS_MACHINE => None,
-        (Some(id), _) => Some(Some(id.to_string())),
-        (None, Some(at)) => Some(Some(at.session.clone())),
-        (None, None) => Some(None),
+        (Some(id), _) => Some((Some(id.to_string()), false)),
+        (None, Some(at)) => Some((Some(at.session.clone()), true)),
+        (None, None) => Some((None, false)),
     }
 }
 
@@ -505,6 +511,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            attach_only: false,
         }
     }
 
@@ -591,18 +598,20 @@ mod tests {
         }
     }
 
-    /// What a pane persists as (CR 5040272305): another machine's remote
-    /// session is never saved; this machine's exact-attach (remote)
-    /// session saves as its served id, so its tab survives restart like
-    /// a plain local tab; a plain session saves as its own served id; a
+    /// What a pane persists as (CR 5040272305, 5048840156): another
+    /// machine's remote session is never saved; this machine's
+    /// exact-attach (remote) session saves as its served id with
+    /// attach_only set, so its tab survives restart and a restored tab
+    /// follows that exact session or fails, never launching a new one;
+    /// a plain session saves as its own served id without the flag; a
     /// session with neither saves with no served id.
     #[test]
     fn persisted_served_maps_remote_sessions_by_machine() {
         let here = gentle_core::remote_machines::THIS_MACHINE;
         assert_eq!(
             persisted_served(None, Some(&at(here, "bot-started"))),
-            Some(Some("bot-started".to_string())),
-            "this machine's exact-attach session persists as served"
+            Some((Some("bot-started".to_string()), true)),
+            "this machine's exact-attach session persists as served, attach-only"
         );
         assert_eq!(
             persisted_served(None, Some(&at("other-machine", "remote-1"))),
@@ -611,8 +620,8 @@ mod tests {
         );
         assert_eq!(
             persisted_served(Some("plain"), None),
-            Some(Some("plain".to_string()))
+            Some((Some("plain".to_string()), false))
         );
-        assert_eq!(persisted_served(None, None), Some(None));
+        assert_eq!(persisted_served(None, None), Some((None, false)));
     }
 }

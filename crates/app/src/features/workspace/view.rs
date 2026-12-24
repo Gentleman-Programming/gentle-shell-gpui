@@ -1623,6 +1623,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            attach_only: false,
                         }),
                         pinned: false,
                         focused: 0,

@@ -3304,14 +3304,37 @@ pub(crate) fn reconnect(
     }
 }
 
+/// What starting a local tab's agent does with the session it would
+/// follow: follow it, restart it, launch a new one, or refuse — an
+/// attach-only session this machine no longer lists is refused, never
+/// replaced by a new launch (CR 5048840156).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HereLaunch {
+    Attach,
+    Restart,
+    New,
+    Refused,
+}
+
+fn here_launch(listed: Option<&str>, attach: bool, attach_only: bool) -> HereLaunch {
+    match listed {
+        Some(_) if attach => HereLaunch::Attach,
+        Some(_) => HereLaunch::Restart,
+        None if attach_only => HereLaunch::Refused,
+        None => HereLaunch::New,
+    }
+}
+
 /// Run a local tab's agent in this machine's server, started by `launch`
 /// in `cwd`, resuming `resume`: the session `served` again when the server
 /// still has it (just followed when `attach`, else restarted), a closed one
-/// it keeps running hidden too, else a new one. The receiver gets the
-/// session's id, or why not.
+/// it keeps running hidden too, else a new one — unless `attach_only`,
+/// where an unlisted session is refused instead of replaced. The receiver
+/// gets the session's id, or why not.
 pub fn start_here(
     served: Option<&str>,
     attach: bool,
+    attach_only: bool,
     cwd: &str,
     launch: &pi_rpc::remote::relay::Launch,
     resume: Option<&str>,
@@ -3337,12 +3360,14 @@ pub fn start_here(
         machine.sessions.iter().any(|s| s.id == *served)
             || machine.closed.iter().any(|(closed, _)| closed == served)
     });
-    let sent = match listed {
-        Some(session) if attach => {
+    let sent = match here_launch(listed, attach, attach_only) {
+        HereLaunch::Attach => {
+            let session = listed.expect("the listed session");
             let _ = answer.try_send(Ok(session.to_string()));
             Ok(())
         }
-        Some(session) => {
+        HereLaunch::Restart => {
+            let session = listed.expect("the listed session");
             // Its error, if any, reaches the tab following it.
             let _ = answer.try_send(Ok(session.to_string()));
             connection.send(&pi_rpc::remote::relay::restart(
@@ -3352,7 +3377,13 @@ pub fn start_here(
                 resume,
             ))
         }
-        None => {
+        HereLaunch::Refused => {
+            // Reported to the tab as its start failure; nothing is sent
+            // to the server, so no new session replaces the exact one.
+            let _ = answer.try_send(Err("its exact session is no longer running".to_string()));
+            Ok(())
+        }
+        HereLaunch::New => {
             machine.starting.insert(id.clone(), answer);
             connection.send(&pi_rpc::remote::relay::open_with(&id, cwd, launch, resume))
         }
@@ -3841,6 +3872,30 @@ fn write_text(dir: &Path, file: &str, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod start_here_tests {
+    use super::*;
+
+    /// The launch decision for a restored tab (CR 5048840156): an
+    /// attach-only session this machine no longer lists is refused,
+    /// never launched anew; every other case keeps its decision.
+    #[::core::prelude::v1::test]
+    fn an_unlisted_attach_only_session_is_refused_not_launched() {
+        assert_eq!(
+            here_launch(None, true, true),
+            HereLaunch::Refused,
+            "attach-only and unlisted: fail closed, no open_with"
+        );
+        assert_eq!(here_launch(None, false, true), HereLaunch::Refused);
+        assert_eq!(here_launch(None, true, false), HereLaunch::New);
+        assert_eq!(here_launch(None, false, false), HereLaunch::New);
+        assert_eq!(here_launch(Some("s"), true, true), HereLaunch::Attach);
+        assert_eq!(here_launch(Some("s"), true, false), HereLaunch::Attach);
+        assert_eq!(here_launch(Some("s"), false, true), HereLaunch::Restart);
+        assert_eq!(here_launch(Some("s"), false, false), HereLaunch::Restart);
+    }
 }
 
 #[cfg(test)]

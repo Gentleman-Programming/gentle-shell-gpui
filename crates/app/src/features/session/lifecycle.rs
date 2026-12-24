@@ -550,6 +550,7 @@ impl SessionView {
         let runs_on = self.runs_on.clone();
         let served = self.served.clone();
         let attach = std::mem::take(&mut self.attach_served);
+        let attach_only = self.attach_only;
         let title = cwd
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -629,6 +630,7 @@ impl SessionView {
                         crate::features::remote::start_here(
                             served.as_deref(),
                             attach,
+                            attach_only,
                             &folder,
                             &launch,
                             resume.as_deref(),
@@ -2015,7 +2017,9 @@ mod tests {
 
     /// A reopened tab (⇧⌘T) follows again the session its server keeps
     /// running hidden after the tab closed, which no list shows; once the
-    /// server stopped it, the tab opens its conversation anew.
+    /// server stopped it, the tab opens its conversation anew — unless
+    /// the pane was exact-attach only, where an unlisted session fails
+    /// closed and nothing is asked of the server (CR 5048840156).
     #[cfg(unix)]
     #[gpui::test]
     fn a_reopened_tab_follows_again_the_closed_session_its_server_keeps(
@@ -2036,7 +2040,7 @@ mod tests {
         let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
         cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
         // What the server gets when the reopened tab of `served` starts.
-        let mut reopen = |served: &str, sessions: Vec<SessionInfo>| {
+        let mut reopen = |served: &str, sessions: Vec<SessionInfo>, attach_only: bool| {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             let connection = pi_rpc::remote::Connection::plain(
                 pi_rpc::remote::Stream::Unix(ours),
@@ -2070,6 +2074,7 @@ mod tests {
             view.update_in(cx, |view, window, cx| {
                 view.runs_on = Some(gentle_core::backend::Backend::Local);
                 view.follow_served(Some(served.into()));
+                view.set_attach_only(attach_only);
                 view.start(window, cx);
             });
             let mut asked = Vec::new();
@@ -2087,8 +2092,18 @@ mod tests {
             closed: true,
             ..SessionInfo::named("closed", "closed")
         };
-        assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
-        assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        assert_eq!(reopen("closed", vec![closed], false), ["attach closed"]);
+        assert_eq!(reopen("closed", Vec::new(), false), ["open"]);
+        // Attach-only and unlisted: the start fails and the server is
+        // asked for nothing — no new session replaces the exact one.
+        assert_eq!(
+            reopen("bot-started", Vec::new(), true),
+            Vec::<String>::new()
+        );
+        let failed = view.read_with(&cx, |view, _| {
+            matches!(view.backend.status, BackendStatus::Failed(_))
+        });
+        assert!(failed, "an unlisted attach-only start fails closed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

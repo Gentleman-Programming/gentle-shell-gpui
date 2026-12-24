@@ -590,11 +590,20 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
+                            // The focused pane's bot reads the same
+                            // this-machine session as `held_bots` below
+                            // (served, else exact-attach here), so the
+                            // icon and the tooltip agree; a focused pane
+                            // that is no bot session keeps its own icon
+                            // (CR 5048840166).
                             bot: self
                                 .panes
                                 .get(focused)
                                 .and_then(|pane| pane.session.as_ref())
-                                .and_then(|session| session.read(cx).served().map(str::to_owned))
+                                .and_then(|session| {
+                                    let view = session.read(cx);
+                                    here_session_id(view.served(), view.remote_session())
+                                })
                                 .and_then(|served| self.bot_of_served(Some(&served), cx)),
                             // Held attribution also counts this machine's
                             // exact-attach sessions (a bot row reopened
@@ -608,14 +617,10 @@ impl Workspace {
                                         self.panes.get(pane).and_then(|pane| {
                                             pane.session.as_ref().and_then(|session| {
                                                 let view = session.read(cx);
-                                                view.served().map(str::to_owned).or_else(|| {
-                                                    view.remote_session()
-                                                        .filter(|at| {
-                                                            at.machine
-                                                                == gentle_core::remote_machines::THIS_MACHINE
-                                                        })
-                                                        .map(|at| at.session.clone())
-                                                })
+                                                here_session_id(
+                                                    view.served(),
+                                                    view.remote_session(),
+                                                )
                                             })
                                         })
                                     })
@@ -870,5 +875,64 @@ impl Workspace {
                     this.on_new_terminal_tab(&NewTerminalTab, window, cx)
                 }),
             ))
+    }
+}
+
+/// The session id of this machine a pane's bot attribution reads: its
+/// served id, else its exact-attach (remote) session when that session
+/// is this machine's; another machine's session never counts here.
+/// The focused tab's `bot` and the `held_bots` list derive from this one
+/// lookup, so icon and tooltip agree (CR 5048840166).
+fn here_session_id(
+    served: Option<&str>,
+    remote: Option<&crate::features::remote::SessionRef>,
+) -> Option<String> {
+    served.map(str::to_owned).or_else(|| {
+        remote
+            .filter(|at| at.machine == gentle_core::remote_machines::THIS_MACHINE)
+            .map(|at| at.session.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::here_session_id;
+    use crate::features::remote::SessionRef;
+
+    fn at(machine: &str, session: &str) -> SessionRef {
+        SessionRef {
+            machine: machine.into(),
+            machine_name: machine.into(),
+            session: session.into(),
+            title: session.into(),
+        }
+    }
+
+    /// The session id a pane's bot attribution reads (CR 5048840166): a
+    /// plain served id, else this machine's exact-attach (remote) id;
+    /// another machine's session never counts here.
+    #[test]
+    fn here_session_id_prefers_served_then_this_machine_remote() {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        assert_eq!(
+            here_session_id(None, Some(&at(here, "bot-started"))),
+            Some("bot-started".to_string()),
+            "this machine's exact-attach session counts for the focused bot"
+        );
+        assert_eq!(
+            here_session_id(None, Some(&at("other-machine", "remote-1"))),
+            None,
+            "another machine's session is excluded"
+        );
+        assert_eq!(
+            here_session_id(Some("plain"), None),
+            Some("plain".to_string())
+        );
+        assert_eq!(
+            here_session_id(Some("plain"), Some(&at(here, "bot-started"))),
+            Some("plain".to_string()),
+            "served wins when both are held, as the held collector read it"
+        );
+        assert_eq!(here_session_id(None, None), None);
     }
 }
