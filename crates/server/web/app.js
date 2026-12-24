@@ -2078,6 +2078,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     tools: new Map(),
     streamIx: null,
     questions: new Map(), // id -> {req, busy, error, done, draft}
+    resent: new Set(), // the turns the reader sent again, by `turnOf`
     working: false,
     startedAt: null,
     loaded: false,
@@ -2102,17 +2103,25 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   // The turn the reader can send again: the latest one, if it ended in an
   // error (not one the reader stopped) and the agent is idle. Its error
-  // carries the prompt it answered, as `resend`.
+  // carries the prompt it answered, as `resend`. A turn is named by how many
+  // prompts the reader sees up to its own, which a snapshot rebuilds the same:
+  // `c.resent` holds those already sent again. A hidden wake after that prompt
+  // is the one the turn answered, so there is nothing to send again.
   let resendable = null;
+  let wakeAt = -1; // where the latest hidden wake falls among the items
+  const turnOf = (item) => {
+    const at = c.items.indexOf(item);
+    return at < 0 ? -1 : c.items.slice(0, at).filter((x) => x.kind === 'user').length;
+  };
   function syncResend() {
     let target = null;
     for (let i = c.items.length - 1; i >= 0 && !c.working; i--) {
       const item = c.items[i];
       if (item.kind === 'user') break;
       if (item.kind !== 'assistant') continue;
-      const prompt = item.failed ? c.items.slice(0, i).findLast((x) => x.kind === 'user') : null;
-      if (prompt) {
-        item.resend = prompt;
+      const at = item.failed ? c.items.findLastIndex((x, j) => j < i && x.kind === 'user') : -1;
+      if (at >= 0 && wakeAt <= at) {
+        item.resend = c.items[at];
         target = item;
       }
       break;
@@ -2121,8 +2130,32 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       delete resendable.resend;
       touch(resendable);
     }
-    if (target && target !== resendable) touch(target);
+    if (target) {
+      const resent = c.resent.has(turnOf(target));
+      if (target !== resendable || Boolean(target.resent) !== resent) touch(target);
+      target.resent = resent;
+    }
     resendable = target;
+  }
+
+  // The reader sent the turn again: its replacement after a reconnect is marked too.
+  function markResent(turn) {
+    c.resent.add(turn);
+    syncResend();
+  }
+
+  // Draws the Resend button again, or without it, as the screen allows it.
+  function touchResend() {
+    if (!resendable) return false;
+    touch(resendable);
+    return true;
+  }
+
+  // A prompt the reader sees is an item; a Gentle Agents wake only marks where it fell.
+  function pushPrompt(m) {
+    const text = userText(m);
+    if (text == null) wakeAt = c.items.length;
+    else push({ kind: 'user', text, images: imagesOf(m.content) });
   }
 
   function closeStream() {
@@ -2201,6 +2234,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   function loadSnapshot(snap) {
     resendable = null;
+    wakeAt = -1;
     c.items = [];
     c.tools.clear();
     c.streamIx = null;
@@ -2215,11 +2249,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
     for (const m of messages) {
       switch (m?.role) {
-        case 'user': {
-          const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
+        case 'user':
+          pushPrompt(m);
           break;
-        }
         case 'assistant': {
           const said = push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
           if (m.stopReason === 'error') said.failed = true;
@@ -2312,8 +2344,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       case 'message_start': {
         const m = r.message || {};
         if (m.role === 'user') {
-          const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
+          pushPrompt(m);
         } else if (m.role === 'assistant') {
           closeStream();
           push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: true, error: null });
@@ -2424,14 +2455,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered };
+  return { c, loadSnapshot, applyRecord, answered, turnOf, markResent, touchResend };
 }
 
 export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, turnOf, markResent, touchResend } = transcriptModel({
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
   });
@@ -2457,7 +2488,8 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     get surfaces() { return c.surfaces; },
     reveal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
-    resend: (prompt, item) => resend(prompt, item),
+    // Not offered while the composer can't send: the session is over or its machine out of reach.
+    get resend() { return resendOpen() ? resend : undefined; },
     surfaceCtx: (snap) => ({
       ui,
       send: async (changes, summary, spec) => {
@@ -2656,6 +2688,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   // -- model
 
   const isWorking = () => (c.loaded ? c.working : meta().session?.state === 'working');
+  const resendOpen = () => !(c.ended || c.gone || meta().machine?.status === 'unreachable');
 
   // -- view
 
@@ -2819,6 +2852,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     drawTodo();
     drawBar();
 
+    if (c.resendOpen !== !(over || off)) {
+      c.resendOpen = !(over || off);
+      if (touchResend()) schedule();
+    }
     input.disabled = over || off;
     form.hidden = over;
     if (over) todoBar.hidden = true;
@@ -2949,6 +2986,15 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       redrawItem(item);
       return;
     }
+    // As the composer: nothing is sent to a conversation on its way out.
+    if (c.switching || c.replaced) {
+      sendError.textContent = ui('switching');
+      redrawItem(item);
+      return;
+    }
+    const turn = turnOf(item);
+    // Still this turn's to send, on a transcript still the screen's.
+    const owns = () => resendOpen() && !c.switching && !c.replaced && c.items.includes(item) && item.resend === prompt && !isWorking();
     c.sending = true;
     sendError.textContent = '';
     drawChrome();
@@ -2962,8 +3008,14 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
           return { type: 'image', mimeType, data: got };
         }));
       }
-      await command(cmd);
-      item.resent = true;
+      if (owns()) {
+        await command(cmd);
+        // After a reconnect the turn is another item, still this turn.
+        if (!c.switching && !c.replaced) {
+          markResent(turn);
+          schedule();
+        }
+      }
     } catch (error) {
       sendError.textContent = error.message;
     }
@@ -3541,7 +3593,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
-        if (c.replaced) c.replaced = 'loaded';
+        if (c.replaced) {
+          c.replaced = 'loaded';
+          c.resent.clear(); // another conversation's turns
+        }
         loadSnapshot(snap);
         schedule();
         refreshAll();

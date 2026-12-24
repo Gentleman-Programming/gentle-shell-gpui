@@ -4167,7 +4167,7 @@ function failedConversation(t, onCommand, messages) {
   const stream = env.sources.find((s) => s.url.startsWith('api/session'));
   const snapshot = (list) => stream.fire('snapshot', { messages: list, state: { isStreaming: false }, questions: [] });
   snapshot(messages);
-  return { ...env, stream, sent, snapshot };
+  return { ...env, view, stream, sent, snapshot };
 }
 const refImage = { type: 'image', mimeType: 'image/png', ref: 'ab12-300000' };
 const failedWith = (images) => [{ role: 'user', content: [{ type: 'text', text: 'ship it' }, ...images] }, { role: 'assistant', content: [], stopReason: 'error', ...quota }];
@@ -4242,6 +4242,128 @@ test('a Resend that finishes after the transcript was replaced doesn’t add its
   assert.doesNotMatch(textOf(classed(root, 'tx')[0]), /Quota exhausted/);
   assert.match(textOf(classed(root, 'tx')[0]), /other.*fine/);
 });
+
+// A Gentle Agents wake is a user-role prompt the transcript hides: a failure after it is not the visible prompt's.
+const wake = (text = 'a subagent finished') => ({ role: 'user', content: `[System-generated Gentle Agents notification, not written by the user]\n${text}` });
+
+test('Resend is not offered for a failure that answered a hidden wake, which would repeat an earlier prompt', (t) => {
+  fakeDom();
+  app.useTexts(botCatalog);
+  t.after(() => { app.useTexts(null); delete globalThis.document; delete globalThis.Node; });
+  const idle = (messages) => {
+    const { c, loadSnapshot } = transcriptModel();
+    loadSnapshot({ messages, state: { isStreaming: false } });
+    return c;
+  };
+  const sentTo = (c) => {
+    const sent = [];
+    resendButtons(c, (prompt) => sent.push(prompt.text))[0].click();
+    return sent;
+  };
+  assert.equal(resendButtons(idle([...failedTurn('first'), wake(), { role: 'assistant', content: [], stopReason: 'error', ...quota }])).length, 0, 'the wake failed, not “first”');
+  const before = idle([wake(), { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop' }, ...failedTurn('real', 'error', quota)]);
+  assert.deepEqual(sentTo(before), ['real'], 'a wake before the prompt changes nothing');
+  // Live: the wake arrives after the prompt, then fails.
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  loadSnapshot({ messages: [], state: { isStreaming: false } });
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: { role: 'user', content: 'fix it' } });
+  applyRecord({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  applyRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' } });
+  applyRecord({ type: 'agent_end' });
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: wake() });
+  applyRecord({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  applyRecord({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', ...quota } });
+  applyRecord({ type: 'agent_end' });
+  assert.equal(resendButtons(c).length, 0, 'live: the wake failed, not “fix it”');
+});
+
+test('Resend does not send a failed turn’s prompt to the conversation a /resume switch is bringing', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = () => resolve({ ok: true, data: { id: 'b', changed: true } }); })) });
+  env.streams()[0].fire('snapshot', { messages: failedWith([]), state: { isStreaming: false }, questions: [] });
+  await settle();
+  const prompts = () => env.sent.filter(([path, body]) => path === 'api/command' && body.command.type === 'prompt');
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  await buttonNamed(env.root, 'Resend').click();
+  await settle();
+  assert.deepEqual(prompts(), [], 'the switch is asking');
+  assert.equal(env.error(), botCatalog['phone.ui.switching'], 'and it says why');
+  assert.ok(!buttonNamed(env.root, 'Resend').disabled, 'the button is given back');
+  finish();
+  await settle();
+  assert.equal(sheetBodyOf(env), undefined, 'the sheet closed; the old turn is still drawn, waiting for the snapshot');
+  await buttonNamed(env.root, 'Resend').click();
+  await settle();
+  assert.deepEqual(prompts(), [], 'the new conversation has not been shown yet');
+  assert.ok(!buttonNamed(env.root, 'Resend').disabled);
+  env.streams().at(-1).fire('snapshot', { messages: [{ role: 'user', content: 'other' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.equal(buttonNamed(env.root, 'Resend'), undefined, 'the old turn is gone');
+});
+
+test('a Resend whose image lookup ends after the conversation was replaced sends nothing', async (t) => {
+  let release;
+  const { root, sent, snapshot } = failedConversation(t, (command) => {
+    if (command.type !== 'get_image') return null;
+    return new Promise((resolve) => { release = () => resolve(answer({ type: 'response', command: 'get_image', success: true, data: { mimeType: 'image/png', data: PNG } })); });
+  }, failedWith([refImage]));
+  await settle();
+  const tap = buttonNamed(root, 'Resend').click();
+  await settle();
+  snapshot([{ role: 'user', content: 'other' }, { role: 'assistant', content: [{ type: 'text', text: 'fine' }], stopReason: 'stop' }]);
+  await settle();
+  release();
+  await tap;
+  await settle();
+  assert.deepEqual(sent, [], 'the prompt belongs to a transcript that is gone');
+});
+
+test('Resend is withheld while the session is over or its machine unreachable, and comes back when it is usable again', async (t) => {
+  const { root, stream, view, snapshot } = failedConversation(t, () => null, failedWith([]));
+  await settle();
+  assert.ok(buttonNamed(root, 'Resend'));
+  const machine = (status) => { app.state.machines = [studio([{ id: 's7', state: 'idle', title: 'Quota', cwd: '/work/x' }], { status })]; view.machines(); };
+  machine('unreachable');
+  await settle();
+  assert.equal(buttonNamed(root, 'Resend'), undefined, 'unreachable');
+  machine('connected');
+  await settle();
+  assert.ok(buttonNamed(root, 'Resend'), 'reachable again');
+  stream.fire('ended', { reason: 'the machine stopped' });
+  await settle();
+  assert.equal(buttonNamed(root, 'Resend'), undefined, 'over: the composer is hidden, so would be its error');
+  snapshot(failedWith([]));
+  await settle();
+  assert.ok(buttonNamed(root, 'Resend'), 'a fresh snapshot of a live session');
+});
+
+test('a reconnect that rebuilds the turn while Resend is in flight leaves the replacement marked as sent', async (t) => {
+  let release;
+  const { root, sent, snapshot } = failedConversation(t, (command) => (command.type === 'prompt'
+    ? new Promise((resolve) => { release = () => resolve(answer({ ok: true, success: true, data: {} })); })
+    : null), failedWith([]));
+  await settle();
+  await buttonNamed(root, 'Resend').click();
+  await settle();
+  snapshot(failedWith([]));
+  await settle();
+  release();
+  await settle();
+  await settle();
+  assert.equal(buttonNamed(root, 'Resend'), undefined, 'the same prompt is not sent twice');
+  assert.equal(sent.length, 1);
+  // Its answer fails too: a later turn, not the one already sent.
+  snapshot([...failedWith([]), ...failedWith([])]);
+  await settle();
+  assert.ok(buttonNamed(root, 'Resend'), 'the new failure can be sent again');
+});
+
 
 test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives focus back on Escape', (t) => {
   const { appEl } = page(t);
