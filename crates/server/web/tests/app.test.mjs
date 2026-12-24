@@ -4748,6 +4748,22 @@ test('steps added to an opened run stay open when it splits, and its line keeps 
   assert.equal(inSight(root).length, 7, 'the two lines and the five steps');
 });
 
+test('two runs that become one leave the focus on its line', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  const picture = { type: 'image', mimeType: 'image/png', data: 'x' };
+  stream.fire('snapshot', { messages: [{ role: 'assistant', content: ['a', 'b', 'c', 'd', 'e'].map((id) => calling(id, 'read', { path: id })) },
+    ...['a', 'b', 'd', 'e'].map((id) => ({ role: 'toolResult', toolCallId: id, content: 'x' })), { role: 'toolResult', toolCallId: 'c', content: [picture] }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const [first, second] = runLines(root);
+  assert.notEqual(first, second);
+  second.focus();
+  // The step between them no longer stands apart.
+  ends(stream, 'c');
+  await settle();
+  assert.deepEqual(runLines(root), [first]);
+  assert.equal(document.activeElement, first);
+});
+
 test('a line drawn again rebuilds no row, moves nothing, and writes only what changed', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [

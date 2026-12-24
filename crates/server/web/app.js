@@ -3048,6 +3048,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     // Every step of a run knows its line: the run can lose its first, or split.
     const known = new Map([...lines.values()].flatMap((line) => line.names.map((name) => [name, line])));
     lines = new Map();
+    const taken = new Set();
     const folded = new Set();
     const heads = new Set();
     for (const run of stepRuns(c.items, thoughtsShown(), c.working)) {
@@ -3056,8 +3057,8 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       const names = members.map((item) => `run-${item.id}`);
       // An earlier page can put steps ahead of those it was known by. Of two
       // runs that were one, the first keeps the line.
-      const taken = new Set(lines.values());
       const line = names.map((name) => known.get(name)).find((each) => each && !taken.has(each)) ?? runLine();
+      taken.add(line);
       lines.set(names[0], line);
       heads.add(members[0]);
       line.names = names;
@@ -3069,8 +3070,13 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       drawLine(line, run, members, open);
       if (members[0].el.previousElementSibling !== line.el) tx.insertBefore(line.el, members[0].el);
     }
-    const kept = new Set(lines.values());
-    for (const line of new Set(known.values())) if (!kept.has(line)) line.el.remove();
+    for (const line of new Set(known.values())) {
+      if (taken.has(line)) continue;
+      // Its steps joined another run: that one's line takes the focus.
+      const heir = line.el === document.activeElement && [...taken].find((each) => line.names.some((name) => each.names.includes(name)));
+      line.el.remove();
+      if (heir) heir.el.focus({ preventScroll: true });
+    }
     let card = [];
     const deal = () => {
       card.forEach((el, n) => {
