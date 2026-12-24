@@ -314,6 +314,10 @@ pub struct SessionView {
     /// the source for an older Shell without Desktop RPC.
     mode: Option<gentle_core::gentle_state::PermissionMode>,
     default_mode: Option<gentle_core::gentle_state::PermissionMode>,
+    /// The saved mode an agent just launched on this computer starts in,
+    /// named by the chip while it loads. None for one that already runs, or
+    /// runs elsewhere: its mode may be another.
+    starting_mode: Option<gentle_core::gentle_state::PermissionMode>,
     _agents_ticker: Task<()>,
     /// The background job output on screen and its poll.
     job_output: agents::JobOutputView,
@@ -626,6 +630,7 @@ impl SessionView {
             default_mode: crate::shared::gentle_state::read_default_mode(
                 &pi_rpc::resolve_homes().config,
             ),
+            starting_mode: None,
             _agents_ticker: Task::ready(()),
             job_output: agents::JobOutputView::default(),
             todo: state::TodoIsland::default(),

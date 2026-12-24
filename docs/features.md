@@ -509,7 +509,7 @@ A profile Gentle Shell binds to a Claude account in `claude-profile-accounts.jso
 
 ### Permissions — Normal, Auto, YOLO or Super YOLO
 
-Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session.
+Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session. While the agent starts, the chip turns as loading until the live mode is known, never showing Normal in its place; its tooltip names the saved mode that an agent just launched on this computer starts in.
 
 <details>
 <summary><kbd>More</kbd> <strong>Live modes and older Shells</strong></summary>

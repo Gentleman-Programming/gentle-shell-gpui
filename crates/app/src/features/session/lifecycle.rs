@@ -456,6 +456,7 @@ impl SessionView {
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        self.starting_mode = None;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -569,6 +570,23 @@ impl SessionView {
             // why, and its Try again asks the server again. A WSL distro or
             // a container runs its agent from the app, as before.
             let here = matches!(runs_on, gentle_core::backend::Backend::Local);
+            // A launch here starts in the saved mode, Normal with none saved;
+            // an agent that already runs may be in another.
+            if here && !attach {
+                let saved = cx
+                    .background_executor()
+                    .spawn(async {
+                        crate::shared::gentle_state::read_default_mode(
+                            &pi_rpc::resolve_homes().config,
+                        )
+                    })
+                    .await
+                    .unwrap_or(gentle_core::gentle_state::PermissionMode::Normal);
+                let _ = this.update(cx, |this, cx| {
+                    this.starting_mode = Some(saved);
+                    cx.notify();
+                });
+            }
             if here && let Err(why) = this_machine_up(&this, cx).await {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
