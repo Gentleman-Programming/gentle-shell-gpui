@@ -47,8 +47,13 @@ pub(super) struct TabEntry {
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
     pub todo: Option<crate::features::session::TodoBrief>,
-    /// The bot that started its session, by name, when a bot did (#1162).
+    /// The bot that started its focused pane's session, by name, when a
+    /// bot did (#1162): what its icon carries.
     pub bot: Option<String>,
+    /// Every bot that started a session a pane of this tab holds, by
+    /// name, once each in pane order: what its tooltip carries, so a
+    /// non-focused split pane keeps its attribution (CR 5039998265).
+    pub held_bots: Vec<String>,
 }
 
 impl TabEntry {
@@ -88,8 +93,15 @@ impl TabEntry {
         } else {
             self.title.to_string()
         };
-        // A bot's session says so, naming the bot (#1162).
-        if let Some(bot) = &self.bot {
+        // A bot's session says so, naming the bot (#1162) — every pane
+        // the tab holds, not only the focused one, whose icon alone the
+        // focused pane decides.
+        let bots: Vec<&String> = if self.held_bots.is_empty() {
+            self.bot.iter().collect()
+        } else {
+            self.held_bots.iter().collect()
+        };
+        for bot in bots {
             tip.push('\n');
             tip.push_str(
                 &language::text(cx, "workspace.machines.bot_started_by").replace("{bot}", bot),
@@ -539,6 +551,15 @@ impl Workspace {
                             bot: focused
                                 .and_then(|pane| pane.served.as_deref())
                                 .and_then(|served| self.bot_of_served(Some(served), cx)),
+                            held_bots: self.bots_of_served(
+                                &saved
+                                    .layout
+                                    .leaves()
+                                    .iter()
+                                    .filter_map(|pane| pane.served.clone())
+                                    .collect::<Vec<_>>(),
+                                cx,
+                            ),
                         }
                     }
                     TabState::Built { tree, focused, .. } => {
@@ -575,6 +596,19 @@ impl Workspace {
                                 .and_then(|pane| pane.session.as_ref())
                                 .and_then(|session| session.read(cx).served().map(str::to_owned))
                                 .and_then(|served| self.bot_of_served(Some(&served), cx)),
+                            held_bots: self.bots_of_served(
+                                &leaves
+                                    .iter()
+                                    .filter_map(|pane| {
+                                        self.panes.get(pane).and_then(|pane| {
+                                            pane.session.as_ref().and_then(|session| {
+                                                session.read(cx).served().map(str::to_owned)
+                                            })
+                                        })
+                                    })
+                                    .collect::<Vec<_>>(),
+                                cx,
+                            ),
                         }
                     }
                 }
