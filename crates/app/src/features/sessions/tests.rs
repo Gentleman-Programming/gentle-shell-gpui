@@ -24,8 +24,8 @@ use super::discovery::{
     list_sessions,
 };
 use super::manage::{
-    DeleteError, RenameError, SessionHome, append_name, blocked, delete_blocker, locate_with,
-    tabs_showing, trash_session,
+    ConfirmedFile, DeleteError, RenameError, SessionHome, append_name, blocked, changed_refusal,
+    confirmed_file, delete_blocker, locate_with, tabs_showing, trash_session,
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -2382,5 +2382,226 @@ fn project_sessions_reports_the_store_owner_for_a_lossy_directory_collision(
         let reason = other_backend_refusal(&store_owner, &wrong.cwd, cx)
             .expect("a Windows folder would open on another backend");
         assert_eq!(reason, other_backend_error(&store_owner, &wrong.cwd, cx));
+    });
+}
+
+/// S34: the id check reads the file's header fresh from disk, so a
+/// replacement holding another conversation is detected.
+#[test]
+fn confirmed_file_reports_a_replacement_with_another_session_id() {
+    let tmp = TempDir::new("delete-replaced");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Same);
+    let replacement = format!("{}\n", header("xyz", "/w", "2024-12-03T14:00:00.000Z"));
+    std::fs::write(&path, &replacement).unwrap();
+    assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Changed);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+}
+
+/// S34: a file that exists but no longer reads as a session is changed.
+#[test]
+fn confirmed_file_reports_a_file_that_is_no_longer_a_session() {
+    let tmp = TempDir::new("delete-not-session");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    for replacement in [
+        "just text\n".to_string(),
+        format!("{}\n", r#"{"type":"not-a-session","id":"abc"}"#),
+    ] {
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+    }
+}
+
+/// S34 preserved: the same session with one more message appended is the
+/// same conversation.
+#[test]
+fn confirmed_file_keeps_the_same_session_after_appended_messages() {
+    let tmp = TempDir::new("delete-appended");
+    let head = header("abc", "/w", "2024-12-03T14:00:00.000Z");
+    let path = write_session(&tmp.0, "a.jsonl", std::slice::from_ref(&head));
+    assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Same);
+    write_session(&tmp.0, "a.jsonl", &[head, user("u1", "hello", 1)]);
+    assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Same);
+}
+
+/// S34: a file that vanished is left for the trash move to report, as
+/// before.
+#[test]
+fn confirmed_file_reports_a_missing_file_as_missing() {
+    let tmp = TempDir::new("delete-missing");
+    assert_eq!(
+        confirmed_file(&tmp.0.join("gone.jsonl"), "abc"),
+        ConfirmedFile::Missing
+    );
+}
+
+/// S34: the check reads straight from disk, so the summary cache cannot
+/// hide a replacement with the same length and modified time.
+#[test]
+fn confirmed_file_ignores_the_summary_cache_for_a_same_length_and_mtime_replacement() {
+    use std::time::Duration;
+
+    let tmp = TempDir::new("delete-cache-hit");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let stamp = UNIX_EPOCH + Duration::from_secs(6_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let cache = FileCache::new(8);
+    assert_eq!(cached_summary_in(&cache, &path).unwrap().id, "abc");
+    let replacement = format!("{}\n", header("xyz", "/w", "2024-12-03T14:00:00.000Z"));
+    assert_eq!(
+        replacement.len() as u64,
+        std::fs::metadata(&path).unwrap().len()
+    );
+    std::fs::write(&path, &replacement).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    // The summary cache still answers with the old id at the same stamp.
+    assert_eq!(cached_summary_in(&cache, &path).unwrap().id, "abc");
+    assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Changed);
+}
+
+/// S34: a delete confirmed for `abc` refuses when the path has been replaced
+/// by another session `xyz`, and leaves the replacement file untouched.
+#[test]
+fn a_delete_refuses_a_file_replaced_by_another_session() {
+    let tmp = TempDir::new("delete-other-session");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    let replacement = format!("{}\n", header("xyz", "/w", "2024-12-03T14:00:00.000Z"));
+    std::fs::write(&path, &replacement).unwrap();
+    let home = guarded(local(&tmp.0));
+    let result = trash_session(&session, &[], &home, None, &HERE);
+    assert!(matches!(result, Err(DeleteError::Changed)), "{result:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+}
+
+/// S34: a delete refuses when the confirmed file now holds something that
+/// is not a session, and leaves it untouched.
+#[test]
+fn a_delete_refuses_a_file_that_is_no_longer_a_session() {
+    let tmp = TempDir::new("delete-not-session-trash");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    let replacement = "just text\n".to_string();
+    std::fs::write(&path, &replacement).unwrap();
+    let home = guarded(local(&tmp.0));
+    let result = trash_session(&session, &[], &home, None, &HERE);
+    assert!(matches!(result, Err(DeleteError::Changed)), "{result:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+}
+
+/// S34: a path that can't be read now (here a folder stands for it) is not
+/// trashed either, and the reason is the read error, never that it holds
+/// another conversation.
+#[test]
+fn a_delete_refuses_a_file_it_cannot_read_with_the_real_error() {
+    let tmp = TempDir::new("delete-unreadable");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let home = guarded(local(&tmp.0));
+    let result = trash_session(&session, &[], &home, None, &HERE);
+    assert!(
+        matches!(&result, Err(DeleteError::Trash(error)) if !error.is_empty()),
+        "{result:?}"
+    );
+    assert!(path.is_dir(), "nothing was moved");
+}
+
+/// S34 preserved: the existing guard refusals win over the changed-file
+/// check, and leave the replacement untouched.
+#[test]
+fn existing_delete_guards_win_over_a_replaced_file() {
+    let tmp = TempDir::new("delete-guard-replaced");
+    let agent = tmp.0.join("agent");
+    let path = write_session(
+        &agent.join("sessions").join("--w--"),
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    let replacement = format!("{}\n", header("xyz", "/w", "2024-12-03T14:00:00.000Z"));
+    std::fs::write(&path, &replacement).unwrap();
+    let home = guarded(local(&agent));
+
+    let result = trash_session(&session, std::slice::from_ref(&path), &home, None, &HERE);
+    assert!(
+        matches!(result, Err(DeleteError::Blocked(DeleteBlocker::OpenInTab))),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+
+    let feeds = agent.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    std::fs::write(feeds.join("abc.json"), r#"{"schema":"gentle-shell.desk"#).unwrap();
+    let result = trash_session(&session, &[], &home, None, &HERE);
+    assert!(
+        matches!(result, Err(DeleteError::Blocked(DeleteBlocker::Unverified))),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+
+    std::fs::write(
+        feeds.join("abc.json"),
+        snapshot_of("abc", std::process::id()),
+    )
+    .unwrap();
+    let result = trash_session(&session, &[], &home, None, &HERE);
+    assert!(
+        matches!(result, Err(DeleteError::Blocked(DeleteBlocker::Running))),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+}
+
+/// S34: the new refusal names the conversation first, like the other delete
+/// refusals, with its own text.
+#[gpui::test]
+fn a_changed_delete_says_the_file_holds_another_conversation(cx: &mut TestAppContext) {
+    use crate::shared::language;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let changed = language::text(cx, "sessions.delete.changed");
+        assert!(!changed.is_empty());
+        assert_ne!(changed, language::text(cx, "sessions.delete.unverified"));
+        assert_eq!(
+            changed_refusal("Fix", cx),
+            format!("\u{201c}Fix\u{201d} {changed}")
+        );
     });
 }

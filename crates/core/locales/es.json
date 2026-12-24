@@ -3923,6 +3923,7 @@
   "sessions.delete.open_in_tab": "está abierta en una pestaña. Cierra esa pestaña para eliminarla.",
   "sessions.delete.running": "se está ejecutando en otro Gentle Shell (una terminal u otra app). Ciérrala allí para eliminarla.",
   "sessions.delete.unverified": "no se eliminó: no se pudo comprobar si algún Gentle Shell sigue usando esta conversación. Vuelve a intentarlo en un momento.",
+  "sessions.delete.changed": "no se eliminó: su archivo ahora contiene otra conversación. Recarga la lista e inténtalo de nuevo.",
   "sessions.delete.failed_prefix": "No se pudo mover",
   "sessions.delete.failed_suffix": "a la papelera",
   "review.title": "Revisión",

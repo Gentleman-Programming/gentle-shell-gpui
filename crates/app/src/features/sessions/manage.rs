@@ -45,6 +45,7 @@ impl From<io::Error> for RenameError {
 #[derive(Debug)]
 pub(super) enum DeleteError {
     Blocked(DeleteBlocker),
+    Changed,
     Trash(String),
 }
 
@@ -271,7 +272,11 @@ fn delete_blocker_in(
 /// Move `session`'s file to the trash, checking the guard again right
 /// before in `home` and `current_app` (the app's agent home and its owner
 /// read now, when given) with `saved` read now ([`delete_blocker_in`]).
-/// Blocking: call off the UI thread.
+/// Then reads the file's session header fresh from disk, refusing when the
+/// path now holds another conversation, no longer reads as a session or
+/// can't be read; a missing file is left for the trash move to report as
+/// before. A short window remains between that read and the move, because
+/// the platform trash takes a path. Blocking: call off the UI thread.
 pub(super) fn trash_session(
     session: &SessionSummary,
     open: &[PathBuf],
@@ -282,7 +287,36 @@ pub(super) fn trash_session(
     if let Some(blocker) = delete_blocker_in(session, open, home, current_app, saved) {
         return Err(DeleteError::Blocked(blocker));
     }
+    match confirmed_file(&session.path, &session.id) {
+        ConfirmedFile::Changed => return Err(DeleteError::Changed),
+        ConfirmedFile::Unreadable(error) => return Err(DeleteError::Trash(error)),
+        ConfirmedFile::Same | ConfirmedFile::Missing => {}
+    }
     crate::platform::trash::move_to_trash(&session.path).map_err(DeleteError::Trash)
+}
+
+/// What a fresh read of the file a delete confirmed says about it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ConfirmedFile {
+    /// The file is gone: leave the outcome to the trash move, as before.
+    Missing,
+    /// Its header still names the confirmed session.
+    Same,
+    /// It exists but holds another id or no longer reads as a session.
+    Changed,
+    /// It couldn't be read, and why: what it holds now is unknown.
+    Unreadable(String),
+}
+
+/// Read `path` fresh from disk (never through the summary cache) and compare
+/// its session header with `id`. Blocking: call off the UI thread.
+pub(super) fn confirmed_file(path: &Path, id: &str) -> ConfirmedFile {
+    match super::summary::session_id(path) {
+        Ok(Some(found)) if found == id => ConfirmedFile::Same,
+        Ok(_) => ConfirmedFile::Changed,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ConfirmedFile::Missing,
+        Err(error) => ConfirmedFile::Unreadable(error.to_string()),
+    }
 }
 
 /// The listed session's file, with the home of the store that keeps it: a
@@ -618,6 +652,7 @@ impl SessionsView {
                     Err(DeleteError::Blocked(blocker)) => {
                         this.error = Some(blocked(blocker, &title, cx))
                     }
+                    Err(DeleteError::Changed) => this.error = Some(changed_refusal(&title, cx)),
                     Err(DeleteError::Trash(error)) => {
                         this.error = Some(format!(
                             "{} \u{201c}{title}\u{201d} {}: {error}",
@@ -678,6 +713,15 @@ pub(super) fn blocked(blocker: DeleteBlocker, title: &str, cx: &App) -> String {
         DeleteBlocker::Unverified => "sessions.delete.unverified",
     };
     format!("\u{201c}{title}\u{201d} {}", language::text(cx, suffix))
+}
+
+/// What a delete refused because its file now holds another conversation
+/// says.
+pub(super) fn changed_refusal(title: &str, cx: &App) -> String {
+    format!(
+        "\u{201c}{title}\u{201d} {}",
+        language::text(cx, "sessions.delete.changed")
+    )
 }
 
 fn rename_error(error: &RenameError, cx: &App) -> String {
