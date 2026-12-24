@@ -25,6 +25,83 @@ pub fn cursor(file: &str, shown: &[Value]) -> Option<String> {
     Some(cursor.to_string())
 }
 
+/// The most bytes the messages of a snapshot of the latest turns take, unless
+/// the last turn alone takes more.
+const LATEST: usize = 256 * 1024;
+
+/// The most bytes of a plan carried apart from the messages.
+const PLAN: usize = 16 * 1024;
+
+/// How a wake-up the agent gets on its own starts: a user message the person
+/// didn't write (`AGENT_WAKE` in `web/app.js`).
+const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not written by the user]";
+
+/// Leave in `snapshot` only its latest whole turns, and the plan when what
+/// is left out had it: where to read the rest. `None`, with the snapshot as
+/// it was, when it is short, or the rest couldn't be read.
+pub fn keep_latest(snapshot: &mut Value) -> Option<String> {
+    let messages = snapshot["messages"].as_array()?;
+    let (left, kept) = messages.split_at(latest_turns(messages));
+    if left.is_empty() {
+        return None;
+    }
+    let before = cursor(snapshot["state"]["sessionFile"].as_str()?, kept)?;
+    let plan = plan(left)
+        .filter(|left| plan(kept).is_none() && relay::compact_len(left, PLAN).is_some())
+        .cloned();
+    let start = left.len();
+    snapshot["messages"].as_array_mut()?.drain(..start);
+    if let Some(plan) = plan {
+        snapshot["gentleTodo"] = plan;
+    }
+    Some(before)
+}
+
+/// Where the latest whole turns of `messages` that fit in [`LATEST`] start,
+/// the last one at least.
+fn latest_turns(messages: &[Value]) -> usize {
+    let mut start = messages.len();
+    let mut remaining = Some(LATEST - 2); // []
+    for (at, message) in messages.iter().enumerate().rev() {
+        remaining = remaining.and_then(|remaining| {
+            let size = relay::compact_len(message, remaining)?;
+            Some((remaining - size).saturating_sub(1)) // comma
+        });
+        if remaining.is_none() && start < messages.len() {
+            return start;
+        }
+        if at == 0 || starts_turn(message) {
+            start = at;
+        }
+    }
+    start
+}
+
+/// Whether `message` is one of the person's, so no call before it waits for
+/// a result after it.
+fn starts_turn(message: &Value) -> bool {
+    let content = &message["content"];
+    let text = match content.as_array() {
+        Some(parts) => parts
+            .iter()
+            .find(|part| part["type"] == "text")
+            .and_then(|part| part["text"].as_str()),
+        None => content.as_str(),
+    };
+    message["role"] == "user" && !text.is_some_and(|text| text.starts_with(AGENT_WAKE))
+}
+
+/// The latest plan in `messages`, as the phone reads it (`todoTasks` in
+/// `web/app.js`).
+fn plan(messages: &[Value]) -> Option<&Value> {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message["toolName"] == "todo" && message["isError"] != true)
+        .map(|message| &message["details"]["gentleTodo"])
+        .find(|plan| plan["tasks"].is_array())
+}
+
 /// The messages said before the entry `before` of the conversation in
 /// `file`, oldest first, and where to go on from: at most [`COUNT`] of them
 /// and [`BYTES`], their large images by reference (`get_image` finds them in
@@ -100,6 +177,8 @@ fn shortened(mut message: Value, limit: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// The first message was deleted: nothing said is left before the next.
@@ -127,6 +206,157 @@ mod tests {
         assert_eq!(read["messages"].as_array().unwrap().len(), 1);
         assert_eq!(read["messages"][0]["content"], "e2");
         assert_eq!(read["historyBefore"], Value::Null);
+    }
+
+    /// A turn: the person's message, a call with its result of 6 KiB, a
+    /// wake-up the agent got on its own, and its answer.
+    fn turn(n: usize) -> Vec<Value> {
+        let wake = format!("{AGENT_WAKE} Review it and continue.");
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": format!("ask {n}")}]}),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": format!("c{n}"),
+                "name": "read", "arguments": {"path": "a.rs"}}]}),
+            json!({"role": "toolResult", "toolCallId": format!("c{n}"), "toolName": "read",
+                "content": [{"type": "text", "text": "x".repeat(6 * 1024)}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": wake}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": format!("done {n}")}]}),
+        ]
+    }
+
+    /// 200 turns, 1.3 MB of messages.
+    fn long() -> Vec<Value> {
+        (0..200).flat_map(turn).collect()
+    }
+
+    /// A turn whose `todo` call left a plan of one task, `title`.
+    fn planned(title: &str) -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": "plan it"}),
+            json!({"role": "toolResult", "toolCallId": title, "toolName": "todo", "content": [],
+                "details": plan_of(title)}),
+        ]
+    }
+
+    fn plan_of(title: &str) -> Value {
+        json!({"gentleTodo": {"tasks": [{"title": title, "status": "in_progress"}]}})
+    }
+
+    /// The snapshot of a conversation of `messages`, each stamped with its
+    /// place, and its file. The agent compacted it once `compacted` of them
+    /// were said, keeping the last ten.
+    fn conversation(messages: &[Value], compacted: Option<usize>) -> (Value, PathBuf, Vec<Value>) {
+        let mut text = format!("{}\n", json!({"type": "session", "version": 3, "id": "s1"}));
+        let (mut parent, mut said) = (Value::Null, messages.to_vec());
+        for (n, message) in said.iter_mut().enumerate() {
+            if compacted == Some(n) {
+                let kept = format!("m{}", n - 10);
+                text += &format!(
+                    "{}\n",
+                    json!({"type": "compaction", "id": "k", "parentId": parent, "summary": "so far",
+                        "firstKeptEntryId": kept, "timestamp": "2026-01-01T00:00:00.000Z"})
+                );
+                parent = json!("k");
+            }
+            message["timestamp"] = json!(n);
+            let id = json!(format!("m{n}"));
+            text += &format!(
+                "{}\n",
+                json!({"type": "message", "id": id, "parentId": parent, "message": message})
+            );
+            parent = id;
+        }
+        let path =
+            std::env::temp_dir().join(format!("gss-latest-{}", crate::local::token().unwrap()));
+        std::fs::write(&path, &text).unwrap();
+        let held = gentle_core::sessions::branch::messages(&text).unwrap();
+        let state = json!({"sessionFile": path.to_str().unwrap()});
+        (relay::snapshot("s", json!(held), state, vec![]), path, said)
+    }
+
+    fn size(messages: &[Value]) -> usize {
+        json!(messages).to_string().len()
+    }
+
+    #[test]
+    fn the_latest_turns_and_the_pages_before_them_are_the_whole_conversation() {
+        for compacted in [None, Some(500)] {
+            let (mut snapshot, path, said) = conversation(&long(), compacted);
+            let mut before = keep_latest(&mut snapshot);
+            let kept = snapshot["messages"].as_array().unwrap().clone();
+            // Whole turns, as many as fit.
+            assert_eq!(kept.len() % 5, 0, "{} kept", kept.len());
+            assert_eq!(
+                kept[0]["content"][0]["text"],
+                format!("ask {}", 200 - kept.len() / 5)
+            );
+            assert!(size(&kept) <= LATEST, "{} bytes", size(&kept));
+            assert!(size(&said[said.len() - kept.len() - 5..]) > LATEST);
+            assert!(snapshot.get("gentleTodo").is_none(), "there is no plan");
+            let mut read = kept;
+            while let Some(at) = before {
+                let page = page(path.to_str().unwrap(), &at).unwrap();
+                read.splice(0..0, page["messages"].as_array().unwrap().clone());
+                before = page["historyBefore"].as_str().map(str::to_string);
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert!(read == said, "{} of {} read", read.len(), said.len());
+        }
+    }
+
+    #[test]
+    fn a_short_conversation_and_a_last_turn_over_the_budget_stay_whole() {
+        let (mut short, path, _) = conversation(&turn(0), None);
+        let whole = short.clone();
+        assert_eq!(keep_latest(&mut short), None);
+        assert_eq!(short, whole);
+        std::fs::remove_file(path).unwrap();
+
+        let mut last = turn(1);
+        last[2]["content"][0]["text"] = json!("x".repeat(LATEST));
+        let (mut one, path, _) = conversation(&last, None);
+        let whole = one.clone();
+        assert_eq!(keep_latest(&mut one), None, "nothing else to leave out");
+        assert_eq!(one, whole);
+        std::fs::remove_file(path).unwrap();
+
+        let (mut two, path, said) = conversation(&[turn(0), last].concat(), None);
+        assert_eq!(keep_latest(&mut two).as_deref(), Some("m5"));
+        assert_eq!(two["messages"], json!(said[5..]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_long_conversation_that_could_not_be_read_back_stays_whole() {
+        let (mut snapshot, path, _) = conversation(&long(), None);
+        let (_, other, _) = conversation(&[], None);
+        let gone = path.with_extension("gone");
+        for file in [json!(null), json!(gone), json!(other)] {
+            snapshot["state"]["sessionFile"] = file;
+            let whole = snapshot.clone();
+            assert_eq!(keep_latest(&mut snapshot), None);
+            assert!(snapshot == whole, "{}", snapshot["state"]);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(other).unwrap();
+    }
+
+    #[test]
+    fn the_latest_plan_left_out_goes_with_the_latest_turns() {
+        let huge = "x".repeat(PLAN);
+        for (messages, expected) in [
+            (
+                [planned("First"), planned("Second"), long()],
+                plan_of("Second"),
+            ),
+            ([planned("Old"), long(), planned("New")], json!({})),
+            // Never an older one in place of one too large.
+            ([planned("Small"), planned(&huge), long()], json!({})),
+        ] {
+            let (mut snapshot, path, _) = conversation(&messages.concat(), None);
+            assert!(keep_latest(&mut snapshot).is_some());
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(snapshot.get("gentleTodo"), expected.get("gentleTodo"));
+        }
     }
 
     #[test]

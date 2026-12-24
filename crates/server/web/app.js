@@ -2350,7 +2350,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.reset = true;
     c.dirty.clear();
     c.surfaces = new Map();
-    c.todo = null;
+    c.todo = todoTasks({ name: 'todo', details: snap }); // the plan, when its call was left out
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
@@ -2560,6 +2560,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   });
   const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
   const collapsedTools = new Set(); // the runs of calls the reader folded, by their first
+  let startsAt = null; // the place the last snapshot started at, its `historyBefore`
   // The composer bar: what the agent runs with, and what the session's
   // Gentle Shell extension reports (null: not asked yet; `desktop` false:
   // the session has no extension that answers).
@@ -3767,11 +3768,21 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
 
   // -- live stream
 
+  // Each snapshot holds the latest turns; scrolling up reads the ones before.
   const live = stream(
-    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
+    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}&latest=1`,
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';
+        // One that starts at another place gives its shell and extension rows
+        // other names: what was opened or folded by the old ones is forgotten.
+        const start = snap?.historyBefore || null;
+        if (start !== startsAt) {
+          for (const names of [expanded, collapsedTools]) {
+            for (const name of names) if (/^(tool-)?(shell|custom)-/.test(name)) names.delete(name);
+          }
+        }
+        startsAt = start;
         loadSnapshot(snap);
         schedule();
         refreshAll();

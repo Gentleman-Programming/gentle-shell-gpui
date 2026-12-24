@@ -802,8 +802,9 @@ impl Hub {
     }
 
     /// Attach to `session` on `machine` as one more client: its snapshot,
-    /// then its records, until the returned viewer is dropped.
-    pub fn view(&self, machine: &str, session: &str) -> Result<Watching, Failure> {
+    /// then its records, until the returned viewer is dropped. With `latest`,
+    /// a long conversation's snapshot holds only its latest turns.
+    pub fn view(&self, machine: &str, session: &str, latest: bool) -> Result<Watching, Failure> {
         let link = self.link(machine)?;
         let name = link.name.lock().unwrap().clone();
         let (connection, hello) = self
@@ -821,8 +822,13 @@ impl Hub {
                 .spawn(move || dispatch(&incoming, &pending, &session, records, &behind))
                 .map_err(|error| Failure::Unreachable(error.to_string()))?;
         }
+        let attach = if latest {
+            wire::latest_attach(session)
+        } else {
+            wire::attach(session)
+        };
         connection
-            .send(&wire::attach(session))
+            .send(&attach)
             .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
         let snapshot = match received.recv_timeout(ANSWER_DEADLINE) {
             Ok(message) if message["type"] == "snapshot" => message,
@@ -864,7 +870,7 @@ impl Hub {
             .find(|viewer| viewer.machine == machine && viewer.session == session);
         match open {
             Some(viewer) => Ok(viewer),
-            None => Ok(self.view(machine, session)?.viewer),
+            None => Ok(self.view(machine, session, false)?.viewer),
         }
     }
 
@@ -938,7 +944,7 @@ impl Hub {
     /// The id of the yes/no question `session` on `machine` waits on, if
     /// any: read from a snapshot of its own.
     pub fn confirm_question(&self, machine: &str, session: &str) -> Option<String> {
-        let watching = self.view(machine, session).ok()?;
+        let watching = self.view(machine, session, false).ok()?;
         watching.snapshot["questions"]
             .as_array()?
             .iter()
@@ -1010,7 +1016,7 @@ impl Hub {
         let listed = self.idle(machine, session)?;
         // An attachment of its own: its snapshot names the conversation, and
         // its `detached` says when the new agent could not start.
-        let watching = self.view(machine, session)?;
+        let watching = self.view(machine, session, false)?;
         if !watching.viewer.restarts_if_idle {
             return Err(Failure::Unsupported(
                 "that machine's server is too old to restart a session only while it is idle; update it"
