@@ -5444,6 +5444,15 @@ test('a thought opened stays open under an earlier page and in a snapshot that s
   assert.deepEqual(thoughtsOf(root), [['second', 'false'], ['third', 'false'], ['fourth', 'false']], 'one that starts elsewhere forgets them');
 });
 
+test('an opened extension row of a few lines shows those lines alone', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's3', state: 'idle', title: 'Short', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [{ role: 'custom', customType: 'note', content: 'one\ntwo' }], state: {}, questions: [] });
+  await settle();
+  const [row] = classed(root, 'custom');
+  await byTag(row, 'BUTTON')[0].click();
+  assert.equal(classed(row, 'tool-detail')[0].textContent, 'one\ntwo');
+});
+
 test('releasing the mouse outside the transcript ends the drag before a resize', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const env = page(t, [studio([{ id: 'mouse', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
