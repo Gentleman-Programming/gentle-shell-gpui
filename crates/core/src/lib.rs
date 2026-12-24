@@ -14,6 +14,7 @@ pub mod box_drawing;
 pub mod browser;
 pub mod canvas;
 pub mod chat_width;
+pub mod command_center;
 pub mod command_key;
 pub mod command_line;
 pub mod commands;
