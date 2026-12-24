@@ -685,8 +685,7 @@ fn copy_access(original: &fs::File, copy: &fs::File) -> io::Result<()> {
 
 /// Keep the installed name in place until publication, even on volumes without
 /// hard links. Never follow or truncate an existing backup entry.
-fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
-    let mut original = fs::File::open(target)?;
+fn backup_binary(mut original: fs::File, backup: &Path) -> io::Result<()> {
     let len = original.metadata()?.len();
     let mut options = fs::File::options();
     options.read(true).write(true).create_new(true);
@@ -701,7 +700,7 @@ fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
     verify_copy(original, copy)
 }
 
-fn verify_copy(mut original: fs::File, mut copy: fs::File) -> io::Result<()> {
+fn verify_copy(mut original: impl io::Read + io::Seek, mut copy: fs::File) -> io::Result<()> {
     original.rewind()?;
     copy.rewind()?;
     let mut expected = [0u8; 16 * 1024];
@@ -745,6 +744,46 @@ fn binary_id(file: &fs::File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
+fn open_plain_binary(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    let metadata = plain_entry(path)?;
+    #[cfg(unix)]
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::File::open(path)
+}
+
+/// Pin the file identity across the download and retain the exact bytes checked for Engram.
+#[derive(Debug)]
+pub(super) struct UpgradeTarget {
+    pub(super) path: PathBuf,
+    pub(super) bytes: Vec<u8>,
+    original: fs::File,
+}
+
+impl UpgradeTarget {
+    pub(super) fn capture(path: PathBuf) -> io::Result<Self> {
+        let mut original = open_plain_binary(&path)?;
+        let mut bytes = Vec::new();
+        original.read_to_end(&mut bytes)?;
+        Ok(Self {
+            path,
+            bytes,
+            original,
+        })
+    }
+
+    fn current(&self) -> io::Result<fs::File> {
+        let current = open_plain_binary(&self.path)?;
+        if binary_id(&current)? != binary_id(&self.original)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(current)
+    }
+}
+
 /// Keep the published handle open so a successor cannot recycle its identity.
 /// Restore by one rename under the upgrade lock, never vacating the installed path.
 fn rollback_binary(
@@ -754,14 +793,7 @@ fn rollback_binary(
     backup: &Path,
 ) -> io::Result<()> {
     if path.try_exists()? || path.is_symlink() {
-        #[cfg(windows)]
-        let metadata = plain_entry(path)?;
-        #[cfg(unix)]
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let current = fs::File::open(path)?;
+        let current = open_plain_binary(path)?;
         if binary_id(&current)? != binary_id(published)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -772,10 +804,11 @@ fn rollback_binary(
 
 pub(super) fn upgrade_binary(
     found: &Path,
-    target: &Path,
+    approved: &UpgradeTarget,
     words: &Words,
     mut valid: impl FnMut(&Path) -> bool,
 ) -> Result<(), String> {
+    let target = &approved.path;
     let path = target.display();
     let error = format!("{} Engram: {path}", words.install_cant_replace);
     let failure = |e| format!("{error}: {e}");
@@ -787,7 +820,9 @@ pub(super) fn upgrade_binary(
     let candidate = scratch.0.join("candidate");
     fs::copy(found, &next).map_err(failure)?;
     // Rollback must compare against the staged bytes even if the download disappears.
-    backup_binary(&next, &candidate).map_err(failure)?;
+    fs::File::open(&next)
+        .and_then(|file| backup_binary(file, &candidate))
+        .map_err(failure)?;
     if !valid(&next) {
         return Err(error);
     }
@@ -801,7 +836,8 @@ pub(super) fn upgrade_binary(
         .open(target.with_added_extension("gentle-install.lock"))
         .map_err(failure)?;
     lock.try_lock().map_err(io::Error::from).map_err(failure)?;
-    backup_binary(target, &backup).map_err(failure)?;
+    let current = approved.current().map_err(failure)?;
+    backup_binary(current, &backup).map_err(failure)?;
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(windows)]
@@ -810,9 +846,13 @@ pub(super) fn upgrade_binary(
         std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x80040100);
     }
     let published = options.open(&next).map_err(failure)?;
-    fs::File::open(&backup)
-        .and_then(|original| copy_access(&original, &published))
-        .map_err(failure)?;
+    let original = open_plain_binary(&backup).map_err(failure)?;
+    copy_access(&original, &published).map_err(failure)?;
+    let snapshot = || io::Cursor::new(&approved.bytes);
+    verify_copy(snapshot(), original).map_err(failure)?;
+    verify_copy(snapshot(), approved.current().map_err(failure)?).map_err(failure)?;
+    // The destination could have been replaced while comparing the contents.
+    approved.current().map_err(failure)?;
     fs::rename(&next, target).map_err(|e| {
         if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
             format!("{error}: {e}. {}", words.engram_close)
@@ -1399,6 +1439,16 @@ mod tests {
         Staging(dir)
     }
 
+    fn upgrade_binary(
+        found: &Path,
+        target: &Path,
+        words: &Words,
+        valid: impl FnMut(&Path) -> bool,
+    ) -> Result<(), String> {
+        let approved = UpgradeTarget::capture(target.to_path_buf()).unwrap();
+        super::upgrade_binary(found, &approved, words, valid)
+    }
+
     #[test]
     fn overlapping_engram_downloads_keep_their_files_private() {
         let dir = binary_test_dir("overlap");
@@ -1555,6 +1605,33 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"old");
         upgrade_binary(&other, &target, &words, |_| true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"later");
+    }
+
+    #[test]
+    fn upgrade_rejects_a_target_changed_during_staged_validation() {
+        let dir = binary_test_dir("stale-target");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        let successor = dir.0.join("successor");
+        fs::write(&found, b"new").unwrap();
+        for replace in [true, false] {
+            fs::write(&target, b"old").unwrap();
+            let mut changed = false;
+            let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+                assert_ne!(path, target, "published over a changed target");
+                if replace {
+                    fs::write(&successor, b"old").unwrap();
+                    fs::rename(&successor, &target).unwrap();
+                } else {
+                    fs::write(&target, b"alt").unwrap();
+                }
+                changed = true;
+                true
+            });
+            assert!(changed && result.is_err(), "{result:?}");
+            let expected = if replace { b"old" } else { b"alt" };
+            assert_eq!(fs::read(&target).unwrap(), expected);
+        }
     }
 
     #[test]

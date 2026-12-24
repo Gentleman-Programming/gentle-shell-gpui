@@ -528,7 +528,10 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
 /// file named `engram` that is Engram's own build
 /// (`gentle_core::engram::is_engram_binary`) and answers `version` counts, so
 /// a shim, wrapper script or launcher in front of Engram is never replaced.
-fn upgrade_target(path: Option<PathBuf>, words: &Words) -> Result<(PathBuf, PathBuf), String> {
+fn upgrade_target(
+    path: Option<PathBuf>,
+    words: &Words,
+) -> Result<(PathBuf, fetch::UpgradeTarget), String> {
     let path = path.ok_or_else(|| words.engram_not_installed.clone())?;
     let invalid = || format!("{} Engram: {}", words.install_cant_replace, path.display());
     let resolved = pi_rpc::find_program(&path.to_string_lossy()).ok_or_else(invalid)?;
@@ -536,13 +539,13 @@ fn upgrade_target(path: Option<PathBuf>, words: &Words) -> Result<(PathBuf, Path
     if gentle_core::engram::bundled_runtime_engram(&real) {
         return Err(words.engram_managed_by_shell.clone());
     }
-    let named_engram = real.file_stem().is_some_and(|stem| stem == "engram");
-    (real.is_file()
-        && named_engram
-        && std::fs::read(&real).is_ok_and(|bytes| gentle_core::engram::is_engram_binary(&bytes))
-        && version_at(&real).is_some())
-    .then_some((resolved, real))
-    .ok_or_else(invalid)
+    if real.file_stem().is_none_or(|stem| stem != "engram") {
+        return Err(invalid());
+    }
+    let target = fetch::UpgradeTarget::capture(real).map_err(|_| invalid())?;
+    (gentle_core::engram::is_engram_binary(&target.bytes) && version_at(&target.path).is_some())
+        .then_some((resolved, target))
+        .ok_or_else(invalid)
 }
 
 // Only the external calls are substituted in the isolated update tests.
@@ -576,9 +579,10 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<EngramUpgrade, String>
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
-    let (active, target) = upgrade_target(engram(), words)?;
+    let (active, approved) = upgrade_target(engram(), words)?;
+    let target = &approved.path;
     // Homebrew's copy is only ever updated by `brew`, never replaced in place.
-    let version = if !cfg!(windows) && gentle_core::engram::homebrew_cellar(&target) {
+    let version = if !cfg!(windows) && gentle_core::engram::homebrew_cellar(target) {
         let brew =
             brew().ok_or_else(|| format!("{} {}", words.engram_brew_missing, target.display()))?;
         let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
@@ -590,7 +594,7 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<EngramUpgrade, String>
     } else {
         let (_staging, found, version) =
             download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
-        fetch::upgrade_binary(&found, &target, words, |path| {
+        fetch::upgrade_binary(&found, &approved, words, |path| {
             version_at(path).as_ref() == Some(&version)
         })?;
         log(format!(
@@ -1131,7 +1135,7 @@ mod tests {
         assert!(!super::super::toolchain_dir().unwrap().exists());
         // Control: the other copy really is eligible and the probe is observable.
         let (_, target) = upgrade_target(Some(other), &words).unwrap();
-        assert_eq!(*PROBES.lock().unwrap(), [target]);
+        assert_eq!(*PROBES.lock().unwrap(), [target.path]);
     }
 
     #[test]
