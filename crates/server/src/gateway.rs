@@ -12,8 +12,8 @@
 //! first was; one that isn't let in is refused and the connection closed.
 //!
 //! - `GET /__gentle/open?machine=<id>&port=<n>&key=<key>[&path=<abs path>]`:
-//!   with the gateway's key (its owner reads it in `<state>/gateway-key`;
-//!   compared in constant time), choose that preview, kept in the
+//!   with the gateway's key (phone access's `api/previews` hands it to the
+//!   phone; compared in constant time), choose that preview, kept in the
 //!   cookie [`COOKIE`] (`<machine>:<port>:<signature>`, signed with the
 //!   key: [`Target::cookie`]), keep the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
@@ -70,12 +70,13 @@
 //! `Tailscale-User-Login` this machine's owner in Tailscale, or without it
 //! only with `--web-local`. Those headers any process of this machine can
 //! send, so what keeps another account out is the key, as phone access's
-//! prefix does there: kept owner-only beside it. There is no secret path: the cookies are `HttpOnly` and
+//! prefix does there: kept owner-only beside it, handed only to whom phone
+//! access lets in. There is no secret path: the cookies are `HttpOnly` and
 //! `SameSite=Lax`, so a page of another site can't make the phone's browser
 //! send them along with a subrequest, which then gets 404; nor can a
 //! previewed page's scripts read the key to open another preview with
-//! `/__gentle/open` (the URL that carries it is only answered with a
-//! redirect), nor name another preview with a
+//! `/__gentle/open` (the URL that carries it is only the frame's first
+//! request, answered with a redirect), nor name another preview with a
 //! [`COOKIE`] of their own for a path of theirs, which the browser would
 //! send first: they can't sign it. A request
 //! that names an `Origin` other than the gateway's own as the browser sees
@@ -249,6 +250,8 @@ pub struct Running {
     pub port: u16,
     /// Phone access's port, which it never forwards to.
     pub phone: u16,
+    /// The key it lets in with, which `api/previews` hands to the phone.
+    pub(crate) key: String,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
     spliced: Arc<Spliced>,
@@ -317,7 +320,7 @@ impl Bound {
             port: self.port,
             phone,
             local,
-            key: self.key,
+            key: self.key.clone(),
             machine: web::Seen::default(),
             answer_deadline: limit("ANSWER", ANSWER_DEADLINE),
             body_idle: limit("BODY", BODY_IDLE),
@@ -327,6 +330,7 @@ impl Bound {
         let mut running = Running {
             port: self.port,
             phone,
+            key: self.key,
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
             spliced: Arc::default(),
@@ -1172,7 +1176,7 @@ fn proxy(
             client,
             409,
             "text/plain; charset=utf-8",
-            b"No preview is selected: open one with /__gentle/open.",
+            b"No preview is selected: open one from Previews in Gentle Shell on your phone.",
             true,
         );
         return Next::Close(None);

@@ -146,7 +146,7 @@ impl Tailscale {
     }
 
     /// What this machine's `tailscale serve` publishes, as its JSON
-    /// configuration (`phone-url` reads where the gateway is).
+    /// configuration (`previews.rs` reads where the gateway is).
     pub fn serve_status(&self) -> Result<Value> {
         self.json(&["serve", "status", "--json"])
     }

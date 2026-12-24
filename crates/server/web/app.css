@@ -229,7 +229,7 @@ h1:focus { outline: none }
 .session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
 .session-page .pri { flex: 0 1 auto; min-width: 0 }
 .session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
-.session-menu { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
+.session-menu { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(40px, auto); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
 .session-menu a { flex-direction: column; padding: 4px 2px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
 .session-menu a:focus-visible { outline-offset: -2px }
 .session-menu .tab-label { max-width: 100% }
@@ -943,6 +943,14 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .models li span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .mhead { display: flex; align-items: center; gap: var(--gap) }
 .mhead svg { color: var(--muted) }
+
+/* Previews: the gateway's command to copy, and one preview full screen, its
+   page filling what the navbar leaves. A page with no background of its own
+   counts on white, whatever the theme here. */
+.pv-setup .md { margin: var(--gap) var(--gutter) 0 var(--inset) }
+.pv { flex: 1; min-height: 0; display: flex; flex-direction: column }
+.pv-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: white }
+.iconbtn:disabled { opacity: .5; cursor: not-allowed }
 
 /* A wide screen: the same screens with the room used on purpose. The lists
    run in two columns, a conversation keeps its reading column, a folder

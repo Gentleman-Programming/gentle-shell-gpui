@@ -64,6 +64,13 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
+//! - `GET /api/previews`: what this machine serves for the preview gateway
+//!   (`gateway.rs`) to open (`previews.rs`): `{gateway:{port,url,command,
+//!   key,error},machines:[{machine,name,servers:[{port,title,process,pid,name,
+//!   folder,command}],error}]}`, `key` the gateway's own
+//!   (`<state>/gateway-key`, made and kept as the prefix is), which it lets
+//!   in with; `url`, `command` and `key` are null while it doesn't run, and
+//!   `error` says why; `machines` holds this machine only.
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -95,7 +102,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
-use crate::hub::{Failure, Hub};
+use crate::hub::{Failure, Hub, THIS};
+use crate::previews::Previews;
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
 
@@ -343,9 +351,10 @@ pub fn bind(port: u16, state: &Path) -> Result<Bound> {
 }
 
 impl Bound {
-    /// Serve `hub`'s machines; `local`: without `Tailscale-User-Login` too
+    /// Serve `hub`'s machines, and this machine's `previews` (made for this
+    /// port and the gateway's); `local`: without `Tailscale-User-Login` too
     /// (`--web-local`). Failing, nothing it started is left listening.
-    pub fn serve(self, hub: Arc<Hub>, local: bool) -> Result<Running> {
+    pub fn serve(self, hub: Arc<Hub>, local: bool, previews: Arc<Previews>) -> Result<Running> {
         // Notifications: a phone that subscribed hears of what needs its
         // owner while phone access serves; one sender per hub, however
         // often serving starts again.
@@ -355,6 +364,7 @@ impl Bound {
             prefix: self.prefix.clone(),
             machine: Seen::default(),
             push,
+            previews,
         });
         let open = Arc::new(AtomicUsize::new(0));
         let mut running = Running {
@@ -434,6 +444,8 @@ struct Auth {
     machine: Seen,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
+    /// What `/api/previews` answers, kept a few seconds.
+    previews: Arc<Previews>,
 }
 
 /// What Tailscale said of this machine, and when it was read: one read at
@@ -972,6 +984,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
         ("POST", "/api/restart") => restart(hub, &request),
+        ("GET", "/api/previews") => Ok(previews(hub, auth)),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -988,7 +1001,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
+        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart" | "/api/previews")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
         }
@@ -1362,6 +1375,19 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
     Ok(())
 }
 
+/// `GET /api/previews`: this machine's previews, named as the hub names it.
+fn previews(hub: &Hub, auth: &Auth) -> Value {
+    let machines = hub.machines();
+    let name = machines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|machine| machine["id"] == THIS)
+        .and_then(|machine| machine["name"].as_str())
+        .unwrap_or(THIS);
+    auth.previews.answer(name)
+}
+
 /// `POST /api/close` `{machine, session}`: end the session; its agent stops.
 fn close(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
@@ -1665,6 +1691,12 @@ mod tests {
             prefix: String::new(),
             machine: Seen::default(),
             push: None,
+            previews: Arc::new(Previews::new(
+                47472,
+                47473,
+                Box::new(|| Err(String::new())),
+                Box::new(Vec::new),
+            )),
         };
         // Ahead of the clock: each read is kept as of when it's asked.
         let start = Instant::now() + Duration::from_secs(60);

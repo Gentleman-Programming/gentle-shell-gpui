@@ -1,7 +1,7 @@
 //! Bounded, read-only query of the local Tailscale Serve configuration, and
-//! the rule the server's `phone-url` reads the preview gateway's route by
-//! ([`gateway_route`]), with the HTTPS port to publish it on
-//! ([`gateway_https_port`]).
+//! the rule the server's `api/previews` and `phone-url` read the preview
+//! gateway's route by ([`gateway_route`]), with the HTTPS port to publish it
+//! on ([`gateway_https_port`]).
 
 use std::collections::HashSet;
 use std::io::{self, Read};

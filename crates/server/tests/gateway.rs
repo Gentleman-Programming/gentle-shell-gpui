@@ -75,8 +75,8 @@ impl Drop for Scratch {
 /// A loopback port nothing listens on, from 10000-12499: below every
 /// system's ephemeral range (Linux 32768-60999, macOS 49152-65535), where
 /// port 0 and outgoing connections take theirs, so none of those lands on
-/// it meanwhile. The other test files pick theirs apart: server.rs
-/// 20000-29999. Still only free when looked at: what binds it itself
+/// it meanwhile. The other test files pick theirs apart: previews.rs
+/// 15000-17499, server.rs 20000-29999. Still only free when looked at: what binds it itself
 /// takes [`bind_free`].
 fn free_port() -> u16 {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -194,7 +194,8 @@ fn key_file(scratch: &Scratch) -> PathBuf {
     scratch.0.join("state/gateway-key")
 }
 
-/// The gateway's key: 64 hex digits, from `<state>/gateway-key`.
+/// The gateway's key, as phone access's `api/previews` hands it to the
+/// phone: 64 hex digits, from `<state>/gateway-key`.
 fn key_of(scratch: &Scratch) -> String {
     let key = std::fs::read_to_string(key_file(scratch)).expect("the gateway's key is saved");
     let key = key.trim().to_string();
@@ -491,7 +492,7 @@ fn refusal(status: u16, why: &str) -> String {
 
 /// The gateway's 409: no preview chosen, closing its connection.
 fn no_preview() -> String {
-    let body = "No preview is selected: open one with /__gentle/open.";
+    let body = "No preview is selected: open one from Previews in Gentle Shell on your phone.";
     format!(
         "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",

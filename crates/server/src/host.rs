@@ -152,6 +152,9 @@ const NOT_HOST: &str = "this machine isn't the host: make it the host to serve p
 /// machine steps down or the server stops.
 const WEB_RETRY: Duration = Duration::from_secs(30);
 
+/// Why previews don't open while phone access, and its gateway, stop.
+const GATEWAY_OFF: &str = "the preview gateway is not running";
+
 /// How many of a session's records may wait for one client. One that falls
 /// this far behind is dropped: its connection closes.
 const BACKLOG: usize = 256;
@@ -1948,8 +1951,9 @@ impl Server {
     /// is switched, while this machine is the host, and the preview gateway
     /// while it serves. On the gateway's own port, the gateway lets it go
     /// first and doesn't serve ([`Self::apply_gateway`] says why). Its hub
-    /// runs only while it serves; failing to (its port taken, or the gateway's), it is tried again every [`WEB_RETRY`].
-    /// Every local client is told how it stands.
+    /// runs only while it serves; failing to (its port taken, or the
+    /// gateway's), it is tried again every [`WEB_RETRY`]. Every local client
+    /// is told how it stands.
     fn apply_web(self: &Arc<Self>, enabled: Option<bool>, port: Option<u16>) {
         let (stopped, gateway_stopped) = {
             let mut web = self.web.lock().unwrap();
@@ -1965,7 +1969,7 @@ impl Server {
             {
                 eprintln!("could not save the phone access switch: {error:#}");
             }
-            let (port, local) = (web.switch.port, web.local);
+            let (port, local, gateway) = (web.switch.port, web.local, web.gateway_port);
             let host = self.role.lock().unwrap().list().host;
             let stopped = if !(web.switch.enabled && host) {
                 self.apply_role(false);
@@ -1981,6 +1985,7 @@ impl Server {
                 None
             } else {
                 let stale = web.running.take();
+                let previews = self.previews_for(port, gateway);
                 if let Some(gateway) = web.gateway.take_if(|gateway| gateway.port == port) {
                     gateway.stop();
                     eprintln!("preview gateway: stopped");
@@ -1990,7 +1995,7 @@ impl Server {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local)
+                    bound.serve(hub, local, previews)
                 });
                 match started {
                     Ok(running) => {
@@ -2033,9 +2038,9 @@ impl Server {
     }
 
     /// Keep the preview gateway serving exactly while phone access does, as
-    /// `web` now stands: started beside it (its port taken: tried again with
-    /// it, every [`WEB_RETRY`]), on phone access's port changing started
-    /// again. Why it doesn't serve is kept for `hosting`; on phone
+    /// `web` now stands: started beside it (its port taken, or its key not
+    /// kept: tried again with it, every [`WEB_RETRY`]), on phone access's
+    /// port changing started again. Why it doesn't serve is kept for `hosting`; on phone
     /// access's own port (each saved by another run, or phone access
     /// switched there) it is never tried, which would only fail again. The
     /// gateway to stop, out of the lock.
@@ -3194,6 +3199,63 @@ impl Server {
                 Ok(None)
             }
         }
+    }
+
+    /// What this machine serves for previews, without phone access's port
+    /// `phone` and the gateway's `gateway`, whose key it says while that
+    /// runs ([`Self::gateway_key`]). Its projects are this server's
+    /// sessions' ([`Self::session_folders`]).
+    fn previews_for(self: &Arc<Self>, phone: u16, gateway: u16) -> Arc<crate::previews::Previews> {
+        let server = Arc::downgrade(self);
+        let key = Box::new(move || match server.upgrade() {
+            Some(server) => server.gateway_key(),
+            None => Err(GATEWAY_OFF.to_string()),
+        });
+        let server = Arc::downgrade(self);
+        let folders = Box::new(move || {
+            server
+                .upgrade()
+                .map(|server| server.session_folders())
+                .unwrap_or_default()
+        });
+        Arc::new(crate::previews::Previews::new(phone, gateway, key, folders))
+    }
+
+    /// The key the preview gateway lets in with, while it runs; else why it
+    /// doesn't.
+    fn gateway_key(&self) -> Result<String, String> {
+        let web = self.web.lock().unwrap();
+        match &web.gateway {
+            Some(running) => Ok(running.key.clone()),
+            None => Err(web
+                .gateway_error
+                .clone()
+                .unwrap_or_else(|| GATEWAY_OFF.to_string())),
+        }
+    }
+
+    /// The folders of this server's sessions: those listed (asleep or
+    /// stopped too), the bot sessions kept to resume, and those saved to
+    /// come back after a restart (`sessions.json`).
+    fn session_folders(&self) -> Vec<PathBuf> {
+        let mut folders: Vec<PathBuf> = {
+            let state = self.state.lock().unwrap();
+            state
+                .sessions
+                .iter()
+                .map(|session| session.cwd.clone())
+                .chain(
+                    state
+                        .parked_bots
+                        .iter()
+                        .map(|(saved, _)| PathBuf::from(&saved.cwd)),
+                )
+                .collect()
+        };
+        if let Ok(saved) = saved::read(&self.saved_path()) {
+            folders.extend(saved.into_iter().map(|entry| PathBuf::from(entry.cwd)));
+        }
+        folders
     }
 
     /// Run `exec` for client `number` on a thread of its own, so its other
