@@ -3139,6 +3139,7 @@ mod tests {
     use super::super::super::remote_close;
     use super::super::super::render::tests::drawn_workspace;
     use super::super::super::{Space, Tab, TabState};
+    use super::launcher_tests::redraw_until;
     use super::{Placement, SavedMachine, SessionRef, remote};
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
@@ -4133,6 +4134,31 @@ mod tests {
             assert_eq!(session.read(cx).served(), None);
             let at = session.read(cx).remote_session().expect("exact attach");
             assert_eq!(at.session, "bot-started");
+        });
+        // Splitting that tab focuses a plain new pane, yet the tab's
+        // tooltip still attributes the bot-started pane it holds: the
+        // held-attribution collector includes this machine's exact-attach
+        // (remote) sessions, not only served ones (CR 5040272315), while
+        // the focused pane's icon stays bot-free.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = (0..ws.spaces.len())
+                .flat_map(|i| ws.sidebar_tabs(i, cx))
+                .find(|tab| tab.panes == 2)
+                .expect("the split bot tab");
+            assert_eq!(tab.bot, None, "focused plain pane: no bot icon");
+            let tip = tab.tooltip(cx).to_string();
+            assert!(tip.contains("bot-1"), "{tip}");
         });
     }
 

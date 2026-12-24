@@ -596,13 +596,26 @@ impl Workspace {
                                 .and_then(|pane| pane.session.as_ref())
                                 .and_then(|session| session.read(cx).served().map(str::to_owned))
                                 .and_then(|served| self.bot_of_served(Some(&served), cx)),
+                            // Held attribution also counts this machine's
+                            // exact-attach sessions (a bot row reopened
+                            // through the relay path holds its session as
+                            // a remote one here, never as served): another
+                            // machine's stays excluded (CR 5040272315).
                             held_bots: self.bots_of_served(
                                 &leaves
                                     .iter()
                                     .filter_map(|pane| {
                                         self.panes.get(pane).and_then(|pane| {
                                             pane.session.as_ref().and_then(|session| {
-                                                session.read(cx).served().map(str::to_owned)
+                                                let view = session.read(cx);
+                                                view.served().map(str::to_owned).or_else(|| {
+                                                    view.remote_session()
+                                                        .filter(|at| {
+                                                            at.machine
+                                                                == gentle_core::remote_machines::THIS_MACHINE
+                                                        })
+                                                        .map(|at| at.session.clone())
+                                                })
                                             })
                                         })
                                     })

@@ -275,14 +275,19 @@ impl Workspace {
         {
             return None;
         }
-        // Another machine's session is that machine's to keep.
-        if pane
-            .session
-            .as_ref()
-            .is_some_and(|s| s.read(cx).is_remote())
-        {
-            return None;
-        }
+        // Another machine's session is that machine's to keep; this
+        // machine's exact-attach (remote) session persists as its served
+        // id, so its tab survives restart like a plain local tab
+        // (CR 5040272305). Bots-row local assignment tabs share that
+        // shape. The close/undo slot follows saved_pane, so such a pane
+        // now reopens through the same served path as a restored tab.
+        let saved_served = match &pane.session {
+            Some(session) => {
+                let view = session.read(cx);
+                persisted_served(view.served(), view.remote_session())?
+            }
+            None => None,
+        };
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
@@ -297,10 +302,7 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).named_title()),
-            served: pane
-                .session
-                .as_ref()
-                .and_then(|session| session.read(cx).served().map(str::to_string)),
+            served: saved_served,
         })
     }
 
@@ -436,6 +438,24 @@ impl Workspace {
     // ── Actions ─────────────────────────────────────────────────────────────
 }
 
+/// What a session pane persists as: `None` when the pane must not be
+/// saved at all (another machine's session is that machine's to keep),
+/// else the `served` id to save — its own, or, for this machine's
+/// exact-attach session (held as a remote one here), that session's:
+/// on restore it round-trips through the served path (`follow_served`)
+/// like any local tab, no new restore branch (CR 5040272305).
+fn persisted_served(
+    served: Option<&str>,
+    remote: Option<&crate::features::remote::SessionRef>,
+) -> Option<Option<String>> {
+    match (served, remote) {
+        (_, Some(at)) if at.machine != gentle_core::remote_machines::THIS_MACHINE => None,
+        (Some(id), _) => Some(Some(id.to_string())),
+        (None, Some(at)) => Some(Some(at.session.clone())),
+        (None, None) => Some(None),
+    }
+}
+
 /// One tab as saved. A tab that was never built is written back exactly as
 /// it was restored; a built one is described from its live panes (`pane`),
 /// dropping those that can't be described.
@@ -471,7 +491,10 @@ fn saved_tab(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{PaneKind, PaneTree, SavedPane, SavedTab, Tab, TabState, saved_tab};
+    use super::{
+        PaneKind, PaneTree, SavedPane, SavedTab, Tab, TabState, persisted_served, saved_tab,
+    };
+    use crate::features::remote::SessionRef;
     use crate::shared::pane::SplitAxis;
 
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
@@ -557,5 +580,39 @@ mod tests {
         assert!(saved.pinned);
         assert_eq!(saved.layout.leaves().len(), 2);
         assert_eq!(saved.focused, 1);
+    }
+
+    fn at(machine: &str, session: &str) -> SessionRef {
+        SessionRef {
+            machine: machine.into(),
+            machine_name: machine.into(),
+            session: session.into(),
+            title: session.into(),
+        }
+    }
+
+    /// What a pane persists as (CR 5040272305): another machine's remote
+    /// session is never saved; this machine's exact-attach (remote)
+    /// session saves as its served id, so its tab survives restart like
+    /// a plain local tab; a plain session saves as its own served id; a
+    /// session with neither saves with no served id.
+    #[test]
+    fn persisted_served_maps_remote_sessions_by_machine() {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        assert_eq!(
+            persisted_served(None, Some(&at(here, "bot-started"))),
+            Some(Some("bot-started".to_string())),
+            "this machine's exact-attach session persists as served"
+        );
+        assert_eq!(
+            persisted_served(None, Some(&at("other-machine", "remote-1"))),
+            None,
+            "another machine's session is that machine's to keep"
+        );
+        assert_eq!(
+            persisted_served(Some("plain"), None),
+            Some(Some("plain".to_string()))
+        );
+        assert_eq!(persisted_served(None, None), Some(None));
     }
 }
