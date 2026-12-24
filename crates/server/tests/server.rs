@@ -2739,6 +2739,184 @@ fn paged_history_isolates_giant_utf8_and_limits_page_bytes() {
     assert_eq!(chunk(0)["success"], false);
 }
 
+/// A conversation file in `project` with `count` messages said before its
+/// last compaction (and another compaction halfway through them), which kept
+/// the newest of them, and what the agent holds of it.
+fn compacted_conversation(project: &Path, count: usize, body: impl Fn(usize) -> Value) {
+    let mut lines = vec![json!({"type":"session","version":3,"id":"s1"})];
+    let mut parent = Value::Null;
+    let mut add = |mut entry: Value, id: String| {
+        entry["parentId"] = parent.take();
+        entry["id"] = json!(id);
+        parent = json!(id);
+        lines.push(entry);
+    };
+    for n in 0..count {
+        if n == count / 2 {
+            let entry = json!({"type":"compaction","summary":"half","firstKeptEntryId":format!("m{}", n - 1),
+                "timestamp":"2026-01-01T00:00:01.000Z"});
+            add(entry, "half".into());
+        }
+        let message = json!({"role":"user","content":body(n),"timestamp":n});
+        add(json!({"type":"message","message":message}), format!("m{n}"));
+    }
+    let kept = json!({"role":"user","content":body(count - 1),"timestamp":count - 1});
+    let entry = json!({"type":"compaction","summary":"most","firstKeptEntryId":format!("m{}", count - 1),
+        "timestamp":"2026-01-01T00:00:02.000Z"});
+    add(entry, "last".into());
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(project.join("conversation.jsonl"), text).unwrap();
+    let held = json!([{"role":"compactionSummary","summary":"most","timestamp":1_767_225_602_000_i64}, kept]);
+    std::fs::write(project.join("pages"), held.to_string()).unwrap();
+}
+
+fn earlier_page(client: &Connection, session: &str, before: &Value) -> Value {
+    let page = history_request(
+        client,
+        session,
+        json!({"type":"get_earlier_history","before":before}),
+    );
+    assert_eq!(page["success"], true, "{page}");
+    assert!(page["data"].to_string().len() <= 1024 * 1024 + 256);
+    page["data"].clone()
+}
+
+#[test]
+fn an_attached_phone_reads_a_twice_compacted_conversation_back_to_its_start() {
+    let (scratch, client, session, _) = oversized_fixture("earlier");
+    let project = scratch.project().join("project");
+    compacted_conversation(&project, 121, |n| json!(n.to_string()));
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["historyBefore"], "m120");
+
+    // Compacted again meanwhile: what was shown keeps its place.
+    let file = project.join("conversation.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    for entry in [
+        json!({"type":"message","id":"m121","parentId":"last","message":{"role":"user","content":"121","timestamp":121}}),
+        json!({"type":"compaction","id":"again","parentId":"m121","summary":"all","firstKeptEntryId":"m121",
+            "timestamp":"2026-01-01T00:00:03.000Z"}),
+    ] {
+        text.push_str(&format!("{entry}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+
+    let mut before = snapshot["historyBefore"].clone();
+    let mut read = Vec::new();
+    let mut sizes = Vec::new();
+    while before.is_string() {
+        let page = earlier_page(&client, &session, &before);
+        let messages = page["messages"].as_array().unwrap().clone();
+        sizes.push(messages.len());
+        read.splice(0..0, messages);
+        before = page["historyBefore"].clone();
+    }
+    assert_eq!(before, Value::Null);
+    assert_eq!(sizes, [50, 50, 20]);
+    let read: Vec<_> = read
+        .iter()
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    let all: Vec<_> = (0..120).map(|n| n.to_string()).collect();
+    assert_eq!(read, all);
+
+    // Only an entry of this conversation is a place to read from.
+    for before in [
+        json!("nope"),
+        json!("m".repeat(100_000)),
+        json!(3),
+        Value::Null,
+    ] {
+        let refused = history_request(
+            &client,
+            &session,
+            json!({"type":"get_earlier_history","before":before}),
+        );
+        assert_eq!(refused["success"], false);
+        assert!(refused["error"].is_string());
+    }
+
+    // The desktop pages what the agent holds, as before.
+    let desktop = history_attach(&scratch.client(), &session);
+    assert!(desktop.get("historyBefore").is_none());
+}
+
+#[test]
+fn a_snapshot_says_nothing_of_earlier_messages_when_there_are_none() {
+    let (scratch, client, session, _) = oversized_fixture("no-earlier");
+    let project = scratch.project().join("project");
+    let snapshot = attach_for_sweep(&client, &session);
+    assert!(snapshot.get("historyBefore").is_none(), "never compacted");
+    compacted_conversation(&project, 2, |n| json!(n.to_string()));
+    std::fs::write(project.join("conversation.jsonl"), "").unwrap();
+    let snapshot = attach_for_sweep(&scratch.client(), &session);
+    assert!(snapshot.get("historyBefore").is_none(), "not in its file");
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn earlier_messages_over_a_page_are_cut_and_their_images_fetched() {
+    let (scratch, client, session, _) = oversized_fixture("earlier-big");
+    let project = scratch.project().join("project");
+    let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat(2_000_000)});
+    compacted_conversation(&project, 5, |n| match n {
+        1 => json!([{"type":"text","text":"ñ".repeat(1_500_000)}]),
+        2 => json!([{"type":"text","text":"look"}, image]),
+        n => json!(n.to_string()),
+    });
+    let snapshot = attach_for_sweep(&client, &session);
+    let newest = earlier_page(&client, &session, &snapshot["historyBefore"]);
+    let messages = newest["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "the next one doesn't fit");
+    let fetched = history_request(
+        &client,
+        &session,
+        json!({"type":"get_image","ref":messages[0]["content"][1]["ref"]}),
+    );
+    assert_eq!(fetched["data"]["data"], image["data"]);
+    let big = earlier_page(&client, &session, &newest["historyBefore"]);
+    assert_eq!(big["messages"].as_array().unwrap().len(), 1);
+    let text = big["messages"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("ñññ") && text.ends_with('…') && text.len() > 100_000);
+    let first = earlier_page(&client, &session, &big["historyBefore"]);
+    assert_eq!(first["messages"][0]["content"], "0");
+    assert_eq!(first["historyBefore"], Value::Null);
+}
+
+#[test]
+fn messages_a_snapshot_left_out_for_the_line_limit_are_read_back() {
+    let (scratch, client, session, _) = oversized_fixture("earlier-cut");
+    let project = scratch.project().join("project");
+    compacted_conversation(&project, 4, |n| json!(n.to_string()));
+    let big = "x".repeat(12 * 1024 * 1024);
+    let held: Vec<_> = (0..4)
+        .map(|n| json!({"role":"user","content":big,"timestamp":n}))
+        .collect();
+    std::fs::write(project.join("pages"), json!(held).to_string()).unwrap();
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["omittedMessages"], 2);
+    assert_eq!(snapshot["historyBefore"], "m2");
+    let page = earlier_page(&client, &session, &snapshot["historyBefore"]);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_snapshots_cursor_is_read_from_the_file_that_snapshot_named() {
+    let scratch = Scratch::new("earlier-file");
+    let client = scratch.client();
+    let project = scratch.project().join("project");
+    // Its agent names no file when it starts, as before a `/resume`.
+    std::fs::write(project.join("no-file"), "").unwrap();
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    std::fs::remove_file(project.join("no-file")).unwrap();
+    compacted_conversation(&project, 3, |n| json!(n.to_string()));
+    let other = scratch.client();
+    let snapshot = attach_for_sweep(&other, &session);
+    let page = earlier_page(&other, &session, &snapshot["historyBefore"]);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+}
+
 fn oversized_payload(scratch: &Scratch) {
     std::fs::write(
         scratch.project().join("project/oversized"),
@@ -7213,6 +7391,22 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     assert_eq!(snapshot["messages"][0]["content"], "hello");
     assert_eq!(snapshot["questions"], json!([]));
     assert_eq!(snapshot["state"]["isStreaming"], false);
+
+    assert!(snapshot.get("historyBefore").is_none());
+
+    // Once compacted, the snapshot says where what came before is read from.
+    compacted_conversation(Path::new(project), 3, |n| json!(n.to_string()));
+    let compacted = Events::open(
+        port,
+        &format!("/api/session?machine=this&session={session}"),
+    )
+    .next_of("snapshot");
+    let body = json!({"machine": "this", "session": session,
+        "command": {"type": "get_earlier_history", "before": compacted["historyBefore"]}});
+    let (_, page) = http(port, "POST", "/api/command", None, Some(&body));
+    assert_eq!(page["data"]["messages"][0]["content"], "0", "{page}");
+    assert_eq!(page["data"]["historyBefore"], Value::Null);
+    std::fs::remove_file(Path::new(project).join("pages")).unwrap();
 
     let command = |command: Value| {
         let body = json!({"machine": "this", "session": session, "command": command});

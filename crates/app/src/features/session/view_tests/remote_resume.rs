@@ -688,6 +688,20 @@ fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext)
             let id=last.max(1).to_string();
             assert!(rows.iter().any(|r|matches!(r,Item::Tool{call_id,output,..} if call_id==&id && output==&id.repeat(600*1024))));
         });
+        // A turn at work past the window being read: the finished steps on
+        // screen are not what it is working on.
+        if step == 3 {
+            for (kind, running) in [("agent_start", true), ("agent_settled", false)] {
+                view.update_in(cx, |v, w, cx| {
+                    v.handle_batch(vec![Incoming::Event(json!({"type": kind}))], w, cx);
+                });
+                cx.run_until_parked();
+                view.read_with(cx, |v, _| {
+                    assert_eq!(v.transcript.running, running);
+                    assert!(v.live.relay.is_none(), "{kind}");
+                });
+            }
+        }
     }
 }
 
