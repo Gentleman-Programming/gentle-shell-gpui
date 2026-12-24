@@ -330,6 +330,8 @@ pub struct AgentsPanel {
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
     /// The thread's auto-follow scroll (drawn from `&self`).
     pub(crate) follow: Follow,
+    /// The detail pane's scroll.
+    pub(crate) detail_scroll: ScrollHandle,
 }
 
 /// The rendered Markdown of the thread the Activity tab shows: one state
@@ -1406,6 +1408,7 @@ impl SessionView {
 
         let right = v_flex()
             .id("agents-detail")
+            .debug_selector(|| "agents-detail".into())
             .w(relative(0.36))
             .min_w(rems(240. / 16.))
             .max_w(rems(420. / 16.))
@@ -1415,7 +1418,12 @@ impl SessionView {
             .gap_3()
             .border_l_1()
             .border_color(ui::border())
-            .scroll_y()
+            // The pane scrolls itself: `scroll_y` would wrap it in an area
+            // whose content shrinks to its own width, leaving the cards in a
+            // strip of the pane (issue #1485).
+            .overflow_y_scroll()
+            .track_scroll(&self.agents_panel.detail_scroll)
+            .vertical_scrollbar(&self.agents_panel.detail_scroll)
             .children(selected.map(|helper| self.render_agent_detail(&helper, now, cx)));
 
         let stop_text = language::text(cx, "session.agents.stop");
@@ -1527,7 +1535,10 @@ impl SessionView {
                     panel
                         .child(header)
                         .child(
+                            // The row takes the panel's width: the pane sizes
+                            // itself as a share of it (issue #1485).
                             h_flex()
+                                .w_full()
                                 .flex_1()
                                 .min_h_0()
                                 .child(left)
@@ -1837,6 +1848,7 @@ impl SessionView {
                 let color = status_color(&agent.status);
                 v_flex()
                     .debug_selector(|| "agent-detail-card".into())
+                    .w_full()
                     .gap_4()
                     .child(
                         v_flex().gap_1().child(
@@ -1918,6 +1930,7 @@ impl SessionView {
                 let s = &task.summary;
                 let color = status_color(&s.status);
                 v_flex()
+                    .w_full()
                     .gap_4()
                     .child(
                         v_flex()
