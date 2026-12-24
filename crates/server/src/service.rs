@@ -392,7 +392,9 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 /// would keep the endpoint.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
-    if local::connect(paths).is_ok() {
+    // On Windows the entry is written first and the server stopped after, so a
+    // denied registry write leaves the running server alone.
+    if !cfg!(windows) && local::connect(paths).is_ok() {
         stop(paths)?;
     }
     paths.create()?;
@@ -677,9 +679,20 @@ fn plist_text(args: &[String], log: &Path) -> String {
 fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     let line = run_line(exe, &options.args());
     let query = ["query", RUN_KEY, "/v", RUN_VALUE];
-    let out = Command::new("reg").args(query).output().map(|o| o.stdout);
-    let text = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
-    let previous = text.split_once("REG_SZ").map(|(_, d)| d.trim().to_string());
+    let out = Command::new("reg")
+        .args(query)
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run reg to read the current sign-in entry")?;
+    // `reg query` exits 1 when the value does not exist.
+    let previous = match out.status.code() {
+        Some(0) => Some(parse_run_entry(&out.stdout, RUN_VALUE)?),
+        Some(1) => None,
+        _ => bail!(
+            "could not read the current sign-in entry: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    };
     replace_then_register(
         || stop(paths),
         || start(paths, options),
@@ -692,12 +705,43 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
             )
         },
         || match &previous {
-            Some(data) => run("reg", &["add", RUN_KEY, "/v", RUN_VALUE, "/d", data, "/f"]),
+            Some((kind, data)) => run(
+                "reg",
+                &[
+                    "add", RUN_KEY, "/v", RUN_VALUE, "/t", kind, "/d", data, "/f",
+                ],
+            ),
             None => run("reg", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]),
         },
     )?;
     println!("installed; the server runs now and when you sign in to Windows");
     Ok(())
+}
+
+/// The previous `Run` value as `reg query` printed it: its type and data.
+fn parse_run_entry(out: &[u8], name: &str) -> Result<(String, String)> {
+    let start = out
+        .windows(name.len())
+        .position(|w| w == name.as_bytes())
+        .ok_or_else(|| anyhow!("unexpected reg query output"))?;
+    let line = &out[start + name.len()..];
+    let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = line
+        .strip_prefix(b"    ")
+        .ok_or_else(|| anyhow!("unexpected reg query output"))?;
+    let kind_end = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
+    let (kind, data) = line.split_at(kind_end);
+    let kind = String::from_utf8_lossy(kind).into_owned();
+    if kind != "REG_SZ" && kind != "REG_EXPAND_SZ" {
+        bail!("the existing sign-in entry is a {kind}, which install cannot keep");
+    }
+    // reg prints OEM-encoded text; only ASCII is certain to round-trip.
+    let data = data.strip_prefix(b"    ").unwrap_or(data);
+    if !data.is_ascii() {
+        bail!("the existing sign-in entry has non-ASCII text, which install cannot keep");
+    }
+    Ok((kind, String::from_utf8_lossy(data).into_owned()))
 }
 
 /// The entry goes first, so a denied write leaves the running server alone;
@@ -844,6 +888,36 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("did not stop"));
         assert!(!started.get(), "stop failed");
+        assert!(registered.replace(false), "restored");
+    }
+
+    fn entry(out: &str) -> Result<(String, String)> {
+        parse_run_entry(out.as_bytes(), "Gentle Shell Server")
+    }
+
+    #[test]
+    fn the_previous_run_value_keeps_its_type_and_exact_data() {
+        let head = "\r\nHKEY_CURRENT_USER\\Software\\Run\r\n    Gentle Shell Server    ";
+        let got = entry(&format!("{head}REG_SZ    C:\\a b\\x.exe  start \r\n\r\n")).unwrap();
+        assert_eq!(got, ("REG_SZ".into(), "C:\\a b\\x.exe  start ".into()));
+        let got = entry(&format!("{head}REG_EXPAND_SZ    %APPDATA%\\x.exe\r\n\r\n")).unwrap();
+        assert_eq!(got, ("REG_EXPAND_SZ".into(), "%APPDATA%\\x.exe".into()));
+        let got = entry(&format!("{head}REG_SZ    \r\n\r\n")).unwrap();
+        assert_eq!(got, ("REG_SZ".into(), String::new()));
+    }
+
+    #[test]
+    fn a_run_value_that_cannot_be_kept_as_it_is_is_an_error() {
+        let head = "\r\n    Gentle Shell Server    ";
+        assert!(entry(&format!("{head}REG_BINARY    0102\r\n")).is_err());
+        assert!(
+            parse_run_entry(
+                b"    Gentle Shell Server    REG_SZ    C:\\\xa3\r\n",
+                "Gentle Shell Server"
+            )
+            .is_err()
+        );
+        assert!(entry("nothing useful").is_err());
     }
 
     fn options() -> Options {
