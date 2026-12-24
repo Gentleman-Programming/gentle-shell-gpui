@@ -1325,18 +1325,12 @@ fn a_rename_never_creates_or_corrupts_a_file() {
     assert_eq!(read_summary(&open).unwrap().name.as_deref(), Some("Named"));
 }
 
-/// A process that has exited, for a pid nothing runs.
-fn exited_pid() -> u32 {
-    let mut child = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", "exit"])
-            .spawn()
-    } else {
-        std::process::Command::new("true").spawn()
-    }
-    .unwrap();
-    child.wait().unwrap();
-    child.id()
+/// A pid nothing runs, on any system: above the highest Linux and macOS give,
+/// and not a multiple of four, as every Windows one is. The pid of a process
+/// that just exited may still be listed, or be another's already, while the
+/// other tests start theirs.
+fn unused_pid() -> u32 {
+    i32::MAX as u32
 }
 
 /// A session is deleted only once no tab of the window shows it and no
@@ -1387,7 +1381,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
     );
 
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
-    std::fs::write(feeds.join("abc.json"), snapshot("abc", exited_pid())).unwrap();
+    std::fs::write(feeds.join("abc.json"), snapshot("abc", unused_pid())).unwrap();
     assert_eq!(
         delete_blocker(&session, &[], &guarded(local(&agent)), &HERE),
         None
@@ -1437,7 +1431,7 @@ fn crashed_here(id: &str) -> (TempDir, SessionSummary) {
         feeds.join(format!("{id}.json")),
         format!(
             r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"{id}","pid":{},"mode":"interactive"}}}}"#,
-            exited_pid()
+            unused_pid()
         ),
     )
     .unwrap();
@@ -1670,7 +1664,7 @@ fn a_distro_sessions_delete_waits_for_the_gentle_shell_in_its_own_home() {
         feeds.join("abc.json"),
         format!(
             r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"abc","pid":{},"mode":"interactive"}}}}"#,
-            exited_pid()
+            unused_pid()
         ),
     )
     .unwrap();
@@ -1836,7 +1830,7 @@ fn a_file_rows_delete_waits_for_the_gentle_shell_in_the_home_it_was_listed_from(
         feeds.join("abc.json"),
         format!(
             r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"abc","pid":{},"mode":"interactive"}}}}"#,
-            exited_pid()
+            unused_pid()
         ),
     )
     .unwrap();
@@ -1947,7 +1941,7 @@ fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
 
     // A pid not running here: gone, provably, only while this computer is
     // saved; with a WSL distro saved it can't be proven.
-    std::fs::write(feeds.join("abc.json"), snapshot_of("abc", exited_pid())).unwrap();
+    std::fs::write(feeds.join("abc.json"), snapshot_of("abc", unused_pid())).unwrap();
     assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
     assert_eq!(
         delete_blocker(&session, &[], &home, &wsl),
