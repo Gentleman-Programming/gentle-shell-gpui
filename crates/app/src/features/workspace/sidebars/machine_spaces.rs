@@ -203,6 +203,124 @@ impl MachineSpaces {
         (self.list.len(), self.pins.len(), self.folded.len()) != before
     }
 
+    /// Rewrite workspaces and pins saved under a spelling of a machine's
+    /// fingerprint the machine list no longer carries — the list deduped
+    /// two spellings of one machine to the first (#1332) — to the kept
+    /// spelling in `known`, matched by identity, so they list again;
+    /// entries naming no known machine stay as saved. Where the rewrite
+    /// collides with an entry already under the kept spelling (same
+    /// machine and root, or same machine and item), that entry wins —
+    /// it is the row the surviving machine showed, name and badge —
+    /// and the migrated duplicate goes; between two migrated spellings
+    /// of one machine the first saved wins, as in the list's own dedup.
+    /// Names a migration brings onto one machine stay unique there
+    /// (as `add`/`rename` keep them): what was already under the kept
+    /// spelling, and earlier migrated names, are reserved first.
+    pub fn migrate_machines(&mut self, known: &[String]) -> bool {
+        fn kept<'a>(machine: &str, known: &'a [String]) -> Option<&'a str> {
+            known
+                .iter()
+                .map(String::as_str)
+                .find(|candidate| *candidate == machine)
+                .or_else(|| {
+                    known.iter().map(String::as_str).find(|candidate| {
+                        gentle_core::remote_machines::same_fingerprint(machine, candidate)
+                    })
+                })
+        }
+        let mut changed = false;
+        let mut rewritten: Vec<bool> = Vec::with_capacity(self.list.len());
+        for space in &mut self.list {
+            match kept(&space.machine, known) {
+                Some(target) if target != space.machine => {
+                    space.machine = target.to_string();
+                    changed = true;
+                    rewritten.push(true);
+                }
+                _ => rewritten.push(false),
+            }
+        }
+        let mut kept_spaces: Vec<SavedMachineWorkspace> = Vec::new();
+        let mut kept_rewritten: Vec<bool> = Vec::new();
+        for (space, was_rewritten) in self.list.drain(..).zip(rewritten) {
+            let collision = kept_spaces
+                .iter()
+                .position(|seen| seen.machine == space.machine && seen.root == space.root);
+            match collision {
+                Some(index) if was_rewritten || kept_rewritten[index] => {
+                    changed = true;
+                    if !was_rewritten {
+                        kept_spaces[index] = space;
+                        kept_rewritten[index] = false;
+                    }
+                }
+                _ => {
+                    kept_spaces.push(space);
+                    kept_rewritten.push(was_rewritten);
+                }
+            }
+        }
+        self.list = kept_spaces;
+        for index in 0..self.list.len() {
+            if !kept_rewritten[index] {
+                continue;
+            }
+            let machine = self.list[index].machine.clone();
+            let taken: Vec<String> = self
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(other, space)| {
+                    *other != index
+                        && space.machine == machine
+                        && (!kept_rewritten[*other] || *other < index)
+                })
+                .map(|(_, space)| space.name.clone())
+                .collect();
+            let name = self.list[index].name.clone();
+            if taken
+                .iter()
+                .any(|taken| taken.eq_ignore_ascii_case(name.trim()))
+            {
+                self.list[index].name = unique_name(taken.iter().map(String::as_str), &name);
+                changed = true;
+            }
+        }
+        let mut rewritten: Vec<bool> = Vec::with_capacity(self.pins.len());
+        for pin in &mut self.pins {
+            match kept(&pin.machine, known) {
+                Some(target) if target != pin.machine => {
+                    pin.machine = target.to_string();
+                    changed = true;
+                    rewritten.push(true);
+                }
+                _ => rewritten.push(false),
+            }
+        }
+        let mut kept_pins: Vec<SavedMachinePin> = Vec::new();
+        let mut kept_rewritten: Vec<bool> = Vec::new();
+        for (pin, was_rewritten) in self.pins.drain(..).zip(rewritten) {
+            let collision = kept_pins
+                .iter()
+                .position(|seen| seen.machine == pin.machine && seen.item == pin.item);
+            match collision {
+                Some(index) if was_rewritten || kept_rewritten[index] => {
+                    changed = true;
+                    if !was_rewritten {
+                        kept_pins[index] = pin;
+                        kept_rewritten[index] = false;
+                    }
+                }
+                _ => {
+                    kept_pins.push(pin);
+                    kept_rewritten.push(was_rewritten);
+                }
+            }
+        }
+        self.pins = kept_pins;
+        changed
+    }
+
     /// Pin `machine`'s `item` where it was dropped: `onto`, a row's machine
     /// and the root of its workspace there (none: the machine's own row).
     /// A row of another machine, or a root that isn't one of `machine`'s
@@ -528,7 +646,17 @@ impl Workspace {
         let Some(state) = remote::get(cx) else {
             return;
         };
-        let mut changed = self
+        // Saved under a spelling the list deduped away (#1332): rewrite
+        // to the kept spelling first, so the machine's workspaces list
+        // again and the forgotten check below sees them under their
+        // machine's key.
+        let known: Vec<String> = state
+            .machines()
+            .iter()
+            .map(|machine| machine.saved.fingerprint.clone())
+            .collect();
+        let mut changed = self.machine_spaces.migrate_machines(&known);
+        changed |= self
             .machine_spaces
             .forget_machines(|machine| state.forgot_machine(machine));
         let open: Vec<(&str, &str)> = self
@@ -1565,6 +1693,92 @@ mod list_tests {
         assert!(spaces.forget_machines(|machine| machine == "wsl"));
         assert!(!spaces.forget_machines(|machine| machine == "wsl"));
         assert_eq!(roots(&spaces), [("box", "/srv/app")]);
+    }
+
+    /// A workspace saved under a spelling of its machine's fingerprint
+    /// the machine list no longer carries (the list deduped the two,
+    /// keeping the first) lists under the kept spelling, its pins with
+    /// it: saved under `tailscale://devbox.:47471`, found under
+    /// `tailscale://devbox:47471` (#1332).
+    #[test]
+    fn a_workspace_saved_under_a_dropped_spelling_lists_under_the_kept_one() {
+        let kept = "tailscale://devbox:47471";
+        let dropped = "tailscale://devbox.:47471";
+        let mut spaces = MachineSpaces::default();
+        spaces.add(dropped, "/srv/app");
+        spaces.add(kept, "/srv/web");
+        assert!(spaces.pin(dropped, session("s1"), (dropped, Some("/srv/app"))));
+        // Loading against the machine list (which carries only the kept
+        // spelling) migrates both to it, once.
+        assert!(spaces.migrate_machines(&[kept.to_string()]));
+        assert!(!spaces.migrate_machines(&[kept.to_string()]));
+        assert!(
+            spaces.find(kept, "/srv/app").is_some(),
+            "the workspace saved under the dropped spelling is unreachable"
+        );
+        assert_eq!(roots(&spaces), [(kept, "/srv/app"), (kept, "/srv/web")]);
+        assert_eq!(pins(&spaces), [(kept, &session("s1"), Some("/srv/app"))]);
+        let list = spaces.list.clone();
+        assert_eq!(
+            spaces.pin_of(kept, &session("s1"), &list),
+            Some(Pin::Workspace(0))
+        );
+    }
+
+    /// Where migrating collides with an entry already under the kept
+    /// spelling, that entry wins (name included) and the migrated
+    /// duplicate goes, workspace and pin alike (#1332).
+    #[test]
+    fn migrating_onto_an_existing_entry_keeps_the_kept_spellings() {
+        let kept = "tailscale://devbox:47471";
+        let dropped = "tailscale://devbox.:47471";
+        let mut spaces = MachineSpaces::default();
+        spaces.add(dropped, "/srv/app");
+        spaces.add(kept, "/srv/app");
+        spaces.add(dropped, "/srv/web");
+        assert!(spaces.rename(kept, "/srv/app", "kept name"));
+        assert!(spaces.pin(dropped, session("s1"), (dropped, Some("/srv/web"))));
+        assert!(spaces.pin(kept, session("s1"), (kept, Some("/srv/app"))));
+        assert!(spaces.migrate_machines(&[kept.to_string()]));
+        let listed: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.machine.as_str(), s.name.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(kept, "kept name", "/srv/app"), (kept, "web", "/srv/web")]
+        );
+        assert_eq!(pins(&spaces), [(kept, &session("s1"), Some("/srv/app"))]);
+        // An entry naming no known machine stays as saved.
+        spaces.add("wsl", "/srv/app");
+        assert!(!spaces.migrate_machines(&[kept.to_string()]));
+        assert_eq!(roots(&spaces)[2], ("wsl", "/srv/app"));
+    }
+
+    /// Two workspaces legitimately named alike on two spellings of one
+    /// machine (different roots, so both survive migration) must not
+    /// leave migration with two same-named workspaces on the kept
+    /// machine: the name already under the kept spelling stands, the
+    /// migrated one is made unique, once.
+    #[test]
+    fn migrating_keeps_workspace_names_unique_on_the_machine() {
+        let kept = "tailscale://box:47471";
+        let dropped = "tailscale://box";
+        let mut spaces = MachineSpaces::default();
+        spaces.add(kept, "/srv/app");
+        spaces.add(dropped, "/home/me/app");
+        assert!(spaces.migrate_machines(&[kept.to_string()]));
+        let listed: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.machine.as_str(), s.name.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(kept, "app", "/srv/app"), (kept, "app 2", "/home/me/app"),]
+        );
+        assert!(!spaces.migrate_machines(&[kept.to_string()]));
     }
 
     /// Move up / Move down step within the workspace's machine, skipping

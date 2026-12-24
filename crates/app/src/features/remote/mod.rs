@@ -66,7 +66,7 @@ pub use machines::{
     session_cwd, session_folder, start_here, terminal_folder, this_machine,
 };
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{adopt, moved_to, reconnect, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
@@ -475,15 +475,18 @@ impl Remote {
     /// app runs and isn't back in the list. One merely disconnected, not
     /// read yet, or gone from the host's list wasn't.
     pub fn forgot_machine(&self, fingerprint: &str) -> bool {
-        self.machines
-            .forgotten
-            .iter()
-            .any(|gone| gone == fingerprint)
-            && !self
-                .machines
-                .list
-                .iter()
-                .any(|machine| machine.saved.fingerprint == fingerprint)
+        // By identity, not spelling: a machine removed here under one
+        // spelling of its fingerprint is forgotten under the other too,
+        // and listed again under either ends it (#1332).
+        self.machines.forgotten.iter().any(|gone| {
+            gone == fingerprint || gentle_core::remote_machines::same_fingerprint(gone, fingerprint)
+        }) && !self.machines.list.iter().any(|machine| {
+            machine.saved.fingerprint == fingerprint
+                || gentle_core::remote_machines::same_fingerprint(
+                    &machine.saved.fingerprint,
+                    fingerprint,
+                )
+        })
     }
 
     /// Why the machine list could not be read or saved.

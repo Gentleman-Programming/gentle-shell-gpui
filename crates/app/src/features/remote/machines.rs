@@ -267,7 +267,11 @@ impl Machines {
                 // stands, so that machine leaving the host's list later
                 // forgets nothing. A machine removed isn't saved: its own
                 // stands until it is added again.
-                machines.keep_removals(|gone| !saved.iter().any(|s| s.fingerprint == gone));
+                machines.keep_removals(|gone| {
+                    !saved
+                        .iter()
+                        .any(|s| selects_fingerprint(&s.fingerprint, gone))
+                });
                 saved
             }
             Some(Err(error)) => {
@@ -277,6 +281,17 @@ impl Machines {
                 Vec::new()
             }
         };
+        // The saved host reference follows its machine's fingerprint
+        // (#1332): saved under an equivalent spelling, it is rewritten
+        // to the one the list carries, so the host stays findable.
+        if let Some(host) = machines.host.clone()
+            && let Some(saved) = saved
+                .iter()
+                .find(|saved| remote_machines::same_fingerprint(&host, &saved.fingerprint))
+            && saved.fingerprint != host
+        {
+            machines.set_host(Some(saved.fingerprint.clone()));
+        }
         let identity = if saved.is_empty() {
             None
         } else {
@@ -2433,6 +2448,31 @@ fn this_machine_at(cx: &App) -> Option<String> {
     Some(cx.try_global::<Remote>()?.tailnet()?.address.clone())
 }
 
+/// The fingerprint in `known` of the machine a stepped-down host says
+/// the host moved to (`moved`): that machine's own spelling in `known`,
+/// or none when it isn't one of them (or is this machine, reached at
+/// `this_machine`).
+pub(crate) fn moved_to(known: &[Saved], moved: &str, this_machine: Option<&str>) -> Option<String> {
+    remote_machines::moved_host(known, moved, this_machine)
+        .map(|machine| machine.fingerprint.clone())
+        .or_else(|| {
+            // The announcement may spell the machine equivalently to
+            // the live entry adoption kept (its follow task routes by
+            // that spelling): select it by identity and return its own
+            // fingerprint, so the selected host stays findable here.
+            known
+                .iter()
+                .find(|machine| {
+                    if machine.is_this_machine() {
+                        this_machine.is_some_and(|at| selects_fingerprint(at, moved))
+                    } else {
+                        selects_fingerprint(&machine.fingerprint, moved)
+                    }
+                })
+                .map(|machine| machine.fingerprint.clone())
+        })
+}
+
 /// The host's machine list `list` came from `from`: this computer's list
 /// becomes it; or, from a host that stepped down, the machine it names is
 /// the host now (none when it isn't one of this computer's).
@@ -2453,8 +2493,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
     let moved = list
         .moved
         .as_deref()
-        .and_then(|moved| remote_machines::moved_host(&known, moved, this_machine.as_deref()))
-        .map(|machine| machine.fingerprint.clone())
+        .and_then(|moved| moved_to(&known, moved, this_machine.as_deref()))
         .filter(|moved| moved != from);
     machines.set_host(moved);
     if let Some(connection) = machines.host_connection() {
@@ -2468,7 +2507,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
 /// copy read at start, the machines gone from it forgotten, the new ones
 /// connected, and sent to the host when it differs from `heard`. The host
 /// itself stays, whatever its list says.
-fn adopt(heard: Vec<Saved>, cx: &mut App) {
+pub(crate) fn adopt(heard: Vec<Saved>, cx: &mut App) {
     let machines = &mut cx.global_mut::<Remote>().machines;
     let host = machines.host.clone();
     let (local, mut base) = match machines.dir.as_deref() {
@@ -2486,24 +2525,27 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     };
     // The host is never one this computer added: kept here, never sent
     // to it for that.
-    if let Some(own) = local
+    if let Some(own) = local.iter().find(|saved| {
+        host.as_ref()
+            .is_some_and(|host| remote_machines::same_fingerprint(host, &saved.fingerprint))
+    }) && !base
         .iter()
-        .find(|saved| Some(&saved.fingerprint) == host.as_ref())
-        && !base
-            .iter()
-            .any(|saved| saved.fingerprint == own.fingerprint)
+        .any(|saved| remote_machines::same_machine(saved, own))
     {
         base.push(own.clone());
     }
     let shared = remote_machines::merge_shared(&base, &local, &heard);
     let mut list = shared.clone();
     let kept = machines.list.iter().find(|machine| {
-        !machine.saved.is_this_machine() && Some(&machine.saved.fingerprint) == host.as_ref()
+        !machine.saved.is_this_machine()
+            && host.as_ref().is_some_and(|host| {
+                remote_machines::same_fingerprint(host, &machine.saved.fingerprint)
+            })
     });
     if let Some(kept) = kept
         && !list
             .iter()
-            .any(|saved| saved.fingerprint == kept.saved.fingerprint)
+            .any(|saved| remote_machines::same_machine(saved, &kept.saved))
     {
         list.push(kept.saved.clone());
     }
@@ -2516,38 +2558,102 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
         share(&shared, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
-    let listed = |machine: &Machine| {
-        machine.saved.is_this_machine()
-            || list
-                .iter()
-                .any(|saved| saved.fingerprint == machine.saved.fingerprint)
-    };
-    for machine in &mut machines.list {
-        if !listed(machine) {
+    // Each live entry reconciles with at most one saved record, and
+    // each saved record with at most one live entry. Selected, not
+    // just same-machine: a live entry whose saved record is still
+    // listed under its very spelling stays (an empty fingerprint
+    // matches only itself, where `same_machine` refuses it), instead
+    // of ending and being recreated from the list. Distinct records
+    // that share an empty fingerprint are not one machine, though:
+    // a blank record's endpoint is its host and port, so blank
+    // records reconcile one-to-one by host and port — a rename still
+    // refreshes in place, a different-host record is followed as new
+    // instead of overwriting the live entry, and a second saved copy
+    // of the same endpoint (the host's and the local one) is the
+    // same machine, not a new one.
+    let mut matched: Vec<Option<usize>> = vec![None; machines.list.len()];
+    let mut taken = vec![false; list.len()];
+    // Non-empty fingerprints reconcile by identity (`selects`), which
+    // dedup already keeps unique per list.
+    for live in 0..machines.list.len() {
+        if machines.list[live].saved.fingerprint.is_empty() {
+            continue;
+        }
+        let fingerprint = &machines.list[live].saved.fingerprint;
+        if let Some((index, _)) = list.iter().enumerate().find(|(index, saved)| {
+            !taken[*index] && selects_fingerprint(&saved.fingerprint, fingerprint)
+        }) {
+            matched[live] = Some(index);
+            taken[index] = true;
+        }
+    }
+    // Blank fingerprints: claim the first untaken saved blank record
+    // at the same host and port (merged lists carry the host's copy
+    // first, so a host rename wins over the stale local one).
+    for live in 0..machines.list.len() {
+        if matched[live].is_some() || !machines.list[live].saved.fingerprint.is_empty() {
+            continue;
+        }
+        let (host, port) = (
+            machines.list[live].saved.host.clone(),
+            machines.list[live].saved.port,
+        );
+        if let Some((index, _)) = list.iter().enumerate().find(|(index, saved)| {
+            !taken[*index]
+                && saved.fingerprint.is_empty()
+                && saved.host == host
+                && saved.port == port
+        }) {
+            matched[live] = Some(index);
+            taken[index] = true;
+        }
+    }
+    // Unmatched live entries are gone from the merged list: end their
+    // followers and drop them. This machine itself always stays.
+    let mut pairs: Vec<(Machine, Option<usize>)> = machines.list.drain(..).zip(matched).collect();
+    for (machine, saved) in &mut pairs {
+        if saved.is_none() && !machine.saved.is_this_machine() {
             for follower in machine.followers() {
                 follower.end(GONE.into());
             }
         }
     }
-    machines.list.retain(listed);
+    pairs.retain(|(machine, saved)| saved.is_some() || machine.saved.is_this_machine());
     // Listed again (added back elsewhere): no longer one removed here.
-    machines.keep_removals(|gone| !list.iter().any(|saved| saved.fingerprint == gone));
-    for machine in &mut machines.list {
-        if let Some(saved) = list
+    machines.keep_removals(|gone| {
+        !list
             .iter()
-            .find(|saved| saved.fingerprint == machine.saved.fingerprint)
-        {
+            .any(|saved| selects_fingerprint(&saved.fingerprint, gone))
+    });
+    for (machine, saved) in &mut pairs {
+        // Found by identity: the saved spelling may be equivalent but
+        // not identical (#1332). The live fingerprint stays as the
+        // follow task captured it for event routing; the rest of the
+        // saved record (name, host, port) follows the merged list.
+        if let Some(saved) = saved.map(|index| &list[index]) {
+            let fingerprint = machine.saved.fingerprint.clone();
             machine.saved = saved.clone();
+            machine.saved.fingerprint = fingerprint;
         }
     }
+    machines.list = pairs.drain(..).map(|(machine, _)| machine).collect();
+    // Saved blank records at an endpoint a live entry already
+    // claimed are that machine's second copy, not new machines.
+    let claimed_endpoints: Vec<(String, u16)> = list
+        .iter()
+        .enumerate()
+        .filter(|(index, saved)| taken[*index] && saved.fingerprint.is_empty())
+        .map(|(_, saved)| (saved.host.clone(), saved.port))
+        .collect();
     let new: Vec<Saved> = list
         .into_iter()
-        .filter(|saved| {
-            !machines
-                .list
-                .iter()
-                .any(|machine| machine.saved.fingerprint == saved.fingerprint)
+        .enumerate()
+        .filter(|(index, saved)| {
+            !taken[*index]
+                && !(saved.fingerprint.is_empty()
+                    && claimed_endpoints.contains(&(saved.host.clone(), saved.port)))
         })
+        .map(|(_, saved)| saved)
         .collect();
     let identity = if new.is_empty() {
         None
@@ -3620,7 +3726,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
     let known = machines
         .list
         .iter()
-        .find(|known| known.saved.fingerprint == new.fingerprint)
+        .find(|known| remote_machines::same_machine(&known.saved, &new))
         .map(|known| known.saved.name.clone());
     if let Some(name) = known {
         machines.add_error = None;
@@ -3644,7 +3750,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
 
 /// Reaching `new` to add it ended: save the machine and keep it connected,
 /// or say why not.
-fn added(
+pub(super) fn added(
     new: Saved,
     identity: Identity,
     reached: anyhow::Result<(Connection, Value)>,
@@ -3669,7 +3775,7 @@ fn added(
         Ok(list) => {
             let saved = list
                 .iter()
-                .find(|saved| saved.fingerprint == new.fingerprint)
+                .find(|saved| remote_machines::same_machine(saved, &new))
                 .cloned()
                 .unwrap_or(new);
             (saved, list)
@@ -3684,16 +3790,31 @@ fn added(
     };
     machines.error = None;
     // Added again: no longer one removed here, whatever comes of it later.
-    machines.keep_removals(|gone| gone != saved.fingerprint);
+    machines.keep_removals(|gone| !selects_fingerprint(gone, &saved.fingerprint));
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
+    // The live entry this add replaces may spell its fingerprint
+    // equivalently, not identically (#1332): keep the live spelling in
+    // the replacement and in its follow task alike, whose routing and
+    // the tabs' session references are keyed by it, while the file
+    // keeps the spelling it saved.
+    let live = machines
+        .list
+        .iter()
+        .find(|known| remote_machines::same_machine(&known.saved, &saved))
+        .map(|known| known.saved.fingerprint.clone());
     share(&shared, cx);
-    let fingerprint = saved.fingerprint.clone();
+    let mut saved = saved;
+    if let Some(fingerprint) = live {
+        saved.fingerprint = fingerprint;
+    }
     let mut machine = Machine::follow(saved, Some(identity), Some(connection), cx);
     let list = &mut cx.global_mut::<Remote>().machines.list;
+    // The live entry this add replaces, found by identity: its saved
+    // fingerprint may be spelled differently (#1332).
     match list
         .iter_mut()
-        .find(|known| known.saved.fingerprint == fingerprint)
+        .find(|known| remote_machines::same_machine(&known.saved, &machine.saved))
     {
         Some(known) => {
             machine.followers = std::mem::take(&mut known.followers);
@@ -3702,6 +3823,15 @@ fn added(
         None => list.push(machine),
     }
     cx.refresh_windows();
+}
+
+/// Whether the machine stored as `stored` is the one `selected` names:
+/// the same machine under either spelling, or the very same string.
+/// Exact equality keeps a record with an empty fingerprint — never
+/// merged away when the list loads — removable and renamable, where
+/// `same_fingerprint` alone refuses it; it selects no other machine.
+fn selects_fingerprint(stored: &str, selected: &str) -> bool {
+    stored == selected || remote_machines::same_fingerprint(stored, selected)
 }
 
 /// Forget the machine whose key is `fingerprint`: its connection closes.
@@ -3713,8 +3843,14 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
     // The removal is saved before the list changes, so a machine gone from
     // the list is never one a restart forgets was removed here (and the
     // workspaces and pins kept for it come back when it is added again).
+    // Found by identity: the saved record may spell the fingerprint
+    // equivalently to the live entry's (#1332), so an equivalent spelling
+    // already forgotten is not forgotten twice.
     let mut forgotten = machines.forgotten.clone();
-    if !forgotten.iter().any(|gone| gone == fingerprint) {
+    if !forgotten
+        .iter()
+        .any(|gone| selects_fingerprint(gone, fingerprint))
+    {
         forgotten.push(fingerprint.to_owned());
     }
     if let Some(dir) = machines.dir.as_deref()
@@ -3724,10 +3860,16 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
         cx.refresh_windows();
         return;
     }
-    match machines.change(|list| list.retain(|saved| saved.fingerprint != fingerprint)) {
+    match machines
+        .change(|list| list.retain(|saved| !selects_fingerprint(&saved.fingerprint, fingerprint)))
+    {
         Ok(list) => {
             // The host removed: the list is this computer's alone again.
-            if machines.host.as_deref() == Some(fingerprint) {
+            if machines
+                .host
+                .as_deref()
+                .is_some_and(|host| selects_fingerprint(host, fingerprint))
+            {
                 machines.set_host(None);
             }
             share(&list, cx);
@@ -3735,7 +3877,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines.error = None;
             machines.added = None;
             for machine in &mut machines.list {
-                if machine.saved.fingerprint == fingerprint {
+                if selects_fingerprint(&machine.saved.fingerprint, fingerprint) {
                     for follower in machine.followers() {
                         follower.end(GONE.into());
                     }
@@ -3743,7 +3885,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             }
             machines
                 .list
-                .retain(|machine| machine.saved.fingerprint != fingerprint);
+                .retain(|machine| !selects_fingerprint(&machine.saved.fingerprint, fingerprint));
             machines.forgotten = forgotten;
         }
         Err(error) => {
@@ -3772,7 +3914,10 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
     let saved = machines.change(|list| {
-        if let Some(saved) = list.iter_mut().find(|s| s.fingerprint == fingerprint) {
+        if let Some(saved) = list
+            .iter_mut()
+            .find(|s| selects_fingerprint(&s.fingerprint, fingerprint))
+        {
             saved.name = name.clone();
         }
     });
@@ -3784,7 +3929,7 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
             if let Some(machine) = machines
                 .list
                 .iter_mut()
-                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .find(|machine| selects_fingerprint(&machine.saved.fingerprint, fingerprint))
             {
                 machine.saved.name = name;
             }
