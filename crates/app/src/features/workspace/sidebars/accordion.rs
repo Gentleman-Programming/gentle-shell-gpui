@@ -39,9 +39,10 @@ impl Workspace {
         for space in &mut spaces {
             space.tabs = self.accordion_tab_count_in(space.index, cx, &listing);
         }
+        let listed_current = self.shown_listed_in(&listing);
         let sections = self.sidebar_project_sections();
         for section in &sections {
-            let members = self.section_members(section, searching);
+            let members = self.section_members(section, searching, listed_current);
             let rows = members
                 .iter()
                 .filter_map(|&index| {
@@ -77,7 +78,7 @@ impl Workspace {
             let mut rows_container = v_flex().gap_px().when(grouped, |d| d.pl(rems(10. / 16.)));
             for (space, tabs, sessions) in rows {
                 matches += 1;
-                let open = searching || self.sidebar_space_listed(space.index);
+                let open = searching || self.sidebar_space_listed(space.index, listed_current);
                 rows_container =
                     rows_container.child(self.space_row(space, Some(open), "accordion-space", cx));
                 if !open {

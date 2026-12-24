@@ -163,36 +163,54 @@ impl Workspace {
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
         let listing = self.tab_listing(cx);
+        let listed_current = self.shown_listed_in(&listing);
         let sections = self.sidebar_project_sections();
         sections
             .iter()
-            .flat_map(|section| self.section_members(section, searching))
+            .flat_map(|section| self.section_members(section, searching, listed_current))
             .copied()
-            .filter(|space| searching || self.sidebar_space_listed(*space))
+            .filter(|space| searching || self.sidebar_space_listed(*space, listed_current))
             .flat_map(|space| self.accordion_tabs_in(space, cx, &listing))
             .collect()
     }
 
     /// The workspaces a sidebar section draws. A folded group still draws
     /// the shown workspace while its tabs are browsed, so the highlight can
-    /// start on the visible tab.
+    /// start on the visible tab — and likewise the workspace the shown tab
+    /// lists under (`listed_current`), which may differ from where it is
+    /// stored (#1090). Saved folds are not touched.
     pub(super) fn section_members<'a>(
         &self,
         section: &'a ProjectSection<'_>,
         searching: bool,
+        listed_current: Option<usize>,
     ) -> &'a [usize] {
-        let browsing_current =
-            self.tab_list.browsing() && section.visible_members(&[], true).contains(&self.current);
+        let browsing_exposed = self.tab_list.browsing()
+            && section
+                .visible_members(&[], true)
+                .iter()
+                .any(|&m| m == self.current || Some(m) == listed_current);
         section.visible_members(
             &self.collapsed_project_groups,
-            searching || browsing_current,
+            searching || browsing_exposed,
         )
     }
 
+    /// The workspace the shown tab lists under, over a listing already
+    /// computed for this render: where it is stored is `self.current`,
+    /// but its agent may run in another workspace's folder (#1090).
+    pub(super) fn shown_listed_in(&self, listing: &[Vec<usize>]) -> Option<usize> {
+        let space = self.spaces.get(self.current)?;
+        listing.get(self.current)?.get(space.active).copied()
+    }
+
     /// Whether a workspace's tabs are drawn: it is open, or it is the shown
-    /// one, folded, while its tabs are browsed.
-    pub(super) fn sidebar_space_listed(&self, index: usize) -> bool {
-        self.sidebar_space_open(index) || (self.tab_list.browsing() && index == self.current)
+    /// one, folded, while its tabs are browsed — or the workspace the
+    /// shown tab lists under (`listed_current`), folded, while browsing.
+    pub(super) fn sidebar_space_listed(&self, index: usize, listed_current: Option<usize>) -> bool {
+        self.sidebar_space_open(index)
+            || (self.tab_list.browsing()
+                && (index == self.current || Some(index) == listed_current))
     }
 
     fn highlight_tab(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
@@ -445,21 +463,38 @@ impl Workspace {
     /// the rows being read don't jump. At the start of the list nothing is
     /// kept: the tab coming to the front is meant to be seen.
     pub(in super::super) fn anchor_tab_rows(&self, space: usize, moved: usize, cx: &App) {
+        // The listing workspace whose rows move when `moved` changes
+        // place: a tab stored in folded A can list under open B, and B's
+        // combined rows are the ones that shift, so the anchor is taken
+        // from B's list, not A's. Horizontal anchoring stays keyed to
+        // the storage workspace above.
+        let (listing, listed, shown_listed) = if self.tab_layout == TabLayout::Vertical {
+            let listing = self.tab_listing(cx);
+            let listed = self.spaces[space]
+                .tabs
+                .iter()
+                .position(|tab| tab.id == moved)
+                .map_or(space, |i| listing[space][i]);
+            let shown_listed = self.shown_listed_in(&listing);
+            (listing, listed, shown_listed)
+        } else {
+            (Vec::new(), space, None)
+        };
         let (list, kind, group) = match self.tab_layout {
             TabLayout::Horizontal if space == self.current => {
                 (self.tab_list.strip.clone(), TabListKind::Strip, None)
             }
-            // A folded workspace draws no rows to keep.
-            TabLayout::Vertical if !self.sidebar_space_listed(space) => return,
+            // A folded listing workspace draws no rows to keep.
+            TabLayout::Vertical if !self.sidebar_space_listed(listed, shown_listed) => return,
             // The rail as drawn, also when the window compacted it.
             TabLayout::Vertical if self.tab_list.rail_shown.get() => {
                 (self.tab_list.rail.clone(), TabListKind::Rail, None)
             }
             // A long workspace scrolls on its own unless a search lists all.
             TabLayout::Vertical if self.spaces.len() > 1 && !self.searching(cx) => (
-                self.tab_list.group_scroll(space),
+                self.tab_list.group_scroll(listed),
                 TabListKind::Accordion,
-                Some(space),
+                Some(listed),
             ),
             TabLayout::Vertical => (self.tab_list.scroll.clone(), TabListKind::Accordion, None),
             _ => return,
@@ -472,11 +507,26 @@ impl Workspace {
         let start = |b: &Bounds<Pixels>| if horizontal { b.origin.x } else { b.origin.y };
         let view = list.bounds();
         let rows = self.tab_list.rows.borrow();
-        let first = self.spaces[space]
-            .tabs
+        // Anchor candidates are the rows of the list that will move: the
+        // storage workspace's own for the strip, the listing workspace's
+        // combined rows for the rail and the Accordion.
+        let candidates: Vec<usize> = if horizontal {
+            self.spaces[space].tabs.iter().map(|tab| tab.id).collect()
+        } else if kind == TabListKind::Rail {
+            self.visible_tabs_in(listed, cx, &listing)
+                .iter()
+                .map(|tab| tab.id)
+                .collect()
+        } else {
+            self.accordion_tabs_in(listed, cx, &listing)
+                .iter()
+                .map(|tab| tab.id)
+                .collect()
+        };
+        let first = candidates
             .iter()
-            .filter(|tab| tab.id != moved)
-            .filter_map(|tab| Some((tab.id, *rows.get(&tab.id)?)))
+            .filter(|&&id| id != moved)
+            .filter_map(|&id| Some((id, *rows.get(&id)?)))
             .filter(|(_, row)| row.intersects(&view))
             .min_by(|a, b| {
                 start(&a.1)
@@ -1072,12 +1122,12 @@ mod tests {
         press(cx, "ctrl-alt-w down down");
         assert_eq!(highlighted(&ws, cx), Some(12));
         ws.read_with(cx, |ws, _| {
-            assert!(ws.sidebar_space_listed(0));
-            assert!(!ws.sidebar_space_listed(1));
+            assert!(ws.sidebar_space_listed(0, None));
+            assert!(!ws.sidebar_space_listed(1, None));
         });
         press(cx, "escape");
         ws.read_with(cx, |ws, _| {
-            assert!(!ws.sidebar_space_listed(0));
+            assert!(!ws.sidebar_space_listed(0, None));
             assert!(ws.spaces.iter().all(|s| !s.sidebar_expanded));
         });
     }
@@ -1277,5 +1327,176 @@ mod tests {
         // Closed while it is open: nothing moves.
         cx.update(|window, cx| ws.update(cx, |ws, cx| ws.go_to_tab(999, window, cx)));
         assert_eq!(shown(&ws, cx), 11);
+    }
+
+    /// Distinct A/B roots and an inert agent backend, for tabs stored in
+    /// A whose sessions run in B (`#1090` attribution).
+    fn mismatch_roots(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (PathBuf, PathBuf) {
+        let dir = |name: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "gentle-keys-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            crate::features::workspaces::root_key(path)
+        };
+        let (a, b) = (dir("mismatch-a"), dir("mismatch-b"));
+        cx.update(|_, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+        });
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].root = a.clone();
+            ws.spaces[1].root = b.clone();
+        });
+        (a, b)
+    }
+
+    /// A built agent tab `id`, stored in A (spaces[0]) but running in B's
+    /// folder, so it lists under B.
+    fn store_mismatched(
+        ws: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        b_root: &Path,
+        id: usize,
+        opened: u64,
+    ) {
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let pane = ws.new_agent_pane(b_root.to_path_buf(), None, None, false, window, cx);
+                ws.spaces[0].tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Built {
+                        zoomed: false,
+                        tree: PaneTree::Leaf(pane),
+                        focused: pane,
+                    },
+                });
+                ws.restore_tab_stamps(id, gentle_core::workspaces::TabStamps { opened, active: 0 });
+            });
+        });
+    }
+
+    /// The shown tab is stored in A but lists under folded B: browsing
+    /// still starts on it, whether B itself or B's project group is
+    /// folded, and the saved folds stay as they were.
+    #[::gpui::test]
+    fn browsing_exposes_the_shown_tabs_listed_workspace(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let (_, b_root) = mismatch_roots(&ws, cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let pane = ws.new_agent_pane(b_root, None, None, false, window, cx);
+                ws.spaces[0].tabs[0].state = TabState::Built {
+                    zoomed: false,
+                    tree: PaneTree::Leaf(pane),
+                    focused: pane,
+                };
+            });
+        });
+        ws.update(cx, |ws, _| ws.spaces[1].sidebar_expanded = false);
+        // Browsing is set directly, not by keystroke: this harness redraws
+        // on keystrokes and the mounted agent pane takes focus there,
+        // which `sync_tab_list` reads as browsing ending. What is under
+        // test is which tabs `listed_tabs` exposes while browsing.
+        let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.update(cx, |ws, _| ws.tab_list.browsing = Some((None, None)));
+            ws.read_with(cx, |ws, cx| {
+                ws.listed_tabs(cx).iter().map(|t| t.id).collect::<Vec<_>>()
+            })
+        };
+        let listed_ids = listed(&ws, cx);
+        assert!(
+            listed_ids.contains(&11),
+            "the shown tab listed under folded B is browsed: {listed_ids:?}"
+        );
+        ws.update(cx, |ws, _| {
+            ws.spaces[1].sidebar_expanded = true;
+            ws.spaces[1].project_group = Some("G".into());
+            ws.collapsed_project_groups = vec!["G".into()];
+        });
+        let listed_ids = listed(&ws, cx);
+        assert!(
+            listed_ids.contains(&11),
+            "the shown tab listed under group-folded B is browsed: {listed_ids:?}"
+        );
+        ws.update(cx, |ws, _| ws.tab_list.browsing = None);
+        draw(cx);
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.spaces[1].sidebar_expanded, "saved fold unchanged");
+            assert_eq!(ws.collapsed_project_groups, vec!["G".to_string()]);
+        });
+    }
+
+    /// Activity in a tab stored in folded A but listed under open,
+    /// scrolled B moves it to the front of B's combined listing and
+    /// keeps B's rows being read in place.
+    #[::gpui::test]
+    fn activity_in_folded_storage_anchors_its_listed_workspace(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let (_, b_root) = mismatch_roots(&ws, cx);
+        store_mismatched(&ws, cx, &b_root, 13, 0);
+        ws.update(cx, |ws, _| {
+            ws.spaces[1].tabs.extend((30..80).map(saved));
+            ws.spaces[0].sidebar_expanded = false;
+        });
+        draw(cx);
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        list.set_offset(point(px(0.), px(-200.)));
+        draw(cx);
+        let (id, before) = first_in_view(&ws, 1, &list, cx);
+        ws.update(cx, |ws, cx| ws.touch_tab(13, cx));
+        draw(cx);
+        draw(cx);
+        assert_eq!(order(&ws, 1, cx)[0], 13);
+        let (still, after) = first_in_view(&ws, 1, &list, cx);
+        assert_eq!(still, id);
+        assert!((after - before).abs() < px(0.5), "{before:?} -> {after:?}");
+    }
+
+    /// A Shift-click range spans open headings for tabs stored in the
+    /// shown workspace: anchored on an A-owned tab listed under A, it
+    /// reaches an A-owned tab listed under B, and selects no B-owned tab.
+    #[::gpui::test]
+    fn shift_click_range_spans_headings_within_the_storage_workspace(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let (_, b_root) = mismatch_roots(&ws, cx);
+        store_mismatched(&ws, cx, &b_root, 13, 0);
+        draw(cx);
+        let click = |cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, modifiers);
+            draw(cx);
+        };
+        // Ordinary click on tab 11: A-owned, listed under A (spaces[0] 0).
+        click(cx, "sidebar-tab-0-0", Modifiers::default());
+        // Shift-click tab 13: A-owned (spaces[0] 2), listed under B.
+        click(
+            cx,
+            "sidebar-tab-0-2",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let selected = ws.read_with(cx, |ws, _| {
+            let mut ids: Vec<usize> = ws.selected_tab_ids(0);
+            ids.sort_unstable();
+            ids
+        });
+        assert!(
+            selected.contains(&11) && selected.contains(&13),
+            "range spans the headings: {selected:?}"
+        );
+        assert!(
+            !selected.contains(&21) && !selected.contains(&22),
+            "no tab stored in B is selected: {selected:?}"
+        );
     }
 }

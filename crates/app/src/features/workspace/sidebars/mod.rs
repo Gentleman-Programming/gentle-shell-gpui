@@ -713,13 +713,14 @@ impl Workspace {
     /// a double-click on one of the shown workspace renames it. Modifier
     /// clicks in the shown workspace update the multi-selection instead.
     /// `space`/`index` are where the tab is stored (its actions' target);
-    /// `listed` is the workspace whose rows drew it, which the selection
-    /// range follows when the two differ (#1090).
+    /// `_listed` is the workspace whose rows drew it: the selection range
+    /// follows stored ownership across headings (#1090), not the drawing
+    /// heading alone.
     pub(super) fn open_sidebar_tab(
         &mut self,
         space: usize,
         index: usize,
-        listed: usize,
+        _listed: usize,
         event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -734,24 +735,41 @@ impl Workspace {
             }
             self.switch_workspace(space, window, cx);
         } else {
-            // Ranges follow the tabs the search leaves visible in the
-            // listing the row was drawn in, restricted to tabs stored in
-            // the selection's workspace: a tab listed under another
-            // workspace is in its displayed range but selects only with
-            // its stored fellows.
+            // Ranges follow the tabs stored in the selection's workspace
+            // in drawn order, across the headings currently open: a tab
+            // stored here but listed under another heading is part of
+            // the range (its stored fellows between the endpoints are
+            // too), while tabs stored elsewhere never are.
             let listing = self.tab_listing(cx);
-            let tabs = if self.tab_list.rail_shown.get() {
-                self.visible_tabs_in(listed, cx, &listing)
-            } else {
-                self.accordion_tabs_in(listed, cx, &listing)
-            };
-            let visible: Vec<usize> = tabs
-                .into_iter()
-                .filter(|tab| tab.space == space)
-                .map(|tab| tab.id)
-                .collect();
+            let visible = self.selection_range_tabs(space, cx, &listing);
             self.on_tab_click(index, event, Some(visible), window, cx);
         }
+    }
+
+    /// The ids a selection range can span: every tab stored in `storage`,
+    /// in the order the sidebar draws it across its open headings (the
+    /// search's matches while searching), over a listing already computed
+    /// for this render. Tabs they merely list beside, stored in another
+    /// workspace, are not in the range.
+    fn selection_range_tabs(&self, storage: usize, cx: &App, listing: &[Vec<usize>]) -> Vec<usize> {
+        let searching = self.searching(cx);
+        let listed_current = self.shown_listed_in(listing);
+        let rail = self.tab_list.rail_shown.get();
+        self.sidebar_project_sections()
+            .iter()
+            .flat_map(|section| self.section_members(section, searching, listed_current))
+            .copied()
+            .filter(|space| searching || self.sidebar_space_listed(*space, listed_current))
+            .flat_map(|space| {
+                if rail {
+                    self.visible_tabs_in(space, cx, listing)
+                } else {
+                    self.accordion_tabs_in(space, cx, listing)
+                }
+            })
+            .filter(|tab| tab.space == storage)
+            .map(|tab| tab.id)
+            .collect()
     }
 
     /// Whether the Accordion shows workspace `index`'s tabs.
