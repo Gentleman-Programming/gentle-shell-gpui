@@ -14,6 +14,18 @@ pub(super) fn roots(mask: u32) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The drive letter, upper case, of `path` when it is a drive's root
+/// (`C:\`, `d:/`): read from the text alone, never by touching the drive.
+/// A share's root (`\\server\share\`) is none.
+pub(super) fn root_letter(path: &str) -> Option<char> {
+    match path.as_bytes() {
+        [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic() => {
+            Some(char::from(letter.to_ascii_uppercase()))
+        }
+        _ => None,
+    }
+}
+
 /// Reads this computer's drives when This PC shows: on Windows only.
 pub(super) type Drives = Box<dyn Fn() -> Vec<PathBuf>>;
 

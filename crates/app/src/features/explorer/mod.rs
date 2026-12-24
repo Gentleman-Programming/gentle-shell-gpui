@@ -413,6 +413,11 @@ impl ExplorerView {
         });
         self.shown = match (self.typed.is_some(), completing) {
             (false, _) => visible(&self.entries, &filter),
+            // Its folder's listing is on its way: the drives shown meanwhile
+            // are none of its entries.
+            (true, Some((parent, _))) if self.this_pc && self.asked.as_ref() == Some(&parent) => {
+                Vec::new()
+            }
             (true, Some((parent, prefix))) if self.asked.as_ref() == Some(&parent) => {
                 if self.error.is_some() {
                     Vec::new()
@@ -576,11 +581,14 @@ impl ExplorerView {
             }
             return;
         }
-        // A drive's root: This PC, where there is one (Windows' folders).
+        // A drive's root (`C:\`, any case): This PC, where there is one
+        // (Windows' folders). A share's root (`\\server\share\`) is no drive:
+        // it has no parent, and stays.
+        if self.offers_this_pc() && drives::root_letter(&self.dir.to_string_lossy()).is_some() {
+            self.go_this_pc(window, cx);
+            return;
+        }
         let Some(parent) = self.dir.parent().map(Path::to_path_buf) else {
-            if !self.dir.as_os_str().is_empty() && !self.in_distro() {
-                self.go_this_pc(window, cx);
-            }
             return;
         };
         let from = self
@@ -590,9 +598,9 @@ impl ExplorerView {
         self.load(parent, from, window, cx);
     }
 
-    /// List this computer's drives as This PC, the one left selected; the
-    /// folder on its way, if any, is dropped. Nothing happens without
-    /// drives (off Windows).
+    /// List this computer's drives as This PC, the one left selected (by its
+    /// letter, any case), else the first; the folder on its way, if any, is
+    /// dropped. Nothing happens without drives (off Windows).
     fn go_this_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drives) = self.drives.as_ref().map(|read| read()) else {
             return;
@@ -614,10 +622,15 @@ impl ExplorerView {
             .collect();
         self.repos.clear();
         self.error = None;
-        let from = self.dir.display().to_string();
+        let from = drives::root_letter(&self.dir.to_string_lossy());
+        let select = self
+            .entries
+            .iter()
+            .find(|drive| from.is_some() && drives::root_letter(&drive.name) == from)
+            .map(|drive| drive.name.clone());
         self.filter
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.refilter(Some(from), window, cx);
+        self.refilter(select, window, cx);
     }
 
     /// Whether the path starts with This PC: Windows' folders, not a WSL
@@ -798,9 +811,11 @@ impl ExplorerView {
         let full = SharedString::from(self.display_path(&self.dir).display().to_string());
         let current = crumbs.pop().map(|(label, path)| {
             self.render_crumb(crumbs.len(), label, path, Some(full), cx)
-                // Never yields to the earlier segments, only to the row.
+                // Never yields to the earlier segments, only to the room
+                // left: its space from them is its own, inside that width.
                 .flex_shrink_0()
                 .max_w_full()
+                .when(!crumbs.is_empty(), |d| d.pl_0p5())
         });
         let height = rems(24. / 16.);
         h_flex()
@@ -812,23 +827,31 @@ impl ExplorerView {
             .text_size(rems(13. / 16.))
             .children(this_pc.map(|crumb| crumb.h(height)))
             .child(
-                // One row pinned to its end: when the path is longer than
-                // the room, the first segments run off the left edge and
-                // are clipped, the later ones stay next to the current
-                // folder with no gap before them.
+                // The path, in the room This PC leaves: the current folder
+                // is at most as wide as that room.
                 h_flex()
+                    .flex_1()
                     .min_w_0()
-                    .h(height)
-                    .justify_end()
-                    .gap_0p5()
                     .overflow_hidden()
-                    .children(crumbs.into_iter().enumerate().map(|(i, (label, path))| {
-                        self.render_crumb(i, label, path, None, cx)
-                            .flex_none()
+                    .child(
+                        // One row pinned to its end: when the path is longer
+                        // than the room, the first segments run off the left
+                        // edge and are clipped, the later ones stay next to
+                        // the current folder with no gap before them.
+                        h_flex()
+                            .min_w_0()
                             .h(height)
-                    })),
+                            .justify_end()
+                            .gap_0p5()
+                            .overflow_hidden()
+                            .children(crumbs.into_iter().enumerate().map(|(i, (label, path))| {
+                                self.render_crumb(i, label, path, None, cx)
+                                    .flex_none()
+                                    .h(height)
+                            })),
+                    )
+                    .children(current.map(|crumb| crumb.h(height))),
             )
-            .children(current.map(|crumb| crumb.h(height)))
     }
 
     /// This PC, ahead of the path and never clipped with it: a click lists
