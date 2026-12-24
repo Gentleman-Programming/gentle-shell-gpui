@@ -2,11 +2,14 @@
 use std::{fs, io, path::Path};
 
 mod transaction;
-use transaction::Update;
+use transaction::{Commit, Update};
 
-const ENTRY: &str = "applications/gentle-shell-gpui.desktop";
+const ENTRY: &str = "applications/dev.gentle-shell.gpui.desktop";
+/// Pre-#714 install name. An owned entry left there is migrated away; a
+/// foreign file there blocks the change instead of being replaced.
+const LEGACY_ENTRY: &str = "applications/gentle-shell-gpui.desktop";
 const ICON: &str = "icons/hicolor/512x512/apps/gentle-shell-gpui.png";
-const TEMPLATE: &str = include_str!("../../../../../packaging/linux/gentle-shell-gpui.desktop");
+const TEMPLATE: &str = include_str!("../../../../../packaging/linux/dev.gentle-shell.gpui.desktop");
 const ICON_BYTES: &[u8] = include_bytes!("../../../../../packaging/icons/icon-512.png");
 // Keep the original bundle frozen, just like launcher-v1.desktop. Ownership
 // requires an exact match to a marked release, not merely a PNG with the marker.
@@ -86,6 +89,26 @@ fn existing(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Read a path as `existing` does, except that on Remove a symlink is
+/// classified as non-owned instead of conflicting: it is never read or
+/// followed (`existing` inspects it with `symlink_metadata`, never
+/// `read`), and mapping it to `None` is safe because both an absent and a
+/// non-owned legacy entry mean no legacy update is prepared, so the link
+/// is left untouched. Install keeps `existing`'s conflict refusal.
+fn existing_legacy(path: &Path, install: bool) -> io::Result<Option<Vec<u8>>> {
+    match existing(path) {
+        Ok(previous) => Ok(previous),
+        Err(_)
+            if !install
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug)]
 enum Change {
     Applied,
     /// Everything was already in the requested state; nothing was written.
@@ -93,10 +116,24 @@ enum Change {
     PreservedUnmarked,
 }
 
+#[cfg(test)]
 fn change(data: &Path, exe: Option<&Path>, install: bool) -> io::Result<Change> {
-    change_with_assets(data, exe, install, TEMPLATE, ICON_BYTES)
+    Ok(change_report(data, exe, install)?.0)
 }
 
+/// Like `change`, but also returns the committed-with-warning message when
+/// publications succeeded and only displaced-backup cleanup failed.
+fn change_report(
+    data: &Path,
+    exe: Option<&Path>,
+    install: bool,
+) -> io::Result<(Change, Option<String>)> {
+    change_report_with_assets(data, exe, install, TEMPLATE, ICON_BYTES, &|path: &Path| {
+        fs::remove_file(path)
+    })
+}
+
+#[cfg(test)]
 fn change_with_assets(
     data: &Path,
     exe: Option<&Path>,
@@ -104,6 +141,22 @@ fn change_with_assets(
     template: &str,
     bundle: &[u8],
 ) -> io::Result<Change> {
+    Ok(
+        change_report_with_assets(data, exe, install, template, bundle, &|path: &Path| {
+            fs::remove_file(path)
+        })?
+        .0,
+    )
+}
+
+fn change_report_with_assets(
+    data: &Path,
+    exe: Option<&Path>,
+    install: bool,
+    template: &str,
+    bundle: &[u8],
+    remove_backup: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<(Change, Option<String>)> {
     let generated = if install {
         Some(launcher(
             template,
@@ -113,29 +166,55 @@ fn change_with_assets(
         None
     };
     let entry_path = data.join(ENTRY);
+    let legacy_path = data.join(LEGACY_ENTRY);
     let icon_path = data.join(ICON);
     let icon = marked_icon(bundle);
     let previous_entry = existing(&entry_path)?;
+    let previous_legacy = existing_legacy(&legacy_path, install)?;
     let previous_icon = existing(&icon_path)?;
 
     let mut outcome = Change::Applied;
+    // Ownership of the current entry depends only on the current entry: an
+    // unmanaged file is either the historical unmarked render for this
+    // executable (it may belong to the user: leave this entry unchanged on
+    // both install and remove) or a conflict. Legacy preservation below
+    // must not change this flag; it only affects what gets reported.
+    let mut owned_destination = true;
     if let Some(previous) = previous_entry
         .as_deref()
         .filter(|p| !managed_entry(template, p))
     {
-        // Match the historical unmarked output for this executable only. It
-        // may belong to the user: leave it unchanged on both install and remove.
-        let matches_unmarked = exe
-            .filter(|p| p.is_absolute())
-            .and_then(Path::to_str)
-            .filter(|p| !p.contains(['%', '\n', '\r']))
-            .map(|p| render_launcher(template, p, false))
-            .is_some_and(|entry| entry.split_once('\n').unwrap().1.as_bytes() == previous);
-        if !matches_unmarked {
+        if !matches_unmarked(template, exe, previous) {
             return Err(conflict(&entry_path));
         }
         outcome = Change::PreservedUnmarked;
+        owned_destination = false;
     }
+    // A legacy entry is ours to retire only when it is a marked render
+    // (current template or the frozen v1). The unmarked render for this
+    // executable gets the same preservation as at ENTRY: it may belong to
+    // the user and is left in place on both operations — but that only
+    // describes what was kept at the legacy path; the current entry is
+    // still installed, updated, or removed according to its own ownership
+    // above. Anything else is not ours: on Install it conflicts before any
+    // update is applied, so no duplicate install is left behind silently.
+    // On Remove it is simply left in place — a file we do not own must not
+    // veto removal of the independently owned current entry and icon
+    // (e.g. an unmarked legacy rendered for a since-retired executable).
+    // A legacy symlink is the same non-owned case, except `existing`
+    // cannot even read it as a candidate: `existing_legacy` classifies it
+    // non-owned on Remove without following it, while Install still
+    // refuses over it.
+    let owned_legacy = match previous_legacy.as_deref() {
+        None => false,
+        Some(bytes) if managed_entry(template, bytes) => true,
+        Some(bytes) if matches_unmarked(template, exe, bytes) => {
+            outcome = Change::PreservedUnmarked;
+            false
+        }
+        Some(_) if !install => false,
+        Some(_) => return Err(conflict(&legacy_path)),
+    };
     let previous_icon = previous_icon.as_deref();
     let owned_icon = match previous_icon {
         None => false,
@@ -145,7 +224,6 @@ fn change_with_assets(
     };
 
     let previous_entry = previous_entry.as_deref();
-    let owned_destination = matches!(outcome, Change::Applied);
     let mut updates = Vec::new();
     if let Some(generated) = generated.as_deref() {
         if previous_icon.is_none() || (owned_icon && previous_icon != Some(icon.as_slice())) {
@@ -158,7 +236,21 @@ fn change_with_assets(
                 Some(generated.as_bytes()),
             )?);
         }
+        if owned_legacy {
+            updates.push(Update::prepare(
+                &legacy_path,
+                previous_legacy.as_deref(),
+                None,
+            )?);
+        }
     } else {
+        if owned_legacy {
+            updates.push(Update::prepare(
+                &legacy_path,
+                previous_legacy.as_deref(),
+                None,
+            )?);
+        }
         if let Some(previous) = previous_entry.filter(|_| owned_destination) {
             updates.push(Update::prepare(&entry_path, Some(previous), None)?);
         }
@@ -169,8 +261,11 @@ fn change_with_assets(
     if updates.is_empty() && matches!(outcome, Change::Applied) {
         outcome = Change::Unchanged;
     }
-    transaction::apply(updates)?;
-    Ok(outcome)
+    let warning = match transaction::apply_with_cleanup(updates, remove_backup)? {
+        Commit::Clean => None,
+        Commit::CommittedWithCleanupWarning(warning) => Some(warning),
+    };
+    Ok((outcome, warning))
 }
 
 /// What a finished change tells the user. The UI renders it in the interface
@@ -182,6 +277,11 @@ pub struct Outcome {
     pub key: &'static str,
     /// Why refreshing the launcher cache failed, if it did.
     pub refresh_error: Option<String>,
+    /// Why a committed change could not be fully cleaned up afterwards
+    /// (displaced-backup removal), if it did. Kept apart from
+    /// `refresh_error`: the UI labels that field as a database-refresh
+    /// failure, which a cleanup failure is not.
+    pub warning: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -196,7 +296,28 @@ fn finish(change: Change, install: bool, refresh: Result<(), String>) -> Outcome
     Outcome {
         key,
         refresh_error: refresh.err(),
+        warning: None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_with_warning(
+    change: Change,
+    install: bool,
+    refresh: Result<(), String>,
+    cleanup_warning: Option<String>,
+) -> Outcome {
+    let mut outcome = finish(change, install, refresh);
+    outcome.warning = cleanup_warning;
+    outcome
+}
+
+fn matches_unmarked(template: &str, exe: Option<&Path>, previous: &[u8]) -> bool {
+    exe.filter(|p| p.is_absolute())
+        .and_then(Path::to_str)
+        .filter(|p| !p.contains(['%', '\n', '\r']))
+        .map(|p| render_launcher(template, p, false))
+        .is_some_and(|entry| entry.split_once('\n').unwrap().1.as_bytes() == previous)
 }
 
 fn managed_entry(template: &str, bytes: &[u8]) -> bool {
@@ -291,11 +412,13 @@ pub fn run(install: bool) -> Result<Outcome, String> {
     }
     // Hold the binding across inspection, planning, publication and rollback.
     let _data_lock = lock_data(&metadata).map_err(|e| e.to_string())?;
-    let change = change(&data, exe.as_deref(), install).map_err(|e| e.to_string())?;
-    Ok(finish(
+    let (change, cleanup_warning) =
+        change_report(&data, exe.as_deref(), install).map_err(|e| e.to_string())?;
+    Ok(finish_with_warning(
         change,
         install,
         refresh_database(&data.join("applications")),
+        cleanup_warning,
     ))
 }
 
