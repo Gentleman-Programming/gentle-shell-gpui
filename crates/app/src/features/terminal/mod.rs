@@ -44,7 +44,7 @@ use gpui_kit::*;
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
 use rio_vt::config::colors::{AnsiColor, NamedColor};
-use rio_vt::corcovado::channel::Sender as MachineSender;
+use rio_vt::corcovado::channel::{SendError, Sender as MachineSender};
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
 use rio_vt::crosswords::square::{Square, Wide};
@@ -317,6 +317,11 @@ pub struct TerminalView {
     /// The last move reported to the program: its button and cell, so a
     /// pointer resting in a cell is not reported again.
     reported_move: Option<(u8, usize, usize)>,
+    /// Whether the pointer leaving the window takes the releases of the
+    /// buttons held: native Wayland, whose compositor sends a release only
+    /// to the surface the pointer is on. X11's implicit grab, macOS and
+    /// Windows keep a drag's moves and release coming.
+    leave_takes_releases: bool,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -815,6 +820,8 @@ impl TerminalView {
             selecting: false,
             reported_buttons: Vec::new(),
             reported_move: None,
+            leave_takes_releases: crate::platform::display::window()
+                == gentle_core::display_server::DisplayServer::Wayland,
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1201,19 +1208,28 @@ impl TerminalView {
         }
     }
 
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        let bytes = bytes.into();
-        if bytes.is_empty() {
-            return;
+    /// Bytes out to the pane's shell, through its PTY or its relay: whether
+    /// something was left to receive them.
+    fn send(&self, bytes: Cow<'static, [u8]>) -> bool {
+        if self.exited {
+            return false;
         }
         if let Some(pty) = &self.pty {
-            let _ = pty.send(Msg::Input(bytes));
-        } else if let Some(connection) = self
-            .relay
+            // An `Io` error only failed to wake the PTY's thread: the bytes
+            // are queued, and go out at its next wake.
+            return matches!(pty.send(Msg::Input(bytes)), Ok(()) | Err(SendError::Io(_)));
+        }
+        self.relay
             .as_ref()
             .and_then(|relay| relay.connection.as_ref())
-        {
-            let _ = connection.input(&bytes);
+            // A closing relay drops its input and says Ok.
+            .is_some_and(|connection| !connection.closing() && connection.input(&bytes).is_ok())
+    }
+
+    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if !bytes.is_empty() {
+            self.send(bytes);
         }
     }
 
@@ -1311,6 +1327,15 @@ impl TerminalView {
                 .detach();
             }
             RioEvent::ChildExited(..) | RioEvent::CloseTerminal(_) => self.shell_exited(cx),
+            // The program's mouse modes changed. With reporting off, the
+            // presses it holds end with its session: a later one never
+            // received them, and is owed no drag or release of theirs.
+            RioEvent::MouseCursorDirty => {
+                if !self.modes().intersects(Mode::MOUSE_MODE) {
+                    self.reported_buttons.clear();
+                    self.reported_move = None;
+                }
+            }
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
             // doesn't use.
@@ -1650,8 +1675,18 @@ impl TerminalView {
         (Pos::new(Line(row as i32 - offset), Column(col)), side)
     }
 
-    /// A press: the program's when it asked for the mouse (Shift keeps the
-    /// left button's selection local, and sends nothing), else a selection.
+    /// The cell of the program's screen at `position`, as its row and
+    /// column. The row is None over the scrollback, which is not on the
+    /// program's screen.
+    fn program_cell(&self, position: Point<Pixels>) -> (Option<usize>, usize) {
+        let (row, col, _) = self.geometry.borrow().cell_at(position);
+        let offset = self.term.lock().display_offset();
+        (mouse::screen_row(row, offset), col)
+    }
+
+    /// A press: the program's when it asked for the mouse and hears it
+    /// (Shift keeps the press local, and sends nothing), else the pane's
+    /// own: a selection, or a relay pane's menu.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1660,8 +1695,32 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
-        let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
-        if selecting {
+        if reports
+            && !event.modifiers.shift
+            && let (Some(row), col) = self.program_cell(event.position)
+            && self.mouse_report(event.button, &event.modifiers, col, row, true)
+        {
+            // One button's release is not another's: a new gesture reports
+            // its first move.
+            self.reported_buttons
+                .retain(|(button, ..)| *button != event.button);
+            self.reported_buttons.push((event.button, col, row));
+            self.reported_move = None;
+            // Only the left button ends a selection in progress: another
+            // button's press leaves it going. A finished one is cleared.
+            if event.button == MouseButton::Left {
+                self.selecting = false;
+                self.pressed_link = None;
+            }
+            if !self.selecting {
+                self.term.lock().selection = None;
+            }
+            // The pane's own menu doesn't open over the program's press.
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if event.button == MouseButton::Left {
             let (point, side) = self.grid_point(event.position);
             // A plain press on a link may open it: released on the same
             // link, without leaving the cell it went down on.
@@ -1686,27 +1745,14 @@ impl TerminalView {
                     term.selection = Some(Selection::new(ty, point, side));
                 }
             }
-        } else if reports && !event.modifiers.shift {
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            // One button's release is not another's: a new gesture reports
-            // its first move.
-            if self.mouse_report(event.button, &event.modifiers, col, row, true) {
-                self.reported_buttons
-                    .retain(|(button, ..)| *button != event.button);
-                self.reported_buttons.push((event.button, col, row));
-            }
-            self.reported_move = None;
+            drop(term);
+            self.selecting = true;
         } else {
             if !reports {
                 // Nothing is the program's: no release is owed.
                 self.reported_buttons.clear();
             }
             self.reported_move = None;
-        }
-        // Only the left button starts or ends a selection: another
-        // button's press leaves one in progress going.
-        if event.button == MouseButton::Left {
-            self.selecting = selecting;
         }
         cx.notify();
     }
@@ -1719,6 +1765,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recover_missed_releases(event, cx);
         self.pointer.set(Some(event.position));
         if !self.selecting {
             // A pasted path under the pointer shows its picture.
@@ -1735,46 +1782,7 @@ impl TerminalView {
                 cx.notify();
             }
             self.show_link_menu(hovered_link, window, cx);
-            let mode = self.modes();
-            // Only a button the program saw pressed drags: in all-motion
-            // mode (1003) the engine sets no drag flag.
-            let held = event.pressed_button.filter(|button| {
-                mode.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
-                    && self.reported_buttons.iter().any(|(at, ..)| at == button)
-            });
-            let button = match held {
-                Some(button) => match mouse::code(button) {
-                    Some(code) => code | mouse::MOTION,
-                    None => return,
-                },
-                None if mode.contains(Mode::MOUSE_MOTION) => mouse::NO_BUTTON | mouse::MOTION,
-                _ => return,
-            };
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            // A move is reported once per cell, not once per event.
-            if self.reported_move == Some((button, col, row)) {
-                return;
-            }
-            if let Some(report) = mouse::encode(
-                mode,
-                button,
-                mouse::modifiers(&event.modifiers),
-                col,
-                row,
-                true,
-            ) {
-                self.reported_move = Some((button, col, row));
-                // The cell the program last heard for the button.
-                if let Some((.., at_column, at_row)) = held.and_then(|held| {
-                    self.reported_buttons
-                        .iter_mut()
-                        .find(|(reported, ..)| *reported == held)
-                }) {
-                    *at_column = col;
-                    *at_row = row;
-                }
-                self.write(report);
-            }
+            self.report_move(event, true);
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
@@ -1795,6 +1803,138 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// A move while the pointer is outside the pane, from the window's own
+    /// listener: the pane's hears only the moves over it. Out there only a
+    /// drag the program holds is reported, at the cell nearest the pointer.
+    fn on_mouse_move_out(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recover_missed_releases(event, cx);
+        if !self.selecting && !self.reported_buttons.is_empty() {
+            self.report_move(event, false);
+        }
+    }
+
+    /// Reports a move to the program when it asked for it: the drag of a
+    /// button it holds, or, `over_pane` only, the pointer moving with none.
+    fn report_move(&mut self, event: &MouseMoveEvent, over_pane: bool) {
+        let mode = self.modes();
+        // Only a button the program saw pressed drags: in all-motion
+        // mode (1003) the engine sets no drag flag.
+        let held = event.pressed_button.filter(|button| {
+            mode.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
+                && self.reported_buttons.iter().any(|(at, ..)| at == button)
+        });
+        let button = match held {
+            Some(button) => match mouse::code(button) {
+                Some(code) => code | mouse::MOTION,
+                None => return,
+            },
+            None if over_pane && mode.contains(Mode::MOUSE_MOTION) => {
+                mouse::NO_BUTTON | mouse::MOTION
+            }
+            _ => return,
+        };
+        // Over the scrollback there is nothing of the program's.
+        let (Some(row), col) = self.program_cell(event.position) else {
+            return;
+        };
+        // A move is reported once per cell, not once per event.
+        if self.reported_move == Some((button, col, row)) {
+            return;
+        }
+        if let Some(report) = mouse::encode(
+            mode,
+            button,
+            mouse::modifiers(&event.modifiers),
+            col,
+            row,
+            true,
+        ) && self.send(report.into())
+        {
+            self.reported_move = Some((button, col, row));
+            // The cell the program last heard for the button.
+            if let Some((.., at_column, at_row)) = held.and_then(|held| {
+                self.reported_buttons
+                    .iter_mut()
+                    .find(|(reported, ..)| *reported == held)
+            }) {
+                *at_column = col;
+                *at_row = row;
+            }
+        }
+    }
+
+    /// The pointer left the window: where that takes the releases of the
+    /// buttons held, they end where it left.
+    fn on_mouse_exited(&mut self, event: &MouseExitEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_takes_releases {
+            self.end_held_buttons(event.position, &event.modifiers, cx);
+        }
+    }
+
+    /// A move with no button down, on macOS and Windows, means the release
+    /// of a button still held was missed (it came up in another window, or
+    /// while the pane wasn't drawn). Not on Linux: Wayland names no button
+    /// after the first release of two held.
+    fn recover_missed_releases(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button.is_none() && cfg!(any(target_os = "macos", target_os = "windows")) {
+            self.end_held_buttons(event.position, &event.modifiers, cx);
+        }
+    }
+
+    /// Ends every press whose release never comes: the program's are
+    /// released at `position`, and the pane's own gesture is over, its
+    /// selection kept and the link it went down on not opened.
+    fn end_held_buttons(
+        &mut self,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        while !self.reported_buttons.is_empty() {
+            self.release_reported(0, position, modifiers);
+        }
+        if self.selecting {
+            self.end_selecting(cx);
+        }
+    }
+
+    /// Releases the press at `index` of the reported ones, at `position`.
+    fn release_reported(&mut self, index: usize, position: Point<Pixels>, modifiers: &Modifiers) {
+        let (button, column, row) = self.reported_buttons.remove(index);
+        self.reported_move = None;
+        // Reporting went off since the press: nothing asks for a release.
+        if !self.modes().intersects(Mode::MOUSE_MODE) {
+            return;
+        }
+        // Over the scrollback, the release goes to the program's top
+        // row, the nearest to the pointer: no press is left held.
+        let (at_row, at_col) = self.program_cell(position);
+        let at_row = at_row.unwrap_or(0);
+        // Past what the encoding holds, the release goes where the
+        // program last heard of the button.
+        if !self.mouse_report(button, modifiers, at_col, at_row, false) {
+            self.mouse_report(button, modifiers, column, row, false);
+        }
+    }
+
+    /// Ends the pane's own left gesture: a selection it made stays, an
+    /// empty one goes, and no link is left to open.
+    fn end_selecting(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        self.pressed_link = None;
+        let mut term = self.term.lock();
+        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            term.selection = None;
+        }
+        drop(term);
+        cx.notify();
+    }
+
     /// A release: the program's when the press was, else the selection's end.
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self
@@ -1802,26 +1942,13 @@ impl TerminalView {
             .iter()
             .position(|(button, ..)| *button == event.button)
         {
-            let (_, column, row) = self.reported_buttons.remove(index);
-            // Reporting went off since the press: nothing asks for a release.
-            if !self.modes().intersects(Mode::MOUSE_MODE) {
-                self.reported_move = None;
-                return;
-            }
-            let (at_row, at_col, _) = self.geometry.borrow().cell_at(event.position);
-            // Past what the encoding holds, the release goes where the
-            // program last heard of the button.
-            if !self.mouse_report(event.button, &event.modifiers, at_col, at_row, false) {
-                self.mouse_report(event.button, &event.modifiers, column, row, false);
-            }
-            self.reported_move = None;
+            self.release_reported(index, event.position, &event.modifiers);
             return;
         }
         // Only the left button ends a selection or a click on a link.
         if event.button != MouseButton::Left {
             return;
         }
-        self.selecting = false;
         let link = self.pressed_link.take().filter(|(link, target, ..)| {
             // The link in the pressed cell is the pressed one only while it
             // opens what the pressed one opened.
@@ -1834,15 +1961,10 @@ impl TerminalView {
                         .is_some_and(|span| span.target() == *target)
             })
         });
-        let mut term = self.term.lock();
-        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-            term.selection = None;
-        }
-        drop(term);
+        self.end_selecting(cx);
         if let Some((link, ..)) = link {
             self.open_link(link, cx);
         }
-        cx.notify();
     }
 
     /// S6: a clicked link opens where its kind says: a web page in the
@@ -2126,8 +2248,8 @@ impl TerminalView {
         self.show_link_menu(hovered, window, cx);
     }
 
-    /// `button` pressed or released at a cell, as the program's modes encode
-    /// it: whether the program heard it.
+    /// `button` pressed or released at a cell of the program's screen, as
+    /// its modes encode it: whether the report was delivered.
     fn mouse_report(
         &self,
         button: MouseButton,
@@ -2149,8 +2271,7 @@ impl TerminalView {
         ) else {
             return false;
         };
-        self.write(report);
-        true
+        self.send(report.into())
     }
 
     /// The pointer left the pane: where it was is forgotten, whether or not
@@ -2189,18 +2310,21 @@ impl TerminalView {
         let mode = self.term.lock().mode();
         if mode.intersects(Mode::MOUSE_MODE) {
             // The wheel is a button for the program, in its encoding.
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            let (row, col) = self.program_cell(event.position);
             let button = if lines > 0 {
                 mouse::WHEEL_UP
             } else {
                 mouse::WHEEL_DOWN
             };
             let modifiers = mouse::modifiers(&event.modifiers);
-            if let Some(report) = mouse::encode(mode, button, modifiers, col, row, true) {
-                self.write(report.repeat(lines.unsigned_abs() as usize));
+            if let Some(row) = row
+                && let Some(report) = mouse::encode(mode, button, modifiers, col, row, true)
+                && self.send(report.repeat(lines.unsigned_abs() as usize).into())
+            {
                 return;
             }
-            // Past what the encoding holds, the wheel is the pane's own.
+            // Over the scrollback, past what the encoding holds or with
+            // nothing left to hear it, the wheel is the pane's own.
         }
         if mode.contains(Mode::ALT_SCREEN) {
             let app_cursor = mode.contains(Mode::APP_CURSOR);
@@ -3212,6 +3336,32 @@ impl Render for TerminalView {
         )
         .size_full();
 
+        // The window's moves outside the pane, and its pointer leaving: an
+        // element hears only what happens over it. This layer has the pane's
+        // outer bounds, its padding included, so a move over the padding is
+        // the pane's own listener's alone.
+        let moved_out = cx.listener(Self::on_mouse_move_out);
+        let exited = cx.listener(Self::on_mouse_exited);
+        let outside = canvas(
+            |_, _, _| (),
+            move |pane, _, window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && !pane.contains(&event.position) {
+                        moved_out(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        exited(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
         let terminal = div()
             .id("terminal")
             .debug_selector(|| "terminal-input".into())
@@ -3248,6 +3398,7 @@ impl Render for TerminalView {
             .on_drop(cx.listener(|this, drag: &FileDrag, window, cx| {
                 this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
             }))
+            .child(outside)
             .child(grid)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
@@ -3309,6 +3460,7 @@ impl Render for TerminalView {
                 ))
             });
         if self.relay.is_some() && !self.exited {
+            // While the program has the mouse, Shift+right-click opens it.
             terminal
                 .context_menu(move |menu, _, cx| {
                     let entity = menu_entity.clone();
@@ -7490,9 +7642,11 @@ bind '"\C-v": "handed\n"'
         assert!(super::tests::typed_bytes(&rx).is_empty());
         assert_eq!(offset(&cx), 1, "the wheel tick was dropped");
         // Within the encoding, the tick is the program's, and the pane stays.
+        // The view is one line into the scrollback, so view row 2 is the
+        // program's screen row 1.
         wheel(&mut cx, within, 1.);
         assert_eq!(offset(&cx), 1);
-        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M\x60\xff#");
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M\x60\xff\"");
     }
 
     /// S3: with no mouse reporting, a press selects as it always did and
@@ -7554,6 +7708,647 @@ bind '"\C-v": "handed\n"'
             b"\x1b[<64;5;3M",
             "with reports the wheel is a report"
         );
+    }
+
+    /// A pane of another machine's shell over a relay connection, and the
+    /// connection's peer end: what the peer sends arrives as the pane's
+    /// output, and what the pane writes its shell arrives at the peer.
+    fn relay_pane(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        pi_rpc::remote::Connection,
+    ) {
+        use std::net::{TcpListener, TcpStream};
+
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let peer = Connection::plain(Stream::Tcp(peer), "relay".into()).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let connection = Connection::plain(Stream::Tcp(desktop), "box".into()).unwrap();
+            let terminal = crate::features::remote::RelayTerminal::for_test(connection, "shell");
+            super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+        });
+        let mut cx = cx.clone();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (view, cx, peer)
+    }
+
+    /// The pane's shell writes `bytes`, as the relay delivers its output.
+    fn shell_writes(
+        peer: &pi_rpc::remote::Connection,
+        bytes: &[u8],
+        cx: &gpui_kit::VisualTestContext,
+    ) {
+        use base64::Engine as _;
+
+        peer.send(&serde_json::json!({
+            "type": "terminal_output",
+            "terminal": "shell",
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }))
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Everything the pane has written its shell so far (its input
+    /// records), as one byte string.
+    fn written(peer: &pi_rpc::remote::Connection) -> Vec<u8> {
+        use base64::Engine as _;
+
+        let mut bytes = Vec::new();
+        while let Ok(message) = peer.incoming().try_recv() {
+            if message["type"] == "terminal_input" {
+                bytes.extend_from_slice(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(message["data"].as_str().expect("input is base64"))
+                        .expect("input is base64"),
+                );
+            }
+        }
+        bytes
+    }
+
+    /// Waits for the pane to write its shell `expected` — and nothing
+    /// after it: once the expected bytes have arrived, it keeps reading
+    /// until two further polls bring nothing, so a report trailing the
+    /// last expected one fails instead of passing because the helper
+    /// stopped reading. The connection's own threads carry the bytes,
+    /// which the test's clock doesn't wait for, so failing with what it
+    /// wrote instead once the deadline passes.
+    fn writes(peer: &pi_rpc::remote::Connection, expected: &[u8]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut so_far = Vec::new();
+        let mut quiet = 0;
+        loop {
+            let before = so_far.len();
+            so_far.extend(written(peer));
+            quiet = if so_far.len() == before && so_far.len() >= expected.len() {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet >= 2 || std::time::Instant::now() > deadline {
+                assert_eq!(so_far, expected.to_vec());
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Nothing reaches the shell: what the pane has written stays empty.
+    fn writes_nothing(peer: &pi_rpc::remote::Connection) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(written(peer), Vec::<u8>::new());
+    }
+
+    /// Waits until `holds` is true of the pane: the connection's own
+    /// threads carry the bytes and the state they change, which the test's
+    /// clock doesn't wait for.
+    fn pane_holds(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui_kit::VisualTestContext,
+        why: &str,
+        holds: impl Fn(&super::TerminalView) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !view.read_with(cx, |view, _| holds(view)) {
+            assert!(std::time::Instant::now() < deadline, "{why}");
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the pane's program asked for mouse reporting.
+    fn mouse_reporting(view: &super::TerminalView) -> bool {
+        view.term
+            .lock()
+            .mode()
+            .intersects(rio_vt::crosswords::Mode::MOUSE_MODE)
+    }
+
+    /// Whether the pane holds a local selection.
+    fn has_selection(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui_kit::VisualTestContext,
+    ) -> bool {
+        view.read_with(cx, |view, _| view.term.lock().selection.is_some())
+    }
+
+    /// The pane's program turns on `mode` and the pane waits until it did.
+    fn program_enables(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui_kit::VisualTestContext,
+        peer: &pi_rpc::remote::Connection,
+        mode: &[u8],
+    ) {
+        shell_writes(peer, mode, cx);
+        pane_holds(
+            view,
+            cx,
+            "the program never turned mouse reporting on",
+            mouse_reporting,
+        );
+    }
+
+    /// A relay pane whose program turned mouse reporting on receives the
+    /// press and the release, and the click leaves no local selection: the
+    /// pane has no PTY, so the report must go the way its `write` does.
+    #[gpui::test]
+    fn a_click_in_a_mouse_aware_relay_pane_is_reported_not_selected(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1000;1006h");
+        let at = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M\x1b[<0;3;2m");
+        assert!(!has_selection(&view, &cx), "the click selected locally");
+    }
+
+    /// A press the program receives takes the pane's local selection away.
+    #[gpui::test]
+    fn a_reported_press_clears_the_local_selection(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1000;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let at = cell_point(&view, &cx, 1, 2);
+        let end = cell_point(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(at, MouseButton::Left, shift);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        cx.simulate_mouse_up(end, MouseButton::Left, shift);
+        assert!(
+            has_selection(&view, &cx),
+            "the Shift gesture did not select"
+        );
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        assert!(
+            !has_selection(&view, &cx),
+            "the reported press kept the selection"
+        );
+    }
+
+    /// A press nothing can receive falls through to the pane's own focus
+    /// and selection, as on a terminal whose program never sees it: a
+    /// relay pane whose connection ended, and one whose shell exited, both
+    /// with the mode still set.
+    #[gpui::test]
+    fn a_press_nothing_can_receive_falls_back_to_selection(cx0: &mut gpui::TestAppContext) {
+        let (detached, mut dcx, peer) = relay_pane(cx0);
+        program_enables(&detached, &dcx, &peer, b"\x1b[?1000;1006h");
+        drop(peer); // EOF only detaches the pane; its screen stays.
+        pane_holds(&detached, &dcx, "the pane never detached", |view| {
+            view.relay
+                .as_ref()
+                .and_then(|shell| shell.connection.as_ref())
+                .is_none()
+        });
+        dcx.simulate_mouse_down(
+            cell_point(&detached, &dcx, 1, 2),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(has_selection(&detached, &dcx), "the press was swallowed");
+
+        let (view, mut cx, peer) = relay_pane(cx0);
+        shell_writes(&peer, b"\x1b[?1000;1006h", &cx);
+        peer.send(&serde_json::json!({"type": "terminal_exit", "terminal": "shell"}))
+            .unwrap();
+        pane_holds(&view, &cx, "the shell never exited", |view| view.exited);
+        cx.simulate_mouse_down(
+            cell_point(&view, &cx, 1, 2),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(has_selection(&view, &cx), "the press was swallowed");
+
+        // A shell of this computer that exited, its PTY still there.
+        let (view, mut cx, rx) = reporting_pane(cx0);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        view.update(&mut cx, |view, _| view.exited = true);
+        let at = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert!(has_selection(&view, &cx), "the press was swallowed");
+        assert!(reports(&rx).is_empty());
+    }
+
+    /// The user ends the relay: while its connection is closing it takes
+    /// input silently (remote's `input` returns Ok without sending), so a
+    /// press delivers to nothing — it falls back to the pane's own
+    /// selection instead of being swallowed as the program's.
+    #[gpui::test]
+    fn a_press_on_a_closing_relay_selects_locally(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1000;1006h");
+        view.read_with(&cx, |view, _| {
+            view.relay
+                .as_ref()
+                .and_then(|relay| relay.connection.as_ref())
+                .expect("the pane is attached")
+                .end()
+                .unwrap();
+        });
+        cx.simulate_mouse_down(
+            cell_point(&view, &cx, 1, 2),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(has_selection(&view, &cx), "the press was swallowed");
+        writes_nothing(&peer);
+    }
+
+    /// With the screen scrolled back, a click on the scrollback
+    /// isn't the program's: it selects locally. A click on a live row
+    /// reaches the program at that row of its screen, not of the view.
+    #[gpui::test]
+    fn a_click_on_scrollback_selects_and_live_rows_report_their_screen_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        shell_writes(&peer, "line\r\n".repeat(200).as_bytes(), &cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1000h");
+        scroll_back(&view, &cx, 3);
+
+        let history = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(history, MouseButton::Left, Modifiers::none());
+        assert!(
+            has_selection(&view, &cx),
+            "the click on the scrollback did not select"
+        );
+        cx.simulate_mouse_up(history, MouseButton::Left, Modifiers::none());
+
+        // View row 5 is the program's row 2: legacy `ESC [ M`, then
+        // button, column and row, each plus 32 and one-based.
+        let live = cell_point(&view, &cx, 5, 2);
+        cx.simulate_mouse_down(live, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(live, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[M ##\x1b[M###");
+    }
+
+    /// A press the program received is released even when the screen
+    /// scrolled back under it meanwhile: at the top row of its screen, the
+    /// edge nearest the history the pointer is over, so it never stays held.
+    #[gpui::test]
+    fn a_release_over_scrollback_reaches_the_program_at_its_top_row(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        shell_writes(&peer, "line\r\n".repeat(200).as_bytes(), &cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1000h");
+        let live = cell_point(&view, &cx, 2, 2);
+        cx.simulate_mouse_down(live, MouseButton::Left, Modifiers::none());
+        scroll_back(&view, &cx, 3);
+        cx.simulate_mouse_up(live, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[M ##\x1b[M##!");
+    }
+
+    /// A remote pane whose program owns the mouse receives its right-clicks,
+    /// so the pane's menu stays closed; Shift+right-click keeps the press
+    /// the pane's own, and the menu opens — and takes focus — with nothing
+    /// reaching the program.
+    #[gpui::test]
+    fn a_relay_panes_menu_opens_with_shift_right_click_while_the_program_owns_the_mouse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1000;1006h");
+        let at = cell_point(&view, &cx, 1, 2);
+        let focused = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| view.focus_handle(cx).is_focused(window))
+        };
+        // The reported press stops the bubble before the pane's menu
+        // hears it: the menu stays closed and the pane keeps its focus.
+        cx.update(|window, cx| {
+            view.focus_handle(cx).focus(window, cx);
+        });
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M\x1b[<2;3;2m");
+        assert!(
+            focused(&mut cx),
+            "the reported right press opened the pane's menu"
+        );
+        // The Shift press is the pane's own: the menu opens, takes the
+        // focus from the pane, and nothing reaches the program.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        cx.simulate_mouse_down(at, MouseButton::Right, shift);
+        cx.run_until_parked();
+        assert!(
+            !focused(&mut cx),
+            "the Shift+right press didn't open the pane's menu"
+        );
+        writes_nothing(&peer);
+        cx.simulate_mouse_up(at, MouseButton::Right, shift);
+    }
+
+    /// Scrolls the pane `lines` back into its scrollback, whatever the
+    /// program's mouse modes make of the wheel.
+    fn scroll_back(view: &Entity<TerminalView>, cx: &VisualTestContext, lines: i32) {
+        let offset = view.read_with(cx, |view, _| {
+            let mut term = view.term.lock();
+            term.scroll_display(super::Scroll::Delta(lines));
+            term.display_offset()
+        });
+        assert_eq!(offset, lines as usize, "the screen did not scroll back");
+    }
+
+    /// The wheel over the scrollback is the pane's own, and scrolls it; over
+    /// a live row it reaches the program at that row of its screen.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_wheel_over_scrollback_scrolls_and_live_rows_report_their_screen_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, "line\r\n".repeat(200).as_bytes());
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        scroll_back(&view, &cx, 3);
+        let offset = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().display_offset())
+        };
+        let history = cell_point(&view, &cx, 1, 4);
+        wheel(&mut cx, history, 1.);
+        assert_eq!(offset(&cx), 4);
+        wheel(&mut cx, history, -1.);
+        assert_eq!(offset(&cx), 3);
+        assert!(reports(&rx).is_empty(), "the scrollback's wheel reported");
+        let live = cell_point(&view, &cx, 5, 4);
+        wheel(&mut cx, live, 1.);
+        assert_eq!(reports(&rx), ["\x1b[<64;5;3M"]);
+        assert_eq!(offset(&cx), 3, "the program's wheel scrolled the pane");
+    }
+
+    /// A move over the scrollback is not the program's; over a live row it
+    /// reaches the program at that row of its screen.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_move_over_scrollback_is_not_reported(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, "line\r\n".repeat(200).as_bytes());
+        program_wrote(&view, &mut cx, b"\x1b[?1003h\x1b[?1006h");
+        scroll_back(&view, &cx, 3);
+        let history = cell_point(&view, &cx, 1, 4);
+        let live = cell_point(&view, &cx, 5, 4);
+        cx.simulate_mouse_move(history, None, Modifiers::none());
+        cx.simulate_mouse_move(live, None, Modifiers::none());
+        assert_eq!(reports(&rx), ["\x1b[<35;5;3M"]);
+    }
+
+    /// A point past the window's corner: outside every pane of it.
+    fn outside_the_window(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+        let size = cx.update(|window, _| window.viewport_size());
+        point(size.width + px(50.), size.height + px(50.))
+    }
+
+    /// The pane's last cell as a report names it: its column and row from 1.
+    fn last_cell(view: &Entity<TerminalView>, cx: &VisualTestContext) -> (usize, usize) {
+        view.read_with(cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            (geometry.columns, geometry.lines)
+        })
+    }
+
+    /// A drag the program holds goes on past the pane's edge, at the cell
+    /// nearest the pointer, until its release; with nothing held, a move out
+    /// there is not the program's.
+    #[gpui::test]
+    fn a_reported_drag_keeps_reporting_outside_the_pane(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        let outside = outside_the_window(&mut cx);
+        let (columns, lines) = last_cell(&view, &cx);
+        let from = cell_point(&view, &cx, 1, 2);
+        let to = cell_point(&view, &cx, 1, 4);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        writes(
+            &peer,
+            format!(
+                "\x1b[<0;3;2M\x1b[<32;5;2M\x1b[<32;{columns};{lines}M\x1b[<0;{columns};{lines}m"
+            )
+            .as_bytes(),
+        );
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), Modifiers::none());
+        writes_nothing(&peer);
+    }
+
+    /// A move over the pane's padding is the pane's own listener's, not the
+    /// outside one's too: each event of a drag there is reported once.
+    #[gpui::test]
+    fn a_move_over_the_padding_is_handled_once(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        let padding = view.read_with(&cx, |view, _| view.geometry.borrow().origin)
+            - point(px(super::PADDING / 2.), px(super::PADDING / 2.));
+        let from = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(padding, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(padding, MouseButton::Left, Modifiers::none());
+        // With nothing held, the padding is still the pane: a hover.
+        cx.simulate_mouse_move(padding, None, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M\x1b[<32;1;1M\x1b[<0;1;1m\x1b[<35;1;1M");
+    }
+
+    /// The presses the program holds end with its mouse reporting: a later
+    /// session hears no drag and no release of a press it never received.
+    #[gpui::test]
+    fn held_reported_buttons_do_not_survive_a_reporting_session(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1002;1006h");
+        let from = cell_point(&view, &cx, 1, 2);
+        let to = cell_point(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        shell_writes(&peer, b"\x1b[?1002;1006l", &cx);
+        pane_holds(&view, &cx, "reporting never turned off", |view| {
+            !mouse_reporting(view)
+        });
+        cx.run_until_parked();
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        // The move is the hover it is to the new session.
+        writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// A release the pane never heard (the button came up in another
+    /// window) is made up for by the first move with no button down, before
+    /// that move is reported; the next one is a hover alone.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_buttonless_move_releases_a_press_whose_release_never_arrived(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        let at = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M");
+        let back = cell_point(&view, &cx, 1, 4);
+        cx.simulate_mouse_move(back, None, Modifiers::none());
+        writes(&peer, b"\x1b[<2;5;2m\x1b[<35;5;2M");
+        let next = cell_point(&view, &cx, 1, 6);
+        cx.simulate_mouse_move(next, None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// Shift held over that move changes nothing but its modifier bit: the
+    /// press the program holds is still released.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_shift_held_buttonless_move_still_releases_a_missed_press(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let at = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M");
+        let back = cell_point(&view, &cx, 1, 4);
+        cx.simulate_mouse_move(back, None, shift);
+        writes(&peer, b"\x1b[<6;5;2m\x1b[<39;5;2M");
+        let next = cell_point(&view, &cx, 1, 6);
+        cx.simulate_mouse_move(next, None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// The same from outside the pane, at its nearest cell; the move itself
+    /// is not reported out there.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_shift_held_buttonless_move_outside_still_releases_a_missed_press(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let at = cell_point(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M");
+        let outside = outside_the_window(&mut cx);
+        cx.simulate_mouse_move(outside, None, shift);
+        let (columns, lines) = last_cell(&view, &cx);
+        writes(&peer, format!("\x1b[<6;{columns};{lines}m").as_bytes());
+    }
+
+    /// Where the pointer leaving the window takes the releases of the
+    /// buttons held (native Wayland; the pane's flag, set here whatever runs
+    /// the test), the leave ends them: the program's press is released, and
+    /// a Shift selection is over and kept. Elsewhere a leave ends nothing.
+    #[gpui::test]
+    fn a_window_leave_releases_the_presses_whose_releases_it_took(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &cx, &peer, b"\x1b[?1003;1006h");
+        let at = cell_point(&view, &cx, 1, 2);
+        let end = cell_point(&view, &cx, 1, 6);
+        let leave = |position, modifiers| gpui::MouseExitEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers,
+        };
+        view.update(&mut cx, |view, _| view.leave_takes_releases = false);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_event(leave(at, Modifiers::none()));
+        writes(&peer, b"\x1b[<0;3;2M");
+        view.update(&mut cx, |view, _| view.leave_takes_releases = true);
+        cx.simulate_event(leave(at, Modifiers::none()));
+        writes(&peer, b"\x1b[<0;3;2m");
+        cx.simulate_mouse_move(end, None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;7;2M");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        cx.simulate_mouse_down(at, MouseButton::Left, shift);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        assert!(
+            view.read_with(&cx, |view, _| view.selecting),
+            "the Shift gesture did not select"
+        );
+        cx.simulate_event(leave(end, shift));
+        assert!(
+            !view.read_with(&cx, |view, _| view.selecting),
+            "the leave left the pane selecting"
+        );
+        assert!(has_selection(&view, &cx), "the leave dropped the selection");
+        // A button the program holds nothing of moves as a hover.
+        let next = cell_point(&view, &cx, 1, 8);
+        cx.simulate_mouse_move(next, Some(MouseButton::Left), Modifiers::none());
+        writes(&peer, b"\x1b[<35;9;2M");
+    }
+
+    /// The pane's own gesture whose release never came ends with the first
+    /// move with no button down: its selection stays and moves reach the
+    /// program again; a link it went down on is forgotten, not opened, even
+    /// by a release that comes later.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_buttonless_move_ends_a_stale_local_gesture(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        program_wrote(&view, &mut cx, b"\x1b[?1003h\x1b[?1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let from = cell_point(&view, &cx, 4, 2);
+        let to = cell_point(&view, &cx, 4, 6);
+        cx.simulate_mouse_down(from, MouseButton::Left, shift);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), shift);
+        assert_eq!(selection(&view, &cx), (Some(false), true));
+        let back = cell_point(&view, &cx, 4, 4);
+        cx.simulate_mouse_move(back, None, Modifiers::none());
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), false),
+            "the gesture ended and its selection stayed"
+        );
+        assert_eq!(reports(&rx), ["\x1b[<35;5;5M"]);
+
+        // A plain press on a link, with the program off the mouse.
+        program_wrote(&view, &mut cx, b"\x1b[?1003l\x1b[?1006l");
+        cx.run_until_parked();
+        in_folder(&view, &mut cx, &dir);
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert!(
+            view.read_with(&cx, |view, _| view.pressed_link.is_some()),
+            "the press went down on no link"
+        );
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        assert!(
+            view.read_with(&cx, |view, _| view.pressed_link.is_none()),
+            "the stale press kept its link"
+        );
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(selection(&view, &cx), (None, false));
+        assert!(events.borrow().is_empty(), "the stale press opened a link");
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A scratch folder with the files a line names: `src/main.rs`, a
