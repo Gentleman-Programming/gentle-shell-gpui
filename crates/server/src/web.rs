@@ -425,6 +425,16 @@ struct MachineState {
     /// blocked provider. Unused outside `cfg(test)`.
     #[cfg(test)]
     waiters: usize,
+    /// Test-only hold for woken waiters: when set, each waiter that
+    /// left its flight's wait pauses here (counted in `held_waiters`)
+    /// until `release_held_waiters`, so a test can complete a later
+    /// flight before the waiter reads its own slot. Default off.
+    #[cfg(test)]
+    hold_joined_waiters: bool,
+    #[cfg(test)]
+    held_waiters: usize,
+    #[cfg(test)]
+    release_held_waiters: bool,
 }
 
 /// One flight's shared result: filled exactly once, by the flight's
@@ -513,6 +523,13 @@ impl Auth {
                         counted = true;
                     }
                     state = self.machine_done.wait(state).unwrap();
+                }
+                #[cfg(test)]
+                if state.hold_joined_waiters && !state.release_held_waiters {
+                    state.held_waiters += 1;
+                    while !state.release_held_waiters {
+                        state = self.machine_done.wait(state).unwrap();
+                    }
                 }
                 if let Some(result) = slot.as_ref().and_then(|slot| {
                     slot.lock()
@@ -605,21 +622,36 @@ fn admit(
         return Err("phone access answers only on this machine".into());
     }
     let name = host.map(host_name).unwrap_or_default();
+    // The Host check's lookup, kept for the owner check below: an
+    // unresolved-owner read is not cached across requests, so
+    // re-reading here would repeat `status`+`whois` (two CLI
+    // budgets) within this one admission. A later request still
+    // retries (nothing is kept across requests by this).
+    let mut looked_up = None;
     let named = match name.as_str() {
         "127.0.0.1" | "localhost" | "::1" => true,
         "" => false,
-        name => machine().is_ok_and(|machine| {
-            machine
-                .name
-                .is_some_and(|own| own.eq_ignore_ascii_case(name))
-        }),
+        name => {
+            let found = machine();
+            let named = found.as_ref().is_ok_and(|machine| {
+                machine
+                    .name
+                    .as_ref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(name))
+            });
+            looked_up = Some(found);
+            named
+        }
     };
     if !named {
         return Err("phone access answers only as this machine or its own tailnet name".into());
     }
     match login {
         Some(login) => {
-            let machine = machine()?;
+            let machine = match looked_up {
+                Some(found) => found?,
+                None => machine()?,
+            };
             if !machine.owner.is_empty() {
                 if machine.owner == login {
                     Ok(())
@@ -1609,6 +1641,49 @@ mod tests {
     }
 
     #[test]
+    fn one_admission_looks_the_machine_up_once_not_twice() {
+        // The Host check and the owner check share one admission: an
+        // unresolved-owner read is not cached across requests, so
+        // looking it up again here would repeat `status`+`whois` (two
+        // CLI budgets) inside a single request.
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let unresolved = || {
+            calls.set(calls.get() + 1);
+            machine("", true)
+        };
+        assert_eq!(
+            admit(
+                loopback,
+                Some("box.tail1.ts.net"),
+                Some("me@example.com"),
+                false,
+                unresolved
+            ),
+            Err("Tailscale did not report this machine's owner; update Tailscale".into())
+        );
+        assert_eq!(calls.get(), 1, "one admission, one machine lookup");
+        // Preserve: a loopback Host skips the name lookup, so the
+        // single lookup is the owner check's.
+        let calls = std::cell::Cell::new(0);
+        let owner = || {
+            calls.set(calls.get() + 1);
+            machine("me@example.com", true)
+        };
+        assert!(
+            admit(
+                loopback,
+                Some("127.0.0.1:47472"),
+                Some("me@example.com"),
+                false,
+                owner
+            )
+            .is_ok()
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
     fn what_tailscale_says_of_this_machine_is_read_again_after_five_minutes() {
         let auth = Auth {
             local: false,
@@ -1840,11 +1915,12 @@ mod tests {
 
     #[test]
     fn a_waiter_gets_the_flight_it_joined_not_a_later_one() {
-        // Flight N fails (nothing cached); callers released at the same
-        // moment race the N waiters for the lock and may complete a
-        // later flight before a given N waiter reacquires it. Every N
-        // waiter must still receive flight N's failure, never the
-        // later flight's result.
+        // Flight N fails (nothing cached). Its waiters are held after
+        // waking — before they read their slot — while this test
+        // completes flight N+1, so every N waiter certainly still
+        // receives flight N's failure, never the later flight's
+        // result. The hold makes that ordering deterministic instead
+        // of depending on which thread reacquires the lock first.
         for round in 0..50 {
             let auth = Arc::new(Auth {
                 local: false,
@@ -1853,19 +1929,36 @@ mod tests {
                 machine_done: Condvar::new(),
                 push: None,
             });
+            auth.machine.lock().unwrap().hold_joined_waiters = true;
             let start = Instant::now();
             let latch = ReleaseLatch::new();
-            let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let provider = {
                 let auth = Arc::clone(&auth);
                 let latch = Arc::clone(&latch);
+                let entered = Arc::clone(&entered);
                 std::thread::spawn(move || {
                     auth.machine_at(start, move || -> Result<Machine, String> {
+                        entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         latch.wait_open();
                         Err("flight-n".to_string())
                     })
                 })
             };
+            // Confirm (bounded) the designated provider entered its
+            // read before spawning the waiters: starting the thread
+            // first does not prove it owns the flight. If a waiter
+            // ran first and cached `waiter-provider@x`, `await_waiting`
+            // could never observe eight waiters (same pattern as the
+            // panic test below).
+            let entered_deadline = Instant::now() + Duration::from_secs(10);
+            while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < entered_deadline,
+                    "round {round}: the provider never entered its read"
+                );
+                std::thread::yield_now();
+            }
             let waiters: Vec<_> = (0..8)
                 .map(|_| {
                     let auth = Arc::clone(&auth);
@@ -1875,30 +1968,32 @@ mod tests {
                 })
                 .collect();
             await_waiting(&auth, 8);
-            let later: Vec<_> = (0..6)
-                .map(|_| {
-                    let auth = Arc::clone(&auth);
-                    let go = Arc::clone(&go);
-                    std::thread::spawn(move || {
-                        while !go.load(std::sync::atomic::Ordering::SeqCst) {
-                            std::thread::yield_now();
-                        }
-                        auth.machine_at(start, || machine("later@x", true))
-                    })
-                })
-                .collect();
-            go.store(true, std::sync::atomic::Ordering::SeqCst);
             latch.release();
             assert_eq!(provider.join().unwrap(), Err("flight-n".to_string()));
+            // Wait (bounded) until every waiter is held before its
+            // slot read, then complete flight N+1 while they are held.
+            let held_deadline = Instant::now() + Duration::from_secs(10);
+            while auth.machine.lock().unwrap().held_waiters < 8 {
+                assert!(
+                    Instant::now() < held_deadline,
+                    "round {round}: waiters never reached the hold"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                auth.machine_at(start, || machine("later@x", true))
+                    .unwrap()
+                    .owner,
+                "later@x"
+            );
+            auth.machine.lock().unwrap().release_held_waiters = true;
+            auth.machine_done.notify_all();
             for waiter in waiters {
                 assert_eq!(
                     waiter.join().unwrap(),
                     Err("flight-n".to_string()),
                     "round {round}: waiter received a later flight's result"
                 );
-            }
-            for handle in later {
-                let _ = handle.join().unwrap();
             }
         }
     }

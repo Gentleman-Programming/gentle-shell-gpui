@@ -221,9 +221,12 @@ pub fn send(agent: &ureq::Agent, post: &Post) -> Result<(), String> {
 }
 
 /// This host's MagicDNS name when it is a `*.ts.net` one, for `Click`.
+/// Name-only read: the owner-login `whois` enrichment of `status()`
+/// would only widen the window between a waiting transition and
+/// the question read that follows in `push::notify`.
 pub fn tailnet_name() -> Option<String> {
     crate::tailnet::Tailscale::find()
-        .and_then(|tailscale| tailscale.status())
+        .and_then(|tailscale| tailscale.status_for_name())
         .ok()?
         .name
         .filter(|name| name.ends_with(".ts.net"))
