@@ -2092,12 +2092,14 @@ export function todoProgress(tasks) {
 
 // A message sent from this phone that its session hasn't shown yet: the reader's
 // bubble with its state under it, or why it may not have got there and what to do.
-function sentBubble(e, { retry, edit, discard, blocked, closed }) {
+// `here`: it was sent from the conversation on screen.
+function sentBubble(e, { retry, edit, discard, blocked, closed, here }) {
   const button = (name, act, disabled = false) =>
     h('button', { class: 'btn sec small', type: 'button', disabled, 'data-key': `sent-${e.id}-${name}`, onclick: () => act(e) }, ui(name));
   const note = e.error
     ? [h('p', { class: 'line bad', role: 'alert' }, ui(e.refused ? 'send_not_sent' : 'send_unconfirmed', { error: e.error })),
-      h('div', { class: 'acts' }, button('send_retry', retry, blocked), button('send_edit', edit, closed), button('send_discard', discard))]
+      here ? null : h('p', { class: 'line' }, ui('send_elsewhere')),
+      h('div', { class: 'acts' }, button('send_retry', retry, blocked || !here), button('send_edit', edit, closed), button('send_discard', discard))]
     : h('p', { class: 'line', role: 'status' }, e.taken && e.steer ? icon('clock') : icon('spin', 'spin'),
       ui(!e.taken ? 'send_sending' : e.steer ? 'send_queued' : 'send_waiting'));
   return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, e.text), imageStrip(e.images), note));
@@ -2157,12 +2159,16 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
 
 // What this phone sent to a session. It outlives the screen, so leaving a
 // conversation loses no message. `sent` holds what the session hasn't shown
-// yet, in order: {id, text, images, steer, taken (the host has it), error (why
-// it may not have got there), refused (it didn't, for sure), shown (the session
-// did, 'maybe' when that is a guess)}; `seen` the times of the user messages the
-// session showed, which name them, null before the first look; `file` the
-// conversation those are from; `changed` draws the screen that shows it.
+// yet, in order: {id, text, images, steer, file (the conversation it was sent
+// from, null before the first look), taken (the host has it), error (why it may
+// not have got there), refused (it didn't, for sure), shown (the session did,
+// 'maybe' when that is a guess), idle (a snapshot of an idle agent came without
+// it)}; `seen` the times of the user messages the session showed, which name
+// them, null before the first look; `file` the conversation shown last, null
+// when the host doesn't say; `changed` tells the screen that shows it, if any,
+// that a send got its answer.
 const newOutbox = () => ({ sent: [], seen: null, file: null, changed: null });
+const isHere = (outbox, e) => e.file == null || e.file === outbox.file;
 let sentId = 0;
 
 // A session transcript, built from its snapshot and live records. The
@@ -2182,6 +2188,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     ended: null,
     model: null,
     queue: [],
+    unnamed: 0, // how many more the snapshot counted in it, whose text nobody told
     dirty: new Set(),
     reset: true,
     surfaces: new Map(), // id -> {snap, owner}: the latest of each surface, drawn at its first call
@@ -2270,17 +2277,18 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     return text.startsWith(AGENT_WAKE) ? null : text;
   }
 
-  // Which of `sent` the session shows as `text`: the oldest with its words, one
-  // with an error only when no other has them. Gentle Shell writes `/skill:…`
-  // out, and may add notes on the photos after the text. How it writes any other
-  // command out nobody knows: the oldest that `may` be it.
+  // Which of `sent`, from this conversation, the session shows as `text`: the
+  // oldest with its words, one with an error only when no other has them. Gentle
+  // Shell writes `/skill:…` out, and may add notes on the photos after the text.
+  // How it writes any other command out nobody knows: the oldest that `may` be it.
   const command = (e) => /^\/(?!skill:)/.test(e.text);
   // A skill written out or as typed, alike: its name, then what follows it.
   const plain = (text) => text.replace(/^<skill name="([^"]*)"[^]*<\/skill>/, '/skill:$1').replace(/^(\/skill:\S+) \s*/, '$1\n\n').trimEnd();
   function whose(text, sent, may) {
     const shown = plain(text);
-    const same = sent.filter((e) => !e.refused && (shown === plain(e.text) || (e.images.length && shown.startsWith(`${plain(e.text)}\n\n[Image`))));
-    return same.find((e) => !e.error) || same[0] || sent.find((e) => command(e) && may(e));
+    const ours = sent.filter((e) => isHere(outbox, e));
+    const same = ours.filter((e) => !e.refused && (shown === plain(e.text) || (e.images.length && shown.startsWith(`${plain(e.text)}\n\n[Image`))));
+    return same.find((e) => !e.error) || same[0] || ours.find((e) => command(e) && may(e));
   }
 
   // Whose each queued text is: `mine` those sent from here, `others` the rest.
@@ -2303,12 +2311,21 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     const mine = whose(text, outbox.sent.filter((e) => !(first && e.error)), (e) => !e.steer && !e.error);
     if (mine) mine.shown = first || (command(mine) && text !== mine.text) ? 'maybe' : 'yes';
     outbox.sent = outbox.sent.filter((e) => e !== mine);
-    return mine;
   }
 
   // What the queue lists the agent has, though the answer to the send was lost.
   function confirm() {
     for (const e of queueOwners().mine) Object.assign(e, { taken: true, error: '' });
+  }
+
+  // The messages a snapshot only counted in the queue are the last ones the agent
+  // took: the count says nothing of one that may not have got there.
+  function claim() {
+    if (!c.unnamed) return;
+    const { mine } = queueOwners();
+    const named = outbox.sent.filter((e) => e.steer && e.taken && isHere(outbox, e) && !mine.includes(e)).slice(-c.unnamed);
+    c.queue.push(...named.map((e) => e.text));
+    c.unnamed -= named.length;
   }
 
   // The agent stopped working: of `sent`, what it took and neither showed nor
@@ -2327,22 +2344,19 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     const file = snap?.state?.sessionFile ?? null;
     const moved = outbox.file != null && file !== outbox.file; // another conversation
     outbox.file = file;
+    for (const e of outbox.sent) e.file ??= file;
     // The snapshot counts the queue but doesn't list it: the oldest went first.
     const pending = moved ? 0 : snap?.state?.pendingMessageCount;
     c.queue = c.queue.slice(Math.max(0, c.queue.length - pending));
+    c.unnamed = pending - c.queue.length || 0; // an older host gives no count
     const news = first ? users.slice(-outbox.sent.length) : users.filter((m) => m.timestamp != null && !outbox.seen.has(m.timestamp));
-    for (const m of moved ? [] : news) {
+    for (const m of news) {
       const text = userText(m);
       if (text != null) arrived(text, first);
     }
     for (const m of users) if (m.timestamp != null) outbox.seen.add(m.timestamp);
     if (moved) return unread();
-    if (pending > c.queue.length) {
-      const { mine } = queueOwners();
-      // Those whose answer was lost only for what the ones it took don't fill.
-      const rest = outbox.sent.filter((e) => e.steer && !e.refused && !mine.includes(e)).sort((a, b) => a.taken - b.taken);
-      c.queue.push(...rest.slice(c.queue.length - pending).map((e) => e.text));
-    }
+    claim();
     confirm();
   }
 
@@ -2524,10 +2538,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
           const text = userText(m);
           if (m.timestamp != null) outbox.seen?.add(m.timestamp);
           if (text != null) {
-            const images = imagesOf(m.content);
-            const mine = arrived(text);
-            // Its photos are here already: no need to fetch them.
-            push({ kind: 'user', text, images: mine?.images.length === images.length ? mine.images : images });
+            arrived(text);
+            push({ kind: 'user', text, images: imagesOf(m.content) });
           }
         } else if (m.role === 'assistant') {
           closeStream();
@@ -2628,6 +2640,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
         break;
       case 'queue_update':
         c.queue = [...(r.steering || []), ...(r.followUp || [])].map(String);
+        c.unnamed = 0;
         confirm();
         // Out of an idle agent's queue, nobody reads it.
         if (!c.working) unread(outbox.sent.filter((e) => e.steer));
@@ -2649,7 +2662,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered, prepend, queueOwners, unread };
+  return { c, loadSnapshot, applyRecord, answered, prepend, queueOwners, claim, unread };
 }
 
 export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
@@ -2659,7 +2672,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   const id = key(machineId, sessionId);
   if (!state.outboxes.has(id)) state.outboxes.set(id, newOutbox());
   const outbox = state.outboxes.get(id);
-  const { c, loadSnapshot, applyRecord, answered, prepend, queueOwners, unread } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, prepend, queueOwners, claim, unread } = transcriptModel({
     outbox,
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(id, latest),
@@ -3126,10 +3139,10 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   function drawOutbox() {
     const closed = unreachable();
     const blocked = cannotRetry();
-    const drawn = JSON.stringify([blocked, closed, outbox.sent.map((e) => [e.id, e.taken, e.error])]);
+    const drawn = JSON.stringify([blocked, closed, outbox.sent.map((e) => [e.id, e.taken, e.error, isHere(outbox, e)])]);
     if (drawn !== outboxEl.dataset.drawn) {
       outboxEl.dataset.drawn = drawn;
-      refill(outboxEl, outbox.sent.map((e) => sentBubble(e, { retry, edit, discard, blocked, closed })));
+      refill(outboxEl, outbox.sent.map((e) => sentBubble(e, { retry, edit, discard, blocked, closed, here: isHere(outbox, e) })));
     }
     if (!outbox.sent.length) return outboxEl.remove();
     tx.querySelector(':scope > .line.first')?.remove();
@@ -3365,7 +3378,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   async function dispatch(text, photos, unsure = false) {
     // The agent about to start with another one counts as working.
     const steer = isWorking() || outbox.sent.some((x) => x.taken && !x.steer);
-    const e = { id: ++sentId, text, images: photos, steer, taken: false, error: '', refused: false, shown: '' };
+    const e = { id: ++sentId, text, images: photos, steer, file: outbox.file, taken: false, error: '', refused: false, shown: '', idle: false };
     outbox.sent.push(e);
     drawChrome();
     const cmd = { type: steer ? 'steer' : 'prompt', message: text };
@@ -3389,7 +3402,29 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     }
     clearTimeout(limit);
     // Its screen may have been left, and another opened.
-    outbox.changed?.();
+    outbox.changed?.(e);
+  }
+
+  // The answer to `e`, maybe sent before this screen: the last snapshot may have
+  // counted it in the queue, or come without it.
+  function onAnswer(e) {
+    claim();
+    if (e.taken && e.idle) checkUnread();
+    drawChrome();
+  }
+
+  // What the host took and the idle agent's session still doesn't show a moment
+  // later was not read. Not one no snapshot came without: the agent may be slow
+  // to start with it.
+  function checkUnread() {
+    clearTimeout(unreadTimer);
+    const waiting = c.working || !c.told ? [] : outbox.sent.filter((e) => e.taken && e.idle);
+    if (!waiting.length) return;
+    unreadTimer = setTimeout(() => {
+      if (c.working) return;
+      unread(waiting);
+      drawChrome();
+    }, 5000);
   }
 
   function discard(e) {
@@ -3398,7 +3433,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   }
 
   function retry(e) {
-    if (cannotRetry()) return;
+    if (cannotRetry() || !isHere(outbox, e)) return;
     discard(e);
     dispatch(e.text, e.images, !e.refused);
   }
@@ -3985,17 +4020,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         schedule();
         refreshAll();
         c.told = true;
-        // It may be from just before a message was taken; one still not shown
-        // a moment later, with the agent idle, was not read.
-        const waiting = c.working ? [] : outbox.sent.filter((e) => e.taken);
-        clearTimeout(unreadTimer);
-        if (waiting.length) {
-          unreadTimer = setTimeout(() => {
-            if (c.working) return;
-            unread(waiting);
-            drawChrome();
-          }, 5000);
-        }
+        // It may be from just before a message was taken.
+        if (!c.working) for (const e of outbox.sent) if (!e.error) e.idle = true;
+        checkUnread();
       },
       record(r) {
         if (!c.loaded) return;
@@ -4015,6 +4042,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         c.working = false;
         c.replaced = null;
         c.queue = [];
+        c.unnamed = 0;
         unread();
         live.close();
         c.linked = true;
@@ -4062,7 +4090,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     drawChrome();
   }
 
-  outbox.changed = drawChrome;
+  outbox.changed = onAnswer;
   drawChrome();
   drawThumbs();
   const stopTick = every(1000, tick);
@@ -4079,6 +4107,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     streamDown: () => !c.linked,
     leave() {
       left = true;
+      if (outbox.changed === onAnswer) outbox.changed = null;
       drawNote();
       clearTimeout(unreadTimer);
       live.close();

@@ -2507,6 +2507,7 @@
   "phone.ui.send_not_sent": "No se envió: {error}",
   "phone.ui.send_unconfirmed": "No se pudo confirmar si llegó: {error}",
   "phone.ui.send_unread": "el agente se detuvo y la conversación no lo muestra",
+  "phone.ui.send_elsewhere": "Lo escribiste en otra conversación de esta sesión. Editar lo trae aquí.",
   "phone.ui.send_retry": "Reintentar",
   "phone.ui.send_edit": "Editar",
   "phone.ui.send_discard": "Descartar",

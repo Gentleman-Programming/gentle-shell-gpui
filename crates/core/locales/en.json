@@ -2507,6 +2507,7 @@
   "phone.ui.send_not_sent": "Not sent: {error}",
   "phone.ui.send_unconfirmed": "Couldn’t confirm that it arrived: {error}",
   "phone.ui.send_unread": "the agent stopped and the conversation doesn’t show it",
+  "phone.ui.send_elsewhere": "Written in another conversation of this session. Edit brings it here.",
   "phone.ui.send_retry": "Retry",
   "phone.ui.send_edit": "Edit",
   "phone.ui.send_discard": "Discard",
