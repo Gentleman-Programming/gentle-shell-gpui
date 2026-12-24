@@ -889,7 +889,8 @@ pub enum Edit {
     /// context-less entry keeps its action there, so each key that runs the
     /// action everywhere gets one, marked `"terminal": true`. `false` removes
     /// those entries (and the plain ones an earlier build wrote on a
-    /// default key); a chord the person wrote by hand stays.
+    /// default key without a context); a chord the person wrote by hand
+    /// stays.
     InTerminal(bool),
 }
 
@@ -921,7 +922,8 @@ pub fn edit(
     let parsed = parse(text);
     let remove: Vec<usize> = match edit {
         // Only the entries the switch wrote (marked, or plain on a default
-        // key): one the person gave a context or another field is theirs.
+        // key without a context): one the person gave a context or another
+        // field, or wrote by hand on another key, is theirs.
         Edit::InTerminal(false) => bare_entries(&root, action, defaults, parsed.leader.as_deref()),
         Edit::InTerminal(true) => Vec::new(),
         _ => own_entries(action, defaults, &parsed.bindings)
@@ -1018,9 +1020,11 @@ pub fn edit(
 /// The `bindings` entries the Shortcuts page's "In terminal" off removes:
 /// the ones the switch wrote, which carry `"terminal": true`, and the plain
 /// ones (only `keys` and `action`) its earlier build wrote, on one of the
-/// action's default keys: those are what the switch can write again. A plain
-/// entry on other keys was written by hand and stays. The keys are read as
-/// the parser reads them, the word `leader` in place of the file's leader.
+/// action's default keys that have no context: those are what the switch
+/// can write again. A plain entry on other keys was written by hand and
+/// stays, a global one on the keys of a default bound in a context too.
+/// The keys are read as the parser reads them, the word `leader` in place
+/// of the file's leader.
 fn bare_entries(
     root: &serde_json::Map<String, Value>,
     action: &str,
@@ -1074,7 +1078,7 @@ fn switch_entry(
             2 => expand_leader(keys, leader).is_some_and(|keys| {
                 defaults
                     .iter()
-                    .any(|d| d.action == action && same_keys(&d.keys, &keys))
+                    .any(|d| d.action == action && d.context.is_none() && same_keys(&d.keys, &keys))
             }),
             3 => object.get("terminal") == Some(&Value::Bool(true)),
             _ => false,
@@ -3104,5 +3108,28 @@ mod tests {
                 "{keys}"
             );
         }
+    }
+    /// A plain two-field entry on the keys of a default that exists only in
+    /// a context is the person's own global binding (the switch writes none
+    /// for a key bound in a context): off leaves it.
+    #[test]
+    fn in_terminal_off_keeps_a_global_entry_on_a_context_only_default_key() {
+        let defaults = vec![
+            key("ctrl-a", "input::MoveHome", Some("Input")),
+            key("cmd-e", "input::MoveHome", None),
+        ];
+        let file = r#"{"bindings": [
+            { "keys": "ctrl-a", "action": "input::MoveHome" },
+            { "keys": "cmd-e", "action": "input::MoveHome" }
+        ]}"#;
+        let out = edit(file, "input::MoveHome", &Edit::InTerminal(false), &defaults).unwrap();
+        assert!(
+            out.contains(r#""keys": "ctrl-a", "action": "input::MoveHome""#),
+            "the global binding on the contextual default stays: {out}"
+        );
+        assert!(
+            !out.contains("cmd-e"),
+            "the context-less default's entry goes: {out}"
+        );
     }
 }
