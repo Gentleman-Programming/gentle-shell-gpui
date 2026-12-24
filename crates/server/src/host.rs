@@ -6192,4 +6192,95 @@ mod tests {
             assert!(Options::parse(&args(wrong)).is_err(), "{wrong:?}");
         }
     }
+
+    #[test]
+    fn verifier_probe_host_sessions_confirm_binding_edges() {
+        // Pins the host-side binding edges (authored equivalent probe,
+        // parent option B; verifier scratch unavailable):
+        // - a mixed input+confirm waiting session binds the FIRST
+        //   Confirm question id (an earlier Input is skipped, a later
+        //   Confirm is not bound);
+        // - an input-only waiting session emits no confirmQuestion;
+        // - an empty Confirm id is emitted verbatim as "" (current
+        //   behavior, pinned honestly, not endorsed as valid).
+        fn listed(id: &str, questions: Vec<UiRequest>) -> Session {
+            Session {
+                id: id.into(),
+                title: id.into(),
+                cwd: PathBuf::new(),
+                process: None,
+                generation: 0,
+                wake: Arc::default(),
+                launch: None,
+                bot_id: None,
+                questions,
+                running: false,
+                background: Default::default(),
+                ended: None,
+                closing: false,
+                closed: None,
+                activity: Activity::Waiting,
+                since: 0,
+                awake_since: Instant::now(),
+                last_activity: None,
+                work: Work::default(),
+                session_file: None,
+                restored: false,
+                named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
+                cancels: Default::default(),
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
+            }
+        }
+        fn confirm(id: &str) -> UiRequest {
+            UiRequest {
+                id: id.into(),
+                timeout: None,
+                method: pi_rpc::UiMethod::Confirm {
+                    title: String::new(),
+                    message: String::new(),
+                },
+            }
+        }
+        fn input(id: &str) -> UiRequest {
+            UiRequest {
+                id: id.into(),
+                timeout: None,
+                method: pi_rpc::UiMethod::Input {
+                    title: String::new(),
+                    placeholder: None,
+                },
+            }
+        }
+        let mut state = State::default();
+        state.sessions.push(listed(
+            "mixed",
+            vec![input("in1"), confirm("q-mixed"), confirm("q-second")],
+        ));
+        state
+            .sessions
+            .push(listed("input-only", vec![input("in-only")]));
+        state.sessions.push(listed("empty-id", vec![confirm("")]));
+        let sent = state.sessions();
+        assert_eq!(sent["sessions"][0]["state"], json!("waiting"));
+        assert_eq!(
+            sent["sessions"][0]["confirmQuestion"],
+            json!("q-mixed"),
+            "first Confirm binds; the earlier Input is skipped and the later Confirm is not bound"
+        );
+        assert_eq!(sent["sessions"][1]["state"], json!("waiting"));
+        assert_eq!(
+            sent["sessions"][1].get("confirmQuestion"),
+            None,
+            "input-only waiting session carries no confirmQuestion"
+        );
+        assert_eq!(sent["sessions"][2]["state"], json!("waiting"));
+        assert_eq!(
+            sent["sessions"][2]["confirmQuestion"],
+            json!(""),
+            "current behavior: an empty Confirm id is emitted verbatim"
+        );
+    }
 }

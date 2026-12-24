@@ -705,4 +705,65 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(state);
     }
+
+    #[test]
+    fn verifier_probe_push_binding_never_substitutes_replacement() {
+        // Pins the push-side binding (authored equivalent probe,
+        // parent option B; verifier scratch unavailable):
+        // - q1 bound at the working->waiting transition is never
+        //   replaced by q2 (waiting->waiting is no new transition);
+        // - a waiting snapshot naming no question fails closed
+        //   (confirm:false, question:null);
+        // - an unreachable machine is ignored entirely.
+        let key = ("mac".to_string(), "s1".to_string());
+        let waiting_on = |question: Option<&str>| {
+            let mut value = machines("waiting");
+            if let Some(question) = question {
+                value[0]["sessions"][0]["confirmQuestion"] = json!(question);
+            }
+            states(&value)
+        };
+        let working = states(&machines("working"));
+        let on_q1 = waiting_on(Some("q1"));
+        let found = changes(&working, &on_q1);
+        assert_eq!(
+            found,
+            vec![(key.clone(), Change::NeedsYou, Some("q1".to_string()))]
+        );
+        let bound = found[0].2.clone();
+        // A replacement asked while still waiting is no new transition:
+        // nothing re-binds, so no later snapshot can substitute q2.
+        let on_q2 = waiting_on(Some("q2"));
+        assert_eq!(
+            changes(&on_q1, &on_q2),
+            vec![],
+            "waiting->waiting replacement yields no new transition"
+        );
+        let (_, title, name, _) = &on_q1[&key];
+        let note = message(&key, (title, name), &Change::NeedsYou, bound.as_deref());
+        assert_eq!(
+            (&note["confirm"], &note["question"]),
+            (&json!(true), &json!("q1")),
+            "the question bound at the transition, never the replacement"
+        );
+        // Missing question fails closed: no Approve/Deny at all.
+        let found_none = changes(&working, &waiting_on(None));
+        assert_eq!(found_none, vec![(key.clone(), Change::NeedsYou, None)]);
+        let note_none = message(
+            &key,
+            (title, name),
+            &Change::NeedsYou,
+            found_none[0].2.as_deref(),
+        );
+        assert_eq!(
+            (&note_none["confirm"], &note_none["question"]),
+            (&json!(false), &json!(null))
+        );
+        // An unreachable machine says nothing of its sessions.
+        let mut gone = machines("waiting");
+        gone[0]["sessions"][0]["confirmQuestion"] = json!("q1");
+        gone[0]["status"] = json!("unreachable");
+        assert!(states(&gone).is_empty(), "unreachable machine ignored");
+        assert_eq!(changes(&working, &states(&gone)), vec![]);
+    }
 }

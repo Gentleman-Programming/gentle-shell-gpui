@@ -1803,4 +1803,66 @@ mod tests {
         assert_eq!(Target::of(&entry("10.0.0.2", 47470, "SHA256:abc")), None);
         assert_eq!(Target::of(&entry("", 0, THIS_MACHINE)), None);
     }
+
+    #[test]
+    fn verifier_probe_seen_list_replaces_questions_atomically_and_filters_closed() {
+        // Pins the hub-side Seen::listed snapshot semantics (authored
+        // equivalent probe, parent option B; verifier scratch
+        // unavailable): a later list replaces sessions+questions
+        // together, an old snapshot keeps q1, closed-session and
+        // orphan question ids are filtered, and an empty list clears.
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        seen.listed(
+            vec![
+                session("s1", Activity::Waiting),
+                SessionInfo {
+                    closed: true,
+                    ..session("gone", Activity::Idle)
+                },
+            ],
+            vec![
+                ("s1".into(), "q1".into()),
+                ("gone".into(), "q-closed".into()),
+                ("orphan".into(), "q-orphan".into()),
+            ],
+        );
+        let old = seen.to_json(THIS, "studio", true);
+        let old_sessions = old["sessions"].as_array().unwrap();
+        assert_eq!(old_sessions.len(), 1, "closed session filtered out");
+        assert_eq!(old_sessions[0]["id"], json!("s1"));
+        assert_eq!(old_sessions[0]["confirmQuestion"], json!("q1"));
+        assert!(
+            seen.confirm_questions.iter().all(|(id, _)| id == "s1"),
+            "orphan and closed-session question ids filtered: {:?}",
+            seen.confirm_questions
+        );
+        // A later list replaces sessions and questions together.
+        seen.listed(
+            vec![
+                session("s1", Activity::Waiting),
+                session("s2", Activity::Waiting),
+            ],
+            vec![("s1".into(), "q2".into()), ("s2".into(), "q2s".into())],
+        );
+        // The old snapshot is a value: it still keeps q1.
+        assert_eq!(old["sessions"][0]["confirmQuestion"], json!("q1"));
+        let entry = seen.to_json(THIS, "studio", true);
+        let sessions = entry["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["confirmQuestion"], json!("q2"));
+        assert_eq!(sessions[1]["id"], json!("s2"));
+        assert_eq!(sessions[1]["confirmQuestion"], json!("q2s"));
+        assert!(
+            sessions.iter().all(|s| s["confirmQuestion"] != json!("q1")),
+            "no stale q1 survives the replacing list: {sessions:?}"
+        );
+        // An empty list clears both sessions and questions.
+        seen.listed(vec![], vec![]);
+        let cleared = seen.to_json(THIS, "studio", true);
+        assert_eq!(cleared["sessions"], json!([]));
+        assert_eq!(cleared["sessionsKnown"], json!(true));
+        assert!(seen.sessions.is_empty());
+        assert!(seen.confirm_questions.is_empty());
+    }
 }
