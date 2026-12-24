@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ElementExt as _, SelectableText};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
@@ -1538,10 +1539,10 @@ impl SessionView {
                     ));
                 }
                 if let Some(error) = error {
-                    column = column.child(
-                        self.expired_login_card(ix, error, cx)
-                            .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
-                    );
+                    column =
+                        column.child(self.expired_login_card(ix, error, cx).unwrap_or_else(|| {
+                            notice_card(("answer-error", ix), NoticeLevel::Error, error)
+                        }));
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1602,13 +1603,13 @@ impl SessionView {
                 Some(hint) => v_flex()
                     .w_full()
                     .gap_2()
-                    .child(notice_card(*level, text))
+                    .child(notice_card(("notice", ix), *level, text))
                     .child(hint)
                     .into_any_element(),
                 None => (*level == NoticeLevel::Error)
                     .then(|| self.expired_login_card(ix, text, cx))
                     .flatten()
-                    .unwrap_or_else(|| notice_card(*level, text))
+                    .unwrap_or_else(|| notice_card(("notice", ix), *level, text))
                     .into_any_element(),
             },
         }
@@ -1623,7 +1624,7 @@ impl SessionView {
             &gentle_core::usage::subscription::humanize_provider_id(provider),
         );
         Some(
-            notice_card(NoticeLevel::Error, &text)
+            notice_card(("expired-login", ix), NoticeLevel::Error, &text)
                 .debug_selector(move || format!("expired-login-{ix}"))
                 .child(
                     div()
@@ -1663,6 +1664,7 @@ impl SessionView {
             matches!(items.get(ix + 1), Some(Item::Notice { text, .. }) if is_balance_error(text));
         (failed && !retried).then(|| {
             notice_card(
+                ("balance-hint", ix),
                 NoticeLevel::Info,
                 &language::text(cx, "session.view.balance_hint"),
             )
@@ -4148,7 +4150,13 @@ fn folder_missing_action(
         .child(style(ActionButton::new(id).small()))
 }
 
-fn notice_card(level: NoticeLevel, text: &str) -> Div {
+/// A notice of the conversation: an error, a retry, a warning. Its text
+/// shows, selects and copies as written, never read as Markdown. Its
+/// selection stays inside it: plain text has no place in the reading order of
+/// the answers' text views, so a drag reaching both would copy them out of
+/// order and skip answers in between.
+fn notice_card(id: impl Into<ElementId>, level: NoticeLevel, text: &str) -> Div {
+    let id = id.into();
     let (icon, color) = match level {
         NoticeLevel::Info => (IconName::Info, ui::muted()),
         NoticeLevel::Warning => (IconName::TriangleAlert, ui::warning()),
@@ -4180,7 +4188,9 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
                     color
                 })
                 .whitespace_normal()
-                .child(text.to_string()),
+                .cursor_text()
+                .child(SelectableText::new(id.clone(), text.to_string()))
+                .contain_text_selection(id),
         )
 }
 
