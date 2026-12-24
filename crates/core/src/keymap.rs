@@ -922,7 +922,7 @@ pub fn edit(
     let remove: Vec<usize> = match edit {
         // Only the entries the switch wrote (marked, or plain on a default
         // key): one the person gave a context or another field is theirs.
-        Edit::InTerminal(false) => bare_entries(&root, action, defaults),
+        Edit::InTerminal(false) => bare_entries(&root, action, defaults, parsed.leader.as_deref()),
         Edit::InTerminal(true) => Vec::new(),
         _ => own_entries(action, defaults, &parsed.bindings)
             .map(|b| b.index)
@@ -1019,11 +1019,13 @@ pub fn edit(
 /// the ones the switch wrote, which carry `"terminal": true`, and the plain
 /// ones (only `keys` and `action`) its earlier build wrote, on one of the
 /// action's default keys: those are what the switch can write again. A plain
-/// entry on other keys was written by hand and stays.
+/// entry on other keys was written by hand and stays. The keys are read as
+/// the parser reads them, the word `leader` in place of the file's leader.
 fn bare_entries(
     root: &serde_json::Map<String, Value>,
     action: &str,
     defaults: &[DefaultKey],
+    leader: Option<&str>,
 ) -> Vec<usize> {
     root.get("bindings")
         .and_then(Value::as_array)
@@ -1033,10 +1035,23 @@ fn bare_entries(
         .filter(|(_, entry)| {
             entry
                 .as_object()
-                .is_some_and(|object| switch_entry(object, action, defaults))
+                .is_some_and(|object| switch_entry(object, action, defaults, leader))
         })
         .map(|(index, _)| index)
         .collect()
+}
+
+/// A sequence as the parser reads it: the word `leader` in place of the
+/// file's leader. `None` when there is none to put in its place.
+fn expand_leader(keys: &str, leader: Option<&str>) -> Option<String> {
+    keys.split_whitespace()
+        .map(|stroke| match (stroke, leader) {
+            (LEADER_WORD, Some(leader)) => Some(leader),
+            (LEADER_WORD, None) => None,
+            _ => Some(stroke),
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|strokes| strokes.join(" "))
 }
 
 /// Whether one `bindings` entry is the "In terminal" switch's own, for
@@ -1045,6 +1060,7 @@ fn switch_entry(
     object: &serde_json::Map<String, Value>,
     action: &str,
     defaults: &[DefaultKey],
+    leader: Option<&str>,
 ) -> bool {
     let names_it = object
         .get("action")
@@ -1055,9 +1071,11 @@ fn switch_entry(
     };
     names_it
         && match object.len() {
-            2 => defaults
-                .iter()
-                .any(|d| d.action == action && same_keys(&d.keys, keys)),
+            2 => expand_leader(keys, leader).is_some_and(|keys| {
+                defaults
+                    .iter()
+                    .any(|d| d.action == action && same_keys(&d.keys, &keys))
+            }),
             3 => object.get("terminal") == Some(&Value::Bool(true)),
             _ => false,
         }
@@ -2633,6 +2651,41 @@ mod tests {
         )
         .unwrap();
         assert!(entries(&out).is_empty(), "{out}");
+    }
+
+    /// A file an earlier build wrote spells a default key with the word
+    /// `leader`: off still removes the plain two-field entry, read with the
+    /// file's leader in place of the word; under another leader the entry is
+    /// on other keys, a hand-written one, and stays.
+    #[test]
+    fn in_terminal_off_removes_an_unmarked_entry_spelled_with_the_leader_word() {
+        let file = r#"{"leader": "ctrl-a", "bindings": [
+            { "keys": "leader f", "action": "gentle::FocusFiles" },
+            { "keys": "cmd-z z", "action": "gentle::FocusFiles" }
+        ]}"#;
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::InTerminal(false),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [e("cmd-z z", Some("gentle::FocusFiles"), None)],
+            "{out}"
+        );
+        let file = r#"{"leader": "ctrl-b", "bindings": [
+            { "keys": "leader f", "action": "gentle::FocusFiles" }
+        ]}"#;
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::InTerminal(false),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(out, file);
     }
 
     /// A chord the person wrote by hand, not one of the action's defaults, is
