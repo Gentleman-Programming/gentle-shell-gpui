@@ -60,10 +60,7 @@ impl SessionView {
     ) {
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            if self.restart_ready() {
                 // The rest of the batch belongs to the backend being replaced.
                 self.restart_backend(window, cx);
                 break;
@@ -71,6 +68,14 @@ impl SessionView {
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
+    }
+
+    /// Whether a restart asked for mid-turn can go ahead: the turn ended and
+    /// no dialog waits.
+    fn restart_ready(&self) -> bool {
+        self.backend.restart_pending
+            && !self.transcript.running
+            && self.extension.dialogs.is_empty()
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -756,6 +761,29 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         self.answer_dialog_at(0, answer, window, cx);
+    }
+
+    /// Cancel the dialogs in `ids` still waiting: the person stopped the turn
+    /// that asked them. Pi ignores the answer of one it ended already; one
+    /// it still waits for is not left hanging. A restart they held back goes
+    /// ahead.
+    pub(super) fn cancel_dialogs(
+        &mut self,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        while let Some(index) = self
+            .extension
+            .dialogs
+            .iter()
+            .position(|dialog| ids.contains(&dialog.id))
+        {
+            self.answer_dialog_at(index, UiAnswer::Cancelled, window, cx);
+        }
+        if self.restart_ready() {
+            self.restart_backend(window, cx);
+        }
     }
 
     fn answer_dialog_at(

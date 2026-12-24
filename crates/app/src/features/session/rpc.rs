@@ -1515,6 +1515,17 @@ impl SessionView {
         }
         if self.busy() {
             self.live.stopping = self.turn_since();
+            // Pi ends the turn's questions with it and says nothing of them
+            // on this tab's stream; a session's server does (`resolved`).
+            let asked: Vec<String> = match self.link() {
+                Some(Link::Local(_)) => self
+                    .extension
+                    .dialogs
+                    .iter()
+                    .map(|dialog| dialog.id.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
             cx.notify();
             // Pi's Esc: take the queued messages out first so abort does not
             // resume them. A failed clear leaves them queued: abort resumes
@@ -1526,6 +1537,13 @@ impl SessionView {
                     let queued = result.map(|data| queued_text(&data)).unwrap_or_default();
                     this.request(json!({"type": "abort"}), cx, move |this, result, cx| {
                         let stopped = this.report(result).is_some();
+                        // Only once stopped: an answer before it would let
+                        // the turn go on.
+                        if stopped && !asked.is_empty() {
+                            this.in_window(cx, move |this, window, cx| {
+                                this.cancel_dialogs(&asked, window, cx);
+                            });
+                        }
                         if queued.is_empty() {
                             return;
                         }

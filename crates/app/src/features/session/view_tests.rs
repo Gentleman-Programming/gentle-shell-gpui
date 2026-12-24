@@ -5288,6 +5288,54 @@ fn double_escape_with_nothing_queued_only_stops(cx: &mut TestAppContext) {
     assert_eq!(composer_text(&view, cx), "draft");
 }
 
+/// Stopping a turn takes its open question with it, once the turn stopped: Pi
+/// ended it and says nothing of it on the tab's stream (#1388). A stop that
+/// fails leaves the question waiting.
+#[cfg(unix)]
+#[gpui::test]
+fn stopping_a_turn_cancels_its_open_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let mut stop = |fails: bool| {
+        let marker = backend.dir.join("abort-fails");
+        if fails {
+            std::fs::write(&marker, "").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
+        let before = backend
+            .read()
+            .iter()
+            .filter(|kind| *kind == "abort")
+            .count();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+        });
+        backend.settle(&view, cx, |read| {
+            read.iter().filter(|kind| *kind == "abort").count() > before
+        });
+        view.read_with(cx, |view, _| view.extension.dialogs.len())
+    };
+    assert_eq!(stop(true), 1, "the turn goes on, and so does its question");
+    assert_eq!(stop(false), 0);
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "extension_ui_response")
+    });
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let answers: Vec<&Value> = commands
+        .iter()
+        .filter(|command| command["type"] == "extension_ui_response")
+        .collect();
+    let [answer] = answers[..] else {
+        panic!("{answers:?}")
+    };
+    assert_eq!(answer["id"], "review");
+    assert_eq!(answer["cancelled"], true);
+}
+
 /// When the abort fails the queued messages are not lost and not sent: they
 /// go back to the composer, ahead of the draft, as Pi's own Esc puts them.
 #[cfg(unix)]
