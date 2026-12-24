@@ -113,7 +113,11 @@ pub(super) fn link_key(rows: &[Row<Square>], shown: &Shown) -> u64 {
     let mut hash = DefaultHasher::new();
     spans_key(rows, &[]).hash(&mut hash);
     shown.wraps_in.hash(&mut hash);
+    // Where each row ends: the same cells on rows of another width are
+    // other places.
+    rows.len().hash(&mut hash);
     for (row, cells) in rows.iter().enumerate() {
+        cells.inner.len().hash(&mut hash);
         for (col, square) in cells.inner.iter().enumerate() {
             (shown.concealed)(row, col).hash(&mut hash);
             // An `extras` id is reused once its cells are gone.
