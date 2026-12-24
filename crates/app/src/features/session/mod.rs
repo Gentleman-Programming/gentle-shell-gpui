@@ -558,9 +558,11 @@ impl SessionView {
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
             // A language chosen later: the composer and the two pickers keep
-            // the prompt they were made with until they are given the new one.
+            // the prompt they were made with until they are given the new one,
+            // and the live line its title.
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
-                this.refresh_placeholders(window, cx)
+                this.refresh_placeholders(window, cx);
+                this.sync_relay(cx);
             }),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
@@ -904,6 +906,15 @@ impl SessionView {
     /// Credentials belong to the backend fixed when this agent starts, not
     /// necessarily the choice currently saved for newly opened agents.
     pub(crate) fn credential_backend(&self) -> gentle_core::backend::Backend {
+        // This computer's server runs its agents here: a tab attached to one
+        // started no agent of its own to say so.
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|at| at.machine == gentle_core::remote_machines::THIS_MACHINE)
+        {
+            return gentle_core::backend::Backend::Local;
+        }
         self.runs_on
             .clone()
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))

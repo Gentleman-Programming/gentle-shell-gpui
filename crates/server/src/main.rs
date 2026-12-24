@@ -36,6 +36,7 @@ mod activations;
 mod assignments;
 mod bots;
 mod bridge;
+mod earlier;
 mod engram;
 mod exec;
 mod files;

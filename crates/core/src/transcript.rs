@@ -145,7 +145,7 @@ pub fn message_time(item: &Item) -> Option<i64> {
 
 /// The local day (days since the epoch) that message `ix` opens: it has a
 /// time, and the closest message before it that has one and shows
-/// (`visible`) is from another day, or there is none. `day_of` maps a
+/// (`visible`, by index) is from another day, or there is none. `day_of` maps a
 /// message's time to its local day, so each message can use the offset of
 /// its own instant (a conversation can span a daylight-saving change).
 /// Items without a time are passed over, so they never open a day.
@@ -153,14 +153,13 @@ pub fn opens_day(
     items: &[Item],
     ix: usize,
     day_of: impl Fn(i64) -> i64,
-    visible: impl Fn(&Item) -> bool,
+    visible: impl Fn(usize) -> bool,
 ) -> Option<i64> {
     let day = day_of(message_time(items.get(ix)?)?);
-    let previous = items[..ix]
-        .iter()
+    let previous = (0..ix)
         .rev()
-        .filter(|item| visible(item))
-        .find_map(message_time)
+        .filter(|&before| visible(before))
+        .find_map(|before| message_time(&items[before]))
         .map(&day_of);
     (previous != Some(day)).then_some(day)
 }
@@ -992,7 +991,7 @@ mod tests {
             said_at(Some(26 * H)), // 5: hidden below
             said_at(Some(49 * H)), // 6: the day after
         ];
-        let all = |_: &Item| true;
+        let all = |_: usize| true;
         let opened: Vec<_> = (0..items.len())
             .map(|ix| opens_day(&items, ix, day, all))
             .collect();
@@ -1009,7 +1008,7 @@ mod tests {
             ]
         );
         // A message that renders nothing does not count as the one before.
-        let but_4 = |item: &Item| message_time(item) != Some(25 * H);
+        let but_4 = |ix: usize| ix != 4;
         assert_eq!(opens_day(&items, 5, day, but_4), Some(day(26 * H)));
         // Local days: two hours west of UTC, 01:00 is still the day before…
         let west2 = |ms: i64| crate::usage::time::local_day(ms, -2 * 3_600);
