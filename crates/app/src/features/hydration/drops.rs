@@ -69,11 +69,15 @@ fn level(t: f32) -> f32 {
     landed as f32 / DROPS as f32
 }
 
-/// Water and its glint, from the theme's informational blue.
+/// Water and its glint, in the palette's fixed teal hue (172°), never the
+/// theme accent or `info`: with a minimal red-accent theme, `info` falls
+/// back to the accent, so the rain would read as blood. `teal` keeps the
+/// theme's saturation and lightness (pastel stays pastel) but pins the
+/// hue, so it never collides with the accent (see `Palette::teal`).
 fn water() -> (Hsla, Hsla) {
-    let info = ui::info();
-    let glint = hsla(info.h, info.s * 0.5, (info.l + 0.3).min(0.95), 1.);
-    (info, glint)
+    let teal = ui::teal();
+    let glint = hsla(teal.h, teal.s * 0.5, (teal.l + 0.3).min(0.95), 1.);
+    (teal, glint)
 }
 
 /// Every reminder's paint; `run` restarts it, `every` (minutes) is shown
@@ -262,12 +266,21 @@ fn card(
 
 #[cfg(test)]
 mod tests {
-    use super::{FADE, level};
+    use super::{FADE, level, water};
 
     #[test]
     fn the_glass_is_full_before_the_card_fades() {
         assert_eq!(level(0.), 0.);
         // Every drop has landed (and filled the glass) before the fade.
         assert_eq!(level(FADE.0), 1.);
+    }
+
+    #[test]
+    fn water_uses_the_fixed_teal_hue_not_the_theme_info_or_accent() {
+        // `ui::teal` pins its hue to 172° whatever the theme's accent or
+        // `info` hue is, so a red accent cannot redden the drops/glass.
+        let (body, glint) = water();
+        assert!((body.h - 172. / 360.).abs() < 0.001, "hue {}", body.h);
+        assert_eq!(glint.h, body.h);
     }
 }
