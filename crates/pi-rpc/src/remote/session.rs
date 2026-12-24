@@ -3,8 +3,9 @@
 //! backend. What the host sends for the session comes out as the
 //! [`Incoming`] items a [`crate::PiProcess`] gives, plus four events of
 //! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
-//! [`RECORD_DROPPED`]); requests go out as `request` messages and come
-//! back by id, answers as `answer`.
+//! [`RECORD_DROPPED`]); a deliberate close ends the channel with
+//! [`Incoming::Closed`]. Requests go out as `request` messages and come back
+//! by id, answers as `answer`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,6 +194,14 @@ impl RemoteSession {
                 }
             }
             Some("error") => self.refused(&mut link, message),
+            // A session closed on purpose ends the tab cleanly: no
+            // reattach and no stopped card, with or without a snapshot yet,
+            // and even while a resync is in flight. It is never the answer
+            // to the tab's own `detach` ([`wire::CLIENT_DETACHED`]), which the
+            // next arm takes to clear the resync wait.
+            Some("detached") if message["reason"].as_str() == Some(wire::SESSION_CLOSED) => {
+                self.closed(&mut link);
+            }
             Some("detached") if link.stale => link.stale = false,
             // An agent that stops before answering get_messages never sends
             // a snapshot; its detach still explains the stop. After a
@@ -287,6 +296,22 @@ impl RemoteSession {
                 error: Some(reason),
             });
         }
+    }
+
+    /// The host closed the session on purpose (by a `close`, from this
+    /// machine or another client): the tab ends as a deliberate local close
+    /// does, without the stopped card, stderr or exit. It is the
+    /// [`Incoming::Closed`] item, never an agent record, and the last one
+    /// before the channel closes.
+    fn closed(&self, link: &mut Link) {
+        if !link.following {
+            return;
+        }
+        link.following = false;
+        link.disconnect();
+        // The slot reserved beyond the backlog, as for the tab's other ends.
+        let _ = self.incoming.try_send(Incoming::Closed);
+        self.incoming.close();
     }
 
     /// The session is no longer followed: the tab shows it stopped, with why.

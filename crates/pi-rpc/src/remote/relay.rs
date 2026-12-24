@@ -89,7 +89,8 @@
 //!   when `cwd` and `resume` aren't the folder and conversation it has now. A
 //!   server that doesn't say so ignores `ifIdle` and restarts it at once.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
-//!   device attached to it gets `detached`. To a server whose `hello` says
+//!   device attached to it gets `detached` with reason [`SESSION_CLOSED`],
+//!   no `exitCode` and no `stderr`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
 //!   `"undo":<seconds>` (1 to [`MAX_UNDO_SECS`]): its agent keeps running
 //!   that long, listed `closed` and no longer saved, and attaching to it
@@ -248,14 +249,20 @@
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
 //!   or ended unanswered (its timeout passed, or its run was aborted).
-//! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
-//!   session closes or its backend stops, when a hibernated session wakes for
-//!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops. After a `restart`
-//!   whose new agent could not start, `error` says why. When the backend
-//!   stopped, it may also carry `exitCode` (number, left out when unknown) and
-//!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
-//!   only to clients that may run programs here).
+//! - `{"type":"detached","session":"…","reason":"…"}`: the answer to a
+//!   device's `detach` carries [`CLIENT_DETACHED`] and nothing more; it is
+//!   also sent when the session closes or its backend stops, when a hibernated
+//!   session wakes for a client whose forwarder could not be started (it is
+//!   let go of instead of staying attached to nothing), and when the host
+//!   stops. After a `restart` whose new agent could not start, `error` says
+//!   why. When a session's agent ends because a client closed it (or its
+//!   session is unlisted as closed), the reason is [`SESSION_CLOSED`], sent
+//!   only to devices still attached, and nothing more is carried; a device
+//!   that knows it ends the tab cleanly instead of attaching again.
+//!   When the backend stopped, it may also carry `exitCode`
+//!   (number, left out when unknown) and `stderr` (the last lines it wrote to
+//!   stderr, left out when empty and sent only to clients that may run
+//!   programs here).
 //! - `{"type":"exec_result","id":"…","code":0,"stdout":"…","stderr":"…","truncated":false}`:
 //!   how exec `id` ended ([`ExecOutput`]): its exit code (`null` when a
 //!   signal ended it) and what it printed, read as UTF-8 with invalid bytes
@@ -3338,6 +3345,19 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
 
 /// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
 pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
+/// The `detached` reason a host answers a device's `detach` with: the
+/// acknowledgement a slow tab's resync waits for before it queues again. It
+/// is never [`SESSION_CLOSED`].
+pub const CLIENT_DETACHED: &str = "the client detached";
+
+/// The `detached` reason a session closed on purpose sends: a `close`
+/// stopped its agent, or unlisted it because its agent was gone already. A
+/// device that knows it ends its tab as a deliberate close, instead of
+/// attaching to a session that is no longer there; one that doesn't
+/// reattaches as before. Only devices still attached are told it: it is
+/// never the answer to a `detach` ([`CLIENT_DETACHED`]).
+pub const SESSION_CLOSED: &str = "the session closed";
 
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.

@@ -3223,9 +3223,10 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
         "that question was already answered, or it expired"
     );
 
-    // Closing it stops the agent: attached clients are told, and it leaves
-    // the list. Either may come first: the server says each from its own
-    // thread (the attachment's forwarder, the session's follower).
+    // Closing it stops the agent: attached clients are told it closed on
+    // purpose, and it leaves the list. Either may come first: the server
+    // says each from its own thread (the attachment's forwarder, the
+    // session's follower).
     second.send(&relay::close(&session)).unwrap();
     let (mut detached, mut unlisted) = (false, false);
     while !(detached && unlisted) {
@@ -3233,7 +3234,11 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
             .unwrap_or_else(|| panic!("closed, detached: {detached}, unlisted: {unlisted}"));
         match message["type"].as_str() {
             Some("detached") => {
-                assert_eq!(message["session"], session);
+                assert_eq!(
+                    message,
+                    relay::detached(&session, relay::SESSION_CLOSED),
+                    "a deliberate close carries no stop details"
+                );
                 detached = true;
             }
             Some("sessions") => unlisted |= message["sessions"] == json!([]),
@@ -6197,7 +6202,8 @@ fn a_session_closed_with_undo_runs_hidden_until_attached_again_or_its_time_ends(
 
     // Closed again and left alone: once the window ends its agent stops.
     client.send(&relay::detach(&session)).unwrap();
-    next(&client, "detached");
+    let detached = next(&client, "detached");
+    assert_eq!(detached["reason"], relay::CLIENT_DETACHED, "{detached}");
     client.send(&relay::close_undoable(&session, 1)).unwrap();
     listed_where(&client, |l| l["sessions"][0]["closed"] == true);
     listed_where(&client, |l| l["sessions"] == json!([]));
@@ -6219,6 +6225,51 @@ fn a_session_closed_with_undo_runs_hidden_until_attached_again_or_its_time_ends(
         next(&client, "error")["message"],
         "undo must be a whole number of seconds from 1 to 600"
     );
+}
+
+/// An undoable close undone by an attach within its window leaves the
+/// session live: a later genuine crash still tells the follower the stop
+/// details (exit code and stderr, the card with Restart), never a clean
+/// close.
+#[test]
+fn an_undoable_close_undone_by_attach_keeps_the_stop_details_on_a_crash() {
+    let scratch = Scratch::new("undo-crash");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Closed with an undo window, then attached again inside it: the close
+    // is undone and the same agent keeps running.
+    client.send(&relay::close_undoable(&session, 60)).unwrap();
+    client.send(&relay::attach(&session)).unwrap();
+    loop {
+        let message =
+            plain::first_message(&client, Duration::from_secs(10)).expect("the attach's snapshot");
+        if message["type"] == "snapshot" {
+            break;
+        }
+    }
+
+    // The agent crashes on its own: the follower gets the stop and its
+    // details, not SESSION_CLOSED.
+    client
+        .send(&relay::request(&session, "1", json!({"type": "crash"})))
+        .unwrap();
+    let detached = loop {
+        let message =
+            plain::first_message(&client, Duration::from_secs(10)).expect("the crash's detach");
+        if message["type"] == "detached" && message["session"] == session.as_str() {
+            break message;
+        }
+    };
+    assert_eq!(detached["reason"], "the session's agent stopped");
+    assert_eq!(detached["exitCode"], 3);
 }
 
 #[test]
@@ -6308,6 +6359,37 @@ fn a_close_with_undo_while_another_client_follows_only_detaches_the_closing_one(
     assert_eq!(next(&other, "response")["record"]["success"], true);
     // The closing client was let go of.
     assert_eq!(next(&closing, "detached")["session"], session.as_str());
+}
+
+/// A close without undo from one client while another follows it: both are
+/// told it closed on purpose, with no stop details, and it leaves the list.
+#[test]
+fn a_close_while_another_client_follows_ends_cleanly_for_both() {
+    let scratch = Scratch::new("shared-close");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let (closing, other) = (scratch.client(), scratch.client());
+    closing
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&closing, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for client in [&closing, &other] {
+        client.send(&relay::attach(&session)).unwrap();
+        next(client, "snapshot");
+    }
+
+    closing.send(&relay::close(&session)).unwrap();
+    for client in [&closing, &other] {
+        let detached = next(client, "detached");
+        assert_eq!(detached["session"], session.as_str(), "{detached}");
+        assert_eq!(detached["reason"], relay::SESSION_CLOSED, "{detached}");
+        assert!(detached.get("exitCode").is_none(), "{detached}");
+        assert!(detached.get("stderr").is_none(), "{detached}");
+    }
+    other.send(&json!({"type": "list"})).unwrap();
+    listed_where(&other, |l| l["sessions"] == json!([]));
 }
 
 #[test]
@@ -7113,9 +7195,7 @@ fn rpc_speaks_pi_rpc_for_one_session_as_one_more_attachment() {
     let (status, said) = bridge.wait();
     assert!(!status.success());
     assert!(
-        said.contains(&format!(
-            "session {session} ended: the session's agent stopped"
-        )),
+        said.contains(&format!("session {session} ended: the session closed")),
         "{said}"
     );
 }

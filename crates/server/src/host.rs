@@ -1082,6 +1082,10 @@ struct Start {
 struct Attachment {
     session: String,
     number: u64,
+    /// Its session was closed on purpose: when this attachment ends with the
+    /// agent, the client is told [`wire::SESSION_CLOSED`], not the stop's
+    /// details.
+    closed_on_purpose: bool,
     /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
     paging: Option<crate::history::History>,
@@ -1253,6 +1257,19 @@ impl State {
 
     fn session(&mut self, id: &str) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|session| session.id == id)
+    }
+
+    /// Every attachment of session `id` follows it to a close on purpose:
+    /// when its agent ends, they are told [`wire::SESSION_CLOSED`] instead of
+    /// the stop's details.
+    fn closing_on_purpose(&mut self, id: &str) {
+        for client in &mut self.clients {
+            for attachment in &mut client.attached {
+                if attachment.session == id {
+                    attachment.closed_on_purpose = true;
+                }
+            }
+        }
     }
 
     /// Why client `via` may not attach to `id` because its agent stopped,
@@ -2611,6 +2628,7 @@ impl Server {
                     if let Some(found) = state.session(&session) {
                         found.closing = true;
                     }
+                    state.closing_on_purpose(&session);
                     process.shutdown(STOP_GRACE);
                 } else {
                     // Asleep, with no window: there is no agent to stop, and
@@ -3554,46 +3572,25 @@ impl Server {
     }
 
     /// Unlist session `id`, which has no agent left to stop, and let go of
-    /// every client that follows it, as the exit of a running one does.
+    /// every client that follows it, as the close of a running agent does:
+    /// they are told the session closed on purpose.
     fn unlist(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
-        let stopped = state
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .and_then(|session| {
-                session
-                    .ended
-                    .as_ref()
-                    .map(|_| (session.stderr_tail.clone(), session.exit_code))
-            });
         state.sessions.retain(|session| session.id != id);
         state.persist(&self.saved_path());
         state.announce();
-        let mut told = Vec::new();
+        // Told while the state is still held, as the other clean ends are:
+        // a `detach` that finds the attachment gone must not answer ahead of
+        // the clean-close reason, which a tab would take as its failure.
         for client in &mut state.clients {
             let connection = client.connection.clone();
-            let via = client.via;
             let before = client.attached.len();
             client
                 .attached
                 .retain(|attachment| attachment.session != id);
             if client.attached.len() < before {
-                told.push((connection, via));
+                let _ = connection.send(&wire::detached(id, wire::SESSION_CLOSED));
             }
-        }
-        drop(state);
-        for (connection, via) in told {
-            let (code, stderr) = stopped
-                .as_ref()
-                .map(|(tail, code)| stop_details(Some(via), tail, *code))
-                .unwrap_or((None, Vec::new()));
-            let _ = connection.send(&wire::detached_with_details(
-                id,
-                "the session's agent stopped",
-                code,
-                &stderr,
-            ));
         }
     }
 
@@ -4254,6 +4251,9 @@ impl Server {
                     );
                     break;
                 }
+                // A hosted agent's stream never carries it: only a device's
+                // followed remote session does.
+                Incoming::Closed => {}
             }
         }
         let mut state = self.state.lock().unwrap();
@@ -4292,7 +4292,7 @@ impl Server {
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
         client.attached.remove(at);
-        Ok(Some(wire::detached(session, "the client detached")))
+        Ok(Some(wire::detached(session, wire::CLIENT_DETACHED)))
     }
 
     /// Stop session `id`'s agent once `after` passes, unless its close was
@@ -4327,6 +4327,9 @@ impl Server {
             }) else {
                 return;
             };
+            if !asleep {
+                state.closing_on_purpose(&id);
+            }
             eprintln!("session {id}: closed");
             drop(state);
             if asleep {
@@ -4380,9 +4383,15 @@ impl Server {
         if let Some(refusal) = state.stopped_refusal(via, &session) {
             return Err(refusal);
         }
-        let process = match state.session(&session) {
+        // A client admitted while the session is being closed on purpose
+        // follows it to the same clean end: its attachment is marked so the
+        // agent's end tells it SESSION_CLOSED, never the stop details.
+        let (process, closing) = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
-            Some(found) => found.process.clone().ok_or("that session hibernated")?,
+            Some(found) => (
+                found.process.clone().ok_or("that session hibernated")?,
+                found.closing,
+            ),
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
@@ -4400,6 +4409,15 @@ impl Server {
         let paging = history_paging.then(crate::history::History::default);
         let gate = Gate::default();
         let records = Arc::new(records);
+        // Attached again: a close waiting to stop it is undone once the
+        // forwarder that relays the snapshot is running; one already under
+        // way (`closing`) is not undoable and ends this attachment cleanly.
+        // A failed setup above leaves the close pending.
+        let had_close = !closing
+            && state
+                .session(&session)
+                .is_some_and(|found| found.closed.is_some());
+        let client = state.client(number).ok_or(NOT_ATTACHED)?;
         let forwarder = Forwarder {
             session: session.clone(),
             tag: serial,
@@ -4414,28 +4432,45 @@ impl Server {
         client.attached.push(Attachment {
             session: session.clone(),
             number: serial,
+            closed_on_purpose: closing,
             pending,
             paging,
             forwarding: Some(Forwarding { gate, records }),
         });
-        // Attached again: a close waiting to stop it is undone.
-        if let Some(found) = state.session(&session)
-            && found.closed.take().is_some()
-        {
-            eprintln!("session {session}: close undone");
-            state.persist(&self.saved_path());
-            state.announce();
-        }
         drop(state);
         let server = self.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
                 let end = forwarder.run(Some((&messages, &state_id)));
                 server.ended(number, serial, end);
-            })
-            .map(|_| ())
-            .map_err(|err| Refusal::from(err.to_string()))
+            });
+        if let Err(err) = spawned {
+            // No forwarder to hold this attachment: let it go so a later
+            // attach starts over, and leave a pending close pending.
+            let mut state = self.state.lock().unwrap();
+            if let Some(client) = state.client(number) {
+                client
+                    .attached
+                    .retain(|attachment| attachment.number != serial);
+            }
+            return Err(Refusal::from(err.to_string()));
+        }
+        if had_close {
+            // The snapshot reaches the client through a live forwarder now:
+            // undo the close unless it started meanwhile (the close timer can
+            // fire while the state lock is released).
+            let mut state = self.state.lock().unwrap();
+            let undone = state
+                .session(&session)
+                .is_some_and(|found| !found.closing && found.closed.take().is_some());
+            if undone {
+                eprintln!("session {session}: close undone");
+                state.persist(&self.saved_path());
+                state.announce();
+            }
+        }
+        Ok(())
     }
 
     /// Attachment `serial` of client `number` stopped forwarding: a client
@@ -4491,16 +4526,21 @@ impl Server {
         let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let (code, stderr) = state
-                    .session(&attachment.session)
-                    .map(|session| session_stop_details(Some(via), session))
-                    .unwrap_or((None, Vec::new()));
-                let _ = connection.send(&wire::detached_with_details(
-                    &attachment.session,
-                    "the session's agent stopped",
-                    code,
-                    &stderr,
-                ));
+                if attachment.closed_on_purpose {
+                    let _ =
+                        connection.send(&wire::detached(&attachment.session, wire::SESSION_CLOSED));
+                } else {
+                    let (code, stderr) = state
+                        .session(&attachment.session)
+                        .map(|session| session_stop_details(Some(via), session))
+                        .unwrap_or((None, Vec::new()));
+                    let _ = connection.send(&wire::detached_with_details(
+                        &attachment.session,
+                        "the session's agent stopped",
+                        code,
+                        &stderr,
+                    ));
+                }
             }
             End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}

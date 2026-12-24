@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::super::{SessionRef, add_machine, get};
 use super::Scratch;
 use super::machines::Other;
-use crate::features::session::SessionView;
+use crate::features::session::{SessionEvent, SessionView};
 
 const SESSION: &str = "s1";
 
@@ -84,8 +84,9 @@ impl Server {
             .collect()
     }
 
-    /// The next message the app sent of `kind`.
-    fn next(&self, kind: &str, cx: &mut VisualTestContext) -> Value {
+    /// The next message the app sent of `kind`, keeping the messages seen
+    /// before it in `log` so no queued traffic skips past the assertions.
+    fn next(&mut self, kind: &str, cx: &mut VisualTestContext) -> Value {
         let mut found = None;
         until(cx, kind, |_| {
             while let Ok(message) = self.heard.try_recv() {
@@ -93,6 +94,7 @@ impl Server {
                     found = Some(message);
                     return true;
                 }
+                self.log.push(message);
             }
             false
         });
@@ -257,7 +259,7 @@ fn opening_a_session_shows_its_snapshot_then_its_events(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_prompt_from_a_remote_tab_reaches_the_host_and_its_answer_comes_back(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-prompt");
-    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
     until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
 
@@ -290,7 +292,7 @@ fn a_prompt_from_a_remote_tab_reaches_the_host_and_its_answer_comes_back(cx: &mu
 #[gpui_kit::test]
 fn a_question_is_answered_from_a_remote_tab_and_resolved_by_its_host(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-answer");
-    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
     until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
     let ask = |id: &str| {
@@ -324,7 +326,7 @@ fn a_question_is_answered_from_a_remote_tab_and_resolved_by_its_host(cx: &mut Te
 #[gpui_kit::test]
 fn closing_a_remote_tab_detaches_it(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-close");
-    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
     until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
     drop(tab);
@@ -332,6 +334,140 @@ fn closing_a_remote_tab_detaches_it(cx: &mut TestAppContext) {
     assert_eq!(
         server.next("detach", cx),
         json!({"type": "detach", "session": SESSION})
+    );
+}
+
+/// The host closed the session on purpose (from there or another client):
+/// the tab closes as a deliberate local close does, without attaching again
+/// or showing the stopped card (which only an `Exited` from the backend
+/// raises, and the close sends none).
+#[gpui_kit::test]
+fn a_session_closed_on_the_host_closes_its_remote_tab_cleanly(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-closed-clean");
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    let attaches = server.seen("attach", cx).len();
+    let closes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let asked = closes.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&tab, move |_, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::CloseRequested) {
+                asked.set(asked.get() + 1);
+            }
+        })
+    });
+
+    server.send(wire::detached(SESSION, wire::SESSION_CLOSED));
+    until(cx, "the tab to ask to close", |_| closes.get() == 1);
+    // Synchronise: a later app message answers on this same connection, so
+    // anything the close could have queued (an attach or a detach, had the
+    // close caused one) reached the host before the log is read.
+    cx.update(|_, cx| {
+        super::super::machines::close(&machine, SESSION, None, cx).unwrap();
+    });
+    server.next("close", cx);
+    // Nothing attaches again, as it would for a stopped agent, and nothing
+    // detaches: the host already let the tab go.
+    assert_eq!(server.seen("attach", cx).len(), attaches);
+    assert!(server.seen("detach", cx).is_empty());
+    assert_eq!(closes.get(), 1);
+}
+
+/// The host closed the session on purpose: the teardown that removes the
+/// tab's pane sends no new `close` back to that machine, where a replacement
+/// agent installed under the same id meanwhile would take it as its own
+/// close.
+#[gpui_kit::test]
+fn a_session_closed_by_the_host_sends_no_close_back(cx: &mut TestAppContext) {
+    use std::io::BufRead as _;
+
+    use gentle_core::remote_machines::{self, Machine as Saved};
+
+    let scratch = Scratch::new("tabs-closed-noback");
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    scratch.start(cx);
+    // A machine that runs gentle-shell-server with the close undo window,
+    // as its `hello` says.
+    let saved = Saved::over_ssh(&remote_machines::SshAddress::parse("me@studio").unwrap());
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let theirs = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (ours, _) = listener.accept().unwrap();
+    let connection = Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "here".into()).unwrap();
+    let hello = json!({
+        "type": "hello",
+        "version": 1,
+        "os": "linux",
+        "server": "0.1.37",
+        "closeUndo": true,
+    });
+    let (sent, heard) = async_channel::unbounded();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(theirs).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                let _ = sent.try_send(message);
+            }
+        }
+    });
+    cx.update(|cx| {
+        super::super::machines::serve_machine(
+            saved.clone(),
+            connection,
+            &hello,
+            vec![session(SESSION, "agent")],
+            cx,
+        )
+    });
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let blank = cx.new(|_| Blank);
+        gpui_kit::base::Root::new(blank, window, cx)
+    });
+    let tab = remote_tab(&scratch, &saved.fingerprint, cx);
+    let mut seen: Vec<Value> = Vec::new();
+    until(cx, "the attach", |_| {
+        while let Ok(message) = heard.try_recv() {
+            seen.push(message);
+        }
+        seen.iter().any(|message| message["type"] == "attach")
+    });
+    let closes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let asked = closes.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&tab, move |_, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::CloseRequested) {
+                asked.set(asked.get() + 1);
+            }
+        })
+    });
+    cx.update(|_, cx| {
+        super::super::machines::route(
+            &saved.fingerprint,
+            &wire::detached(SESSION, wire::SESSION_CLOSED),
+            cx,
+        );
+    });
+    until(cx, "the tab to ask to close", |_| closes.get() == 1);
+    // The workspace's teardown when the pane goes: closes the agent.
+    cx.update(|_, cx| tab.update(cx, |tab, cx| tab.close_agent(cx)));
+    // Let anything the teardown queued reach the machine before looking.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        while let Ok(message) = heard.try_recv() {
+            seen.push(message);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        seen.iter().all(|message| message["type"] != "close"),
+        "the tab that was let go sent a close back: {seen:?}"
     );
 }
 
