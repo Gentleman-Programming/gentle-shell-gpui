@@ -18,8 +18,11 @@
 //!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last.
-//! - `POST /api/command` `{machine,session,command}`: the Pi response.
+//!   `resolved` `{id}`, and `ended` `{reason}` last. With messages before
+//!   those, the snapshot has `historyBefore`, where to read them from.
+//! - `POST /api/command` `{machine,session,command}`: the Pi response, or
+//!   that machine's own for `{"type":"get_earlier_history","before":…}`:
+//!   `{messages,historyBefore}`, the page before that place.
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
@@ -1358,8 +1361,11 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
         }
     };
     let snapshot = &watching.snapshot;
-    let first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+    let mut first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
         "questions": snapshot["questions"]});
+    if snapshot["historyBefore"].is_string() {
+        first["historyBefore"] = snapshot["historyBefore"].clone();
+    }
     if event(&mut stream, "snapshot", &first).is_err() {
         return;
     }

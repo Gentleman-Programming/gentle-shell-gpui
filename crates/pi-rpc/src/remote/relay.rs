@@ -280,7 +280,17 @@
 //!   A fresh history invalidates both. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
-//!   inside `record.data` for a successful `get_messages` response. Other
+//!   inside `record.data` for a successful `get_messages` response. When
+//!   the conversation's file holds messages before those a snapshot without
+//!   negotiation carries (a compaction summarized them, or the line limit
+//!   left them out), `historyBefore` says where: an opaque cursor for the
+//!   host-only `{"type":"get_earlier_history","before":"…"}`, answered
+//!   `{"messages":[…],"historyBefore":"…"}` with the page before it, oldest
+//!   first (at most 50 messages and 1 MiB; one larger than that alone, its
+//!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
+//!   and the next cursor, or `null` at the first message. It reads the
+//!   file's current branch, so a later compaction doesn't expire a cursor;
+//!   one from another conversation or branch fails. Other
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
@@ -3716,7 +3726,7 @@ pub fn pane_done(id: &str, ok: &Value) -> Value {
 pub fn history_read(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
-        Some("get_history_page" | "get_history_chunk")
+        Some("get_history_page" | "get_history_chunk" | "get_earlier_history")
     )
 }
 
@@ -4927,6 +4937,9 @@ mod tests {
         assert_eq!(tagged_command(other.clone(), 4).unwrap(), other);
         let broken = json!({"type": "prompt", "message": "/gentle-ui:event nope"});
         assert!(tagged_command(broken, 4).is_err());
+        // A host read never reaches the agent.
+        let read = json!({"type": "get_earlier_history", "before": "e1"});
+        assert!(tagged_command(read, 4).is_err());
 
         let outcome = |line: Value| {
             json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
