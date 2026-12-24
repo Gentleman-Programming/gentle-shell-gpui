@@ -1,6 +1,7 @@
 //! Previews end to end: a server made host with phone access answers
 //! `GET api/previews` with what this machine serves on loopback (its HTTP
-//! servers and their page titles), and the preview gateway's port, URL and `tailscale serve`
+//! servers and their page titles), the desktop app's device hub when it
+//! answers, and the preview gateway's port, URL and `tailscale serve`
 //! command. Only servers of this machine's projects are listed: those whose
 //! process works in a session's folder or the git repository it is in. The
 //! "project's dev servers" are stub listeners here, in this test's process
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pi_rpc::remote::relay;
 use pi_rpc::remote::{Connection, Stream, plain};
@@ -111,6 +112,14 @@ impl Scratch {
         let hello = plain::first_message(&connection, Duration::from_secs(20)).expect("hello");
         plain::check_hello(&hello).unwrap();
         connection
+    }
+
+    /// The desktop app's device hub record, as the app writes it.
+    fn hub_record(&self, port: u16) {
+        let devices = self.0.join("app").join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let record = json!({"port": port, "pid": 1}).to_string();
+        std::fs::write(devices.join("hub.json"), record).unwrap();
     }
 }
 
@@ -646,10 +655,15 @@ fn previews_list_this_machines_http_servers_and_the_published_gateway() {
     let this = &machines[0];
     let mut fields: Vec<_> = this.as_object().unwrap().keys().cloned().collect();
     fields.sort();
-    assert_eq!(fields, ["error", "machine", "name", "servers"], "{this}");
+    assert_eq!(
+        fields,
+        ["devices", "error", "machine", "name", "servers"],
+        "{this}"
+    );
     assert_eq!(this["machine"], "this");
     assert!(this["name"].as_str().is_some_and(|name| !name.is_empty()));
     assert_eq!(this["error"], Value::Null, "{this}");
+    assert_eq!(this["devices"], Value::Null, "{this}");
 
     let titled = server_on(this, titled_port).expect("the titled server is listed");
     assert!(
@@ -1242,6 +1256,148 @@ fn previews_hand_out_nothing_to_open_while_the_gateway_does_not_run() {
     );
 }
 
+/// A stand-in device hub on `listener`: `/readyz` answers 200, and
+/// `/api/devices?booted=1` answers `devices` after `slow`
+/// (close-delimited, as the hub answers HTTP/1.0); every request's target,
+/// in order.
+fn hub_stub(
+    listener: TcpListener,
+    devices: &'static str,
+    slow: Duration,
+) -> Arc<std::sync::Mutex<Vec<String>>> {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    accept_each(listener, move |mut socket| {
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match socket.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => head.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let target = head.split(' ').nth(1).unwrap_or_default().to_string();
+        kept.lock().unwrap().push(target.clone());
+        if target == "/api/devices?booted=1" {
+            std::thread::sleep(slow);
+        }
+        let answer = match target.as_str() {
+            "/readyz" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string(),
+            "/api/devices?booted=1" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n\
+                 Connection: close\r\n\r\n{devices}"
+            ),
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+        };
+        let _ = socket.write_all(answer.as_bytes());
+    });
+    asked
+}
+
+/// What a stand-in device hub lists: running and shut down simulators, a
+/// physical device, one whose id can't be pinned, and an emulator.
+const HUB_DEVICES: &str = r#"{"simulators":[
+    {"id":"72136A55-52B0-4F09-816E-5F8C6B19C9BA","name":"iPad Pro 13-inch (M5)","platform":"ios","booted":true,"physical":false},
+    {"id":"F0641277-D996-439D-9639-5E68C8634C01","name":"QA iPhone","platform":"ios","booted":false,"physical":false},
+    {"id":"00008110-0001","name":"My iPhone","platform":"ios","booted":true,"physical":true},
+    {"id":"bad id","name":"Odd","platform":"ios","booted":true,"physical":false}],
+  "emulators":[{"id":"emulator-5554","name":"Pixel 9","platform":"android","booted":true}],
+  "errors":[]}"#;
+
+/// `api/previews`, asked again until its device hub was read (what runs on
+/// it, or that none answers), within 30 s.
+fn devices_read(phone: u16, prefix: &str) -> Value {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = previews(phone, prefix);
+        let devices = &answer["machines"][0]["devices"];
+        if devices.is_null() || devices["read"] == true {
+            return answer;
+        }
+        assert_eq!(devices["read"], false, "{answer}");
+        assert!(
+            Instant::now() < until,
+            "the devices were never read: {answer}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A desktop app's device hub that answers `/readyz` is listed apart, not
+/// as a server, with the simulators and emulators it says are running (no
+/// physical device, none shut down), so the phone can open the hub pinned to
+/// one; without `tailscale serve` for the gateway, its URL is null and the
+/// command suggests port 8444.
+#[test]
+fn previews_list_the_desktop_device_hub_when_it_answers() {
+    let _serial = serial();
+    let scratch = Scratch::new("hub");
+    let (phone, gateway) = (free_port(), free_port());
+    let tailscale = stand_in_tailscale(
+        &scratch,
+        &json!({"Web": {"box.tail1234.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}),
+    );
+    let (hub, hub_port) = listen();
+    let asked = hub_stub(hub, HUB_DEVICES, Duration::ZERO);
+    scratch.hub_record(hub_port);
+    let (_client, prefix) = serve(
+        &scratch,
+        phone,
+        gateway,
+        &[("GENTLE_SHELL_TAILSCALE", &tailscale)],
+    );
+    let answer = devices_read(phone, &prefix);
+    assert_eq!(
+        answer["gateway"],
+        json!({
+            "port": gateway,
+            "url": null,
+            "command": format!("tailscale serve --bg --https=8444 http://127.0.0.1:{gateway}"),
+            "key": key_of(&scratch),
+            "error": null,
+        })
+    );
+    let this = &answer["machines"][0];
+    assert_eq!(
+        this["devices"],
+        json!({"port": hub_port, "read": true, "error": null, "booted": [
+            {"id": "72136A55-52B0-4F09-816E-5F8C6B19C9BA", "name": "iPad Pro 13-inch (M5)", "platform": "ios"},
+            {"id": "emulator-5554", "name": "Pixel 9", "platform": "android"},
+        ]}),
+        "{this}"
+    );
+    assert_eq!(server_on(this, hub_port), None, "{this}");
+    // Only read; another server on this machine (another test's) may probe
+    // it as it probes every listener, with `/`.
+    // Its devices are read again in the background while the phone asks.
+    let mut asked = asked.lock().unwrap().clone();
+    asked.retain(|target| target != "/");
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked, ["/api/devices?booted=1", "/readyz"], "only read");
+}
+
+/// A device hub that answers `/readyz` but not its list is listed with no
+/// running device and why.
+#[test]
+fn previews_say_why_the_device_hub_lists_no_devices() {
+    let _serial = serial();
+    let scratch = Scratch::new("hubbad");
+    let (phone, gateway) = (free_port(), free_port());
+    let (hub, hub_port) = listen();
+    hub_stub(hub, "<html>not a list</html>", Duration::ZERO);
+    scratch.hub_record(hub_port);
+    let (_client, prefix) = serve(&scratch, phone, gateway, &[]);
+    let this = &devices_read(phone, &prefix)["machines"][0];
+    assert_eq!(
+        this["devices"],
+        json!({"port": hub_port, "booted": [], "read": true,
+            "error": "the device hub's list is unreadable"}),
+        "{this}"
+    );
+}
+
 /// The key `api/previews` hands the phone is the gateway's current one:
 /// once its file is deleted and the server started again, the new key,
 /// never the old.
@@ -1263,6 +1419,146 @@ fn previews_hand_the_phone_the_gateway_s_key_anew_once_rotated() {
     let answer = previews(phone, &prefix);
     assert_eq!(answer["gateway"]["key"], rotated, "{answer}");
     assert!(!answer.to_string().contains(&key), "{answer}");
+}
+
+/// The list never waits for the device hub: one that takes connections and
+/// says nothing is said not read yet, which isn't that nothing runs on it.
+#[test]
+fn previews_never_wait_for_the_device_hub() {
+    let _serial = serial();
+    let scratch = Scratch::new("hubmute");
+    let (phone, gateway) = (free_port(), free_port());
+    let (hub, hub_port) = listen();
+    stub(hub, None);
+    scratch.hub_record(hub_port);
+    let (_client, prefix) = serve(&scratch, phone, gateway, &[]);
+    let this = &previews(phone, &prefix)["machines"][0];
+    assert_eq!(
+        this["devices"],
+        json!({"port": hub_port, "booted": [], "read": false, "error": null}),
+        "{this}"
+    );
+    // Once it is known not to answer, there is none.
+    let this = &devices_read(phone, &prefix)["machines"][0];
+    assert_eq!(this["devices"], Value::Null, "{this}");
+}
+
+/// The recorded device hub's port is never an ordinary server's, though it
+/// isn't ready and serves pages from a project's folder: opened as one, it
+/// would be opened on no device.
+#[test]
+fn previews_never_list_the_device_hub_as_a_server() {
+    let _serial = serial();
+    let scratch = Scratch::new("hubplain");
+    let (phone, gateway) = (free_port(), free_port());
+    let (hub, hub_port) = listen();
+    stub(
+        hub,
+        Some(b"HTTP/1.0 503 Busy\r\nContent-Type: text/html\r\n\r\n<title>Hub</title>"),
+    );
+    let (page, page_port) = listen();
+    stub(
+        page,
+        Some(b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Page</title>"),
+    );
+    scratch.hub_record(hub_port);
+    let (client, prefix) = serve(&scratch, phone, gateway, &[]);
+    // The stubs' process works in this package's folder: a session's.
+    session_in(&client, &std::env::current_dir().unwrap());
+    let this = &titled_answer(phone, &prefix, page_port, "Page")["machines"][0];
+    assert_eq!(server_on(this, hub_port), None, "{this}");
+    let this = &devices_read(phone, &prefix)["machines"][0];
+    assert_eq!(this["devices"], Value::Null, "{this}");
+}
+
+/// With a device hub's record that can't be read, any server may be the hub:
+/// none is offered but those last listed while it could be, and why is said;
+/// never the hub's port, though it serves pages from a project's folder. A
+/// server that never read one lists none.
+#[test]
+fn previews_offer_no_server_that_may_be_the_device_hub() {
+    let _serial = serial();
+    let html = |title: &str| {
+        format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<title>{title}</title>")
+    };
+    let (hub, hub_port) = listen();
+    stub(hub, Some(html("Hub").leak().as_bytes()));
+    let (page, page_port) = listen();
+    stub(page, Some(html("Page").leak().as_bytes()));
+    let why = "the device hub's record can't be read: it names no port";
+    for read_once in [true, false] {
+        let scratch = Scratch::new(if read_once { "hubbad" } else { "hubnever" });
+        let (phone, gateway) = (free_port(), free_port());
+        let record = scratch.0.join("app/devices/hub.json");
+        scratch.hub_record(hub_port);
+        if !read_once {
+            std::fs::write(&record, "").unwrap();
+        }
+        let (client, prefix) = serve(&scratch, phone, gateway, &[]);
+        // The stubs' process works in this package's folder: a session's.
+        session_in(&client, &std::env::current_dir().unwrap());
+        if read_once {
+            titled_answer(phone, &prefix, page_port, "Page");
+            std::fs::write(&record, "").unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        let this = loop {
+            let this = previews(phone, &prefix)["machines"][0].clone();
+            if this["error"] != Value::Null {
+                break this;
+            }
+            assert!(Instant::now() < until, "never said: {this}");
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        assert_eq!(this["error"], why, "{this}");
+        assert_eq!(this["devices"], Value::Null, "{this}");
+        assert_eq!(server_on(&this, hub_port), None, "{this}");
+        assert_eq!(server_on(&this, page_port).is_some(), read_once, "{this}");
+    }
+}
+
+/// What the device hub couldn't list is said beside what it could: the
+/// running devices of one platform with why the other's aren't there.
+#[test]
+fn previews_say_what_the_device_hub_could_not_list() {
+    let _serial = serial();
+    let scratch = Scratch::new("hubpart");
+    let (phone, gateway) = (free_port(), free_port());
+    let (hub, hub_port) = listen();
+    hub_stub(
+        hub,
+        r#"{"simulators":[],"emulators":[{"id":"emulator-5554","name":"Pixel 9","booted":true}],
+            "errors":[{"id":"x","message":"xcrun: unable to find simctl"},"xcrun: unable to find simctl",
+                {"message":" "},{"id":"no message"},"a second one"]}"#,
+        Duration::ZERO,
+    );
+    scratch.hub_record(hub_port);
+    let (_client, prefix) = serve(&scratch, phone, gateway, &[]);
+    let this = &devices_read(phone, &prefix)["machines"][0];
+    assert_eq!(
+        this["devices"],
+        json!({"port": hub_port, "read": true,
+            "booted": [{"id": "emulator-5554", "name": "Pixel 9", "platform": "android"}],
+            "error": "xcrun: unable to find simctl; a second one"}),
+        "{this}"
+    );
+}
+
+/// A hub record whose hub is gone (nothing listens on its port) lists no
+/// devices.
+#[test]
+fn previews_list_no_devices_for_a_stale_hub_record() {
+    let _serial = serial();
+    let scratch = Scratch::new("stale");
+    let (phone, gateway) = (free_port(), free_port());
+    let gone = free_port();
+    scratch.hub_record(gone);
+    let (_client, prefix) = serve(&scratch, phone, gateway, &[]);
+    let answer = devices_read(phone, &prefix);
+    let this = &answer["machines"][0];
+    assert_eq!(this["devices"], Value::Null, "{this}");
+    assert_eq!(this["error"], Value::Null, "{this}");
+    assert_eq!(server_on(this, gone), None, "{this}");
 }
 
 /// A folder of stand-in programs (`name`, its script) the server finds
@@ -1419,6 +1715,42 @@ fn previews_wait_for_a_page_s_own_title() {
     let titles = [(commented_port, "Shop"), (untyped_port, "Docs")]
         .map(|(port, title)| titled_answer(phone, &prefix, port, title));
     assert_eq!(titles[1]["machines"][0]["error"], Value::Null);
+}
+
+/// The device hub's devices are read in the background: a hub slow to list
+/// them doesn't hold the answer, which lists the hub with none running
+/// until they are read, then with them.
+#[test]
+fn previews_list_the_device_hub_at_once_and_its_devices_once_read() {
+    let _serial = serial();
+    let scratch = Scratch::new("hubslow");
+    let (phone, gateway) = (free_port(), free_port());
+    let (hub, hub_port) = listen();
+    hub_stub(hub, HUB_DEVICES, Duration::from_secs(6));
+    scratch.hub_record(hub_port);
+    let (_client, prefix) = serve(&scratch, phone, gateway, &[]);
+
+    let asked = Instant::now();
+    let first = previews(phone, &prefix);
+    let took = asked.elapsed();
+    assert_eq!(
+        first["machines"][0]["devices"],
+        json!({"port": hub_port, "booted": [], "read": false, "error": null}),
+        "{first}"
+    );
+    assert!(
+        took < Duration::from_secs(6),
+        "it waited {took:?} for the hub"
+    );
+    let later = devices_read(phone, &prefix);
+    assert_eq!(
+        later["machines"][0]["devices"],
+        json!({"port": hub_port, "read": true, "error": null, "booted": [
+            {"id": "72136A55-52B0-4F09-816E-5F8C6B19C9BA", "name": "iPad Pro 13-inch (M5)", "platform": "ios"},
+            {"id": "emulator-5554", "name": "Pixel 9", "platform": "android"},
+        ]}),
+        "{later}"
+    );
 }
 
 /// The folders of the sessions a server keeps to bring back are its

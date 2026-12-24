@@ -114,7 +114,8 @@ Options (run, start, install):
                               not phone access's): while phone access serves,
                               it serves on loopback (127.0.0.1 and ::1) what
                               your projects serve on this machine (a dev
-                              server, its live reload), for the phone;
+                              server, its live reload, a running simulator),
+                              for the phone;
                               put it behind `tailscale serve --bg
                               --https=<port> http://127.0.0.1:<gateway port>`;
                               only this machine's owner in Tailscale gets in

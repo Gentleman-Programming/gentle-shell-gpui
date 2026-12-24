@@ -10,6 +10,9 @@
 //!   "title":"Vite App"|null,"process":"node"|null,"pid":123|null,
 //!   "name":"web-app"|null,"folder":"/Users/me/urbanmate/apps/web"|null,
 //!   "project":"/Users/me/urbanmate"|null,"command":"vite"|null}],
+//!   "devices":{"port":51576,"booted":[{"id":"<udid or adb serial>",
+//!   "name":"iPhone 17","platform":"ios"|"android"}],"read":true|false,
+//!   "error":null|"why"}|null,
 //!   "error":null|"why"}]}
 //! ```
 //!
@@ -17,7 +20,7 @@
 //!   address, all the gateway reaches
 //!   (`lsof` on macOS and other Unix systems, `/proc/net/tcp` and `tcp6` on
 //!   Linux, `netstat` on Windows), one per port, without phone access's
-//!   port, the gateway's, or this server's own. Of
+//!   port, the gateway's, the device hub's, or this server's own. Of
 //!   several processes on one port, the one the gateway reaches there
 //!   ([`reached_first`]: on 127.0.0.1, then every address, then ::1),
 //!   asked at its own address ([`addresses`]). Only a
@@ -64,6 +67,23 @@
 //!   read) is shown meanwhile and asked again after [`TITLE_RETRY`].
 //!   `title` is null until it is known. Listing fails: `error` says why,
 //!   with no servers.
+//! - Devices: the desktop app's device hub (`expo-device-hub`), from its
+//!   record `devices/hub.json` in the app's folder
+//!   (`GENTLE_SHELL_GPUI_DATA_DIR`, else the system's data folder +
+//!   `gentle-shell-gpui`), with the simulators and emulators running on it
+//!   (`GET /api/devices?booted=1` within [`DEVICES_DEADLINE`]; no physical
+//!   device, and only ids the gateway can pin the hub's page to,
+//!   `gateway::device_id`): the phone opens the hub only pinned to one of
+//!   them. It is read in the background ([`hub_devices`]), again once read
+//!   [`CACHE_FOR`] ago, and the answer, which never waits for it, has what
+//!   was last read: `read` false until first read; `devices` null without a
+//!   record, or once `GET /readyz` on its port didn't answer 2xx. `error`
+//!   says why listing them failed, or what the hub says it couldn't list
+//!   beside those it could. The recorded port is never among the servers,
+//!   whether or not a hub answers there: one that comes back would be opened
+//!   on no device. With a record that is there but can't be read, any server
+//!   may be the hub: as when the servers can't be listed, the machine's
+//!   `error` says why, with those last listed.
 //! - The gateway's URL: where `tailscale serve status --json` publishes the
 //!   gateway on this machine's current MagicDNS name, by the rule the
 //!   desktop's previews check reads it by too
@@ -119,6 +139,17 @@ const TITLE_WITHIN: usize = 64 * 1024;
 /// The longest title kept, in characters.
 const TITLE_CHARS: usize = 200;
 
+/// How long the device hub may take to answer `/readyz`.
+const READY_DEADLINE: Duration = Duration::from_secs(1);
+/// How long the device hub may take for each read of its `/readyz` answer.
+const READY_READ: Duration = Duration::from_millis(300);
+
+/// How long the device hub may take to list its running devices (it asks
+/// `simctl` and `adb`).
+const DEVICES_DEADLINE: Duration = Duration::from_secs(10);
+/// The longest device list read.
+const DEVICES_WITHIN: usize = 1024 * 1024;
+
 /// How long listing this machine's ports may take.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 const LIST_DEADLINE: Duration = Duration::from_secs(10);
@@ -164,15 +195,18 @@ pub struct Previews {
     listed: Mutex<Option<(Instant, Listed)>>,
     /// Its servers' titles, as they come.
     titles: Arc<Mutex<Titles>>,
+    /// Its device hub's running devices, as they come.
+    devices: Arc<Mutex<Devices>>,
     /// The gateway's part, as `tailscale serve` publishes it.
     published: Kept<GatewayPart>,
 }
 
-/// What this machine serves: its servers, untitled, and why they couldn't
-/// be listed.
+/// What this machine serves: its servers, untitled, its device hub's part,
+/// and why its servers couldn't be listed.
 #[derive(Clone)]
 struct Served {
     listed: Listed,
+    devices: Value,
     error: Value,
 }
 
@@ -195,6 +229,7 @@ impl Previews {
             this: Mutex::default(),
             listed: Mutex::default(),
             titles: Arc::default(),
+            devices: Arc::default(),
             published: Mutex::default(),
         }
     }
@@ -258,17 +293,36 @@ impl Previews {
             "machine": THIS,
             "name": name,
             "servers": servers,
+            "devices": served.devices,
             "error": served.error,
         })
     }
 
     /// This machine's servers, read now (when that fails, why, with those
-    /// last listed within [`LISTED_FOR`]); the titles of its servers not
-    /// known yet, asked in the background.
+    /// last listed within [`LISTED_FOR`]), and its device hub's part; the
+    /// titles of its servers not known yet, and its devices, asked in the
+    /// background.
     fn this_machine(&self) -> Served {
-        let excluded = [self.phone, self.gateway];
-        let (listed, error) = kept_list(&self.listed, self.list(&excluded), Instant::now());
-        Served { listed, error }
+        let own = [self.phone, self.gateway];
+        let (hub, listed) = match hub_port() {
+            Ok(hub) => {
+                let mut excluded = own.to_vec();
+                excluded.extend(hub);
+                (hub, self.list(&excluded))
+            }
+            // Any server may be the hub, which would be opened on no device.
+            Err(why) => (None, Err(why)),
+        };
+        let (listed, error) = kept_list(&self.listed, listed, Instant::now());
+        Served {
+            listed,
+            // Nor does the gateway open its own ports for a hub.
+            devices: hub.filter(|port| !own.contains(port)).map_or_else(
+                || Value::Null,
+                |port| hub_devices(&self.devices, port, read_hub),
+            ),
+            error,
+        }
     }
 
     /// This machine's servers, but on `excluded` ports, read now: those of
@@ -430,6 +484,213 @@ fn published_gateway(gateway: u16) -> Result<GatewayRoute> {
     Ok(gateway_route(&tailscale.serve_status()?, gateway, &host))
 }
 
+/// The port of the device hub's record `hub.json` (`{"port","pid"}`).
+fn recorded_port(record: &str) -> Option<u16> {
+    let record = serde_json::from_str::<Value>(record).ok()?;
+    u16::try_from(record["port"].as_u64()?)
+        .ok()
+        .filter(|port| *port > 0)
+}
+
+/// The port the desktop app last started its device hub on, by its record:
+/// what the gateway opens as the hub, and never as a server, whether or not
+/// a hub answers there. None without a record; why it can't be told, when
+/// there is one that can't be read: any port may be the hub's then.
+pub(crate) fn hub_port() -> Result<Option<u16>, String> {
+    match app_data_dir() {
+        Some(dir) => hub_port_in(&dir),
+        None => Ok(None),
+    }
+}
+
+/// [`hub_port`] of the app whose folder is `dir`.
+fn hub_port_in(dir: &Path) -> Result<Option<u16>, String> {
+    let unreadable = |why: &str| format!("the device hub's record can't be read: {why}");
+    match std::fs::read_to_string(dir.join("devices").join("hub.json")) {
+        Ok(record) => recorded_port(&record)
+            .map(Some)
+            .ok_or_else(|| unreadable("it names no port")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(&error.to_string())),
+    }
+}
+
+/// Whether device `id` runs on the device hub on `port`, asked now; why
+/// that can't be told.
+pub(crate) fn runs(port: u16, id: &str) -> Result<bool, String> {
+    let running = running_devices(port)?;
+    match (
+        running.booted.iter().any(|on| on["id"] == id),
+        running.error,
+    ) {
+        (false, Some(why)) => Err(why),
+        (runs, _) => Ok(runs),
+    }
+}
+
+/// Whether the device hub on `port` answers `GET /readyz` with 2xx.
+fn hub_ready(port: u16) -> bool {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, READY_DEADLINE) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(READY_DEADLINE));
+    let request = format!("GET /readyz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + READY_DEADLINE;
+    let (answer, _) = read_until(&mut stream, deadline, READY_READ, |answer| {
+        answer.contains(&b'\n')
+    });
+    status_of(&answer).is_some_and(|status| (200..300).contains(&status))
+}
+
+/// The devices running on a device hub, and what it couldn't list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Running {
+    booted: Vec<Value>,
+    error: Option<String>,
+}
+
+/// The device hub as read in the background ([`hub_devices`]).
+#[derive(Default)]
+struct Devices {
+    /// The last read: the hub's port, when it ended, and what runs on it;
+    /// none when no hub answered there.
+    read: Option<(u16, Instant, Option<Running>)>,
+    /// Whether a read is under way.
+    reading: bool,
+}
+
+/// The device hub on `port`'s part of the answer: its port and what
+/// `devices` last read running on it, with why some couldn't be listed;
+/// `read` false until read, null when no hub answered. Read again with
+/// `fetch` in the background, one read at a time, when not read within
+/// [`CACHE_FOR`]: the answer never waits for it.
+fn hub_devices(
+    devices: &Arc<Mutex<Devices>>,
+    port: u16,
+    fetch: fn(u16) -> Option<Running>,
+) -> Value {
+    let mut kept = devices.lock().unwrap();
+    let known = kept.read.as_ref().filter(|(read_on, ..)| *read_on == port);
+    let fresh = known.is_some_and(|(_, at, _)| at.elapsed() < CACHE_FOR);
+    let part = |running: Running, read: bool| json!({"port": port, "booted": running.booted, "read": read, "error": running.error});
+    let answer = match known {
+        Some((_, _, Some(running))) => part(running.clone(), true),
+        Some((_, _, None)) => Value::Null,
+        None => part(Running::default(), false),
+    };
+    if !fresh && !kept.reading {
+        let devices = devices.clone();
+        let reader = std::thread::Builder::new()
+            .name("preview-devices".into())
+            .spawn(move || {
+                let said = fetch(port);
+                let mut kept = devices.lock().unwrap();
+                kept.read = Some((port, Instant::now(), said));
+                kept.reading = false;
+            });
+        kept.reading = reader.is_ok();
+    }
+    answer
+}
+
+/// What runs on the device hub on `port`, or why that couldn't be listed;
+/// none when no hub is ready there.
+fn read_hub(port: u16) -> Option<Running> {
+    hub_ready(port).then(|| {
+        running_devices(port).unwrap_or_else(|why| Running {
+            booted: Vec::new(),
+            error: Some(why),
+        })
+    })
+}
+
+/// The devices running on the device hub on `port`, as it lists them.
+fn running_devices(port: u16) -> Result<Running, String> {
+    let silent = || "the device hub did not answer".to_string();
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&address, READY_DEADLINE).map_err(|_| silent())?;
+    let _ = stream.set_write_timeout(Some(READY_DEADLINE));
+    let request = format!("GET /api/devices?booted=1 HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    stream.write_all(request.as_bytes()).map_err(|_| silent())?;
+    // HTTP/1.0: the answer ends when the hub closes.
+    let deadline = Instant::now() + DEVICES_DEADLINE;
+    let mut answer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while answer.len() < DEVICES_WITHIN {
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Err("the device hub took too long to list its devices".into());
+        };
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return Err(silent());
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => answer.extend_from_slice(&chunk[..read]),
+            Err(_) => return Err("the device hub took too long to list its devices".into()),
+        }
+    }
+    match status_of(&answer) {
+        None => return Err(silent()),
+        Some(status) if !(200..300).contains(&status) => {
+            return Err(format!("the device hub answered {status} for its devices"));
+        }
+        Some(_) => {}
+    }
+    let (_, body) = split_answer(&answer).ok_or_else(silent)?;
+    booted_devices(body)
+}
+
+/// Of the device hub's list
+/// (`{"simulators":[…],"emulators":[…],"errors":[{"message":"…"}]}`), the
+/// devices running, as listed: no physical device, and only ids the gateway
+/// can pin the hub's page to; each unnamed one named by its id. What it says
+/// it couldn't list goes with them, each message once.
+fn booted_devices(list: &[u8]) -> Result<Running, String> {
+    let list = serde_json::from_slice::<Value>(list)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| "the device hub's list is unreadable".to_string())?;
+    let mut booted = Vec::new();
+    for (key, platform) in [("simulators", "ios"), ("emulators", "android")] {
+        for device in list[key].as_array().into_iter().flatten() {
+            if device["booted"] != true || device["physical"] == true {
+                continue;
+            }
+            let Some(id) = device["id"]
+                .as_str()
+                .filter(|id| crate::gateway::device_id(id))
+            else {
+                continue;
+            };
+            let name = device["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            booted.push(json!({"id": id, "name": name, "platform": platform}));
+        }
+    }
+    let mut errors: Vec<&str> = Vec::new();
+    for error in list["errors"].as_array().into_iter().flatten() {
+        let message = error.as_str().or_else(|| error["message"].as_str());
+        if let Some(message) = message.map(str::trim)
+            && !message.is_empty()
+            && !errors.contains(&message)
+        {
+            errors.push(message);
+        }
+    }
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    Ok(Running { booted, error })
+}
+
 /// The status of an HTTP answer's first line.
 fn status_of(answer: &[u8]) -> Option<u16> {
     let rest = answer.strip_prefix(b"HTTP/")?;
@@ -444,11 +705,12 @@ fn status_of(answer: &[u8]) -> Option<u16> {
 }
 
 /// What `stream` sends until `enough` says so, it closes, [`TITLE_WITHIN`]
-/// bytes came, or `deadline`. Whether it came whole: not cut by `deadline`
-/// or a failed read.
+/// bytes came, or `deadline`; each read within `each`. Whether it came
+/// whole: not cut by `deadline`, a read's time or a failed read.
 fn read_until(
     stream: &mut TcpStream,
     deadline: Instant,
+    each: Duration,
     enough: impl Fn(&[u8]) -> bool,
 ) -> (Vec<u8>, bool) {
     let mut answer = Vec::new();
@@ -460,7 +722,7 @@ fn read_until(
         else {
             return (answer, false);
         };
-        if stream.set_read_timeout(Some(left)).is_err() {
+        if stream.set_read_timeout(Some(left.min(each))).is_err() {
             return (answer, false);
         }
         match stream.read(&mut chunk) {
@@ -482,6 +744,52 @@ fn connect(addresses: &[SocketAddr], deadline: Instant) -> Option<TcpStream> {
         let stream = TcpStream::connect_timeout(address, left).ok()?;
         stream.set_write_timeout(Some(left)).ok()?;
         Some(stream)
+    })
+}
+
+/// The desktop app's folder: `GENTLE_SHELL_GPUI_DATA_DIR`, else the
+/// system's data folder + `gentle-shell-gpui` (as the app's `data_dir.rs`).
+fn app_data_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let system = if cfg!(windows) {
+        System::Windows(var("APPDATA").map(PathBuf::from))
+    } else if cfg!(target_os = "macos") {
+        System::MacOs
+    } else {
+        System::Unix(var("XDG_DATA_HOME").map(PathBuf::from))
+    };
+    data_dir(
+        var("GENTLE_SHELL_GPUI_DATA_DIR").map(PathBuf::from),
+        system,
+        crate::paths::home(),
+    )
+}
+
+/// The system, and its own data folder variable.
+#[derive(Debug, Clone)]
+enum System {
+    MacOs,
+    /// `%APPDATA%`.
+    Windows(Option<PathBuf>),
+    /// `$XDG_DATA_HOME`.
+    Unix(Option<PathBuf>),
+}
+
+/// The desktop app's folder: `explicit`, else in `system`'s data folder.
+fn data_dir(explicit: Option<PathBuf>, system: System, home: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir);
+    }
+    let name = "gentle-shell-gpui";
+    Some(match system {
+        System::MacOs => home?.join("Library/Application Support").join(name),
+        System::Windows(roaming) => roaming
+            .or_else(|| home.map(|home| home.join("AppData").join("Roaming")))?
+            .join(name),
+        System::Unix(xdg) => match xdg.filter(|dir| dir.is_absolute()) {
+            Some(dir) => dir.join(name),
+            None => home?.join(".local/share").join(name),
+        },
     })
 }
 
@@ -1139,7 +1447,7 @@ fn is_http(listener: &Listener) -> bool {
         let deadline = Instant::now() + CLASSIFY_DEADLINE;
         let mut stream = connect(&addresses(listener), deadline)?;
         stream.write_all(request.as_bytes()).ok()?;
-        let (answer, _) = read_until(&mut stream, deadline, |answer| {
+        let (answer, _) = read_until(&mut stream, deadline, CLASSIFY_DEADLINE, |answer| {
             speaks_http(answer).is_some()
         });
         Some(answer)
@@ -1175,7 +1483,7 @@ fn fetch_title(listener: &Listener) -> Fetched {
     if stream.write_all(request.as_bytes()).is_err() {
         return Fetched::ForNow(None);
     }
-    let (answer, whole) = read_until(&mut stream, deadline, answered);
+    let (answer, whole) = read_until(&mut stream, deadline, TITLE_DEADLINE, answered);
     title_of(&answer, whole)
 }
 
@@ -2654,6 +2962,78 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_record_names_its_port() {
+        assert_eq!(recorded_port(r#"{"port":51576,"pid":4242}"#), Some(51576));
+        assert_eq!(recorded_port(r#"{"port":51576}"#), Some(51576));
+        for bad in [
+            r#"{"pid":4242}"#,
+            r#"{"port":0,"pid":1}"#,
+            r#"{"port":70000,"pid":1}"#,
+            r#"{"port":"51576"}"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(recorded_port(bad), None, "{bad}");
+        }
+    }
+
+    /// Without a record there is no hub; one that is there but can't be read
+    /// or names no port isn't that: which port is the hub's isn't known.
+    #[test]
+    fn a_hub_record_that_cannot_be_read_is_not_none() {
+        let dir = std::env::temp_dir().join(format!("gss-hubrec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hub_port_in(&dir), Ok(None));
+        let record = dir.join("devices").join("hub.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        assert_eq!(hub_port_in(&dir), Ok(None));
+        std::fs::write(&record, r#"{"port":51576,"pid":1}"#).unwrap();
+        assert_eq!(hub_port_in(&dir), Ok(Some(51576)));
+        std::fs::write(&record, r#"{"port":51"#).unwrap();
+        assert_eq!(
+            hub_port_in(&dir),
+            Err("the device hub's record can't be read: it names no port".into())
+        );
+        // A folder in its place can't be read on any system.
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let why = hub_port_in(&dir).unwrap_err();
+        assert!(
+            why.starts_with("the device hub's record can't be read: "),
+            "{why}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hub_lists_its_running_devices_that_can_be_pinned() {
+        let list = br#"{"simulators":[
+            {"id":"A-1","name":" iPad ","booted":true},
+            {"id":"A-2","name":"Off","booted":false},
+            {"id":"A-3","name":"Phone","booted":true,"physical":true},
+            {"id":"a b","name":"Odd","booted":true},
+            {"name":"No id","booted":true}],
+          "emulators":[{"id":"emulator-5554","booted":true}]}"#;
+        assert_eq!(
+            booted_devices(list),
+            Ok(Running {
+                booted: vec![
+                    json!({"id": "A-1", "name": "iPad", "platform": "ios"}),
+                    json!({"id": "emulator-5554", "name": "emulator-5554", "platform": "android"}),
+                ],
+                error: None,
+            })
+        );
+        assert_eq!(booted_devices(b"{}"), Ok(Running::default()));
+        for bad in [&b""[..], b"[]", b"<html>"] {
+            assert_eq!(
+                booted_devices(bad),
+                Err("the device hub's list is unreadable".into())
+            );
+        }
+    }
+
+    #[test]
     fn an_answer_status_is_read_from_its_first_line() {
         assert_eq!(status_of(b"HTTP/1.1 200 OK\r\n"), Some(200));
         assert_eq!(status_of(b"HTTP/1.0 204 No Content\r\n\r\n"), Some(204));
@@ -2661,6 +3041,41 @@ mod tests {
         assert_eq!(status_of(b"SSH-2.0\r\n"), None);
         assert_eq!(status_of(b"HTTP/1.1 2"), None);
         assert_eq!(status_of(b""), None);
+    }
+
+    #[test]
+    fn the_app_folder_is_where_the_desktop_app_keeps_it() {
+        let home = || Some(PathBuf::from("/home/me"));
+        let name = "gentle-shell-gpui";
+        assert_eq!(
+            data_dir(Some("/tmp/app".into()), System::MacOs, home()),
+            Some("/tmp/app".into())
+        );
+        assert_eq!(
+            data_dir(None, System::MacOs, home()),
+            Some(PathBuf::from("/home/me/Library/Application Support").join(name))
+        );
+        assert_eq!(
+            data_dir(None, System::Unix(None), home()),
+            Some(PathBuf::from("/home/me/.local/share").join(name))
+        );
+        assert_eq!(
+            data_dir(None, System::Unix(Some("/xdg".into())), home()),
+            Some(PathBuf::from("/xdg").join(name))
+        );
+        assert_eq!(
+            data_dir(None, System::Unix(Some("rel".into())), home()),
+            Some(PathBuf::from("/home/me/.local/share").join(name))
+        );
+        assert_eq!(
+            data_dir(None, System::Windows(Some("/roaming".into())), home()),
+            Some(PathBuf::from("/roaming").join(name))
+        );
+        assert_eq!(
+            data_dir(None, System::Windows(None), home()),
+            Some(PathBuf::from("/home/me/AppData/Roaming").join(name))
+        );
+        assert_eq!(data_dir(None, System::MacOs, None), None);
     }
 
     /// The status JSONs the desktop's previews check is pinned on too
@@ -2874,6 +3289,64 @@ mod tests {
         );
         let moved = b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n";
         assert_eq!(title_of(moved, true), Fetched::ForNow(None));
+    }
+
+    /// The hub's devices as read, counted: after a while, port 1's one
+    /// device; port 2's, why not; port 3, no hub.
+    static DEVICE_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn slow_devices(port: u16) -> Option<Running> {
+        DEVICE_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        (port != 3).then(|| Running {
+            booted: (port == 1)
+                .then(|| json!({"id": "A", "name": "A", "platform": "ios"}))
+                .into_iter()
+                .collect(),
+            error: (port == 2).then(|| "down".into()),
+        })
+    }
+
+    /// Wait up to 20 s for no read of `devices` to be under way.
+    fn devices_settled(devices: &Mutex<Devices>) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while devices.lock().unwrap().reading {
+            assert!(Instant::now() < until, "the devices were never read");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_hub_s_devices_are_read_in_the_background_and_kept() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let devices = Arc::new(Mutex::new(Devices::default()));
+        // Not read yet: none, without waiting for them; asked again
+        // meanwhile, read once.
+        let none = json!({"port": 1, "booted": [], "read": false, "error": null});
+        assert_eq!(hub_devices(&devices, 1, slow_devices), none);
+        assert_eq!(hub_devices(&devices, 1, slow_devices), none);
+        devices_settled(&devices);
+        assert_eq!(DEVICE_READS.load(SeqCst), 1);
+        assert_eq!(
+            hub_devices(&devices, 1, slow_devices),
+            json!({"port": 1, "booted": [{"id": "A", "name": "A", "platform": "ios"}],
+                "read": true, "error": null})
+        );
+        // Another hub: what was read of the last isn't its.
+        assert_eq!(
+            hub_devices(&devices, 2, slow_devices),
+            json!({"port": 2, "booted": [], "read": false, "error": null})
+        );
+        devices_settled(&devices);
+        assert_eq!(
+            hub_devices(&devices, 2, slow_devices),
+            json!({"port": 2, "booted": [], "read": true, "error": "down"})
+        );
+        // No hub there: not read yet, then none.
+        let read = |on: &Value| on["read"].clone();
+        assert_eq!(read(&hub_devices(&devices, 3, slow_devices)), json!(false));
+        devices_settled(&devices);
+        assert_eq!(hub_devices(&devices, 3, slow_devices), Value::Null);
     }
 
     #[test]

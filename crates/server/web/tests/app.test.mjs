@@ -7493,11 +7493,15 @@ test('the client only reads the catalogs the host injects into it', async () => 
 });
 
 // ---------------------------------------------------------------------------
-// Previews: the web servers a project starts, opened through the host's preview
-// gateway (api/previews).
+// Previews: the web servers and simulators a project starts, opened through the
+// host's preview gateway (api/previews).
 
 const gatewayUrl = 'https://mac.tail.ts.net:8443';
 const setupCommand = 'tailscale serve --bg --https=8443 http://127.0.0.1:47473';
+const ipad = { id: '72136A55-52B0-4F09-816E-5F8C6B19C9BA', name: 'iPad Pro 13-inch (M5)', platform: 'ios' };
+const pixel = { id: '192.168.1.5:5555', name: 'Pixel 9', platform: 'android' };
+// The gateway page that opens the device hub pinned to `id`.
+const pinnedUrl = (id) => `${gatewayUrl}/__gentle/open?machine=this&port=51576&path=${encodeURIComponent(`/?__gentle_device=${encodeURIComponent(id)}`)}`;
 const previewsPayload = (url = gatewayUrl) => ({
   gateway: { port: 47473, url, command: setupCommand },
   machines: [
@@ -7505,8 +7509,8 @@ const previewsPayload = (url = gatewayUrl) => ({
       { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: '/Users/me/urbanmate/apps/web', project: '/Users/me/urbanmate', command: 'vite' },
       { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: '/Users/me/urbanmate', project: '/Users/me/urbanmate', command: 'next-server (v16.3.6)' },
       { port: 8080, title: null, process: null, pid: null },
-    ], error: null },
-    { machine: 'ssh://two', name: 'Two', servers: [], error: 'two did not answer' },
+    ], devices: { port: 51576, booted: [ipad, pixel], error: null }, error: null },
+    { machine: 'ssh://two', name: 'Two', servers: [], devices: null, error: 'two did not answer' },
   ],
 });
 
@@ -7514,11 +7518,16 @@ test('previews: the routes, the gateway open URL and the payload as the screen r
   assert.deepEqual(routeParts('#/previews'), ['previews']);
   assert.deepEqual(app.previewTarget(routeParts('#/preview/this/5173')), { machine: 'this', port: 5173 });
   assert.deepEqual(app.previewTarget(routeParts('#/preview/ssh%3A%2F%2Ftwo/5173')), { machine: two, port: 5173 });
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/this/devices')), { machine: 'this', devices: true, device: null });
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/this/devices/192.168.1.5%3A5555')), { machine: 'this', devices: true, device: pixel.id });
   for (const bad of ['#/previews', '#/preview/this', '#/preview/this/0', '#/preview/this/65536', '#/preview/this/80x', '#/preview/this/1/2', '#/s/this/5173',
-    '#/preview/this/5173/x']) {
+    '#/preview/this/5173/x', '#/preview/this/devices/bad%20id', '#/preview/this/devices/a%22b', `#/preview/this/devices/${'x'.repeat(129)}`]) {
     assert.equal(app.previewTarget(routeParts(bad)), null, bad);
   }
   assert.equal(app.previewHref(two, 5173), '#/preview/ssh%3A%2F%2Ftwo/5173');
+  assert.equal(app.previewHref('this', 'devices'), '#/preview/this/devices');
+  assert.equal(app.previewHref('this', 'devices', pixel.id), '#/preview/this/devices/192.168.1.5%3A5555');
+  assert.deepEqual(app.previewTarget(routeParts(app.previewHref(two, 'devices', ipad.id))), { machine: two, devices: true, device: ipad.id });
   assert.deepEqual(app.previewTarget(routeParts(app.previewHref(two, 3000))), { machine: two, port: 3000 });
 
   assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173), `${gatewayUrl}/__gentle/open?machine=this&port=5173`);
@@ -7526,27 +7535,35 @@ test('previews: the routes, the gateway open URL and the payload as the screen r
   assert.equal(app.previewOpenUrl('https://h/', 'a&b=c', 80), 'https://h/__gentle/open?machine=a%26b%3Dc&port=80');
   for (const url of [null, undefined, '', 'javascript:alert(1)', 'ftp://h']) assert.equal(app.previewOpenUrl(url, 'this', 5173), null, String(url));
   for (const port of [0, 65536, 1.5, '5173', null]) assert.equal(app.previewOpenUrl(gatewayUrl, 'this', port), null, String(port));
-  // The gateway's key (api/previews' gateway.key) goes along, encoded.
+  // The device hub, pinned to one running device: the gateway adds the pin to its page.
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, pixel.id), pinnedUrl(pixel.id));
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, pixel.id),
+    `${gatewayUrl}/__gentle/open?machine=this&port=51576&path=%2F%3F__gentle_device%3D192.168.1.5%253A5555`);
+  for (const device of ['', 'a b', 'a"b', 'x'.repeat(129), 7]) assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, device), null, String(device));
+  // The gateway's key (api/previews' gateway.key) goes along, encoded, before any path.
   const gatewayKey = 'ab'.repeat(32);
-  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, gatewayKey), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${gatewayKey}`);
-  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, 'a&b=c d/+%'), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=a%26b%3Dc%20d%2F%2B%25`);
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, undefined, gatewayKey), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${gatewayKey}`);
+  assert.equal(app.previewOpenUrl(gatewayUrl, two, 51576, pixel.id, gatewayKey),
+    `${gatewayUrl}/__gentle/open?machine=ssh%3A%2F%2Ftwo&port=51576&key=${gatewayKey}&path=%2F%3F__gentle_device%3D192.168.1.5%253A5555`);
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, undefined, 'a&b=c d/+%'), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=a%26b%3Dc%20d%2F%2B%25`);
   for (const key of [undefined, null, '', 7, {}]) {
-    assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, key), `${gatewayUrl}/__gentle/open?machine=this&port=5173`, String(key));
+    assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, undefined, key), `${gatewayUrl}/__gentle/open?machine=this&port=5173`, String(key));
   }
-  assert.equal(app.previewOpenUrl(null, 'this', 5173, gatewayKey), null, 'a key opens nothing without a URL');
+  assert.equal(app.previewOpenUrl(null, 'this', 5173, undefined, gatewayKey), null, 'a key opens nothing without a URL');
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, 'a b', gatewayKey), null, 'nor a device that is none');
   assert.equal(app.previewsModel({ gateway: { url: gatewayUrl, command: setupCommand, key: gatewayKey } }).gateway.key, gatewayKey);
   assert.equal(app.previewsModel({ gateway: { url: gatewayUrl, command: setupCommand, key: 7 } }).gateway.key, null);
 
   const model = app.previewsModel(previewsPayload());
   assert.deepEqual(model.gateway, { url: gatewayUrl, command: setupCommand, key: null, error: null });
   assert.equal(model.empty, false);
-  assert.deepEqual(model.machines.map((m) => [m.machine, m.name, m.servers, m.error]), [
+  assert.deepEqual(model.machines.map((m) => [m.machine, m.name, m.servers, m.devices, m.error]), [
     ['this', 'studio', [
       { port: 3000, title: null, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node', project: '/Users/me/urbanmate' },
       { port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node', project: '/Users/me/urbanmate' },
       { port: 8080, title: null, name: null, command: null, process: null, project: null },
-    ], null],
-    [two, 'Two', [], 'two did not answer'],
+    ], { port: 51576, booted: [ipad, pixel], read: true, error: null }, null],
+    [two, 'Two', [], null, 'two did not answer'],
   ]);
   // What isn't text, or is blank, is none; text is trimmed.
   assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, title: ' ', name: 7, command: ' vite ', process: {}, project: [] }] }] }).machines[0].servers,
@@ -7554,10 +7571,16 @@ test('previews: the routes, the gateway open URL and the payload as the screen r
   const unpublished = app.previewsModel(previewsPayload(null));
   assert.equal(unpublished.gateway.url, null, 'no gateway URL: nothing can be opened yet');
   assert.equal(app.previewOpenUrl(unpublished.gateway.url, 'this', 5173), null);
-  assert.equal(app.previewsModel({ gateway: { url: null, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], error: null }] }).empty, true);
+  assert.equal(app.previewsModel({ gateway: { url: null, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], devices: null, error: null }] }).empty, true);
   assert.deepEqual(app.previewsModel(null), { gateway: { url: null, command: '', key: null, error: null }, machines: [], empty: true });
-  assert.deepEqual(app.previewsModel({ machines: [{ name: 'no id' }, { machine: 'm', servers: [{ port: 0 }, { port: 'x' }, null] }] }).machines,
-    [{ machine: 'm', name: 'm', servers: [], error: null }]);
+  assert.deepEqual(app.previewsModel({ machines: [{ name: 'no id' }, { machine: 'm', servers: [{ port: 0 }, { port: 'x' }, null], devices: { port: -1 } }] }).machines,
+    [{ machine: 'm', name: 'm', servers: [], devices: null, error: null }]);
+  // A hub's running devices: only those the gateway can pin, named by their id when unnamed.
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', devices: { port: 51576, booted: [
+    { id: 'emulator-5554', name: ' ', platform: 'android' }, { id: 'bad id', name: 'x', platform: 'ios' }, { name: 'no id' }, null,
+    { id: ipad.id, name: ipad.name, platform: 'tvos' }], error: ' it failed ' } }] }).machines[0].devices,
+  { port: 51576, booted: [{ id: 'emulator-5554', name: 'emulator-5554', platform: 'android' }, { id: ipad.id, name: ipad.name, platform: null }], read: true, error: 'it failed' });
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', devices: { port: 51576 } }] }).machines[0].devices, { port: 51576, booted: [], read: true, error: null });
 
   assert.equal(app.previewsMissing(Object.assign(new Error('x'), { status: 404 })), true);
   assert.equal(app.previewsMissing(Object.assign(new Error('x'), { status: 500 })), false);
@@ -7595,7 +7618,7 @@ const previewsRoute = (reply) => async (path) => {
 };
 const linksOf = (root) => byTag(root, 'A').map((a) => a.getAttribute('href'));
 
-test('the Previews screen lists each machine’s servers, with its error, and refreshes while shown', async (t) => {
+test('the Previews screen lists each machine’s servers and simulators, with its error, and refreshes while shown', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let calls = 0;
   const { root, leaves } = page(t, [], previewsRoute(() => { calls++; return answer(previewsPayload()); }));
@@ -7604,9 +7627,10 @@ test('the Previews screen lists each machine’s servers, with its error, and re
   assert.match(textOf(root), /Looking for previews…/);
   await settle();
   const links = linksOf(root).filter((href) => href.startsWith('#/preview/'));
-  assert.deepEqual(links, ['#/preview/this/3000', '#/preview/this/5173', '#/preview/this/8080']);
+  assert.deepEqual(links, ['#/preview/this/3000', '#/preview/this/5173', '#/preview/this/8080',
+    `#/preview/this/devices/${ipad.id}`, '#/preview/this/devices/192.168.1.5%3A5555']);
   const text = textOf(root);
-  for (const shown of ['studio', 'Vite App', 'web-app · vite · :5173', 'urbanmate', 'next-server (v16.3.6) · :3000', 'Port 8080', 'Two', 'two did not answer']) assert.ok(text.includes(shown), shown);
+  for (const shown of ['studio', 'Vite App', 'web-app · vite · :5173', 'urbanmate', 'next-server (v16.3.6) · :3000', 'Port 8080', 'iPad Pro 13-inch (M5)', 'iOS simulator', 'Pixel 9', 'Android emulator', 'Two', 'two did not answer']) assert.ok(text.includes(shown), shown);
   assert.ok(!text.includes('Port 5173'), 'a named server is not named by its port');
   const rowOf = (port) => byTag(root, 'A').find((a) => a.getAttribute('href') === `#/preview/this/${port}`);
   assert.deepEqual(byTag(rowOf(3000), 'B').map((b) => b.textContent), ['urbanmate'], 'the name is the main line');
@@ -7644,7 +7668,7 @@ test('the Previews screen without a gateway URL shows how to publish it instead 
 });
 
 test('the Previews screen says when no project server runs, and when the server has no previews at all', async (t) => {
-  let reply = () => answer({ gateway: { port: 47473, url: gatewayUrl, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], error: null }] });
+  let reply = () => answer({ gateway: { port: 47473, url: gatewayUrl, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], devices: null, error: null }] });
   const { root, leaves } = page(t, [], previewsRoute(() => reply()));
   const view = app.previewsScreen();
   leaves.push(view.leave);
@@ -7664,6 +7688,8 @@ test('the Previews screen in Spanish', async (t) => {
   leaves.push(app.previewsScreen().leave);
   await settle();
   assert.match(textOf(root), /Vistas previas/);
+  assert.match(textOf(root), /Simulador de iOS/);
+  assert.match(textOf(root), /Emulador de Android/);
   assert.match(textOf(root), /Puerto 8080/);
   assert.equal(byTag(root, 'A')[0].getAttribute('aria-label'), 'Volver a la bandeja');
 });
@@ -7807,6 +7833,128 @@ test('a preview opens with the gateway key api/previews gives, in the frame, the
   frame.setAttribute('src', 'about:blank');
   await buttonNamed(root, 'Reload').click();
   assert.equal(frame.getAttribute('src'), url, 'reload opens it again with the key');
+});
+
+test('the Previews screen lists a hub with no running device without a link to it, and why it couldn’t list them', async (t) => {
+  const payload = previewsPayload();
+  payload.machines[0].devices = { port: 51576, booted: [], error: 'the device hub did not answer' };
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.equal(linksOf(root).some((href) => href.startsWith('#/preview/this/devices')), false, 'nothing to open: the hub is never opened unpinned');
+  const text = textOf(root);
+  for (const shown of ['Simulators', 'No simulators are running on this machine.', 'Couldn’t list its simulators: the device hub did not answer']) assert.ok(text.includes(shown), shown);
+});
+
+test('a simulator opens the device hub pinned to it, without commenting', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload())));
+  leaves.push(app.previewScreen({ machine: 'this', devices: true, device: pixel.id }).leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  assert.equal(frame.getAttribute('src'), pinnedUrl(pixel.id));
+  assert.equal(frame.getAttribute('title'), 'Pixel 9');
+  assert.match(textOf(byTag(root, 'H1')[0]), /Pixel 9/);
+  assert.equal(byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank').getAttribute('href'), pinnedUrl(pixel.id));
+  assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), false);
+  assert.equal(buttonNamed(root, 'Comment'), undefined, 'the hub’s own page is no page to comment on');
+});
+
+test('the simulators route opens the only running device pinned, lets you choose among several, and never opens the hub without one', async (t) => {
+  let payload = previewsPayload();
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  // Several: a choice, no frame.
+  leaves.push(app.previewScreen({ machine: 'this', devices: true, device: null }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.match(textOf(root), /Choose a running simulator/);
+  assert.deepEqual(linksOf(root).filter((href) => href?.startsWith('#/preview/')), [`#/preview/this/devices/${ipad.id}`, '#/preview/this/devices/192.168.1.5%3A5555']);
+  // One: opened pinned.
+  payload = previewsPayload();
+  payload.machines[0].devices.booted = [ipad];
+  leaves.push(app.previewScreen({ machine: 'this', devices: true, device: null }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0].getAttribute('src'), pinnedUrl(ipad.id));
+  // None, a device no longer running, a machine without a hub: why, never a frame.
+  payload.machines[0].devices.booted = [];
+  for (const [target, why] of [
+    [{ machine: 'this', devices: true, device: null }, /No simulators are running on this machine/],
+    [{ machine: 'this', devices: true, device: pixel.id }, /That simulator isn’t running anymore/],
+    [{ machine: two, devices: true, device: null }, /Couldn’t list its previews: two did not answer/],
+  ]) {
+    leaves.push(app.previewScreen(target).leave);
+    await settle();
+    assert.equal(byTag(root, 'IFRAME').length, 0, JSON.stringify(target));
+    assert.match(textOf(root), why);
+  }
+});
+
+test('a simulator’s link opened before its hub was read keeps looking, and opens by itself', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  let devices = { port: 51576, booted: [], read: false, error: null };
+  const { root, leaves } = page(t, [], previewsRoute(() => { calls++; const payload = previewsPayload(); payload.machines[0].devices = devices; return answer(payload); }));
+  const tick = async () => { t.mock.timers.tick(5000); await settle(); };
+  for (const device of [pixel.id, null]) {
+    calls = 0;
+    devices = { port: 51576, booted: [], read: false, error: null };
+    const view = app.previewScreen({ machine: 'this', devices: true, device });
+    leaves.push(view.leave);
+    await settle();
+    assert.match(textOf(root), /Looking for previews…/);
+    assert.doesNotMatch(textOf(root), /isn’t running|No simulators are running/, 'not known yet');
+    // Read, but its platform couldn't be listed: why, not that it is gone.
+    devices = { port: 51576, booted: [], read: true, error: 'adb did not answer' };
+    await tick();
+    assert.match(textOf(root), /Couldn’t list its simulators: adb did not answer/);
+    assert.doesNotMatch(textOf(root), /isn’t running anymore/);
+    devices = { port: 51576, booted: [pixel], read: true, error: null };
+    await tick();
+    const [frame] = byTag(root, 'IFRAME');
+    assert.equal(frame.getAttribute('src'), pinnedUrl(pixel.id));
+    await tick();
+    assert.equal(calls, 3, 'open: nothing more to wait for');
+    // Reload with another one started, or the list lacking it for a moment:
+    // the same frame, on the same simulator.
+    for (const booted of [[ipad, pixel], [ipad], []]) {
+      devices = { port: 51576, booted, read: true, error: null };
+      await view.revive();
+      await settle();
+      assert.equal(byTag(root, 'IFRAME')[0], frame);
+      assert.equal(frame.getAttribute('src'), pinnedUrl(pixel.id));
+      assert.match(textOf(byTag(root, 'H1')[0]), /Pixel 9/);
+    }
+    view.leave();
+  }
+});
+
+test('a simulator of a machine that could not be asked says why, not that it is gone, and opens once it answers', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const payload = previewsPayload();
+  const box = payload.machines[1];
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  for (const device of [pixel.id, null]) {
+    Object.assign(box, { devices: null, error: 'Two is not reachable' });
+    const view = app.previewScreen({ machine: two, devices: true, device });
+    leaves.push(view.leave);
+    await settle();
+    assert.match(textOf(root), /Couldn’t list its previews: Two is not reachable/);
+    assert.doesNotMatch(textOf(root), /isn’t running|No simulators are running/);
+    Object.assign(box, { devices: { port: 51576, booted: [pixel], read: true, error: null }, error: null });
+    t.mock.timers.tick(5000);
+    await settle();
+    assert.equal(byTag(root, 'IFRAME')[0].getAttribute('src'), pinnedUrl(pixel.id).replace('machine=this', 'machine=ssh%3A%2F%2Ftwo'));
+    view.leave();
+  }
+});
+
+test('the Previews screen says simulators are being looked for until the hub was read', async (t) => {
+  const payload = previewsPayload();
+  payload.machines[0].devices = { port: 51576, booted: [], read: false, error: null };
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.match(textOf(root), /Looking for running simulators…/);
+  assert.doesNotMatch(textOf(root), /No simulators are running/);
 });
 
 test('a preview without a gateway URL, or on a server without previews, shows why instead of a frame', async (t) => {

@@ -327,7 +327,7 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
             match (part.url, part.command, part.error) {
                 (Some(url), ..) => println!("Previews open at {url} through the preview gateway."),
                 (None, Some(command), _) => println!(
-                    "For previews (the web pages your projects start), run this \
+                    "For previews (the web pages and simulators your projects start), run this \
                      once too:\n  {command}"
                 ),
                 (None, None, why) => println!(

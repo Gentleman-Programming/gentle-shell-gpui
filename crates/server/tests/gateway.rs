@@ -42,7 +42,10 @@ impl Scratch {
         command
             .arg(arg)
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
-            .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"));
+            .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
+            // The desktop app's folder, with its device hub's record: never
+            // the real one.
+            .env("GENTLE_SHELL_GPUI_DATA_DIR", self.0.join("app"));
         for key in relay::LAUNCH_ENV {
             command.env_remove(key);
         }
@@ -62,6 +65,16 @@ impl Scratch {
         let hello = plain::first_message(&connection, Duration::from_secs(20)).expect("hello");
         plain::check_hello(&hello).unwrap();
         connection
+    }
+}
+
+impl Scratch {
+    /// The desktop app's device hub record, as the app writes it.
+    fn hub_record(&self, port: u16) {
+        let devices = self.0.join("app").join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let record = json!({"port": port, "pid": 1}).to_string();
+        std::fs::write(devices.join("hub.json"), record).unwrap();
     }
 }
 
@@ -211,8 +224,12 @@ fn key_of(scratch: &Scratch) -> String {
 /// HMAC-SHA256 of `<machine>:<port>` keyed by the key's text, in lowercase
 /// hex.
 fn signed_target(key: &str, machine: &str, port: u16) -> String {
+    signed(key, &format!("{machine}:{port}"))
+}
+
+/// `named` (what a `__gentle_target` names) signed as [`signed_target`].
+fn signed(key: &str, named: &str) -> String {
     use ring::hmac;
-    let named = format!("{machine}:{port}");
     let signature = hmac::sign(
         &hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()),
         named.as_bytes(),
@@ -283,8 +300,8 @@ const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 /// What the stub dev server answers the page paths with, kept open: `/doc`
 /// ([`PAGE`] by length), `/doc-chunked` (in two chunks, with a trailer),
 /// `/doc-gzip` (compressed though identity was asked), `/doc-json`,
-/// `/doc-missing` (404) and `/doc-big` (a page one byte past
-/// [`PAGE_LIMIT`]); none for another.
+/// `/doc-missing` (404), `/doc-big` (a page one byte past [`PAGE_LIMIT`])
+/// and `/doc-unchanged` (304, no body); none for another.
 fn page_answer(method: &str, path: &str) -> Option<Vec<u8>> {
     let by_length = |status: &str, kind: &str, more: &str, body: &[u8]| {
         let mut answer = format!(
@@ -318,6 +335,9 @@ fn page_answer(method: &str, path: &str) -> Option<Vec<u8>> {
             b"\x1f\x8b\x08gz",
         ),
         "/doc-json" => by_length("200 OK", "application/json", "", br#"{"html":"<head>"}"#),
+        "/doc-unchanged" => {
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"p1\"\r\nConnection: keep-alive\r\n\r\n".to_vec()
+        }
         "/doc-missing" => by_length("404 Not Found", html, "", PAGE.as_bytes()),
         "/doc-big" => {
             let mut body = b"<html><head></head><body>".to_vec();
@@ -1643,6 +1663,351 @@ fn the_gateway_adds_the_picker_to_the_pages_it_loads_and_only_to_them() {
         );
     }
     upstream.untouched();
+}
+
+/// A stand-in device hub, recorded as the desktop app's: its page, its
+/// state and videos, WebSockets that echo what they get, and the list of
+/// what runs (`running`, as `/api/devices` says it, and closes); anything
+/// else, 200 as if done. Its port, and each request that came but for that
+/// list.
+fn device_hub(scratch: &Scratch, running: &'static str) -> (u16, mpsc::Receiver<String>) {
+    let (listener, port) = bind_free();
+    scratch.hub_record(port);
+    let (sent, asked) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let sent = sent.clone();
+            std::thread::spawn(move || {
+                let Some((head, body)) = read_request(&mut socket, &mut Vec::new()) else {
+                    return;
+                };
+                if head.starts_with("GET /api/devices?booted=1 ") {
+                    let _ = socket.write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{running}").as_bytes(),
+                    );
+                    return;
+                }
+                // Another program of this machine, probing loopback ports:
+                // the gateway names the port as on its own machine.
+                if !head.contains(&format!("\r\nHost: localhost:{port}\r\n")) {
+                    return;
+                }
+                let _ = sent.send(format!("{head}{body}"));
+                let upgrade = head.contains("\r\nUpgrade: websocket\r\n");
+                let page = head.starts_with("GET / ") || head.starts_with("GET /?");
+                let answer = if upgrade {
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\r\n"
+                        .to_string()
+                } else {
+                    let (kind, body) = if page {
+                        ("text/html; charset=utf-8", HUB_PAGE)
+                    } else {
+                        ("application/json", "{}")
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(answer.as_bytes());
+                let mut chunk = [0u8; 1024];
+                while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                    if !upgrade || socket.write_all(&chunk[..read]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, asked)
+}
+
+/// The stand-in hub's page, its own setting of the pin as `expo-device-hub`
+/// writes it when it was started for no single device.
+const HUB_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\" />\
+    <base href=\"/\" /><script>var singleDevice = \"\";</script></head><body></body></html>";
+
+/// The desktop's device hub through the gateway only shows one running
+/// device and takes its touches: opened with `/__gentle/open` on a path that
+/// names the device, kept signed in the preview's cookie, its page goes out
+/// pinned to it, and its state, video and WebSockets pass; anything that
+/// starts, stops, creates or erases a device, manages one, or names another
+/// is refused with 403 before anything is forwarded, whoever asks. The hub
+/// is never opened on no device, by its own port either.
+#[test]
+fn the_gateway_only_watches_and_touches_through_the_device_hub() {
+    let scratch = Scratch::new("gwhub");
+    const DEVICE: &str = "72136A55-52B0-4F09-816E-5F8C6B19C9BA";
+    const OTHER: &str = "F0641277-D996-439D-9639-5E68C8634C01";
+    let (hub, asked) = device_hub(
+        &scratch,
+        r#"{"simulators":[{"id":"72136A55-52B0-4F09-816E-5F8C6B19C9BA","booted":true},
+            {"id":"F0641277-D996-439D-9639-5E68C8634C01","booted":false}],"emulators":[]}"#,
+    );
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let open = |query: &str| {
+        let head = format!("GET /__gentle/open?machine=this&key={key}&{query} HTTP/1.1\r\n");
+        closed(gateway, format!("{head}{host}\r\n").as_bytes())
+    };
+    let untouched = || {
+        assert_eq!(asked.recv_timeout(Duration::from_millis(300)).ok(), None);
+    };
+
+    // Only on a device, and only the hub.
+    let answer = open(&format!("port={hub}"));
+    assert_eq!(
+        text(&answer),
+        refusal(403, "the device hub opens only on a running device")
+    );
+    let ordinary = free_port();
+    let answer = open(&format!(
+        "port={ordinary}&path=%2F%3F__gentle_device%3D{DEVICE}"
+    ));
+    assert_eq!(
+        text(&answer),
+        refusal(
+            403,
+            &format!("the device hub isn't on port {ordinary} any more")
+        )
+    );
+    let long = "x".repeat(129);
+    for bad in ["", "a%2522b", "a%2520b", "%25C3%25A9", long.as_str()] {
+        let answer = open(&format!("port={hub}&path=%2F%3F__gentle_device%3D{bad}"));
+        assert_eq!(
+            text(&answer),
+            refusal(
+                400,
+                "__gentle_device must name a device: up to 128 letters, digits, '.', '_', ':' or '-'"
+            ),
+            "{bad}"
+        );
+    }
+    let answer = open(&format!("port={hub}&path=%2F%3F__gentle_device%3D{DEVICE}"));
+    let said = text(&answer);
+    assert_eq!(status(&answer), 303, "{said}");
+    assert!(
+        said.contains(&format!("\r\nLocation: /?__gentle_device={DEVICE}\r\n")),
+        "{said}"
+    );
+    let chosen = signed(&key, &format!("this:{hub}~{DEVICE}"));
+    assert!(
+        said.contains(&format!("\r\nSet-Cookie: __gentle_target={chosen}; ")),
+        "{said}"
+    );
+    untouched();
+
+    let cookie = |target: &str| format!("Cookie: __gentle_key={key}; __gentle_target={target}\r\n");
+    let ask = |head: &str, more: &str| {
+        let request = format!("{head} HTTP/1.1\r\n{host}{}{more}\r\n", cookie(&chosen));
+        closed(gateway, request.as_bytes())
+    };
+    // Its page, pinned, by whatever loads it.
+    let pin = format!("<script>window.__EXPO_DEVICE_HUB_SINGLE_DEVICE__=\"{DEVICE}\";</script>");
+    let pinned = HUB_PAGE.replacen("<head>", &format!("<head>{pin}"), 1);
+    for loads in [
+        "Sec-Fetch-Dest: iframe\r\n",
+        "Sec-Fetch-Dest: empty\r\n",
+        "",
+    ] {
+        let answer = ask(
+            &format!("GET /?__gentle_device={DEVICE}"),
+            &format!("{loads}Connection: close\r\n"),
+        );
+        assert_eq!(body(&answer), pinned, "{loads}");
+        assert!(
+            asked
+                .recv()
+                .unwrap()
+                .contains("\r\nAccept-Encoding: identity\r\n")
+        );
+    }
+    // What it is made of and reads, never with the picker.
+    for path in [
+        "/_expo/static/js/web/index.js".to_string(),
+        format!("/vendor/serve-sim/api?device={DEVICE}"),
+        format!("/vendor/serve-sim/helper/{DEVICE}/stream.avcc"),
+    ] {
+        let answer = ask(&format!("GET {path}"), "Connection: close\r\n");
+        assert_eq!(
+            (status(&answer), body(&answer).as_str()),
+            (200, "{}"),
+            "{path}"
+        );
+        assert!(asked.recv().unwrap().starts_with(&format!("GET {path} ")));
+    }
+    // Its touches, both ways.
+    let mut socket = connect(gateway);
+    write!(
+        socket,
+        "GET /vendor/serve-sim/helper/ws?device={DEVICE} HTTP/1.1\r\n{host}{}\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        cookie(&chosen)
+    )
+    .unwrap();
+    assert!(read_some(&mut socket, "\r\n\r\n").starts_with("HTTP/1.1 101 "));
+    socket.write_all(b"touch").unwrap();
+    assert_eq!(read_exactly(&mut socket, 5), "touch");
+    drop(socket);
+    asked.recv().unwrap();
+    // Shown, being running already: asked as the gateway writes it, whatever
+    // the page's said, and nothing sent behind it read.
+    let start = "POST /vendor/serve-sim/grid/api/start";
+    let sent = format!("{{\"udid\":\"{OTHER}\"}}");
+    let answer = ask(
+        start,
+        &format!(
+            "X-Other: 1\r\nContent-Length: {}\r\n\r\n{sent}GET /api/devices HTTP/1.1\r\n",
+            sent.len()
+        ),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    let own = format!("{{\"udid\":\"{DEVICE}\"}}");
+    assert_eq!(
+        asked.recv().unwrap(),
+        format!(
+            "{start} HTTP/1.1\r\nHost: localhost:{hub}\r\nOrigin: http://localhost:{hub}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{own}",
+            own.len()
+        )
+    );
+    untouched();
+
+    // Everything else, and any other device.
+    let refused = refusal(
+        403,
+        &format!("the device hub only shows, and passes touches to, {DEVICE} here"),
+    );
+    let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\n";
+    let json = "Content-Type: application/json\r\nContent-Length: 0\r\n";
+    for (head, more) in [
+        ("POST /api/devices/boot".to_string(), json),
+        ("POST /api/devices/shutdown".to_string(), json),
+        ("POST /api/devices/create".to_string(), json),
+        ("POST /api/devices/remove".to_string(), json),
+        ("POST /vendor/serve-sim/grid/api/shutdown".to_string(), json),
+        (
+            format!("POST /vendor/serve-emu/api/apps/install?device={DEVICE}"),
+            json,
+        ),
+        ("GET /vendor/serve-sim/exec-ws".to_string(), upgrade),
+        (
+            format!("GET /vendor/serve-sim/helper/ws?device={OTHER}"),
+            upgrade,
+        ),
+        (format!("GET /vendor/serve-sim/api?device={OTHER}"), ""),
+        (
+            format!("GET /?__gentle_device={OTHER}"),
+            "Sec-Fetch-Dest: iframe\r\n",
+        ),
+        ("GET //x/api/devices".to_string(), ""),
+    ] {
+        assert_eq!(text(&ask(&head, more)), refused, "{head}");
+    }
+    untouched();
+
+    // The hub by its port alone, however the cookie came by its signature.
+    let bare = signed_target(&key, "this", hub);
+    let answer = closed(
+        gateway,
+        format!("GET / HTTP/1.1\r\n{host}{}\r\n", cookie(&bare)).as_bytes(),
+    );
+    assert_eq!(
+        text(&answer),
+        refusal(403, "the device hub opens only on a running device")
+    );
+    // One that doesn't run isn't started to be shown.
+    let stopped = signed(&key, &format!("this:{hub}~{OTHER}"));
+    let answer = closed(
+        gateway,
+        format!(
+            "{start} HTTP/1.1\r\n{host}{}Content-Length: 0\r\n\r\n",
+            cookie(&stopped)
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        text(&answer),
+        refusal(403, &format!("the device hub doesn't start {OTHER} here"))
+    );
+    untouched();
+    // The hub started again on another port: this one is no longer it.
+    scratch.hub_record(ordinary);
+    let answer = ask("GET /favicon.ico", "");
+    assert_eq!(
+        text(&answer),
+        refusal(403, &format!("the device hub isn't on port {hub} any more"))
+    );
+    untouched();
+}
+
+/// A device hub's record that is there but can't be read, or names no port
+/// (being written, damaged), isn't no record: any port may be the hub's, so
+/// nothing opens (502), on a device or on none, a dev server's port neither,
+/// and nothing reaches the hub. Read again, it is as before.
+#[test]
+fn the_gateway_opens_nothing_while_the_device_hub_s_record_is_unreadable() {
+    let scratch = Scratch::new("gwhubrec");
+    const DEVICE: &str = "72136A55-52B0-4F09-816E-5F8C6B19C9BA";
+    let (hub, asked) = device_hub(&scratch, r#"{"simulators":[],"emulators":[]}"#);
+    let dev = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let opened = |port: u16| {
+        let request =
+            format!("GET /__gentle/open?machine=this&key={key}&port={port} HTTP/1.1\r\n{host}\r\n");
+        closed(gateway, request.as_bytes())
+    };
+    let ask = |head: &str, named: &str| {
+        let request = format!(
+            "{head} HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+            signed(&key, named)
+        );
+        closed(gateway, request.as_bytes())
+    };
+    let boot = "POST /api/devices/boot";
+    let record = scratch.0.join("app/devices/hub.json");
+    let good = std::fs::read(&record).unwrap();
+    for (bytes, why) in [
+        (Some(&b""[..]), "it names no port"),
+        (Some(b"{\"port\":51"), "it names no port"),
+        (Some(b"{\"port\":0}"), "it names no port"),
+        (None, ""),
+    ] {
+        std::fs::remove_file(&record).unwrap();
+        match bytes {
+            Some(bytes) => std::fs::write(&record, bytes).unwrap(),
+            // Not a file: unreadable on any system.
+            None => std::fs::create_dir(&record).unwrap(),
+        }
+        for answer in [
+            opened(hub),
+            opened(dev.port),
+            ask(boot, &format!("this:{hub}")),
+            ask("GET /favicon.ico", &format!("this:{hub}~{DEVICE}")),
+            ask("GET /", &format!("this:{}", dev.port)),
+        ] {
+            let said = text(&answer);
+            assert_eq!(status(&answer), 502, "{said}");
+            assert!(
+                said.contains(&format!("the device hub's record can't be read: {why}")),
+                "{said}"
+            );
+        }
+        assert_eq!(asked.recv_timeout(Duration::from_millis(300)).ok(), None);
+        if bytes.is_none() {
+            std::fs::remove_dir(&record).unwrap();
+        }
+        std::fs::write(&record, &good).unwrap();
+    }
+    dev.untouched();
+    assert_eq!(status(&ask(boot, &format!("this:{hub}"))), 403);
+    assert_eq!(status(&opened(dev.port)), 303);
 }
 
 /// The picker is the gateway's own script, served at `/__gentle/picker.js`.

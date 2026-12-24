@@ -10034,7 +10034,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
          signed in to Tailscale as this machine's owner.\n"
     );
     let suggested = format!(
-        "For previews (the web pages your projects start), run this once \
+        "For previews (the web pages and simulators your projects start), run this once \
          too:\n  \
          tailscale serve --bg --https=8444 http://127.0.0.1:{gateway}\n"
     );
@@ -10174,7 +10174,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         String::from_utf8_lossy(&url.stdout),
         format!(
             "{phone_lines}\
-             For previews (the web pages your projects start), run this once \
+             For previews (the web pages and simulators your projects start), run this once \
              too:\n  \
              tailscale serve --bg --https=8446 http://127.0.0.1:{gateway}\n"
         )

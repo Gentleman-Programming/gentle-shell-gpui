@@ -67,7 +67,7 @@
 //! - `GET /api/previews`: what this machine serves for the preview gateway
 //!   (`gateway.rs`) to open (`previews.rs`): `{gateway:{port,url,command,
 //!   key,error},machines:[{machine,name,servers:[{port,title,process,pid,name,
-//!   folder,project,command}],error}]}`, `key` the gateway's own
+//!   folder,project,command}],devices,error}]}`, `key` the gateway's own
 //!   (`<state>/gateway-key`, made and kept as the prefix is), which it lets
 //!   in with; `url`, `command` and `key` are null while it doesn't run, and
 //!   `error` says why; `machines` holds this machine only.
@@ -853,7 +853,7 @@ impl Drop for Large {
 }
 
 /// A request target's path and its query's fields, decoded.
-fn split_target(target: &str) -> Option<(String, HashMap<String, String>)> {
+pub(crate) fn split_target(target: &str) -> Option<(String, HashMap<String, String>)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut fields = HashMap::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
@@ -865,7 +865,7 @@ fn split_target(target: &str) -> Option<(String, HashMap<String, String>)> {
 
 /// `text` with its `%XX` escapes and `+` decoded; none when they aren't
 /// UTF-8 or are cut short.
-fn decode(text: &str) -> Option<String> {
+pub(crate) fn decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;

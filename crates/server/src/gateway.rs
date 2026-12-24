@@ -83,6 +83,43 @@
 //!   Policy too: a page whose policy keeps the picker from
 //!   running is one the phone can't comment on.
 //!
+//! The desktop app's device hub (`expo-device-hub`), on the port its record
+//! names ([`previews::hub_port`]), is only watched and touched through here,
+//! one running simulator or emulator at a time. It opens only with
+//! [`DEVICE_PARAM`]`=<id>` in `/__gentle/open`'s `path`, which the preview's
+//! signed cookie then names too: 403 without one, 400 when it isn't an id
+//! ([`device_id`]), and 403 for a device on any other port, that of a hub
+//! gone since included. When its record is there but can't be read, any port may
+//! be the hub's: 502 for them all. Of it goes on only what [`hub_ask`] lists, whoever
+//! asks; the rest gets 403 before anything is forwarded:
+//!
+//! - its page and what that is made of. The page gets, in the picker's
+//!   place, the hub's own pin to that device ([`pin_tag`], as the desktop's
+//!   device tabs pin it), so it never picks one itself (it would start the
+//!   first running device's stream). It is held whole however long it
+//!   takes, and an answer the pin can't go in (not a page as above, or
+//!   longer than [`PAGE_LIMIT`]) gets 502 with nothing of it passed on;
+//! - the device's state and its video, MJPEG or H.264 over HTTP or, for an
+//!   emulator, on its WebSocket. An iOS simulator's video starts with
+//!   `POST` [`HUB_START`], which starts the simulator too when it is off: it
+//!   goes on only once the hub says this one runs, written by the gateway
+//!   ([`hub_start`]), whatever the browser's named;
+//! - its WebSockets: the list of devices (which the hub only sends: other
+//!   devices' names show in it), and the device's own input. That one
+//!   carries, all alike, touches, keys, text and the buttons (Home, app
+//!   switcher, lock; back on Android; on iOS rotation, folding and pasting a
+//!   text too); what is in it isn't read here, but the hub takes nothing on
+//!   it that manages a device.
+//!
+//! Left out with that: starting, stopping, creating and erasing devices,
+//! installing apps, permissions, location, logs, screenshots, copying from
+//! the clipboard, stream settings, an emulator's rotation, and the
+//! simulators' command channel
+//! (`exec-ws`), one WebSocket for actions on the device, its files and the
+//! hub itself, which can't be told apart without reading it. A hub started
+//! with `--transport webrtc` shows nothing here: WebRTC carries video over
+//! UDP straight to the machine's addresses.
+//!
 //! Who gets in: whom phone access lets in (`web::admit`): only connections
 //! from this machine, naming it or its own MagicDNS name, with
 //! `Tailscale-User-Login` this machine's owner in Tailscale, or without it
@@ -158,6 +195,7 @@ use ring::hmac;
 use serde_json::json;
 
 use crate::hub::THIS;
+use crate::previews;
 use crate::web::{self, Request, Slot};
 
 /// The port the gateway listens on unless told another.
@@ -278,6 +316,12 @@ const PICKER_TAG: &[u8] = b"<script src=\"/__gentle/picker.js\" defer></script>"
 /// as it came. `tests/gateway.rs` keeps a copy: change both together.
 const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 
+/// The query parameter that pins a device hub's page to one device.
+const DEVICE_PARAM: &str = "__gentle_device";
+
+/// The longest device id a page is pinned to.
+const DEVICE_ID_LIMIT: usize = 128;
+
 /// Close a preview's connection, from any thread.
 type Cut = Arc<dyn Fn() + Send + Sync>;
 
@@ -360,6 +404,8 @@ impl Bound {
             machine: web::Seen::default(),
             answer_deadline: limit("ANSWER", ANSWER_DEADLINE),
             body_idle: limit("BODY", BODY_IDLE),
+            hub: previews::hub_port,
+            runs: previews::runs,
         });
         let open = Arc::new(AtomicUsize::new(0));
         let busy = Arc::new(Busy::default());
@@ -413,6 +459,12 @@ struct Gate {
     answer_deadline: Duration,
     /// How long a request's body may stop coming: [`BODY_IDLE`].
     body_idle: Duration,
+    /// The port of this machine's desktop app's device hub, or why it can't
+    /// be told ([`previews::hub_port`]).
+    hub: fn() -> Result<Option<u16>, String>,
+    /// Whether the device with an id runs on the hub on a port; why that
+    /// can't be told ([`previews::runs`]).
+    runs: fn(u16, &str) -> Result<bool, String>,
 }
 
 impl Gate {
@@ -441,6 +493,49 @@ impl Gate {
         Ok(())
     }
 
+    /// Whether `target` is this machine's device hub opened on a device, or
+    /// anything else opened on none; the status and why not. Whoever asks:
+    /// the hub is never opened but on one device, nor a port that may be it.
+    fn pinned(&self, target: &Target) -> Result<(), (u16, String)> {
+        let hub = (self.hub)().map_err(|why| (502, why))? == Some(target.port);
+        match (&target.device, hub) {
+            (Some(_), true) | (None, false) => Ok(()),
+            (None, true) => Err((403, "the device hub opens only on a running device".into())),
+            (Some(_), false) => Err((
+                403,
+                format!("the device hub isn't on port {} any more", target.port),
+            )),
+        }
+    }
+
+    /// What `request`, whose body is `body`, may ask of `target`, and what
+    /// its answer goes out with; the status and why not. Only the device
+    /// hub's are limited ([`hub_ask`]).
+    fn asks<'a>(
+        &self,
+        target: &'a Target,
+        request: &Request,
+        body: Body,
+    ) -> Result<(Option<HubAsk>, Dress<'a>), (u16, String)> {
+        self.pinned(target)?;
+        let Some(id) = &target.device else {
+            return Ok((None, Dress::Picker));
+        };
+        let refused = |why: &str| Err((403, format!("the device hub {why} {id} here")));
+        match hub_ask(request, id) {
+            Some(HubAsk::Page) if body == Body::Empty => {
+                Ok((Some(HubAsk::Page), Dress::Pinned(id)))
+            }
+            Some(HubAsk::Start) => match (self.runs)(target.port, id) {
+                Ok(true) => Ok((Some(HubAsk::Start), Dress::Bare)),
+                Ok(false) => refused("doesn't start"),
+                Err(why) => Err((502, why)),
+            },
+            Some(ask) if body == Body::Empty => Ok((Some(ask), Dress::Bare)),
+            _ => refused("only shows, and passes touches to,"),
+        }
+    }
+
     /// A connection to `target`'s port on this machine's loopback.
     fn reach(&self, target: &Target) -> Result<Preview, (u16, String)> {
         let socket = connect(target.port).ok_or_else(|| {
@@ -464,6 +559,142 @@ impl Gate {
     }
 }
 
+/// Whether `id` may name a device to pin a hub's page to: a simulator's
+/// UDID or an emulator's adb serial (`emulator-5554`, `host:port`), at most
+/// [`DEVICE_ID_LIMIT`] letters, digits, `.`, `_`, `:` or `-`. Nothing that
+/// could end the script it goes in.
+pub(crate) fn device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= DEVICE_ID_LIMIT
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+/// The script that pins the device hub's page to device `id`, as the
+/// desktop app's device tabs do; `id` is a [`device_id`].
+fn pin_tag(id: &str) -> Vec<u8> {
+    format!("<script>window.__EXPO_DEVICE_HUB_SINGLE_DEVICE__=\"{id}\";</script>").into_bytes()
+}
+
+/// What a request may ask of the device hub ([`hub_ask`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubAsk {
+    /// Its page, which gets its device's pin.
+    Page,
+    /// Something its page is made of or reads, or a video.
+    Read,
+    /// One of its WebSockets: the list of devices, or the device's touches,
+    /// keys and (Android) video.
+    Socket,
+    /// Start showing an iOS simulator, which would start the simulator too
+    /// if it weren't running.
+    Start,
+}
+
+/// Where the device hub (`expo-device-hub`) serves what it shows iOS
+/// simulators with, Android emulators with, and starts showing the first.
+const HUB_IOS: &str = "/vendor/serve-sim/";
+const HUB_ANDROID: &str = "/vendor/serve-emu/";
+const HUB_START: &str = "/vendor/serve-sim/grid/api/start";
+
+/// What `request` asks of the device hub opened on `device`; none for
+/// anything but watching and touching that one device, which is refused:
+/// the rest of the hub starts, stops, creates and erases devices, installs
+/// apps, reads and writes files, and shows other devices. Only what its page
+/// needs is here, by exact path; one written in a way the hub may read
+/// otherwise (an escape, `//`, `..`), or that names a device twice or
+/// another one, is none of it.
+fn hub_ask(request: &Request, device: &str) -> Option<HubAsk> {
+    let (path, query) = request
+        .target
+        .split_once('?')
+        .unwrap_or((&request.target, ""));
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+    let folded = path.contains("//") || path.split('/').any(|part| part == "." || part == "..");
+    if !path.bytes().all(plain) || folded || query.contains('#') {
+        return None;
+    }
+    // Which device it names, here and to the gateway.
+    let mut named = 0;
+    for pair in query.split('&') {
+        let (name, id) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = web::decode(name)?;
+        if ["device", DEVICE_PARAM].contains(&name.as_str()) {
+            if !web::decode(id)?.eq_ignore_ascii_case(device) {
+                return None;
+            }
+            named += usize::from(name == "device");
+        }
+    }
+    let named = match named {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let ios = path.strip_prefix(HUB_IOS);
+    let android = path.strip_prefix(HUB_ANDROID);
+    if upgrades(request) {
+        let socket = request.method == "GET"
+            && request
+                .header("upgrade")
+                .is_some_and(|to| to.trim().eq_ignore_ascii_case("websocket"))
+            && (path == "/api/devices/ws"
+                || (named && (ios == Some("helper/ws") || android == Some("ws"))));
+        return socket.then_some(HubAsk::Socket);
+    }
+    if request.header("upgrade").is_some() {
+        return None;
+    }
+    if request.method == "POST" {
+        return (path == HUB_START && query.is_empty()).then_some(HubAsk::Start);
+    }
+    if request.method != "GET" {
+        return None;
+    }
+    if path == "/" || path == "/index.html" {
+        return Some(HubAsk::Page);
+    }
+    let asset = path == "/favicon.ico"
+        || path.starts_with("/_expo/static/")
+        || path.starts_with("/assets/");
+    let state = named && (ios == Some("api") || android == Some("api"));
+    // `helper/<device>/<video>`; a folding one has a video a screen.
+    let video = ios
+        .and_then(|rest| rest.strip_prefix("helper/")?.split_once('/'))
+        .is_some_and(|(id, video)| {
+            let video = video
+                .strip_prefix("panel/1/")
+                .or_else(|| video.strip_prefix("panel/3/"))
+                .unwrap_or(video);
+            id.eq_ignore_ascii_case(device) && ["stream.mjpeg", "stream.avcc"].contains(&video)
+        });
+    (asset || state || video).then_some(HubAsk::Read)
+}
+
+/// The request that has the device hub on `port` start showing iOS simulator
+/// `id`: the gateway's own, whatever the browser's said.
+fn hub_start(port: u16, id: &str) -> String {
+    let body = json!({ "udid": id }).to_string();
+    format!(
+        "POST {HUB_START} HTTP/1.1\r\nHost: localhost:{port}\r\n\
+         Origin: http://localhost:{port}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// What an answer goes out with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dress<'a> {
+    /// A page the browser loads ([`loads_page`]), with the picker.
+    Picker,
+    /// The device hub's page, with its pin to this device, or not at all.
+    Pinned(&'a str),
+    /// As it came: the rest of the device hub's.
+    Bare,
+}
+
 /// Cuts its preview's connection once dropped.
 struct Cutting(Cut);
 
@@ -481,11 +712,13 @@ struct Preview {
     cut: Cut,
 }
 
-/// A preview: a port on a machine.
+/// A preview: a port on a machine, and, when that is its device hub, the one
+/// device it is opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     machine: String,
     port: u16,
+    device: Option<String>,
 }
 
 impl Target {
@@ -502,9 +735,12 @@ impl Target {
         format!("{named}:{hex}")
     }
 
-    /// What its [`COOKIE`] value names and signs: `<machine>:<port>`.
+    /// What its [`COOKIE`] value names and signs: `<machine>:<port>`, then
+    /// `~<device>` (no [`device_id`] has a `~`).
     fn named(&self) -> String {
-        format!("{}:{}", self.machine, self.port)
+        let device = self.device.as_ref().map(|id| format!("~{id}"));
+        let device = device.unwrap_or_default();
+        format!("{}:{}{device}", self.machine, self.port)
     }
 
     /// The preview `request`'s [`COOKIE`] names: the first of its values
@@ -520,13 +756,18 @@ impl Target {
     /// it is only as [`Self::cookie`] writes it.
     fn signed(value: &str, signer: &hmac::Key) -> Option<Self> {
         let (named, signature) = value.rsplit_once(':')?;
-        let (machine, port) = named.rsplit_once(':')?;
+        let (on, device) = match named.rsplit_once('~') {
+            Some((on, id)) if device_id(id) => (on, Some(id.to_string())),
+            _ => (named, None),
+        };
+        let (machine, port) = on.rsplit_once(':')?;
         let signature = signature_bytes(signature)?;
         // In constant time.
         hmac::verify(signer, named.as_bytes(), &signature).ok()?;
         Some(Self {
             machine: machine.to_string(),
             port: port.parse().ok()?,
+            device,
         })
     }
 }
@@ -1117,11 +1358,24 @@ fn open(request: &Request, gate: &Gate) -> Result<(Target, String), (u16, String
             "path must be a path on the preview, starting with /".into(),
         ));
     }
+    let query = web::split_target(path).map(|(_, query)| query);
+    let device = query.and_then(|mut query| query.remove(DEVICE_PARAM));
+    if !device.as_deref().is_none_or(device_id) {
+        return Err((
+            400,
+            format!(
+                "{DEVICE_PARAM} must name a device: up to {DEVICE_ID_LIMIT} letters, digits, \
+                 '.', '_', ':' or '-'"
+            ),
+        ));
+    }
     let target = Target {
         machine: machine.to_string(),
         port,
+        device,
     };
     gate.previewable(&target)?;
+    gate.pinned(&target)?;
     Ok((target, path.to_string()))
 }
 
@@ -1244,6 +1498,31 @@ fn proxy(
             return Next::Close(None);
         }
     };
+    let (asked, dress) = match gate.asks(&target, request, body) {
+        Ok(asked) => asked,
+        Err(error) => {
+            failed(client, error);
+            return Next::Close(None);
+        }
+    };
+    let page = match dress {
+        Dress::Picker => loads_page(request),
+        Dress::Pinned(_) => true,
+        Dress::Bare => false,
+    };
+    let (head, body, rest, persistent) = match (asked, &target.device) {
+        // The gateway's own, in place of the browser's: nothing of that goes
+        // on, nor is read as another request.
+        (Some(HubAsk::Start), Some(id)) => {
+            (hub_start(target.port, id), Body::Empty, Vec::new(), false)
+        }
+        _ => (
+            forward_head(request, target.port, page),
+            body,
+            rest,
+            persistent,
+        ),
+    };
     let preview = match gate.reach(&target) {
         Ok(preview) => preview,
         Err(error) => {
@@ -1277,7 +1556,6 @@ fn proxy(
     };
     // Done however this ends.
     let _over = Over(watched.clone());
-    let head = forward_head(request, target.port);
     if writer.write_all(head.as_bytes()).is_err() {
         let why = format!("port {} of this machine closed the connection", target.port);
         failed(client, (502, why));
@@ -1354,7 +1632,15 @@ fn proxy(
         began: &began,
         cut: &*cut,
     };
-    let relayed = relay(client, &mut answers, request, target.port, upgrade, &on);
+    let relayed = relay(
+        client,
+        &mut answers,
+        request,
+        target.port,
+        upgrade,
+        dress,
+        &on,
+    );
     // Before anything else reads from the client.
     watched.over();
     match relayed {
@@ -1446,6 +1732,12 @@ enum Relayed {
     Upgraded,
 }
 
+/// Why a page load naming device `id` gets no answer: its pin couldn't go
+/// in the answer.
+fn unpinned(id: &str) -> String {
+    format!("the page could not be pinned to device {id}")
+}
+
 /// What [`relay`] asks and says as the answer comes.
 struct On<'a> {
     /// Whether the connection may carry another request after this one;
@@ -1463,14 +1755,16 @@ struct On<'a> {
 /// its framing; or its 101, when `upgrade`. The connection carries another
 /// request after it (`Answered(true)`, without `Connection: close`) when
 /// `on` lets it ([`On::keep`]), the dev server answers in HTTP/1.1 and its
-/// framing tells where the answer ends; else `Connection: close`. Failing,
-/// why, while nothing of the final answer was passed on yet.
+/// framing tells where the answer ends; else `Connection: close`. What it
+/// goes out with is `dress`: a device hub's page is answered only with its
+/// pin in it. Failing, why, while nothing of the final answer was passed on yet.
 fn relay(
     client: &mut impl Write,
     answers: &mut Incoming<impl Read + Send>,
     request: &Request,
     port: u16,
     upgrade: bool,
+    dress: Dress,
     on: &On,
 ) -> Result<Relayed, Option<String>> {
     loop {
@@ -1501,8 +1795,18 @@ fn relay(
         };
         head.for_preview(port);
         let kept = body != Body::ToClose && head.line.starts_with(b"HTTP/1.1 ") && (on.keep)();
-        if body != Body::Empty && loads_page(request) && head.is_page() {
-            return pass_page(client, answers, &head, body, kept, on.cut);
+        let page = body != Body::Empty && head.is_page();
+        let pinned = match dress {
+            Dress::Pinned(id) => Some(id),
+            _ => None,
+        };
+        if let Some(id) = pinned
+            && !page
+        {
+            return Err(Some(unpinned(id)));
+        }
+        if page && (pinned.is_some() || (dress == Dress::Picker && loads_page(request))) {
+            return pass_page(client, answers, &head, body, pinned, kept, on.cut);
         }
         client.write_all(&head.passed(kept)).map_err(|_| None)?;
         answers.copy_body(body, client).map_err(|_| None)?;
@@ -1511,23 +1815,26 @@ fn relay(
     }
 }
 
-/// Pass a page, its `body` from `answers`, on to `client` with
-/// [`PICKER_TAG`] in it: held whole to add it and count its length anew, by
-/// `Content-Length`. One longer than [`PAGE_LIMIT`], or not whole within
-/// [`PAGE_WAIT`] (rendered as it streams), passes as it came: what was
-/// held, then the rest as it comes; as does one cut short, and one
-/// [`with_tag`] leaves as it is. `kept`: the connection carries another
-/// request after it. `cut` the dev server's connection once the client
-/// takes no more.
+/// Pass a page, its `body` from `answers`, on to `client` with what it goes
+/// out with (the pin to device `pinned`, else the picker) in it: held whole
+/// to add it and count its length anew, by `Content-Length`. One longer than
+/// [`PAGE_LIMIT`], or not whole within [`PAGE_WAIT`] (rendered as it
+/// streams), passes as it came: what was held, then the rest as it comes; as
+/// does one cut short, and one [`with_tag`] leaves as it is. A pinned one is
+/// held however long it takes, and refused (why, as a failure) when its pin
+/// can't go in. `kept`: the connection carries another request after it.
+/// `cut` the dev server's connection once no more of it is wanted.
 fn pass_page(
     client: &mut impl Write,
     answers: &mut Incoming<impl Read + Send>,
     head: &AnswerHead,
     body: Body,
+    pinned: Option<&str>,
     kept: bool,
     cut: &dyn Fn(),
 ) -> Result<Relayed, Option<String>> {
     let as_it_came = head.passed(kept);
+    let tag = pinned.map_or_else(|| PICKER_TAG.to_vec(), pin_tag);
     std::thread::scope(|scope| {
         // Read on a thread of its own, so its time is kept here.
         let (parts, came) = mpsc::sync_channel::<Vec<u8>>(PAGE_PARTS);
@@ -1539,9 +1846,10 @@ fn pass_page(
         let mut held = Vec::new();
         // Passing on as it comes: past the limit, or late.
         let mut passing = false;
+        let mut too_long = false;
         let mut written = Ok(());
         loop {
-            if !passing && Instant::now() >= until {
+            if !passing && pinned.is_none() && Instant::now() >= until {
                 passing = true;
                 written = client
                     .write_all(&as_it_came)
@@ -1551,7 +1859,7 @@ fn pass_page(
                     break;
                 }
             }
-            let part = if passing {
+            let part = if passing || pinned.is_some() {
                 came.recv()
                     .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
             } else {
@@ -1563,6 +1871,10 @@ fn pass_page(
                 }
                 Ok(part) if held.len() + part.len() <= PAGE_LIMIT => {
                     held.extend_from_slice(&part);
+                }
+                Ok(_) if pinned.is_some() => {
+                    too_long = true;
+                    break;
                 }
                 Ok(part) => {
                     passing = true;
@@ -1581,12 +1893,17 @@ fn pass_page(
         // Ends the reader, should it still have more to give: waiting for
         // the dev server, only its connection being cut does.
         drop(came);
-        if written.is_err() {
+        if written.is_err() || too_long {
             cut();
         }
         let copied = matches!(reader.join(), Ok(Ok(())));
         if written.is_err() {
             return Err(None);
+        }
+        if let Some(id) = pinned
+            && too_long
+        {
+            return Err(Some(unpinned(id)));
         }
         if passing {
             let _ = client.flush();
@@ -1601,13 +1918,15 @@ fn pass_page(
             (true, Body::Chunked) => dechunk(&held).map(std::borrow::Cow::Owned),
             (true, _) => Some(std::borrow::Cow::Borrowed(held.as_slice())),
         };
-        match content.and_then(|content| with_tag(&content, PICKER_TAG)) {
-            Some(page) => client
+        let page = content.and_then(|content| with_tag(&content, &tag));
+        match (page, pinned) {
+            (Some(page), _) => client
                 .write_all(&head.framed(page.len(), kept))
                 .and_then(|()| client.write_all(&page))
                 .map_err(|_| None)?,
+            (None, Some(id)) => return Err(Some(unpinned(id))),
             // As it came: cut short (closed), or a page to leave as it is.
-            None => client
+            (None, None) => client
                 .write_all(&head.passed(copied && kept))
                 .and_then(|()| client.write_all(&held))
                 .map_err(|_| None)?,
@@ -2452,14 +2771,13 @@ fn fetches_service_worker(request: &Request) -> bool {
 /// too), what says it came from elsewhere (its public host would contradict
 /// `Host` and `Origin`), what a `GET` or `HEAD` asks about an answer the
 /// browser stored, perhaps another preview's, nor what its `Connection` names
-/// ([`named_by_connection`]).
-fn forward_head(request: &Request, port: u16) -> String {
+/// ([`named_by_connection`]). A `page` is asked for in plain bytes, so what
+/// it goes out with can be added.
+fn forward_head(request: &Request, port: u16, page: bool) -> String {
     let upgrade = upgrades(request);
     let named = named_by_connection(fields(request), upgrade);
     // Of any other method, they say when to write.
     let reads = matches!(request.method.as_str(), "GET" | "HEAD");
-    // A page is asked for in plain bytes, so the picker can be added to it.
-    let page = loads_page(request);
     let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
     for (name, value) in &request.headers {
         let lower = name.to_ascii_lowercase();
@@ -2566,7 +2884,7 @@ mod tests {
              Accept: */*\r\n\r\n",
         );
         assert_eq!(
-            forward_head(&plain, 5173),
+            forward_head(&plain, 5173, false),
             "GET /a%20b?x=%2F HTTP/1.1\r\nhost: localhost:5173\r\n\
              X-Forward: kept\r\nIf-Match: \"b\"\r\n\
              Origin: http://localhost:5173\r\nCookie: a=1\r\nAccept: */*\r\n\
@@ -2578,7 +2896,7 @@ mod tests {
         );
         assert!(upgrades(&upgrade));
         assert_eq!(
-            forward_head(&upgrade, 3000),
+            forward_head(&upgrade, 3000, false),
             "GET /hmr HTTP/1.1\r\nHost: localhost:3000\r\n\
              Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n"
         );
@@ -2589,7 +2907,7 @@ mod tests {
         );
         assert!(upgrades(&upgrade));
         assert_eq!(
-            forward_head(&upgrade, 3000),
+            forward_head(&upgrade, 3000, false),
             "GET /hmr HTTP/1.1\r\nHost: localhost:3000\r\nConnection: keep-alive\r\n\
              Upgrade: websocket\r\nconnection: UPGRADE\r\n\r\n"
         );
@@ -2622,6 +2940,7 @@ mod tests {
         let this = Target {
             machine: "this".into(),
             port: 5173,
+            device: None,
         };
         // HMAC-SHA256 of `this:5173` keyed by KEY's text, as any HMAC tool
         // computes it.
@@ -2677,6 +2996,7 @@ mod tests {
         let other = Target {
             machine: "this".into(),
             port: 3000,
+            device: None,
         };
         for forged in &tampered {
             assert_eq!(
@@ -2727,6 +3047,8 @@ mod tests {
             machine: web::Seen::default(),
             answer_deadline: ANSWER_DEADLINE,
             body_idle: BODY_IDLE,
+            hub: || Ok(Some(51576)),
+            runs: |_, id| Ok(id == PINNED),
         }
     }
 
@@ -3101,6 +3423,7 @@ mod tests {
                 &request,
                 5173,
                 upgrade,
+                Dress::Picker,
                 &On {
                     keep: &|| keep,
                     began: &|| began.set(began.get() + 1),
@@ -3267,6 +3590,7 @@ mod tests {
             &request("GET / HTTP/1.1\r\nSec-Fetch-Dest: document\r\n\r\n"),
             5173,
             false,
+            Dress::Picker,
             &On {
                 keep: &|| false,
                 began: &|| {},
@@ -3526,6 +3850,7 @@ mod tests {
                 &request("GET / HTTP/1.1\r\nSec-Fetch-Dest: document\r\n\r\n"),
                 5173,
                 false,
+                Dress::Picker,
                 &On {
                     keep: &|| false,
                     began: &|| {},
@@ -3542,6 +3867,386 @@ mod tests {
             Ok(Err(None))
         );
         drop(dev);
+    }
+
+    /// The device a hub is opened on here.
+    const PINNED: &str = "72136A55-52B0-4F09-816E-5F8C6B19C9BA";
+
+    /// What [`relay`] passes on of the device hub's `answer`, to be pinned
+    /// to [`PINNED`]: how it ended, and what the client got.
+    fn pinned_page(
+        stream: impl Read + Send,
+        cut: &dyn Fn(),
+    ) -> (Result<Relayed, Option<String>>, String) {
+        let mut client = Vec::new();
+        let relayed = relay(
+            &mut client,
+            &mut Incoming::new(stream, Vec::new()),
+            // No page load by its headers: pinned all the same.
+            &request("GET / HTTP/1.1\r\nSec-Fetch-Dest: object\r\n\r\n"),
+            51576,
+            false,
+            Dress::Pinned(PINNED),
+            &On {
+                keep: &|| false,
+                began: &|| {},
+                cut,
+            },
+        );
+        (relayed, String::from_utf8_lossy(&client).into_owned())
+    }
+
+    /// The device hub's page goes out with its pin or not at all: one the
+    /// pin can't go in (an encoding or a coding that isn't plain ASCII, a
+    /// policy of its own, not a page) is refused with nothing passed on.
+    #[test]
+    fn a_device_hub_s_page_is_pinned_or_refused() {
+        let pin =
+            format!("<script>window.__EXPO_DEVICE_HUB_SINGLE_DEVICE__=\"{PINNED}\";</script>");
+        let (relayed, passed) = pinned_page(&page_of("text/html", b"<head></head>")[..], &|| {});
+        assert_eq!(relayed, Ok(Relayed::Answered(false)));
+        assert!(
+            passed.ends_with(&format!("\r\n\r\n<head>{pin}</head>")),
+            "{passed}"
+        );
+        let refused = format!("the page could not be pinned to device {PINNED}");
+        for answer in [
+            page_of("text/html; charset=utf-16", b"<head></head>"),
+            page_of("text/html", b"\xff\xfe<\0h\0"),
+            page_of("text/html", b"<head><meta http-equiv=content-security-policy></head>"),
+            page_of("application/json", b"{}"),
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: gzip, chunked\r\n\r\n\
+              6\r\n<head>\r\n0\r\n\r\n"
+                .to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 50\r\n\r\n<head>"
+                .to_vec(),
+            b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+            // Unasked for: what the browser stored may be another preview's.
+            b"HTTP/1.1 304 Not Modified\r\n\r\n".to_vec(),
+        ] {
+            let (relayed, passed) = pinned_page(&answer[..], &|| {});
+            assert_eq!(relayed, Err(Some(refused.clone())));
+            assert_eq!(passed, "");
+        }
+    }
+
+    /// A dev server's end of a connection, sending what is `sent` to it.
+    fn dev_connection(sent: &'static [u8]) -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dev = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut to = dev.try_clone().unwrap();
+        std::thread::spawn(move || to.write_all(sent));
+        (dev, stream)
+    }
+
+    /// One too long to hold is refused at once, though the hub says no more
+    /// and keeps its connection open: that is cut.
+    #[test]
+    fn a_device_hub_s_page_too_long_to_pin_is_refused_at_once() {
+        let mut long = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+            PAGE_LIMIT + 2
+        )
+        .into_bytes();
+        long.resize(long.len() + PAGE_LIMIT + 1, b'a');
+        let (dev, stream) = dev_connection(long.leak());
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let cutter = stream.try_clone().unwrap();
+            let _ = done.send(pinned_page(stream, &|| {
+                let _ = cutter.shutdown(Shutdown::Both);
+            }));
+        });
+        let (relayed, passed) = ended
+            .recv_timeout(Duration::from_secs(20))
+            .expect("refused at once");
+        assert_eq!(
+            relayed,
+            Err(Some(format!(
+                "the page could not be pinned to device {PINNED}"
+            )))
+        );
+        assert_eq!(passed, "");
+        drop(dev);
+    }
+
+    /// One that comes slowly is held till it is whole, past the time a page
+    /// waits for the picker, since its pin must go in.
+    #[test]
+    fn a_device_hub_s_slow_page_is_held_till_it_can_be_pinned() {
+        let (mut dev, stream) = dev_connection(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\n<head>",
+        );
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(PAGE_WAIT + Duration::from_secs(1));
+            dev.write_all(b"</head>").unwrap();
+        });
+        let (relayed, passed) = pinned_page(stream, &|| {});
+        slow.join().unwrap();
+        assert_eq!(relayed, Ok(Relayed::Answered(false)));
+        assert!(passed.contains("<head><script>window."), "{passed}");
+    }
+
+    /// Of all the device hub serves, only watching and touching the one
+    /// device it is opened on gets through: its page and what that is made
+    /// of, that device's state, video and touches, and the list its page
+    /// draws. Whatever starts, stops, makes or erases a device, or manages
+    /// one, is refused; so is another device, however it is named.
+    #[test]
+    fn the_device_hub_only_shows_and_touches_its_device() {
+        const ANDROID: &str = "192.168.1.5:5555";
+        // One that isn't a request at all is refused before.
+        let asked = |device: &str, head: &str| {
+            let head = format!("{head}\r\n\r\n");
+            let (_, request) = web::parse_head(head.as_bytes()).ok()??;
+            hub_ask(&request, device)
+        };
+        let get = |target: &str| format!("GET {target} HTTP/1.1");
+        let socket = |target: &str| {
+            format!("GET {target} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade")
+        };
+        let lower = PINNED.to_ascii_lowercase();
+        for (device, head, ask) in [
+            (PINNED, get("/"), HubAsk::Page),
+            (
+                PINNED,
+                get(&format!("/?{DEVICE_PARAM}={PINNED}")),
+                HubAsk::Page,
+            ),
+            (PINNED, get("/index.html"), HubAsk::Page),
+            (PINNED, get("/favicon.ico"), HubAsk::Read),
+            (
+                PINNED,
+                get("/_expo/static/js/web/index-e1fd00.js"),
+                HubAsk::Read,
+            ),
+            (
+                PINNED,
+                get("/assets/assets/device-frames/pixel_9_obsidian.b1a3.png"),
+                HubAsk::Read,
+            ),
+            (
+                PINNED,
+                get(&format!("/vendor/serve-sim/api?device={PINNED}")),
+                HubAsk::Read,
+            ),
+            (
+                PINNED,
+                get(&format!(
+                    "/vendor/serve-sim/helper/{PINNED}/stream.mjpeg?t=1"
+                )),
+                HubAsk::Read,
+            ),
+            (
+                PINNED,
+                get(&format!("/vendor/serve-sim/helper/{lower}/stream.avcc")),
+                HubAsk::Read,
+            ),
+            (
+                PINNED,
+                get(&format!(
+                    "/vendor/serve-sim/helper/{PINNED}/panel/3/stream.avcc"
+                )),
+                HubAsk::Read,
+            ),
+            (
+                PINNED,
+                socket(&format!("/vendor/serve-sim/helper/ws?device={PINNED}")),
+                HubAsk::Socket,
+            ),
+            (PINNED, socket("/api/devices/ws"), HubAsk::Socket),
+            (
+                PINNED,
+                "POST /vendor/serve-sim/grid/api/start HTTP/1.1".into(),
+                HubAsk::Start,
+            ),
+            (
+                ANDROID,
+                get("/vendor/serve-emu/api?device=192.168.1.5%3A5555"),
+                HubAsk::Read,
+            ),
+            (
+                ANDROID,
+                socket("/vendor/serve-emu/ws?frame-meta=1&device=192.168.1.5%3A5555"),
+                HubAsk::Socket,
+            ),
+        ] {
+            assert_eq!(asked(device, &head), Some(ask), "{head}");
+        }
+        let other = "F0641277-D996-439D-9639-5E68C8634C01";
+        let post = |target: &str| format!("POST {target} HTTP/1.1");
+        for head in [
+            // Managing devices, and the hub.
+            post("/api/devices/boot"),
+            post("/api/devices/shutdown"),
+            post("/api/devices/remove"),
+            post("/api/devices/create"),
+            get("/api/new-device-options"),
+            get("/api/devices"),
+            post("/_eas/android-recording/stop"),
+            post("/vendor/serve-sim/grid/api/shutdown"),
+            get("/vendor/serve-sim/grid/api"),
+            post(&format!("/vendor/serve-emu/api/avds/start?device={PINNED}")),
+            post("/vendor/serve-emu/api/avds/stop"),
+            post("/vendor/serve-emu/api/devices/select"),
+            post(&format!(
+                "/vendor/serve-emu/api/apps/install?device={PINNED}"
+            )),
+            post(&format!(
+                "/vendor/serve-emu/api/files/import?device={PINNED}"
+            )),
+            post(&format!("/vendor/serve-emu/api/apps/clear?device={PINNED}")),
+            get(&format!("/vendor/serve-emu/api/logcat?device={PINNED}")),
+            // The channel for actions on the simulator and this machine's
+            // files, and the rest of what shows a simulator.
+            socket("/vendor/serve-sim/exec-ws"),
+            socket("/api/argent-interactions/ws"),
+            get("/vendor/serve-sim/"),
+            get(&format!("/vendor/serve-sim/devtools?device={PINNED}")),
+            socket("/vendor/serve-sim/devtools/page/1"),
+            post(&format!("/vendor/serve-sim/api/screenshot?device={PINNED}")),
+            post(&format!("/vendor/serve-sim/api/pasteboard?device={PINNED}")),
+            format!("PATCH /vendor/serve-sim/helper/{PINNED}/stream-settings HTTP/1.1"),
+            get(&format!(
+                "/vendor/serve-sim/helper/{PINNED}/recording/video"
+            )),
+            post(&format!("/vendor/serve-sim/helper/{PINNED}/webrtc/offer")),
+            // Another device, or none, where one must be named.
+            get(&format!("/?{DEVICE_PARAM}={other}")),
+            get(&format!("/vendor/serve-sim/api?device={other}")),
+            get("/vendor/serve-sim/api"),
+            get("/vendor/serve-emu/api"),
+            get(&format!("/vendor/serve-sim/helper/{other}/stream.mjpeg")),
+            get(&format!(
+                "/vendor/serve-sim/helper/{PINNED}/stream.mjpeg?device={other}"
+            )),
+            get("/vendor/serve-sim/helper/stream.mjpeg"),
+            socket("/vendor/serve-sim/helper/ws"),
+            socket(&format!("/vendor/serve-sim/helper/ws?device={other}")),
+            socket(&format!("/vendor/serve-sim/helper/{PINNED}/ws")),
+            socket(&format!(
+                "/vendor/serve-sim/helper/ws?device={PINNED}&device={other}"
+            )),
+            socket(&format!(
+                "/vendor/serve-sim/helper/ws?device={PINNED}&devic%65={other}"
+            )),
+            socket(&format!(
+                "/vendor/serve-sim/helper/ws?device={PINNED}&device={PINNED}"
+            )),
+            socket("/vendor/serve-emu/ws"),
+            post(&format!("/vendor/serve-sim/grid/api/start?device={PINNED}")),
+            // Written so the hub might read another path.
+            get("//evil/api/devices"),
+            get("/assets/../api/devices"),
+            get("/assets/%2e%2e/api/devices"),
+            get("/assets/./x"),
+            get("/api%2Fdevices"),
+            get("/_expo/static/..\\x"),
+            get(&format!("/vendor/serve-sim/api?x=1#&device={PINNED}")),
+            // Other ways to ask for what is let through.
+            socket("/"),
+            get(&format!("/vendor/serve-emu/ws?device={PINNED}")),
+            "GET / HTTP/1.1\r\nUpgrade: websocket".into(),
+            "GET /api/devices/ws HTTP/1.1\r\nUpgrade: h2c\r\nConnection: Upgrade".into(),
+            "HEAD / HTTP/1.1".into(),
+            "OPTIONS / HTTP/1.1".into(),
+            "DELETE /favicon.ico HTTP/1.1".into(),
+        ] {
+            assert_eq!(asked(PINNED, &head), None, "{head}");
+        }
+    }
+
+    /// The device hub, by the port this machine knows it on, is opened only
+    /// on one device, and that device only there; a simulator is only shown
+    /// started, never started to be shown.
+    #[test]
+    fn the_device_hub_opens_only_on_a_device() {
+        let gate = gate();
+        let open = |query: &str| {
+            let head = format!("GET /__gentle/open?{query}&key={KEY} HTTP/1.1\r\n\r\n");
+            open(&request(&head), &gate)
+        };
+        let path = format!("path=%2F%3F{DEVICE_PARAM}%3D{PINNED}");
+        let (target, _) = open(&format!("machine=this&port=51576&{path}")).unwrap();
+        assert_eq!(target.named(), format!("this:51576~{PINNED}"));
+        assert_eq!(
+            Target::of(
+                &request(&format!(
+                    "GET / HTTP/1.1\r\nCookie: {COOKIE}={}\r\n\r\n",
+                    target.cookie(KEY)
+                )),
+                KEY
+            ),
+            Some(target.clone())
+        );
+        for (query, status) in [
+            ("machine=this&port=51576".to_string(), 403),
+            (
+                "machine=this&port=51576&path=%2Fapi%2Fdevices".to_string(),
+                403,
+            ),
+            (format!("machine=this&port=5173&{path}"), 403),
+            (format!("machine=this&port=47473&{path}"), 403),
+            (
+                format!("machine=this&port=51576&path=%2F%3F{DEVICE_PARAM}%3Da%2522b"),
+                400,
+            ),
+            (
+                format!("machine=this&port=51576&path=%2F%3F{DEVICE_PARAM}%3D"),
+                400,
+            ),
+        ] {
+            assert_eq!(
+                open(&query).map_err(|(status, _)| status),
+                Err(status),
+                "{query}"
+            );
+        }
+
+        let on = |port, device: Option<&str>| Target {
+            machine: "this".into(),
+            port,
+            device: device.map(str::to_string),
+        };
+        let asks = |target: &Target, head: &str, body| {
+            gate.asks(target, &request(&format!("{head}\r\n\r\n")), body)
+                .map(|(ask, _)| ask)
+                .map_err(|(status, _)| status)
+        };
+        let start = "POST /vendor/serve-sim/grid/api/start HTTP/1.1";
+        assert_eq!(
+            asks(&target, start, Body::Length(9)),
+            Ok(Some(HubAsk::Start))
+        );
+        assert_eq!(
+            asks(&target, "GET / HTTP/1.1", Body::Empty),
+            Ok(Some(HubAsk::Page))
+        );
+        // One the hub doesn't say is running.
+        assert_eq!(asks(&on(51576, Some("A-1")), start, Body::Empty), Err(403));
+        let mut mute = super::tests::gate();
+        mute.runs = |_, _| Err("the device hub did not answer".into());
+        assert_eq!(
+            mute.asks(&target, &request(&format!("{start}\r\n\r\n")), Body::Empty),
+            Err((502, "the device hub did not answer".into()))
+        );
+        // A body where none is asked for; the hub on no device; a device on
+        // what isn't the hub (any more).
+        assert_eq!(asks(&target, "GET / HTTP/1.1", Body::Length(1)), Err(403));
+        assert_eq!(
+            asks(&on(51576, None), "GET / HTTP/1.1", Body::Empty),
+            Err(403)
+        );
+        assert_eq!(
+            asks(&on(5173, Some(PINNED)), "GET / HTTP/1.1", Body::Empty),
+            Err(403)
+        );
+        // Anything else is asked as before.
+        assert_eq!(
+            asks(&on(5173, None), "DELETE /x HTTP/1.1", Body::Length(1)),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -3597,7 +4302,7 @@ mod tests {
              Sec-Fetch-Dest: document\r\n\r\n",
         );
         assert_eq!(
-            forward_head(&page, 5173),
+            forward_head(&page, 5173, loads_page(&page)),
             "GET / HTTP/1.1\r\nHost: localhost:5173\r\nSec-Fetch-Dest: document\r\n\
              Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
@@ -3616,6 +4321,7 @@ mod tests {
                 &request(head),
                 5173,
                 false,
+                Dress::Picker,
                 &On {
                     keep: &|| false,
                     began: &|| began.set(began.get() + 1),

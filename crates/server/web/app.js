@@ -5954,31 +5954,48 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Previews: the web servers a project starts on a machine
+// Previews: the web servers and simulators a project starts on a machine
 // (api/previews), opened through the host's preview gateway: a page of its own
 // origin that selects the target and proxies it, so HMR works untouched.
 
 const PREVIEW_REFRESH = 5000;
 const validPort = (n) => Number.isInteger(n) && n > 0 && n < 65536;
+// A device the simulator hub can be pinned to: a simulator's UDID or an
+// emulator's adb serial, as the gateway takes it.
+const validDevice = (id) => typeof id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(id);
 
-// The route of one preview: a server's port.
-export const previewHref = (machine, port) => `#/preview/${encodeURIComponent(machine)}/${port}`;
+// The route of one preview: a server's port, or `devices` for the simulator
+// hub, with the running device to pin it to.
+export function previewHref(machine, port, device) {
+  const href = `#/preview/${encodeURIComponent(machine)}/${port === 'devices' ? 'devices' : port}`;
+  return port === 'devices' && validDevice(device) ? `${href}/${encodeURIComponent(device)}` : href;
+}
 
-// What `#/preview/<machine>/<port>` points at, or null.
+// What `#/preview/<machine>/<port>` or `#/preview/<machine>/devices[/<device>]`
+// points at, or null.
 export function previewTarget(parts) {
-  if (parts?.[0] !== 'preview' || !parts[1] || parts.length !== 3) return null;
+  if (parts?.[0] !== 'preview' || !parts[1]) return null;
+  if (parts[2] === 'devices') {
+    if (parts.length === 3) return { machine: parts[1], devices: true, device: null };
+    return parts.length === 4 && validDevice(parts[3]) ? { machine: parts[1], devices: true, device: parts[3] } : null;
+  }
+  if (parts.length !== 3) return null;
   const port = /^\d{1,5}$/.test(parts[2]) ? Number(parts[2]) : 0;
   return validPort(port) ? { machine: parts[1], port } : null;
 }
 
 // The gateway page that selects a preview and goes to it; null while the
-// gateway has no URL the phone can reach (it is not published yet).
+// gateway has no URL the phone can reach (it is not published yet). With a
+// `device`, the simulator hub's page pinned to it: the gateway pins the page
+// that asks for `__gentle_device`, so the hub never picks a device itself.
 // `key` is the gateway's (api/previews' `gateway.key`): the gateway opens a
 // preview only with it, and keeps it in a cookie the page can't read.
-export function previewOpenUrl(gatewayUrl, machine, port, key) {
+export function previewOpenUrl(gatewayUrl, machine, port, device, key) {
   if (typeof gatewayUrl !== 'string' || !/^https?:\/\/[^/]/i.test(gatewayUrl) || !validPort(port)) return null;
   const keyed = typeof key === 'string' && key ? `&key=${encodeURIComponent(key)}` : '';
-  return `${gatewayUrl.replace(/\/+$/, '')}/__gentle/open?machine=${encodeURIComponent(machine)}&port=${port}${keyed}`;
+  const url = `${gatewayUrl.replace(/\/+$/, '')}/__gentle/open?machine=${encodeURIComponent(machine)}&port=${port}${keyed}`;
+  if (device === undefined) return url;
+  return validDevice(device) ? `${url}&path=${encodeURIComponent(`/?__gentle_device=${encodeURIComponent(device)}`)}` : null;
 }
 
 // api/previews as the screens draw it; anything malformed is left out. The
@@ -5995,9 +6012,16 @@ export function previewsModel(data) {
     servers: (Array.isArray(m.servers) ? m.servers : []).filter((x) => validPort(x?.port))
       .map((x) => ({ port: x.port, title: text(x.title), name: text(x.name), command: text(x.command), process: text(x.process), project: typeof x.project === 'string' && x.project ? x.project : null }))
       .sort((a, b) => a.port - b.port),
+    devices: validPort(m.devices?.port) ? {
+      port: m.devices.port,
+      booted: (Array.isArray(m.devices.booted) ? m.devices.booted : []).filter((d) => validDevice(d?.id))
+        .map((d) => ({ id: d.id, name: text(d.name) || d.id, platform: ['ios', 'android'].includes(d.platform) ? d.platform : null })),
+      read: m.devices.read !== false, // else what runs there isn't known yet
+      error: text(m.devices.error),
+    } : null,
     error: text(m.error),
   }));
-  return { gateway, machines, empty: machines.every((m) => !m.servers.length && !m.error) };
+  return { gateway, machines, empty: machines.every((m) => !m.servers.length && !m.devices && !m.error) };
 }
 
 // What a server's row says: its page title, else its name, else its process,
@@ -6200,12 +6224,15 @@ function previewsSetup(gateway) {
 const previewsLoading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('previews_loading'));
 
 // One row of a list of previews: a link when it can be opened.
-function previewRow(href, name, detail, key) {
-  const content = [h('span', { class: 'oi' }, icon('desk')), h('span', { class: 'ol' }, h('b', {}, name), detail ? h('span', {}, detail) : null)];
+function previewRow(href, name, detail, icn, key) {
+  const content = [h('span', { class: 'oi' }, icon(icn)), h('span', { class: 'ol' }, h('b', {}, name), detail ? h('span', {}, detail) : null)];
   return h('li', {}, href
     ? h('a', { class: 'opt', href, 'data-key': key }, content, icon('chev', 'go'))
     : h('div', { class: 'opt' }, content));
 }
+
+// What kind of device a running one is.
+const deviceKind = (d) => ui(d.platform === 'android' ? 'preview_device_android' : d.platform === 'ios' ? 'preview_device_ios' : 'preview_simulators');
 
 // Reads api/previews now and, while `repeat()`, every few seconds with the app
 // in front; `onData(model)` or `onError(error)` with each answer, until `stop`.
@@ -6245,16 +6272,27 @@ export function previewsScreen() {
   const shown = { model: null, missing: false, error: '' };
   screen.replaceChildren(navbar(ui('previews_title'), ui('back_to_inbox')), h('main', {}, body));
 
-  // A machine's servers; links only once the gateway has a URL.
+  // A machine's servers and the devices running on its simulator hub, each
+  // opening the hub pinned to it (never the hub alone, which would start a
+  // device of its choosing); links only once the gateway has a URL.
   function machineBlock(m, gateway) {
-    const rows = m.servers.map((x) => {
-      const { main, detail } = previewServerLines(x);
-      const href = previewOpenUrl(gateway.url, m.machine, x.port) ? previewHref(m.machine, x.port) : null;
-      return previewRow(href, main || ui('preview_port', { port: x.port }), detail, `pv-${m.machine}-${x.port}`);
-    });
+    const href = (port, route = port, device) => (previewOpenUrl(gateway.url, m.machine, port, device) ? previewHref(m.machine, route, device) : null);
+    const portText = (port) => ui('preview_port', { port });
+    const devices = !m.devices ? []
+      : m.devices.booted.length
+        ? m.devices.booted.map((d) => previewRow(href(m.devices.port, 'devices', d.id), d.name, deviceKind(d), 'laptop', `pv-${m.machine}-device-${d.id}`))
+        : [previewRow(null, ui('preview_simulators'), ui(m.devices.read ? 'preview_no_simulators' : 'preview_simulators_loading'), 'laptop')];
+    const rows = [
+      ...m.servers.map((x) => {
+        const { main, detail } = previewServerLines(x);
+        return previewRow(href(x.port), main || portText(x.port), detail, 'desk', `pv-${m.machine}-${x.port}`);
+      }),
+      ...devices,
+    ];
     return h('section', {},
       h('h2', { class: 'label eyebrow mhead' }, icon('server'), m.name),
       m.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_machine_failed', { error: m.error })) : null,
+      m.devices?.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_devices_failed', { error: m.devices.error })) : null,
       rows.length ? h('ul', { class: 'opts' }, rows) : m.error ? null : h('p', { class: 'hint' }, ui('previews_none_here')));
   }
 
@@ -6296,18 +6334,22 @@ const reloadIcon = () => lineIcon('M20 12a8 8 0 1 1-2.34-5.66', 'M20 4v5h-5');
 const externalIcon = () => lineIcon('M14 4h6v6M20 4l-9 9', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5');
 const commentIcon = () => lineIcon('M4 5h16v11H9l-5 4Z');
 
-// One preview ({machine, port}), full screen: the gateway's page for it in a
-// frame. Until it can open it says why, reading again; once open its page is
-// left alone, read again only by Reload or on coming back to the app, which
-// say if the gateway stopped meanwhile.
+// One preview, full screen: the gateway's page for it in a frame. `target` is
+// {machine, port} or {machine, devices, device}: the simulator hub pinned to
+// that running device, or to the only one running (a choice among several;
+// none, never the hub). The hub's own page is no page to comment on. Until it
+// can open it says why, reading again; once open its page is left alone, read
+// again only by Reload or on coming back to the app, which say if the gateway
+// stopped meanwhile.
 export function previewScreen(target) {
-  const fallback = ui('preview_port', { port: target.port });
+  const fallback = target.devices ? ui('preview_simulators') : ui('preview_port', { port: target.port });
   const title = h('h1', { tabindex: '-1' }, fallback);
   const body = h('div', { class: 'pv' });
   let url = null;
   let frame = null;
   let said = null; // what `say` shows, not drawn (nor announced) again
   let project = null; // the previewed server's
+  let device = null; // the simulator shown, {id, port}, on its hub's port
   // The frame is another origin: opening it again is its reload, and it
   // selects this preview again should another one have been opened since.
   const reload = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_reload'), disabled: true,
@@ -6319,7 +6361,7 @@ export function previewScreen(target) {
   const open = h('a', { class: 'iconbtn', target: '_blank', rel: 'noopener', 'aria-label': ui('preview_open_tab'), hidden: true }, externalIcon());
   // Comment: pick an element of the page, then write to a session about it.
   // Usable once the page loaded; pressed while picking.
-  const comment = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_comment'), 'aria-pressed': 'false', disabled: true,
+  const comment = target.devices ? null : h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_comment'), 'aria-pressed': 'false', disabled: true,
     onclick: () => askPicker(!picking()) }, commentIcon());
   const note = h('p', { class: 'pv-note', role: 'status', hidden: true });
   screen.replaceChildren(
@@ -6334,7 +6376,7 @@ export function previewScreen(target) {
   const pick = { origin: null, state: 'off', ask: 0, timer: 0, sent: '', sheet: null };
   const picking = () => pick.state === 'asking' || pick.state === 'on';
   function drawPick() {
-    comment.setAttribute('aria-pressed', String(picking()));
+    comment?.setAttribute('aria-pressed', String(picking()));
     const text = pick.state === 'on' ? ui('preview_pick_hint')
       : pick.state === 'unavailable' ? ui('preview_pick_unavailable')
         : pick.sent ? ui('preview_comment_sent', { session: pick.sent }) : '';
@@ -6384,25 +6426,53 @@ export function previewScreen(target) {
     said = what;
     refill(body, h('div', { class: 'scroll' }, draw()));
   };
+  // Why no simulator opens: not known yet, several to choose from, or none.
+  function noDevice(machine) {
+    const hub = machine?.devices;
+    if (hub && !hub.read) return previewsLoading();
+    // Its machine couldn't be asked: what runs there isn't known.
+    if (!hub && machine?.error) return h('p', { class: 'err', role: 'alert' }, ui('previews_machine_failed', { error: machine.error }));
+    const failed = hub?.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_devices_failed', { error: hub.error })) : null;
+    if (!target.device && hub?.booted.length) {
+      return [h('h2', { class: 'label eyebrow' }, ui('preview_choose_device')),
+        h('ul', { class: 'opts' }, hub.booted.map((d) => previewRow(previewHref(target.machine, 'devices', d.id), d.name, deviceKind(d), 'laptop', `pv-choose-${d.id}`))), failed];
+    }
+    // One that isn't among those listed may be among those that couldn't be.
+    if (target.device && failed) return failed;
+    return [h('p', { class: 'hint' }, ui(!machine ? 'preview_machine_missing' : target.device ? 'preview_device_gone' : 'preview_no_simulators')), failed];
+  }
   const feed = previewsFeed({
     repeat: () => !frame,
     onData(model) {
       const machine = model.machines.find((m) => m.machine === target.machine);
-      const server = machine?.servers.find((x) => x.port === target.port);
-      // Kept as last listed: a list that lacks it for a moment changes nothing.
-      if (server) {
-        project = server.project;
-        title.textContent = previewServerLines(server).main || fallback;
+      if (target.devices) {
+        const hub = machine?.devices;
+        const booted = hub?.booted || [];
+        const id = frame ? device.id : target.device;
+        const found = id ? booted.find((d) => d.id === id) : booted.length === 1 ? booted[0] : null;
+        // Once open, kept as last listed, as a server is.
+        if (found) device = { id: found.id, port: hub.port };
+        else if (!frame) device = null;
+        title.textContent = found?.name || (frame ? title.textContent : fallback);
+      } else {
+        const server = machine?.servers.find((x) => x.port === target.port);
+        // Kept as last listed: a list that lacks it for a moment changes nothing.
+        if (server) {
+          project = server.project;
+          title.textContent = previewServerLines(server).main || fallback;
+        }
       }
-      const next = previewOpenUrl(model.gateway.url, target.machine, target.port, model.gateway.key);
+      const at = target.devices ? device : { port: target.port };
+      const next = at && previewOpenUrl(model.gateway.url, target.machine, at.port, at.id, model.gateway.key);
       open.hidden = !next;
       if (!next) {
         reload.setAttribute('disabled', '');
-        comment.setAttribute('disabled', '');
+        comment?.setAttribute('disabled', '');
         frame = null;
         pick.sent = '';
         settle('off');
-        return say(JSON.stringify(model.gateway), () => previewsSetup(model.gateway));
+        if (at || !model.gateway.url) return say(JSON.stringify(model.gateway), () => previewsSetup(model.gateway));
+        return say(JSON.stringify([!machine, machine?.devices, machine?.error]), () => noDevice(machine));
       }
       reload.removeAttribute('disabled');
       open.setAttribute('href', next);
@@ -6413,7 +6483,7 @@ export function previewScreen(target) {
           // A page loaded anew has its picker off, unless asked while it
           // loaded: told so too, else it would swallow the next tap.
           onload: () => {
-            comment.removeAttribute('disabled');
+            comment?.removeAttribute('disabled');
             if (picking()) askPicker(false);
             else settle('off');
           } });
