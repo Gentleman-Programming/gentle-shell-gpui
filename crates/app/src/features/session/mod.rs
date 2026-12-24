@@ -454,10 +454,17 @@ impl SessionView {
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.genui.save_edits(cx);
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
             }
+        })
+        .detach();
+        // Quitting exits before any tab is released.
+        cx.on_app_quit(|this, cx| {
+            this.genui.save_edits(cx);
+            async {}
         })
         .detach();
         let weak = cx.entity().downgrade();

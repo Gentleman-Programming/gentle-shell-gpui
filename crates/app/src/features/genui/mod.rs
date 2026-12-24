@@ -11,8 +11,8 @@
 //! result's or a `gentle-ui.event` message's `details`, so [`GenUi::sync`]
 //! rebuilds the surfaces from the transcript, live or replayed. Around them
 //! the app keeps only the user's own things: which surfaces are pinned to
-//! the conversation's side panel ([`GenUi::pin`]) and saved templates
-//! (`store.rs`).
+//! the conversation's side panel ([`GenUi::pin`]), the edits not sent yet
+//! ([`unsent::Unsent`]) and saved templates (`store.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,11 +46,14 @@ mod sequence;
 mod share;
 mod states;
 mod store;
+#[cfg(test)]
+pub use store::StoreDir;
 mod table;
 mod templates;
 #[cfg(test)]
 mod tests;
 mod timeline;
+mod unsent;
 mod view;
 
 pub use diagram::{DiagramEvent, DiagramView};
@@ -112,13 +115,18 @@ impl Surface {
         }
     }
 
-    fn set_snapshot(&self, snapshot: &Snapshot, reset: bool, cx: &mut App) {
+    /// Whether another version is shown, on which its kept edits go.
+    fn set_snapshot(&self, snapshot: &Snapshot, reset: bool, cx: &mut App) -> bool {
         match self {
             Self::Diagram(view) => {
-                view.update(cx, |view, cx| view.set_snapshot(snapshot, reset, cx))
+                view.update(cx, |view, cx| view.set_snapshot(snapshot, reset, cx));
+                false
             }
             Self::Panel(view) => view.update(cx, |view, cx| view.set_snapshot(snapshot, reset, cx)),
-            Self::Html(view) => view.update(cx, |view, cx| view.set_snapshot(snapshot, reset, cx)),
+            Self::Html(view) => {
+                view.update(cx, |view, cx| view.set_snapshot(snapshot, reset, cx));
+                false
+            }
         }
     }
 
@@ -251,6 +259,8 @@ pub struct GenUi {
     pinned_shown: Option<String>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
+    /// The edits not sent yet, kept for when the app opens again.
+    unsent: unsent::Unsent,
     /// Templates being inserted, by the id asked for: an error outcome for
     /// one is reported, as no surface waits for it.
     inserting: HashSet<String>,
@@ -293,6 +303,8 @@ impl GenUi {
         if !reset && !items.get(from..).unwrap_or_default().iter().any(is_surface) {
             return;
         }
+        // The surfaces about to go or change kind take their edits along.
+        self.note_edits(cx);
         // Each id's latest version and live card, in conversation order.
         let mut latest: HashMap<String, Snapshot> = HashMap::new();
         let mut homes: HashMap<String, usize> = HashMap::new();
@@ -346,11 +358,14 @@ impl GenUi {
         }
         for (id, snapshot) in latest {
             if snapshot.closed {
+                self.unsent.forget(&id);
                 continue;
             }
             match self.surfaces.get(&id) {
                 Some(surface) if surface.fits(&snapshot.kind, cx) => {
-                    surface.set_snapshot(&snapshot, reset, cx)
+                    if surface.set_snapshot(&snapshot, reset, cx) {
+                        self.unsent.owe(&id);
+                    }
                 }
                 _ => {
                     if let Some(old) = self.surfaces.remove(&id) {
@@ -363,6 +378,7 @@ impl GenUi {
                         view.update(cx, |view, cx| view.attach(env, cx));
                     }
                     self.fresh.push(surface.clone());
+                    self.unsent.owe(&id);
                     self.surfaces.insert(id, surface);
                 }
             }
@@ -509,6 +525,15 @@ impl GenUi {
         self.pinned_shown = self.pins.last().cloned();
         for (id, surface) in &self.surfaces {
             surface.set_env(self.root.as_deref(), self.pins.contains(id), cx);
+        }
+    }
+
+    /// The surface `id`, when a panel draws it.
+    #[cfg(test)]
+    pub fn panel(&self, id: &str) -> Option<&Entity<PanelView>> {
+        match self.surfaces.get(id)? {
+            Surface::Panel(view) => Some(view),
+            _ => None,
         }
     }
 

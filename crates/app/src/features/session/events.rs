@@ -25,6 +25,8 @@ use gentle_core::web;
 const GIT_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 /// Stderr lines kept for an exited backend.
 const STDERR_LINES: usize = 40;
+/// How long an edit waits to be written, with those made meanwhile.
+const EDITS_DELAY: Duration = Duration::from_millis(500);
 
 impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
@@ -1021,9 +1023,26 @@ impl SessionView {
                 window.push_notification(Notification::success(text.clone()), cx)
             }
             DiagramEvent::Notice(Err(error)) => self.warn(error.clone(), window, cx),
+            DiagramEvent::Edited => {
+                self.genui.edited(surface.id(cx));
+                self.keep_edits(cx);
+            }
             // A kanban card's Stop: the same `cancel_subagent` as the agents panel.
             DiagramEvent::CancelSubagent(id) => self.stop_agent(id, cx),
         }
+    }
+
+    /// Write the surfaces' unsent edits a moment from now, once for a burst
+    /// of them; closing the tab or quitting writes what is still waiting.
+    pub(super) fn keep_edits(&mut self, cx: &mut Context<Self>) {
+        if !self.genui.schedule_edits() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EDITS_DELAY).await;
+            let _ = this.update(cx, |this, cx| this.genui.save_edits(cx));
+        })
+        .detach();
     }
 
     /// `/ui-template [name]`: insert the template named `name`, or open the
