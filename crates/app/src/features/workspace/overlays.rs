@@ -24,6 +24,8 @@ impl Workspace {
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
+            // Its search did too, when the window is wide enough to draw it.
+            Overlay::Settings(view) if view.read(cx).search_focus(cx).is_focused(window) => {}
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
@@ -77,6 +79,10 @@ impl Workspace {
                 PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
                     // Renaming happens in place; the switcher stays open.
                     this.rename_workspace(*index, name.clone(), cx);
+                }
+                PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
+                    // Removed in place too; the switcher stays open.
+                    this.forget_folder(folder, cx);
                 }
                 PaletteEvent::Run(action) => {
                     this.close_overlay(window, cx);
@@ -341,6 +347,7 @@ impl Workspace {
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
+            PaletteAction::ForgetFolder(folder) => self.forget_folder(&folder, cx),
             PaletteAction::SelectMachine(fingerprint) => {
                 self.selected_machine = Some(fingerprint);
                 cx.notify();
@@ -544,7 +551,10 @@ impl Workspace {
             window.push_notification(Notification::warning(unavailable), cx);
             return;
         };
-        let opening = matches!(start, StartTerminal::Open { .. });
+        let opened_in = match &start {
+            StartTerminal::Open { cwd, .. } => Some(cwd.clone()),
+            StartTerminal::Attach(_) => None,
+        };
         let machine = target.0.fingerprint.clone();
         let title: SharedString = format!(
             "{} · {}",
@@ -565,7 +575,24 @@ impl Workspace {
                         // Don't bring back a pane that was closed while attaching.
                         return;
                     }
-                    if opening {
+                    if let Some(cwd) = opened_in {
+                        // Where it lists (under a machine workspace holding
+                        // it) until its machine lists it.
+                        let alive: Vec<(String, String)> = this
+                            .panes
+                            .values()
+                            .filter_map(|entry| {
+                                let view = entry.terminal_view()?.read(cx);
+                                let (machine, id) = view.relay_terminal()?;
+                                Some((machine.to_owned(), id.to_owned()))
+                            })
+                            .collect();
+                        this.machine_spaces.opened(
+                            &machine,
+                            connection.id(),
+                            &cwd,
+                            |machine, id| alive.iter().any(|(m, i)| m == machine && i == id),
+                        );
                         remote::refresh_terminals(&machine, cx);
                     }
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
@@ -1285,6 +1312,16 @@ impl Workspace {
     }
 
     pub(super) fn open_docs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It reads this computer's `docs/`: for a tab following another
+        // machine's session, this workspace's docs are another project's.
+        // A tab attached to an assignment on this computer is this
+        // computer's, though it follows a session reference too.
+        let elsewhere = self
+            .remote_at(None, cx)
+            .is_some_and(|at| at.machine != gentle_core::remote_machines::THIS_MACHINE);
+        if elsewhere && self.refuse_for_remote(None, window, cx) {
+            return;
+        }
         let root = self.root();
         let skill = self.docs_skill_dir(cx);
         let view = cx.new(|cx| DocsView::new(root.clone(), skill, window, cx));
@@ -1376,16 +1413,31 @@ impl Workspace {
         self.show_overlay(Overlay::Usage(view), subscription, window, cx);
     }
 
-    /// The Sign in screen for the active agent: another machine's, when it
-    /// follows one of its sessions, else this computer's.
+    /// The Sign in screen for the active agent, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_machine(cx) {
-            Some(machine) => {
-                let view = cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx));
-                self.attach_providers(view, window, cx);
-            }
+        match self.active_session() {
+            Some(session) => self.open_providers_for(&session, window, cx),
             None => self.open_providers_here(window, cx),
         }
+    }
+
+    /// The Sign in screen where `session`'s agent runs: another machine,
+    /// when it follows one of its sessions, else its own backend.
+    pub(super) fn open_providers_for(
+        &mut self,
+        session: &Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = match Self::machine_of(session, cx) {
+            Some(machine) => cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx)),
+            None => {
+                let agent = session.read(cx);
+                let (cwd, backend) = (agent.cwd().clone(), agent.credential_backend());
+                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx))
+            }
+        };
+        self.attach_providers(view, window, cx);
     }
 
     /// This computer's Sign in screen.
@@ -1395,11 +1447,18 @@ impl Workspace {
         self.attach_providers(view, window, cx);
     }
 
-    /// The other machine the active agent runs on, when it follows one of
+    /// The other machine the active agent runs on ([`Self::machine_of`]).
+    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
+        Self::machine_of(&self.active_session()?, cx)
+    }
+
+    /// The other machine `session`'s agent runs on, when it follows one of
     /// its sessions: its credentials are that machine's. This machine's own
     /// server's sessions use this computer's.
-    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
-        let session = self.active_session()?;
+    fn machine_of(
+        session: &Entity<SessionView>,
+        cx: &App,
+    ) -> Option<crate::features::providers::OnMachine> {
         let at = session.read(cx).remote_session()?;
         (at.machine != gentle_core::remote_machines::THIS_MACHINE).then(|| {
             crate::features::providers::OnMachine {
@@ -1430,7 +1489,13 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
-                    for tab in this.sessions() {
+                    // A canvas' floating agent signs in from its own buttons.
+                    let agents: Vec<_> = this
+                        .panes
+                        .keys()
+                        .filter_map(|id| this.pane_agent(*id, cx))
+                        .collect();
+                    for tab in agents {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {
                             tab.update(cx, |session, cx| session.reload_credentials(window, cx));
@@ -1599,7 +1664,7 @@ mod tests {
     use gpui_kit::{
         AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
         KeyBinding, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
-        Window, WindowOptions, div, px,
+        Window, WindowOptions, div, px, size,
     };
 
     use gentle_core::commands::Screen;
@@ -1620,6 +1685,57 @@ mod tests {
             assert!(ws.overlay.is_none());
             ws.run_palette_action(PaletteAction::Screen(Screen::Resume), window, cx);
             assert!(matches!(ws.overlay, Some((Overlay::Sessions(_), _))));
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue #1393: Architecture Docs reads this computer's workspace, so a
+    /// tab following another machine's session refuses it with the reason
+    /// instead of showing this computer's docs as if they were its own.
+    #[gpui::test]
+    fn docs_refuses_a_remote_sessions_tab_instead_of_showing_this_computers(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        let root = std::env::temp_dir().join(format!("gs-docs-remote-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let at = crate::features::remote::SessionRef {
+                machine: "far".into(),
+                machine_name: "far".into(),
+                session: "s".into(),
+                title: "s".into(),
+            };
+            ws.open_relay_session(at, false, window, cx);
+            let before = window.notifications(cx).len();
+            ws.open_docs(window, cx);
+            assert_eq!(window.notifications(cx).len(), before + 1);
+            assert!(!matches!(ws.overlay, Some((Overlay::Docs(_), _))));
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tab attached to an assignment on this computer is this computer's:
+    /// its Docs open the workspace's docs instead of a refusal.
+    #[gpui::test]
+    fn docs_opens_for_an_assignments_tab_on_this_computer(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let root = std::env::temp_dir().join(format!("gs-docs-assignment-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let at = crate::features::remote::SessionRef {
+                machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+                machine_name: "this computer".into(),
+                session: "s".into(),
+                title: "s".into(),
+            };
+            ws.open_relay_session(at, true, window, cx);
+            let before = window.notifications(cx).len();
+            ws.open_docs(window, cx);
+            assert_eq!(window.notifications(cx).len(), before);
+            assert!(matches!(ws.overlay, Some((Overlay::Docs(_), _))));
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1808,6 +1924,193 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Configuration takes the keyboard as it opens: its search field holds
+    /// it (not the workspace behind the screen), so typing searches, Tab
+    /// stays in the field instead of walking the tree behind the modal, Esc
+    /// still closes the screen and closing gives the keyboard back to the
+    /// pane.
+    #[gpui::test]
+    fn configuration_search_takes_the_keyboard(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-settings-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        let search = cx.update(|_, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            view.read(cx).search_focus(cx)
+        });
+        cx.update(|window, cx| {
+            assert!(search.is_focused(window), "the search took the keyboard");
+            assert!(
+                !workspace.read(cx).focus.is_focused(window) && !pane.is_focused(window),
+                "nothing behind the screen holds the keyboard"
+            );
+        });
+
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        cx.update(|window, _| {
+            assert!(search.is_focused(window), "Tab stayed in the screen");
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A workspace drawn in a window `width` wide, with a terminal pane that
+    /// holds the keyboard, Esc bound to CloseOverlay and the workspace's own
+    /// lost-focus listener, as the app registers it in `Workspace::new`.
+    fn configuration_window(
+        cx: &mut TestAppContext,
+        name: &str,
+        width: f32,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        FocusHandle,
+        std::path::PathBuf,
+    ) {
+        let root = std::env::temp_dir().join(format!("gs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let watching = Workspace::watch_lost_focus(window, cx);
+                ws._lifecycle.push(watching);
+            })
+        });
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        cx.simulate_resize(size(px(width), px(900.)));
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+        (workspace, cx, pane, root)
+    }
+
+    /// Esc closes Configuration and hands the keyboard back to the pane.
+    fn esc_closes_configuration(
+        workspace: &Entity<Workspace>,
+        pane: &FocusHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
+        });
+    }
+
+    /// In a window too narrow for the category rail the search isn't drawn
+    /// until the category picker opens; the keyboard stays where Esc reaches
+    /// CloseOverlay, so the screen still closes with it.
+    #[gpui::test]
+    fn configuration_closes_with_esc_in_a_narrow_window(cx: &mut TestAppContext) {
+        let (workspace, mut cx, pane, root) = configuration_window(cx, "settings-narrow", 600.);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        draw(&mut cx);
+        esc_closes_configuration(&workspace, &pane, &mut cx);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The window shrinks under Configuration and its search, which held the
+    /// keyboard, is no longer drawn: Esc still closes the screen.
+    #[gpui::test]
+    fn configuration_closes_with_esc_after_the_window_shrinks(cx: &mut TestAppContext) {
+        let (workspace, mut cx, pane, root) = configuration_window(cx, "settings-shrinks", 1280.);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            assert!(view.read(cx).search_focus(cx).is_focused(window));
+        });
+        cx.simulate_resize(size(px(600.), px(900.)));
+        draw(&mut cx);
+        draw(&mut cx);
+        esc_closes_configuration(&workspace, &pane, &mut cx);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A new session (⌘N, the palette's "New session") opens a new agent tab
     /// in the same workspace and folder, shown and focused; the tab that was
     /// shown keeps its agent on the same conversation.
@@ -1864,7 +2167,7 @@ mod tests {
 
         use super::super::super::render::tests::drawn_workspace;
         use super::super::super::{Overlay, PaletteAction, Space, Workspace};
-        use crate::features::providers::ProvidersView;
+        use crate::features::providers::{ProvidersEvent, ProvidersView};
         use crate::features::remote::{
             self, OpenSession, SavedMachine, SessionRef, TestLoginConnections,
         };
@@ -2034,6 +2337,170 @@ mod tests {
             cx.run_until_parked();
             sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
                 assert_eq!(view.machine(), Some(fingerprint.as_str()));
+            });
+        }
+
+        /// Opens a canvas tab and, with its toolbar's button, the agent that
+        /// floats in it; `starts` counts the backends that would start.
+        fn canvas_agent(
+            workspace: &Entity<Workspace>,
+            dir: &Scratch,
+            starts: std::rc::Rc<std::cell::Cell<usize>>,
+            cx: &mut VisualTestContext,
+        ) -> Entity<crate::features::session::SessionView> {
+            use crate::features::canvas::CanvasView;
+            use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+            use gpui_kit::{AppContext as _, Focusable as _};
+            cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(starts));
+                let mut factories = PaneFactories::get(cx);
+                factories.canvas = Some(std::rc::Rc::new(|path, window, cx| {
+                    let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                    PaneItem {
+                        kind: PaneKind::Canvas,
+                        focus: view.focus_handle(cx),
+                        view: view.into(),
+                        title: std::rc::Rc::new(|_| "canvas".into()),
+                        unsaved: None,
+                    }
+                }));
+                cx.set_global(factories);
+                let path = dir.0.join("canvas.json");
+                workspace.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
+                });
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds("canvas-agent").expect("its Agent button");
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, cx| {
+                ws.pane_agent(ws.focused_pane().unwrap(), cx)
+                    .expect("its agent")
+            })
+        }
+
+        /// A Sign in button in a canvas' floating agent signs in where that
+        /// agent runs, this computer, while the workspace's active agent
+        /// follows another machine; a button in that tab still goes there.
+        #[gpui_kit::test]
+        fn a_sign_in_button_goes_where_its_agent_runs(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, fingerprint) = studio(cx, "canvas", hello);
+            let remote = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            let local = canvas_agent(&workspace, &dir, Default::default(), &mut cx);
+            workspace.read_with(&cx, |ws, cx| {
+                assert!(ws.active_machine(cx).is_some(), "the remote tab's")
+            });
+            for (session, machine) in [(local, None), (remote, Some(fingerprint.as_str()))] {
+                session.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx)
+                    .read_with(&cx, |view, _| assert_eq!(view.machine(), machine));
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// A sign-in saved on this computer reaches a canvas' floating agent
+        /// too: one that can't reload its credentials in place restarts.
+        #[gpui_kit::test]
+        fn a_sign_in_here_reaches_a_canvas_agent(cx: &mut TestAppContext) {
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "canvas-reload", hello);
+            let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let agent = canvas_agent(&workspace, &dir, starts.clone(), &mut cx);
+            // Only the canvas' agent is left to hear of it.
+            workspace.update(&mut cx, |ws, _| {
+                ws.panes.retain(|_, pane| pane.session.is_none());
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_providers_here(window, cx));
+            });
+            let before = starts.get();
+            sign_in(&workspace, &mut cx)
+                .update(&mut cx, |_, cx| cx.emit(ProvidersEvent::Changed(None)));
+            cx.run_until_parked();
+            assert_eq!(starts.get(), before + 1, "the canvas' agent restarted");
+            drop(agent);
+        }
+
+        /// Changing the saved backend leaves a running agent where it is:
+        /// its Sign in, from its button or the workspace, is that backend's.
+        /// The terminal button would open the saved one, so it isn't offered.
+        #[gpui_kit::test]
+        fn a_sign_in_uses_the_backend_its_agent_runs_on(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use gentle_core::backend::Backend;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "backend", hello);
+            let backend = Backend::Command {
+                prefix: vec!["orb".into(), "-m".into(), "dev".into(), "--".into()],
+            };
+            let agent = cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    let saved = super::super::SavedPane {
+                        kind: super::super::PaneKind::Agent,
+                        cwd: dir.0.join("gone"),
+                        path: None,
+                        session: None,
+                        title: None,
+                        served: None,
+                    };
+                    let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+                    // Set as its start would, before showing it starts it.
+                    let agent = ws.panes[&pane].session.clone().unwrap();
+                    agent.update(cx, |agent, _| agent.set_fork_backend(backend.clone()));
+                    ws.push_pane_tab(pane, window, cx);
+                    assert_eq!(agent.read(cx).credential_backend(), backend);
+                    assert_ne!(
+                        crate::features::backend::for_tab(&saved.cwd),
+                        backend,
+                        "another one is saved"
+                    );
+                    agent
+                })
+            });
+            for from_button in [true, false] {
+                if from_button {
+                    agent.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
+                } else {
+                    cx.update(|window, cx| {
+                        workspace.update(cx, |ws, cx| ws.open_providers(window, cx))
+                    });
+                }
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                    assert_eq!(view.remote_backend(), Some(&backend));
+                    assert!(!view.offers_terminal());
+                });
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// An agent on the backend its folder still opens keeps the terminal
+        /// button; `/login` never had it.
+        #[gpui_kit::test]
+        fn a_sign_in_offers_a_terminal_on_the_backend_it_opens(cx: &mut TestAppContext) {
+            use gentle_core::backend::Backend;
+            use gpui_kit::AppContext as _;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (_workspace, mut cx, _dir, _) = studio(cx, "terminal", hello);
+            let cwd = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app");
+            let backend = Backend::Wsl {
+                distro: "Ubuntu".into(),
+            };
+            assert_eq!(crate::features::backend::for_tab(&cwd), backend);
+            cx.update(|window, cx| {
+                let agent =
+                    cx.new(|cx| ProvidersView::for_agent(cwd.clone(), backend.clone(), window, cx));
+                assert!(agent.read(cx).offers_terminal());
+                let command =
+                    cx.new(|cx| ProvidersView::for_command(cwd, backend, false, window, cx));
+                assert!(!command.read(cx).offers_terminal());
             });
         }
 
