@@ -27,7 +27,22 @@ use serde::{Deserialize, Serialize};
 /// matches it to a workspace without touching the disk.
 pub fn caller_folder() -> Option<PathBuf> {
     let folder = std::env::current_dir().ok()?;
-    Some(dunce::canonicalize(&folder).unwrap_or(folder))
+    let path = folder.clone();
+    let resolved = answer_in(Duration::from_millis(500), move || {
+        dunce::canonicalize(path)
+    });
+    Some(resolved.and_then(Result::ok).unwrap_or(folder))
+}
+
+/// What `read` answers within `limit`. A dead drive never answers: its thread
+/// is left behind, and ends with the command.
+fn answer_in<T: Send + 'static>(
+    limit: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (answer, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || answer.send(read()));
+    answers.recv_timeout(limit).ok()
 }
 
 /// What a second launch asks the running app to do.
@@ -492,6 +507,14 @@ fn new_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::{Incoming, OpenRequest, forward, listen};
+
+    #[test]
+    fn a_folder_that_never_answers_does_not_hold_the_command() {
+        let (_never, stuck) = std::sync::mpsc::channel::<()>();
+        let limit = std::time::Duration::from_millis(20);
+        assert!(super::answer_in(limit, move || stuck.recv()).is_none());
+        assert_eq!(super::answer_in(limit * 100, || 1), Some(1));
+    }
 
     #[test]
     fn stale_workspace_endpoint_can_be_refused_or_time_out() {
