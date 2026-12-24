@@ -274,3 +274,38 @@ fn a_pin_made_while_starting_is_saved_under_the_servers_path(cx: &mut TestAppCon
     assert!(drawn(cx, PANEL), "dropped for the server's path");
     assert_eq!(kept(&answered), json!(["plan"]));
 }
+
+/// Unpinned and pinned once the launch has set its path, which the server
+/// then spells differently (WSL): both hold under the server's path too.
+#[gpui::test]
+fn changes_saved_under_the_launch_path_hold_under_the_servers(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::changes_saved_under_the_launch_path_hold_under_the_servers",
+    ) {
+        return;
+    }
+    let (launched, answered) = (saved("launched.jsonl"), saved("answered.jsonl"));
+    let kept_ids = json!(["old", "plan"]);
+    let pins = json!({"sessions": {
+        launched.to_string_lossy(): kept_ids, answered.to_string_lossy(): kept_ids,
+    }});
+    std::fs::write(data().join("genui-pins.json"), pins.to_string()).unwrap();
+    let (view, cx) = tab(cx);
+    preload(&view, &launched, cx);
+    view.update(cx, |view, cx| {
+        view.session_file = Some(launched.clone());
+        cx.notify();
+    });
+    click(cx, "genui-unpin-plan");
+    view.update(cx, |view, cx| {
+        view.genui.pin("new", true, Some(&launched), cx);
+        cx.notify();
+    });
+    assert_eq!(kept(&launched), json!(["old", "new"]));
+    // A row changes meanwhile (a notice, a queued message).
+    redraw(&view, cx);
+
+    answer(&view, Some(&answered), cx);
+    assert!(!drawn(cx, PANEL), "the answer pinned it again");
+    assert_eq!(kept(&answered), json!(["old", "new"]));
+}

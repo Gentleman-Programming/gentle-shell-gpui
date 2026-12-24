@@ -497,8 +497,9 @@ impl GenUi {
         if self.pins_for.as_deref() == Some(session) {
             return;
         }
-        let unsaved = self.pins_for.is_none();
-        let read = self.pins_read.take().unwrap_or_default();
+        // Saved under the launch's path only, the server can still name another.
+        let unsaved = self.pins_for.is_none() || self.pins_read.is_some();
+        let read = self.pins_read.clone().unwrap_or_default();
         self.pins_for = Some(session.to_path_buf());
         let Some(dir) = store::dir(cx) else { return };
         let kept = store::pins(&dir, session);
@@ -520,9 +521,19 @@ impl GenUi {
         self.show_pins(cx);
     }
 
+    /// The server named `session` as the conversation's file: what was pinned
+    /// or unpinned while the tab started is kept with it, whatever path the
+    /// launch had.
+    pub fn settle_pins(&mut self, session: Option<&Path>, cx: &mut App) {
+        self.restore_pins(session, cx);
+        if session.is_some() {
+            self.pins_read = None;
+        }
+    }
+
     /// Show the pins kept for the conversation saved at `session` along with
     /// it, while its tab starts. The server can name another path for it, so
-    /// [`Self::restore_pins`] still has the last word.
+    /// [`Self::settle_pins`] still has the last word.
     pub fn preload_pins(&mut self, session: &Path, cx: &mut App) {
         let Some(dir) = store::dir(cx).filter(|_| self.pins_for.is_none()) else {
             return;

@@ -1052,7 +1052,7 @@ impl SessionView {
     fn apply_session_file(&mut self, state: &Value, cx: &mut Context<Self>) {
         self.session_file = state["sessionFile"].as_str().map(PathBuf::from);
         let session = self.session_file();
-        self.genui.restore_pins(session.as_deref(), cx);
+        self.genui.settle_pins(session.as_deref(), cx);
         cx.notify();
     }
 
