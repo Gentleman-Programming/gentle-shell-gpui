@@ -245,7 +245,7 @@ impl SettingsPage {
                 "settings-nav-appearance-workspace",
                 "settings.nav.appearance.workspace",
                 "settings.nav.appearance.workspace.description",
-                "window layout presets minimal expanded custom reset tabs vertical horizontal sidebar panels navigator icon rail expand compact right panel title bar utilities original controls composer input style card bar prompt pill soft conversation width full reading task tasks todo todos list checklist plan island chip line panel corner drawer board progress ring tab notices toasts language idioma",
+                "window layout presets minimal expanded custom reset tabs vertical horizontal sidebar panels navigator icon rail expand compact right panel title bar utilities original controls composer input style card bar prompt pill soft conversation width full reading usage button limit most used 5-hour weekly show the limit's name límite del botón de uso más usado 5 horas semanal mostrar el nombre task tasks todo todos list checklist plan island chip line panel corner drawer board progress ring tab notices toasts language idioma",
             ),
             Self::AppearanceTools => (
                 C::Appearance,
@@ -860,6 +860,27 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_button_settings_are_found_by_their_labels() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        for code in ["en", "es"] {
+            let text = |key: &'static str| catalog.text(code, key).to_string();
+            for key in [
+                "settings.appearance.composer.limit",
+                "settings.appearance.composer.limit_most_used",
+                "settings.appearance.composer.limit_five_hour",
+                "settings.appearance.composer.limit_weekly",
+                "settings.appearance.composer.limit_name",
+            ] {
+                let label = text(key);
+                assert!(
+                    SettingsPage::AppearanceWorkspace.matches_query(&label, &text),
+                    "{code}: {label:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn settings_are_found_on_the_page_that_shows_them() {
         let locations = [
             ("water reminder", SettingsPage::NotificationsWater),
@@ -882,6 +903,7 @@ mod tests {
             ("placement", SettingsPage::AppearanceTools),
             ("vertical tabs", SettingsPage::AppearanceWorkspace),
             ("composer", SettingsPage::AppearanceWorkspace),
+            ("usage button limit", SettingsPage::AppearanceWorkspace),
             ("ffmpeg", SettingsPage::DevicesDevices),
             ("firefox", SettingsPage::DevicesBrowser),
             ("persona", SettingsPage::AgentsGentleAi),

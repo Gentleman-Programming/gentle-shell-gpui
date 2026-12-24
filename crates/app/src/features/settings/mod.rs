@@ -38,6 +38,7 @@ mod navigation;
 mod notifications;
 mod packages;
 mod pages;
+mod plan_button;
 mod previews;
 mod reading_desk;
 mod remote;
