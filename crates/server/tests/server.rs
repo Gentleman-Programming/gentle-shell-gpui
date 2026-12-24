@@ -172,6 +172,7 @@ while IFS= read -r line; do
     *'"type":"agentstray"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
     *gentle:desktop*)
+      case "$line" in *save_profile*) printf '%s\n' "$line" >> desktop-saves ;; esac
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
     *gentle-ui:event*)
@@ -2355,6 +2356,224 @@ fn a_large_image_travels_by_reference_and_is_fetched_without_the_agent() {
         .unwrap();
     let missing = next(&client, "response");
     assert_eq!(missing["record"]["success"], false);
+}
+
+/// A `save_file` command for `bytes` called `name`.
+fn save_file(name: &str, bytes: &[u8]) -> Value {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    json!({"type": "save_file", "name": name, "data": data})
+}
+
+/// Save a small file for `session`: where the server says it is.
+fn saved_file(client: &Connection, session: &str) -> PathBuf {
+    let saved = history_request(client, session, save_file("notes.txt", b"hello"));
+    assert_eq!(saved["success"], true, "{saved}");
+    PathBuf::from(saved["data"]["path"].as_str().expect("a path"))
+}
+
+#[test]
+fn a_file_is_kept_for_the_agent_in_the_servers_private_folder() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("upload");
+    let client = scratch.client();
+    let session = open_for_sweep(&client, &scratch.project().join("project"));
+    let uploads = scratch.0.join("state").join("uploads");
+    // Only a client that follows the session.
+    let refused = run_request(
+        &client,
+        &relay::request(&session, "1", save_file("a.txt", b"a")),
+    );
+    assert_eq!(
+        (&refused["type"], &refused["message"]),
+        (
+            &json!("error"),
+            &json!("this client is not attached to that session")
+        )
+    );
+    attach_for_sweep(&client, &session);
+
+    let large = vec![0; 15 * 1024 * 1024 + 1];
+    for (command, error) in [
+        (
+            json!({"type": "save_file", "name": "a.txt", "data": "not base64"}),
+            "the file's data is not valid base64",
+        ),
+        (
+            json!({"type": "save_file", "name": "a.txt"}),
+            "the file's data is not valid base64",
+        ),
+        (
+            json!({"type": "save_file", "data": "aGVsbG8="}),
+            "the file has no name",
+        ),
+        (save_file("a.txt", &large), "the file is larger than 15 MB"),
+    ] {
+        let refused = history_request(&client, &session, command);
+        assert_eq!(refused["success"], false);
+        assert_eq!(refused["error"], error);
+        assert!(refused.get("data").is_none());
+        assert!(!uploads.exists(), "nothing was written: {error}");
+    }
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for bytes in [&b"hello"[..], b""] {
+        let saved = history_request(&client, &session, save_file("notes.txt", bytes));
+        assert_eq!(saved["success"], true, "{saved}");
+        let path = Path::new(saved["data"]["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(path.file_name().unwrap(), "notes.txt");
+        assert_eq!(mode(path), 0o600);
+        let folder = path.parent().unwrap();
+        assert_eq!(folder.parent().unwrap(), uploads.join(&session));
+        for folder in [folder, &uploads.join(&session), &uploads] {
+            assert_eq!(mode(folder), 0o700);
+        }
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_written_whole_leaves_nothing_behind() {
+    let scratch = Scratch::new("upload-full");
+    // A server whose files stop growing long before the one sent ends.
+    let given = scratch.command("start");
+    let mut limited = Command::new("/bin/sh");
+    limited.args([
+        "-c",
+        "trap '' XFSZ; ulimit -f 1000; exec \"$0\" start",
+        SERVER,
+    ]);
+    for (key, value) in given.get_envs() {
+        match value {
+            Some(value) => limited.env(key, value),
+            None => limited.env_remove(key),
+        };
+    }
+    assert!(limited.output().unwrap().status.success());
+    let client = scratch.client();
+    let session = open_for_sweep(&client, &scratch.project().join("project"));
+    attach_for_sweep(&client, &session);
+    let refused = history_request(
+        &client,
+        &session,
+        save_file("big.bin", &vec![0; 4 * 1024 * 1024]),
+    );
+    assert_eq!(refused["success"], false);
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.starts_with("could not save the file: "), "{error}");
+    let uploads = scratch.0.join("state").join("uploads");
+    assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
+    assert!(saved_file(&client, &session).exists(), "a smaller one fits");
+}
+
+#[test]
+fn a_sessions_files_go_when_the_server_forgets_it() {
+    let scratch = Scratch::new("upload-gone");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let open = || {
+        let session = open_for_sweep(&client, &cwd);
+        attach_for_sweep(&client, &session);
+        let file = saved_file(&client, &session);
+        client.send(&relay::detach(&session)).unwrap();
+        next(&client, "detached");
+        (session, file)
+    };
+    let gone = |file: &Path| {
+        let session = file.parent().unwrap().parent().unwrap();
+        for _ in 0..200 {
+            if !session.exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+    let (kept, kept_file) = open();
+
+    // Closed with undo: only once it can't be undone.
+    let (closed, file) = open();
+    client.send(&relay::close_undoable(&closed, 2)).unwrap();
+    entry_where(&client, &closed, |entry| entry["closed"] == true);
+    assert!(file.exists(), "its close can still be undone");
+    assert!(gone(&file));
+
+    // Asleep: there is no agent whose end takes it off the list.
+    let (asleep, file) = open();
+    client
+        .send(&json!({"type": "hibernate", "session": asleep}))
+        .unwrap();
+    entry_where(&client, &asleep, |entry| entry["hibernated"] == true);
+    assert!(file.exists());
+    client.send(&relay::close(&asleep)).unwrap();
+    assert!(gone(&file));
+
+    // Started again, it keeps those of the sessions it brings back.
+    stop_server(&scratch, client);
+    assert!(kept_file.exists(), "a stop forgets no session");
+    let orphan = scratch.0.join("state/uploads/0123456789abcdef/x/a.txt");
+    std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    std::fs::write(&orphan, "a").unwrap();
+    let client = scratch.client();
+    client.send(&json!({"type": "list"})).unwrap();
+    entry_where(&client, &kept, |_| true);
+    assert!(gone(&orphan));
+    assert!(kept_file.exists());
+}
+
+/// A session closed while its file is being written keeps none of it, and a
+/// new agent for the session (`/reload`) keeps those it had.
+#[test]
+fn a_file_saved_as_its_session_closes_is_not_left_and_a_restart_keeps_them() {
+    let scratch = Scratch::new("upload-race");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let kept = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &kept);
+    let kept_file = saved_file(&client, &kept);
+    let starts = || {
+        let pids = std::fs::read_to_string(scratch.0.join("state/agents.pids"));
+        pids.unwrap_or_default().lines().count()
+    };
+    let before = starts();
+    client
+        .send(&relay::restart(&kept, cwd.to_str().unwrap(), None, None))
+        .unwrap();
+    for _ in 0..200 {
+        if starts() > before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(starts() > before, "its agent started again");
+    assert!(kept_file.exists());
+
+    let closer = scratch.client();
+    let large = vec![7; 8 * 1024 * 1024];
+    for wait in [0, 40, 120, 250] {
+        let session = open_for_sweep(&client, &cwd);
+        attach_for_sweep(&client, &session);
+        let request = relay::request(&session, "race", save_file("big.bin", &large));
+        client.send(&request).unwrap();
+        std::thread::sleep(Duration::from_millis(wait));
+        closer.send(&relay::close(&session)).unwrap();
+        // Answered or refused, but answered.
+        loop {
+            let message = plain::first_message(&client, Duration::from_secs(20)).unwrap();
+            if message["id"] == "race" {
+                break;
+            }
+        }
+        let folder = scratch.0.join("state/uploads").join(&session);
+        for _ in 0..100 {
+            if !folder.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!folder.exists(), "closed after {wait} ms");
+    }
+    assert!(kept_file.exists(), "another session's stay");
 }
 
 fn oversized_fixture(name: &str) -> (Scratch, Connection, String, String) {
@@ -7352,6 +7571,11 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
         let body = json!({"machine": "this", "session": session, "command": command});
         http(port, "POST", "/api/command", None, Some(&body))
     };
+    // A file as large as one may be, for the agent to read by path.
+    let bytes = vec![7; 15 * 1024 * 1024];
+    let (_, saved) = command(save_file("video.mp4", &bytes));
+    let path = saved["data"]["path"].as_str().expect("a path");
+    assert!(std::fs::read(path).unwrap() == bytes, "kept whole");
     let (status, state) = command(json!({"type": "get_state"}));
     assert_eq!(status, 200);
     assert_eq!(state["success"], true);
@@ -7421,6 +7645,17 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
         (&json!(true), &json!([]))
     );
     assert_eq!(desktop("set_config", json!({})).0, 403);
+    // A profile's edits reach it; an approval of the global routing doesn't.
+    let edits = json!({"profile": "deep", "draft": {"config": {"worker": {"thinking": "low"}}},
+        "base": {"config": {}}});
+    let (status, saved) = desktop("save_profile", edits.clone());
+    assert_eq!((status, &saved["ok"]), (200, &json!(true)), "{saved}");
+    let mut approved = edits;
+    approved["confirmation"] = json!("9b07");
+    assert_eq!(desktop("save_profile", approved).0, 403);
+    let saves = std::fs::read_to_string(Path::new(project).join("desktop-saves")).unwrap();
+    assert_eq!(saves.lines().count(), 1, "{saves}");
+    assert!(saves.contains("thinking"), "{saves}");
 
     // Notifications: the key to subscribe with, a subscription kept and
     // dropped, and a yes/no question approved from a notification.

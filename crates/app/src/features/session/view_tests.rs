@@ -4,6 +4,7 @@
 
 mod conversation_only;
 mod pins;
+mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;

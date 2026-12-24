@@ -324,6 +324,11 @@ impl Workspace {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
             SessionEvent::OpenProviders => self.open_providers_for(session, window, cx),
+            SessionEvent::ShowProfiles(view) => {
+                // The screen's events go to the active agent.
+                self.reveal_pane(id, window, cx);
+                self.show_profiles(view.clone(), window, cx);
+            }
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
