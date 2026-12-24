@@ -13,6 +13,8 @@
 //! Everything here is plain Rust over an injected command runner (`Run`),
 //! so it is tested on every OS; only `linux.rs` calls it for real.
 
+use std::cell::Cell;
+use std::io::{ErrorKind, Read};
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{Chord, Key, Window, in_front};
@@ -26,19 +28,63 @@ pub struct Ran {
     pub stderr: Vec<u8>,
 }
 
-/// Runs a program with arguments (an `Err` when it couldn't start).
-pub type Run<'a> = &'a dyn Fn(&str, &[String]) -> std::io::Result<Ran>;
+/// Runs a program with arguments for at most the given time (an `Err` when
+/// it couldn't start, of kind `TimedOut` when it didn't finish in time).
+pub type Run<'a> = &'a dyn Fn(&str, &[String], Duration) -> std::io::Result<Ran>;
 
-/// `Run` for real: the program with no stdin, its output collected.
-pub fn system(program: &str, args: &[String]) -> std::io::Result<Ran> {
-    let out = std::process::Command::new(program)
+/// How long a `hyprctl` or `grim` call may take outside `focus` (which
+/// bounds its calls by its own wait): generous, so only a stalled
+/// compositor reaches it, and the command fails instead of hanging.
+pub const LIMIT: Duration = Duration::from_secs(10);
+
+/// `Run` for real: the program with no stdin, its output collected; past
+/// `limit` it is killed and reaped.
+pub fn system(program: &str, args: &[String], limit: Duration) -> std::io::Result<Ran> {
+    use std::process::{Command, Stdio};
+    let until = Instant::now() + limit;
+    let mut child = Command::new(program)
         .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Both pipes are read while waiting, so a big output (grim's PNG)
+    // can't fill one and stall the child.
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        let failed = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => None,
+            Ok(None) => Some(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out after {limit:?}"),
+            )),
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
+    };
     Ok(Ran {
-        ok: out.status.success(),
-        stdout: out.stdout,
-        stderr: out.stderr,
+        ok: status.success(),
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// A child's pipe, read to its end on a thread of its own.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+        out
     })
 }
 
@@ -69,7 +115,7 @@ pub fn session(var: &dyn Fn(&str) -> Option<String>, run: Run) -> Session {
     if !wayland {
         return Session::X11;
     }
-    let hyprctl = || run("hyprctl", &args(&["version"])).is_ok_and(|r| r.ok);
+    let hyprctl = || run("hyprctl", &args(&["version"]), LIMIT).is_ok_and(|r| r.ok);
     if set("HYPRLAND_INSTANCE_SIGNATURE").is_some() && hyprctl() {
         Session::Hyprland
     } else {
@@ -113,15 +159,47 @@ pub struct Client {
     pub xwayland: bool,
 }
 
+/// A workspace as `hyprctl` names it: its id and its name. Hyprland 0.57.2
+/// leaves the id out for named workspaces, so either may be missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub id: Option<i64>,
+    pub name: Option<String>,
+}
+
+impl Workspace {
+    /// A `workspace` object; `None` when it names nothing (no id, or id 0,
+    /// and no name: a closed special workspace).
+    fn read(v: &Value) -> Option<Workspace> {
+        let id = v["id"].as_i64();
+        let name = v["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(String::from);
+        if id == Some(0) || (id.is_none() && name.is_none()) {
+            return None;
+        }
+        Some(Workspace { id, name })
+    }
+
+    /// The same workspace: by id when both have one (numbered workspaces,
+    /// older formats), else by name.
+    fn is(&self, other: &Workspace) -> bool {
+        match (self.id, other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name.is_some() && self.name == other.name,
+        }
+    }
+}
+
 /// The workspaces some monitor shows (its active one and, when open, its
 /// special one), from `hyprctl monitors -j`; `None` when unreadable.
-pub fn shown_workspaces(monitors: &str) -> Option<Vec<i64>> {
+pub fn shown_workspaces(monitors: &str) -> Option<Vec<Workspace>> {
     let list: Vec<Value> = serde_json::from_str(monitors).ok()?;
     Some(
         list.iter()
-            .flat_map(|m| ["activeWorkspace", "specialWorkspace"].map(|k| m[k]["id"].as_i64()))
+            .flat_map(|m| ["activeWorkspace", "specialWorkspace"].map(|k| Workspace::read(&m[k])))
             .flatten()
-            .filter(|id| *id != 0)
             .collect(),
     )
 }
@@ -130,7 +208,7 @@ pub fn shown_workspaces(monitors: &str) -> Option<Vec<i64>> {
 /// workspace when `shown` is known), frontmost first: fullscreen ones, then
 /// floating ones (Hyprland draws them over tiled ones), then by focus
 /// history (most recently focused first).
-pub fn parse_clients(clients: &str, shown: Option<&[i64]>) -> Result<Vec<Client>, String> {
+pub fn parse_clients(clients: &str, shown: Option<&[Workspace]>) -> Result<Vec<Client>, String> {
     let list: Vec<Value> = serde_json::from_str(clients)
         .map_err(|e| format!("couldn't read `hyprctl clients -j`: {e}"))?;
     let mut found: Vec<(i64, bool, i64, Client)> = list
@@ -141,11 +219,11 @@ pub fn parse_clients(clients: &str, shown: Option<&[i64]>) -> Result<Vec<Client>
             let ((x, y), (width, height)) = (pair("at")?, pair("size")?);
             let mapped = c["mapped"].as_bool().unwrap_or(true);
             let hidden = c["hidden"].as_bool().unwrap_or(false);
-            let workspace = c["workspace"]["id"].as_i64();
-            let visible = match (shown, workspace) {
-                (Some(shown), Some(ws)) => shown.contains(&ws),
-                _ => true,
-            };
+            // With monitor data, only a client whose workspace is a shown
+            // one counts (one that names no workspace can't be placed).
+            let visible = shown.is_none_or(|shown| {
+                Workspace::read(&c["workspace"]).is_some_and(|ws| shown.iter().any(|s| ws.is(s)))
+            });
             if !mapped || hidden || !visible || width <= 0. || height <= 0. {
                 return None;
             }
@@ -193,7 +271,7 @@ fn printed(r: &Ran) -> String {
 
 fn hyprctl(run: Run, list: &[&str]) -> Result<String, String> {
     let what = format!("hyprctl {}", list.join(" "));
-    let r = run("hyprctl", &args(list)).map_err(|e| format!("{what} couldn't run: {e}"))?;
+    let r = run("hyprctl", &args(list), LIMIT).map_err(|e| format!("{what} couldn't run: {e}"))?;
     if !r.ok {
         return Err(format!("{what} failed: {}", printed(&r)));
     }
@@ -236,7 +314,7 @@ pub fn grim_args(region: Option<&Window>) -> Vec<String> {
 
 /// What the screen shows at `region` (or all of it), through `grim`.
 pub fn capture(run: Run, region: Option<&Window>) -> Result<RgbImage, String> {
-    let r = run("grim", &grim_args(region)).map_err(|e| match e.kind() {
+    let r = run("grim", &grim_args(region), LIMIT).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => GRIM_MISSING.to_string(),
         _ => format!("grim couldn't run: {e}"),
     })?;
@@ -265,12 +343,40 @@ pub fn active(json: &str) -> Option<u64> {
 /// Focus `w`, and `w` as it is once Hyprland reports it focused and, for
 /// input at `point` (a click or a scroll, so only on an XWayland window:
 /// that is XTEST), no other app's window covers it there; `failed` when
-/// that doesn't hold within `wait`.
+/// that doesn't hold within `wait`. Every `hyprctl` call gets only the time
+/// left, so a stalled one can't outlast `wait` either.
 pub fn focus(
     run: Run,
     w: &Window,
     point: Option<(f64, f64)>,
     wait: Duration,
+    failed: &str,
+) -> Result<Window, String> {
+    let until = Instant::now() + wait;
+    let expired = Cell::new(false);
+    let bounded = |program: &str, list: &[String], limit: Duration| {
+        let left = until.saturating_duration_since(Instant::now());
+        let r = if left.is_zero() {
+            Err(std::io::Error::new(ErrorKind::TimedOut, "no time left"))
+        } else {
+            run(program, list, limit.min(left))
+        };
+        if r.as_ref().is_err_and(|e| e.kind() == ErrorKind::TimedOut) {
+            expired.set(true);
+        }
+        r
+    };
+    match focus_until(&bounded, w, point, until, failed) {
+        Err(_) if expired.get() => Err(failed.into()),
+        done => done,
+    }
+}
+
+fn focus_until(
+    run: Run,
+    w: &Window,
+    point: Option<(f64, f64)>,
+    until: Instant,
     failed: &str,
 ) -> Result<Window, String> {
     let listed = clients(run)?;
@@ -286,7 +392,6 @@ pub fn focus(
         let lua = format!("hl.dsp.focus({{ window = \"{target}\" }})");
         hyprctl(run, &["dispatch", &lua]).map_err(|lua| format!("{classic}; {lua}"))?;
     }
-    let until = Instant::now() + wait;
     loop {
         let front = hyprctl(run, &["activewindow", "-j"])
             .ok()
@@ -407,7 +512,7 @@ fn wtype(run: Run, list: &[String]) -> Result<(), String> {
     if list.is_empty() {
         return Ok(());
     }
-    let r = run("wtype", list).map_err(|e| match e.kind() {
+    let r = run("wtype", list, LIMIT).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => WTYPE_MISSING.to_string(),
         _ => format!("wtype couldn't run: {e}"),
     })?;
@@ -493,8 +598,8 @@ mod tests {
     fn hyprland<'a>(
         calls: &'a RefCell<Vec<String>>,
         active: &'a str,
-    ) -> impl Fn(&str, &[String]) -> std::io::Result<Ran> + 'a {
-        move |program, list| {
+    ) -> impl Fn(&str, &[String], Duration) -> std::io::Result<Ran> + 'a {
+        move |program, list, _limit| {
             let line = format!("{program} {}", list.join(" "));
             calls.borrow_mut().push(line.clone());
             match line.as_str() {
@@ -544,7 +649,7 @@ mod tests {
         ];
         assert_eq!(session(&env(&by_type), &run), Session::Hyprland);
 
-        let missing = |_: &str, _: &[String]| -> std::io::Result<Ran> {
+        let missing = |_: &str, _: &[String], _: Duration| -> std::io::Result<Ran> {
             Err(std::io::ErrorKind::NotFound.into())
         };
         assert_eq!(session(&env(&hypr), &missing), Session::Wayland);
@@ -574,7 +679,8 @@ mod tests {
     #[test]
     fn clients_on_shown_workspaces_frontmost_first() {
         let shown = shown_workspaces(MONITORS).unwrap();
-        assert_eq!(shown, [1, -98, 2]);
+        let ids: Vec<Option<i64>> = shown.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [Some(1), Some(-98), Some(2)]);
         let list = parse_clients(CLIENTS, Some(&shown)).unwrap();
         let calculator = Client {
             window: Window {
@@ -637,7 +743,7 @@ mod tests {
         );
         assert_eq!(window(&run, 0x55d0_c8a2_0000).unwrap(), None);
 
-        let failing = |_: &str, _: &[String]| -> std::io::Result<Ran> {
+        let failing = |_: &str, _: &[String], _: Duration| -> std::io::Result<Ran> {
             Ok(Ran {
                 ok: false,
                 stdout: Vec::new(),
@@ -648,6 +754,52 @@ mod tests {
             windows(&failing).unwrap_err(),
             "hyprctl clients -j failed: HYPRLAND_INSTANCE_SIGNATURE invalid"
         );
+    }
+
+    /// Hyprland 0.57.2 leaves `workspace.id` out for named workspaces (it
+    /// prints the name); a monitor may show one by name alone too.
+    const NAMED_MONITORS: &str = r#"[
+        {"id":0,"name":"DP-1","activeWorkspace":{"name":"name:web"},
+         "specialWorkspace":{"id":0,"name":""}},
+        {"id":1,"name":"HDMI-A-1","activeWorkspace":{"id":2,"name":"2"},
+         "specialWorkspace":{"id":0,"name":""}}
+    ]"#;
+
+    const NAMED_CLIENTS: &str = r#"[
+        {"address":"0x1000","at":[0,0],"size":[100,100],"class":"shown-web",
+         "workspace":{"name":"name:web"},"focusHistoryID":0},
+        {"address":"0x2000","at":[0,0],"size":[100,100],"class":"offscreen-mail",
+         "workspace":{"name":"name:mail"},"focusHistoryID":1},
+        {"address":"0x3000","at":[0,0],"size":[100,100],"class":"shown-two",
+         "workspace":{"id":2,"name":"2"},"focusHistoryID":2},
+        {"address":"0x4000","at":[0,0],"size":[100,100],"class":"offscreen-three",
+         "workspace":{"id":3,"name":"3"},"focusHistoryID":3},
+        {"address":"0x5000","at":[0,0],"size":[100,100],"class":"no-workspace",
+         "focusHistoryID":4},
+        {"address":"0x6000","at":[0,0],"size":[100,100],"class":"shown-web-by-name",
+         "workspace":{"id":-1337,"name":"name:web"},"focusHistoryID":5}
+    ]"#;
+
+    #[test]
+    fn named_workspaces_are_matched_by_name_when_hyprland_omits_their_id() {
+        let monitors = NAMED_MONITORS;
+        let run = |_: &str, list: &[String], _: Duration| match list.join(" ").as_str() {
+            "clients -j" => ok(NAMED_CLIENTS),
+            "monitors -j" => ok(monitors),
+            _ => ok("ok"),
+        };
+        let apps: Vec<String> = windows(&run).unwrap().into_iter().map(|w| w.app).collect();
+        assert_eq!(apps, ["shown-web", "shown-two", "shown-web-by-name"]);
+        assert_eq!(window(&run, 0x2000).unwrap(), None);
+        assert_eq!(window(&run, 0x5000).unwrap(), None);
+        assert_eq!(window(&run, 0x1000).unwrap().map(|w| w.id), Some(0x1000));
+
+        // No monitor data: no workspace filter, as before.
+        let blind = |_: &str, list: &[String], _: Duration| match list.join(" ").as_str() {
+            "clients -j" => ok(NAMED_CLIENTS),
+            _ => ok("not json"),
+        };
+        assert_eq!(windows(&blind).unwrap().len(), 6);
     }
 
     #[test]
@@ -672,7 +824,7 @@ mod tests {
     #[test]
     fn captures_decode_grims_png() {
         let calls = RefCell::new(Vec::new());
-        let grim = |program: &str, list: &[String]| {
+        let grim = |program: &str, list: &[String], _: Duration| {
             calls
                 .borrow_mut()
                 .push(format!("{program} {}", list.join(" ")));
@@ -695,14 +847,14 @@ mod tests {
 
     #[test]
     fn capture_errors_name_what_is_missing() {
-        let missing = |_: &str, _: &[String]| -> std::io::Result<Ran> {
+        let missing = |_: &str, _: &[String], _: Duration| -> std::io::Result<Ran> {
             Err(std::io::ErrorKind::NotFound.into())
         };
         assert_eq!(
             capture(&missing, None).unwrap_err(),
             "screen capture on Wayland needs `grim` (wlr-screencopy); install it"
         );
-        let refused = |_: &str, _: &[String]| -> std::io::Result<Ran> {
+        let refused = |_: &str, _: &[String], _: Duration| -> std::io::Result<Ran> {
             Ok(Ran {
                 ok: false,
                 stdout: Vec::new(),
@@ -728,7 +880,7 @@ mod tests {
         let run = hyprland(&calls, r#"{"address":"0x55d0c8a1b2c0"}"#);
         let foot = window(&run, FOOT).unwrap().unwrap();
         calls.borrow_mut().clear();
-        let e = focus(&run, &foot, Some((5., 5.)), Duration::ZERO, "failed").unwrap_err();
+        let e = focus(&run, &foot, Some((5., 5.)), SOON, "failed").unwrap_err();
         assert_eq!(
             e,
             "clicking and scrolling native Wayland windows isn't supported yet; type and key work, and XWayland windows take all input"
@@ -741,7 +893,7 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let run = hyprland(&calls, r#"{"address":"0x55d0c8a1b2c0"}"#);
         let foot = window(&run, FOOT).unwrap().unwrap();
-        let now = focus(&run, &foot, None, Duration::ZERO, "x").unwrap();
+        let now = focus(&run, &foot, None, SOON, "x").unwrap();
         assert_eq!(now, foot);
         assert!(
             calls
@@ -889,12 +1041,12 @@ mod tests {
     fn wtype_errors_name_what_is_missing_and_what_it_printed() {
         fn with_wtype(
             wtype: impl Fn() -> std::io::Result<Ran>,
-        ) -> impl Fn(&str, &[String]) -> std::io::Result<Ran> {
-            move |program, list| {
+        ) -> impl Fn(&str, &[String], Duration) -> std::io::Result<Ran> {
+            move |program, list, limit| {
                 if program == "wtype" {
                     return wtype();
                 }
-                hyprland(&RefCell::new(Vec::new()), "{}")(program, list)
+                hyprland(&RefCell::new(Vec::new()), "{}")(program, list, limit)
             }
         }
         let foot = Window {
@@ -942,21 +1094,21 @@ mod tests {
     fn a_lua_configured_hyprland_is_focused_through_hl_dsp_focus() {
         let calls = RefCell::new(Vec::new());
         let base = hyprland(&calls, r#"{"address":"0x55d0c8a1f000"}"#);
-        let run = |program: &str, list: &[String]| {
+        let run = |program: &str, list: &[String], limit: Duration| {
             if list.first().map(String::as_str) == Some("dispatch")
                 && list.get(1).map(String::as_str) == Some("focuswindow")
             {
-                base(program, list)?;
+                base(program, list, limit)?;
                 return Ok(Ran {
                     ok: false,
                     stdout: b"error: 3 ')' expected near 'address'\n \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...)\n".to_vec(),
                     stderr: Vec::new(),
                 });
             }
-            base(program, list)
+            base(program, list, limit)
         };
         let calculator = window(&run, 0x55d0_c8a1_f000).unwrap().unwrap();
-        let now = focus(&run, &calculator, None, Duration::ZERO, "x").unwrap();
+        let now = focus(&run, &calculator, None, SOON, "x").unwrap();
         assert_eq!(now, calculator);
         assert!(calls.borrow().contains(
             &r#"hyprctl dispatch hl.dsp.focus({ window = "address:0x55d0c8a1f000" })"#.to_string()
@@ -966,7 +1118,7 @@ mod tests {
     /// A failing hyprctl names what it printed, even when that is on stdout.
     #[test]
     fn a_failing_hyprctl_reports_its_output() {
-        let run = |_: &str, _: &[String]| {
+        let run = |_: &str, _: &[String], _: Duration| {
             Ok(Ran {
                 ok: false,
                 stdout: b"error: no such dispatcher\n".to_vec(),
@@ -984,7 +1136,7 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let run = hyprland(&calls, r#"{"address":"0x55d0c8a1f000"}"#);
         let calculator = window(&run, 0x55d0_c8a1_f000).unwrap().unwrap();
-        let now = focus(&run, &calculator, Some((10., 10.)), Duration::ZERO, "x").unwrap();
+        let now = focus(&run, &calculator, Some((10., 10.)), SOON, "x").unwrap();
         assert_eq!(now, calculator);
         assert!(
             calls
@@ -997,9 +1149,128 @@ mod tests {
             &elsewhere,
             &calculator,
             None,
-            Duration::ZERO,
+            Duration::from_millis(50),
             "not in front",
         );
         assert_eq!(e.unwrap_err(), "not in front");
+    }
+
+    /// A `focus` wait the fake Hyprland answers well within.
+    const SOON: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn focus_bounds_every_hyprctl_call_by_the_time_left() {
+        let calls = RefCell::new(Vec::new());
+        let limits = RefCell::new(Vec::new());
+        let base = hyprland(&calls, r#"{"address":"0x55d0c8a1f000"}"#);
+        let run = |program: &str, list: &[String], limit: Duration| {
+            limits
+                .borrow_mut()
+                .push((format!("{program} {}", list.join(" ")), limit));
+            base(program, list, limit)
+        };
+        let calculator = window(&run, 0x55d0_c8a1_f000).unwrap().unwrap();
+        // Outside `focus`, calls get the generous default bound.
+        assert!(limits.borrow().iter().all(|(_, l)| *l == LIMIT));
+        limits.borrow_mut().clear();
+
+        let wait = Duration::from_millis(1500);
+        focus(&run, &calculator, Some((10., 10.)), wait, "x").unwrap();
+        let seen = limits.borrow();
+        let lines: Vec<&str> = seen.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "hyprctl clients -j",
+                "hyprctl monitors -j",
+                "hyprctl dispatch focuswindow address:0x55d0c8a1f000",
+                "hyprctl activewindow -j",
+                "hyprctl clients -j",
+                "hyprctl monitors -j",
+            ]
+        );
+        for (line, limit) in seen.iter() {
+            assert!(!limit.is_zero() && *limit <= wait, "{line}: {limit:?}");
+        }
+    }
+
+    /// A Hyprland where the call `stalls` picks hangs: like the real runner,
+    /// it gives up when its limit runs out.
+    type Stalls<'a> = &'a dyn Fn(&str, usize) -> bool;
+
+    fn stalled(
+        stalls: Stalls<'_>,
+    ) -> impl Fn(&str, &[String], Duration) -> std::io::Result<Ran> + '_ {
+        let seen = RefCell::new(Vec::<String>::new());
+        move |_, list, limit| {
+            let line = list.join(" ");
+            let nth = seen.borrow().iter().filter(|l| **l == line).count();
+            seen.borrow_mut().push(line.clone());
+            if stalls(&line, nth) {
+                std::thread::sleep(limit);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                ));
+            }
+            match line.as_str() {
+                "clients -j" => ok(CLIENTS),
+                "monitors -j" => ok(MONITORS),
+                "activewindow -j" => ok(r#"{"address":"0x55d0c8a1f000"}"#),
+                "dispatch focuswindow address:0x55d0c8a1f000" => Ok(Ran {
+                    ok: false,
+                    stdout: b"lua config\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                _ => ok("ok"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stalled_hyprctl_ends_focus_with_the_failure_by_its_deadline() {
+        let calculator = window(&stalled(&|_, _| false), 0x55d0_c8a1_f000)
+            .unwrap()
+            .unwrap();
+        let wait = Duration::from_millis(200);
+        let cases: [(&str, Stalls); 5] = [
+            ("lookup", &|l, _| l == "clients -j"),
+            ("dispatch", &|l, _| l.starts_with("dispatch focuswindow")),
+            ("lua dispatch", &|l, _| {
+                l.starts_with("dispatch hl.dsp.focus")
+            }),
+            ("activewindow", &|l, _| l == "activewindow -j"),
+            ("windows", &|l, nth| l == "clients -j" && nth > 0),
+        ];
+        for (what, stalls) in cases {
+            let run = stalled(stalls);
+            let start = Instant::now();
+            let e = focus(&run, &calculator, Some((10., 10.)), wait, "failed");
+            assert_eq!(e.unwrap_err(), "failed", "{what}");
+            let took = start.elapsed();
+            assert!(took < wait + Duration::from_millis(150), "{what}: {took:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_system_runner_kills_and_reaps_a_child_past_its_limit() {
+        let start = Instant::now();
+        let e = system("sleep", &args(&["5"]), Duration::from_millis(100)).err();
+        assert_eq!(e.map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // Within its limit: exit status and both outputs, a big one included.
+        let script = "printf err >&2; printf out; head -c 300000 /dev/zero; exit 3";
+        let r = system("sh", &args(&["-c", script]), LIMIT).unwrap();
+        assert!(!r.ok);
+        assert_eq!(r.stdout.len(), 3 + 300_000);
+        assert!(r.stdout.starts_with(b"out"));
+        assert_eq!(r.stderr, b"err");
+        assert!(system("true", &[], LIMIT).unwrap().ok);
     }
 }
