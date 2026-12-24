@@ -6180,6 +6180,58 @@ test('an answer that comes late never brings back a message discarded, nor speak
   assert.deepEqual(env.bubbles(), [`one${SENDING}`]);
 });
 
+test('a Retry refused after an answer was lost never says Not sent, as the first one may have got there', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('deploy');
+  await env.held[0].reply({ error: 'the machine did not answer' }, 502);
+  for (const n of [1, 2]) {
+    await buttonNamed(env.root, 'Retry').click();
+    await env.held[n].refuse('Agent is already processing.');
+    assert.deepEqual(env.bubbles(), [`deployCouldn’t confirm that it arrived: Agent is already processing.${FAILED}`]);
+  }
+  await env.records({ type: 'agent_start' }, shows('deploy', 1));
+  assert.deepEqual(env.bubbles(), ['deploy']);
+  // The first one shows while Retry is on its way.
+  await env.send('and test');
+  await env.held[3].lose();
+  await buttonNamed(env.root, 'Retry').click();
+  await env.records(shows('and test', 2));
+  await env.held[4].refuse('Agent is already processing.');
+  assert.deepEqual(env.bubbles(), ['deploy', 'and test']);
+});
+
+test('a skill is known with the notes on its photo and however many spaces follow its name', async (t) => {
+  const written = (rest) => `<skill name="review" location="/s">\n…\n</skill>${rest}`;
+  const note = '\n\n[Image: original 3000x2000, displayed at 1500x1000.]';
+  const env = await sendingFrom(t, { working: true });
+  let at = 0;
+  for (const [text, photo, shown] of [
+    ['/skill:review the diff', true, written(`\n\nthe diff${note}`)],
+    ['/skill:review', true, written(note)],
+    ['/skill:review  the diff', false, written('\n\nthe diff')],
+    ['/skill:none  the diff', false, '/skill:none  the diff'],
+  ]) {
+    if (photo) await env.pick();
+    await env.send(text);
+    await env.held[at].take();
+    await env.records(shows(photo ? [{ type: 'text', text: shown }, pic()] : shown, ++at));
+    assert.equal(env.bubbles().length, at, JSON.stringify(text));
+  }
+  // With a photo and nothing after its name, it is not the one that has more.
+  await env.pick();
+  await env.send('/skill:review');
+  await env.records(shows(written('\n\nthe docs'), 9));
+  assert.equal(env.bubbles().at(-1), `/skill:review${SENDING}`);
+});
+
+test('a path shown word for word is no guess: its lost answer doesn’t bring it back', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('/home/me is full');
+  await env.records({ type: 'agent_start' }, shows('/home/me is full', 1));
+  await env.held[0].lose();
+  assert.deepEqual(env.bubbles(), ['/home/me is full']);
+});
+
 test('the count of the queue names first the message the agent took, not one whose answer was lost', async (t) => {
   const env = await sendingFrom(t, { working: true, messages: [user('go', 1)] });
   await env.send('taken');

@@ -2275,9 +2275,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
   // out, and may add notes on the photos after the text. How it writes any other
   // command out nobody knows: the oldest that `may` be it.
   const command = (e) => /^\/(?!skill:)/.test(e.text);
+  // A skill written out or as typed, alike: its name, then what follows it.
+  const plain = (text) => text.replace(/^<skill name="([^"]*)"[^]*<\/skill>/, '/skill:$1').replace(/^(\/skill:\S+) \s*/, '$1\n\n').trimEnd();
   function whose(text, sent, may) {
-    const typed = text.replace(/^<skill name="([^"]*)"[^]*<\/skill>\s*/, '/skill:$1 ').trimEnd();
-    const same = sent.filter((e) => !e.refused && (typed === e.text || (e.images.length && text.startsWith(`${e.text}\n\n`))));
+    const shown = plain(text);
+    const same = sent.filter((e) => !e.refused && (shown === plain(e.text) || (e.images.length && shown.startsWith(`${plain(e.text)}\n\n[Image`))));
     return same.find((e) => !e.error) || same[0] || sent.find((e) => command(e) && may(e));
   }
 
@@ -2294,11 +2296,12 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
   }
 
   // The session shows a user message: it takes the place of the one sent. That
-  // is a guess for a command, only made of one a turn starts with, and on the
-  // `first` look at a conversation, as an older one may have the same words.
+  // is a guess for a command written out, only made of one a turn starts with,
+  // and on the `first` look at a conversation, as an older one may have the
+  // same words.
   function arrived(text, first = false) {
     const mine = whose(text, outbox.sent.filter((e) => !(first && e.error)), (e) => !e.steer && !e.error);
-    if (mine) mine.shown = first || command(mine) ? 'maybe' : 'yes';
+    if (mine) mine.shown = first || (command(mine) && text !== mine.text) ? 'maybe' : 'yes';
     outbox.sent = outbox.sent.filter((e) => e !== mine);
     return mine;
   }
@@ -3357,7 +3360,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     return dispatch(text, sent);
   }
 
-  async function dispatch(text, photos) {
+  // `unsure`: sent before, and that one may have got there. A refusal then is
+  // only of this one.
+  async function dispatch(text, photos, unsure = false) {
     // The agent about to start with another one counts as working.
     const steer = isWorking() || outbox.sent.some((x) => x.taken && !x.steer);
     const e = { id: ++sentId, text, images: photos, steer, taken: false, error: '', refused: false, shown: '' };
@@ -3378,7 +3383,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     } catch (error) {
       // Shown or queued meanwhile, the agent has it, unless the host is sure it
       // doesn't or that was a guess: then another's was taken for it.
-      const refused = Boolean(error.refused || (error.status >= 400 && error.status < 500));
+      const refused = !unsure && Boolean(error.refused || (error.status >= 400 && error.status < 500));
       if (e.shown === 'maybe' || (e.shown && refused)) outbox.sent.push(e);
       if (refused || !e.taken) Object.assign(e, { taken: false, refused, error: error.message });
     }
@@ -3395,7 +3400,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   function retry(e) {
     if (cannotRetry()) return;
     discard(e);
-    dispatch(e.text, e.images);
+    dispatch(e.text, e.images, !e.refused);
   }
 
   // Put a message not sent back in the composer, before what is there now.
