@@ -109,6 +109,14 @@ sequenceDiagram
 - **Versions:** an app newer than the running server stops it (its sessions come back, restored) and starts its own. The installers and the updater put the server beside the app.
 - **WSL and containers** (the `wsl` and command backends) still run their agents from the app for now. Where they are headed: a WSL distro or a container is just another machine, reached by the same transport as SSH with another prefix (`wsl.exe -d <distro> -- gentle-shell-server stdio`, `docker exec -i <container> gentle-shell-server stdio`), listed under Machines with its own server inside, which outlives the app like any other host. Nothing here should assume a machine is reached only by SSH or Tailscale.
 
+### Local WSL sessions on the Windows phone host
+
+With Windows serving Phone access, the hub also discovers the signed-in user's **running** WSL distributions (`wsl.exe --list --running --quiet`). For each distro that has the Linux `gentle-shell-server` installed, it uses the local `wsl.exe` stdio bridge and that distro's owner-only socket. There is no extra SSH or Tailscale listener to configure inside WSL and no entry added to the shared Machines list. A distro not running is not intentionally started by the hub; a failed discovery does not clear the last known session list. A distro without a reachable server is not offered as a runtime until it has answered. The Linux server still has to be installed in the distro.
+
+Inbox, Spaces, Settings and the machine selector group WSL runtimes under the existing Windows host. Individual sessions and requests retain their runtime's unique route (`wsl://<distro>`), including notification links and folder browsing; equal session ids in Windows and WSL are not the same agent. To start a session from a phone, choose the Windows host and then the Windows or WSL runtime before choosing the folder. The runtime's connection can be offline independently of Windows.
+
+This automatic bridge is local to a Windows **phone host**. A separate Linux or macOS host still needs a normal explicit route to other machines. Before deploying, test the Windows app and Linux server from the same build in disposable app/server state; never replace a running stable installation just to try the phone flow.
+
 ## The pieces
 
 ```mermaid

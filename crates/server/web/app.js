@@ -137,6 +137,25 @@ const key = (machine, session) => `${machine}\n${session}`;
 const sessionHref = (machine, session) =>
   `#/s/${encodeURIComponent(machine)}/${encodeURIComponent(session)}`;
 
+// WSL is an execution runtime under the Windows host, not a separate machine.
+// Keep actual runtime ids in requests and URLs: session ids can collide.
+export const physicalId = (machine) => machine?.parentMachine || machine?.id;
+export const physicalMachines = (machines) => machines.filter((machine) => !machine.parentMachine);
+export const machineRuntimes = (machines, id) => machines.filter((machine) => physicalId(machine) === id);
+function physicalMachine(machine, machines = state.machines || []) {
+  return machines.find((m) => m.id === physicalId(machine)) || machine;
+}
+function runtimeLabel(machine) {
+  return machine?.wslDistro ? ui('runtime_wsl', { distro: machine.wslDistro }) : osName(machine?.os);
+}
+function machineLabel(machine, machines = state.machines || []) {
+  const parent = machine?.parentMachine && machines.find((m) => m.id === machine.parentMachine);
+  return parent ? `${parent.name} · ${runtimeLabel(machine)}` : machine?.name;
+}
+function machineSessionCounts(machine, machines = state.machines || []) {
+  return sessionCounts({ sessions: machineRuntimes(machines, machine.id).flatMap((runtime) => runtime.sessions || []) });
+}
+
 function hostMachine() {
   return (state.machines || []).find((m) => m.host) || null;
 }
@@ -703,16 +722,17 @@ export function inbox(spaces = false) {
       return;
     }
     const listed = state.machines || [];
-    const selected = listed.find((m) => m.id === state.filter);
+    const physical = physicalMachines(listed);
+    const selected = physical.find((m) => m.id === state.filter);
     if (!selected) state.filter = null;
-    const machines = selected ? [selected] : listed;
+    const machines = selected ? machineRuntimes(listed, selected.id) : listed;
     const everything = listed.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
-    const all = selected ? everything.filter((x) => x.machine === selected) : everything;
+    const all = selected ? everything.filter((x) => physicalId(x.machine) === selected.id) : everything;
 
-    filters.hidden = listed.length < 2;
+    filters.hidden = physical.length < 2;
     refill(filters, [
       filterButton(null, ui('filter_all'), null, draw),
-      ...listed.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
+      ...physical.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
     ]);
     const stale = isStale();
     all.sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
@@ -735,12 +755,22 @@ export function inbox(spaces = false) {
       catalogNote.hidden = !note;
       if (catalogNote.textContent !== note) catalogNote.textContent = note;
 
-      refill(list, projects.length ? projects.map(({ machine, folders }) => {
-        const labels = new Map();
-        for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
+      const groups = new Map();
+      for (const project of projects) {
+        const parent = physicalId(project.machine);
+        if (!groups.has(parent)) groups.set(parent, []);
+        groups.get(parent).push(project);
+      }
+      refill(list, projects.length ? [...groups.values()].map((runtimes) => {
+        const parent = physicalMachine(runtimes[0].machine, listed);
         return h('section', { class: 'space-machine' },
-          h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
-          folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1)));
+          h('h2', {}, icon(osIcon(parent?.os)), parent?.name || ui('host_spaces')),
+          runtimes.map(({ machine, folders }) => {
+            const labels = new Map();
+            for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
+            return [machine?.parentMachine && h('h3', { class: 'label eyebrow' }, runtimeLabel(machine)),
+              folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1))];
+          }));
       }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
         : catalogStatus ? null : !listed.length ? noMachines()
         : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
@@ -748,9 +778,10 @@ export function inbox(spaces = false) {
     }
 
     const query = search.value?.trim().toLocaleLowerCase() || '';
-    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
+    const matches = all.filter(({ machine, session }) => !query || [sessionTitle(session), session.cwd, machine.wslDistro]
       .some((text) => text?.toLocaleLowerCase().includes(query)));
-    const text = [sessionCount(matches.length), machines.length === 1 ? machines[0].name : machines.length ? ui('all_machines') : null]
+    const shownPhysical = selected ? [selected] : physical;
+    const text = [sessionCount(matches.length), shownPhysical.length === 1 ? shownPhysical[0].name : shownPhysical.length ? ui('all_machines') : null]
       .filter(Boolean).join(' · ');
     if (sub.textContent !== text) sub.textContent = text;
     if (!listed.length) {
@@ -1007,7 +1038,7 @@ function spaceGroups(machines, sessions, saved, query) {
       if (machine !== host || !savedPerRoot.has(folder.root)) folders.push(folder);
     }
     const visible = folders.flatMap((folder) => {
-      if (!query || matches(folder.name) || matches(folder.root)) return [folder];
+      if (!query || matches(folder.name) || matches(folder.root) || matches(machine?.wslDistro)) return [folder];
       const items = folder.items.filter(({ session }) => matches(sessionTitle(session)));
       return items.length ? [{ ...folder, items }] : [];
     });
@@ -1594,7 +1625,7 @@ function sessionRow({ machine, session }, stale) {
       h('strong', { class: 'ct' }, sessionTitle(session)),
       shown === group && h('span', { class: showAsleep ? 'st' : 'sr' }, ui(showAsleep ? 'tag_asleep' : TAGS[shown])),
       session.cwd && h('small', { class: 'session-context', title: session.cwd }, icon('folder', 'm'), basename(session.cwd) || session.cwd),
-      h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machine.name),
+      h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machineLabel(machine)),
       (line || last || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
         shown !== group && h('small', {}, ui(TAGS[shown])),
         last && h('small', {}, last),
@@ -1820,7 +1851,7 @@ export function profileList(answer) {
 // own machine, whose Gentle Shell answers, named when it isn't the host the
 // phone talks to; and why it can't show them, naming that machine.
 export function profilesOf(machine) {
-  const there = machine && !machine.host ? machine.name : null;
+  const there = machine && !machine.host ? machineLabel(machine) : null;
   return {
     title: there ? `Profiles on ${there}` : 'Profiles',
     loading: there ? `Loading ${there}’s profiles…` : 'Loading profiles…',
@@ -3816,28 +3847,47 @@ function machinesScreen() {
         browse('');
       }
     }
-    const items = state.machines.map((machine) => {
+    const physical = physicalMachines(state.machines);
+    const selectedParent = physicalId(selected());
+    const items = physical.map((machine) => {
       const status = machineStatus(machine);
       const descId = `m-${machine.id}-d`;
-      const checked = machine.id === pick.machine;
-      const selectable = machine.status === 'connected';
+      const checked = machine.id === selectedParent;
+      const selectable = machineRuntimes(state.machines, machine.id).some((m) => m.status === 'connected');
       return h('li', {}, h('button', {
         class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), disabled: !selectable,
         tabindex: checked || (!pick.machine && selectable) ? '0' : '-1', 'aria-describedby': descId, 'data-key': `m-${machine.id}`,
-        onclick: () => choose(machine),
+        onclick: () => {
+          if (checked) return;
+          const runtime = machineRuntimes(state.machines, machine.id).find((m) => m.status === 'connected');
+          if (runtime) choose(runtime);
+        },
       },
       h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
       h('span', { class: 'ol' },
-        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
-        h('span', { id: descId }, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
+        h('b', {}, machineLabel(machine), machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('span', { id: descId }, [osName(machine.os), status.text, selectable ? machineSessionCounts(machine) : null].filter(Boolean).join(' · '))),
       h('span', { class: 'radio' })));
     });
+    const runtimes = machineRuntimes(state.machines, selectedParent);
     refill(machineList, [
       h('h2', { class: 'label eyebrow', id: 'start-on' }, 'Start a session on'),
-      state.machines.length
+      physical.length
         ? h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'start-on', onkeydown: radioKeys }, items)
         : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.'),
-      state.machines.length && !state.machines.some((m) => m.status === 'connected')
+      runtimes.length > 1 && [
+        h('h2', { class: 'label eyebrow', id: 'start-runtime' }, ui('start_runtime')),
+        h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'start-runtime', onkeydown: radioKeys }, runtimes.map((runtime) => {
+          const checked = runtime.id === pick.machine;
+          return h('li', {}, h('button', {
+            class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(checked),
+            disabled: runtime.status !== 'connected', tabindex: checked ? '0' : '-1',
+            'data-key': `runtime-${runtime.id}`, onclick: () => choose(runtime),
+          }, h('span', { class: 'oi' }, icon(osIcon(runtime.os))), h('span', { class: 'ol' },
+            h('b', {}, runtimeLabel(runtime)), h('span', {}, machineStatus(runtime).text)), h('span', { class: 'radio' })));
+        })),
+      ],
+      physical.length && !state.machines.some((m) => m.status === 'connected')
         ? h('p', { class: 'hint' }, 'No machine is connected right now. Sessions can start once one is back.')
         : null,
     ]);
@@ -3857,7 +3907,7 @@ function machinesScreen() {
     const inList = new Set(dirs.map((e) => joinPath(pick.path || '', e.name)));
     const recent = [...new Set((machine.sessions || []).map((s) => s.cwd).filter(Boolean))].filter((cwd) => !inList.has(cwd)).slice(0, 5);
     const children = [
-      h('h2', { class: 'label eyebrow', id: 'folder-on' }, `Folder on ${machine.name}`),
+      h('h2', { class: 'label eyebrow', id: 'folder-on' }, `Folder on ${machineLabel(machine)}`),
       h('div', { class: 'where-row' },
         pick.path ? pathView(pick.path) : h('span', { class: 'path' }, '~'),
         h('button', { class: 'btn sec small', type: 'button', disabled: !parent || pick.loading, 'data-key': 'up', onclick: () => browse(parent) }, icon('up'), 'Up')),
@@ -4259,7 +4309,7 @@ function newBotSheet(texts, machines) {
       },
       h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
       h('span', { class: 'ol' },
-        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('b', {}, machineLabel(machine), machine.host ? h('span', { class: 'tag' }, 'Host') : null),
         h('span', {}, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
       h('span', { class: 'radio' })));
     });
@@ -4444,7 +4494,7 @@ export function botsOverview(root, texts) {
     return h('a', {
       class: `card ${mark}`, href: `#/bots/${encodeURIComponent(machine.id)}/${encodeURIComponent(bot.id)}`, 'data-key': key(machine.id, bot.id),
     }, h('span', { class: 'ct' }, bot.name), h('span', { class: 'ca' }, line),
-    h('span', { class: 'chips' }, h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machine.name), mark === 'open' ? null : stateTag(mark === 'off' ? 'offline' : mark)));
+    h('span', { class: 'chips' }, h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machineLabel(machine)), mark === 'open' ? null : stateTag(mark === 'off' ? 'offline' : mark)));
   }
 
   function draw() {
@@ -4456,7 +4506,7 @@ export function botsOverview(root, texts) {
     const groups = machines.flatMap((machine) => {
       const entry = asked.get(machine.id);
       if (!entry?.failed && !entry?.bots?.length) return [];
-      return [h('h2', { class: 'shead' }, h('span', { class: 'eyebrow' }, machine.name),
+      return [h('h2', { class: 'shead' }, h('span', { class: 'eyebrow' }, machineLabel(machine)),
         entry.failed ? null : h('span', { class: 'count' }, String(entry.bots.length))), entry.failed
         ? h('p', { class: 'hint' }, texts['bots.list_failed'])
         : h('ul', { class: 'cards' }, entry.bots.map((bot) => h('li', {}, botCard(machine, bot))))];
@@ -4984,7 +5034,7 @@ function statsScreen() {
           h('button', { class: 'btn sec small', type: 'button', disabled: entry.loading, onclick: () => load(machine, true) }, entry.loading ? 'Refreshing…' : 'Refresh'),
         ];
       }
-      return h('section', {}, h('h2', { class: 'label eyebrow mhead' }, icon(osIcon(machine.os)), machine.name), h('div', { class: 'sgroup stats' }, content));
+      return h('section', {}, h('h2', { class: 'label eyebrow mhead' }, icon(osIcon(machine.os)), machineLabel(machine)), h('div', { class: 'sgroup stats' }, content));
     }));
     for (const machine of state.machines) {
       if (machine.status === 'connected' && machine.sessions?.length && !asked.has(machine.id)) load(machine);
@@ -5060,15 +5110,15 @@ export function settingsScreen() {
       const status = machineStatus(machine);
       return h('div', { class: 'srow' },
         h('span', { class: 'ci' }, icon(osIcon(machine.os))),
-        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
-        h('span', { class: 'd' }, [osName(machine.os), sessionCounts(machine)].filter(Boolean).join(' · ')),
+        h('b', {}, machineLabel(machine), machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('span', { class: 'd' }, [osName(machine.os), machineSessionCounts(machine), ...machineRuntimes(state.machines, machine.id).filter((m) => m.parentMachine).map(runtimeLabel)].filter(Boolean).join(' · ')),
         h('span', { class: `st ${status.tone}` }, icon(status.icon, status.tone === 'wait' ? 'spin' : ''), status.tone === 'off' ? ui('not_reachable') : status.text));
     };
     refill(body, [
       h('div', {},
         h('h2', { class: 'label eyebrow' }, 'Machines'),
         h('div', { class: 'sgroup' }, state.machines.length
-          ? state.machines.map(row)
+          ? physicalMachines(state.machines).map(row)
           : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.')),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
       lookSection(),
