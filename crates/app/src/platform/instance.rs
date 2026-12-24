@@ -23,6 +23,13 @@ use pi_rpc::workspace_ipc::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The folder this command runs in, where any link in it leads: the app
+/// matches it to a workspace without touching the disk.
+pub fn caller_folder() -> Option<PathBuf> {
+    let folder = std::env::current_dir().ok()?;
+    Some(dunce::canonicalize(&folder).unwrap_or(folder))
+}
+
 /// What a second launch asks the running app to do.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenRequest {
@@ -220,7 +227,7 @@ fn browser_at(
     let message = Message {
         token: record.token,
         request: OpenRequest {
-            from: std::env::current_dir().ok(),
+            from: caller_folder(),
             ..Default::default()
         },
         browser: Some(op.clone()),
@@ -671,7 +678,7 @@ mod tests {
         });
         match rx.recv_blocking().unwrap() {
             Incoming::Browser { from, reply, .. } => {
-                assert_eq!(from, std::env::current_dir().ok());
+                assert_eq!(from, super::caller_folder());
                 reply.send(serde_json::json!({"ok": {}})).unwrap();
             }
             _ => panic!("expected a browser operation"),
