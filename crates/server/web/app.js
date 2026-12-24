@@ -4168,6 +4168,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     streamIx: null,
     loadedAnswer: null, // the `timestamp` of the snapshot's newest answer, until another one comes
     questions: new Map(), // id -> {req, busy, error, done, draft}
+    resent: new Set(), // the turns the reader sent again, by `turnOf`
     working: false,
     interrupted: false, // its server's stop cut the last turn, and it hasn't run since
     startedAt: null,
@@ -4199,16 +4200,26 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   // The turn the reader can send again: the latest one, if it ended in an
   // error (not one the reader stopped) and the agent is idle. Its error
-  // carries the prompt it answered, as `resend`.
+  // carries the prompt it answered, as `resend`. A turn is named as every
+  // snapshot rebuilds it (`turnOf`): `c.resent` holds those already sent again. A hidden wake after that prompt
+  // is the one the turn answered, so there is nothing to send again.
   let resendable = null;
+  let woke = false; // a hidden wake came after the last prompt
+  const turnOf = (item) => {
+    // Its timestamp holds whatever pages come ahead; the count is for one without.
+    const place = placeOf(item);
+    if (place) return place;
+    const at = c.items.indexOf(item);
+    return at < 0 ? -1 : c.items.slice(0, at).filter((x) => x.kind === 'user').length;
+  };
   function syncResend() {
     let target = null;
     for (let i = c.items.length - 1; i >= 0 && !c.working; i--) {
       const item = c.items[i];
       if (item.kind === 'user') break;
       if (item.kind !== 'assistant') continue;
-      const prompt = item.failed ? c.items.slice(0, i).findLast((x) => x.kind === 'user') : null;
-      if (prompt) {
+      const prompt = item.failed && !item.woken ? c.items.slice(0, i).findLast((x) => x.kind === 'user') : null;
+      if (prompt && !prompt.woken) {
         item.resend = prompt;
         target = item;
       }
@@ -4218,8 +4229,34 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       delete resendable.resend;
       touch(resendable);
     }
-    if (target && target !== resendable) touch(target);
+    if (target) {
+      const resent = c.resent.has(turnOf(target));
+      if (target !== resendable || Boolean(target.resent) !== resent) touch(target);
+      target.resent = resent;
+    }
     resendable = target;
+  }
+
+  // The reader sent the turn again: its replacement after a reconnect is marked too.
+  function markResent(turn) {
+    c.resent.add(turn);
+    syncResend();
+  }
+
+  // Draws the Resend button again, or without it, as the screen allows it.
+  function touchResend() {
+    if (!resendable) return false;
+    touch(resendable);
+    return true;
+  }
+
+  // A prompt the reader sees is an item; a Gentle Agents wake only marks the one before it.
+  function promptItem(m, before) {
+    const text = userText(m);
+    if (text != null) return { kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) };
+    const prompt = before.findLast((x) => x.kind === 'user');
+    if (prompt) prompt.woken = true;
+    return null;
   }
 
   function closeStream() {
@@ -4233,7 +4270,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   // An answer being written, `blocks` so far: the records that follow go to it.
   function startAnswer(blocks, sent) {
-    push({ kind: 'assistant', sent, id: sayId(), blocks, streaming: true, error: null });
+    push({ kind: 'assistant', sent, id: sayId(), blocks, streaming: true, error: null, ...(woke && { woken: true }) });
     c.streamIx = c.items.length - 1;
     c.loadedAnswer = null;
   }
@@ -4319,16 +4356,19 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const results = new Map(c.results);
     for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
     const shown = new Set();
+    let woke = false;
     for (const m of messages) {
       switch (m?.role) {
         case 'user': {
-          const text = userText(m);
-          if (text != null) items.push({ kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) });
+          const prompt = promptItem(m, items);
+          woke = !prompt;
+          if (prompt) items.push(prompt);
           break;
         }
         case 'assistant': {
           const said = { kind: 'assistant', sent: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) };
           if (m.stopReason === 'error') said.failed = true;
+          if (woke) said.woken = true;
           items.push(said);
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
@@ -4362,6 +4402,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     });
     let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
     for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
+    items.woke = woke;
     return items;
   }
 
@@ -4389,6 +4430,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     if (c.streamIx != null) c.streamIx += items.length;
     c.before = page?.historyBefore || null;
     c.page = null;
+    syncResend(); // it may bring the failed turn's prompt
   }
 
   // What names a message or a call in every snapshot; null when nothing does.
@@ -4429,7 +4471,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const streaming = Boolean(snap?.state?.isStreaming);
     if (c.start === start) lines.get('')?.forEach(push);
     c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
-    for (const item of itemsOf(messages, streaming, 0)) {
+    const items = itemsOf(messages, streaming, 0);
+    woke = items.woke;
+    for (const item of items) {
       push(item);
       if (item.kind === 'tool') {
         c.tools.set(item.id, item);
@@ -4508,8 +4552,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       case 'message_start': {
         const m = r.message || {};
         if (m.role === 'user') {
-          const text = userText(m);
-          if (text != null) push({ kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) });
+          const prompt = promptItem(m, c.items);
+          woke = !prompt;
+          if (prompt) push(prompt);
         } else if (m.role === 'assistant') {
           closeStream();
           startAnswer(blocksOf(m.content), m.timestamp);
@@ -4634,7 +4679,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered, prepend };
+  return { c, loadSnapshot, applyRecord, answered, prepend, turnOf, markResent, touchResend };
 }
 
 // The messages waiting behind a turn, as Pi's `queue_update` and `clear_queue`
@@ -4659,7 +4704,7 @@ export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered, prepend } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, prepend, turnOf, markResent, touchResend } = transcriptModel({
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
   });
@@ -4693,7 +4738,8 @@ export function conversation(machineId, sessionId) {
     get surfaces() { return c.surfaces; },
     reveal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
-    resend: (prompt, item) => resend(prompt, item),
+    // Not offered while the composer can't send: the session is over or its machine out of reach.
+    get resend() { return resendOpen() ? resend : undefined; },
     surfaceCtx: (snap) => ({
       ui,
       send: async (changes, summary, spec) => {
@@ -5015,6 +5061,7 @@ export function conversation(machineId, sessionId) {
   // -- model
 
   const isWorking = () => (c.loaded ? c.working : meta().session?.state === 'working');
+  const resendOpen = () => !(c.ended || c.gone || meta().machine?.status === 'unreachable');
 
   // -- earlier messages
 
@@ -5271,6 +5318,10 @@ export function conversation(machineId, sessionId) {
     drawTodo();
     drawBar();
 
+    if (c.resendOpen !== !(over || off)) {
+      c.resendOpen = !(over || off);
+      if (touchResend()) schedule();
+    }
     input.disabled = over || off;
     form.hidden = over;
     if (over) todoBar.hidden = true;
@@ -5401,11 +5452,20 @@ export function conversation(machineId, sessionId) {
   // Sends a failed turn's prompt again, as the composer would: the agent runs
   // it with the model chosen now. The draft stays as it is.
   async function resend(prompt, item) {
-    if (c.sending || isWorking()) {
+    if (c.sending || c.editing || c.stopping || isWorking()) {
       // Not sent: give the tapped button back, still on this turn.
       redrawItem(item);
       return;
     }
+    // As the composer: nothing is sent to a conversation on its way out.
+    if (c.switching || c.replaced) {
+      sendError.textContent = ui('switching');
+      redrawItem(item);
+      return;
+    }
+    const turn = turnOf(item);
+    // Still this turn's to send, on a transcript still the screen's.
+    const owns = () => resendOpen() && !c.switching && !c.replaced && c.items.includes(item) && item.resend === prompt && !isWorking();
     c.sending = true;
     sendError.textContent = '';
     drawChrome();
@@ -5419,8 +5479,14 @@ export function conversation(machineId, sessionId) {
           return { type: 'image', mimeType, data: got };
         }));
       }
-      await command(cmd);
-      item.resent = true;
+      if (owns()) {
+        await command(cmd);
+        // After a reconnect the turn is another item, still this turn.
+        if (!c.switching && !c.replaced) {
+          markResent(turn);
+          schedule();
+        }
+      }
     } catch (error) {
       sendError.textContent = error.message;
     }
@@ -6269,7 +6335,10 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
-        if (c.replaced) c.replaced = 'loaded';
+        if (c.replaced) {
+          c.replaced = 'loaded';
+          c.resent.clear(); // another conversation's turns
+        }
         found();
         c.tries = 0;
         loadSnapshot(snap);
