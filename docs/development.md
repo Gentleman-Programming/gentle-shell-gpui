@@ -432,7 +432,7 @@ Source: the `ROSE` art in `crates/app/src/shared/banner.rs`. After editing it, o
 packaging/icons/generate.sh
 ```
 
-It runs `generate.py` (SVG), `render.swift` (PNG in several sizes), `iconutil` (`AppIcon.icns`) and `ico.py` (`icon.ico`), and writes `icon-1024.png`, `icon-512.png`. CI never runs it: commit the results. `icon-512.png` is embedded in the binary with `include_bytes!`, so an icon change requires a rebuild.
+It runs `generate.py` (SVGs), `render.swift` (PNG in several sizes), `iconutil` (`AppIcon.icns`) and `ico.py` (`icon.ico`), and writes `icon-1024.png`, `icon-512.png`. The 16–64 px `.ico` frames come from `icon-small.svg` (pooled dots, brighter palette) so the rose still reads on Windows shortcuts; the large frames and `.icns` keep the full artwork. CI never runs it: commit the results. `icon-512.png` is embedded in the binary with `include_bytes!`, so an icon change requires a rebuild.
 
 ## Troubleshooting
 
