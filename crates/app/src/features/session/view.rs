@@ -379,6 +379,7 @@ impl SessionView {
                 BackendStatus::FolderMissing => 4,
                 BackendStatus::Exited(_) => 3,
             },
+            island: self.todo.over_top,
         };
         self.list
             .sync(self.transcript.items.len(), tail, header, dirty);
@@ -2700,12 +2701,20 @@ impl SessionView {
         let now = Instant::now();
         let content = match row {
             Row::Header => {
+                // At its start the conversation is under the island, not
+                // behind it (its own air is the first row's padding).
+                let room = if self.todo.over_top {
+                    todo_island::ROOM
+                } else {
+                    0.
+                };
                 if !header {
-                    return div().into_any_element();
+                    return div().h(rems(room / 16.)).into_any_element();
                 }
                 v_flex()
                     .w_full()
                     .gap_4()
+                    .pt(rems(room / 16.))
                     .when(hero, |this| this.child(self.render_hero(cx)))
                     .children(self.render_backend_state(cx))
                     .into_any_element()
@@ -2872,6 +2881,8 @@ impl Render for SessionView {
         self.live_slots.clear(cx.entity_id());
         // A tab starts its backend once shown.
         self.ensure_started(window, cx);
+        self.todo.over_top = !self.todo.tasks.is_empty()
+            && self.todo_style_now(window.rem_size(), cx) == TodoStyle::Island;
         self.sync_view(cx);
         // An `@` reference searches this tab's folder: its files are read once
         // the composer holds one (see `path_menu`).

@@ -418,6 +418,9 @@ pub(super) struct TodoIsland {
     pub(super) area: std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     /// The panel column was drawn last frame (its width counts as the pane's).
     pub(super) panel_shown: std::cell::Cell<bool>,
+    /// The folded island floats over the conversation's top, which leaves it
+    /// room at its start.
+    pub(super) over_top: bool,
     /// ...over the conversation's right side, where a wide pane leaves room
     /// beside the centered column (else it takes its own width).
     pub(super) panel_floats: std::cell::Cell<bool>,
@@ -444,6 +447,7 @@ impl Default for TodoIsland {
             motion_at: Instant::now(),
             fresh: Vec::new(),
             area: Default::default(),
+            over_top: false,
             panel_shown: Default::default(),
             panel_floats: Default::default(),
             folded_outside_at: None,

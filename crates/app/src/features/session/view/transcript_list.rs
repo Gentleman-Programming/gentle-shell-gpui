@@ -96,6 +96,8 @@ fn list_update(old: &Shape, new: &Shape, dirty_from: Option<usize>) -> ListUpdat
 pub(super) struct HeaderKey {
     pub(super) hero: bool,
     pub(super) backend: u8,
+    /// Room for the task island over the first row.
+    pub(super) island: bool,
 }
 
 /// Display data derived once per change of an item, not per frame.
