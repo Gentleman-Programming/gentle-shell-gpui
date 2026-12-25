@@ -1792,15 +1792,21 @@ pub(super) mod tests {
         assert_eq!(workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id), 2);
         cx.simulate_mouse_move(over, None, Modifiers::none());
         assert_eq!(selected_text(&mut cx), "");
+        // Row selectors carry the saved position; Activity draws the newest
+        // first, so tab 2 (`sidebar-tab-0-1`) is drawn above tab 1.
+        let drawn =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, cx| ws.drawn_tab_ids(cx));
+        assert_eq!(drawn(&mut cx), [2, 1]);
         let (from, to) = (
             at(&mut cx, "sidebar-tab-0-1"),
             at(&mut cx, "sidebar-tab-0-0"),
         );
         drag(&mut cx, from, to);
+        assert_eq!(drawn(&mut cx), [1, 2], "the drag reorders the tabs");
         let order: Vec<usize> = workspace.read_with(&cx, |ws, _| {
             ws.spaces[0].tabs.iter().map(|t| t.id).collect()
         });
-        assert_eq!(order, [2, 1], "the drag reorders the tabs");
+        assert_eq!(order, [1, 2], "saved as drawn");
 
         // The text itself still selects with a drag (the wider sidebar moved it).
         let text = cx.debug_bounds("pane-prose").expect("the pane's text");
