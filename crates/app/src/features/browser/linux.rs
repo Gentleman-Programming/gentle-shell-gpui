@@ -10,6 +10,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_ulong;
 
 use gentle_core::browser::Profile;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use x11rb::protocol::xproto::{ConnectionExt as _, Window as XWindow};
@@ -178,20 +179,26 @@ fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
     if let Some(agent) = safari(url) {
         name(&page, Some(&agent));
     }
+    // A load of Outlook was asked for and hasn't started: what fails until
+    // then is the load it replaces.
+    let asked = Rc::new(Cell::new(false));
     // Before the request leaves, redirects included. Frames ask here too, and
     // nothing tells them apart yet: the signals below take the name back.
     page.connect_decide_policy({
-        let safari = safari.clone();
+        let (safari, asked) = (safari.clone(), asked.clone());
         move |page, decision, kind| {
             if kind == PolicyDecisionType::NavigationAction
-                && let Some(agent) = decision
+                && let Some(mut action) = decision
                     .downcast_ref::<NavigationPolicyDecision>()
                     .and_then(|decision| decision.navigation_action())
-                    .and_then(|action| action.request())
+                && let Some(agent) = action
+                    .request()
                     .and_then(|request| request.uri())
                     .and_then(|url| safari(&url))
             {
                 name(page, Some(&agent));
+                // A redirect's load is already under way.
+                asked.set(!action.is_redirect());
             }
             false
         }
@@ -206,21 +213,22 @@ fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
         }
     };
     page.connect_load_changed({
-        let settle = settle.clone();
-        move |page, event| {
+        let (settle, asked) = (settle.clone(), asked.clone());
+        move |page, event| match event {
+            LoadEvent::Started => asked.set(false),
             // Only now is the address the new page's when a page opened it itself.
-            if event == LoadEvent::Committed {
-                settle(page);
-            }
+            LoadEvent::Committed => settle(page),
+            _ => {}
         }
     });
     // The page never got there and the one before stays. Any address: a
-    // redirect may have left Outlook by then, and a load dropped for one of
-    // Outlook fails before that one is asked about.
+    // redirect may have left Outlook by then.
     page.connect_load_failed({
         let settle = settle.clone();
         move |page, _, _, _| {
-            settle(page);
+            if !asked.get() {
+                settle(page);
+            }
             false
         }
     });
