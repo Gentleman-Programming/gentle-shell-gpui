@@ -821,17 +821,22 @@ impl SettingsView {
             let _ = this.update(cx, |this, cx| {
                 this.engram.upgrading = false;
                 let mut shown = lines[lines.len().saturating_sub(8)..].to_vec();
-                let failed = result.is_err();
-                shown.push(match result {
-                    Ok(version) => format!(
-                        "{tool} {version} {installed} {server}",
-                        tool = "Engram",
-                        installed = language::text(cx, "settings.updates.engram.installed"),
-                        server = language::text(cx, "settings.updates.engram.server_stays")
-                    ),
-                    Err(error) => error,
-                });
-                this.engram.result = Some((shown, failed));
+                let (message, needs_attention) = match result {
+                    Ok(upgrade) => match upgrade.restart_warning {
+                        Some(warning) => (warning, true),
+                        None => (
+                            format!(
+                                "Engram {} {}",
+                                upgrade.version,
+                                language::text(cx, "settings.updates.engram.installed")
+                            ),
+                            false,
+                        ),
+                    },
+                    Err(error) => (error, true),
+                };
+                shown.push(message);
+                this.engram.result = Some((shown, needs_attention));
                 this.reload(cx);
                 cx.notify();
             });
@@ -897,7 +902,7 @@ impl SettingsView {
 /// Engram's update: running, how it ended, a failed skip.
 pub(super) struct EngramUpdate {
     upgrading: bool,
-    /// The last lines and whether it failed.
+    /// The last lines and whether installation or restart needs attention.
     result: Option<(Vec<String>, bool)>,
     skip_error: Option<String>,
     _job: Task<()>,

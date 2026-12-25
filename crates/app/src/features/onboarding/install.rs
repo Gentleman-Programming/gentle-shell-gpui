@@ -136,6 +136,9 @@ impl OnboardingView {
             return;
         }
         self.installing = Some(id);
+        if id == CheckId::Engram {
+            self.engram_restart_warning = None;
+        }
         self.log_for = Some(id);
         self.log.clear();
         self.failure = None;
@@ -180,10 +183,18 @@ impl OnboardingView {
         cx.notify();
     }
 
-    fn finished(&mut self, id: CheckId, result: Result<(), String>, cx: &mut Context<Self>) {
+    fn finished(
+        &mut self,
+        id: CheckId,
+        result: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.installing = None;
         match result {
-            Ok(()) => {
+            Ok(warning) => {
+                if id == CheckId::Engram {
+                    self.engram_restart_warning = warning;
+                }
                 self.announce = true;
                 self.rechecking = Some(id);
             }
@@ -199,5 +210,59 @@ impl OnboardingView {
     pub(super) fn finish(&mut self, cx: &mut Context<Self>) {
         setup::mark_done();
         cx.emit(OnboardingEvent::Close);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use gpui_kit::TestAppContext;
+
+    use super::super::view::tests::{check, open_checks, settle};
+    use crate::features::setup::{CheckId, Status};
+
+    #[gpui::test]
+    fn engram_restart_warning_survives_other_installs_and_rechecks(cx: &mut TestAppContext) {
+        let git = check(CheckId::Git, Status::Missing("missing".into()));
+        let engram = check(CheckId::Engram, Status::Ok("3.7.2".into()));
+        let (view, _, announced, cx) = open_checks(
+            cx,
+            vec![
+                git.clone(),
+                check(CheckId::Engram, Status::Outdated("3.6.2".into())),
+            ],
+            vec![git.clone(), engram.clone()],
+        );
+        // Engram is normally last, but it can be updated individually first.
+        view.update(cx, |view, cx| {
+            view.test_install = Some(Arc::new(|id| match id {
+                CheckId::Engram => Ok(Some("Restart Engram manually".into())),
+                CheckId::Git => Ok(None),
+                _ => unreachable!(),
+            }));
+            view.install(CheckId::Engram, cx);
+        });
+        settle(cx);
+        assert!(view.read_with(cx, |v, cx| v.render_log(&engram, 1, cx).is_some()));
+        view.update(cx, |view, cx| view.install_everything(cx));
+        settle(cx);
+        assert_eq!(announced.load(Ordering::SeqCst), 2);
+        assert!(view.read_with(cx, |v, cx| v.render_log(&engram, 1, cx).is_some()));
+        assert!(view.read_with(cx, |v, cx| v.render_log(&git, 1, cx).is_none()));
+
+        view.update(cx, |view, cx| {
+            view.test_install = Some(Arc::new(|_| Err("Git failed".into())));
+            view.install(CheckId::Git, cx);
+        });
+        settle(cx);
+        view.update(cx, |view, cx| view.check_again(cx));
+        settle(cx);
+        assert_eq!(announced.load(Ordering::SeqCst), 2);
+        view.read_with(cx, |v, cx| {
+            assert!(v.render_log(&engram, 1, cx).is_some());
+            assert!(v.render_log(&git, 1, cx).is_some());
+        });
     }
 }

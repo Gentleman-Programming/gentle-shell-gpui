@@ -226,6 +226,31 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
+    /// A user's Engram hidden by a GPUI installation. The toolchain can also
+    /// be on the inherited PATH, so searching the base PATH alone isn't enough.
+    pub fn user_engram(&self) -> Option<PathBuf> {
+        let exe = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        let bin = self
+            .extra_path
+            .iter()
+            .find(|dir| dir.ends_with("toolchain/bin") && dir.join(exe).is_file())?;
+        let managed = dunce::canonicalize(bin.join(exe)).ok()?;
+        find_on_path_in(base_path, |path| {
+            if path.is_empty() {
+                return None;
+            }
+            // Compare the binaries, not PATH spellings: a directory or the
+            // executable itself can be a link back to the toolchain.
+            which::which_in_all("engram", Some(path), std::env::temp_dir())
+                .ok()?
+                .find(|candidate| dunce::canonicalize(candidate).is_ok_and(|real| real != managed))
+        })
+    }
+
     /// The ones set in this process.
     pub fn current() -> Self {
         Self {
@@ -253,13 +278,22 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
              Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
         )
     })?;
-    Ok(launch_spec(
+    let mut spec = launch_spec(
         launcher,
         cwd,
         path(),
         options.system_prompt.as_deref(),
         &options.extensions,
-    ))
+    );
+    // Bundled launchers own their memory policy. For PATH-based agents only,
+    // select Engram without changing the priority of any other tool.
+    if spec.bundled.is_none()
+        && std::env::var_os("ENGRAM_BIN").is_none_or(|value| value.is_empty())
+        && let Some(bin) = options.user_engram()
+    {
+        spec.env.push(("ENGRAM_BIN".into(), bin.into_os_string()));
+    }
+    Ok(spec)
 }
 
 /// The RPC launch of `gentle-shell` in another environment (a WSL distro, a
@@ -1434,8 +1468,18 @@ pub fn resolve_node(cwd: &Path) -> Result<PathBuf> {
 
 /// `name` on the merged search PATH (with the app's extra dirs first).
 pub fn find_program(name: &str) -> Option<PathBuf> {
+    find_program_on(search_path, name)
+}
+
+/// `name` on the base PATH alone (the login PATH and the inherited one,
+/// without the app's extra dirs): the one a terminal or another tool resolves.
+pub fn find_program_outside_app(name: &str) -> Option<PathBuf> {
+    find_program_on(base_path, name)
+}
+
+fn find_program_on(path: impl Fn() -> OsString, name: &str) -> Option<PathBuf> {
     let cwd = std::env::temp_dir();
-    find_on_path(|path| which::which_in(name, Some(path), &cwd).ok())
+    find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
 }
 
 /// `name` as [`find_program`] finds it, but never on the
@@ -2472,6 +2516,37 @@ mod tests {
         let file = File::options().write(true).open(path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
             .unwrap();
+    }
+
+    /// A program is found on the PATH it is given: the app's PATH reaches
+    /// the folder the app installed into, looking outside the app does not.
+    // Unix-only like this whole module: an executable shell script.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_found_on_the_path_it_is_given() {
+        let dir = login_dir("lookup");
+        let base = dir.join("base");
+        let app = dir.join("app");
+        for folder in [&base, &app] {
+            std::fs::create_dir_all(folder).unwrap();
+            let exe = folder.join("engram");
+            std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        let app_first = path(&[app.as_path(), base.as_path()]);
+        let outside = path(&[base.as_path()]);
+        assert_eq!(
+            find_program_on(|| app_first.clone(), "engram"),
+            Some(app.join("engram"))
+        );
+        assert_eq!(
+            find_program_on(|| outside.clone(), "engram"),
+            Some(base.join("engram")),
+            "the app's folder is not searched"
+        );
+        assert_eq!(find_program_on(|| outside.clone(), "no-such-program"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

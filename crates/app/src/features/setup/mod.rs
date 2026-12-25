@@ -178,6 +178,15 @@ pub struct Words {
     engram_not_installed: String,
     engram_brew_updating: String,
     engram_updated_but_no_run: String,
+    engram_close: String,
+    engram_managed_by_shell: String,
+    engram_brew_missing: String,
+    engram_restarting: String,
+    engram_server_serves: String,
+    engram_restart_failed: String,
+    engram_restart_unverified: String,
+    engram_server_unknown: String,
+    engram_server_unmanaged: String,
     // The provider sign-in.
     provider_signed_in: String,
     provider_key_set: String,
@@ -413,6 +422,15 @@ impl Words {
             engram_not_installed: text("setup.engram.not_installed"),
             engram_brew_updating: text("setup.engram.brew_updating"),
             engram_updated_but_no_run: text("setup.engram.updated_but_no_run"),
+            engram_close: text("setup.engram.close"),
+            engram_managed_by_shell: text("setup.engram.managed_by_shell"),
+            engram_brew_missing: text("setup.engram.brew_missing"),
+            engram_restarting: text("setup.engram.restarting"),
+            engram_server_serves: text("setup.engram.server_serves"),
+            engram_restart_failed: text("setup.engram.restart_failed"),
+            engram_restart_unverified: text("setup.engram.restart_unverified"),
+            engram_server_unknown: text("setup.engram.server_unknown"),
+            engram_server_unmanaged: text("setup.engram.server_unmanaged"),
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
@@ -813,24 +831,32 @@ pub fn engram_latest() -> Result<String, String> {
     fetch::engram_latest()
 }
 
-/// Blocking: update Engram the way it was installed (Homebrew, or the
-/// release binary in the app's toolchain); the version it runs afterwards.
+/// The verified installation and any server action still needed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EngramUpgrade {
+    pub version: String,
+    pub restart_warning: Option<String>,
+}
+
+/// Blocking: update Engram where agents run.
 pub fn upgrade_engram(
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
-) -> Result<String, String> {
+) -> Result<EngramUpgrade, String> {
     let result = extras::upgrade_engram(log, words);
     // A backend's upgrade doesn't refresh this computer's paths.
     extras::forget_engram_version();
     result
 }
 
-/// Blocking: installs `id` unattended, streaming progress lines to `log`.
+/// Blocking: install `id`, streaming progress lines to `log`. A successful
+/// install can still require a manual server restart.
 pub fn install(
     id: CheckId,
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let mut warning = None;
     let result = match id {
         CheckId::Node => {
             fetch::install_node(log, words).and_then(|()| extras::verify_node(log, words))
@@ -841,11 +867,11 @@ pub fn install(
         CheckId::Setup => gentle::run_setup(log, words),
         CheckId::Provider => Err(words.sign_in.clone()),
         CheckId::Git => extras::install_git(log, words),
-        CheckId::Engram => extras::install_engram(log, words),
+        CheckId::Engram => extras::install_engram(log, words).map(|notice| warning = notice),
     };
     refresh_paths();
     crate::features::settings::forget_claude_auth();
-    result
+    result.map(|()| warning)
 }
 
 // ── Completion marker ──────────────────────────────────────────────────────

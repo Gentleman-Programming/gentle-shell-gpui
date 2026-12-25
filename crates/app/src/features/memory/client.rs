@@ -26,16 +26,9 @@ pub(super) struct Words {
 
 /// `ENGRAM_URL`, else `ENGRAM_PORT` on loopback, else Engram's default port.
 fn base_url() -> String {
-    if let Ok(url) = std::env::var("ENGRAM_URL")
-        && !url.trim().is_empty()
-    {
-        return url.trim().trim_end_matches('/').to_string();
-    }
-    let port = std::env::var("ENGRAM_PORT")
-        .ok()
-        .filter(|p| p.parse::<u16>().is_ok())
-        .unwrap_or_else(|| "7437".into());
-    format!("http://127.0.0.1:{port}")
+    let url = std::env::var("ENGRAM_URL").ok();
+    let port = std::env::var("ENGRAM_PORT").ok();
+    gentle_core::engram::base_url(url.as_deref(), port.as_deref())
 }
 
 /// What `folder`'s Engram answers `read`: its JSON, or why not. Another

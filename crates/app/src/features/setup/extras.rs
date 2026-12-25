@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gentle_core::backend::Backend;
-
+use gentle_core::engram::{self, ServerHealth, ServerUpdate};
 use serde_json::Value;
 
 use super::gentle::bridge_version;
@@ -14,7 +14,9 @@ use super::probe::{
     Answer, FIRST_RUN, ask, go_version, os_release_value, output_of, parse_version, run_logged,
     show_version,
 };
-use super::{Fix, Log, MIN_ENGRAM, MIN_GO, MIN_NODE, Status, Words, fetch, refresh_paths};
+use super::{
+    EngramUpgrade, Fix, Log, MIN_ENGRAM, MIN_GO, MIN_NODE, Status, Words, fetch, refresh_paths,
+};
 
 // ── Node.js ────────────────────────────────────────────────────────────────
 
@@ -306,7 +308,9 @@ fn engram_bin() -> Option<PathBuf> {
 }
 
 fn engram() -> Option<PathBuf> {
-    engram_bin().or_else(|| pi_rpc::find_program("engram"))
+    engram_bin()
+        .or_else(|| pi_rpc::LaunchOptions::current().user_engram())
+        .or_else(|| pi_rpc::find_program("engram"))
 }
 
 /// Why an `ENGRAM_BIN` override can't run: nothing it names can be executed.
@@ -378,12 +382,17 @@ fn brew() -> Option<PathBuf> {
 
 /// Homebrew's tap when Homebrew is there, else the GitHub release binary;
 /// in the backend agents run in, when there is one.
-pub fn install_engram(log: &Log, words: &Words) -> Result<(), String> {
+pub fn install_engram(log: &Log, words: &Words) -> Result<Option<String>, String> {
     if let Some(choice) = super::remote::backend() {
-        return super::remote::install_engram(&choice, log, words).map(drop);
+        return super::remote::install_engram(&choice, log, words).map(|_| None);
     }
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
+    }
+    // An Engram that is there but too old is updated where it is, never
+    // shadowed by a second copy.
+    if engram().is_some() {
+        return upgrade_engram(log, words).map(|upgrade| upgrade.restart_warning);
     }
     if !cfg!(windows)
         && let Some(brew) = brew()
@@ -394,14 +403,14 @@ pub fn install_engram(log: &Log, words: &Words) -> Result<(), String> {
         command.args(["install", "gentleman-programming/tap/engram"]);
         log(words.engram_brew_installing.clone());
         match run_logged(command, "brew install", log, words) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(None),
             Err(e) => log(format!("{e} {}", words.engram_downloading_release)),
         }
     }
     fetch::install_engram_release(log, words)?;
     refresh_paths();
     match check_engram(words) {
-        (Status::Ok(_), _) => Ok(()),
+        (Status::Ok(_), _) => Ok(None),
         // An `ENGRAM_BIN` or an older install earlier on the PATH still wins.
         (Status::Outdated(why), _) => Err(format!("{} {why}", words.engram_other_runs)),
         _ => Err(words.engram_installed_but_no_run.clone()),
@@ -514,31 +523,181 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
     gentle_core::version::stable_parts(version).map(|_| version.to_string())
 }
 
-/// Update Engram the way it was installed: `brew upgrade` for Homebrew's,
-/// else the latest release binary into the app's toolchain (which comes
-/// first on the app's PATH). The version it runs afterwards.
-pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
+/// The real path of an existing Engram binary: `ENGRAM_BIN` may be a bare
+/// name or a Windows path without `.exe`, resolved the way it is run. Only a
+/// file named `engram` that is Engram's own build
+/// (`gentle_core::engram::is_engram_binary`) and answers `version` counts, so
+/// a shim, wrapper script or launcher in front of Engram is never replaced.
+fn upgrade_target(
+    path: Option<PathBuf>,
+    words: &Words,
+) -> Result<(PathBuf, fetch::UpgradeTarget), String> {
+    let path = path.ok_or_else(|| words.engram_not_installed.clone())?;
+    let invalid = || format!("{} Engram: {}", words.install_cant_replace, path.display());
+    let resolved = pi_rpc::find_program(&path.to_string_lossy()).ok_or_else(invalid)?;
+    let real = dunce::canonicalize(&resolved).map_err(|_| invalid())?;
+    if gentle_core::engram::bundled_runtime_engram(&real) {
+        return Err(words.engram_managed_by_shell.clone());
+    }
+    if real.file_stem().is_none_or(|stem| stem != "engram") {
+        return Err(invalid());
+    }
+    let target = fetch::UpgradeTarget::capture(real).map_err(|_| invalid())?;
+    (gentle_core::engram::is_engram_binary(&target.bytes) && version_at(&target.path).is_some())
+        .then_some((resolved, target))
+        .ok_or_else(invalid)
+}
+
+// Only the external calls are substituted in the isolated update tests.
+#[cfg(not(test))]
+use super::{fetch::download_engram, probe::output_of as engram_output};
+#[cfg(test)]
+use tests::{download_engram, engram_output};
+
+fn version_at(path: &Path) -> Option<String> {
+    engram_version_of(&engram_output(path, &["version"])?)
+}
+
+fn backend_engram_upgrade(
+    installed: Result<String, String>,
+    words: &Words,
+) -> Result<EngramUpgrade, String> {
+    let version = installed?;
+    Ok(EngramUpgrade {
+        restart_warning: Some(words.engram_server_unknown.replace("{version}", &version)),
+        version,
+    })
+}
+
+/// Backends keep their own installer. Only a local update replaces the
+/// active binary or uses Homebrew, and checks the server afterwards.
+pub fn upgrade_engram(log: &Log, words: &Words) -> Result<EngramUpgrade, String> {
     if let Some(choice) = super::remote::backend() {
-        return super::remote::install_engram(&choice, log, words);
+        let installed = super::remote::install_engram(&choice, log, words);
+        return backend_engram_upgrade(installed, words);
     }
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
-    let installed = engram().ok_or_else(|| words.engram_not_installed.clone())?;
-    let real = dunce::canonicalize(&installed).unwrap_or(installed);
-    let from_brew = real.components().any(|c| c.as_os_str() == "Cellar");
-    match brew().filter(|_| from_brew && !cfg!(windows)) {
-        Some(brew) => {
-            let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
-            let mut command = pi_rpc::command(&brew);
-            command.args(["upgrade", "gentleman-programming/tap/engram"]);
-            log(words.engram_brew_updating.clone());
-            run_logged(command, "brew upgrade", log, words)?;
-        }
-        None => fetch::install_engram_release(log, words)?,
-    }
+    let (active, approved) = upgrade_target(engram(), words)?;
+    let target = &approved.path;
+    // Homebrew's copy is only ever updated by `brew`, never replaced in place.
+    let version = if !cfg!(windows) && gentle_core::engram::homebrew_cellar(target) {
+        let brew =
+            brew().ok_or_else(|| format!("{} {}", words.engram_brew_missing, target.display()))?;
+        let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
+        let mut command = pi_rpc::command(&brew);
+        command.args(["upgrade", "gentleman-programming/tap/engram"]);
+        log(words.engram_brew_updating.clone());
+        run_logged(command, "brew upgrade", log, words)?;
+        version_at(&active).ok_or_else(|| words.engram_updated_but_no_run.clone())?
+    } else {
+        let (_staging, found, version) =
+            download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
+        fetch::upgrade_binary(&found, &approved, words, |path| {
+            version_at(path).as_ref() == Some(&version)
+        })?;
+        log(format!(
+            "Engram {version} {} {}.",
+            words.installed_in,
+            target.display()
+        ));
+        version
+    };
     refresh_paths();
-    engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())
+    let restart_warning = restart_engram_server(&active, &version, log, words);
+    Ok(EngramUpgrade {
+        version,
+        restart_warning,
+    })
+}
+
+/// How long the update waits for the local Engram `/health` answer.
+const ENGRAM_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The Engram endpoint the Memory screen reads: `ENGRAM_URL`, else this
+/// computer's `ENGRAM_PORT` (default 7437).
+fn engram_base_url() -> String {
+    let url = std::env::var("ENGRAM_URL").ok();
+    let port = std::env::var("ENGRAM_PORT").ok();
+    gentle_core::engram::base_url(url.as_deref(), port.as_deref())
+}
+
+/// The version and installation the Memory endpoint serves, without
+/// credentials, redirects or a proxy. Recheck the same URL after restart.
+fn engram_health_version(base: &str) -> Option<ServerHealth> {
+    #[cfg(test)]
+    if tests::isolated_update() {
+        if let Ok(body) = std::fs::read_to_string(engram_bin()?.with_extension("health")) {
+            return ServerHealth::from_json(&serde_json::from_str(&body).ok()?);
+        }
+        return ServerHealth::from_json(&serde_json::json!({
+            "status": "ok", "service": "engram", "version": "3.6.2",
+            "instance_id": tests::INSTANCE,
+        }));
+    }
+    if base.split_once("://")?.1.split('/').next()?.contains('@') {
+        return None; // URL userinfo can also produce an Authorization header.
+    }
+    let agent: ureq::Agent = crate::shared::http::config()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(ENGRAM_HEALTH_TIMEOUT))
+        .build()
+        .into();
+    let mut response = agent.get(format!("{base}/health")).call().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.body_mut().read_to_string().ok()?;
+    let json: Value = serde_json::from_str(&body).ok()?;
+    ServerHealth::from_json(&json)
+}
+
+/// The binary is already installed. Return any remaining action separately
+/// so neither Settings nor Setup loses it on a successful version check.
+fn restart_engram_server(
+    engram: &Path,
+    installed: &str,
+    log: &Log,
+    words: &Words,
+) -> Option<String> {
+    let base = engram_base_url();
+    let warning = |message: &str| Some(message.replace("{version}", installed));
+    let Some(served) = engram_health_version(&base)
+        .filter(|health| engram::server_version_parts(&health.version).is_some())
+    else {
+        return warning(&words.engram_server_unknown);
+    };
+    if !engram::server_version_older(&served.version, installed) {
+        return None;
+    }
+    let health_port = engram::loopback_port(&base);
+    let managed_port = health_port
+        .and_then(|_| engram_output(engram, &["ps"]))
+        .and_then(|ps| engram::managed_daemon_port(&ps));
+    let local = managed_port.and_then(|_| engram_output(engram, &["instance-id"]));
+    let local = local.as_deref();
+    match engram::server_update(Some(&served), installed, managed_port, health_port, local) {
+        ServerUpdate::Nothing => None,
+        ServerUpdate::Report => warning(&words.engram_server_unmanaged),
+        ServerUpdate::Restart { port } => {
+            let mut command = pi_rpc::command(engram);
+            command.args(["restart", "-p", &port.to_string()]);
+            log(words.engram_restarting.replace("{version}", installed));
+            if let Err(error) = run_logged(command, "engram restart", log, words) {
+                log(error);
+                return warning(&words.engram_restart_failed);
+            }
+            if engram_health_version(&base).is_some_and(|now| now.serves(installed, local)) {
+                log(words.engram_server_serves.replace("{version}", installed));
+                None
+            } else {
+                warning(&words.engram_restart_unverified)
+            }
+        }
+    }
 }
 
 // ── Provider and Claude Code ───────────────────────────────────────────────
@@ -595,6 +754,8 @@ pub fn check_provider(agent: &Path, claude_login: Option<bool>, words: &Words) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write as _;
 
     #[test]
     fn engram_version_cache_keeps_versions_and_misses_briefly() {
@@ -716,6 +877,469 @@ mod tests {
         );
         // A development build has no version to compare.
         assert_eq!(version("engram dev"), None);
+    }
+
+    const UPDATE_CHILD: &str = "GS_SETUP_ENGRAM_TEST";
+    static PROBES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    const OLD: &str = "engram 3.6.2\npath\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram";
+    const NEW: &str = "engram 3.7.2\npath\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram";
+    pub(super) const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+    const NOTICE: &str = "Engram 3.7.2 is installed. The server still runs an older version. We couldn't verify that it's safe to restart it automatically. Restart it manually.";
+
+    pub(super) fn isolated_update() -> bool {
+        std::env::var_os(UPDATE_CHILD).is_some()
+    }
+
+    pub(super) fn engram_output(path: &Path, args: &[&str]) -> Option<String> {
+        assert!(isolated_update());
+        PROBES.lock().unwrap().push(path.to_owned());
+        match args {
+            ["version"] => fs::read_to_string(path).ok(),
+            ["ps"] => fs::read_to_string(path.with_extension("ps")).ok(),
+            ["instance-id"] => fs::read_to_string(path.with_extension("id")).ok(),
+            _ => panic!("unexpected Engram command: {args:?}"),
+        }
+    }
+
+    pub(super) fn download_engram(
+        _os: &str,
+        _arch: &str,
+        _log: &Log,
+        words: &Words,
+    ) -> Result<(fetch::Staging, PathBuf, String), String> {
+        assert!(isolated_update());
+        let dir = super::super::toolchain_dir().unwrap();
+        let staging = fetch::engram_download_staging(&dir, words)?;
+        let found = staging.0.join("engram.exe");
+        fs::write(&found, NEW).unwrap();
+        Ok((staging, found, "3.7.2".into()))
+    }
+
+    // PATH, ENGRAM_BIN, the app data directory and pi-rpc's caches are process-wide.
+    fn run_update_apart(test: &str, url: &str) {
+        run_update_with(test, url, true, None);
+    }
+
+    fn run_update_with(test: &str, url: &str, explicit: bool, first: Option<&str>) {
+        let dir = fetch::Staging(fetch::binary_staging(&std::env::temp_dir()).unwrap());
+        let root = &dir.0;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture"])
+            .current_dir(root)
+            .env_clear()
+            .env(UPDATE_CHILD, "1")
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("SHELL", root.join("no-shell"))
+            .env("GENTLE_SHELL_GPUI_DATA_DIR", root)
+            .env("PATH", root.join("other"))
+            .env("PATHEXT", ".EXE")
+            .env("ENGRAM_URL", url);
+        if explicit {
+            command.env("ENGRAM_BIN", root.join("engram.exe"));
+        }
+        if let Some(first) = first {
+            // Do not merge the real Windows registry PATH into this fixture.
+            command
+                .env("SystemRoot", root)
+                .env("GENTLE_SHELL_BIN", root.join("bin/gentle-shell.cmd"))
+                .env(
+                    "PATH",
+                    std::env::join_paths([root.join(first), root.join("other")]).unwrap(),
+                );
+        }
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn fixture(path: &Path, contents: &str) {
+        let mut file = fs::File::create_new(path).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+
+    fn engram_paths() -> (PathBuf, PathBuf) {
+        let bin = super::super::toolchain_dir().unwrap().join("bin");
+        let user = PathBuf::from(std::env::var_os("HOME").unwrap()).join("other");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(&user).unwrap();
+        let name = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        let managed = bin.join(name);
+        let external = user.join(name);
+        fixture(&managed, OLD);
+        pi_rpc::set_extra_path(vec![bin]);
+        (managed, external)
+    }
+
+    fn assert_user_engram_wins(managed: &Path, external: &Path, first: &Path) {
+        fixture(external, OLD);
+        // The inherited PATH really resolves the old GPUI copy first.
+        assert_eq!(
+            pi_rpc::find_program_outside_app("engram").as_deref(),
+            Some(first)
+        );
+        let spec = pi_rpc::resolve_backend(&std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            spec.env
+                .contains(&("ENGRAM_BIN".into(), external.as_os_str().to_owned()))
+        );
+        assert_eq!(engram().as_deref(), Some(external));
+        let updated = super::super::upgrade_engram(&|_| {}, &Words::english()).unwrap();
+        assert_eq!(updated.version, "3.7.2");
+        assert_eq!(fs::read_to_string(external).unwrap(), NEW);
+        assert_eq!(fs::read_to_string(managed).unwrap(), OLD);
+    }
+
+    #[test]
+    fn launch_and_upgrade_prefer_user_engram_over_toolchain() {
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::launch_and_upgrade_prefer_user_engram_over_toolchain",
+                "http://127.0.0.1:7437",
+                false,
+                Some("toolchain/bin"),
+            );
+        }
+        let (managed, external) = engram_paths();
+        assert_eq!(engram().as_ref(), Some(&managed));
+        assert_user_engram_wins(&managed, &external, &managed);
+    }
+
+    #[test]
+    fn launch_and_upgrade_skip_an_alias_of_the_toolchain_engram() {
+        let alias = if cfg!(windows) {
+            "toolchain/BIN"
+        } else {
+            "link"
+        };
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::launch_and_upgrade_skip_an_alias_of_the_toolchain_engram",
+                "http://127.0.0.1:7437",
+                false,
+                Some(alias),
+            );
+        }
+        let (managed, external) = engram_paths();
+        let alias = PathBuf::from(std::env::var_os("HOME").unwrap()).join(alias);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(managed.parent().unwrap(), &alias).unwrap();
+        let first = alias.join(managed.file_name().unwrap());
+        assert_eq!(fs::read_to_string(&first).unwrap(), OLD);
+        assert_user_engram_wins(&managed, &external, &first);
+    }
+
+    #[test]
+    fn launch_respects_explicit_engram_bin() {
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::launch_respects_explicit_engram_bin",
+                "http://127.0.0.1:7437",
+                true,
+                Some("toolchain/bin"),
+            );
+        }
+        let (_, external) = engram_paths();
+        fixture(&external, OLD);
+        let explicit = engram_bin().unwrap();
+        fixture(&explicit, OLD);
+        assert_eq!(
+            pi_rpc::LaunchOptions::current().user_engram(),
+            Some(external)
+        );
+        let spec = pi_rpc::resolve_backend(&std::env::current_dir().unwrap()).unwrap();
+        assert!(spec.bundled.is_none());
+        assert!(!spec.env.iter().any(|(key, _)| key == "ENGRAM_BIN"));
+        assert_eq!(engram(), Some(explicit));
+    }
+
+    #[test]
+    fn bundled_launch_keeps_its_own_engram_policy() {
+        if !isolated_update() {
+            return run_update_with(
+                "features::setup::extras::tests::bundled_launch_keeps_its_own_engram_policy",
+                "http://127.0.0.1:7437",
+                false,
+                Some("toolchain/bin"),
+            );
+        }
+        let (_, external) = engram_paths();
+        fixture(&external, OLD);
+        assert_eq!(
+            pi_rpc::LaunchOptions::current().user_engram(),
+            Some(external)
+        );
+        let root = std::env::current_dir().unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("runtime/node-24")).unwrap();
+        fs::create_dir_all(root.join("current/node_modules/gentle-pi")).unwrap();
+        fixture(&root.join("runtime/node-24/node.exe"), "node");
+        fixture(
+            &root.join("bin/gentle-shell.cmd"),
+            "rem gentle-shell bundled launcher (generated; do not edit)\nruntime/node-24/node.exe",
+        );
+        let spec = pi_rpc::resolve_backend(&root).unwrap();
+        assert!(spec.bundled.is_some());
+        assert!(!spec.env.iter().any(|(key, _)| key == "ENGRAM_BIN"));
+    }
+
+    #[test]
+    fn setup_never_probes_another_engram_when_the_active_one_is_ineligible() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::setup_never_probes_another_engram_when_the_active_one_is_ineligible",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let words = Words::english();
+        let active = engram_bin().unwrap();
+        let other_dir = active.parent().unwrap().join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let other = other_dir.join(if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        });
+        fixture(&active, "wrapper");
+        fixture(&other, OLD);
+        // The Windows login PATH can precede the inherited one.
+        pi_rpc::set_extra_path(vec![other_dir]);
+        assert_eq!(pi_rpc::find_program("engram").as_ref(), Some(&other));
+        let result = super::super::upgrade_engram(&|line| panic!("{line}"), &words);
+        assert_eq!(
+            result,
+            Err(format!(
+                "{} Engram: {}",
+                words.install_cant_replace,
+                active.display()
+            ))
+        );
+        assert_eq!(fs::read_to_string(&active).unwrap(), "wrapper");
+        assert_eq!(fs::read_to_string(&other).unwrap(), OLD);
+        assert!(PROBES.lock().unwrap().is_empty());
+        assert!(!super::super::toolchain_dir().unwrap().exists());
+        // Control: the other copy really is eligible and the probe is observable.
+        let (_, target) = upgrade_target(Some(other), &words).unwrap();
+        assert_eq!(*PROBES.lock().unwrap(), [target.path]);
+    }
+
+    #[test]
+    fn setup_requests_a_manual_restart_for_a_remote_endpoint_or_failed_ps() {
+        const REMOTE: &str = "http://other-host:7437";
+        if !isolated_update() {
+            for url in [REMOTE, "http://127.0.0.1:7437"] {
+                run_update_apart(
+                    "features::setup::extras::tests::setup_requests_a_manual_restart_for_a_remote_endpoint_or_failed_ps",
+                    url,
+                );
+            }
+            return;
+        }
+        let active = engram_bin().unwrap();
+        // A matching local daemon cannot speak for a remote endpoint. For
+        // loopback leave the ps response absent to simulate a failed command.
+        let url = std::env::var("ENGRAM_URL").unwrap();
+        assert_eq!(engram_base_url(), url);
+        if url == REMOTE {
+            fixture(
+                &active.with_extension("ps"),
+                "running (pid 42) on port 7437",
+            );
+        }
+        let log = |line| panic!("unexpected command output: {line}");
+        let warning = restart_engram_server(&active, "3.7.2", &log, &Words::english());
+        assert_eq!(warning.as_deref(), Some(NOTICE));
+        let probes = PROBES.lock().unwrap();
+        if url == REMOTE {
+            assert!(probes.is_empty());
+        } else {
+            assert_eq!(*probes, [active]);
+        }
+    }
+
+    #[test]
+    fn setup_installs_engram_but_leaves_another_instance_on_the_same_port_alone() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::setup_installs_engram_but_leaves_another_instance_on_the_same_port_alone",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let active = engram_bin().unwrap();
+        fixture(&active, OLD);
+        fixture(
+            &active.with_extension("ps"),
+            "running (pid 42) on port 7437",
+        );
+        fixture(
+            &active.with_extension("id"),
+            "abcdef0123456789abcdef0123456789",
+        );
+        let words = Words::english();
+        let lines = Mutex::new(Vec::new());
+        let log = |line| lines.lock().unwrap().push(line);
+        let result = super::super::install(super::super::CheckId::Engram, &log, &words);
+        assert_eq!(result, Ok(Some(NOTICE.to_string())));
+        assert_eq!(fs::read_to_string(&active).unwrap(), NEW);
+        let target = dunce::canonicalize(active).unwrap();
+        let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
+        assert_eq!(lines.into_inner().unwrap(), [installed]);
+    }
+
+    #[test]
+    fn backend_engram_upgrade_advises_a_conditional_restart_in_the_selected_language() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let words = Words::of(|key| catalog.text("es", key).to_string());
+        let update = backend_engram_upgrade(Ok("3.8.4".into()), &words).unwrap();
+        assert_eq!(update.version, "3.8.4");
+        assert_eq!(
+            update.restart_warning.as_deref(),
+            Some(
+                "Engram 3.8.4 está instalado. No se pudo comprobar la versión del servidor. Si hay un servidor en ejecución con una versión anterior, reinícialo manualmente."
+            )
+        );
+    }
+
+    #[test]
+    fn backend_engram_upgrade_preserves_the_installer_error() {
+        assert_eq!(
+            backend_engram_upgrade(Err("copy failed".into()), &Words::english()),
+            Err("copy failed".into())
+        );
+    }
+
+    #[test]
+    fn local_upgrade_advises_only_when_the_server_version_is_unknown() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::local_upgrade_advises_only_when_the_server_version_is_unknown",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let active = engram_bin().unwrap();
+        fixture(&active, OLD);
+        let words = Words::english();
+        let advice = Some(
+            "Engram 3.7.2 is installed. We couldn't check the server version. If a server is running an older version, restart it manually.",
+        );
+        for (body, expected) in [
+            ("", advice),
+            (r#"{"service":"engram"}"#, advice),
+            (r#"{"service":"engram","version":"dev"}"#, advice),
+            (r#"{"service":"engram","version":"v3.7.2"}"#, None),
+            (r#"{"service":"engram","version":"3.8.0"}"#, None),
+        ] {
+            fs::write(active.with_extension("health"), body).unwrap();
+            let lines = Mutex::new(Vec::new());
+            let log = |line| lines.lock().unwrap().push(line);
+            let update = super::super::upgrade_engram(&log, &words).unwrap();
+            assert_eq!(update.version, "3.7.2");
+            assert_eq!(update.restart_warning.as_deref(), expected, "{body}");
+            assert_eq!(fs::read_to_string(&active).unwrap(), NEW);
+            let target = dunce::canonicalize(&active).unwrap();
+            let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
+            assert_eq!(lines.into_inner().unwrap(), [installed]);
+        }
+    }
+
+    #[test]
+    fn setup_engram_restart_failure_is_not_a_server_success() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::setup_engram_restart_failure_is_not_a_server_success",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let active = engram_bin().unwrap();
+        let words = Words::english();
+        fixture(
+            &active.with_extension("ps"),
+            "running (pid 42) on port 7437",
+        );
+        let lines = Mutex::new(Vec::new());
+        let log = |line| lines.lock().unwrap().push(line);
+        // Port alone is not enough. With a matching ID, the absent fixture
+        // executable makes the restart command fail without starting Engram.
+        let restart = || restart_engram_server(&active, "3.7.2", &log, &words);
+        assert_eq!(restart().as_deref(), Some(NOTICE));
+        assert!(lines.lock().unwrap().is_empty());
+        fixture(&active.with_extension("id"), INSTANCE);
+        assert_eq!(
+            restart().as_deref(),
+            Some("Engram 3.7.2 is installed. The server restart failed. Restart it manually.")
+        );
+        let output = lines.into_inner().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(
+            output[0],
+            words.engram_restarting.replace("{version}", "3.7.2")
+        );
+        assert!(output[1].contains("engram restart"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_retries_a_blocked_engram_update_in_place() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::setup_retries_a_blocked_engram_update_in_place",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let words = Words::english();
+        let active = engram_bin().unwrap();
+        let toolchain = super::super::toolchain_dir().unwrap();
+        fixture(&active, OLD);
+        let lines = Mutex::new(Vec::new());
+        let log = |line| lines.lock().unwrap().push(line);
+        let target = dunce::canonicalize(&active).unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&active)
+            .unwrap();
+        let error = super::super::upgrade_engram(&log, &words).unwrap_err();
+        assert!(error.ends_with(&words.engram_close), "{error}");
+        assert_eq!(fs::read_to_string(&active).unwrap(), OLD);
+        assert_eq!(fs::read_dir(&toolchain).unwrap().count(), 0);
+        assert!(lines.lock().unwrap().is_empty());
+        drop(lock);
+
+        let upgrade = super::super::upgrade_engram(&log, &words).unwrap();
+        assert_eq!(upgrade.version, "3.7.2");
+        assert_eq!(upgrade.restart_warning.as_deref(), Some(NOTICE));
+        assert_eq!(fs::read_to_string(&active).unwrap(), NEW);
+        assert_eq!(fs::read_dir(&toolchain).unwrap().count(), 0);
+        // No ps response: do not claim the listener is unmanaged.
+        let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
+        assert_eq!(lines.into_inner().unwrap(), [installed]);
+    }
+
+    #[test]
+    fn a_wrapper_is_not_a_missing_engram() {
+        let words = Words::english();
+        let dir = fetch::Staging::new(&std::env::temp_dir(), "engram-wrapper", &words).unwrap();
+        let wrapper = dir.0.join("engram.exe");
+        std::fs::write(&wrapper, b"wrapper").unwrap();
+        let missing = upgrade_target(None, &words).unwrap_err();
+        assert_eq!(missing, words.engram_not_installed);
+        assert_ne!(upgrade_target(Some(wrapper), &words).unwrap_err(), missing);
     }
 
     #[test]
