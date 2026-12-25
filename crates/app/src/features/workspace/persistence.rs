@@ -359,6 +359,7 @@ impl Workspace {
                 .collect(),
             machine_workspaces: self.machine_spaces.list.clone(),
             machine_pins: self.machine_spaces.pins.clone(),
+            folded_machines: self.machine_spaces.folded.iter().cloned().collect(),
         }
     }
 
@@ -382,6 +383,7 @@ impl Workspace {
             changed |= pane.sync_chrome(cx);
             renamed |= pane.title != before;
         }
+        self.sync_marks(cx);
         if renamed {
             self.schedule_save(cx);
         }

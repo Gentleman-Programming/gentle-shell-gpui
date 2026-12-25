@@ -891,8 +891,9 @@ fn folder_title(cwd: &std::path::Path) -> String {
         .unwrap_or_else(|| cwd.display().to_string())
 }
 
-/// A user message's first line of text, as a title: at most
-/// [`TITLE_CHARS`] characters, `…` when cut. `None` without text.
+/// A user message's first line of text, or the names of its files when it has
+/// none, as a title: at most [`TITLE_CHARS`] characters, `…` when cut. `None`
+/// without either.
 fn prompt_title(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.as_str(),
@@ -902,6 +903,7 @@ fn prompt_title(content: &Value) -> Option<String> {
             .and_then(|block| block["text"].as_str())?,
         _ => return None,
     };
+    let text = gentle_core::attachments::summary(text);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
     if line.chars().count() > TITLE_CHARS {
@@ -1448,7 +1450,16 @@ impl Server {
                 }
             }
         }
-        self.state.lock().unwrap().persist(&self.saved_path());
+        let known: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state.persist(&self.saved_path());
+            let listed = state.sessions.iter().map(|session| session.id.clone());
+            let parked = state.parked_bots.iter().map(|(saved, _)| saved.id.clone());
+            listed.chain(parked).collect()
+        };
+        // Those of sessions closed while a file couldn't be deleted, or
+        // that weren't brought back.
+        crate::uploads::sweep(&self.paths.dir, |id| known.iter().any(|known| known == id));
     }
 
     /// List the saved session `entry` without starting its agent: it was
@@ -1525,6 +1536,14 @@ impl Server {
         if renamed {
             state.announce();
         }
+    }
+
+    /// Whether `file` is the conversation file known of session `id`.
+    fn knows_file(&self, id: &str, file: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state
+            .session(id)
+            .is_some_and(|session| session.session_file.as_deref() == Some(file))
     }
 
     /// Ask about the agent's conversation and busy flags without changing
@@ -2624,6 +2643,64 @@ impl Server {
             DeviceMessage::Detach { session } => {
                 self.detach(number, &session).map_err(Refusal::from)
             }
+            // What was said before the messages a snapshot carried: read
+            // from the session's file, without its agent.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "get_earlier_history" => {
+                let file = {
+                    let mut state = self.state.lock().unwrap();
+                    state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
+                    let found = state.session(&session).ok_or(NO_SESSION)?;
+                    found.session_file.clone()
+                };
+                let page = file
+                    .ok_or("the session has no conversation file".to_string())
+                    .and_then(|file| {
+                        let before = command["before"].as_str().unwrap_or_default();
+                        crate::earlier::page(&file, before)
+                    });
+                let record = match page {
+                    Ok(data) => {
+                        json!({"type":"response","command":command["type"],"success":true,"data":data})
+                    }
+                    Err(error) => {
+                        json!({"type":"response","command":command["type"],"success":false,"error":error})
+                    }
+                };
+                Ok(Some(wire::response(&session, &id, record)))
+            }
+            // A file for the agent to read by path: kept here without
+            // asking or waking it, on a thread of its own.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "save_file" => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
+                    state.session(&session).ok_or(NO_SESSION)?;
+                }
+                let server = self.clone();
+                self.answer_apart(number, "save-file", move |_| {
+                    let saved = crate::uploads::save(&server.paths.dir, &session, &command);
+                    // Closed while it was written.
+                    server.drop_uploads(&session);
+                    let record = match saved {
+                        Ok(path) => json!({"type":"response","command":command["type"],
+                            "success":true,"data":{"path":path}}),
+                        Err(error) => {
+                            json!({"type":"response","command":command["type"],"success":false,"error":error})
+                        }
+                    };
+                    wire::response(&session, &id, record)
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not save the file: {error}")))
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -3516,6 +3593,18 @@ impl Server {
         Ok(())
     }
 
+    /// Delete the files sent to session `id`, unless the server still has it:
+    /// one that is stopping took it off the list to bring it back.
+    fn drop_uploads(&self, id: &str) {
+        let kept = {
+            let mut state = self.state.lock().unwrap();
+            state.stopping || state.session(id).is_some()
+        };
+        if !kept {
+            crate::uploads::forget(&self.paths.dir, id);
+        }
+    }
+
     /// Unlist session `id`, which has no agent left to stop, and let go of
     /// every client that follows it, as the exit of a running one does.
     fn unlist(&self, id: &str) {
@@ -3558,6 +3647,7 @@ impl Server {
                 &stderr,
             ));
         }
+        self.drop_uploads(id);
     }
 
     /// Start an agent in `cwd` (`~` is this account's home), by `launch`
@@ -4243,6 +4333,8 @@ impl Server {
             }
         }
         state.announce();
+        drop(state);
+        self.drop_uploads(id);
     }
 
     /// Client `number` stops following `session`, which runs on.
@@ -4628,14 +4720,16 @@ impl Forwarder {
                         record["data"].clone(),
                         questions,
                     );
-                    if let Some(history) = &self.paging
-                        && history.refresh(self.tag, &mut snapshot).is_err()
-                    {
-                        // Keep the bounded fallback usable, but distinguish a storage
-                        // failure from a complete, unpaged conversation.
-                        snapshot["historyError"] = json!("paging_unavailable");
+                    if let Some(history) = &self.paging {
+                        if history.refresh(self.tag, &mut snapshot).is_err() {
+                            // Keep the bounded fallback usable, but distinguish a storage
+                            // failure from a complete, unpaged conversation.
+                            snapshot["historyError"] = json!("paging_unavailable");
+                        }
+                        self.send(snapshot, true)?;
+                    } else {
+                        self.deliver(&self.with_earlier(snapshot))?;
                     }
-                    self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
                     }
@@ -4645,6 +4739,38 @@ impl Forwarder {
                 _ => held.push(record),
             }
         }
+    }
+
+    /// `snapshot` as it is sent, with where to read what came before its
+    /// messages (`historyBefore`): what a compaction summarized, or what the
+    /// line limit left out.
+    fn with_earlier(&self, mut snapshot: Value) -> Value {
+        let compacted = snapshot["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "compactionSummary"));
+        // Its room is kept, so adding it never leaves out one more message.
+        snapshot["historyBefore"] = json!(" ".repeat(crate::earlier::CURSOR_LIMIT));
+        let mut snapshot = wire::bounded_session_message(snapshot, true);
+        let Some(fields) = snapshot.as_object_mut() else {
+            return snapshot;
+        };
+        fields.remove("historyBefore");
+        let file = snapshot["state"]["sessionFile"].as_str();
+        if (compacted || snapshot["omittedMessages"].is_number())
+            && let (Some(file), Some(messages)) = (file, snapshot["messages"].as_array())
+            && let Some(before) = crate::earlier::cursor(file, messages)
+        {
+            // The pages are read from the file the server knows. It may not
+            // have heard of this one yet (a `/resume` just now): the agent
+            // says which it has, never this snapshot, already old.
+            if let Some(server) = self.server.upgrade()
+                && !server.knows_file(&self.session, file)
+            {
+                server.remember_file(&self.session);
+            }
+            snapshot["historyBefore"] = json!(before);
+        }
+        snapshot
     }
 
     /// The next record, or why there is none: a tap closed while its agent
@@ -4747,11 +4873,15 @@ impl Forwarder {
         self.send(message, history)
     }
 
+    /// [`Self::deliver`] `message`, kept under the line limit.
+    fn send(&self, message: Value, history: bool) -> Result<(), End> {
+        self.deliver(&wire::bounded_session_message(message, history))
+    }
+
     /// Send `message` once the client has caught up to [`WINDOW`], unless
     /// its backlog overflows, its connection closes, or its agent hibernated
     /// first.
-    fn send(&self, message: Value, history: bool) -> Result<(), End> {
-        let message = wire::bounded_session_message(message, history);
+    fn deliver(&self, message: &Value) -> Result<(), End> {
         while self.connection.unsent() > WINDOW {
             if self.gate.parked() {
                 return Err(End::Parked);
@@ -4763,7 +4893,7 @@ impl Forwarder {
             }
             std::thread::sleep(WAIT_STEP);
         }
-        self.gate.send(&self.connection, &message)
+        self.gate.send(&self.connection, message)
     }
 }
 
@@ -4812,6 +4942,14 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_of_files_alone_titles_its_session_by_their_names() {
+        let title = |text: &str| prompt_title(&json!([{"type":"text","text":text}]));
+        let files = "Attached files:\n- /up/1/a.pdf\n- C:\\up\\2\\b.txt";
+        assert_eq!(title(files).as_deref(), Some("a.pdf, b.txt"));
+        assert_eq!(title(&format!("Read\n\n{files}")).as_deref(), Some("Read"));
+    }
 
     #[test]
     fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {
@@ -5349,7 +5487,16 @@ mod tests {
             .unwrap();
         assert!(contender.try_lock().is_err());
         drop(worker);
-        contender.try_lock().unwrap();
+        // A process another test is starting holds a copy of the lock until it
+        // execs, so it may be released a moment later.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = contender.try_lock() {
+            assert!(
+                matches!(error, std::fs::TryLockError::WouldBlock) && Instant::now() < deadline,
+                "ownership not released with the last server reference: {error}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(contender);
         std::fs::remove_dir_all(dir).unwrap();
     }
