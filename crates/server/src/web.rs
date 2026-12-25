@@ -1213,19 +1213,19 @@ static STARTED: Mutex<Started> = Mutex::new(None);
 
 /// Drop every Web Push subscription, the one serving with and the file
 /// keeping them: when the saved owner changes, the phones enrolled for the
-/// old one are not the new owner's, and hear no more of its sessions.
-pub fn clear_subscriptions(state: &Path) {
+/// old one are not the new owner's, and hear no more of its sessions. The
+/// error says when the clearing could not be persisted: whoever accepts
+/// the change must refuse it then, so a restart can never load the old
+/// owner's subscriptions again.
+pub fn clear_subscriptions(state: &Path) -> Result<()> {
     let sender = {
         let started = STARTED.lock().unwrap();
         started.as_ref().map(|(_, sender)| sender.clone())
     };
-    let cleared = match sender {
+    match sender {
         Some(sender) => sender.store.clear(),
         // No sender runs: empty the file, so the first one loads none.
         None => crate::push::Store::load(state).clear(),
-    };
-    if let Err(error) = cleared {
-        eprintln!("phone access: could not clear the push subscriptions: {error:#}");
     }
 }
 

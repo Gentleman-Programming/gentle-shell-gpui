@@ -341,6 +341,27 @@ fn phone_target(cx: &App) -> Option<String> {
     Some(remote::web_serve_target(web))
 }
 
+/// The serving status' key: behind the owner's own proxy while the server
+/// serves with an identity header, else the tailscale serve wording.
+fn web_serving_key(web: &WebStatus) -> &'static str {
+    if web.proxy.identity_header.is_some() {
+        "settings.remote.web.serving_proxy"
+    } else {
+        "settings.remote.web.serving"
+    }
+}
+
+/// The switch's hint key: the owner's own proxy while the server serves
+/// with an identity header, else the tailscale serve wording — and that
+/// one while the server has said nothing yet.
+fn web_switch_hint_key(web: Option<&WebStatus>) -> &'static str {
+    if web.is_some_and(|web| web.proxy.identity_header.is_some()) {
+        "settings.remote.web.switch_hint_proxy"
+    } else {
+        "settings.remote.web.switch_hint"
+    }
+}
+
 /// The status under the Phone access switch: why the last change didn't
 /// take — `web`'s error, on or off, so a save the server couldn't write is
 /// told even while Phone access is off; while the switch is on and the
@@ -360,7 +381,7 @@ fn web_status(web: &WebStatus, cx: &App) -> Option<Div> {
             status_line(
                 IconName::CircleCheck,
                 ui::success(),
-                language::text(cx, "settings.remote.web.serving"),
+                language::text(cx, web_serving_key(web)),
             )
         }),
     }
@@ -1128,7 +1149,7 @@ impl SettingsView {
                     .pt_2()
                     .text_xs()
                     .text_color(ui::faint())
-                    .child(language::text(cx, "settings.remote.web.switch_hint")),
+                    .child(language::text(cx, web_switch_hint_key(web.as_ref()))),
             );
         let rows = rows.when(web.is_some(), |rows| {
             rows.child(self.remote_web_proxy_block(cx))

@@ -276,11 +276,19 @@ impl Store {
     /// Drop every subscription: the list goes empty in memory and in the
     /// file, which is replaced with an empty one, atomically and owner
     /// only. When the saved owner changes, the phones enrolled for the old
-    /// one hear no more.
+    /// one hear no more. A save that cannot land changes nothing: the list
+    /// stays as it was and the error says so — the revocation counts only
+    /// once it is durable, so a restart can never reload what it could not
+    /// drop.
     pub fn clear(&self) -> Result<()> {
         let mut list = self.list.lock().unwrap();
+        let before = list.clone();
         list.clear();
-        self.save(&list)
+        if let Err(error) = self.save(&list) {
+            *list = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn save(&self, list: &[Subscription]) -> Result<()> {
@@ -620,6 +628,41 @@ mod tests {
         // And it takes new subscriptions again.
         store.add(phone(3)).unwrap();
         assert_eq!(Store::load(&dir).list().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clearing_that_cannot_be_persisted_leaves_the_store_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("gss-push-clear-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::load(&dir);
+        store
+            .add(Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // atomic replace of the file cannot land.
+        let file = dir.join("web-push.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(
+            store.clear().is_err(),
+            "a clearing that cannot be saved is not a clearing"
+        );
+        assert_eq!(
+            store.list().len(),
+            1,
+            "nothing changes until the clearing is durable"
+        );
+        // Once the file can be written again, the clearing lands.
+        std::fs::remove_dir(&file).unwrap();
+        store.clear().unwrap();
+        assert!(store.list().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
         let _ = std::fs::remove_dir_all(dir);
     }
 

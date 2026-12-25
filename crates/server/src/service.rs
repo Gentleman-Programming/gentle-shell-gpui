@@ -217,15 +217,22 @@ fn save_web_options(
         Some(proxy) => proxy.clone(),
         None => saved.map_err(|why| anyhow!(why))?,
     };
+    // The saved owner changed with the settings given: the phones enrolled
+    // for the old one are not the new owner's. Their subscriptions are
+    // cleared for good before anything is accepted — before the server is
+    // stopped and before `web.json` is touched — so a restart can never
+    // load them again; a clearing that can't be persisted refuses the
+    // change.
+    if owner_changed {
+        web::clear_subscriptions(&paths.dir)
+            .with_context(|| "could not clear the push subscriptions of the previous owner")?;
+    }
     web::write_settings(&file, switch, &proxy).with_context(|| {
         format!(
             "could not save the phone access settings in {}",
             file.display()
         )
     })?;
-    if owner_changed {
-        web::clear_subscriptions(&paths.dir);
-    }
     stop()?;
     // The stopped server could write `web.json` until it was gone (a change
     // from Desktop): what was given wins over it, the rest stays. What it
@@ -1241,6 +1248,91 @@ mod tests {
         enroll();
         save_web_options(&paths, &given, || Ok(())).unwrap();
         assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `install` refuses an owner change whose clearing of the old
+    /// subscriptions can't be persisted: the server is not stopped and no
+    /// setting is saved; once the clearing can be persisted, the retry
+    /// lands and a store loaded from the folder afterwards — a restart —
+    /// has none of the old owner's.
+    #[test]
+    fn install_refuses_an_owner_change_whose_clearing_cannot_be_persisted() {
+        use pi_rpc::remote::proxy::WebProxy;
+        let dir = std::env::temp_dir().join(format!("gss-svc-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let old = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("old@example.com".into()),
+            ..WebProxy::default()
+        };
+        let new = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("new@example.com".into()),
+            ..WebProxy::default()
+        };
+        let file = dir.join("web.json");
+        let switch = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        web::write_settings(&file, switch, &old).unwrap();
+        let push = dir.join("web-push.json");
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&push).unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // clearing cannot be persisted.
+        std::fs::remove_file(&push).unwrap();
+        std::fs::create_dir(&push).unwrap();
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let mut stopped = false;
+        let refused = save_web_options(&paths, &given, || {
+            stopped = true;
+            Ok(())
+        });
+        let why = refused.unwrap_err().to_string();
+        assert!(
+            why.contains("could not clear the push subscriptions"),
+            "the refused change says why: {why}"
+        );
+        assert!(
+            !stopped,
+            "the refused change stops no server and saves no settings"
+        );
+        assert_eq!(web::read_settings(&file, web::DEFAULT_PORT).1, Ok(old));
+        // Once the file can be written again, the retry clears the old
+        // subscriptions and lands.
+        std::fs::remove_dir(&push).unwrap();
+        std::fs::write(&push, &kept).unwrap();
+        let mut stopped = false;
+        save_web_options(&paths, &given, || {
+            stopped = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopped);
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "a store loaded after the retry — a restart — has none of the old owner's"
+        );
+        assert_eq!(web::read_settings(&file, web::DEFAULT_PORT).1, Ok(new));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
