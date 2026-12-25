@@ -53,34 +53,36 @@ impl Listener {
     /// answers there.
     #[cfg(test)]
     pub fn bind(paths: &Paths) -> Result<Self> {
-        Self::bind_inner(paths, true, || {})
+        Self::bind_inner(paths, true, |_| {})
     }
 
     /// Like [`Self::bind`], when the caller already verified
     /// [`ensure_available`] while holding the state-directory lock.
     pub(crate) fn bind_checked(paths: &Paths) -> Result<Self> {
-        Self::bind_inner(paths, false, || {})
+        Self::bind_inner(paths, false, |_| {})
     }
 
     #[cfg(test)]
     pub(crate) fn bind_with_hook(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
-        Self::bind_inner(paths, true, before_publish)
+        Self::bind_inner(paths, true, |_| before_publish())
     }
 
     fn bind_inner(
         paths: &Paths,
         check_available: bool,
-        before_publish: impl FnOnce(),
+        before_publish: impl FnOnce(&std::fs::File),
     ) -> Result<Self> {
         if check_available {
             ensure_available(paths)?;
         }
         let bind_lock = open_lock_file(&paths.bind_lock())?;
         acquire_exclusive_lock(&bind_lock, &paths.bind_lock(), paths)?;
+        // Declared before the endpoint and the lifetime lock: freed after them.
+        let bind_lock = BindLock(bind_lock);
         if lock_held(paths) {
             bail!("a server already listens at {}", paths.endpoint.display());
         }
-        before_publish();
+        before_publish(&bind_lock.0);
         #[cfg(unix)]
         let (inner, token) = {
             let _ = std::fs::remove_file(&paths.endpoint);
@@ -139,6 +141,16 @@ impl Drop for Listener {
         let _ = std::fs::remove_file(&self.endpoint);
         // Closing the file isn't enough: a process being spawned has a copy.
         let _ = self.lock.unlock();
+    }
+}
+
+/// `server.bind.lock` while held: freed when the bind ends, however it ends.
+struct BindLock(std::fs::File);
+
+impl Drop for BindLock {
+    fn drop(&mut self) {
+        // Closing the file isn't enough: a process being spawned has a copy.
+        let _ = self.0.unlock();
     }
 }
 
@@ -454,6 +466,47 @@ mod tests {
         drop(listener);
         assert!(!lock_held(&paths));
         drop(copy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same for the bind lock, which ends with the bind and not the listener.
+    #[test]
+    fn a_finished_bind_frees_its_lock_whoever_has_a_copy_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("gss-bind-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let mut copy = None;
+        let listener = Listener::bind_inner(&paths, true, |bind_lock| {
+            copy = Some(bind_lock.try_clone().unwrap());
+        })
+        .unwrap();
+        assert!(lock_held(&paths));
+        assert!(!bind_in_progress(&paths));
+        drop(copy);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_bind_frees_its_lock_whoever_has_a_copy_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("gss-bind-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let mut held = None;
+        let bound = Listener::bind_inner(&paths, true, |bind_lock| {
+            // Another owner of the lifetime lock makes the bind fail.
+            let owner = open_lock_file(&paths.lock()).unwrap();
+            owner.try_lock().unwrap();
+            held = Some((bind_lock.try_clone().unwrap(), owner));
+        });
+        assert!(bound.is_err());
+        assert!(!paths.endpoint.exists());
+        assert!(!bind_in_progress(&paths));
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
