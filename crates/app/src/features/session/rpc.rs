@@ -1225,7 +1225,7 @@ impl SessionView {
             self.reset_conversation();
         }
         let asked = self.extension.dialogs.drain(..);
-        let asked = asked.map(|dialog| (dialog.id, dialog.asked_at));
+        let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
         self.extension.asked_before.extend(asked);
         self.extension.live = false;
         self.apply_state(&snapshot["state"]);

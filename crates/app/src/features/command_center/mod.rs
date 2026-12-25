@@ -14,10 +14,12 @@ mod view;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-use gentle_core::command_center::{ForYou, OWN_WORDS, SessionEntry};
+use gentle_core::command_center::{ForYou, OWN_WORDS, SessionEntry, SessionState};
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
@@ -29,6 +31,12 @@ use crate::shared::language;
 use map::Map;
 
 pub use view::needs_you_text;
+
+/// How long it says that something was sent.
+const SENT_SHOWS: Duration = Duration::from_secs(6);
+
+/// How often it counts again how long the questions wait.
+const COUNTS_EVERY: Duration = Duration::from_secs(60);
 
 /// What it asks of the window.
 pub enum CommandCenterEvent {
@@ -69,8 +77,19 @@ pub struct CommandCenter {
     on_the_way: Vec<OnTheWay>,
     /// What came of the last message, under the field.
     sent: Option<Note>,
-    /// What came of the last answer, in the panel.
+    /// What came of the last answer: under the field, or under the answers
+    /// when it wasn't taken.
     answered: Option<Note>,
+    /// Takes away what says that something was sent.
+    fading: Option<Task<()>>,
+    /// Draws again how long the questions wait.
+    counting: Option<Task<()>>,
+    /// What the chosen session said, as Markdown.
+    said: Option<Said>,
+    /// Whether all of it shows, not only its first lines.
+    all_said: bool,
+    /// The lists of news whose every session shows, not only the first ones.
+    all_news: Vec<SessionState>,
     panel_focus: FocusHandle,
     /// The field that had the keyboard when it last was here, or the panel.
     had_keyboard: Option<FocusHandle>,
@@ -125,6 +144,12 @@ struct Chosen {
     /// The question being read: another one takes its place only when the
     /// user asks for it.
     reading: Option<SessionQuestion>,
+}
+
+struct Said {
+    talk: Talk,
+    text: String,
+    drawn: Entity<TextViewState>,
 }
 
 struct Field {
@@ -225,6 +250,11 @@ impl CommandCenter {
             on_the_way: Vec::new(),
             sent: None,
             answered: None,
+            fading: None,
+            counting: None,
+            said: None,
+            all_said: false,
+            all_news: Vec::new(),
             panel_focus: cx.focus_handle(),
             had_keyboard: None,
             press: None,
@@ -497,6 +527,73 @@ impl CommandCenter {
         self.sessions.is_empty() && self.chosen.is_none()
     }
 
+    /// The session whose panel is being read, unless its tab went on to
+    /// another conversation.
+    pub fn reading(&self, cx: &App) -> Option<SessionKey> {
+        let talk = self.target()?;
+        (self.place(&talk, cx) == Place::Here).then_some(talk.key)
+    }
+
+    /// Whether `note` only says that something was sent, and it got there.
+    fn passes(&self, note: &Note) -> bool {
+        let to = note.to.as_ref().or(note.open.as_ref());
+        !note.refused && !self.on_the_way.iter().any(|way| Some(&way.key) == to)
+    }
+
+    /// What time changes on screen: what was sent isn't news for long, and the
+    /// questions go on waiting. Nothing is set once it is off screen.
+    fn follow_time(&mut self, cx: &mut Context<Self>) {
+        let mut notes = [&self.sent, &self.answered].into_iter().flatten();
+        if self.fading.is_none() && notes.any(|note| self.passes(note)) {
+            self.fading = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SENT_SHOWS).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.fading = None;
+                    this.sent = this.sent.take().filter(|note| !this.passes(note));
+                    this.answered = this.answered.take().filter(|note| !this.passes(note));
+                    cx.notify();
+                });
+            }));
+        }
+        let waits = self.sessions.iter().any(|entry| entry.since.is_some());
+        if self.counting.is_none() && waits {
+            self.counting = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COUNTS_EVERY).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.counting = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// `text`, said in `talk`, as Markdown to draw.
+    fn drawn_said(
+        &mut self,
+        talk: &Talk,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        match &mut self.said {
+            Some(said) if said.talk == *talk => {
+                if said.text != text {
+                    said.text = text.to_string();
+                    said.drawn.update(cx, |drawn, cx| drawn.set_text(text, cx));
+                }
+                said.drawn.clone()
+            }
+            _ => {
+                let drawn = cx.new(|cx| TextViewState::markdown(text, cx));
+                self.said = Some(Said {
+                    talk: talk.clone(),
+                    text: text.to_string(),
+                    drawn: drawn.clone(),
+                });
+                drawn
+            }
+        }
+    }
+
     fn target(&self) -> Option<Talk> {
         self.chosen.as_ref().map(|chosen| chosen.talk.clone())
     }
@@ -611,6 +708,7 @@ impl CommandCenter {
         });
         self.sent = None;
         self.answered = None;
+        self.all_said = false;
         if let Some(chosen) = &self.chosen {
             self.map.reveal(&chosen.talk.key);
             // The panel is over the map there.
@@ -781,6 +879,7 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) {
         let taken = agent.update(cx, |agent, cx| agent.send_message(text, window, cx));
+        self.fading = None;
         self.sent = Some(match taken {
             Ok(when) => {
                 let input = self.message_for(Some(talk.clone()), window, cx);
@@ -919,6 +1018,7 @@ impl CommandCenter {
         }
         let workspace = self.workspace.as_deref().unwrap_or_default();
         let said = language::text(cx, "command_center.sent_new").replace("{}", workspace);
+        self.fading = None;
         self.sent = Some(Note {
             open: Some(key),
             ..Note::said(said)
@@ -1076,6 +1176,7 @@ impl CommandCenter {
         let said = language::text(cx, "command_center.sent_answer")
             .replacen("{}", &self.title(talk), 1)
             .replacen("{}", words, 1);
+        self.fading = None;
         self.answered = Some(Note::said(said));
         cx.notify();
     }

@@ -155,6 +155,7 @@ impl Workspace {
                     running_subagents: 0,
                     subagents: 0,
                     asked_at,
+                    since: asked_at,
                 })
             }
             Found::Detached { machine, info } => {
@@ -180,6 +181,7 @@ impl Workspace {
                     running_subagents: 0,
                     subagents: 0,
                     asked_at,
+                    since: asked_at,
                 })
             }
         }
@@ -246,7 +248,8 @@ impl Workspace {
             failure,
             running_subagents: running,
             subagents: subagents.len(),
-            asked_at: question.map(|question| question.asked_at),
+            asked_at: question.as_ref().map(|question| question.asked_at),
+            since: question.and_then(|question| question.since),
         })
     }
 
@@ -651,7 +654,7 @@ mod tests {
             // Not the "Other folders" both are in.
             |row| row.contains(" older")
         } else {
-            |row| row.ends_with('A')
+            |row| format!("{row},").contains(" A,")
         };
         (served, keys, older)
     }
@@ -690,9 +693,17 @@ mod tests {
             let asked = |tab: &Entity<SessionView>, cx: &VisualTestContext| {
                 tab.read_with(cx, |tab, _| tab.question().unwrap().asked_at)
             };
-            assert_eq!(asked(&tab, &cx), 7);
+            let since = |tab: &Entity<SessionView>, cx: &VisualTestContext| {
+                tab.read_with(cx, |tab, _| tab.question().unwrap().since)
+            };
+            assert_eq!((asked(&tab, &cx), since(&tab, &cx)), (7, Some(7)));
             resolved(&tab, "q", &workspace, &mut cx);
             assert!(asked(&tab, &cx) > 9, "the first one's time");
+            assert_eq!(
+                since(&tab, &cx),
+                None,
+                "it waited before, who knows since when"
+            );
             let listed = rows(&workspace, &mut cx);
             assert!(older(&listed[1]), "{listed:?}");
 
@@ -700,6 +711,7 @@ mod tests {
             let tab = opened(&keys[1], &workspace, &mut cx);
             attached(&tab, &[], &["live"], &workspace, &mut cx);
             assert!(asked(&tab, &cx) > 9, "a live one's own time");
+            assert_eq!(since(&tab, &cx), Some(asked(&tab, &cx)));
         }
     }
 
@@ -765,7 +777,7 @@ mod tests {
             ]
         );
         let cards = heard_of("command-center-card", &mut cx);
-        assert!(cards.contains(&"1. far, needs you".into()), "{cards:?}");
+        assert!(cards[0].starts_with("1. far, needs you · "), "{cards:?}");
         assert!(cards.contains(&"loose, working".into()), "{cards:?}");
         assert!(!cards.iter().any(|card| card.contains("off")), "{cards:?}");
         assert_eq!(
@@ -825,11 +837,8 @@ mod tests {
         ] {
             assert!(heard.contains(&machine.to_string()), "{heard:?}");
         }
-        assert_eq!(
-            rows(&workspace, &mut cx),
-            ["1. first, box (me@box) · app"],
-            "in the list"
-        );
+        let listed = rows(&workspace, &mut cx);
+        assert!(listed[0].starts_with("1. first, box (me@box) · app, "));
         let click = |cx: &mut VisualTestContext, part: &'static str| {
             let at = cx.debug_bounds(part).expect(part).center();
             cx.simulate_click(at, gpui_kit::Modifiers::none());

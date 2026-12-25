@@ -129,12 +129,19 @@ impl Workspace {
         activity
     }
 
-    /// The pane on screen right now: the focused pane of the shown tab while
-    /// the window is active and no screen covers it. Seeing it clears its
-    /// "done, unseen" mark (issue #586).
-    pub(super) fn seen_pane(&self, window: &Window) -> Option<PaneId> {
+    /// The pane on screen right now: the focused pane of the shown tab, or the
+    /// one read in the Command center, while the window is active and no screen
+    /// covers it. Seeing it clears its "done, unseen" mark (issue #586).
+    pub(super) fn seen_pane(&self, window: &Window, cx: &App) -> Option<PaneId> {
         if !window.is_window_active() || self.overlay.is_some() {
             return None;
+        }
+        if self.home.is_some() {
+            let (view, _) = self.command_center.as_ref()?;
+            return match view.read(cx).reading(cx)? {
+                SessionKey::Pane(pane) => Some(pane),
+                _ => None,
+            };
         }
         self.focused_pane()
     }
@@ -1649,7 +1656,7 @@ pub(super) mod tests {
         feed(&session, [settled(false)], &mut cx);
         cx.update(|window, cx| {
             let _ = window.draw(cx);
-            assert_eq!(workspace.read(cx).seen_pane(window), None);
+            assert_eq!(workspace.read(cx).seen_pane(window, cx), None);
         });
         assert!(workspace.read_with(&cx, |ws, _| ws.panes[&agent].done_unseen));
         cx.update(|window, cx| {

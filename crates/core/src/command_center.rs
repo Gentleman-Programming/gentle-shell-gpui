@@ -135,6 +135,35 @@ pub struct SessionEntry<K> {
     /// When its question arrived: a later question has a higher value.
     /// `None` when unknown.
     pub asked_at: Option<u64>,
+    /// Since when it waits for an answer, in Unix milliseconds, only when
+    /// that is known.
+    pub since: Option<u64>,
+}
+
+/// How many sessions there are in each state that has any. One whose
+/// subagents work, works.
+pub fn totals<K>(sessions: &[SessionEntry<K>]) -> BTreeMap<SessionState, usize> {
+    let mut totals = BTreeMap::new();
+    for session in sessions {
+        let state = match session.state {
+            SessionState::SubagentsWork => SessionState::Working,
+            state => state,
+        };
+        *totals.entry(state).or_default() += 1;
+    }
+    totals
+}
+
+/// How long something waited at `now`, both in Unix milliseconds: a count
+/// and the text of its unit. None under a minute.
+pub fn waited(now: u64, since: u64) -> Option<(u64, &'static str)> {
+    let minutes = now.saturating_sub(since) / 60_000;
+    match minutes {
+        0 => None,
+        1..60 => Some((minutes, "command_center.waited.minutes")),
+        60..1440 => Some((minutes / 60, "command_center.waited.hours")),
+        _ => Some((minutes / 1440, "command_center.waited.days")),
+    }
 }
 
 /// Adds to the name of every machine that shares it with another, and of
@@ -359,7 +388,7 @@ fn groups<'a, K>(
             if group.open.len() > SMALL_GROUP {
                 (group.open, group.folded) = std::mem::take(&mut group.open)
                     .into_iter()
-                    .partition(|session| keep(session).unwrap_or_else(|| stays_open(session)));
+                    .partition(|session| keep(session).unwrap_or(!quiet(session.state)));
             }
         }
     }
@@ -437,9 +466,38 @@ pub fn one_line(text: &str, most: usize) -> String {
     line
 }
 
-fn stays_open<K>(session: &SessionEntry<K>) -> bool {
-    matches!(session.state, SessionState::NeedsYou | SessionState::Failed)
-        || session.running_subagents > 0
+/// Whether nothing goes on in a session in this state, and it has no news.
+fn quiet(state: SessionState) -> bool {
+    use SessionState::{Asleep, Idle, Unopened};
+    matches!(state, Idle | Unopened | Asleep)
+}
+
+/// `text` without its Markdown marks, to read it in a line. An underscore
+/// inside a word is part of it.
+pub fn without_marks(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static MARKS: LazyLock<[(Regex, &str); 6]> = LazyLock::new(|| {
+        let new = |pattern| Regex::new(pattern).expect("a valid pattern");
+        [
+            // What begins a line, and the bars of a table.
+            (new(r"(?m)^[ \t]*(?:(?:>|#{1,6}|[-*+])[ \t]+)+"), ""),
+            (new(r"(?m)^[ \t]*\||\|[ \t]*$"), ""),
+            (new(r"!?\[([^\]]*)\]\([^)]*\)"), "$1"),
+            (new(r"\*\*|~~|`"), ""),
+            (new(r"\*(\S(?:[^*\n]*\S)?)\*"), "$1"),
+            (new(r"(^|[\s(])_(\S[^_\n]*)_($|[\s).,;:!?])"), "$1$2$3"),
+        ]
+    });
+    // Fences, rules and the line under a table's head.
+    static BARE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*(?:```.*|~~~.*|[-*_|: \t]{3,})$").expect("a valid pattern")
+    });
+    let mut plain = BARE.replace_all(text, "").into_owned();
+    for (mark, with) in MARKS.iter() {
+        plain = mark.replace_all(&plain, *with).into_owned();
+    }
+    plain
 }
 
 /// The ids of a group's machine and workspace.
@@ -690,6 +748,7 @@ mod tests {
             running_subagents: 0,
             subagents: 0,
             asked_at: None,
+            since: None,
         }
     }
 
@@ -1059,11 +1118,53 @@ mod tests {
             session(7, DoneUnseen),
             session(8, Asleep),
         ];
-        assert_eq!(folds(&sessions, ""), [(vec![2, 4, 5], vec![1, 3, 6, 7, 8])]);
+        assert_eq!(folds(&sessions, ""), [(vec![2, 3, 4, 5, 7], vec![1, 6, 8])]);
         assert_eq!(
             groups(&sessions, "")[0].folded_counts(),
-            BTreeMap::from([(Working, 1), (DoneUnseen, 1), (Idle, 2), (Asleep, 1)])
+            BTreeMap::from([(Idle, 2), (Asleep, 1)])
         );
+        assert_eq!(
+            totals(&sessions),
+            BTreeMap::from([
+                (NeedsYou, 1),
+                (Failed, 1),
+                (Working, 2),
+                (DoneUnseen, 1),
+                (Idle, 2),
+                (Asleep, 1)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_wait_is_told_in_its_largest_unit() {
+        let minute = 60_000;
+        let after = |minutes| waited(minutes * minute + 7, 7).map(|(count, _)| count);
+        assert_eq!(waited(7 + minute - 1, 7), None);
+        assert_eq!(waited(0, 7), None, "a clock that is behind");
+        assert_eq!([1, 59, 60, 1439].map(after), [1, 59, 1, 23].map(Some));
+        assert_eq!(
+            waited(3 * 1440 * minute, 0),
+            Some((3, "command_center.waited.days"))
+        );
+    }
+
+    #[test]
+    fn a_text_loses_its_markdown_marks() {
+        for (text, plain) in [
+            ("# Done", "Done"),
+            ("> - **All** of `a_b.rs`", "All of a_b.rs"),
+            ("*one* and _two_, ~~three~~", "one and two, three"),
+            (
+                "2 * 3 * 4, a_b_c and 1. first",
+                "2 * 3 * 4, a_b_c and 1. first",
+            ),
+            ("[the guide](https://a.b/c_d) ![x](y)", "the guide x"),
+            ("```sh\ncargo test\n```\n\n---\nend", "cargo test end"),
+            ("| a | b |\n|---|---|\n| 1 | 2 |", "a | b 1 | 2"),
+        ] {
+            assert_eq!(one_line(&without_marks(text), 99), plain);
+        }
     }
 
     #[test]
@@ -1135,8 +1236,8 @@ mod tests {
         let before = ["here", "here/app", "1", "2", "3 folded"];
         assert_eq!(drawn(&mut folds, &sessions, &[]), before);
         // Answered, they fold, except the ones held.
-        sessions[0].state = SessionState::Working;
-        sessions[1].state = SessionState::Working;
+        sessions[0].state = SessionState::Idle;
+        sessions[1].state = SessionState::Idle;
         assert_eq!(drawn(&mut folds, &sessions, &[1, 2]), before);
         assert_eq!(
             drawn(&mut folds, &sessions, &[2]),

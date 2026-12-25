@@ -375,6 +375,8 @@ pub(super) struct Dialog {
     /// In Unix milliseconds, as a server says when a question came: an
     /// `Instant` stops while the computer sleeps.
     pub(super) asked_at: u64,
+    /// Whether `asked_at` is when it came, not when this tab got to it.
+    pub(super) known: bool,
 }
 
 /// What extensions put on screen through UI requests.
@@ -382,9 +384,9 @@ pub(super) struct Dialog {
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
-    /// When the ones a reconnection took away came, by id: it asks again
-    /// those still open.
-    pub(super) asked_before: HashMap<String, u64>,
+    /// When the ones a reconnection took away came, by id, and whether that is
+    /// known: it asks again those still open.
+    pub(super) asked_before: HashMap<String, (u64, bool)>,
     /// Something came after what the tab attached to: a question from here
     /// on is a new one. Until then it was already waiting there.
     pub(super) live: bool,

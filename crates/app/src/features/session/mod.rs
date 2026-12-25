@@ -45,10 +45,12 @@ pub mod thinking_view;
 pub mod todo_style;
 mod view;
 mod voice;
+pub(crate) use view::prose;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
 pub(super) mod view_tests;
 
+pub(crate) use agents::now_ms;
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};
 pub(crate) use reads::READ_DECIDE_WAIT;

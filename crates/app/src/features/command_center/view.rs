@@ -3,7 +3,8 @@
 //! (`gentle_core::command_center::panel_beside`).
 
 use gentle_core::command_center::{
-    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, one_line, panel_beside,
+    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, one_line, panel_beside, totals, waited,
+    without_marks,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
@@ -14,26 +15,35 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
-use super::map::state_words;
+use super::map::{count_words, state_words};
 use super::{
     Chosen, CommandCenter, CommandCenterEvent, Note, Place, Standing, Talk, asks_for_words,
 };
-use crate::features::session::SessionView;
 use crate::features::session::command_center::{
     QuestionKind, SessionQuestion, SessionSubagent, SubagentState,
 };
+use crate::features::session::{SessionView, now_ms, prose};
 use crate::features::workspace::SessionKey;
 use crate::shared::button::ActionButton;
 use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
-/// The most lines shown of what a session last said, and the most letters
-/// drawn and read out, more than they hold: the rest is in its tab.
+/// The lines shown at first of what a session last said, and the most letters
+/// drawn and read out, more than they hold: the rest shows when asked for.
 const SAID_LINES: usize = 12;
 const SAID_MOST: usize = 2000;
 
 /// The most lines shown of why a session failed: its tab has it all.
 const FAILURE_LINES: usize = 6;
+
+/// How many sessions that failed, or finished, the panel lists at first.
+const NEWS_MOST: usize = 3;
+
+/// The room on the panel's right for its scrollbar, px at 100 %.
+const PANEL_RIGHT: f32 = 14.;
+
+/// The line under the field, px at 100 %: as high as its buttons.
+const LINE: f32 = 24.;
 
 /// The most letters drawn and read out of a text that takes one line or two.
 pub(super) const LINE_MOST: usize = 400;
@@ -97,6 +107,12 @@ fn place(entry: &SessionEntry<SessionKey>) -> String {
     }
 }
 
+/// How long the session of `entry` waits for an answer, when that is known.
+pub(super) fn waits(entry: &SessionEntry<SessionKey>, cx: &App) -> Option<String> {
+    let (count, unit) = waited(now_ms(), entry.since?)?;
+    Some(language::text(cx, unit).replace("{}", &count.to_string()))
+}
+
 pub(super) fn button(id: &'static str, label: String) -> ActionButton {
     ui::tab_stop(ActionButton::new(id).small())
         .debug_selector(move || id.into())
@@ -107,6 +123,7 @@ impl Render for CommandCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.take_back(window, cx);
         self.note_keyboard(window, cx);
+        self.follow_time(cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
         let beside = panel_beside(available.width) && !self.sessions.is_empty();
@@ -155,7 +172,12 @@ impl Render for CommandCenter {
                             .flex_none()
                             .w(rems(PANEL_WIDTH / 16.))
                             .min_h_0()
-                            .child(v_flex().size_full().scroll_y().child(panel)),
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .scroll_y()
+                                    .child(panel.pr(rems(PANEL_RIGHT / 16.))),
+                            ),
                     ),
             );
         }
@@ -252,7 +274,9 @@ impl CommandCenter {
         .size_full()
     }
 
-    /// The question of the day, the field and who gets what is written.
+    /// The field and who gets what is written, under the question of the day
+    /// when there is nothing else to look at. The line under them has always
+    /// its room: it says what was sent, else what the sessions do.
     fn render_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let input = self.message(window, cx);
         let question = language::text(cx, "command_center.question");
@@ -262,7 +286,9 @@ impl CommandCenter {
             .w_full()
             .min_w_0()
             .gap_2()
-            .child(heading("command-center-question", question.clone()).text_xl())
+            .when(self.bare(), |talk| {
+                talk.child(heading("command-center-question", question.clone()).text_xl())
+            })
             .child(
                 ui::card()
                     .min_w_0()
@@ -295,9 +321,51 @@ impl CommandCenter {
                             ),
                     ),
             )
-            .children(self.sent.as_ref().map(|note| {
-                self.render_note("command-center-sent", "command-center-sent-open", note, cx)
-            }))
+            .child(self.render_line(cx))
+    }
+
+    fn render_line(&self, cx: &mut Context<Self>) -> Div {
+        // An answer that wasn't taken says so under the answers.
+        let listed = self.chosen.is_none();
+        let answered = self.answered.as_ref();
+        let answered = answered.filter(|note| listed || !note.refused);
+        let line = v_flex()
+            .flex_none()
+            .min_w_0()
+            .min_h(rems(LINE / 16.))
+            .justify_center();
+        if let Some(note) = answered {
+            return line.child(self.render_note("command-center-answered", "", note, cx));
+        }
+        if let Some(note) = &self.sent {
+            let open = "command-center-sent-open";
+            return line.child(self.render_note("command-center-sent", open, note, cx));
+        }
+        let (mut says, mut counts) = (String::new(), Vec::new());
+        for (state, count) in totals(&self.sessions) {
+            if !says.is_empty() {
+                says.push_str(" · ");
+            }
+            let from = says.len();
+            says.push_str(&count_words(count, state, cx).0);
+            let strong = HighlightStyle {
+                color: Some(ui::fg()),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            counts.push((from..from + count.to_string().len(), strong));
+        }
+        line.child(
+            div()
+                .id("command-center-totals")
+                .role(Role::Paragraph)
+                .aria_label(says.clone())
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(ui::muted())
+                .child(StyledText::new(says).with_highlights(counts)),
+        )
     }
 
     /// Who gets the message: a new session, or any of the open ones. What was
@@ -383,12 +451,16 @@ impl CommandCenter {
         // As long as it does: it may be answered while the note is there.
         let to = note.to.as_ref().and_then(|key| self.entry(key));
         let asks = to.is_some_and(|entry| entry.state == SessionState::NeedsYou);
+        let said = text(id, Role::Status, note.text.clone()).text_color(color);
         h_flex()
-            .flex_wrap()
             .min_w_0()
             .gap_2()
             .text_xs()
-            .child(text(id, Role::Status, note.text.clone()).text_color(color))
+            // Why it wasn't sent is read whole; that it was moves nothing.
+            .map(|row| match note.refused {
+                true => row.flex_wrap().child(said),
+                false => row.child(said.truncate()),
+            })
             .children(
                 note.open
                     .clone()
@@ -424,10 +496,6 @@ impl CommandCenter {
 
     /// What needs the user, or what the chosen session is at.
     fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let note = self
-            .answered
-            .as_ref()
-            .map(|note| self.render_note("command-center-answered", "", note, cx));
         let body = match &self.chosen {
             Some(_) => self.render_context(window, cx),
             None => self.render_list(cx),
@@ -441,8 +509,13 @@ impl CommandCenter {
             .w_full()
             .min_w_0()
             .gap_3()
-            .children(note)
             .child(body)
+    }
+
+    /// Why the last answer wasn't taken.
+    fn render_refused(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let note = self.answered.as_ref().filter(|note| note.refused)?;
+        Some(self.render_note("command-center-answered", "", note, cx))
     }
 
     /// The sessions that need the user, numbered, oldest first.
@@ -459,7 +532,11 @@ impl CommandCenter {
                 None => (entry.title.clone(), place(entry)),
             };
             let number = ix + 1;
-            let label = format!("{number}. {first}, {second}");
+            let waits = waits(entry, cx);
+            let mut label = format!("{number}. {first}, {second}");
+            if let Some(waits) = &waits {
+                label = format!("{label}, {waits}");
+            }
             Some(
                 choice(("command-center-row", ix), label)
                     .debug_selector(move || format!("command-center-row-{number}"))
@@ -468,13 +545,15 @@ impl CommandCenter {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().line_clamp(2).child(first))
+                            .child(div().line_clamp(2).text_ellipsis().child(first))
                             .child(
-                                div()
-                                    .truncate()
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_2()
                                     .text_xs()
                                     .text_color(ui::muted())
-                                    .child(second),
+                                    .child(div().flex_1().min_w_0().truncate().child(second))
+                                    .children(waits.map(|waits| div().flex_none().child(waits))),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -503,7 +582,7 @@ impl CommandCenter {
             .min_w_0()
             .gap_2()
             .child(heading("command-center-needs-you", title))
-            .child(v_flex().gap_1().children(rows))
+            .child(v_flex().children(rows))
             .when(unopened > 0, |list| {
                 let say = match unopened {
                     1 => language::text(cx, "command_center.unopened.one"),
@@ -512,7 +591,92 @@ impl CommandCenter {
                 };
                 list.child(quiet("command-center-not-opened", say))
             })
+            .children(self.render_news(cx))
             .child(quiet("command-center-hint", language::text(cx, hint)))
+    }
+
+    /// The sessions that failed, with why, and the ones that finished and
+    /// weren't seen yet: the first ones of each, until the user asks for all.
+    fn render_news(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut drawn = 0;
+        let kinds = [
+            (
+                SessionState::Failed,
+                "command-center-failed",
+                "command-center-more-failed",
+            ),
+            (
+                SessionState::DoneUnseen,
+                "command-center-finished",
+                "command-center-more-finished",
+            ),
+        ];
+        let mut lists = Vec::new();
+        for (state, id, more) in kinds {
+            let found = self.sessions.iter().filter(|entry| entry.state == state);
+            let found: Vec<_> = found.collect();
+            if found.is_empty() {
+                continue;
+            }
+            let title = count_words(found.len(), state, cx).0;
+            let shown = match self.all_news.contains(&state) {
+                true => found.len(),
+                false => found.len().min(NEWS_MOST),
+            };
+            let rows = found[..shown].iter().enumerate().map(|(ix, entry)| {
+                let ix = drawn + ix;
+                let from = format!("{} · {}", entry.title, place(entry));
+                let why = entry.failure.as_ref().map(|why| one_line(why, LINE_MOST));
+                let mut label = format!("{from}, {}", state_words(state, 0, cx).0);
+                if let Some(why) = &why {
+                    label = format!("{label}, {why}");
+                }
+                let key = entry.key.clone();
+                choice(("command-center-news", ix), label)
+                    .debug_selector(move || format!("command-center-news-{ix}"))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(from))
+                            .children(why.map(|why| {
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .child(why)
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.pressed() {
+                            this.choose(Some(key.clone()), window, cx)
+                        }
+                    }))
+                    .test_support()
+            });
+            let rows: Vec<_> = rows.collect();
+            let hidden = found.len() - shown;
+            drawn += shown;
+            let head = div()
+                .id(id)
+                .role(Role::Heading)
+                .aria_label(title.clone())
+                .child(ui::section_label(title));
+            let list = v_flex().min_w_0().mt_2().child(head).children(rows);
+            lists.push(list.when(hidden > 0, |list| {
+                let say = language::text(cx, "command_center.news.more");
+                let more = button(more, say.replace("{}", &hidden.to_string()));
+                list.child(h_flex().child(more.xsmall().ghost().on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.pressed() {
+                            this.all_news.push(state);
+                            cx.notify();
+                        }
+                    },
+                ))))
+            }));
+        }
+        lists
     }
 
     /// What the chosen session is at, and the ways to answer it.
@@ -540,19 +704,24 @@ impl CommandCenter {
             text("command-center-failure", Role::Paragraph, why)
                 .text_xs()
                 .line_clamp(FAILURE_LINES)
+                .text_ellipsis()
         });
         // Its question already says that it needs the user.
         let state = entry
             .as_ref()
             .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
             .map(|entry| state_words(entry.state, entry.running_subagents, cx));
-        let position = match number {
+        let mut position = match number {
             Some(number) => language::text(cx, "command_center.position")
                 .replacen("{}", &number.to_string(), 1)
                 .replacen("{}", &count.to_string(), 1),
             None => language::text(cx, "command_center.context"),
         };
-        let back = if count > 0 {
+        let waiting = entry.as_ref().filter(|_| number.is_some());
+        if let Some(waits) = waiting.and_then(|entry| waits(entry, cx)) {
+            position = format!("{position} · {waits}");
+        }
+        let back = if count > 1 {
             language::text(cx, "command_center.see_all").replace("{}", &count.to_string())
         } else {
             language::text(cx, "command_center.close")
@@ -601,6 +770,7 @@ impl CommandCenter {
             return panel
                 .child(status("command-center-closed", language::text(cx, gone)))
                 .children(kept.flatten())
+                .children(self.render_refused(cx))
                 .when(self.written(&talk, cx), |panel| {
                     let discard = language::text(cx, "command_center.discard");
                     let discard = button("command-center-discard", discard);
@@ -620,6 +790,7 @@ impl CommandCenter {
                 .child(h_flex().child(self.open_button("command-center-open", key, cx)));
         };
         let answers = self.render_answers(&talk, reading, true, window, cx);
+        let said = self.render_said(&talk, &agent, cx);
         let restart = agent.read(cx).restart_label();
         let actions = h_flex()
             .flex_wrap()
@@ -649,8 +820,60 @@ impl CommandCenter {
             });
         panel
             .children(answers)
+            .children(self.render_refused(cx))
             .child(actions)
-            .child(render_state(&agent, cx))
+            .child(render_state(&agent, said, cx))
+    }
+
+    /// What `agent`, of `talk`, last said: its first lines, or all of it.
+    fn render_said(
+        &mut self,
+        talk: &Talk,
+        agent: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let said = agent.read(cx).last_said()?.trim();
+        let said = match self.all_said {
+            true => said.to_string(),
+            false => cut(said),
+        };
+        let drawn = self.drawn_said(talk, &said, cx);
+        let more = self.all_said || drawn.read(cx).is_clamped();
+        let markdown = prose(agent.downgrade(), &drawn);
+        let markdown = match self.all_said {
+            true => markdown,
+            false => markdown.max_lines(SAID_LINES),
+        };
+        Some(
+            v_flex()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .id("command-center-said")
+                        .debug_selector(|| "command-center-said".into())
+                        .role(Role::Paragraph)
+                        .aria_label(one_line(&without_marks(&said), SAID_MOST))
+                        .min_w_0()
+                        .child(markdown),
+                )
+                .children(agent.read(cx).render_link_menu())
+                .when(more, |said| {
+                    let label = match self.all_said {
+                        true => "command_center.said.less",
+                        false => "command_center.said.more",
+                    };
+                    let more = button("command-center-said-more", language::text(cx, label));
+                    said.child(h_flex().child(more.xsmall().ghost().on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if this.pressed() {
+                                this.all_said = !this.all_said;
+                                cx.notify();
+                            }
+                        },
+                    ))))
+                }),
+        )
     }
 
     /// The question being read: its message, and the options, the buttons or
@@ -687,7 +910,7 @@ impl CommandCenter {
                 )
             });
         };
-        let area = v_flex().min_w_0().gap_2();
+        let area = v_flex().min_w_0().gap_1();
         let live = standing == Standing::Current;
         let writes = self.answer_shown(talk, &question, cx);
         let mut area = match &question.kind {
@@ -749,6 +972,7 @@ impl CommandCenter {
             };
             area = area.child(
                 h_flex()
+                    .mt_1()
                     .min_w_0()
                     .items_end()
                     .gap_2()
@@ -855,13 +1079,14 @@ fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
     let row = ui::option_row(id, false)
         .role(Role::Button)
         .aria_label(label)
+        .py_1()
         .border_1()
         .border_color(transparent_black());
     ui::tab_stop(row)
 }
 
 /// At most [`SAID_MOST`] letters of `text`.
-fn cut(text: &str) -> String {
+pub(super) fn cut(text: &str) -> String {
     match text.char_indices().nth(SAID_MOST) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
@@ -874,12 +1099,17 @@ fn status(id: &'static str, words: String) -> Stateful<Div> {
         .text_color(ui::warning())
 }
 
-/// What `agent`'s session is at: what it last said, its tasks and its
+/// What `agent`'s session is at: what it last `said`, its tasks and its
 /// subagents.
-fn render_state(agent: &Entity<SessionView>, cx: &App) -> Div {
+fn render_state(agent: &Entity<SessionView>, said: Option<Div>, cx: &App) -> Div {
     let agent = agent.read(cx);
-    let said = agent.last_said().map(|said| cut(said.trim()));
-    let tasks = agent.todo_brief(cx).map(|brief| brief.lines);
+    // Its first line says how many are done, as its tab puts it.
+    let tasks = agent.todo_brief(cx).map(|brief| {
+        let done = language::text(cx, "command_center.map.tasks");
+        let done = done.replace("{}", &brief.progress.label());
+        let (_, each) = brief.lines.split_once('\n').unwrap_or_default();
+        format!("{done}\n{each}")
+    });
     let subagents = agent.subagents();
     let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();
     let section = |id: &'static str, title: &'static str| {
@@ -898,10 +1128,8 @@ fn render_state(agent: &Entity<SessionView>, cx: &App) -> Div {
         .gap_3()
         .text_sm()
         .children(said.map(|said| {
-            section("command-center-said-title", "command_center.last_said")
-                .child(text("command-center-said", Role::Paragraph, said).line_clamp(SAID_LINES))
+            section("command-center-said-title", "command_center.last_said").child(said)
         }))
-        // Its first line says how many are done.
         .children(tasks.map(|lines| text("command-center-tasks", Role::Paragraph, lines)))
         .when(!subagents.is_empty(), |state| {
             let rows = subagents.into_iter().enumerate().map(|(ix, subagent)| {

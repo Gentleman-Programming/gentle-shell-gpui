@@ -2,6 +2,7 @@
 //! its tab. The reads take only what the tab already holds: none of them
 //! starts, wakes or asks its agent.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::transcript::{Block, Dirty, Item};
@@ -15,6 +16,23 @@ use super::submit::shell_command;
 use super::view::checkbox_option;
 use crate::shared::language;
 
+/// The windows that show the Command center now.
+#[derive(Default)]
+struct Showing(HashSet<WindowId>);
+
+impl Global for Showing {}
+
+/// `window` shows the Command center now, or doesn't.
+pub(crate) fn command_center_shows(shows: bool, window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let showing = cx.default_global::<Showing>();
+    if shows {
+        showing.0.insert(id);
+    } else {
+        showing.0.remove(&id);
+    }
+}
+
 /// What a session asks the user now.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionQuestion {
@@ -24,6 +42,9 @@ pub(crate) struct SessionQuestion {
     pub(crate) kind: QuestionKind,
     /// When this tab received it, in Unix milliseconds.
     pub(crate) asked_at: u64,
+    /// When it was asked, when that is known: not of one that already waited
+    /// when the tab got to its session.
+    pub(crate) since: Option<u64>,
 }
 
 /// How a question is answered.
@@ -111,6 +132,8 @@ impl SessionView {
                 title: question.question.clone(),
                 kind: QuestionKind::OpenSession,
                 asked_at: sections.question_since()?,
+                since: gentle_core::sessions::parse_iso_ms(&question.opened_at)
+                    .and_then(|opened| opened.try_into().ok()),
             });
         };
         let (title, kind) = match &dialog.method {
@@ -144,7 +167,16 @@ impl SessionView {
             title: title.clone(),
             kind,
             asked_at: dialog.asked_at,
+            since: dialog.known.then_some(dialog.asked_at),
         })
+    }
+
+    /// Whether the Command center shows in its window, and so what the session
+    /// asks, its tasks and how it ended: no toast repeats it.
+    pub(super) fn told_by_command_center(&self, cx: &App) -> bool {
+        let window = self.window_handle.window_id();
+        cx.try_global::<Showing>()
+            .is_some_and(|showing| showing.0.contains(&window))
     }
 
     /// The conversation its backend shows, by an id of this tab that is never

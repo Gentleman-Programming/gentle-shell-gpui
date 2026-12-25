@@ -98,7 +98,7 @@ impl Home {
     }
 
     /// The last thing `n`'s session said.
-    fn said(&mut self, n: usize, text: &str) {
+    pub(super) fn said(&mut self, n: usize, text: &str) {
         let message = |kind: &str, content: Value| {
             event(json!({"type": kind, "message": {"role": "assistant", "content": content}}))
         };
@@ -246,13 +246,15 @@ fn a_big_group_folds_and_unfolds(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 5);
     home.ask(ONE, "o", confirm());
     home.feed(TWO, [event(json!({"type": "agent_start"}))]);
+    let working = "Two, working".to_string();
     let titles = |home: &mut Home| -> Vec<String> {
         let cards = home.heard_of("command-center-card").into_iter();
         cards.map(|(label, _)| label).collect()
     };
-    assert_eq!(titles(&mut home).len(), 2, "{:?}", titles(&mut home));
+    assert_eq!(titles(&mut home).len(), 3, "{:?}", titles(&mut home));
+    assert!(titles(&mut home).contains(&working), "at work, it stays");
     let fold = home.heard_of("command-center-fold");
-    assert_eq!(fold[0].0, "Show 1 working · 5 not opened yet");
+    assert_eq!(fold[0].0, "Show 5 not opened yet");
     home.point_at("command-center-fold-A");
     let line = home.bounds("command-center-fold-A").top();
     home.click("command-center-fold-A");
@@ -261,15 +263,14 @@ fn a_big_group_folds_and_unfolds(cx: &mut TestAppContext) {
     assert_eq!(home.bounds("command-center-fold-A").top(), line);
     assert_eq!(
         home.heard_of("command-center-fold")[0].0,
-        "Fold 1 working · 5 not opened yet"
+        "Fold 5 not opened yet"
     );
     home.at_tab(11);
     home.back_home();
     assert_eq!(titles(&mut home).len(), 8, "it stays");
     // The second click of a double one doesn't undo the first.
     home.double_click("command-center-fold-A");
-    assert_eq!(titles(&mut home).len(), 2);
-    // Failing, one shows by itself.
+    assert_eq!(titles(&mut home).len(), 3);
     home.feed(TWO, [Incoming::Exited(Some(1))]);
     home.redraw();
     let shown = titles(&mut home);

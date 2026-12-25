@@ -928,7 +928,7 @@ pub(super) fn empty_state(icon: IconName, text: impl Into<SharedString>) -> AnyE
 }
 
 /// Wall-clock milliseconds, the unit of the activity document's timestamps.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

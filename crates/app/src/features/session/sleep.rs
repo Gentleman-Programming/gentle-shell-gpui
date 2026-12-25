@@ -35,6 +35,12 @@ impl SessionView {
         }
     }
 
+    /// Whether a server runs its agent: what it asked may be from before the
+    /// tab got there.
+    pub(super) fn follows_a_server(&self) -> bool {
+        self.served_session().is_some() && !self.runs_its_own()
+    }
+
     /// Whether the session is asleep, as its server last listed it: no agent
     /// of its own runs, and a message of this tab would start one.
     pub(crate) fn listed_asleep(&self, cx: &App) -> bool {

@@ -386,6 +386,11 @@ impl Render for Workspace {
         {
             self.read_notices_of(id, cx);
         }
+        crate::features::session::command_center::command_center_shows(
+            at_home && self.overlay.is_none(),
+            window,
+            cx,
+        );
         // The pane on screen is seen: its "done, unseen" mark goes before
         // the chrome is built from the snapshots (issue #586). Not while a
         // screen, dialog, floating terminal, floating sidebar or maximized
@@ -394,7 +399,7 @@ impl Render for Workspace {
         if !away
             && !self.card_maximized(cx)
             && let Some(pane) = self
-                .seen_pane(window)
+                .seen_pane(window, cx)
                 .and_then(|id| self.panes.get_mut(&id))
         {
             pane.done_unseen = false;

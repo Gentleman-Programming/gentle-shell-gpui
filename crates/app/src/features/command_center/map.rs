@@ -1,6 +1,6 @@
 //! The map: every session under its workspace and machine, each with its
-//! subagents, joined by lines. What needs the user, failed or has subagents
-//! running has its card; the rest folds in a line per workspace
+//! subagents, joined by lines. In a big group the quiet ones, idle or not
+//! opened yet, fold in a line per workspace
 //! (`gentle_core::command_center::Folds`). Choosing a card is choosing its
 //! session ([`CommandCenter::choose`]); the map itself sends nothing.
 //!
@@ -13,6 +13,7 @@ use gentle_core::command_center::{
     CARD_GAP, CARD_HEAD, CARD_TEXT, FOLDED_ROW, Folds, GroupId, Holds, MACHINE_ROW, Row, SUBAGENT,
     SUBAGENTS_BESIDE, SessionEntry, SessionState, Site, Spot, WORKSPACE_ROW, card_height,
     keep_in_place, one_line, rows_in, session_height, subagent_lines, subagents_shown,
+    without_marks,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -22,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::CommandCenter;
-use super::view::{LINE_MOST, button, quiet, subagent_words, text};
+use super::view::{LINE_MOST, button, cut, quiet, subagent_words, text, waits};
 use crate::features::session::SessionView;
 use crate::features::session::command_center::SubagentState;
 use crate::features::workspace::SessionKey;
@@ -212,10 +213,10 @@ pub(super) fn state_words(state: SessionState, running: usize, cx: &App) -> (Str
 }
 
 /// How many sessions are in a state.
-fn count_words(count: usize, state: SessionState, cx: &App) -> (String, Hsla) {
+pub(super) fn count_words(count: usize, state: SessionState, cx: &App) -> (String, Hsla) {
     let (words, color) = state_words(state, count, cx);
     let words = match state {
-        SessionState::SubagentsWork => language::text(cx, "command_center.state.with_subagents"),
+        SessionState::NeedsYou if count > 1 => language::text(cx, "command_center.state.need_you"),
         _ => words,
     };
     (format!("{count} {words}"), color)
@@ -687,7 +688,10 @@ impl CommandCenter {
         let ix = ix.unwrap_or_default();
         let selected = self.chosen.as_ref().is_some_and(|c| c.talk.key == key);
         let number = self.for_you.number(&key).map(|number| number.to_string());
-        let (state, color) = state_words(entry.state, entry.running_subagents, cx);
+        let (mut state, color) = state_words(entry.state, entry.running_subagents, cx);
+        if let Some(waits) = waits(entry, cx) {
+            state = format!("{state} · {waits}");
+        }
         let agent = self.agent(&key);
         let (mut asks, mut said, mut text_lines) = (None, None, 0);
         if let Some(agent) = &agent {
@@ -696,7 +700,9 @@ impl CommandCenter {
             asks = agent
                 .question()
                 .map(|asks| one_line(&asks.title, LINE_MOST));
-            said = agent.last_said().map(|said| one_line(said, LINE_MOST));
+            said = agent
+                .last_said()
+                .map(|said| one_line(&without_marks(&cut(said)), LINE_MOST));
         }
         // What it said only fills the line its question leaves.
         let asks_lines = if said.is_some() { 2 } else { 1 };
@@ -723,7 +729,7 @@ impl CommandCenter {
                 // A clamp to one line cuts with no "…".
                 .map(|words| match lines {
                     1 => words.truncate(),
-                    _ => words.line_clamp(lines),
+                    _ => words.line_clamp(lines).text_ellipsis(),
                 })
                 .child(text)
         };

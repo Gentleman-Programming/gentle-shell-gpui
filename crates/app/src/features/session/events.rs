@@ -330,19 +330,25 @@ impl SessionView {
                 cx,
             );
             // Its server says since when the first one waits, not the others.
-            let waiting = !std::mem::replace(&mut self.extension.live, true);
+            let waited = !self.extension.live && self.follows_a_server();
             let asked_before = self.extension.asked_before.remove(&request.id);
             let asked_before = asked_before.or_else(|| {
-                let listed = waiting.then(|| self.listed_waiting_since(cx));
-                listed.flatten()
+                let listed = (waited && first).then(|| self.listed_waiting_since(cx));
+                Some((listed.flatten()?, true))
             });
+            let (asked_at, known) =
+                asked_before.unwrap_or_else(|| (super::agents::now_ms(), !waited));
             self.extension.dialogs.push_back(Dialog {
                 id: request.id,
                 method: request.method,
-                asked_at: asked_before.unwrap_or_else(super::agents::now_ms),
+                asked_at,
+                known,
             });
             if first {
-                if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
+                if window.focused(cx).is_some()
+                    && !self.focus_handle.contains_focused(window, cx)
+                    && !self.told_by_command_center(cx)
+                {
                     // Tab titles, including restored ones, can be the first prompt.
                     let name = if let Some(at) = &self.remote {
                         format!("{} · {}", at.session, at.machine_name)

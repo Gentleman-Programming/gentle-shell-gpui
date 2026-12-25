@@ -31,7 +31,7 @@ impl Home {
     }
 
     /// The agent of the last tab, as `home.agents`' last.
-    fn newest(&mut self) -> usize {
+    pub(super) fn newest(&mut self) -> usize {
         let agent = self.workspace.read_with(&self.cx, |ws, _| {
             let tab = ws.spaces[ws.current].tabs.last().unwrap();
             ws.panes[&tab.leaves()[0]].session.clone().unwrap()
@@ -41,7 +41,7 @@ impl Home {
     }
 
     /// A turn of `n`'s agent, which ends for `why` ("stop", "error").
-    fn turn(&mut self, n: usize, why: &str) {
+    pub(super) fn turn(&mut self, n: usize, why: &str) {
         let message = |stop: &str| {
             json!({"role": "assistant", "stopReason": stop, "errorMessage": "529 overloaded",
                    "content": []})

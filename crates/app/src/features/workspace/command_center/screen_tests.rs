@@ -1,6 +1,7 @@
 //! The Command center used as a person does: by its fields, its buttons and
 //! the keyboard. What reached an agent is what its backend read.
 
+mod glance;
 mod map;
 mod truth;
 
