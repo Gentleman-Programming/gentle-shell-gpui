@@ -257,6 +257,9 @@ impl Workspace {
     }
 }
 
+#[cfg(all(test, unix))]
+mod screen_tests;
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::Cell;
