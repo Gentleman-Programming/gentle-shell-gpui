@@ -5,6 +5,7 @@ use crate::shared::button::ActionButton;
 use gentle_core::questionnaire::{self, Step};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -49,6 +50,10 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        // A folded question answers nothing: the person is reading the chat.
+        if self.dialog_minimized() {
             return;
         }
         let m = &event.keystroke.modifiers;
@@ -123,12 +128,19 @@ impl SessionView {
         } else {
             title.to_string()
         };
+        if self.dialog_minimized() {
+            let step = match &dialog.method {
+                UiMethod::Select { title, .. } => self.questionnaire_step(title),
+                _ => None,
+            };
+            let waiting = self.extension.dialogs.len() - 1;
+            return Some(self.render_question_strip(icon, &title, step, waiting, cx));
+        }
         let progress = match &dialog.method {
             UiMethod::Select { title, .. } => self.questionnaire_progress(cx, title),
             _ => None,
         };
         let current_label = language::text(cx, "session.dialogs.current");
-
         let header = h_flex()
             .gap_2p5()
             .child(
@@ -156,6 +168,41 @@ impl SessionView {
                     ui::chip(format!("{current_label} {current}"), ui::accent()).flex_shrink_0(),
                 )
             });
+        // Minimize sits in the card's top-right corner, where a window or
+        // panel keeps it, whatever the title's length: beside the
+        // questionnaire's steps when there are some, else atop the header.
+        let minimize = ActionButton::new("dialog-minimize")
+            .debug_selector(|| "dialog-minimize".into())
+            .ghost()
+            .xsmall()
+            .flex_shrink_0()
+            .icon(Icon::new(IconName::ChevronDown))
+            .tooltip(ui::with_action_keys(
+                &language::text(cx, "session.dialogs.minimize"),
+                &crate::features::session::ToggleQuestion,
+                Some(crate::features::session::CONTEXT),
+                cx,
+            ))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.set_dialog_minimized(true, window, cx)),
+            );
+        let (progress, header) = match progress {
+            Some(progress) => (
+                Some(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .child(progress.flex_1().min_w_0())
+                        .child(minimize),
+                ),
+                header,
+            ),
+            None => (
+                None,
+                header.child(div().self_start().flex_shrink_0().child(minimize)),
+            ),
+        };
 
         let mut hints: Vec<(&str, String, Option<KeyAction>)> = Vec::new();
         let body: AnyElement = match &dialog.method {
@@ -423,6 +470,99 @@ impl SessionView {
         )
     }
 
+    /// A question whose card the person folded away: one line in its place
+    /// — what is being asked, its title and its wait — clicked anywhere to
+    /// bring the card back as it was left.
+    fn render_question_strip(
+        &self,
+        icon: IconName,
+        title: &str,
+        step: Option<Step>,
+        waiting: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let answer_when_ready = language::text(cx, "session.dialogs.answer_when_ready");
+        let more_waiting = language::text(cx, "session.dialogs.more_waiting");
+        let question_label = language::text(cx, "session.dialogs.question");
+        let of_label = language::text(cx, "session.dialogs.question_of");
+        let restore_label = language::text(cx, "session.dialogs.restore");
+        let restore = ui::with_action_keys(
+            &restore_label,
+            &crate::features::session::ToggleQuestion,
+            Some(crate::features::session::CONTEXT),
+            cx,
+        );
+        h_flex()
+            .id("dialog-strip")
+            .debug_selector(|| "dialog-strip".into())
+            .role(Role::Button)
+            .aria_label(restore_label)
+            .aria_expanded(false)
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(ui::surface())
+            .border_1()
+            .border_color(ui::accent().opacity(0.25))
+            .cursor_pointer()
+            .hover(|this| this.bg(ui::surface_hover()))
+            .tooltip(move |window, cx| Tooltip::new(restore.clone()).build(window, cx))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.set_dialog_minimized(false, window, cx)),
+            )
+            .child(
+                Icon::new(icon)
+                    .small()
+                    .flex_shrink_0()
+                    .text_color(ui::accent()),
+            )
+            // The title is what can go: the chips and the chevron keep their
+            // room.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(13. / 16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ui::fg())
+                    .child(title.to_string()),
+            )
+            .child(
+                ui::chip(answer_when_ready, ui::muted())
+                    .flex_shrink_0()
+                    .whitespace_nowrap(),
+            )
+            .when_some(step, |this, Step { index, total }| {
+                this.child(
+                    ui::chip(
+                        format!("{question_label} {} {of_label} {total}", index + 1),
+                        ui::muted(),
+                    )
+                    .flex_shrink_0()
+                    .whitespace_nowrap(),
+                )
+            })
+            .when(waiting > 0, |this| {
+                this.child(
+                    ui::chip(format!("{waiting} {more_waiting}"), ui::warning())
+                        .flex_shrink_0()
+                        .whitespace_nowrap(),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronUp)
+                    .xsmall()
+                    .flex_shrink_0()
+                    .text_color(ui::faint()),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
     /// A clicked footer key: the same answer its keystroke gives.
     fn run_dialog_key(&mut self, action: &KeyAction, window: &mut Window, cx: &mut Context<Self>) {
         let answer = match action {
@@ -443,19 +583,25 @@ enum KeyAction {
 }
 
 impl SessionView {
-    /// `Question 2 of 3` and the questionnaire's steps, when this Select is
-    /// one question of the pending `ask_user_question` (its title is
-    /// `"<header>: <question>"`). Multi-select rounds repeat the title, so
-    /// they keep their step.
-    fn questionnaire_progress(&self, cx: &App, title: &str) -> Option<Div> {
-        let questionnaire = self.desktop.sections().questionnaire()?;
-        let questions = &questionnaire.questions;
-        let Step { index, total } = questionnaire::step(
+    /// The questionnaire step this Select asks, when it is one question of
+    /// the pending `ask_user_question` (its title is
+    /// `"<header>: <question>"`).
+    fn questionnaire_step(&self, title: &str) -> Option<Step> {
+        let questions = &self.desktop.sections().questionnaire()?.questions;
+        questionnaire::step(
             title,
             questions
                 .iter()
                 .map(|q| (q.header.as_deref(), q.question.as_str())),
-        )?;
+        )
+    }
+
+    /// `Question 2 of 3` and the questionnaire's steps, when this Select is
+    /// one question of the pending `ask_user_question`. Multi-select rounds
+    /// repeat the title, so they keep their step.
+    fn questionnaire_progress(&self, cx: &App, title: &str) -> Option<Div> {
+        let questions = &self.desktop.sections().questionnaire()?.questions;
+        let Step { index, total } = self.questionnaire_step(title)?;
         let question_label = language::text(cx, "session.dialogs.question");
         let of_label = language::text(cx, "session.dialogs.question_of");
         let steps = questions.iter().enumerate().map(|(i, question)| {

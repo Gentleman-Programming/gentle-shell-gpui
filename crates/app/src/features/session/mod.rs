@@ -61,6 +61,7 @@ actions!(
         Abort,
         Stop,
         ToggleAgents,
+        ToggleQuestion,
         ToggleVoice,
         DeleteToLineStart,
         DeleteToLineEnd,
@@ -1012,9 +1013,14 @@ impl SessionView {
 
     /// Where the keyboard goes when this session's pane is focused: a
     /// waiting dialog's field, the session itself for a select or a confirm
-    /// (whose keys it reads), else the composer. Focusing it leaves what
-    /// was typed in the dialog's field as it is.
+    /// (whose keys it reads) or a dialog folded into its line, else the
+    /// composer. Focusing it leaves what was typed in the dialog's field as
+    /// it is.
     pub fn keyboard_target(&self, cx: &App) -> FocusHandle {
+        if self.dialog_minimized() {
+            // Its field is hidden: typing there would go unseen.
+            return self.focus_handle.clone();
+        }
         match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => {
                 self.dialog_input.read(cx).focus_handle(cx)
@@ -1022,6 +1028,43 @@ impl SessionView {
             Some(_) => self.focus_handle.clone(),
             None => self.composer.read(cx).focus_handle(cx),
         }
+    }
+
+    /// Whether the front dialog's card is folded into its one line.
+    fn dialog_minimized(&self) -> bool {
+        match (&self.live.dialog_minimized, self.extension.dialogs.front()) {
+            (Some(id), Some(dialog)) => *id == dialog.id,
+            _ => false,
+        }
+    }
+
+    /// Fold the front dialog's card into its one line (`minimized`) or bring
+    /// it back as it was left: restoring never resets a field, it only hands
+    /// its keyboard back ([`Self::keyboard_target`]).
+    fn set_dialog_minimized(
+        &mut self,
+        minimized: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self
+            .extension
+            .dialogs
+            .front()
+            .map(|dialog| dialog.id.clone())
+        else {
+            return;
+        };
+        if minimized {
+            self.live.dialog_minimized = Some(id);
+            // The chat is what the person reads while the question waits.
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.live.dialog_minimized = None;
+            let target = self.keyboard_target(cx);
+            window.focus(&target, cx);
+        }
+        cx.notify();
     }
 
     /// Receive `request` as if the backend had sent it.
@@ -1359,17 +1402,29 @@ impl SessionView {
         }
     }
 
+    /// ⌘⇧M (Ctrl+Shift+M elsewhere): fold the waiting question's card into one
+    /// line, or bring it back. With no dialog it goes to whoever else binds
+    /// it.
+    fn toggle_question(&mut self, _: &ToggleQuestion, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension.dialogs.is_empty() {
+            cx.propagate();
+            return;
+        }
+        let minimized = !self.dialog_minimized();
+        self.set_dialog_minimized(minimized, window, cx);
+    }
+
     /// Esc: close what's open (the session information card, the effort
-    /// picker, the Agents panel, then a dialog, then an
+    /// picker, the Agents panel, then a dialog that isn't minimized, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
     /// with nothing open stop the running turn or `!command` on a double
     /// press: the first shows "Press Esc again to stop" for
-    /// [`double_interrupt::WINDOW`] and a second within it stops. Any other
-    /// key or a held Esc starts over, and an Esc that closes something never
-    /// arms. An Esc right after one that closed something only propagates: a
-    /// quick run of presses to close things never stops the agent or cancels
-    /// its question by accident.
+    /// [`double_interrupt::WINDOW`] and a second within it stops, resolving a
+    /// question that was folded away too. Any other key or a held Esc starts
+    /// over, and an Esc that closes something never arms. An Esc right after
+    /// one that closed something only propagates: a quick run of presses to
+    /// close things never stops the agent or cancels its question by accident.
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
@@ -1391,7 +1446,9 @@ impl SessionView {
         } else if self.agents_panel.open {
             self.close_agents(cx);
             true
-        } else if !self.extension.dialogs.is_empty() {
+        } else if !self.extension.dialogs.is_empty() && !self.dialog_minimized() {
+            // A question the person folded away stays waiting: Esc is not
+            // theirs to cancel behind their back, and goes on as usual.
             // A held Esc, or one right after an Esc that closed something
             // (here or a screen over this tab), leaves the question waiting.
             if held || settling {
@@ -1419,7 +1476,22 @@ impl SessionView {
         }
         let stoppable = self.stoppable() && !settling;
         match self.live.escape_stop.press(now, stoppable, held) {
-            Outcome::Close => self.stop_and_send_queued(cx),
+            Outcome::Close => {
+                // The Esc that stops the turn resolves a folded question too, as
+                // Esc resolved the question before it could stop the turn: the
+                // turn's stop ends the question in Pi without a per-question
+                // completion coming back. Only a turn's question, and only once
+                // the abort is answered: an earlier answer would let the waiting
+                // extension go on inside a turn that still runs, and stopping
+                // a `!command` alone ends no question.
+                let folded = self
+                    .extension
+                    .dialogs
+                    .front()
+                    .filter(|_| self.dialog_minimized() && self.busy())
+                    .map(|dialog| dialog.id.clone());
+                self.stop_then(true, folded, cx);
+            }
             Outcome::Hint => {
                 self.live.close_hints += 1;
                 cx.spawn(async move |this, cx| {

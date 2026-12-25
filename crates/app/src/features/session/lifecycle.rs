@@ -410,6 +410,14 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Whether a requested restart can go ahead now: the turn has ended and
+    /// no dialog still waits for an answer.
+    pub(super) fn restart_ready(&self) -> bool {
+        self.backend.restart_pending
+            && !self.transcript.running
+            && self.extension.dialogs.is_empty()
+    }
+
     /// Restart the backend on the same conversation now, or, mid-turn or with
     /// a dialog open, once that settles (`waiting` tells the user).
     fn restart_when_idle(&mut self, waiting: &str, window: &mut Window, cx: &mut Context<Self>) {
