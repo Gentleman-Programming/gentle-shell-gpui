@@ -1,0 +1,113 @@
+//! L63: what the session already sent about its question helps to answer it:
+//! which one of the questionnaire it is, and what each option means.
+
+use super::*;
+
+const WHERE: &str = "Where do the drafts live?";
+const WHAT: &str = "What do we keep?";
+
+impl Home {
+    /// `n`'s feed: its session waits on these questions, asked in one go.
+    fn questionnaire(&mut self, n: usize, questions: Value) {
+        let agent = self.agents[n].clone();
+        self.cx
+            .update(|_, cx| agent.update(cx, |agent, _| agent.open_feed()));
+        let first = questions[0].clone();
+        let pending = json!({"kind": "questionnaire", "tool": "ask_user_question",
+            "toolCallId": "t", "question": first["question"], "header": first["header"],
+            "options": first["options"], "multi": first["multi"], "custom": true,
+            "questions": questions, "promptKind": null, "terminalOnly": true,
+            "openedAt": "2026-12-25T10:00:00.000Z"});
+        self.feed(n, [Incoming::Ui(feed_event(2, pending))]);
+        self.redraw();
+    }
+}
+
+fn titled(title: &str, options: &[&str]) -> UiMethod {
+    UiMethod::Select {
+        title: title.into(),
+        options: options.iter().map(|option| (*option).into()).collect(),
+    }
+}
+
+fn two(second: &str) -> Value {
+    json!([
+        {"question": WHAT, "header": "Keep", "multi": true, "custom": true, "options": [
+            {"label": "Text", "description": "What was written"},
+            {"label": "Files", "description": null},
+        ]},
+        {"question": second, "header": "Drafts", "multi": false, "custom": true, "options": [
+            {"label": "Disk", "description": "They survive a restart"},
+            {"label": "Memory", "description": "They are lost on quit"},
+        ]},
+    ])
+}
+
+/// Its place among the questions, what each option means and how it would
+/// look. A click still answers with the option, word for word.
+#[gpui::test]
+fn a_question_says_what_its_options_mean(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    let args = json!({"questions": [{"question": WHAT}, {"question": WHERE, "options": [
+        {"label": "Disk", "preview": "drafts/one.json"}, {"label": "Memory"},
+    ]}]});
+    let call = json!({"type": "tool_execution_start", "toolCallId": "t",
+        "toolName": "ask_user_question", "args": args});
+    home.feed(ONE, [event(call)]);
+    let title = format!("Drafts: {WHERE}");
+    home.ask(
+        ONE,
+        "a",
+        titled(&title, &["Disk", "Memory", "Type something."]),
+    );
+    home.redraw();
+    home.click("command-center-card-0");
+    home.redraw();
+    // Until its session says more, the question alone.
+    home.says("Disk");
+    home.quiet_about("They survive a restart");
+    home.quiet_about("Question 2 of 2");
+
+    home.questionnaire(ONE, two(WHERE));
+    home.says("Question 2 of 2");
+    home.says("Disk, They survive a restart");
+    home.says("drafts/one.json");
+    home.says("Memory, They are lost on quit");
+    home.quiet_about("What was written");
+    home.click("command-center-option-0");
+    assert_eq!(home.sent(ONE, 1), [json!(["a", "Disk"])]);
+}
+
+/// Of two questions that read the same, or with none that does, nothing is
+/// said that may be of another one.
+#[gpui::test]
+fn a_question_that_matches_no_single_one_says_nothing_more(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    let title = format!("Drafts: {WHERE}");
+    home.ask(ONE, "a", titled(&title, &["Disk", "Memory"]));
+    home.redraw();
+    home.click("command-center-card-0");
+    home.questionnaire(ONE, two("Another one?"));
+    home.says("Disk");
+    home.quiet_about("They survive a restart");
+    home.quiet_about(" of 2");
+}
+
+/// A list that takes several is shown, with what is marked, and answered in
+/// its own tab: each mark there is another round of the same question.
+#[gpui::test]
+fn a_list_that_takes_several_is_shown(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    let rows = ["[x] Text", "[ ] Files", "Done", "Type something."];
+    home.ask(ONE, "a", titled(&format!("Keep: {WHAT}"), &rows));
+    home.redraw();
+    home.click("command-center-card-0");
+    home.questionnaire(ONE, two(WHERE));
+    home.says("Question 1 of 2");
+    home.says("Text, What was written, chosen");
+    home.says("Files, not chosen");
+    home.quiet_about("Done");
+    home.says("It takes several options at once");
+    assert!(home.cx.debug_bounds("command-center-option-0").is_none());
+    assert!(home.sent(ONE, 0).is_empty());
+}

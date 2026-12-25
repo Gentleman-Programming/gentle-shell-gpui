@@ -1,7 +1,7 @@
 //! The Command center: the window's first screen, drawn in the place of the
-//! shown tab. A field to talk to a new session or to any of the open ones,
-//! the numbered list of the sessions that need the user, and what the chosen
-//! one is at, with its question to answer from here.
+//! shown tab. One field to talk to a new session or to any of the open ones,
+//! or to answer what it asks; the numbered list of the sessions that need the
+//! user, and what the chosen one is at.
 //!
 //! The workspace owns when it shows, the sessions it lists
 //! ([`CommandCenter::sync`]) and what opens from it
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gentle_core::command_center::{ForYou, OWN_WORDS, SessionEntry, SessionState};
+use gentle_core::command_center::{ForYou, OWN_WORDS, SessionEntry, SessionState, one_line};
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::text::TextViewState;
@@ -25,12 +25,17 @@ use pi_rpc::UiAnswer;
 
 use crate::features::remote::{self, MachineState};
 use crate::features::session::SessionView;
-use crate::features::session::command_center::{NotTaken, QuestionKind, SessionQuestion, Taken};
+use crate::features::session::command_center::{
+    NotTaken, QuestionKind, SessionQuestion, SessionSubagent, Taken,
+};
 use crate::features::workspace::SessionKey;
 use crate::shared::language;
 use map::Map;
 
 pub use view::needs_you_text;
+
+/// The most letters drawn and read out of a text that takes one line or two.
+const LINE_MOST: usize = 400;
 
 /// How long it says that something was sent.
 const SENT_SHOWS: Duration = Duration::from_secs(6);
@@ -63,10 +68,14 @@ pub struct CommandCenter {
     /// The session being read, which is also the one talked to; none is a
     /// new session, with the list in the panel.
     chosen: Option<Chosen>,
-    /// What is being written to each one (`None`: a new session).
-    messages: Vec<(Option<Talk>, Field)>,
-    /// What is being answered to each question.
-    answers: Vec<Draft>,
+    /// What is being written, whoever gets it.
+    message: Entity<TextareaState>,
+    _submit: Subscription,
+    /// What the empty field says.
+    hint: String,
+    /// The messages and answers that didn't arrive and wait for the user,
+    /// who was writing something else.
+    returned: Vec<Returned>,
     /// The name of each one written to, kept for when its session closes.
     titles: HashMap<Talk, String>,
     /// One for each session at most.
@@ -75,16 +84,15 @@ pub struct CommandCenter {
     first: Option<String>,
     /// The messages taken by sessions whose agent isn't up yet.
     on_the_way: Vec<OnTheWay>,
-    /// What came of the last message, under the field.
-    sent: Option<Note>,
-    /// What came of the last answer: under the field, or under the answers
-    /// when it wasn't taken.
-    answered: Option<Note>,
+    /// What came of the last message or answer, under the field.
+    note: Option<Note>,
     /// Takes away what says that something was sent.
     fading: Option<Task<()>>,
     /// Draws again how long the questions wait.
     counting: Option<Task<()>>,
-    /// What the chosen session said, as Markdown.
+    /// The subagent whose session was asked for what it does.
+    reads_agent: Option<(WeakEntity<SessionView>, String)>,
+    /// What the chosen session or subagent said, as Markdown.
     said: Option<Said>,
     /// Whether all of it shows, not only its first lines.
     all_said: bool,
@@ -109,7 +117,7 @@ pub struct CommandCenter {
 
 /// A conversation to write to: the one the session `key` showed when it was
 /// chosen ([`SessionView::conversation_shown`]; 0, a tab's first one, when
-/// its tab isn't built). What is written for it goes to no other.
+/// its tab isn't built). What is sent to it goes to no other.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Talk {
     key: SessionKey,
@@ -127,8 +135,24 @@ enum Place {
     Closed,
 }
 
-/// The conversation and the question being read.
-type OnScreen = (Option<Talk>, Option<String>);
+/// Who gets what is written: a conversation, about one of its subagents when
+/// that is what was chosen.
+#[derive(Clone)]
+struct Recipient {
+    talk: Talk,
+    subagent: Option<SessionSubagent>,
+}
+
+impl Recipient {
+    /// What tells it from any other.
+    fn id(&self) -> (&Talk, Option<&str>) {
+        let subagent = self.subagent.as_ref();
+        (&self.talk, subagent.map(|subagent| subagent.id.as_str()))
+    }
+}
+
+/// The conversation, the subagent and the question being read.
+type OnScreen = (Option<Talk>, Option<String>, Option<String>);
 
 /// A key or a mouse button that went down, once: neither a key that repeats
 /// nor the second click of a double one is another press.
@@ -140,7 +164,7 @@ struct Press {
 }
 
 struct Chosen {
-    talk: Talk,
+    to: Recipient,
     /// The question being read: another one takes its place only when the
     /// user asks for it.
     reading: Option<SessionQuestion>,
@@ -148,19 +172,17 @@ struct Chosen {
 
 struct Said {
     talk: Talk,
+    /// The subagent that said it, instead of its session.
+    subagent: Option<String>,
     text: String,
     drawn: Entity<TextViewState>,
 }
 
-struct Field {
-    input: Entity<TextareaState>,
-    _submit: Subscription,
-}
-
-struct Draft {
-    talk: Talk,
-    question: SessionQuestion,
-    field: Field,
+/// What was sent and didn't arrive.
+struct Returned {
+    to: Option<Recipient>,
+    text: String,
+    why: String,
 }
 
 /// Words for a list that offers to type something: that option is chosen,
@@ -179,11 +201,12 @@ struct OwnWords {
 }
 
 /// A message that waits for the agent of its session. Until it has it, it is
-/// the user's: it goes back to its field when it can't arrive.
+/// the user's: it comes back when it can't arrive.
 struct OnTheWay {
-    /// Whose field it was written in.
-    from: Option<Talk>,
+    /// Who it was written to; none for a new session.
+    to: Option<Recipient>,
     key: SessionKey,
+    /// As the user wrote it.
     text: String,
     agent: WeakEntity<SessionView>,
     _agent: Subscription,
@@ -236,29 +259,44 @@ impl EventEmitter<CommandCenterEvent> for CommandCenter {}
 
 impl CommandCenter {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Like the composer: its new line key adds a line, and Enter sends.
+        let hint = language::text(cx, "command_center.placeholder");
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder(hint.clone())
+        });
+        let submit = cx.subscribe_in(&message, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
+                this.send(window, cx);
+            }
+        });
         Self {
             sessions: Vec::new(),
             agents: HashMap::new(),
             workspace: None,
             for_you: ForYou::default(),
             chosen: None,
-            messages: Vec::new(),
-            answers: Vec::new(),
+            message,
+            _submit: submit,
+            hint,
+            returned: Vec::new(),
             titles: HashMap::new(),
             own_words: Vec::new(),
             first: None,
             on_the_way: Vec::new(),
-            sent: None,
-            answered: None,
+            note: None,
             fading: None,
             counting: None,
+            reads_agent: None,
             said: None,
             all_said: false,
             all_news: Vec::new(),
             panel_focus: cx.focus_handle(),
             had_keyboard: None,
             press: None,
-            drawn: (None, None),
+            drawn: (None, None, None),
             size: Rc::default(),
             map: Map::new(window, cx),
             page: ScrollHandle::new(),
@@ -267,7 +305,7 @@ impl CommandCenter {
     }
 
     /// Take the open `sessions`, the `agents` of those with a built tab, and
-    /// the `workspace` a new one opens in. The choice and the drafts stay.
+    /// the `workspace` a new one opens in. The choice and the text stay.
     pub fn sync(
         &mut self,
         sessions: Vec<SessionEntry<SessionKey>>,
@@ -291,18 +329,33 @@ impl CommandCenter {
         for talk in self.talks() {
             self.name(&talk, cx);
         }
+        // What it does now, or the last that was known of it.
+        if let Some(chosen) = &mut self.chosen
+            && let Some(subagent) = &mut chosen.to.subagent
+            && let Some(agent) = self.agents.get(&chosen.to.talk.key)
+            && let Some(agent) = agent.upgrade()
+        {
+            let mut now = agent.read(cx).subagents().into_iter();
+            if let Some(now) = now.find(|now| now.id == subagent.id) {
+                *subagent = now;
+            }
+        }
         let mut own_words = std::mem::take(&mut self.own_words);
         own_words.retain(|words| self.place(&words.talk, cx) == Place::Here);
         self.own_words = own_words;
+        self.read_agent(true, cx);
     }
 
-    /// The conversations chosen or written to.
+    /// The conversations chosen, or with something written to them that hasn't
+    /// arrived.
     fn talks(&self) -> Vec<Talk> {
-        let chosen = self.chosen.iter().map(|chosen| &chosen.talk);
-        let messages = self.messages.iter().filter_map(|(talk, _)| talk.as_ref());
-        let answers = self.answers.iter().map(|draft| &draft.talk);
+        let waiting = self.on_the_way.iter().map(|way| way.to.as_ref());
+        let returned = self.returned.iter().map(|back| back.to.as_ref());
+        let of = waiting.chain(returned).flatten().map(|to| &to.talk);
+        let own_words = self.own_words.iter().map(|words| &words.talk);
+        let chosen = self.chosen.iter().map(|chosen| &chosen.to.talk);
         let mut talks: Vec<Talk> = Vec::new();
-        for talk in chosen.chain(messages).chain(answers) {
+        for talk in chosen.chain(of).chain(own_words) {
             if !talks.contains(talk) {
                 talks.push(talk.clone());
             }
@@ -352,44 +405,25 @@ impl CommandCenter {
         Place::Closed
     }
 
-    /// Whether something is written for `talk`, in its field or to answer it.
-    fn written(&self, talk: &Talk, cx: &App) -> bool {
-        self.wrote_answer(talk, cx)
-            || self
-                .messages
-                .iter()
-                .any(|(to, field)| to.as_ref() == Some(talk) && !blank(field, cx))
-    }
-
-    fn wrote_answer(&self, talk: &Talk, cx: &App) -> bool {
-        let mut drafts = self.answers.iter();
-        drafts.any(|draft| draft.talk == *talk && !blank(&draft.field, cx))
-    }
-
-    /// What is written for conversations no session shows any more.
-    fn left(&self, cx: &App) -> Vec<(Talk, Place)> {
-        let talks = self.talks().into_iter().map(|talk| {
-            let place = self.place(&talk, cx);
-            (talk, place)
-        });
-        talks
-            .filter(|(talk, place)| *place != Place::Here && self.written(talk, cx))
-            .collect()
+    /// Whether something is written.
+    fn written(&self, cx: &App) -> bool {
+        !self.message.read(cx).value().trim().is_empty()
     }
 
     /// The tab of the chosen session shows another conversation: with nothing
-    /// written for the one it left, go on with it.
+    /// written, go on with it.
     fn follow_tab(&mut self, cx: &App) {
         let Some(from) = self.target() else {
             return;
         };
-        if self.place(&from, cx) != Place::Moved || self.written(&from, cx) {
+        if self.place(&from, cx) != Place::Moved || self.written(cx) {
             return;
         }
         let to = self.talk(&from.key, cx);
-        self.move_talk(&from, &to, cx);
+        self.move_talk(&from, &to);
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = None;
+            chosen.to.subagent = None;
         }
     }
 
@@ -400,55 +434,46 @@ impl CommandCenter {
         self.map.back_to_top(window);
         self.page.set_offset(Point::default());
         self.map_at.set(None);
+        let written = self.written(cx);
         if let Some(talk) = self.target() {
-            let reading = self.to_read(&talk, cx);
-            if let Some(chosen) = &mut self.chosen {
-                chosen.reading = reading;
+            let asks = self.to_read(&talk, cx);
+            if let Some(chosen) = &mut self.chosen
+                && !(written && chosen.reading.is_some())
+            {
+                chosen.reading = asks;
             }
         }
         cx.notify();
     }
 
     /// The session `from` goes by `to` now: its tab was built.
-    pub fn rekey(&mut self, from: &SessionKey, to: SessionKey, cx: &App) {
+    pub fn rekey(&mut self, from: &SessionKey, to: SessionKey) {
         let first = |key| Talk {
             key,
             conversation: 0,
         };
-        self.move_talk(&first(from.clone()), &first(to), cx);
+        self.move_talk(&first(from.clone()), &first(to));
     }
 
-    /// What was chosen, written and put off of `from` is of `to`. Each has one
-    /// message at most: an empty one gives way to the other's.
-    fn move_talk(&mut self, from: &Talk, to: &Talk, cx: &App) {
+    /// What was chosen, written and put off of `from` is of `to`.
+    fn move_talk(&mut self, from: &Talk, to: &Talk) {
         self.for_you.rekey(&from.key, &to.key);
-        if let Some(chosen) = &mut self.chosen
-            && chosen.talk == *from
-        {
-            chosen.talk = to.clone();
+        let chosen = self.chosen.iter_mut().map(|chosen| &mut chosen.to);
+        let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
+        for of in chosen.chain(returned).filter(|of| of.talk == *from) {
+            of.talk = to.clone();
         }
-        let at = |of: &Talk, messages: &[(Option<Talk>, Field)]| {
-            let mut messages = messages.iter();
-            messages.position(|(talk, _)| talk.as_ref() == Some(of))
-        };
-        if let Some(ix) = at(from, &self.messages) {
-            match at(to, &self.messages) {
-                Some(_) if blank(&self.messages[ix].1, cx) => {
-                    self.messages.remove(ix);
-                }
-                Some(old) if blank(&self.messages[old].1, cx) => {
-                    self.messages[ix].0 = Some(to.clone());
-                    self.messages.remove(old);
-                }
-                // Both written: what was for `from` stays in the menu.
-                Some(_) => {}
-                None => self.messages[ix].0 = Some(to.clone()),
-            }
-        }
-        if at(from, &self.messages).is_none()
-            && let Some(title) = self.titles.remove(from)
-        {
+        if let Some(title) = self.titles.remove(from) {
             self.titles.insert(to.clone(), title);
+        }
+    }
+
+    /// What `to` is called: its session, and which of its subagents.
+    fn whose(&self, to: &Recipient) -> String {
+        let title = self.title(&to.talk);
+        match &to.subagent {
+            Some(subagent) => format!("{title} ↳ {}", subagent.name),
+            None => title,
         }
     }
 
@@ -476,27 +501,25 @@ impl CommandCenter {
             });
             if let Some(tab) = tab.map(|(tab, _)| tab.clone()) {
                 let to = self.talk(&tab, cx);
-                self.move_talk(&talk, &to, cx);
+                self.move_talk(&talk, &to);
             }
         }
     }
 
     /// The keyboard goes to the message being written.
-    fn focus_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.message(window, cx);
-        input.update(cx, |input, cx| input.focus(window, cx));
+    fn focus_message(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.message.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn message_focused(&self, window: &Window, cx: &App) -> bool {
+        let focus = self.message.read(cx).focus_handle(cx);
+        focus.is_focused(window)
     }
 
     /// The keyboard comes to the screen: to what had it here, if it is still
     /// shown, else to the message.
     pub fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = self.read().and_then(|(talk, question)| {
-            let draft = self.draft(&talk, &question)?;
-            let shown = self.answer_shown(&talk, &question, cx);
-            shown.then(|| draft.field.input.read(cx).focus_handle(cx))
-        });
         match self.had_keyboard.clone() {
-            Some(had) if Some(&had) == answer.as_ref() => had.focus(window, cx),
             Some(had) if had == self.panel_focus && !self.bare() => had.focus(window, cx),
             Some(had) if self.in_map(&had, cx) && !self.sessions.is_empty() => {
                 had.focus(window, cx)
@@ -528,10 +551,37 @@ impl CommandCenter {
     }
 
     /// The session whose panel is being read, unless its tab went on to
-    /// another conversation.
+    /// another conversation, or it is the panel of a subagent.
     pub fn reading(&self, cx: &App) -> Option<SessionKey> {
-        let talk = self.target()?;
+        let to = self.recipient().filter(|to| to.subagent.is_none())?;
+        let talk = to.talk;
         (self.place(&talk, cx) == Place::Here).then_some(talk.key)
+    }
+
+    /// The screen isn't shown any more: nothing is read for it.
+    pub fn hidden(&mut self, cx: &mut Context<Self>) {
+        self.read_agent(false, cx);
+    }
+
+    /// Have the session of the chosen subagent read what it does, while the
+    /// screen `shows`, and stop with any other.
+    fn read_agent(&mut self, shows: bool, cx: &mut Context<Self>) {
+        let to = self.recipient().filter(|_| shows);
+        let wanted = to.and_then(|to| {
+            let agent = self.agent(&to.talk.key)?;
+            Some((agent.downgrade(), to.subagent?.id))
+        });
+        if wanted == self.reads_agent {
+            return;
+        }
+        let was = std::mem::replace(&mut self.reads_agent, wanted.clone());
+        let other = was.filter(|(was, _)| wanted.as_ref().is_none_or(|(now, _)| now != was));
+        if let Some((agent, _)) = other {
+            let _ = agent.update(cx, |agent, cx| agent.read_subagent(None, cx));
+        }
+        if let Some((agent, id)) = wanted {
+            let _ = agent.update(cx, |agent, cx| agent.read_subagent(Some(&id), cx));
+        }
     }
 
     /// Whether `note` only says that something was sent, and it got there.
@@ -543,14 +593,13 @@ impl CommandCenter {
     /// What time changes on screen: what was sent isn't news for long, and the
     /// questions go on waiting. Nothing is set once it is off screen.
     fn follow_time(&mut self, cx: &mut Context<Self>) {
-        let mut notes = [&self.sent, &self.answered].into_iter().flatten();
-        if self.fading.is_none() && notes.any(|note| self.passes(note)) {
+        let passes = self.note.as_ref().is_some_and(|note| self.passes(note));
+        if self.fading.is_none() && passes {
             self.fading = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SENT_SHOWS).await;
                 let _ = this.update(cx, |this, cx| {
                     this.fading = None;
-                    this.sent = this.sent.take().filter(|note| !this.passes(note));
-                    this.answered = this.answered.take().filter(|note| !this.passes(note));
+                    this.note = this.note.take().filter(|note| !this.passes(note));
                     cx.notify();
                 });
             }));
@@ -567,15 +616,15 @@ impl CommandCenter {
         }
     }
 
-    /// `text`, said in `talk`, as Markdown to draw.
+    /// `text`, said by `to`, as Markdown to draw.
     fn drawn_said(
         &mut self,
-        talk: &Talk,
+        to: &Recipient,
         text: &str,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
         match &mut self.said {
-            Some(said) if said.talk == *talk => {
+            Some(said) if (&said.talk, said.subagent.as_deref()) == to.id() => {
                 if said.text != text {
                     said.text = text.to_string();
                     said.drawn.update(cx, |drawn, cx| drawn.set_text(text, cx));
@@ -585,7 +634,8 @@ impl CommandCenter {
             _ => {
                 let drawn = cx.new(|cx| TextViewState::markdown(text, cx));
                 self.said = Some(Said {
-                    talk: talk.clone(),
+                    talk: to.talk.clone(),
+                    subagent: to.id().1.map(str::to_string),
                     text: text.to_string(),
                     drawn: drawn.clone(),
                 });
@@ -594,8 +644,12 @@ impl CommandCenter {
         }
     }
 
+    fn recipient(&self) -> Option<Recipient> {
+        self.chosen.as_ref().map(|chosen| chosen.to.clone())
+    }
+
     fn target(&self) -> Option<Talk> {
-        self.chosen.as_ref().map(|chosen| chosen.talk.clone())
+        self.recipient().map(|to| to.talk)
     }
 
     fn agent(&self, key: &SessionKey) -> Option<Entity<SessionView>> {
@@ -617,23 +671,26 @@ impl CommandCenter {
         here.then(|| self.asks(&talk.key, cx)).flatten()
     }
 
-    /// The question to show of `talk`: one with an answer half written, else
-    /// the one it asks now.
+    /// The question to show of `talk`: the list whose words are on their way,
+    /// else what it asks now.
     fn to_read(&self, talk: &Talk, cx: &App) -> Option<SessionQuestion> {
-        let mut drafts = self.answers.iter().filter(|draft| draft.talk == *talk);
-        drafts
-            .find(|draft| !blank(&draft.field, cx))
-            .map(|draft| draft.question.clone())
-            .or_else(|| self.asks_in(talk, cx))
+        let mut own_words = self.own_words.iter();
+        let words = own_words.find(|words| words.talk == *talk);
+        let list = words.map(|words| words.list.clone());
+        list.or_else(|| self.asks_in(talk, cx))
     }
 
     fn standing(&self, cx: &App) -> Standing {
         let Some(chosen) = &self.chosen else {
             return Standing::Current;
         };
-        let asks = self.asks_in(&chosen.talk, cx);
+        if chosen.to.subagent.is_some() {
+            return Standing::Current;
+        }
+        let talk = &chosen.to.talk;
+        let asks = self.asks_in(talk, cx);
         match (&chosen.reading, asks) {
-            (Some(reading), _) if self.passing(&chosen.talk, &reading.id) => Standing::Passing,
+            (Some(reading), _) if self.passing(talk, &reading.id) => Standing::Passing,
             (Some(reading), Some(asks)) if reading.id == asks.id => Standing::Current,
             (Some(_), _) => Standing::Gone,
             (None, Some(_)) => Standing::New,
@@ -650,8 +707,12 @@ impl CommandCenter {
     // ── Pressing ────────────────────────────────────────────────────────────
 
     fn on_screen(&self) -> OnScreen {
-        let reading = self.chosen.as_ref().and_then(|c| c.reading.as_ref());
-        (self.target(), reading.map(|question| question.id.clone()))
+        let Some(Chosen { to, reading }) = &self.chosen else {
+            return (None, None, None);
+        };
+        let (talk, subagent) = to.id();
+        let reading = reading.as_ref().map(|question| question.id.clone());
+        (Some(talk.clone()), subagent.map(str::to_string), reading)
     }
 
     fn on_mouse_press(&mut self, event: &MouseDownEvent) {
@@ -659,6 +720,12 @@ impl CommandCenter {
             on: self.drawn.clone(),
             key: None,
         });
+    }
+
+    /// Assistive technology presses what it names, with no mouse nor key.
+    fn pressed_by_assistive(&mut self) {
+        let on = self.drawn.clone();
+        self.press = Some(Press { on, key: None });
     }
 
     fn on_key_press(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
@@ -692,75 +759,66 @@ impl CommandCenter {
     // ── Choosing ────────────────────────────────────────────────────────────
 
     /// Read the session `key`, and talk to it; `None` is the list, and a new
-    /// session. The keyboard goes to the panel.
+    /// session. What is written stays.
     fn choose(&mut self, key: Option<SessionKey>, window: &mut Window, cx: &mut Context<Self>) {
-        let talk = key.map(|key| self.talk(&key, cx));
-        self.read_talk(talk, window, cx);
+        let to = key.map(|key| Recipient {
+            talk: self.talk(&key, cx),
+            subagent: None,
+        });
+        self.choose_to(to, window, cx);
     }
 
-    fn read_talk(&mut self, talk: Option<Talk>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(talk) = &talk {
-            self.name(talk, cx);
+    /// The same by its card, its pill or its subagent's row: the chosen one
+    /// again leaves nobody chosen.
+    fn choose_or_leave(&mut self, to: Recipient, window: &mut Window, cx: &mut Context<Self>) {
+        let again = self.recipient().is_some_and(|now| now.id() == to.id());
+        self.choose_to((!again).then_some(to), window, cx);
+    }
+
+    fn choose_to(&mut self, to: Option<Recipient>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(to) = &to {
+            self.name(&to.talk, cx);
         }
-        self.chosen = talk.map(|talk| Chosen {
-            reading: self.to_read(&talk, cx),
-            talk,
+        self.chosen = to.map(|to| Chosen {
+            reading: self.to_read(&to.talk, cx),
+            to,
         });
-        self.sent = None;
-        self.answered = None;
+        self.note = None;
         self.all_said = false;
-        if let Some(chosen) = &self.chosen {
-            self.map.reveal(&chosen.talk.key);
+        self.reveal_chosen(cx);
+        self.read_agent(true, cx);
+        if self.chosen.is_some() {
             // The panel is over the map there.
             self.page.set_offset(Point::default());
             self.map_at.set(None);
         }
-        self.panel_focus.focus(window, cx);
+        // With the pointer, to write to it. With the keys, where they are.
+        let keys = window.last_input_was_keyboard();
+        if self.chosen.is_some() && !keys {
+            self.focus_message(window, cx);
+        } else if !self.message_focused(window, cx) && !self.map.focus.is_focused(window) {
+            self.panel_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
-    /// Chosen as who to talk to: the keyboard goes to the message for it.
-    fn talk_to(&mut self, talk: Option<Talk>, window: &mut Window, cx: &mut Context<Self>) {
-        self.read_talk(talk, window, cx);
-        self.focus_message(window, cx);
-    }
-
-    /// Leave the question being read for what the session asks now, with
-    /// whatever was written for it. Own words go on to the question that
-    /// asks for them.
+    /// Leave the question being read for what the session asks now. What is
+    /// written stays, for the user to say whether it answers it.
     fn read_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(talk) = self.target().filter(|_| self.may_act()) else {
+        let Some(talk) = self.target().filter(|_| self.pressed()) else {
             return;
         };
-        if let Some((_, read)) = self.read() {
-            let asks = self.asks_in(&talk, cx);
-            let takes = asks.filter(|asks| asks_for_words(&read, asks));
-            let mut drafts = self.answers.iter_mut();
-            let draft = drafts.find(|draft| draft.is(&talk, &read));
-            match (draft, takes) {
-                (Some(draft), Some(asks)) => draft.question = asks,
-                _ => self.answers.retain(|draft| !draft.is(&talk, &read)),
-            }
-        }
-        let reading = self.to_read(&talk, cx);
+        let reading = self.asks_in(&talk, cx);
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = reading;
         }
-        self.answered = None;
-        self.panel_focus.focus(window, cx);
+        self.note = None;
+        if self.answering().is_some() && !window.last_input_was_keyboard() {
+            self.focus_message(window, cx);
+        } else {
+            self.panel_focus.focus(window, cx);
+        }
         cx.notify();
-    }
-
-    /// Discard all that is written for the conversation being read, which no
-    /// session shows any more.
-    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(talk) = self.target().filter(|_| self.may_act()) else {
-            return;
-        };
-        self.messages.retain(|(to, _)| to.as_ref() != Some(&talk));
-        self.answers.retain(|draft| draft.talk != talk);
-        self.titles.remove(&talk);
-        self.choose(None, window, cx);
     }
 
     pub(crate) fn later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -772,154 +830,200 @@ impl CommandCenter {
 
     /// Whether the keyboard is on one of its fields.
     pub fn writing(&self, window: &Window, cx: &App) -> bool {
-        let answers = self.answers.iter().map(|draft| &draft.field);
-        let messages = self.messages.iter().map(|(_, field)| field);
-        let mut fields = messages.chain(answers);
         let search = self.map.search.read(cx).focus_handle(cx);
-        fields.any(|field| field.input.read(cx).focus_handle(cx).is_focused(window))
-            || search.is_focused(window)
+        self.message_focused(window, cx) || search.is_focused(window)
     }
 
-    /// 1 to 9 open that session of the list, unless the user is writing.
+    /// Esc leaves the chosen one. Off the fields, 1 to 9 open that session of
+    /// the list, and any other letter starts a message.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        if self.writing(window, cx) || keystroke.modifiers.modified() {
+        let modifiers = &keystroke.modifiers;
+        let searching = self.writing(window, cx) && !self.message_focused(window, cx);
+        if keystroke.key == "escape" && !modifiers.modified() && !searching {
+            if self.chosen.is_some() {
+                cx.stop_propagation();
+                self.choose(None, window, cx);
+            }
             return;
         }
-        let Some(number @ 1..) = keystroke.key.parse::<usize>().ok() else {
+        let command = modifiers.control || modifiers.platform || modifiers.function;
+        if self.writing(window, cx) || command {
             return;
-        };
-        let key = self.for_you.keys().nth(number - 1).cloned();
-        if key.is_some() {
+        }
+        if let Ok(number) = keystroke.key.parse::<usize>() {
+            let at = number.checked_sub(1);
+            if let Some(key) = at.and_then(|at| self.for_you.keys().nth(at)).cloned() {
+                cx.stop_propagation();
+                self.choose(Some(key), window, cx);
+            }
+            return;
+        }
+        let typed = keystroke.key_char.clone();
+        if let Some(typed) = typed.filter(|typed| !typed.trim().is_empty()) {
             cx.stop_propagation();
-            self.choose(key, window, cx);
+            self.focus_message(window, cx);
+            self.message
+                .update(cx, |input, cx| input.insert(typed, window, cx));
         }
     }
 
     // ── Talking ─────────────────────────────────────────────────────────────
 
-    /// The field for the session talked to.
-    fn message(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
-        self.message_for(self.target(), window, cx)
+    /// The question that what is written answers: the one being read, when it
+    /// takes the user's own words.
+    fn answering(&self) -> Option<(Talk, SessionQuestion)> {
+        let (talk, question) = self.read()?;
+        let takes = match &question.kind {
+            QuestionKind::Write { .. } => true,
+            QuestionKind::Choose(options) => takes_own_words(options),
+            _ => false,
+        };
+        (takes && !self.passing(&talk, &question.id)).then_some((talk, question))
     }
 
-    fn message_for(
-        &mut self,
-        target: Option<Talk>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        if let Some((_, field)) = self.messages.iter().find(|(to, _)| *to == target) {
-            return field.input.clone();
-        }
-        let hint = language::text(cx, "command_center.placeholder");
-        let field = field(hint, Self::send, window, cx);
-        let input = field.input.clone();
-        self.messages.push((target, field));
-        input
+    /// What the empty field says: who gets it, and whether it answers.
+    fn message_hint(&self, cx: &App) -> String {
+        let Some(to) = self.recipient() else {
+            return language::text(cx, "command_center.placeholder");
+        };
+        let says = match (&to.subagent, self.answering()) {
+            (Some(_), _) => "command_center.hint.subagent",
+            (None, Some(_)) => "command_center.hint.answer",
+            (None, None) => "command_center.hint.write",
+        };
+        language::text(cx, says).replace("{}", &self.title(&to.talk))
     }
 
-    /// Send the message to the session talked to. Its field empties only
-    /// once it is taken.
+    /// Empty the field once `text` was taken, unless it says something else
+    /// by now.
+    fn clear(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.message.update(cx, |input, cx| {
+            if input.value().trim() == text {
+                input.set_value("", window, cx);
+            }
+        });
+    }
+
+    /// Send what is written to the chosen one, or answer its question with
+    /// it. The field empties only once it is taken.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.target();
-        let input = self.message(window, cx);
-        let text = input.read(cx).value().trim().to_string();
+        let text = self.message.read(cx).value().trim().to_string();
         if !self.may_act() || text.is_empty() {
             return;
         }
-        self.sent = None;
+        self.note = None;
         cx.notify();
-        let Some(talk) = target else {
+        if let Some((talk, question)) = self.answering() {
+            self.answer_written(talk, question, text, window, cx);
+            return;
+        }
+        let Some(Recipient { talk, .. }) = self.recipient() else {
             cx.emit(CommandCenterEvent::NewSession(text));
             return;
         };
-        let agent = match self.place(&talk, cx) {
+        let why = match self.place(&talk, cx) {
             Place::Here => match self.agent(&talk.key) {
-                Some(agent) => Ok(agent),
+                Some(agent) => return self.give(&agent, &text, window, cx),
                 None => {
                     cx.emit(CommandCenterEvent::OpenBehind(talk.key, text));
                     return;
                 }
             },
-            Place::Moved => Err("command_center.moved"),
-            Place::Away => Err("command_center.refused.away"),
-            Place::Closed => Err("command_center.closed"),
+            Place::Moved => "command_center.moved",
+            Place::Away => "command_center.refused.away",
+            Place::Closed => "command_center.closed",
         };
-        let agent = match agent {
-            Ok(agent) => agent,
-            Err(why) => {
-                self.sent = Some(Note::refused(language::text(cx, why)));
-                return;
-            }
-        };
-        self.give(talk, &agent, &text, window, cx);
+        self.note = Some(Note::refused(language::text(cx, why)));
     }
 
     /// The session talked to has its tab now: send it `text`.
     pub fn send_opened(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let talk = self.target();
-        let agent = talk.as_ref().and_then(|talk| self.agent(&talk.key));
-        if let (Some(talk), Some(agent)) = (talk, agent) {
-            self.give(talk, &agent, text, window, cx);
-        } else {
-            let why = language::text(cx, "command_center.refused.no_tab");
-            self.sent = Some(Note::refused(why));
+        match self.target().and_then(|talk| self.agent(&talk.key)) {
+            Some(agent) => self.give(&agent, text, window, cx),
+            None => {
+                let why = language::text(cx, "command_center.refused.no_tab");
+                self.note = Some(Note::refused(why));
+            }
         }
         cx.notify();
     }
 
-    /// Send `text`, written for `talk`, to its `agent`.
+    /// Send `text` to `agent`, the chosen session's.
     fn give(
         &mut self,
-        talk: Talk,
         agent: &Entity<SessionView>,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let taken = agent.update(cx, |agent, cx| agent.send_message(text, window, cx));
+        let Some(to) = self.recipient() else {
+            return;
+        };
+        // The session is told which of its subagents it is about: they listen
+        // to nobody else.
+        let about = to.subagent.as_ref().map(|subagent| {
+            let (says, task) = match &subagent.label {
+                Some(task) => ("command_center.about_task", one_line(task, LINE_MOST)),
+                None => ("command_center.about", String::new()),
+            };
+            language::text(cx, says)
+                .replacen("{name}", &subagent.name, 1)
+                .replacen("{task}", &task, 1)
+                .replacen("{text}", text, 1)
+        });
+        let sends = about.as_deref().unwrap_or(text);
+        let taken = agent.update(cx, |agent, cx| agent.send_message(sends, window, cx));
         self.fading = None;
-        self.sent = Some(match taken {
+        self.note = Some(match taken {
             Ok(when) => {
-                let input = self.message_for(Some(talk.clone()), window, cx);
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+                self.clear(text, window, cx);
                 if when == Taken::OnceUp {
-                    self.follow_message(Some(talk.clone()), talk.key.clone(), agent, text, cx);
+                    let key = to.talk.key.clone();
+                    self.follow_message(Some(to.clone()), key, agent, text, cx);
                 }
-                let said = match when {
-                    Taken::Now => "command_center.sent",
-                    Taken::OnceUp => "command_center.sent_once_up",
-                };
-                let said = language::text(cx, said).replace("{}", &self.title(&talk));
                 Note {
-                    to: Some(talk.key),
-                    ..Note::said(said)
+                    to: Some(to.talk.key.clone()),
+                    ..Note::said(self.sent_text(&to, when, cx))
                 }
             }
             Err(why) => Note::refused(refusal(why, cx)),
         });
     }
 
+    /// That a message to `to` was sent.
+    fn sent_text(&self, to: &Recipient, when: Taken, cx: &App) -> String {
+        let title = self.title(&to.talk);
+        match (when, &to.subagent) {
+            (Taken::Now, Some(subagent)) => language::text(cx, "command_center.sent_about")
+                .replacen("{}", &title, 1)
+                .replacen("{}", &subagent.name, 1),
+            (Taken::Now, None) => language::text(cx, "command_center.sent").replace("{}", &title),
+            (Taken::OnceUp, _) => {
+                language::text(cx, "command_center.sent_once_up").replace("{}", &title)
+            }
+        }
+    }
+
     /// Wait for `agent`, of the session `key`, to get `text`.
     fn follow_message(
         &mut self,
-        from: Option<Talk>,
+        to: Option<Recipient>,
         key: SessionKey,
         agent: &Entity<SessionView>,
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let to = key.clone();
+        let written_to = to.clone();
         let got = cx.observe(agent, move |this, agent, cx| {
             if !agent.read(cx).holds_message() {
                 this.on_the_way.retain(|message| message.agent != agent);
-                this.arrived(&to, cx);
+                this.arrived(written_to.as_ref(), cx);
             }
             cx.notify();
         });
         self.on_the_way.push(OnTheWay {
-            from,
+            to,
             key,
             text: text.to_string(),
             agent: agent.downgrade(),
@@ -927,18 +1031,65 @@ impl CommandCenter {
         });
     }
 
-    /// The agent of `key` got the message: the note no longer says that it
+    /// The agent of `to` got the message: the note no longer says that it
     /// waits.
-    fn arrived(&mut self, key: &SessionKey, cx: &App) {
-        let Some(talk) = self.target().filter(|talk| talk.key == *key) else {
+    fn arrived(&mut self, to: Option<&Recipient>, cx: &App) {
+        let Some(to) = to else {
             return;
         };
-        let said = language::text(cx, "command_center.sent").replace("{}", &self.title(&talk));
-        if let Some(note) = &mut self.sent
-            && note.to.as_ref() == Some(key)
+        let said = self.sent_text(to, Taken::Now, cx);
+        let chosen = self.target().is_some_and(|talk| talk == to.talk);
+        if let Some(note) = &mut self.note
+            && chosen
+            && note.to.as_ref() == Some(&to.talk.key)
         {
             note.text = said;
         }
+    }
+
+    /// `text`, sent to `to`, didn't arrive: it is in the field again, unless
+    /// the user went on with something else. Then it waits to be put back.
+    fn come_back(
+        &mut self,
+        to: Option<Recipient>,
+        text: String,
+        why: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.recipient();
+        let here = now.as_ref().map(Recipient::id) == to.as_ref().map(Recipient::id);
+        if here && !self.written(cx) {
+            self.message
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.note = Some(Note::refused(why));
+        } else {
+            self.returned.push(Returned { to, text, why });
+        }
+        cx.notify();
+    }
+
+    /// The returned message `ix` goes back to the field, after what is there,
+    /// and to who it was for.
+    fn put_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pressed() || ix >= self.returned.len() {
+            return;
+        }
+        let Returned { to, mut text, .. } = self.returned.remove(ix);
+        let there = to
+            .as_ref()
+            .is_none_or(|to| self.place(&to.talk, cx) == Place::Here);
+        if there {
+            self.choose_to(to, window, cx);
+        }
+        self.message.update(cx, |input, cx| {
+            if !input.value().trim().is_empty() {
+                text = format!("{}\n{text}", input.value());
+            }
+            input.set_value(text, window, cx)
+        });
+        self.focus_message(window, cx);
+        cx.notify();
     }
 
     /// Take back the messages whose session closed, or whose agent stopped,
@@ -952,33 +1103,18 @@ impl CommandCenter {
                     continue;
                 }
                 Some(agent) => agent.update(cx, |agent, _| agent.take_waiting_message()),
-                None => Some(message.text),
+                None => Some(String::new()),
             };
-            let Some(mut text) = text else {
+            // The agent holds what it was sent, which names the subagent.
+            if text.is_none() {
                 continue;
-            };
-            let input = self.message_for(message.from.clone(), window, cx);
-            input.update(cx, |input, cx| {
-                if !input.value().trim().is_empty() {
-                    text = format!("{text}\n{}", input.value());
-                }
-                input.set_value(text, window, cx)
-            });
-            let mut why = language::text(
-                cx,
-                match open {
-                    true => "command_center.refused.not_up",
-                    false => "command_center.refused.closed",
-                },
-            );
-            if message.from != self.target() {
-                let whose = match &message.from {
-                    Some(talk) => self.title(talk),
-                    None => language::text(cx, "command_center.new_session"),
-                };
-                why = format!("{whose}: {why}");
             }
-            self.sent = Some(Note::refused(why));
+            let why = match open {
+                true => "command_center.refused.not_up",
+                false => "command_center.refused.closed",
+            };
+            let why = language::text(cx, why);
+            self.come_back(message.to, message.text, why, window, cx);
         }
     }
 
@@ -996,7 +1132,7 @@ impl CommandCenter {
     pub fn no_folder(&mut self, cx: &mut Context<Self>) {
         if self.first.take().is_some() {
             let why = language::text(cx, "command_center.refused.no_folder");
-            self.sent = Some(Note::refused(why));
+            self.note = Some(Note::refused(why));
             cx.notify();
         }
     }
@@ -1011,15 +1147,11 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) {
         self.follow_message(None, key.clone(), agent, text, cx);
-        if let Some((_, field)) = self.messages.iter().find(|(to, _)| to.is_none()) {
-            field
-                .input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        }
+        self.clear(text, window, cx);
         let workspace = self.workspace.as_deref().unwrap_or_default();
         let said = language::text(cx, "command_center.sent_new").replace("{}", workspace);
         self.fading = None;
-        self.sent = Some(Note {
+        self.note = Some(Note {
             open: Some(key),
             ..Note::said(said)
         });
@@ -1032,7 +1164,7 @@ impl CommandCenter {
             NotTaken::Empty => refusal(why, cx),
             _ => language::text(cx, "command_center.refused.new"),
         };
-        self.sent = Some(Note::refused(why));
+        self.note = Some(Note::refused(why));
         cx.notify();
     }
 
@@ -1041,78 +1173,33 @@ impl CommandCenter {
         let Some(talk) = self.target().filter(|_| self.pressed()) else {
             return;
         };
-        let reading = self.to_read(&talk, cx);
+        let reading = self.asks_in(&talk, cx);
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = reading;
+            chosen.to.subagent = None;
         }
-        match self.read() {
-            Some((_, question)) if self.answer_shown(&talk, &question, cx) => {
-                let input = self.answer_field(&talk, &question, window, cx);
-                input.update(cx, |input, cx| input.focus(window, cx));
-            }
-            _ => self.panel_focus.focus(window, cx),
+        self.read_agent(true, cx);
+        match self.answering() {
+            Some(_) => self.focus_message(window, cx),
+            None => self.panel_focus.focus(window, cx),
         }
         cx.notify();
     }
 
     // ── Answering ───────────────────────────────────────────────────────────
 
-    fn draft(&self, talk: &Talk, question: &SessionQuestion) -> Option<&Draft> {
-        self.answers.iter().find(|draft| draft.is(talk, question))
-    }
-
-    /// Whether the field that answers `question`, the one being read of
-    /// `talk`, is on screen: once it is gone, only with something in it.
-    fn answer_shown(&self, talk: &Talk, question: &SessionQuestion, cx: &App) -> bool {
-        let writes = match &question.kind {
-            QuestionKind::Write { .. } => true,
-            QuestionKind::Choose(options) => takes_own_words(options),
-            _ => false,
-        };
-        let draft = self.draft(talk, question);
-        let wrote = draft.is_some_and(|draft| !blank(&draft.field, cx));
-        writes && (self.standing(cx) != Standing::Gone || wrote)
-    }
-
-    /// The field that answers `question` of `talk`.
-    fn answer_field(
-        &mut self,
-        talk: &Talk,
-        question: &SessionQuestion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        if let Some(draft) = self.draft(talk, question) {
-            return draft.field.input.clone();
-        }
-        let hint = match &question.kind {
-            QuestionKind::Write {
-                placeholder: Some(hint),
-            } => hint.clone(),
-            _ => language::text(cx, "command_center.own_words"),
-        };
-        let field = field(hint, Self::answer_written, window, cx);
-        let input = field.input.clone();
-        // The empty ones of questions already left are of no use.
-        let mut drafts = std::mem::take(&mut self.answers);
-        drafts.retain(|draft| !blank(&draft.field, cx));
-        drafts.push(Draft {
-            talk: talk.clone(),
-            question: question.clone(),
-            field,
-        });
-        self.answers = drafts;
-        input
-    }
-
     /// The session and the question being read, when it can be answered.
     fn read(&self) -> Option<(Talk, SessionQuestion)> {
         let chosen = self.chosen.as_ref()?;
-        Some((chosen.talk.clone(), chosen.reading.clone()?))
+        if chosen.to.subagent.is_some() {
+            return None;
+        }
+        Some((chosen.to.talk.clone(), chosen.reading.clone()?))
     }
 
-    /// Answer the question being read, said as `words`, and go on to the
-    /// next session. When it is no longer the one asked, nothing is sent.
+    /// Answer the question being read with one of its options, said as
+    /// `words`, and go on to the next session. When it is no longer the one
+    /// asked, nothing is sent.
     fn answer(
         &mut self,
         answer: UiAnswer,
@@ -1124,13 +1211,13 @@ impl CommandCenter {
             return;
         };
         if self.deliver(&talk, &question, answer, window, cx) {
-            self.went(&talk, &question, words, cx);
+            self.went(&talk, words, cx);
             let next = self.for_you.next_after(&talk.key).cloned();
             self.go_to_next(next, window, cx);
         }
     }
 
-    /// Give `answer` to `question` of `talk`; when it isn't taken, the panel
+    /// Give `answer` to `question` of `talk`; when it isn't taken, the note
     /// says why.
     fn deliver(
         &mut self,
@@ -1140,7 +1227,7 @@ impl CommandCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.answered = None;
+        self.note = None;
         cx.notify();
         let here = self.place(talk, cx) == Place::Here;
         let agent = self.agent(&talk.key).filter(|_| here);
@@ -1158,26 +1245,18 @@ impl CommandCenter {
             } else {
                 "command_center.not_sent"
             };
-            self.answered = Some(Note::refused(language::text(cx, why)));
+            self.note = Some(Note::refused(language::text(cx, why)));
         }
         delivered
     }
 
-    /// `question` of `talk` was answered with `words`: its draft goes, and the
-    /// panel says so.
-    fn went(
-        &mut self,
-        talk: &Talk,
-        question: &SessionQuestion,
-        words: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.answers.retain(|draft| !draft.is(talk, question));
+    /// The question of `talk` was answered with `words`: the note says so.
+    fn went(&mut self, talk: &Talk, words: &str, cx: &mut Context<Self>) {
         let said = language::text(cx, "command_center.sent_answer")
             .replacen("{}", &self.title(talk), 1)
             .replacen("{}", words, 1);
         self.fading = None;
-        self.answered = Some(Note::said(said));
+        self.note = Some(Note::said(said));
         cx.notify();
     }
 
@@ -1188,61 +1267,55 @@ impl CommandCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let went = self.answered.take();
+        let went = self.note.take();
         self.choose(next, window, cx);
-        self.answered = went;
+        self.note = went;
     }
 
-    /// Answer with what is written. A list takes none of it: the words wait
-    /// for the question that choosing [`OWN_WORDS`] asks.
-    fn answer_written(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((talk, question)) = self.read() else {
+    /// Answer `question` of `talk` with `text`, which is in the field. A list
+    /// takes none of it: the words wait for the question that choosing
+    /// [`OWN_WORDS`] asks.
+    fn answer_written(
+        &mut self,
+        talk: Talk,
+        question: SessionQuestion,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = matches!(question.kind, QuestionKind::Choose(_));
+        let words = if list { OWN_WORDS } else { &text };
+        let answer = UiAnswer::Value(words.into());
+        if !self.deliver(&talk, &question, answer, window, cx) {
+            return;
+        }
+        self.clear(&text, window, cx);
+        if !list {
+            self.went(&talk, &text, cx);
+            let next = self.for_you.next_after(&talk.key).cloned();
+            self.go_to_next(next, window, cx);
+            return;
+        }
+        let Some(agent) = self.agent(&talk.key) else {
             return;
         };
-        let input = self.answer_field(&talk, &question, window, cx);
-        let text = input.read(cx).value().trim().to_string();
-        if text.is_empty() || self.passing(&talk, &question.id) {
-            return;
-        }
-        match &question.kind {
-            QuestionKind::Write { .. } => {
-                self.answer(UiAnswer::Value(text.clone()), &text, window, cx)
-            }
-            QuestionKind::Choose(options) if takes_own_words(options) => {
-                if !self.may_act() {
-                    return;
-                }
-                let Some(agent) = self.agent(&talk.key) else {
-                    let gone = language::text(cx, "command_center.not_sent");
-                    self.answered = Some(Note::refused(gone));
-                    cx.notify();
-                    return;
-                };
-                let choice = UiAnswer::Value(OWN_WORDS.into());
-                if !self.deliver(&talk, &question, choice, window, cx) {
-                    return;
-                }
-                let of = talk.clone();
-                self.own_words.retain(|words| words.talk != talk);
-                self.own_words.push(OwnWords {
-                    ran: agent.read(cx).is_running(),
-                    behind: self.for_you.after(&talk.key).cloned().collect(),
-                    _agent: cx.observe_in(&agent, window, move |this, _, window, cx| {
-                        this.pass_own_words(&of, window, cx)
-                    }),
-                    talk: talk.clone(),
-                    list: question,
-                    text,
-                });
-                self.pass_own_words(&talk, window, cx);
-            }
-            _ => {}
-        }
+        let of = talk.clone();
+        self.own_words.push(OwnWords {
+            ran: agent.read(cx).is_running(),
+            behind: self.for_you.after(&talk.key).cloned().collect(),
+            _agent: cx.observe_in(&agent, window, move |this, _, window, cx| {
+                this.pass_own_words(&of, window, cx)
+            }),
+            talk: talk.clone(),
+            list: question,
+            text,
+        });
+        self.pass_own_words(&talk, window, cx);
     }
 
     /// Give the user's words to the question of `talk` that asks for them.
     /// Once something else is asked, the list is back, the run is over or the
-    /// agent stopped, it won't come: the words stay in their field.
+    /// agent stopped, it won't come: the words come back.
     fn pass_own_words(&mut self, talk: &Talk, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.own_words.iter().position(|w| w.talk == *talk) else {
             return;
@@ -1263,8 +1336,8 @@ impl CommandCenter {
                 let answer = UiAnswer::Value(words.text.clone());
                 if self.deliver(talk, asks, answer, window, cx) {
                     self.words_went(words, window, cx);
-                } else if let Some(why) = self.answered.take() {
-                    self.words_failed(talk, &words.list, why.text, cx);
+                } else if let Some(why) = self.note.take() {
+                    self.words_failed(words, why.text, window, cx);
                 }
                 return;
             }
@@ -1272,24 +1345,23 @@ impl CommandCenter {
             Some(asks) if asks.id == words.list.id => "command_center.own_words_again",
             _ => "command_center.own_words_lost",
         };
-        let list = self.own_words.remove(at).list;
-        self.words_failed(talk, &list, language::text(cx, why), cx);
+        let words = self.own_words.remove(at);
+        self.words_failed(words, language::text(cx, why), window, cx);
     }
 
-    /// The panel says `why` the words for `list` of `talk` weren't passed on,
-    /// and whose they were when it shows something else.
+    /// The `words` weren't passed on, and `why`.
     fn words_failed(
         &mut self,
-        talk: &Talk,
-        list: &SessionQuestion,
-        mut why: String,
+        words: OwnWords,
+        why: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.reads(talk, list) {
-            why = format!("{}: {why}", self.title(talk));
-        }
-        self.answered = Some(Note::refused(why));
-        cx.notify();
+        let to = Recipient {
+            talk: words.talk,
+            subagent: None,
+        };
+        self.come_back(Some(to), words.text, why, window, cx);
     }
 
     fn reads(&self, talk: &Talk, question: &SessionQuestion) -> bool {
@@ -1298,16 +1370,18 @@ impl CommandCenter {
     }
 
     /// The user's `words` reached their question. The next session opens only
-    /// while the keyboard waits in the panel they were sent from: it comes on
-    /// its own, and the user may be writing somewhere else by now.
+    /// while the keyboard waits where they were sent from, with nothing
+    /// written since: it comes on its own, and the user may be on something
+    /// else by now.
     fn words_went(&mut self, words: OwnWords, window: &mut Window, cx: &mut Context<Self>) {
         let reading = self.reads(&words.talk, &words.list);
-        let waiting = self.panel_focus.contains_focused(window, cx);
-        self.went(&words.talk, &words.list, &words.text, cx);
+        let there =
+            self.message_focused(window, cx) || self.panel_focus.contains_focused(window, cx);
+        self.went(&words.talk, &words.text, cx);
         if !reading {
             return;
         }
-        if waiting {
+        if there && !self.written(cx) {
             let mut behind = words.behind.iter();
             let next = behind.find(|key| self.for_you.number(key).is_some());
             let next = next.or_else(|| self.for_you.next_after(&words.talk.key));
@@ -1318,23 +1392,20 @@ impl CommandCenter {
         }
     }
 
-    /// Stop waiting to pass on the words for the list being read, which stay
-    /// to be edited.
+    /// Stop waiting to pass on the words for the list being read, which come
+    /// back to be edited.
     fn keep_own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((talk, list)) = self.read() else {
+        let Some((talk, _)) = self.read().filter(|_| self.pressed()) else {
             return;
         };
-        self.own_words.retain(|words| words.talk != talk);
-        let input = self.answer_field(&talk, &list, window, cx);
-        input.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
-    }
-}
-
-impl Draft {
-    /// Whether it answers `question` of `talk`.
-    fn is(&self, talk: &Talk, question: &SessionQuestion) -> bool {
-        self.talk == *talk && self.question.id == question.id
+        let mut own_words = self.own_words.iter();
+        let Some(at) = own_words.position(|words| words.talk == talk) else {
+            return;
+        };
+        let words = self.own_words.remove(at);
+        let why = language::text(cx, "command_center.own_words_kept");
+        self.words_failed(words, why, window, cx);
+        self.focus_message(window, cx);
     }
 }
 
@@ -1349,35 +1420,6 @@ fn asks_for_words(list: &SessionQuestion, asks: &SessionQuestion) -> bool {
 /// Whether a list of `options` offers to answer in the user's own words.
 fn takes_own_words(options: &[String]) -> bool {
     options.iter().any(|option| option == OWN_WORDS)
-}
-
-fn blank(field: &Field, cx: &App) -> bool {
-    field.input.read(cx).value().trim().is_empty()
-}
-
-/// A field like the composer: its new line key adds a line, and Enter runs
-/// `submit`.
-fn field(
-    hint: String,
-    submit: impl Fn(&mut CommandCenter, &mut Window, &mut Context<CommandCenter>) + 'static,
-    window: &mut Window,
-    cx: &mut Context<CommandCenter>,
-) -> Field {
-    let input = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .auto_grow(1, 6)
-            .submit_on_enter(true)
-            .placeholder(hint)
-    });
-    let submitted = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
-        if let InputEvent::PressEnter { shift: false, .. } = event {
-            submit(this, window, cx);
-        }
-    });
-    Field {
-        input,
-        _submit: submitted,
-    }
 }
 
 /// Why a session didn't take a message.

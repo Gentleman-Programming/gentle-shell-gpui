@@ -990,7 +990,7 @@ mod tests {
     }
 
     /// S6: a machine that drops out of reach doesn't close the session being
-    /// written to, and its draft can still be reached.
+    /// written to: it is still the one chosen, and what was written stays.
     #[gpui_kit::test]
     fn a_session_out_of_reach_is_not_closed(cx: &mut TestAppContext) {
         let (workspace, mut cx, _) = launched(cx);
@@ -1020,8 +1020,7 @@ mod tests {
         );
         assert!(said.contains("for far away"));
         assert!(!said.contains("This session closed"), "{said}");
-        click(&mut cx, "command-center-target");
-        assert!(heard(&mut cx).contains("· out of reach"));
+        assert!(said.contains("Its machine is out of reach.\""), "{said}");
     }
 
     /// Each key opens its session: the tab that has it, or a tab following

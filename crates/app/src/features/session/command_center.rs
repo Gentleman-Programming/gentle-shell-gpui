@@ -5,10 +5,16 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use gentle_core::activity::ThreadItem;
+use gentle_core::command_center::AgentNumbers;
+use gentle_core::questionnaire;
+use gentle_core::text::first_line;
+use gentle_core::tools;
 use gentle_core::transcript::{Block, Dirty, Item};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
 use pi_rpc::remote::relay::SessionInfo;
+use serde_json::Value;
 
 use super::SessionView;
 use super::state::BackendStatus;
@@ -61,18 +67,91 @@ pub(crate) enum QuestionKind {
     OpenSession,
 }
 
+/// What a session told about a question, to answer it knowing more.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct QuestionContext {
+    /// Which one it is, from 1, and of how many, when they were asked in one
+    /// go.
+    pub(crate) step: Option<(usize, usize)>,
+    pub(crate) options: Vec<QuestionOption>,
+    /// It takes several options.
+    pub(crate) several: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct QuestionOption {
+    pub(crate) label: String,
+    pub(crate) description: Option<String>,
+    /// How it would look, as text.
+    pub(crate) preview: Option<String>,
+    pub(crate) marked: bool,
+}
+
 /// One of a session's subagents.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionSubagent {
     pub(crate) id: String,
-    /// The agent it runs (`explore`).
-    pub(crate) agent: String,
-    /// What it was started for, when that is known.
+    /// The agent it runs (`explore`), with its number when its session
+    /// launched more of them ([`AgentNumbers`]).
+    pub(crate) name: String,
+    /// What it was started for, when that is known: its label, else the start
+    /// of its task.
     pub(crate) label: Option<String>,
     pub(crate) state: SubagentState,
     /// The last step it reported, unless it only repeats its state.
     pub(crate) doing: Option<String>,
 }
+
+/// What a subagent is about, to read before writing to its session.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SubagentContext {
+    pub(crate) needs: Needs,
+    /// What it was asked to do.
+    pub(crate) asked: Option<String>,
+    pub(crate) did: Did,
+    /// The last thing it said: its result, once it finished.
+    pub(crate) said: Option<String>,
+    /// Why it failed.
+    pub(crate) failure: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Needs {
+    /// Nothing: it works, or it ended.
+    Nothing,
+    /// Its turn to start.
+    Turn,
+    /// An answer, to this question when it is known.
+    Answer(Option<String>),
+}
+
+/// What is known of what a subagent did.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Did {
+    /// It was asked for, and it didn't come yet.
+    Reading,
+    /// Its latest steps, and whether there were `more` before.
+    Steps { steps: Vec<Step>, more: bool },
+    /// Its session can't tell.
+    Unreadable,
+}
+
+/// A tool a subagent used.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Step {
+    pub(crate) text: String,
+    pub(crate) running: bool,
+    pub(crate) failed: bool,
+}
+
+/// The steps of a subagent told at most.
+const STEPS: usize = 6;
+
+/// The most letters of a task that stand for a label.
+const TASK_START: usize = 120;
+
+/// With it a subagent asks its session, and waits for the reply.
+const ASKS_SESSION: &str = "subagent_parent_message";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubagentState {
@@ -171,6 +250,91 @@ impl SessionView {
         })
     }
 
+    /// What its session told about `question`: the feed describes the whole
+    /// questionnaire, and only the one that reads the same says anything.
+    pub(crate) fn question_context(&self, question: &SessionQuestion) -> QuestionContext {
+        let sections = self.desktop.sections();
+        let feed = sections.questionnaire().or_else(|| {
+            // Without a dialog, the question itself is the feed's.
+            sections.pending_question(Instant::now())
+        });
+        let found = feed.and_then(|feed| {
+            let asked = feed.questions.iter();
+            let mut asked = asked
+                .map(|asked| (asked.header.as_deref(), asked.question.as_str()))
+                .collect::<Vec<_>>();
+            // Without a dialog, it is the first one of the feed.
+            if question.id == feed.opened_at {
+                return (!asked.is_empty()).then_some((feed, 0));
+            }
+            // It looks for one among several: the only one is found too.
+            asked.push((None, ""));
+            let step = questionnaire::step(&question.title, asked.into_iter())?;
+            (step.index < feed.questions.len()).then_some((feed, step.index))
+        });
+        let told = found.map(|(feed, at)| &feed.questions[at]);
+        let dialog = self.extension.dialogs.front();
+        let dialog = dialog.filter(|dialog| dialog.id == question.id);
+        let rows: Vec<(bool, &str)> = match dialog.map(|dialog| &dialog.method) {
+            Some(UiMethod::Select { options, .. }) => match question.kind {
+                QuestionKind::OpenSession => {
+                    options.iter().filter_map(|o| checkbox_option(o)).collect()
+                }
+                _ => options.iter().map(|option| (false, &option[..])).collect(),
+            },
+            Some(_) => Vec::new(),
+            None => {
+                let told = told.iter().flat_map(|told| &told.options);
+                told.map(|option| (false, &option.label[..])).collect()
+            }
+        };
+        let previews = found.and_then(|(feed, at)| {
+            let call = self.tool_args(feed.tool_call_id.as_deref()?)?;
+            call["questions"][at]["options"].as_array()
+        });
+        let options = rows.into_iter().enumerate().map(|(ix, (marked, label))| {
+            // The feed cuts long labels.
+            let same = |known: &str| match known.strip_suffix('…') {
+                Some(cut) => label.starts_with(cut),
+                None => label == known,
+            };
+            let told = told.and_then(|told| told.options.get(ix));
+            let described = told.filter(|option| same(&option.label));
+            let previewed = previews.and_then(|options| options.get(ix));
+            let previewed = previewed.filter(|option| option["label"] == label);
+            QuestionOption {
+                label: label.to_string(),
+                description: described.and_then(|option| option.description.clone()),
+                preview: previewed
+                    .and_then(|option| option["preview"].as_str())
+                    .map(str::to_string),
+                marked,
+            }
+        });
+        let options = options.collect();
+        let asks_several = matches!(question.kind, QuestionKind::OpenSession);
+        QuestionContext {
+            step: found
+                .map(|(feed, at)| (at + 1, feed.questions.len()))
+                .filter(|(_, total)| *total > 1),
+            several: asks_several
+                && match dialog {
+                    Some(dialog) => matches!(dialog.method, UiMethod::Select { .. }),
+                    None => told.is_some_and(|told| told.multi),
+                },
+            options,
+        }
+    }
+
+    /// The arguments of the tool call `id` of the conversation on screen.
+    fn tool_args(&self, id: &str) -> Option<&Value> {
+        let transcript = self.history.live().unwrap_or(&self.transcript);
+        transcript.items.iter().rev().find_map(|item| match item {
+            Item::Tool { call_id, args, .. } if call_id == id => Some(args),
+            _ => None,
+        })
+    }
+
     /// Whether the Command center shows in its window, and so what the session
     /// asks, its tasks and how it ended: no toast repeats it.
     pub(super) fn told_by_command_center(&self, cx: &App) -> bool {
@@ -247,18 +411,122 @@ impl SessionView {
     }
 
     pub(crate) fn subagents(&self) -> Vec<SessionSubagent> {
-        self.helpers()
+        let helpers = self.helpers();
+        let mut numbers = self.agents_panel.numbers.borrow_mut();
+        let conversation = self.conversation_shown();
+        if numbers.0 != conversation {
+            *numbers = (conversation, AgentNumbers::default());
+        }
+        let listed = helpers.iter();
+        let listed = listed.map(|helper| (helper.id(), helper.agent(), helper.launched_at()));
+        numbers.1.see(listed);
+        let start = |task: &str| first_line(task.trim(), TASK_START);
+        helpers
             .iter()
             .map(|helper| SessionSubagent {
                 id: helper.id().to_string(),
-                agent: helper.agent().to_string(),
-                label: helper.label().map(str::to_string),
+                name: numbers.1.name(helper.id(), helper.agent()),
+                label: helper
+                    .label()
+                    .filter(|label| !label.trim().is_empty())
+                    .map(str::to_string)
+                    .or_else(|| helper.prompt().map(start))
+                    .filter(|label| !label.is_empty()),
                 state: SubagentState::of(helper.status()),
                 doing: helper
                     .last_step()
                     .filter(|step| *step != helper.status().replace('_', " ")),
             })
             .collect()
+    }
+
+    /// Read what the subagent `id` does while the Command center shows it, or
+    /// stop reading. Only this asks for it, and only when the
+    /// `gentle-agents` widget doesn't have it.
+    pub(crate) fn read_subagent(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        if self.agents_panel.read_outside.as_deref() != id {
+            self.agents_panel.read_outside = id.map(str::to_string);
+            self.sync_subagent_thread(cx);
+        }
+    }
+
+    /// What the subagent `id` is about; none once it isn't listed.
+    pub(crate) fn subagent_context(&self, id: &str) -> Option<SubagentContext> {
+        let helpers = self.helpers();
+        let helper = helpers.iter().find(|helper| helper.id() == id)?;
+        let output = self.desktop.output();
+        let read = output.thread().filter(|read| read.id == id);
+        let (thread, cut) = match (helper.live(), read) {
+            (Some(live), _) => (Some(&live.thread), false),
+            (None, Some(read)) => (read.thread.as_ref(), read.truncated),
+            (None, None) => (None, false),
+        };
+        let items = thread.map(|thread| &thread.items[..]).unwrap_or_default();
+        let question = items.iter().rev().find_map(|item| match item {
+            ThreadItem::Tool {
+                name,
+                args,
+                running: true,
+                ..
+            } if name == ASKS_SESSION => {
+                let args: Value = serde_json::from_str(args).unwrap_or_default();
+                // A notification waits for nobody.
+                let asks = args["kind"] != "notification";
+                asks.then(|| args["message"].as_str().map(str::to_string))
+            }
+            _ => None,
+        });
+        let needs = match (helper.status(), question) {
+            (_, Some(question)) if helper.is_active() => Needs::Answer(question),
+            ("waiting", _) => Needs::Answer(None),
+            ("queued", _) => Needs::Turn,
+            _ => Needs::Nothing,
+        };
+        let did = match thread {
+            Some(thread) => {
+                let steps = items.iter().filter_map(step).collect::<Vec<_>>();
+                let from = steps.len().saturating_sub(STEPS);
+                Did::Steps {
+                    more: cut || thread.dropped > 0 || from > 0,
+                    steps: steps.into_iter().skip(from).collect(),
+                }
+            }
+            None if read.is_some_and(|read| read.failure.is_some()) => Did::Unreadable,
+            None if output.thread_supported() => Did::Reading,
+            None => Did::Unreadable,
+        };
+        let said = items.iter().rev().find_map(|item| match item {
+            ThreadItem::Text { text } if !text.trim().is_empty() => Some(text.trim().to_string()),
+            _ => None,
+        });
+        let asked = self.launch_task(id).or(helper.prompt());
+        Some(SubagentContext {
+            needs,
+            asked: asked.map(|asked| asked.trim().to_string()),
+            did,
+            said,
+            failure: helper.error().map(str::to_string),
+        })
+    }
+
+    /// The whole task the call that launched the subagent `id` gave it, when
+    /// the conversation on screen has that call and it says which one it was.
+    fn launch_task(&self, id: &str) -> Option<&str> {
+        let transcript = self.history.live().unwrap_or(&self.transcript);
+        transcript.items.iter().rev().find_map(|item| match item {
+            Item::Tool {
+                name,
+                args,
+                details,
+                ..
+            } if name == "subagent_run" && details["gentleAgents"]["taskId"] == id => {
+                let task = ["prompt", "task"]
+                    .iter()
+                    .find_map(|key| args[*key].as_str());
+                task.filter(|task| !task.trim().is_empty())
+            }
+            _ => None,
+        })
     }
 
     /// The last text the assistant wrote, also while it is still writing it.
@@ -348,6 +616,33 @@ impl SessionView {
         }
         Ok(Taken::OnceUp)
     }
+}
+
+/// A tool a subagent used, as its card is headed in a tab. What it asked its
+/// session is told on its own.
+fn step(item: &ThreadItem) -> Option<Step> {
+    let ThreadItem::Tool {
+        name,
+        args,
+        running,
+        is_error,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if name == ASKS_SESSION {
+        return None;
+    }
+    // Long arguments come cut, and then only the tool is known.
+    let args = serde_json::from_str(args).unwrap_or_default();
+    let summary = tools::summarize(name, &args, &Value::Null);
+    let text = format!("{} {}", summary.title, summary.subject);
+    Some(Step {
+        text: text.trim().to_string(),
+        running: *running,
+        failed: *is_error,
+    })
 }
 
 /// Why the session its server lists as failed did.

@@ -3,6 +3,9 @@
 
 mod glance;
 mod map;
+mod one_input;
+mod question;
+mod subagents;
 mod truth;
 
 use std::cell::Cell;
@@ -353,7 +356,7 @@ fn a_message_that_is_not_taken_stays(cx: &mut TestAppContext) {
     home.says("couldn't start");
 
     home.target("command-center-target-0");
-    home.quiet_about("keep me");
+    home.keys("cmd-a backspace");
     home.types("!");
     home.keys("enter");
     home.says("There is nothing to run");
@@ -376,32 +379,6 @@ fn without_a_workspace_a_message_asks_for_one(cx: &mut TestAppContext) {
         ws.close_overlay(window, cx);
     });
     home.says("start here");
-}
-
-/// S2: any session can be the target. It gets what is typed for it alone:
-/// what was being written for another stays with that one.
-#[gpui::test]
-fn a_draft_belongs_to_its_target(cx: &mut TestAppContext) {
-    let mut home = Home::new(cx);
-    home.types("for a new one");
-    home.target("command-center-target-1");
-    home.quiet_about("for a new one");
-    home.types("for two");
-    home.target("command-center-target-2");
-    home.quiet_about("for two");
-    home.types("for three");
-    home.keys("enter");
-    assert_eq!(home.sent(THREE, 1), [json!("for three")]);
-    home.says("Sent to Three");
-    home.target("command-center-target-1");
-    home.says("for two");
-    home.quiet_about("for a new one");
-    home.keys("enter");
-    assert_eq!(home.sent(TWO, 1), [json!("for two")]);
-    home.target("command-center-target-new");
-    home.says("for a new one");
-    assert!(home.sent(ONE, 0).is_empty());
-    assert_eq!(home.tabs(), 3);
 }
 
 /// S5: the ones that need the user, oldest first and numbered. A digit opens
@@ -456,7 +433,7 @@ fn an_answer_opens_the_next_one(cx: &mut TestAppContext) {
     home.click("command-center-no");
     assert_eq!(home.sent(TWO, 1), [json!(["t", false])]);
     home.says("Name it");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("  ");
     home.keys("enter");
     assert!(home.sent(THREE, 0).is_empty(), "blank");
@@ -474,13 +451,12 @@ fn own_words_go_to_the_question_that_asks_for_them(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.click("command-center-row-1");
-    assert!(!home.shows("command-center-answer-field"));
     home.click("command-center-option-0");
 
     home.feed(ONE, [Incoming::Event(json!({"type": "agent_start"}))]);
     home.ask(ONE, "s", select(&["Here", "Type something."]));
     home.click("command-center-row-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("on the moon");
     home.keys("enter");
     assert_eq!(home.sent(ONE, 2)[1..], [json!(["s", "Type something."])]);
@@ -505,7 +481,7 @@ fn own_words_wait_while_the_feed_still_asks(cx: &mut TestAppContext) {
         home.feed(n, [Incoming::Ui(feed_asks(2, "Where to?", "t1", false))]);
         home.ask(n, "s", select(&["Here", "Type something."]));
         home.click("command-center-row-1");
-        home.click("command-center-answer-field");
+        home.click("command-center-message");
         home.types("on the moon");
         past_the_grace(&mut home.cx);
         home.keys("enter");
@@ -539,7 +515,7 @@ fn own_words_stay_when_nothing_asks_for_them(cx: &mut TestAppContext) {
         home.feed(n, [Incoming::Event(json!({"type": "agent_start"}))]);
         home.ask(n, "s", select(&["Here", "Type something."]));
         home.click("command-center-row-1");
-        home.click("command-center-answer-field");
+        home.click("command-center-message");
         home.types("on the moon");
         home.keys("enter");
         if ended {
@@ -556,33 +532,6 @@ fn own_words_stay_when_nothing_asks_for_them(cx: &mut TestAppContext) {
         }
         home.click("command-center-see-all");
     }
-}
-
-/// S7: an answer to a question that is gone, or changed, sends nothing; what
-/// was written stays and the panel says so.
-#[gpui::test]
-fn an_answer_to_a_question_that_changed_sends_nothing(cx: &mut TestAppContext) {
-    let mut home = Home::new(cx);
-    home.ask(ONE, "w", write("Name it"));
-    home.click("command-center-row-1");
-    home.click("command-center-answer-field");
-    home.types("Rosa");
-    home.answered_there(ONE, "w", "x");
-    home.ask(ONE, "w2", write("Which port?"));
-    home.says("Name it");
-    home.says("Rosa");
-    home.says("no longer waiting");
-    home.keys("enter");
-    assert_eq!(home.sent(ONE, 1), [json!(["w", "x"])]);
-    home.says("Nothing was sent");
-    home.says("Rosa");
-    // It is still there after looking at another one.
-    home.click("command-center-see-all");
-    home.click("command-center-row-1");
-    home.says("Rosa");
-    home.click("command-center-see-question");
-    home.says("Which port?");
-    home.quiet_about("Rosa");
 }
 
 /// S7: the click that arrives with the question already changed, before the
@@ -633,9 +582,8 @@ fn what_cannot_be_answered_here_offers_to_open(cx: &mut TestAppContext) {
         select(&["[ ] Here", "[x] There", "Done", "Type something."]),
     );
     home.click("command-center-row-1");
-    home.says("Only its own tab");
+    home.says("Answer it in its own tab");
     assert!(!home.shows("command-center-option-0"));
-    assert!(!home.shows("command-center-answer-field"));
     home.click("command-center-open");
     act(&home.workspace, &mut home.cx, |_, _, _| ());
     let shown = home
@@ -714,7 +662,7 @@ fn the_context_of_a_session(cx: &mut TestAppContext) {
     home.says("The installer is ready");
     home.says("1/2");
     home.says("● Ship");
-    home.says("Map auth, working, reading auth.ts · explore");
+    home.says("explore, Map auth, working, reading auth.ts");
     // Its own turn is over, its subagent's isn't.
     home.says("1 subagent working");
     assert_eq!(home.started.get(), 0);
@@ -756,7 +704,7 @@ fn what_is_being_read_stays(cx: &mut TestAppContext) {
     // So does what was written for the question of one that closes.
     home.ask(THREE, "w", write("Name it"));
     home.target("command-center-target-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("Rosa");
     act(&home.workspace, &mut home.cx, |ws, window, cx| {
         ws.go_to_workspace(2, window, cx);
@@ -794,8 +742,8 @@ fn the_field_and_the_answers_stay_in_reach(cx: &mut TestAppContext) {
             "command-center-send",
             "command-center-target",
             "command-center-option-0",
-            "command-center-answer-field",
-            "command-center-answer",
+            "command-center-message",
+            "command-center-send",
             "command-center-open",
         ] {
             let bounds = home.cx.debug_bounds(part).expect(part);
@@ -893,12 +841,13 @@ impl Home {
 
     /// What the message field has written.
     fn message(&mut self) -> String {
-        let label = "What are you going to do today?";
         let tree: Value = serde_json::from_str(&self.heard()).unwrap();
         let mut nodes = tree["nodes"].as_object().unwrap().values();
         let field = nodes.find(|node| {
             let role = node["aria"]["role"].as_str().unwrap_or_default();
-            node["aria"]["label"] == label && role.contains("Input")
+            let label = node["aria"]["label"].as_str().unwrap_or_default();
+            let mut names = ["What are you going", "Write to ", "Answer ", "Tell "].iter();
+            names.any(|name| label.starts_with(name)) && role.contains("Input")
         });
         let field = field.unwrap_or_else(|| panic!("no message field in {tree}"));
         field["aria"]["value"].as_str().unwrap_or_default().into()
@@ -919,7 +868,7 @@ impl Home {
         }
         self.ask(n, "s", select(&["Here", "Type something."]));
         self.click("command-center-row-1");
-        self.click("command-center-answer-field");
+        self.click("command-center-message");
         self.types("on the moon");
         self.keys("enter");
         assert_eq!(self.sent(n, 1), [json!(["s", "Type something."])]);
@@ -1081,7 +1030,7 @@ fn a_held_enter_sends_nothing(cx: &mut TestAppContext) {
     // Held on an answer, it answers that one alone.
     home.all_ask(|| write("Name it"));
     home.target("command-center-target-0");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("Rosa");
     home.cx.simulate_keystrokes("enter");
     held(&mut home);
@@ -1147,7 +1096,7 @@ fn waiting_words_have_a_way_out(cx: &mut TestAppContext) {
     assert_eq!(home.sent(ONE, 1).len(), 1, "cancelled");
     home.click("command-center-see-question");
     home.says("on the moon, tonight");
-    home.click("command-center-answer");
+    home.click("command-center-send");
     assert_eq!(
         home.sent(ONE, 2)[1..],
         [json!(["s2", "on the moon, tonight"])]
@@ -1164,7 +1113,7 @@ fn a_list_that_comes_back_takes_the_words_again(cx: &mut TestAppContext) {
     home.ask(ONE, "s", select(&["Here", "Type something."]));
     home.quiet_about("Passing on your words");
     home.says("on the moon");
-    home.click("command-center-answer");
+    home.click("command-center-send");
     assert_eq!(home.sent(ONE, 2)[1..], [json!(["s", "Type something."])]);
     home.ask(ONE, "s2", write("Deploy: Where to?"));
     assert_eq!(home.sent(ONE, 3)[2..], [json!(["s2", "on the moon"])]);
@@ -1179,7 +1128,7 @@ fn two_sessions_wait_for_their_own_words(cx: &mut TestAppContext) {
     home.ask(TWO, "u", select(&["Up", "Type something."]));
     home.click("command-center-see-all");
     home.click("command-center-row-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("to mars");
     home.keys("enter");
     home.target("command-center-target-0");
@@ -1202,7 +1151,7 @@ fn after_own_words_comes_the_one_behind(cx: &mut TestAppContext) {
     home.ask(TWO, "s", select(&["Here", "Type something."]));
     home.ask(THREE, "w", write("Name it"));
     home.click("command-center-row-2");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("on the moon");
     home.keys("enter");
     home.ask(TWO, "s2", write("Deploy: Where to?"));
@@ -1211,30 +1160,26 @@ fn after_own_words_comes_the_one_behind(cx: &mut TestAppContext) {
     assert!(!home.shows("command-center-yes"), "the first of the list");
 }
 
-/// L24: what is written is for a conversation: when its tab goes on to
-/// another it isn't sent there, and it can still be read.
+/// L24: what is written is for the conversation chosen: when its tab goes on
+/// to another it isn't sent there until the user chooses that one.
 #[gpui::test]
-fn a_draft_stays_with_its_conversation(cx: &mut TestAppContext) {
+fn what_is_written_is_for_the_conversation_chosen(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.attached(ONE, "one", "One", false);
     home.target("command-center-target-0");
     home.types("only for one");
-    // Attached again to the same one: still its draft.
+    // Attached again to the same one: still it.
     home.attached(ONE, "one", "One", false);
-    home.says("only for one");
     home.quiet_about("another conversation");
     home.attached(ONE, "other", "Something else", false);
     home.says("another conversation");
     home.keys("enter");
     assert!(home.sent(ONE, 0).is_empty(), "{:?}", home.sent(ONE, 0));
-    home.says("only for one");
+    assert_eq!(home.message(), "only for one");
     home.target("command-center-target-0");
-    home.quiet_about("only for one");
-    home.types("for the other");
+    home.quiet_about("another conversation");
     home.keys("enter");
-    assert_eq!(home.sent(ONE, 1), [json!("for the other")]);
-    home.target("command-center-target-draft-0");
-    home.says("only for one");
+    assert_eq!(home.sent(ONE, 1), [json!("only for one")]);
 }
 
 /// Nothing written for it: the panel goes on with the tab.
@@ -1308,7 +1253,7 @@ fn a_closed_screen_gives_the_keyboard_back(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "w", write("Name it"));
     home.click("command-center-row-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("Ro");
     let over = |home: &mut Home| {
         act(&home.workspace, &mut home.cx, |ws, window, cx| {
@@ -1322,40 +1267,12 @@ fn a_closed_screen_gives_the_keyboard_back(cx: &mut TestAppContext) {
     home.types("sa");
     home.keys("enter");
     assert_eq!(home.sent(ONE, 1), [json!(["w", "Rosa"])]);
-    // The panel had it: a digit still chooses.
+    // The map had it: a digit still chooses.
     home.ask(TWO, "t", confirm());
+    home.keys("tab tab tab tab");
     over(&mut home);
     home.keys("1");
     home.says("It goes to main");
-}
-
-/// S6: a field that had the keyboard and goes, its question answered in the
-/// session's tab, leaves it to one that is on screen, also under a screen
-/// that covers it then.
-#[gpui::test]
-fn a_field_that_goes_leaves_the_keyboard_to_another(cx: &mut TestAppContext) {
-    for covered in [false, true] {
-        let mut home = Home::new(cx);
-        home.ask(ONE, "w", write("Name it"));
-        home.click("command-center-row-1");
-        home.click("command-center-answer-field");
-        if covered {
-            act(&home.workspace, &mut home.cx, |ws, window, cx| {
-                ws.open_explorer(window, cx)
-            });
-        }
-        home.answered_there(ONE, "w", "x");
-        if covered {
-            act(&home.workspace, &mut home.cx, |ws, window, cx| {
-                ws.close_overlay(window, cx)
-            });
-        }
-        assert!(!home.shows("command-center-answer-field"));
-        home.types("go on");
-        home.keys("enter");
-        let sent = [json!(["w", "x"]), json!("go on")];
-        assert_eq!(home.sent(ONE, 2), sent, "covered: {covered}");
-    }
 }
 
 /// S6: it takes the keyboard from no one else: a message being written, an
@@ -1365,7 +1282,7 @@ fn a_field_that_goes_takes_the_keyboard_from_no_one(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "w", write("Name it"));
     home.click("command-center-row-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.click("command-center-message");
     home.types("half");
     home.answered_there(ONE, "w", "x");
@@ -1374,7 +1291,7 @@ fn a_field_that_goes_takes_the_keyboard_from_no_one(cx: &mut TestAppContext) {
 
     home.ask(TWO, "w", write("Name it"));
     home.target("command-center-target-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.types("Ro");
     home.answered_there(TWO, "w", "x");
     home.types("sa");
@@ -1383,7 +1300,7 @@ fn a_field_that_goes_takes_the_keyboard_from_no_one(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "w", write("Name it"));
     home.click("command-center-row-1");
-    home.click("command-center-answer-field");
+    home.click("command-center-message");
     home.at_tab(12);
     home.types("hel");
     home.answered_there(ONE, "w", "x");
@@ -1416,32 +1333,6 @@ fn a_reconnection_keeps_the_order_and_later(cx: &mut TestAppContext) {
     home.ask(ONE, "a", confirm());
     let after = home.rows();
     assert!(after[2].contains("One"), "{after:?}");
-}
-
-/// What was written for a session that closed is reached from the menu,
-/// which says so, until the user discards it.
-#[gpui::test]
-fn the_draft_of_a_closed_session_can_be_reached(cx: &mut TestAppContext) {
-    let mut home = Home::new(cx);
-    home.target("command-center-target-1");
-    home.types("long text for two");
-    home.target("command-center-target-new");
-    act(&home.workspace, &mut home.cx, |ws, window, cx| {
-        ws.close_tab_now(1, window, cx);
-        ws.show_command_center(window, cx);
-    });
-    home.click("command-center-target");
-    act(&home.workspace, &mut home.cx, |_, _, _| ());
-    home.says("Two · closed");
-    home.click("command-center-target-draft-0");
-    act(&home.workspace, &mut home.cx, |_, _, _| ());
-    home.says("long text for two");
-    home.says("This session closed");
-    home.click("command-center-discard");
-    home.quiet_about("long text for two");
-    home.click("command-center-target");
-    act(&home.workspace, &mut home.cx, |_, _, _| ());
-    home.quiet_about("closed");
 }
 
 /// A draft follows its session when its tab gets built, chosen or not.
@@ -1530,48 +1421,10 @@ fn assistive_technology_presses_once(cx: &mut TestAppContext) {
     assert_eq!(home.sent(ONE, 2)[1..], [json!("go on")]);
     home.ask(ONE, "w", write("Name it"));
     home.activate("command-center-see-question");
-    home.click("command-center-answer-field");
-    home.types("Rosa");
-    home.activate("command-center-answer");
-    assert_eq!(home.sent(ONE, 3)[2..], [json!(["w", "Rosa"])]);
-}
-
-/// An empty field that follows its tab to a conversation already written to
-/// doesn't hide what is written there.
-#[gpui::test]
-fn an_empty_draft_hides_no_written_one(cx: &mut TestAppContext) {
-    let mut home = Home::new(cx);
-    home.attached(ONE, "one", "One", false);
-    home.target("command-center-target-0");
-    home.types("a");
-    home.attached(ONE, "other", "Something else", false);
-    home.target("command-center-target-0");
-    home.types("for the other");
-    home.target("command-center-target-draft-0");
-    assert_eq!(home.message(), "a");
-    home.keys("backspace");
-    act(&home.workspace, &mut home.cx, |_, _, cx| cx.notify());
-    home.quiet_about("another conversation");
-    assert_eq!(home.message(), "for the other");
     home.click("command-center-message");
-    home.keys("enter");
-    assert_eq!(home.sent(ONE, 1), [json!("for the other")]);
-}
-
-/// Nor does the empty field of the session it goes on to.
-#[gpui::test]
-fn a_written_draft_takes_the_place_of_an_empty_one(cx: &mut TestAppContext) {
-    let mut home = Home::new(cx);
-    home.target("command-center-target-1");
-    home.target("command-center-target-0");
-    home.types("for one");
-    act(&home.workspace, &mut home.cx, |ws, _, cx| {
-        let keys: Vec<_> = ws.all_sessions(cx).0.into_iter().map(|e| e.key).collect();
-        let (view, _) = ws.command_center.as_ref().unwrap();
-        view.update(cx, |view, cx| view.rekey(&keys[0], keys[1].clone(), cx));
-    });
-    assert_eq!(home.talks_to(), "Two");
-    assert_eq!(home.message(), "for one");
+    home.types("Rosa");
+    home.activate("command-center-send");
+    assert_eq!(home.sent(ONE, 3)[2..], [json!(["w", "Rosa"])]);
 }
 
 /// Own words that couldn't be passed on while another session is read say
@@ -1613,8 +1466,7 @@ fn words_that_fail_say_whose_they_were(cx: &mut TestAppContext) {
     home.says("on the moon");
 }
 
-/// The field and what is under it share both edges, and a one line answer
-/// lines up with its button.
+/// The field and what is under it share both edges.
 #[gpui::test]
 fn the_edges_line_up(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
@@ -1643,14 +1495,6 @@ fn the_edges_line_up(cx: &mut TestAppContext) {
         assert!(
             near(talk.right(), panel.right()),
             "{what}: {talk:?} {panel:?}"
-        );
-        let (field, button) = (
-            bounds("command-center-answer-field"),
-            bounds("command-center-answer"),
-        );
-        assert!(
-            near(field.top(), button.top()) && near(field.bottom(), button.bottom()),
-            "{what}: {field:?} {button:?}"
         );
     }
 }

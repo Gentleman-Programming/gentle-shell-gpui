@@ -626,6 +626,60 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
     });
 }
 
+/// S27: from outside the tab, only the helper chosen there is read, while it
+/// is; a session that can't tell what it did says so.
+#[gpui::test]
+fn a_helper_is_read_from_outside_only_while_it_is_chosen(cx: &mut TestAppContext) {
+    use super::command_center::{Did, Needs, Step};
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let about = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.subagent_context("nobody"), None);
+            view.subagent_context("agent-1").expect("listed")
+        })
+    };
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    // No backend here: the read is lost, until it is asked again.
+    assert_eq!(about(cx).did, Did::Unreadable);
+    view.update(cx, |view, _| view.desktop.output_mut().refresh_thread());
+    let args = json!({"path": "src/a.rs"}).to_string();
+    answer(
+        &view,
+        cx,
+        json!({
+            "id": "agent-1", "version": 3, "dropped": 0, "truncated": false,
+            "items": [
+                {"kind": "tool", "name": "read", "args": args, "running": false,
+                 "isError": true, "output": ""},
+                {"kind": "text", "text": "It isn't there."},
+            ],
+        }),
+    );
+    let told = about(cx);
+    let step = Step {
+        text: "Read src/a.rs".into(),
+        running: false,
+        failed: true,
+    };
+    let steps = vec![step];
+    assert_eq!(told.did, Did::Steps { steps, more: false });
+    assert_eq!(told.said.as_deref(), Some("It isn't there."));
+    assert_eq!(told.needs, Needs::Nothing);
+
+    view.update(cx, |view, cx| view.read_subagent(None, cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    let told = view.read_with(cx, |view, _| view.subagent_context("agent-1"));
+    assert_eq!(told.expect("listed").did, Did::Unreadable);
+}
+
 /// A helper's answer reads like the transcript's: Markdown, its code in the
 /// transcript's card (S14).
 #[gpui::test]

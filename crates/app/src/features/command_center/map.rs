@@ -1,8 +1,9 @@
 //! The map: a box per machine, joined to the message field by a line, with
 //! its open sessions as cards side by side and their subagents inside. The
 //! quiet ones, idle or not opened yet, and the ones that don't fit fold in a
-//! line per machine that opens in pills. Choosing a card or a pill is choosing
-//! its session ([`CommandCenter::choose`]); the map itself sends nothing.
+//! line per machine that opens in pills. Choosing a card, a pill or a subagent
+//! is choosing who gets what is written ([`CommandCenter::choose_or_leave`]);
+//! the map itself sends nothing.
 //!
 //! Which ones show and where is [`Folds::boxes`] and [`lay_out`] in
 //! `gentle_core::command_center`. It is known without drawing it, so only
@@ -24,9 +25,9 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::CommandCenter;
 use super::view::{button, quiet, subagent_words, text, waits};
-use crate::features::session::command_center::SubagentState;
+use super::{CommandCenter, Recipient};
+use crate::features::session::command_center::{SessionSubagent, SubagentState};
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
 
@@ -60,8 +61,7 @@ pub(super) struct Map {
     _searched: Subscription,
     pub(super) focus: FocusHandle,
     folds: Folds<SessionKey>,
-    /// What the arrows are on, and which line of its subagents: the one that
-    /// folds them, and all of them while the card shows them all.
+    /// What the arrows are on, and which line of its subagents.
     cursor: Option<RowLine>,
     /// The subagent on that line when it was last drawn, by its id: none on
     /// the line that folds them.
@@ -93,6 +93,15 @@ struct Drawn {
     place: Place,
     /// The lines of its subagents the arrows go through.
     stops: Range<usize>,
+    /// Whether the last of them shows the rest, or folds them.
+    folds: bool,
+}
+
+impl Drawn {
+    /// Whether `line` is the one that shows the rest of its subagents.
+    fn folds_at(&self, line: usize) -> bool {
+        self.folds && line + 1 == self.stops.end
+    }
 }
 
 impl Map {
@@ -143,9 +152,10 @@ impl Map {
         self.left_at == Some(window.mouse_position())
     }
 
-    /// Scroll to the card of `key` the next time the map is drawn.
-    pub(super) fn reveal(&mut self, key: &SessionKey) {
-        self.reveal = Some((Spot::Session(key.clone()), None));
+    /// Scroll to the card of `key`, or to that `line` of its subagents, the
+    /// next time the map is drawn.
+    pub(super) fn reveal(&mut self, key: &SessionKey, line: Option<usize>) {
+        self.reveal = Some((Spot::Session(key.clone()), line));
     }
 
     /// Where a session's card, or a line of its subagents, is in the map.
@@ -439,26 +449,26 @@ impl CommandCenter {
         } = map;
         let stops = |holds: &Holds<SessionKey>| match holds {
             Holds::Card(entry) => {
-                let every = folds.every_subagent(&entry.key);
-                match subagent_lines(entry.subagents, every) {
-                    lines if every && lines > entry.subagents => 0..lines,
-                    lines if lines < entry.subagents => lines - 1..lines,
-                    _ => 0..0,
-                }
+                let lines = subagent_lines(entry.subagents, folds.every_subagent(&entry.key));
+                (0..lines, lines > 0 && lines != entry.subagents)
             }
-            _ => 0..0,
+            _ => (0..0, false),
         };
         let drawn: Vec<_> = items
             .iter()
-            .map(|item| Drawn {
-                spot: item.spot.clone(),
-                place: item.place,
-                stops: stops(&item.holds),
+            .map(|item| {
+                let (stops, folds) = stops(&item.holds);
+                Drawn {
+                    spot: item.spot.clone(),
+                    place: item.place,
+                    stops,
+                    folds,
+                }
             })
             .collect();
         if let Some((ix, line)) = was {
             let was = (self.map.drawn[ix].spot.clone(), line);
-            if let Some((to, on_agent)) = self.follow_cursor(ix, line, &drawn, cx) {
+            if let Some((to, on_agent)) = self.follow_cursor(ix, line, &drawn, &folds, cx) {
                 if keys && to != was {
                     self.map.reveal = Some(to.clone());
                 }
@@ -690,6 +700,7 @@ impl CommandCenter {
         ix: usize,
         line: Option<usize>,
         rows: &[Drawn],
+        folds: &Folds<SessionKey>,
         cx: &App,
     ) -> Option<(RowLine, Option<String>)> {
         let place = |spot: &Spot<SessionKey>| rows.iter().position(|row| row.spot == *spot);
@@ -699,19 +710,15 @@ impl CommandCenter {
                 let Spot::Session(key) = &old.spot else {
                     return None;
                 };
-                let agents = self.agent(key).map(|agent| agent.read(cx).subagents());
-                let agents = agents.unwrap_or_default();
-                let folds = line + 1 == old.stops.end;
-                let stops = &rows[at].stops;
-                let line = (!stops.is_empty()).then(|| {
-                    let on = self.map.on_agent.as_ref().filter(|_| !folds);
+                let agents = self.subagents_on(key, folds.every_subagent(key), cx);
+                let row = &rows[at];
+                let line = row.stops.clone().last().map(|last| {
+                    let on = self.map.on_agent.as_ref();
                     let now = on.and_then(|on| agents.iter().position(|agent| agent.id == *on));
-                    let last = stops.end - 1;
-                    match folds {
+                    let agents = last - usize::from(row.folds);
+                    match old.folds_at(line) && row.folds {
                         true => last,
-                        false => now
-                            .unwrap_or(line.min(last.saturating_sub(1)))
-                            .max(stops.start),
+                        false => now.unwrap_or(line.min(agents)),
                     }
                 });
                 let on = line.and_then(|line| agents.into_iter().nth(line));
@@ -728,6 +735,41 @@ impl CommandCenter {
                 Some(((row.spot.clone(), None), None))
             }
         }
+    }
+
+    /// The subagents the card of `key` has a line for: `every` one, or the
+    /// first ones.
+    fn subagents_on(&self, key: &SessionKey, every: bool, cx: &App) -> Vec<SessionSubagent> {
+        let agent = self.agent(key);
+        let agents = agent.map(|agent| agent.read(cx).subagents());
+        let mut agents: Vec<_> = agents.into_iter().flatten().map(Some).collect();
+        let running = agents.iter().flatten();
+        let running: Vec<_> = running
+            .map(|agent| agent.state == SubagentState::Running)
+            .collect();
+        let shown = subagents_shown(&running, every).into_iter();
+        shown.filter_map(|at| agents[at].take()).collect()
+    }
+
+    /// Bring what was chosen in sight: a subagent its card only counts is
+    /// shown with the rest.
+    pub(super) fn reveal_chosen(&mut self, cx: &App) {
+        let Some(to) = self.recipient() else {
+            return;
+        };
+        let key = &to.talk.key;
+        let line = to.subagent.and_then(|chosen| {
+            let every = self.map.folds.every_subagent(key);
+            let [now, all] = [every, true].map(|every| {
+                let mut agents = self.subagents_on(key, every, cx).into_iter();
+                agents.position(|agent| agent.id == chosen.id)
+            });
+            if now.is_none() && all.is_some() {
+                self.map.folds.toggle_subagents(key);
+            }
+            now.or(all)
+        });
+        self.map.reveal(key, line);
     }
 
     /// What the machine `id` is called.
@@ -828,7 +870,8 @@ impl CommandCenter {
         let key = entry.key.clone();
         let ix = self.sessions.iter().position(|other| other.key == key);
         let ix = ix.unwrap_or_default();
-        let selected = self.chosen.as_ref().is_some_and(|c| c.talk.key == key);
+        let chosen = self.recipient().filter(|to| to.subagent.is_none());
+        let selected = chosen.is_some_and(|to| to.talk.key == key);
         let on_it = on.here && on.line.is_none();
         div()
             .id(SharedString::from(format!("{kind}-{key:?}")))
@@ -864,6 +907,16 @@ impl CommandCenter {
             })
             .cursor_pointer()
             .hover(|choice| choice.bg(ui::surface_hover()))
+            // Its middle may be a subagent: that is where it would be clicked.
+            .on_a11y_action(AccessibleAction::Click, {
+                let (this, key) = (cx.weak_entity(), key.clone());
+                move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.pressed_by_assistive();
+                        this.choose_card(&key, window, cx)
+                    });
+                }
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.choose_card(&key, window, cx)))
     }
 
@@ -980,11 +1033,14 @@ impl CommandCenter {
             use SubagentState::{Finished, Running};
             width >= SAYS_STATES || !matches!(state, Running | Finished)
         };
+        let chosen = self.recipient().filter(|to| to.talk.key == key);
+        let chosen = chosen.and_then(|to| to.subagent);
         for (line, at) in shown.into_iter().enumerate() {
             let subagent = &subagents[at];
             let words = subagent_words(subagent, cx);
-            // One text: what doesn't fit goes from its end, the agent first.
-            let mut says = words.task;
+            let selected = chosen.as_ref().is_some_and(|to| to.id == subagent.id);
+            // One text: what doesn't fit goes from its end.
+            let mut says = words.name;
             let task = says.len();
             if let Some(more) = &words.more {
                 says = format!("{says} · {more}");
@@ -995,12 +1051,20 @@ impl CommandCenter {
             };
             let more = (task < says.len()).then_some((task..says.len(), muted));
             let id = format!("command-center-map-agent-{key:?}-{}", subagent.id);
+            let (of, subagent) = (key.clone(), subagent.clone());
+            let state = subagent.state;
             rows.push(
                 on_line(line, h_flex().id(SharedString::from(id)))
                     .debug_selector(move || format!("command-center-agent-{ix}-{line}"))
                     .role(Role::TreeItem)
                     .aria_level(3)
                     .aria_label(words.heard)
+                    .aria_selected(selected)
+                    .cursor_pointer()
+                    .hover(|row| row.bg(ui::raised()))
+                    .when(selected, |row| {
+                        row.bg(ui::raised()).border_1().border_color(ui::petal())
+                    })
                     .gap_2()
                     .text_xs()
                     .child(dot(words.color, running[at], cx))
@@ -1012,10 +1076,14 @@ impl CommandCenter {
                             .text_color(ui::fg())
                             .child(StyledText::new(says).with_highlights(more)),
                     )
-                    .when(says_state(subagent.state), |row| {
+                    .when(says_state(state), |row| {
                         let state = div().flex_none().text_color(words.color);
                         row.child(state.child(words.state))
                     })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_agent(&of, line, &subagent, window, cx)
+                    }))
+                    .test_support()
                     .into_any_element(),
             );
         }
@@ -1059,12 +1127,38 @@ impl CommandCenter {
             .into_any_element()
     }
 
-    /// Choose the session of a card, by a click or a key: once for each.
+    /// Choose the session of a card, or leave it when it was, by a click or a
+    /// key: once for each.
     fn choose_card(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         if self.pressed() {
             self.map.cursor = Some((Spot::Session(key.clone()), None));
-            self.choose(Some(key.clone()), window, cx);
+            let to = Recipient {
+                talk: self.talk(key, cx),
+                subagent: None,
+            };
+            self.choose_or_leave(to, window, cx);
             // It is where the user pressed.
+            self.map.reveal = None;
+        }
+    }
+
+    /// The same with the subagent on that `line` of a card.
+    fn choose_agent(
+        &mut self,
+        key: &SessionKey,
+        line: usize,
+        subagent: &SessionSubagent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pressed() {
+            self.map.cursor = Some((Spot::Session(key.clone()), Some(line)));
+            self.map.on_agent = Some(subagent.id.clone());
+            let to = Recipient {
+                talk: self.talk(key, cx),
+                subagent: Some(subagent.clone()),
+            };
+            self.choose_or_leave(to, window, cx);
             self.map.reveal = None;
         }
     }
@@ -1078,10 +1172,9 @@ impl CommandCenter {
     }
 
     /// Up and down go to the nearest card, pill or line of the next row, and
-    /// through the subagents of a card that has more than it shows; right and
-    /// left, to the one beside it, on to the next row at the end of one. Enter
-    /// and Space choose a session or unfold a line, which right and left do
-    /// too.
+    /// through the subagents of a card; right and left, to the one beside it,
+    /// on to the next row at the end of one. Enter and Space choose a session
+    /// or a subagent, or unfold a line, which right and left do too.
     fn on_map_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
@@ -1090,8 +1183,9 @@ impl CommandCenter {
         let Some((at, line)) = self.map.at_cursor(chosen.as_ref()) else {
             return;
         };
-        let Drawn { spot, stops, .. } = &self.map.drawn[at];
-        let (spot, stops) = (spot.clone(), stops.clone());
+        let drawn = &self.map.drawn[at];
+        let (spot, stops) = (drawn.spot.clone(), drawn.stops.clone());
+        let folds = line.is_some_and(|line| drawn.folds_at(line));
         let mut rows = self.map.drawn.iter().filter(|row| acts(&row.spot));
         let places: Vec<Place> = rows.clone().map(|row| row.place).collect();
         let row = |ix: usize| rows.clone().nth(ix);
@@ -1124,7 +1218,7 @@ impl CommandCenter {
             "enter" | "space" | "right" | "left" => {
                 match &spot {
                     // The last line shows the rest of them, or folds them.
-                    Spot::Session(session) if line.is_some_and(|line| line + 1 == stops.end) => {
+                    Spot::Session(session) if folds => {
                         // Held, the key does nothing to what comes next.
                         if self.pressed() {
                             self.map.folds.toggle_subagents(session);
@@ -1132,7 +1226,16 @@ impl CommandCenter {
                             self.map.reveal = self.map.cursor.clone();
                         }
                     }
-                    Spot::Session(session) => self.choose_card(session, window, cx),
+                    Spot::Session(session) => {
+                        let every = self.map.folds.every_subagent(session);
+                        let agents = || self.subagents_on(session, every, cx).into_iter();
+                        match line.and_then(|line| Some((line, agents().nth(line)?))) {
+                            Some((line, agent)) => {
+                                self.choose_agent(session, line, &agent, window, cx)
+                            }
+                            None => self.choose_card(session, window, cx),
+                        }
+                    }
                     Spot::Folded(machine) => {
                         let goes = matches!(key, "enter" | "space");
                         if goes || self.map.folds.expanded(machine) != (key == "right") {

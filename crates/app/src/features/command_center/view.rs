@@ -10,17 +10,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
 use super::map::{count_words, number_badge, state_words};
 use super::{
-    Chosen, CommandCenter, CommandCenterEvent, Note, Place, Standing, Talk, asks_for_words,
+    Chosen, CommandCenter, CommandCenterEvent, LINE_MOST, Note, Place, Recipient, Standing, Talk,
 };
 use crate::features::session::command_center::{
-    QuestionKind, SessionQuestion, SessionSubagent, SubagentState,
+    Did, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion, SessionSubagent,
+    SubagentState,
 };
 use crate::features::session::{SessionView, now_ms, prose};
 use crate::features::workspace::SessionKey;
@@ -33,7 +34,8 @@ use crate::shared::{language, ui};
 const SAID_LINES: usize = 12;
 const SAID_MOST: usize = 2000;
 
-/// The most lines shown of why a session failed: its tab has it all.
+/// The most lines shown of a text that isn't what a session says: why it
+/// failed, or what a subagent was asked. Its tab has it all.
 const FAILURE_LINES: usize = 6;
 
 /// How many sessions that failed, or finished, the panel lists at first.
@@ -45,20 +47,15 @@ const PANEL_RIGHT: f32 = 14.;
 /// The line under the field, px at 100 %: as high as its buttons.
 const LINE: f32 = 24.;
 
-/// The most letters drawn and read out of a text that takes one line or two.
-const LINE_MOST: usize = 400;
-
 /// The field's width at most while it is alone, px at 100 %. Over the panel
 /// it is as wide as what is under it.
 const TALK_MAX_WIDTH: f32 = 760.;
 
-/// The height of an answer's field with one line, and of its button: the
-/// line, px at 100 %, and the padding and borders, which don't scale.
-const ANSWER_LINE: f32 = 20.;
-const ANSWER_EDGES: f32 = 18.;
-
 /// Around the screen's parts and between them, px at 100 %.
 const GAP: f32 = 16.;
+
+/// The most letters of a subagent's task in that menu.
+const MENU_TASK_MOST: usize = 40;
 
 /// The height at most of the menu of sessions, px at 100 %.
 const MENU_MAX_HEIGHT: f32 = 360.;
@@ -156,7 +153,7 @@ impl Render for CommandCenter {
             let talk = talk.max_w(rems(TALK_MAX_WIDTH / 16.)).mx_auto();
             return screen.child(v_flex().size_full().justify_center().p_4().child(talk));
         }
-        let panel = self.render_panel(window, cx);
+        let panel = self.render_panel(cx);
         if beside {
             let width = available.width - PANEL_WIDTH - 3. * GAP;
             let map = self.render_map(width, None, window, cx);
@@ -278,8 +275,22 @@ impl CommandCenter {
     /// when there is nothing else to look at. The line under them has always
     /// its room: it says what was sent, else what the sessions do.
     fn render_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let input = self.message(window, cx);
+        let hint = self.message_hint(cx);
+        if hint != self.hint {
+            self.hint = hint.clone();
+            self.message.update(cx, |input, cx| {
+                input.set_placeholder(hint.clone(), window, cx)
+            });
+        }
         let question = language::text(cx, "command_center.question");
+        let name = match self.chosen {
+            Some(_) => hint,
+            None => question.clone(),
+        };
+        let send = match self.answering() {
+            Some(_) => "command_center.answer",
+            None => "command_center.send",
+        };
         v_flex()
             .debug_selector(|| "command-center-talk".into())
             .flex_none()
@@ -298,7 +309,11 @@ impl CommandCenter {
                         div()
                             .debug_selector(|| "command-center-message".into())
                             .min_w_0()
-                            .child(Textarea::new(&input).appearance(false).aria_label(question)),
+                            .child(
+                                Textarea::new(&self.message)
+                                    .appearance(false)
+                                    .aria_label(name),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -312,34 +327,68 @@ impl CommandCenter {
                                     .child(self.render_target(window, cx)),
                             )
                             .child(
-                                button(
-                                    "command-center-send",
-                                    language::text(cx, "command_center.send"),
-                                )
-                                .primary()
-                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                                button("command-center-send", language::text(cx, send))
+                                    .primary()
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                    ),
                             ),
                     ),
             )
-            .child(self.render_line(cx))
+            .child(self.render_line(window, cx))
+            .children(self.render_returned(cx))
     }
 
-    fn render_line(&self, cx: &mut Context<Self>) -> Div {
-        // An answer that wasn't taken says so under the answers.
-        let listed = self.chosen.is_none();
-        let answered = self.answered.as_ref();
-        let answered = answered.filter(|note| listed || !note.refused);
+    /// What was sent and didn't arrive while the user wrote something else.
+    fn render_returned(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let rows = self.returned.iter().enumerate().map(|(ix, back)| {
+            let whose = match &back.to {
+                Some(to) => self.whose(to),
+                None => language::text(cx, "command_center.new_session"),
+            };
+            let says = format!("{whose}: {}", back.why);
+            let wrote = one_line(&back.text, LINE_MOST);
+            h_flex()
+                .id(("command-center-returned", ix))
+                .role(Role::Status)
+                .aria_label(format!("{says} {wrote}"))
+                .min_w_0()
+                .gap_2()
+                .text_xs()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_color(ui::warning()).child(says))
+                        .child(div().truncate().child(wrote)),
+                )
+                .child(
+                    ui::tab_stop(ActionButton::new(("command-center-put-back", ix)).xsmall())
+                        .debug_selector(|| "command-center-put-back".into())
+                        .label(language::text(cx, "command_center.put_back"))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.put_back(ix, window, cx)),
+                        ),
+                )
+        });
+        rows.collect()
+    }
+
+    fn render_line(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let line = v_flex()
             .flex_none()
             .min_w_0()
             .min_h(rems(LINE / 16.))
             .justify_center();
-        if let Some(note) = answered {
-            return line.child(self.render_note("command-center-answered", "", note, cx));
+        if let Some(note) = &self.note {
+            return line.child(self.render_note(note, cx));
         }
-        if let Some(note) = &self.sent {
-            let open = "command-center-sent-open";
-            return line.child(self.render_note("command-center-sent", open, note, cx));
+        // Chosen with the keys, which stay where they are.
+        let keys = window.last_input_was_keyboard() && !self.writing(window, cx);
+        if let Some(to) = self.target().filter(|_| keys) {
+            let how = language::text(cx, "command_center.type_to");
+            let how = how.replace("{}", &self.title(&to));
+            return line.child(quiet("command-center-type-to", how).truncate());
         }
         let (mut says, mut counts) = (String::new(), Vec::new());
         for (state, count) in totals(&self.sessions) {
@@ -368,39 +417,17 @@ impl CommandCenter {
         )
     }
 
-    /// Who gets the message: a new session, or any of the open ones. What was
-    /// written for the ones that are gone is there too.
+    /// Who gets what is written: a new session, any of the open ones, or one
+    /// of them about one of its subagents.
     fn render_target(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let new = match &self.workspace {
             Some(name) => language::text(cx, "command_center.new_session_in").replace("{}", name),
             None => language::text(cx, "command_center.new_session"),
         };
-        let current = self.target();
-        let shown = match &self.chosen {
-            Some(chosen) => self.title(&chosen.talk),
+        let shown = match self.recipient() {
+            Some(to) => self.whose(&to),
             None => new.clone(),
         };
-        let mut choices = vec![(None, new, "command-center-target-new".to_string())];
-        let sessions = self.sessions.iter().enumerate();
-        choices.extend(sessions.map(|(ix, entry)| {
-            let name = format!("{} · {}", entry.title, place(entry));
-            let talk = self.talk(&entry.key, cx);
-            (Some(talk), name, format!("command-center-target-{ix}"))
-        }));
-        let left = self.left(cx).into_iter().enumerate();
-        choices.extend(left.map(|(ix, (talk, place))| {
-            let place = match place {
-                Place::Moved => "command_center.target.moved",
-                Place::Away => "command_center.target.away",
-                Place::Here | Place::Closed => "command_center.target.closed",
-            };
-            let name = format!("{} · {}", self.title(&talk), language::text(cx, place));
-            (
-                Some(talk),
-                name,
-                format!("command-center-target-draft-{ix}"),
-            )
-        }));
         let view = cx.entity().downgrade();
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
         let who = language::text(cx, "command_center.target");
@@ -412,11 +439,20 @@ impl CommandCenter {
             .overflow_hidden()
             .dropdown_caret(true)
             .label(shown)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, _, cx| {
                 let menu = menu.scrollable(true).max_h(height);
-                choices.iter().fold(menu, |menu, (talk, name, selector)| {
-                    let (view, chosen, name) = (view.clone(), talk.clone(), name.clone());
-                    let selector = selector.clone();
+                let Some(this) = view.upgrade() else {
+                    return menu;
+                };
+                let choices = this.read(cx).choices(new.clone(), cx);
+                choices.into_iter().fold(menu, |menu, choice| {
+                    let Choice {
+                        to,
+                        name,
+                        selector,
+                        chosen,
+                    } = choice;
+                    let view = view.clone();
                     menu.item(
                         PopupMenuItem::element({
                             let name = name.clone();
@@ -426,23 +462,64 @@ impl CommandCenter {
                             }
                         })
                         .accessibility_label(name)
-                        .checked(*talk == current)
+                        .checked(chosen)
                         .on_click(move |_, window, cx| {
-                            let _ = view
-                                .update(cx, |this, cx| this.talk_to(chosen.clone(), window, cx));
+                            let _ = view.update(cx, |this, cx| {
+                                this.choose_to(to.clone(), window, cx);
+                                this.focus_message(window, cx);
+                            });
                         }),
                     )
                 })
             })
     }
 
-    fn render_note(
-        &self,
-        id: &'static str,
-        open_id: &'static str,
-        note: &Note,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// Who can get what is written, a `new` session first.
+    fn choices(&self, new: String, cx: &App) -> Vec<Choice> {
+        let now = self.recipient();
+        let chosen =
+            |to: Option<&Recipient>| now.as_ref().map(Recipient::id) == to.map(Recipient::id);
+        let mut choices = vec![Choice {
+            chosen: chosen(None),
+            to: None,
+            name: new,
+            selector: "command-center-target-new".into(),
+        }];
+        for (ix, entry) in self.sessions.iter().enumerate() {
+            let to = Recipient {
+                talk: self.talk(&entry.key, cx),
+                subagent: None,
+            };
+            choices.push(Choice {
+                chosen: chosen(Some(&to)),
+                to: Some(to),
+                name: format!("{} · {}", entry.title, place(entry)),
+                selector: format!("command-center-target-{ix}"),
+            });
+            let agent = self.agent(&entry.key);
+            let subagents = agent.map(|agent| agent.read(cx).subagents());
+            for (n, subagent) in subagents.into_iter().flatten().enumerate() {
+                let task = subagent.label.as_deref();
+                let task = task.map(|task| format!(" · {}", one_line(task, MENU_TASK_MOST)));
+                let name = format!("    ↳ {}{}", subagent.name, task.unwrap_or_default());
+                let to = Recipient {
+                    talk: self.talk(&entry.key, cx),
+                    subagent: Some(subagent),
+                };
+                choices.push(Choice {
+                    chosen: chosen(Some(&to)),
+                    to: Some(to),
+                    name,
+                    selector: format!("command-center-target-{ix}-{n}"),
+                });
+            }
+        }
+        choices
+    }
+
+    /// What came of the last message or answer.
+    fn render_note(&self, note: &Note, cx: &mut Context<Self>) -> Div {
+        let (id, open_id) = ("command-center-sent", "command-center-sent-open");
         let color = if note.refused {
             ui::warning()
         } else {
@@ -495,9 +572,9 @@ impl CommandCenter {
     }
 
     /// What needs the user, or what the chosen session is at.
-    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let body = match &self.chosen {
-            Some(_) => self.render_context(window, cx),
+            Some(_) => self.render_context(cx),
             None => self.render_list(cx),
         };
         v_flex()
@@ -510,12 +587,6 @@ impl CommandCenter {
             .min_w_0()
             .gap_3()
             .child(body)
-    }
-
-    /// Why the last answer wasn't taken.
-    fn render_refused(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let note = self.answered.as_ref().filter(|note| note.refused)?;
-        Some(self.render_note("command-center-answered", "", note, cx))
     }
 
     /// The sessions that need the user, numbered, oldest first.
@@ -680,11 +751,12 @@ impl CommandCenter {
     }
 
     /// What the chosen session is at, and the ways to answer it.
-    fn render_context(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let Some(Chosen { talk, reading }) = &self.chosen else {
+    fn render_context(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(Chosen { to, reading }) = &self.chosen else {
             return div();
         };
-        let (talk, reading) = (talk.clone(), reading.clone());
+        let (to, reading) = (to.clone(), reading.clone());
+        let talk = to.talk.clone();
         let (key, title) = (talk.key.clone(), self.title(&talk));
         let gone = match self.place(&talk, cx) {
             Place::Here => None,
@@ -694,6 +766,9 @@ impl CommandCenter {
         };
         let entry = self.entry(&key).cloned();
         let agent = self.agent(&key);
+        if let (Some(subagent), Some(agent), None) = (&to.subagent, &agent, gone) {
+            return self.render_subagent(&to, subagent, agent, cx);
+        }
         let count = self.for_you.keys().count();
         let number = self.for_you.number(&key).filter(|_| gone.is_none());
         let place = entry.as_ref().map(place).unwrap_or_default();
@@ -763,25 +838,7 @@ impl CommandCenter {
                     .children(failure),
             );
         if let Some(gone) = gone {
-            // What was written for it is still the user's.
-            let kept = self
-                .wrote_answer(&talk, cx)
-                .then(|| self.render_answers(&talk, reading, false, window, cx));
-            return panel
-                .child(status("command-center-closed", language::text(cx, gone)))
-                .children(kept.flatten())
-                .children(self.render_refused(cx))
-                .when(self.written(&talk, cx), |panel| {
-                    let discard = language::text(cx, "command_center.discard");
-                    let discard = button("command-center-discard", discard);
-                    panel.child(
-                        h_flex().child(
-                            discard.on_click(
-                                cx.listener(|this, _, window, cx| this.discard(window, cx)),
-                            ),
-                        ),
-                    )
-                });
+            return panel.child(status("command-center-closed", language::text(cx, gone)));
         }
         let Some(agent) = agent else {
             let unopened = language::text(cx, "command_center.unopened");
@@ -789,8 +846,18 @@ impl CommandCenter {
                 .child(status("command-center-unopened", unopened))
                 .child(h_flex().child(self.open_button("command-center-open", key, cx)));
         };
-        let answers = self.render_answers(&talk, reading, true, window, cx);
-        let said = self.render_said(&talk, &agent, cx);
+        let told = reading.as_ref();
+        let told = told.map(|question| agent.read(cx).question_context(question));
+        let told = told.unwrap_or_default();
+        let step = told.step.map(|(at, of)| {
+            language::text(cx, "command_center.question_step")
+                .replacen("{}", &at.to_string(), 1)
+                .replacen("{}", &of.to_string(), 1)
+        });
+        let panel = panel.children(step.map(|step| quiet("command-center-step", step)));
+        let answers = self.render_answers(&talk, reading, told, cx);
+        let said = agent.read(cx).last_said().map(str::to_string);
+        let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
         let restart = agent.read(cx).restart_label();
         let actions = h_flex()
             .flex_wrap()
@@ -820,76 +887,246 @@ impl CommandCenter {
             });
         panel
             .children(answers)
-            .children(self.render_refused(cx))
             .child(actions)
             .child(render_state(&agent, said, cx))
     }
 
-    /// What `agent`, of `talk`, last said: its first lines, or all of it.
-    fn render_said(
+    /// The chosen `subagent` of `to`, whose session is `agent`'s: what it
+    /// needs, what it was asked, what it did and what came of it.
+    fn render_subagent(
         &mut self,
-        talk: &Talk,
+        to: &Recipient,
+        subagent: &SessionSubagent,
         agent: &Entity<SessionView>,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let said = agent.read(cx).last_said()?.trim();
+    ) -> Div {
+        let title = self.title(&to.talk);
+        let about = agent.read(cx).subagent_context(&subagent.id);
+        let words = subagent_words(subagent, cx);
+        let name = |key: &'static str, cx: &App| language::text(cx, key).replace("{}", &title);
+        let head = match &subagent.label {
+            Some(task) => format!("{}, {}", subagent.name, one_line(task, LINE_MOST)),
+            None => subagent.name.clone(),
+        };
+        let key = to.talk.key.clone();
+        let see = button("command-center-see-session", name("command_center.see", cx));
+        let mut panel =
+            v_flex()
+                .min_w_0()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            quiet(
+                                "command-center-position",
+                                name("command_center.subagent.of", cx),
+                            )
+                            .flex_1(),
+                        )
+                        .child(ui::header_actions().child(see.xsmall().ghost().on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                if this.pressed() {
+                                    this.choose(Some(key.clone()), window, cx)
+                                }
+                            }),
+                        ))),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(heading("command-center-title", head))
+                        .child(quiet("command-center-state", words.state).text_color(words.color)),
+                );
+        let Some(about) = about else {
+            let gone = name("command_center.subagent.unlisted", cx);
+            return panel
+                .child(status("command-center-unlisted", gone))
+                .child(self.render_goes(to, cx));
+        };
+        let says = |id: &'static str, words: String| {
+            text(id, Role::Paragraph, cut(&words))
+                .text_sm()
+                .line_clamp(FAILURE_LINES)
+                .text_ellipsis()
+        };
+        let (needs, question) = match about.needs {
+            Needs::Answer(question) => match question {
+                Some(_) => (name("command_center.subagent.asks", cx), question),
+                None => (name("command_center.subagent.waits", cx), None),
+            },
+            Needs::Turn => (name("command_center.subagent.queued", cx), None),
+            Needs::Nothing => {
+                let key = match subagent.state {
+                    SubagentState::Running | SubagentState::Waiting => {
+                        "command_center.subagent.works"
+                    }
+                    SubagentState::Finished => "command_center.subagent.ended",
+                    SubagentState::Failed => "command_center.subagent.broke",
+                    SubagentState::Stopped => "command_center.subagent.cancelled",
+                };
+                (language::text(cx, key), None)
+            }
+        };
+        panel = panel.child(
+            section(
+                "command-center-needs",
+                language::text(cx, "command_center.subagent.needs"),
+            )
+            .child(says("command-center-needs-says", needs))
+            .children(question.map(|question| {
+                says("command-center-needs-question", question)
+                    .pl_2()
+                    .border_l_2()
+                    .border_color(ui::warning())
+            })),
+        );
+        let asked = about.asked.filter(|asked| !asked.is_empty());
+        let asked =
+            asked.unwrap_or_else(|| language::text(cx, "command_center.subagent.asked_unknown"));
+        panel = panel.child(
+            section(
+                "command-center-asked",
+                name("command_center.subagent.asked", cx),
+            )
+            .child(says("command-center-asked-says", asked)),
+        );
+        let did = section(
+            "command-center-did",
+            language::text(cx, "command_center.subagent.did"),
+        );
+        let quiet_did = |key, cx: &App| quiet("command-center-did-says", language::text(cx, key));
+        panel = panel.child(match about.did {
+            Did::Reading => did.child(quiet_did("command_center.subagent.reading", cx)),
+            Did::Unreadable => did.child(quiet_did("command_center.subagent.unreadable", cx)),
+            Did::Steps { steps, .. } if steps.is_empty() => {
+                did.child(quiet_did("command_center.subagent.did_nothing", cx))
+            }
+            Did::Steps { steps, more } => did
+                .when(more, |did| {
+                    did.child(quiet_did("command_center.subagent.latest_steps", cx))
+                })
+                .children(steps.into_iter().enumerate().map(|(ix, step)| {
+                    let (icon, color) = match (step.running, step.failed) {
+                        (true, _) => (IconName::ChevronRight, ui::petal()),
+                        (_, true) => (IconName::X, ui::danger()),
+                        _ => (IconName::Check, ui::muted()),
+                    };
+                    let says = one_line(&step.text, LINE_MOST);
+                    h_flex()
+                        .id(("command-center-step", ix))
+                        .role(Role::ListItem)
+                        .aria_label(says.clone())
+                        .min_w_0()
+                        .gap_2()
+                        .text_sm()
+                        .child(Icon::new(icon).xsmall().text_color(color))
+                        .child(div().min_w_0().truncate().child(says))
+                })),
+        });
+        if let Some(why) = about.failure {
+            let title = language::text(cx, "command_center.subagent.failure");
+            panel = panel.child(
+                section("command-center-failure-title", title)
+                    .child(says("command-center-failure", why.trim().to_string())),
+            );
+        }
+        if let Some(said) = about.said {
+            let title = match subagent.state {
+                SubagentState::Finished => "command_center.subagent.result",
+                _ => "command_center.last_said",
+            };
+            let said = self.render_said(to, &said, agent, cx).text_sm();
+            panel = panel
+                .child(section("command-center-said-title", language::text(cx, title)).child(said));
+        }
+        panel.child(self.render_goes(to, cx))
+    }
+
+    /// Where goes what is written about a subagent, and what it doesn't do.
+    fn render_goes(&self, to: &Recipient, cx: &App) -> Div {
+        let title = self.title(&to.talk);
+        let asks = self.asks_in(&to.talk, cx).is_some();
+        let goes = language::text(cx, "command_center.subagent.goes").replace("{}", &title);
+        v_flex()
+            .min_w_0()
+            .gap_1()
+            .child(quiet("command-center-goes", goes))
+            .when(asks, |says| {
+                let not = language::text(cx, "command_center.subagent.not_answer");
+                says.child(status(
+                    "command-center-not-answer",
+                    not.replace("{}", &title),
+                ))
+            })
+    }
+
+    /// What `to`, in the session of `agent`, last `said`: its first lines, or
+    /// all of it.
+    fn render_said(
+        &mut self,
+        to: &Recipient,
+        said: &str,
+        agent: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let said = said.trim();
         let said = match self.all_said {
             true => said.to_string(),
             false => cut(said),
         };
-        let drawn = self.drawn_said(talk, &said, cx);
+        let drawn = self.drawn_said(to, &said, cx);
         let more = self.all_said || drawn.read(cx).is_clamped();
         let markdown = prose(agent.downgrade(), &drawn);
         let markdown = match self.all_said {
             true => markdown,
             false => markdown.max_lines(SAID_LINES),
         };
-        Some(
-            v_flex()
-                .min_w_0()
-                .gap_1()
-                .child(
-                    div()
-                        .id("command-center-said")
-                        .debug_selector(|| "command-center-said".into())
-                        .role(Role::Paragraph)
-                        .aria_label(one_line(&without_marks(&said), SAID_MOST))
-                        .min_w_0()
-                        .child(markdown),
-                )
-                .children(agent.read(cx).render_link_menu())
-                .when(more, |said| {
-                    let label = match self.all_said {
-                        true => "command_center.said.less",
-                        false => "command_center.said.more",
-                    };
-                    let more = button("command-center-said-more", language::text(cx, label));
-                    said.child(h_flex().child(more.xsmall().ghost().on_click(cx.listener(
+        v_flex()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .id("command-center-said")
+                    .debug_selector(|| "command-center-said".into())
+                    .role(Role::Paragraph)
+                    .aria_label(one_line(&without_marks(&said), SAID_MOST))
+                    .min_w_0()
+                    .child(markdown),
+            )
+            .children(agent.read(cx).render_link_menu())
+            .when(more, |said| {
+                let label = match self.all_said {
+                    true => "command_center.said.less",
+                    false => "command_center.said.more",
+                };
+                let more = button("command-center-said-more", language::text(cx, label));
+                said.child(
+                    h_flex().child(more.xsmall().ghost().on_click(cx.listener(
                         |this, _, _, cx| {
                             if this.pressed() {
                                 this.all_said = !this.all_said;
                                 cx.notify();
                             }
                         },
-                    ))))
-                }),
-        )
+                    ))),
+                )
+            })
     }
 
-    /// The question being read: its message, and the options, the buttons or
-    /// the field that answer it. When its conversation isn't `here` any more,
-    /// only what was written.
+    /// The question being read: its message, and the options or the buttons
+    /// that answer it. Its own words are written in the one field there is.
     fn render_answers(
-        &mut self,
+        &self,
         talk: &Talk,
         reading: Option<SessionQuestion>,
-        here: bool,
-        window: &mut Window,
+        told: QuestionContext,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let standing = self.standing(cx);
-        let asks = self.asks_in(talk, cx);
-        let asks_more = asks.is_some();
+        let asks_more = self.asks_in(talk, cx).is_some();
         let on = |say: &'static str, go: &'static str, cx: &mut Context<Self>| {
             v_flex()
                 .gap_2()
@@ -912,17 +1149,21 @@ impl CommandCenter {
         };
         let area = v_flex().min_w_0().gap_1();
         let live = standing == Standing::Current;
-        let writes = self.answer_shown(talk, &question, cx);
-        let mut area = match &question.kind {
+        let area = match &question.kind {
             QuestionKind::Choose(options) if live => {
                 let options = options.iter().enumerate();
                 area.children(options.filter(|(_, option)| *option != OWN_WORDS).map(
                     |(ix, option)| {
                         let value = option.clone();
-                        choice(("command-center-option", ix), option.clone())
+                        let told = told.options.get(ix).filter(|told| told.label == *option);
+                        let heard = match told.and_then(|told| told.description.as_ref()) {
+                            Some(means) => format!("{option}, {means}"),
+                            None => option.clone(),
+                        };
+                        choice(("command-center-option", ix), heard)
                             .debug_selector(move || format!("command-center-option-{ix}"))
                             .bg(ui::raised())
-                            .child(div().flex_1().min_w_0().child(option.clone()))
+                            .child(option_words(ix, option, told))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let answer = UiAnswer::Value(value.clone());
                                 this.answer(answer, &value, window, cx)
@@ -957,71 +1198,80 @@ impl CommandCenter {
                     )
                 }),
             QuestionKind::OpenSession if live => {
-                let say = language::text(cx, "command_center.needs_tab");
-                area.child(status("command-center-needs-tab", say))
+                let say = match told.several {
+                    true => "command_center.takes_several",
+                    false => "command_center.needs_tab",
+                };
+                area.children(told.options.iter().enumerate().map(|(ix, option)| {
+                    let mark = told.several.then_some(match option.marked {
+                        true => (IconName::Check, "command_center.option.chosen"),
+                        false => (IconName::Minus, "command_center.option.not_chosen"),
+                    });
+                    let state = mark.map(|(_, state)| language::text(cx, state));
+                    let heard = [
+                        Some(&option.label),
+                        option.description.as_ref(),
+                        state.as_ref(),
+                    ];
+                    let heard: Vec<_> = heard.into_iter().flatten().map(String::as_str).collect();
+                    h_flex()
+                        .id(("command-center-offered", ix))
+                        .role(Role::ListItem)
+                        .aria_label(heard.join(", "))
+                        .min_w_0()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .text_sm()
+                        .children(
+                            mark.map(|(icon, _)| Icon::new(icon).xsmall().text_color(ui::muted())),
+                        )
+                        .child(option_words(ix, &option.label, Some(option)))
+                }))
+                .child(status("command-center-needs-tab", language::text(cx, say)))
             }
             _ => area,
         };
-        if writes {
-            let input = self.answer_field(talk, &question, window, cx);
-            let line = rems(ANSWER_LINE / 16.).to_pixels(window.rem_size());
-            let height = line + px(ANSWER_EDGES);
-            let label = match &question.kind {
-                QuestionKind::Write { .. } => question.title.clone(),
-                _ => language::text(cx, "command_center.own_words"),
-            };
-            area = area.child(
-                h_flex()
-                    .mt_1()
-                    .min_w_0()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        ui::field()
-                            .debug_selector(|| "command-center-answer-field".into())
-                            .h_auto()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                Textarea::new(&input)
-                                    .appearance(false)
-                                    .readonly(standing == Standing::Passing)
-                                    .aria_label(label),
-                            ),
-                    )
-                    .when(live, |row| {
-                        let answer = language::text(cx, "command_center.answer");
-                        row.child(
-                            button("command-center-answer", answer)
-                                .flex_none()
-                                .h(height)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_written(window, cx)
-                                })),
-                        )
-                    }),
-            );
-        }
+        let say = match (self.answering(), &question.kind) {
+            (Some(_), QuestionKind::Write { .. }) => "command_center.write_above",
+            (Some(_), _) => "command_center.or_write",
+            (None, _) => "command_center.takes_options",
+        };
+        // What to write above, and what comes of it.
+        let above = live && !matches!(question.kind, QuestionKind::OpenSession);
+        let area = area.when(above, |area| {
+            area.child(
+                quiet("command-center-or-write", language::text(cx, say))
+                    .debug_selector(|| "command-center-or-write".into())
+                    .mt_1(),
+            )
+        });
         Some(match standing {
             Standing::Passing => {
                 let say = language::text(cx, "command_center.own_words_passing");
                 let cancel = language::text(cx, "command_center.own_words_cancel");
                 let cancel = button("command-center-cancel-words", cancel)
                     .on_click(cx.listener(|this, _, window, cx| this.keep_own_words(window, cx)));
+                let mut own_words = self.own_words.iter();
+                let words = own_words.find(|words| words.talk == *talk);
+                let words = words.map(|words| one_line(&words.text, LINE_MOST));
                 area.child(status("command-center-standing", say))
+                    .children(words.map(|words| {
+                        text("command-center-passing", Role::Paragraph, words)
+                            .line_clamp(2)
+                            .text_ellipsis()
+                    }))
                     .child(h_flex().child(cancel))
             }
-            Standing::Gone if here => {
+            Standing::Gone => {
                 let say = if asks_more {
                     "command_center.changed"
                 } else {
                     "command_center.gone"
                 };
-                let takes = asks.is_some_and(|asks| asks_for_words(&question, &asks));
-                let go = match (writes && !takes, asks_more) {
-                    (true, _) => "command_center.discard",
-                    (false, true) => "command_center.see_question",
-                    (false, false) => "command_center.go_on",
+                let go = match asks_more {
+                    true => "command_center.see_question",
+                    false => "command_center.go_on",
                 };
                 area.child(on(say, go, cx))
             }
@@ -1030,16 +1280,31 @@ impl CommandCenter {
     }
 }
 
+/// One of the menu of who gets what is written.
+struct Choice {
+    to: Option<Recipient>,
+    name: String,
+    selector: String,
+    chosen: bool,
+}
+
 /// `size` in px at 100 %.
 fn at_100(size: Size<Pixels>, window: &Window) -> Size<f32> {
     size.map(|side| side.as_f32() * 16. / window.rem_size().as_f32())
 }
 
+/// A part of the panel, under its title.
+fn section(id: &'static str, title: String) -> Div {
+    let label = ui::section_label(title.clone());
+    let head = div().id(id).role(Role::Heading).aria_label(title);
+    v_flex().min_w_0().gap_1().child(head.child(label))
+}
+
 /// What a row says of a subagent.
 pub(super) struct SubagentWords {
-    /// What it does: its task, else its step, else the agent it is.
-    pub(super) task: String,
-    /// The rest of it, the agent it is at the end: what yields first.
+    /// Which one it is.
+    pub(super) name: String,
+    /// Its task, and what it does now: what yields first.
     pub(super) more: Option<String>,
     pub(super) state: String,
     pub(super) color: Hsla,
@@ -1055,18 +1320,18 @@ pub(super) fn subagent_words(subagent: &SessionSubagent, cx: &App) -> SubagentWo
         SubagentState::Stopped => ("command_center.subagent.stopped", ui::muted()),
     };
     let state = language::text(cx, key);
+    let name = subagent.name.clone();
     let says = [&subagent.label, &subagent.doing].into_iter().flatten();
     let says = says.map(|text| one_line(text, LINE_MOST));
-    let mut says = says.filter(|text| !text.is_empty()).collect::<Vec<_>>();
-    says.push(subagent.agent.clone());
-    let task = says.remove(0);
-    let more = (!says.is_empty()).then(|| says.join(" · "));
-    let heard = match &more {
-        Some(more) => format!("{task}, {state}, {more}"),
-        None => format!("{task}, {state}"),
+    let says = says.filter(|text| !text.is_empty()).collect::<Vec<_>>();
+    let heard = match &says[..] {
+        [task, doing] => format!("{name}, {task}, {state}, {doing}"),
+        [task] => format!("{name}, {task}, {state}"),
+        _ => format!("{name}, {state}"),
     };
+    let more = (!says.is_empty()).then(|| says.join(" · "));
     SubagentWords {
-        task,
+        name,
         more,
         state,
         color,
@@ -1083,6 +1348,26 @@ fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .border_1()
         .border_color(transparent_black());
     ui::tab_stop(row)
+}
+
+/// An option, over what it means and how it would look, when that is known.
+fn option_words(ix: usize, option: &str, told: Option<&QuestionOption>) -> Div {
+    let means = told.and_then(|told| told.description.clone());
+    let preview = told.and_then(|told| told.preview.as_deref()).map(cut);
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(option.to_string())
+        .children(means.map(|means| div().text_xs().text_color(ui::muted()).child(means)))
+        .children(preview.map(|preview| {
+            text(("command-center-preview", ix), Role::Paragraph, preview)
+                .mt_1()
+                .text_xs()
+                .font_family(ui::mono())
+                .text_color(ui::muted())
+                .line_clamp(FAILURE_LINES)
+                .text_ellipsis()
+        }))
 }
 
 /// At most [`SAID_MOST`] letters of `text`.
@@ -1112,17 +1397,7 @@ fn render_state(agent: &Entity<SessionView>, said: Option<Div>, cx: &App) -> Div
     });
     let subagents = agent.subagents();
     let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();
-    let section = |id: &'static str, title: &'static str| {
-        let title = language::text(cx, title);
-        let label = ui::section_label(title.clone());
-        v_flex().min_w_0().gap_1().child(
-            div()
-                .id(id)
-                .role(Role::Heading)
-                .aria_label(title)
-                .child(label),
-        )
-    };
+    let section = |id: &'static str, title: &'static str| section(id, language::text(cx, title));
     v_flex()
         .min_w_0()
         .gap_3()
@@ -1144,7 +1419,7 @@ fn render_state(agent: &Entity<SessionView>, said: Option<Div>, cx: &App) -> Div
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().child(words.task))
+                            .child(div().truncate().child(words.name))
                             .children(words.more.map(|more| {
                                 div()
                                     .truncate()

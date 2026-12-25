@@ -21,7 +21,7 @@ impl Home {
     }
 
     /// `n`'s subagents, as its agent reports them: id, label and status.
-    fn subagents(&mut self, n: usize, subagents: &[(&str, &str, &str)]) {
+    pub(super) fn subagents(&mut self, n: usize, subagents: &[(&str, &str, &str)]) {
         let tasks: Vec<Value> = subagents
             .iter()
             .map(|(id, label, status)| {
@@ -101,7 +101,7 @@ impl Home {
     }
 
     /// The row the arrows are on, as a screen reader hears it.
-    fn active(&mut self) -> String {
+    pub(super) fn active(&mut self) -> String {
         let tree: Value = serde_json::from_str(&self.heard()).unwrap();
         let at = tree["active_descendant_focus"].as_str().unwrap_or_default();
         let label = &tree["nodes"][at]["aria"]["label"];
@@ -195,9 +195,9 @@ fn a_box_has_its_sessions_side_by_side(cx: &mut TestAppContext) {
     assert_eq!(
         home.labels("command-center-map-agent"),
         [
-            "Broken, failed, reading c.ts · explore",
-            "Map auth, working, reading a.ts · explore",
-            "Old one, finished, reading b.ts · explore",
+            "explore 1, Map auth, working, reading a.ts",
+            "explore 2, Old one, finished, reading b.ts",
+            "explore 3, Broken, failed, reading c.ts",
         ]
     );
     for width in [1500., 440.] {
@@ -362,11 +362,12 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
     // Its subagents over a few are a count, inside its card.
     let count = |home: &mut Home| home.heard_of("command-center-map-agent").len();
     assert_eq!(count(&mut home), 3);
-    on(&mut home, "down", "4 more subagents");
+    on(&mut home, "down", "explore 1, Look");
+    on(&mut home, "down down down", "4 more subagents");
     on(&mut home, "enter", "3. Three");
     assert_eq!(count(&mut home), 7);
-    on(&mut home, "up down down", "Look, working");
-    on(&mut home, "up up", "3. Three");
+    on(&mut home, "down", "explore 1, Look");
+    on(&mut home, "up", "3. Three");
     home.click("command-center-agents-more-42");
     home.redraw();
     assert_eq!(count(&mut home), 3);
@@ -746,7 +747,7 @@ fn the_row_of_the_arrows_does_not_fold(cx: &mut TestAppContext) {
 }
 
 /// The arrows go through every subagent of a card that shows them all, and
-/// back. Enter on one chooses its session, and on the last line folds them.
+/// back. Enter on one chooses it, and on the last line folds them.
 #[gpui::test]
 fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
     let ids: Vec<String> = (0..40).map(|n| format!("s{n}")).collect();
@@ -760,19 +761,19 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         home.cx.simulate_resize(size(px(width), px(700.)));
         home.redraw();
         home.redraw();
-        home.keys("tab tab tab tab down enter");
+        home.keys("tab tab tab tab down down down down enter");
         home.redraw();
         for id in &ids {
             home.keys("down");
             home.redraw();
             let active = home.active();
-            assert!(active.starts_with(&format!("{id}, ")), "{id}: {active}");
+            assert!(active.contains(&format!(", {id}, ")), "{id}: {active}");
         }
         assert!(home.in_sight("command-center-agent-2-39"), "{width}");
         home.keys("down");
         assert_eq!(home.active(), "Show fewer");
         home.keys("up");
-        assert!(home.active().starts_with("s39, "));
+        assert!(home.active().contains(", s39, "));
         // A change leaves it where it is.
         home.redraw();
         let last = home.bounds("command-center-agent-2-39");
@@ -784,9 +785,9 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         assert!(!home.shows("command-center-agent-2-39"));
         assert!(home.active().starts_with("Three"), "{}", home.active());
         assert_eq!(home.talks_to(), "New session in A");
-        home.keys("down enter down enter");
+        home.keys("down down enter");
         home.redraw();
-        assert_eq!(home.talks_to(), "Three");
+        assert_eq!(home.talks_to(), "Three ↳ explore 2");
     }
 }
 
@@ -833,17 +834,17 @@ fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
         home.subagents(THREE, &agents);
     };
     list(&mut home, 0..60, "running");
-    home.keys("tab tab tab tab down enter end up up up");
-    assert!(home.active().starts_with("s58, "), "{}", home.active());
+    home.keys("tab tab tab tab down down down down enter end up up up");
+    assert!(home.active().contains(", s58, "), "{}", home.active());
     // The ones left out go to the end.
     list(&mut home, 5..60, "running");
-    assert!(home.active().starts_with("s58, "), "{}", home.active());
+    assert!(home.active().contains(", s58, "), "{}", home.active());
     // Of the finished ones a session keeps 50.
     list(&mut home, 0..60, "completed");
-    assert!(home.active().starts_with("s49, "), "{}", home.active());
+    assert!(home.active().contains(", s49, "), "{}", home.active());
     assert!(home.in_sight("command-center-agent-2-49"));
     list(&mut home, 0..60, "running");
-    assert!(home.active().starts_with("s49, "), "{}", home.active());
+    assert!(home.active().contains(", s49, "), "{}", home.active());
     home.keys("end up");
     assert_eq!(home.active(), "Show fewer");
     list(&mut home, 0..60, "completed");
@@ -863,7 +864,7 @@ fn a_held_enter_only_folds_the_subagents(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
     home.subagents(THREE, &agents);
-    home.keys("tab tab tab tab down enter end up");
+    home.keys("tab tab tab tab down down down down enter end up");
     assert_eq!(home.active(), "Show fewer");
     home.cx.simulate_keystrokes("enter");
     home.redraw();
@@ -915,7 +916,7 @@ fn a_subagent_is_never_called_by_its_state(cx: &mut TestAppContext) {
     home.redraw();
     let agents = home.heard_of("command-center-map-agent");
     let agents: Vec<_> = agents.iter().map(|(label, _)| label.as_str()).collect();
-    assert_eq!(agents, ["Map auth, working, worker", "explore, finished"]);
+    assert_eq!(agents, ["explore, finished", "worker, Map auth, working"]);
 }
 
 /// Choosing a session elsewhere brings its card in sight.

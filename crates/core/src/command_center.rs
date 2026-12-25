@@ -861,6 +861,40 @@ pub fn subagent_lines(count: usize, every: bool) -> usize {
     }
 }
 
+/// What tells apart a session's subagents that run the same agent: a number,
+/// in the order they were launched. It never changes and is never used again,
+/// whichever of them go.
+#[derive(Debug, Default)]
+pub struct AgentNumbers {
+    /// The ids of the ones heard of, by the agent they run.
+    launched: HashMap<String, Vec<String>>,
+}
+
+impl AgentNumbers {
+    /// The subagents listed now: id, agent, and when each was launched, if
+    /// that is known.
+    pub fn see<'a>(&mut self, listed: impl IntoIterator<Item = (&'a str, &'a str, Option<u64>)>) {
+        let mut listed: Vec<_> = listed.into_iter().collect();
+        listed.sort_by_key(|(.., launched)| launched.unwrap_or(u64::MAX));
+        for (id, agent, _) in listed {
+            let launched = self.launched.entry(agent.to_string()).or_default();
+            if !launched.iter().any(|known| known == id) {
+                launched.push(id.to_string());
+            }
+        }
+    }
+
+    /// What the subagent `id`, which runs `agent`, is called: with its number
+    /// once there was more than one.
+    pub fn name(&self, id: &str, agent: &str) -> String {
+        let launched = self.launched.get(agent).filter(|ids| ids.len() > 1);
+        match launched.and_then(|ids| ids.iter().position(|known| known == id)) {
+            Some(at) => format!("{agent} {}", at + 1),
+            None => agent.to_string(),
+        }
+    }
+}
+
 /// The height of a session's card with that many `lines` of subagents.
 fn card_height(lines: usize) -> f32 {
     CARD_HEAD + lines as f32 * SUBAGENT + CARD_FOOT
@@ -1533,6 +1567,33 @@ mod tests {
         assert!(folds.every_subagent(&1) && !folds.every_subagent(&2));
         folds.toggle_subagents(&1);
         assert!(!folds.every_subagent(&1));
+    }
+
+    #[test]
+    fn subagents_of_the_same_agent_are_numbered_as_they_were_launched() {
+        let mut numbers = AgentNumbers::default();
+        numbers.see([("a", "worker", Some(10)), ("v", "verify", Some(11))]);
+        assert_eq!(numbers.name("a", "worker"), "worker", "one alone has none");
+        // Listed the newest first, as its session does.
+        numbers.see([
+            ("d", "worker", Some(40)),
+            ("b", "worker", Some(20)),
+            ("a", "worker", Some(10)),
+            ("v", "verify", Some(11)),
+        ]);
+        let names = |numbers: &AgentNumbers| ["a", "b", "d"].map(|id| numbers.name(id, "worker"));
+        assert_eq!(names(&numbers), ["worker 1", "worker 2", "worker 3"]);
+        assert_eq!(numbers.name("v", "verify"), "verify");
+        // The first two are gone, and an older one is heard of late: no number
+        // changes or is used again.
+        numbers.see([("d", "worker", Some(40)), ("late", "worker", Some(5))]);
+        assert_eq!(names(&numbers), ["worker 1", "worker 2", "worker 3"]);
+        assert_eq!(numbers.name("late", "worker"), "worker 4");
+        // With no time known, in the order they were heard of.
+        numbers.see([("x", "verify", None), ("y", "verify", None)]);
+        let verify = ["v", "x", "y"].map(|id| numbers.name(id, "verify"));
+        assert_eq!(verify, ["verify 1", "verify 2", "verify 3"]);
+        assert_eq!(numbers.name("unheard", "verify"), "verify");
     }
 
     #[test]

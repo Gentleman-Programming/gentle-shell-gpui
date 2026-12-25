@@ -1037,11 +1037,11 @@ impl Workspace {
         };
         if let Some((view, _)) = &self.command_center {
             let tab = self.spaces[space_index].tabs[tab_index].id;
-            view.update(cx, |view, cx| {
+            view.update(cx, |view, _| {
                 for (leaf, pane) in built.iter().enumerate() {
                     if let Some(pane) = pane {
                         let saved = SessionKey::Saved { tab, leaf };
-                        view.rekey(&saved, SessionKey::Pane(*pane), cx);
+                        view.rekey(&saved, SessionKey::Pane(*pane));
                     }
                 }
             });

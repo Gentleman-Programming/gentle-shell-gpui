@@ -554,6 +554,10 @@ impl SessionView {
                     }
                     _ => self.apply_supervision(applied, cx),
                 }
+                // Read from outside its tab, it has no timer to look again.
+                if self.agents_panel.read_outside.is_some() {
+                    self.sync_subagent_thread(cx);
+                }
                 self.sync_supervision(cx);
                 self.sync_design(cx);
                 self.sync_config(cx);

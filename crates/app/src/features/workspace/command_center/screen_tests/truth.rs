@@ -222,15 +222,15 @@ fn a_tab_not_opened_yet_says_so(cx: &mut TestAppContext) {
     assert_eq!(home.started.get(), 0);
 }
 
-/// S11: a message to a session that waits for an answer says that its
-/// question still does, and goes to it.
+/// S11: a message to a session whose question the user hasn't seen says that
+/// it still waits, and goes to it.
 #[gpui::test]
 fn a_message_leaves_the_question_waiting(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.quiet_about("answer someone");
-    home.ask(ONE, "o", select(&["Here", "Type something."]));
     home.target("command-center-target-0");
     home.types("on the moon");
+    home.ask(ONE, "o", select(&["Here", "Type something."]));
     home.keys("enter");
     assert_eq!(home.sent(ONE, 1), [json!("on the moon")]);
     home.says("Sent to One");

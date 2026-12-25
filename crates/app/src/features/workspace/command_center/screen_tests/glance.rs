@@ -218,7 +218,7 @@ fn eight_options_leave_the_rest_in_sight(cx: &mut TestAppContext) {
         home.bounds("command-center"),
         home.bounds("command-center-panel"),
     );
-    for part in ["command-center-answer", "command-center-later"] {
+    for part in ["command-center-or-write", "command-center-later"] {
         let bounds = home.bounds(part);
         assert!(bounds.bottom() <= screen.bottom(), "{part}: {bounds:?}");
         assert!(bounds.right() <= panel.right() - px(12.), "{part}");

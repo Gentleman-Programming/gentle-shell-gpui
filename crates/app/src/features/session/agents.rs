@@ -29,6 +29,7 @@ use gentle_core::activity::{
     AgentTally, AgentTask, Progress, ProjectedProgress, Thread, ThreadItem, format_cost,
     helper_progress, is_active_status, known_cost,
 };
+use gentle_core::command_center::AgentNumbers;
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
 use gentle_core::header_layout::label_width;
 use gentle_core::transcript::format_tokens;
@@ -177,11 +178,25 @@ impl<'a> Helper<'a> {
     }
 
     /// The widget's entry for this helper, whichever source leads.
-    fn live(&self) -> Option<&'a AgentTask> {
+    pub(super) fn live(&self) -> Option<&'a AgentTask> {
         match *self {
             Self::Structured(_, live) => live,
             Self::Legacy(task) => Some(task),
         }
+    }
+
+    pub(super) fn launched_at(&self) -> Option<u64> {
+        self.live()?.summary.created_at
+    }
+
+    /// Why it failed, when that is known.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.live()?.summary.error.as_deref()
+    }
+
+    /// The start of what it was asked to do: a long one is cut.
+    pub(super) fn prompt(&self) -> Option<&str> {
+        self.live()?.summary.prompt.as_deref()
     }
 
     pub(super) fn label(&self) -> Option<&str> {
@@ -325,6 +340,10 @@ pub struct AgentsPanel {
     pub tab: AgentsTab,
     pub filter: AgentsFilter,
     pub selected: Option<String>,
+    /// The helper read from outside its tab ([`SessionView::read_subagent`]).
+    pub(super) read_outside: Option<String>,
+    /// What tells apart the helpers of the conversation it is of.
+    pub(super) numbers: RefCell<(u64, AgentNumbers)>,
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
     /// The Markdown of the thread on screen (drawn from `&self`).
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
@@ -1065,10 +1084,12 @@ impl SessionView {
         self.helpers().into_iter().find(|helper| helper.id() == id)
     }
 
-    /// The helper whose activity is on screen: the Agents window's on its
-    /// Activity tab, else the docked panel's.
+    /// The helper whose activity is on screen: the one read from outside, the
+    /// Agents window's on its Activity tab, else the docked panel's.
     fn shown_thread_helper(&self) -> Option<Helper<'_>> {
-        if self.agents_window_on_activity() {
+        if let Some(id) = &self.agents_panel.read_outside {
+            self.helpers().into_iter().find(|helper| helper.id() == id)
+        } else if self.agents_window_on_activity() {
             self.selected_helper()
         } else if self.agents_dock.open {
             self.dock_helper()

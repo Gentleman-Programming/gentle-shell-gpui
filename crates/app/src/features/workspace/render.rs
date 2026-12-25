@@ -386,6 +386,9 @@ impl Render for Workspace {
         {
             self.read_notices_of(id, cx);
         }
+        if !at_home && let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.hidden(cx));
+        }
         crate::features::session::command_center::command_center_shows(
             at_home && self.overlay.is_none(),
             window,
