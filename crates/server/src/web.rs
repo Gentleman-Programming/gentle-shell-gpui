@@ -22,7 +22,9 @@
 //!   those, the snapshot has `historyBefore`, where to read them from.
 //! - `POST /api/command` `{machine,session,command}`: the Pi response, or
 //!   that machine's own for `{"type":"get_earlier_history","before":…}`:
-//!   `{messages,historyBefore}`, the page before that place.
+//!   `{messages,historyBefore}`, the page before that place, and for
+//!   `{"type":"save_file","name":…,"data":<base64>}`: `{path}`, where it kept
+//!   the file for the agent ([`crate::uploads`]).
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
@@ -120,10 +122,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
-/// the subscription usage, apply a profile, resume a conversation of its
-/// project). Settings, telemetry, other projects' conversations and
-/// credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 15] = [
+/// the subscription usage, save a profile's edits, apply one to the session,
+/// resume a conversation of its project). Settings, telemetry, other
+/// projects' conversations and credentials stay with the computer.
+const DESKTOP_METHODS: [&str; 18] = [
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -135,6 +137,9 @@ const DESKTOP_METHODS: [&str; 15] = [
     "get_changes",
     "get_change_diff",
     "get_config",
+    "list_agent_definitions",
+    "get_profile_binding",
+    "save_profile",
     "apply_profile",
     "get_status",
     "list_sessions",
@@ -161,7 +166,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 14] = [
+const FILES: [(&str, &str, &[u8]); 15] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -186,6 +191,11 @@ const FILES: [(&str, &str, &[u8]); 14] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/profiles.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/profiles.js"),
     ),
     (
         "/sky.js",
@@ -1225,12 +1235,23 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
             "the phone applies a profile to its session only".into(),
         ));
     }
+    // Approving a save refreshes the machine's global routing.
+    if method == "save_profile" && params.get("confirmation").is_some() {
+        return Err((
+            403,
+            "the default profile's routing is refreshed on the computer only".into(),
+        ));
+    }
     let known: &[&str] = match method {
+        // With a `draft`, applying to a session may write profiles.json.
+        "apply_profile" => &["profile", "mode"],
+        "save_profile" => &["profile", "draft", "base"],
+        "list_agent_definitions" | "get_profile_binding" => &[],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
     };
-    if params["scope"] != "project" {
+    if matches!(method, "list_sessions" | "switch_session") && params["scope"] != "project" {
         return Err((
             403,
             "the phone resumes only conversations of the session's project".into(),
@@ -1241,6 +1262,10 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         .and_then(|params| params.keys().find(|key| !known.contains(&key.as_str())))
     {
         return Err((400, format!("{method} takes no {other}")));
+    }
+    // Without a saved version (`base: null`) it would create a profile.
+    if method == "save_profile" && !(params["draft"].is_object() && params["base"].is_object()) {
+        return Err((400, "draft and base must be JSON objects".into()));
     }
     if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
         return Err((400, "id must be text".into()));
@@ -1661,7 +1686,7 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js"] {
+        for module in ["dom.js", "rich.js", "surfaces.js", "profiles.js"] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES
@@ -1707,6 +1732,13 @@ mod tests {
                 json!({"profile": "deep", "mode": "default"}),
             ),
             ("apply_profile", json!({"profile": "deep"})),
+            // It would refresh the global routing.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
+            ),
+            ("clear_profile_binding", json!({})),
+            ("capabilities", json!({})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -1718,6 +1750,57 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    #[test]
+    fn the_phone_edits_a_profile_and_applies_it_with_only_the_keys_it_needs() {
+        let config = json!({"config": {"worker": {"model": "openai/beta"}}});
+        for (method, params) in [
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config}),
+            ),
+            ("list_agent_definitions", json!({})),
+            ("list_agent_definitions", Value::Null),
+            ("get_profile_binding", json!({})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{method}");
+        }
+        for (method, params) in [
+            // A draft applied to a session may be written to profiles.json.
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "draft": config, "base": config}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "save": "draft"}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "confirmation": "3f1c"}),
+            ),
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config, "mode": "default"}),
+            ),
+            // With no saved version it would create a profile.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": null}),
+            ),
+            ("save_profile", json!({"profile": "deep", "draft": config})),
+            ("save_profile", json!({"profile": "deep", "base": config})),
+            ("save_profile", Value::Null),
+            ("list_agent_definitions", json!({"path": "/x"})),
+            ("get_profile_binding", json!({"session": "other"})),
+        ] {
+            assert_eq!(
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
+            );
+        }
     }
 
     #[test]

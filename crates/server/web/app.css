@@ -93,7 +93,7 @@ html.short .queued:empty { padding-bottom: 0 }
    images, the queue and the stop error come back when the field is left. */
 html.tight .composer { padding-top: 2px; padding-bottom: 2px }
 html.tight .composer .box { flex-direction: row; align-items: center }
-html.tight .composer textarea { max-height: 44px; padding: 10px var(--inset) }
+html.tight .composer textarea { flex: 1; max-height: 44px; padding: 10px var(--inset) }
 html.tight .composer .ft { flex: none; padding: 2px }
 html.tight .queued, html.tight .stopwrap, html.tight .composer .thumbs, html.tight .composer .attach, html.tight .composer .cbar, html.tight .composer .more { display: none }
 /* At that size the transcript's own vertical padding (6 + 12 px) would push
@@ -421,7 +421,7 @@ button.shead:hover .eyebrow { color: var(--fg) }
 /* A theme in the picker: its accent and text on its background. */
 .opt .swatch { display: flex; align-items: center; justify-content: center; gap: 4px; border-color: var(--line) }
 .swatch span { width: 10px; height: 10px; border-radius: 50% }
-.looks { display: grid; gap: var(--gap) }
+.looks, .part { display: grid; gap: var(--gap) }
 .looks > .btn { justify-self: start }
 .opt.compact { min-height: 52px }
 .opt .go { color: var(--muted) }
@@ -459,7 +459,7 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .daily .ca:empty { display: none }
 .daily .tw { flex: none; color: var(--muted) }
 .composer.bot .box { flex-direction: row; align-items: flex-end; padding: 4px 4px 4px var(--inset) }
-.composer.bot textarea { padding-top: 10px; padding-bottom: 10px }
+.composer.bot textarea { flex: 1; padding-top: 10px; padding-bottom: 10px }
 .bot-scroll { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--section); padding: 0 var(--inset) var(--section) }
 .bot-scroll .gform, .bot-scroll select, .bot-scroll textarea { min-width: 0 }
 .bot-scroll .hint { margin: 0 }
@@ -503,6 +503,12 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .prompt span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere }
 .prompt-body { min-width: 0; display: grid; gap: var(--gap) }
 .shots { display: flex; flex-wrap: wrap; gap: var(--gap) }
+.sent-files { display: flex; flex-wrap: wrap; gap: 0 var(--gap); min-width: 0 }
+.sent-files li { min-width: 0; max-width: 100% }
+.sent-file { display: flex; align-items: center; gap: 6px; min-height: 44px; max-width: 100%; font-size: var(--tab-size); color: var(--muted) }
+.sent-file:hover { color: var(--fg) }
+.sent-file span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.file-path { font: var(--tab-size)/1.5 var(--mono); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text }
 .tool > .shots { margin: var(--gutter) var(--inset) var(--gutter) }
 .shot { display: block; padding: 0; border-radius: var(--row-radius); overflow: hidden; border: 1px solid var(--edge) }
 .shot img { display: block; max-width: min(100%, 240px); max-height: 180px; object-fit: contain }
@@ -611,13 +617,21 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .flower { display: inline-block; color: var(--petal); animation: breathe 1.8s ease-in-out infinite }
 .strip.waits .flower { color: var(--warning); animation: none }
 @keyframes breathe { 50% { opacity: .45 } }
-.queued { flex: none; padding: 0 var(--section) var(--gutter); display: grid; gap: 2px }
-.queued li { font-size: var(--tab-size); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.queued { flex: none; padding: 0 var(--section) var(--gutter); font-size: var(--tab-size); color: var(--muted) }
+.qhead { display: flex; align-items: center; justify-content: space-between; min-height: 44px }
+.qhead .ghost { gap: 4px; color: var(--petal) }
+/* About three rows, fewer over the keyboard; the rest scroll. */
+.queued ul { max-height: min(132px, calc(var(--vvh, 100vh) * .2)); overflow-y: auto; overscroll-behavior: contain }
+.queued li > * { display: flex; align-items: center; gap: var(--gap); width: 100%; min-height: 44px; color: inherit; font: inherit; text-align: left }
+.queued .qt { flex: 1; min-width: 0; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.queued li > .qt { min-height: 0; padding: 4px 0 }
+.queued .qe { flex: none; color: var(--fg); font-weight: 650 }
 .composer { flex: none; padding: var(--gutter) max(var(--gap), calc((100% - var(--col)) / 2)) var(--gap) }
 /* The box: the message on top, then attach, the bar of options and the one action. */
 .box { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-radius: var(--panel-radius) }
 .box:focus-within { outline: 2px solid var(--petal); outline-offset: -1px }
-.box textarea { flex: 1; min-width: 0; background: none; border: 0; resize: none; min-height: 44px; max-height: 9.5rem; padding: var(--inset) var(--inset) 0; color: var(--fg); font-size: var(--title-size); line-height: 1.5; outline: 0 }
+/* `flex: 1` in this column would ignore the height the composer sets as it grows. */
+.box textarea { flex: none; min-width: 0; background: none; border: 0; resize: none; min-height: 44px; max-height: 9.5rem; padding: var(--inset) var(--inset) 0; color: var(--fg); font-size: var(--title-size); line-height: 1.5; outline: 0 }
 .box textarea::placeholder { color: var(--muted) }
 .box textarea:disabled { cursor: not-allowed }
 .box .ft { display: flex; align-items: center; padding: 0 4px 4px 0; min-width: 0 }
@@ -808,6 +822,10 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .thumbs { display: flex; gap: var(--gap); overflow-x: auto; padding: 0 0 var(--gap) }
 .thumbs li { position: relative; flex: none; padding: 6px 6px 0 0 }
 .thumbs img { width: 64px; height: 64px; object-fit: cover; border-radius: var(--row-radius); display: block; border: 1px solid var(--edge) }
+.thumbs .doc { display: flex; align-items: center; gap: var(--gap); max-width: 14rem; margin-top: 6px; padding: 0 44px 0 var(--inset); border: 1px solid var(--edge); border-radius: var(--row-radius); background: var(--raised); font-size: var(--tab-size) }
+.dn { display: grid; min-width: 0 }
+.dn b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.dn span { color: var(--muted) }
 .thumbs .x { position: absolute; top: -4px; right: -4px; width: 44px; height: 44px; display: grid; place-items: center }
 .thumbs .x svg { width: 1.375rem; height: 1.375rem; padding: 4px; border-radius: 999px; background: var(--raised); border: 1px solid var(--edge); stroke-width: 2.5 }
 /* The bar scrolls sideways; a fade at its edge and a "+N" say there is more. */
@@ -835,7 +853,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .sheet-back.full .sheet { max-height: none; height: 100%; border-radius: 0; border: 0 }
 .sheet .grab { flex: none; display: block; width: 36px; height: 4px; margin: var(--gap) auto 0; border-radius: 2px; background: var(--line) }
 .sheet header { flex: none; display: flex; align-items: center; gap: var(--gap); padding: var(--gutter) var(--gap) 0 var(--section) }
-.sheet header h2 { flex: 1; font-size: var(--title-size); font-weight: 650; outline: 0 }
+.sheet header h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--title-size); font-weight: 650; outline: 0 }
 .sheet-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--gap) var(--section) var(--section); display: grid; align-content: start; gap: var(--gap) }
 .sheet .opts { gap: var(--gutter) }
 .sheet .opt { grid-template-columns: minmax(0, 1fr) auto }
@@ -843,6 +861,12 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .sheet .opt.on { background: var(--raised); border-color: color-mix(in srgb, var(--petal) 55%, transparent) }
 .sheet .opt.on .go { color: var(--petal) }
 .sheet .eyebrow { margin-top: var(--gap) }
+.sheet .flt { padding: 0; flex-wrap: wrap; overflow: visible }
+.part .opt b { flex-wrap: wrap }
+.part .shead { padding-left: 0; padding-right: var(--gutter) }
+.part .shead .eyebrow { margin: 0 }
+.part .count { padding: 0 }
+.part .notice span { min-width: 0; overflow-wrap: anywhere }
 .sheet .acts { display: flex; gap: var(--gap); flex-wrap: wrap }
 .sheet .acts .btn { flex: 1 }
 .sheet .msg { color: var(--muted); overflow-wrap: anywhere }
