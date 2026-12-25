@@ -36,10 +36,20 @@ pub fn alias<'a>(title: &str, taken: impl IntoIterator<Item = &'a str> + Clone) 
 }
 
 /// What the machine whose tailnet name is `label` is called in the intercom of
-/// the machine it is linked to. Two machines of a tailnet never share a label.
+/// the machine it is linked to. Two machines of a tailnet never share a label,
+/// so a label too long to fit ends in a mark made from all of it.
 pub fn machine_name(label: &str) -> String {
-    let label = fitting(label, '-', NAME_MOST - LINKED.len()).unwrap_or_else(|| "machine".into());
-    format!("{label}{LINKED}")
+    let room = NAME_MOST - LINKED.len();
+    let whole = fitting(label, '-', usize::MAX).unwrap_or_else(|| "machine".into());
+    if whole.len() <= room {
+        return format!("{whole}{LINKED}");
+    }
+    // FNV-1a, the same on every machine and version.
+    let mark = whole.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |mark, byte| {
+        (mark ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let mark = format!("-{:08x}", mark >> 32);
+    format!("{}{mark}{LINKED}", cut(&whole, room - mark.len()))
 }
 
 /// Whether a link to `name` was made by a machine's switch.
@@ -220,7 +230,14 @@ mod tests {
             assert!(valid(&name) && !name.contains(' '), "{name:?}");
             assert!(linked_here(&name));
         }
-        assert!(linked_here(&machine_name(&"m".repeat(63))));
+        // Long labels that start the same are two machines.
+        let long = |end: &str| format!("build-runner-for-the-billing-team-{end}");
+        let (one, two) = (machine_name(&long("east")), machine_name(&long("west")));
+        assert_ne!(one, two);
+        assert_eq!(one, machine_name(&long("east")));
+        for name in [one, two, machine_name(&"m".repeat(63))] {
+            assert!(valid(&name) && linked_here(&name), "{name:?}");
+        }
         for by_hand in ["mini", "app", ".app", "-x.app", "a b.app"] {
             assert!(!linked_here(by_hand), "{by_hand}");
         }

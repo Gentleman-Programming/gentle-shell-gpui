@@ -18,7 +18,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `devices/<id>` (the holder's name) and `trusted/<name>`. Its agents write
 /// what `session_intercom` asked them to `asked` and keep their alias in
 /// `alias-<pid>`; `by-hand` makes an agent start already reachable. Files
-/// named `old`, `fail-serve` and `check` change how it answers.
+/// named `old`, `slow-help`, `fail-serve`, `dies`, `theirs`, `stuck`, `check`,
+/// `slow-on` and `old-agent` change how it answers.
 const STAND_IN: &str = r#"#!/bin/sh
 folder=${PWD%/project}; folder=${folder##*/}
 cd "$GS_HOME"
@@ -28,15 +29,17 @@ if [ "$1" = intercom ]; then
   shift
   case "$1" in
     --help)
+      [ -f slow-help ] && sleep 2
       [ -f old ] && { said 'gentle-shell intercom: expected serve, pair' >&2; exit 2; }
       said 'gentle-shell intercom: expected serve, pair, link, unlink, peers, devices, revoke, trust or untrust' >&2; exit 2 ;;
     serve)
       [ -f theirs ] && { said 'gentle-shell intercom: An intercom daemon is already listening on /x' >&2; exit 1; }
       [ -f fail-serve ] && { said 'gentle-shell intercom: boom' >&2; exit 1; }
-      said "$$" >> serve.pids
+      said "$$" >> serve.pids; said "$PPID" > server.pid
       port=${3##*:}
       trap 'said stopped >> serve.log; exit 0' TERM
       said "{\"host\":\"x\",\"port\":$port,\"fingerprint\":\"fp-$GS_NAME\",\"pid\":$$}"
+      [ -f dies ] && exit 1
       while :; do sleep .1; done ;;
     pair)
       id="dev_$$"
@@ -58,6 +61,7 @@ if [ "$1" = intercom ]; then
       done
       said "{\"peers\":[$list]}" ;;
     devices)
+      [ -f stuck ] && { said 'devices file could not be read' >&2; exit 1; }
       list=
       for device in devices/*; do
         [ -f "$device" ] || continue
@@ -89,6 +93,7 @@ while IFS= read -r line; do
       ok=true; error=
       case "$line" in
         *'\"action\":\"on\"'*)
+          if [ -s slow-on ]; then wait=$(cat slow-on); : > slow-on; sleep "$wait"; fi
           if [ -s "alias-$$" ] && [ "$(cat "alias-$$")" != "$alias" ]; then
             ok=false; error=session_intercom_refused
           else
@@ -320,7 +325,11 @@ fn turn_on(a: (&Machine, &Connection), b: (&Machine, &Connection)) {
 }
 
 fn until(what: &str, holds: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(25);
+    until_in(25, what, holds);
+}
+
+fn until_in(seconds: u64, what: &str, holds: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     while !holds() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(50));
@@ -369,18 +378,22 @@ fn a_switch_links_both_machines_and_its_off_leaves_nothing() {
         assert_eq!(saved.permissions().mode() & 0o777, 0o600);
     }
 
-    // The session there already, a new one, and one under a new name.
+    // The session there already, and a new one.
     until("reached", || a.read("asked") == "on project\n");
     a.open(&on_a);
     until("the new one", || {
         a.read("asked").ends_with("on project 2\n")
     });
+    // Another title: turning it off for another alias would lose what waits
+    // to be read, so it keeps the one it has.
     on_a.send(&relay::attach(&first)).unwrap();
     on_a.send(&relay::request(&first, "n", json!({"type": "name"})))
         .unwrap();
-    until("renamed", || {
-        a.read("asked").ends_with("off\non Auth fixes\n")
+    answer(&on_a, |message| {
+        message["type"] == "sessions" && message.to_string().contains("Auth fixes")
     });
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(a.read("asked"), "on project\non project 2\n");
 
     for (client, other) in [(&on_a, &b), (&on_b, &a)] {
         let now = done(
@@ -392,13 +405,14 @@ fn a_switch_links_both_machines_and_its_off_leaves_nothing() {
         assert_eq!(now.links, []);
     }
     assert!(a.kept().is_empty() && b.kept().is_empty());
-    assert_eq!(a.read("serve.log"), "stopped\n");
+    // Once its sessions are off, which is not waited for.
+    until("stopped", || a.read("serve.log") == "stopped\n");
     assert_eq!(
         a.read("asked")
             .lines()
             .filter(|line| *line == "off")
             .count(),
-        3
+        2
     );
     // Again, off already: nothing to undo and no error.
     done(&on_a, Ask::Stop { address: b.address });
@@ -529,6 +543,89 @@ fn an_intercom_that_dies_comes_back_a_few_times_and_then_says_so() {
 }
 
 #[test]
+fn an_intercom_that_listens_and_dies_is_not_restarted_for_ever() {
+    let (a, b) = two("loops");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.put("dies", "");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("said", || {
+        state(&on_a).failed.as_deref() == Some("not_running")
+    });
+    let served = || a.read("serve.pids").lines().count();
+    let tried = served();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(served(), tried, "it gave up");
+    assert!(tried <= 6, "{tried}");
+    // It is still on: starting it again is all it takes.
+    a.take("dies");
+    assert_eq!(done(&on_a, Ask::Start).failed, None);
+}
+
+/// `machine`'s server ends with no chance to stop anything: its intercom's
+/// process, which lives on.
+fn hard_stop(machine: &Machine) -> String {
+    let server = machine.read("server.pid");
+    kill("-9", server.trim());
+    until("the server is gone", || !alive(server.trim()));
+    let pids = machine.read("serve.pids");
+    let orphan = pids.lines().last().unwrap().to_string();
+    assert!(alive(&orphan));
+    orphan
+}
+
+fn kill(signal: &str, pid: &str) {
+    let killed = Command::new("kill").args([signal, pid]).status().unwrap();
+    assert!(killed.success());
+}
+
+fn alive(pid: &str) -> bool {
+    let asked = Command::new("kill").args(["-0", pid]).output().unwrap();
+    asked.status.success()
+}
+
+#[test]
+fn an_intercom_left_by_a_hard_stop_is_known_as_its_own() {
+    let (a, b) = two("orphan");
+    let (on_a, on_b) = (a.client(), b.client());
+    turn_on((&a, &on_a), (&b, &on_b));
+    drop(on_a);
+    let orphan = hard_stop(&a);
+    let on_a = a.client();
+    until("its own again", || {
+        a.read("serve.pids").lines().count() == 2
+    });
+    assert!(!alive(&orphan));
+    until("on", || state(&on_a).links.len() == 1);
+    assert!(!state(&on_a).by_hand);
+    done(&on_a, Ask::Stop { address: b.address });
+    let last = a.read("serve.pids");
+    until("stopped", || !alive(last.lines().last().unwrap()));
+}
+
+#[test]
+fn a_process_that_may_not_be_its_own_is_left_alone() {
+    let (a, b) = two("doubt");
+    let (on_a, on_b) = (a.client(), b.client());
+    turn_on((&a, &on_a), (&b, &on_b));
+    drop(on_a);
+    let orphan = hard_stop(&a);
+    // The number is the one it had, and the process began at another time.
+    let file = a.dir.join("state/intercom.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["serve"]["pid"].to_string(), orphan);
+    saved["serve"]["since"] = json!("another time");
+    std::fs::write(&file, saved.to_string()).unwrap();
+    a.put("theirs", "");
+    let on_a = a.client();
+    until("taken as a person's", || state(&on_a).by_hand);
+    done(&on_a, Ask::Stop { address: b.address });
+    std::thread::sleep(Duration::from_millis(500));
+    let left = alive(&orphan);
+    kill("-9", &orphan);
+    assert!(left);
+}
+
+#[test]
 fn what_a_person_turned_on_by_hand_stays() {
     let (a, b) = two("hand");
     a.put("theirs", "");
@@ -563,6 +660,137 @@ fn an_unreadable_switch_is_off_and_says_so() {
     assert!(now.unreadable && now.links.is_empty(), "{now:?}");
     until("what it linked is gone", || a.kept() == ["peers/two"]);
     assert_eq!(a.read("serve.pids").lines().count(), served);
+}
+
+#[test]
+fn unreadable_links_are_taken_back_before_anything_else() {
+    let (a, b) = two("stuck");
+    let (on_a, on_b) = (a.client(), b.client());
+    turn_on((&a, &on_a), (&b, &on_b));
+    drop(on_a);
+    a.stop();
+    let file = a.dir.join("state/intercom.json");
+    std::fs::write(&file, "{torn").unwrap();
+    a.put("stuck", "");
+    let served = a.read("serve.pids").lines().count();
+    let on_a = a.client();
+    for step in [
+        Ask::Start,
+        Ask::Invite {
+            address: b.address,
+            name: "two".into(),
+        },
+        Ask::Stop { address: b.address },
+    ] {
+        let refused = ask(&on_a, step);
+        assert_eq!(
+            intercom::failure(&refused).map(|(code, _)| code),
+            Some("broken")
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{torn");
+    assert_eq!(a.read("serve.pids").lines().count(), served);
+    assert_eq!(a.kept().len(), 3);
+    // Once they can be, a new link starts from nothing.
+    a.take("stuck");
+    done(&on_a, Ask::Start);
+    assert!(a.kept().is_empty());
+}
+
+#[test]
+fn a_machine_under_the_name_of_another_takes_its_place_whole() {
+    let (a, b) = two("same");
+    let (on_a, on_b) = (a.client(), b.client());
+    turn_on((&a, &on_a), (&b, &on_b));
+    let other: IpAddr = "100.64.0.9".parse().unwrap();
+    let invite = |address| Ask::Invite {
+        address,
+        name: "two".into(),
+    };
+    // What can't be taken back isn't forgotten.
+    a.put("stuck", "");
+    assert!(intercom::failure(&ask(&on_a, invite(other))).is_some());
+    let links = state(&on_a).links;
+    assert_eq!((links.len(), links[0].address), (1, b.address));
+    assert!(a.kept().contains(&"devices/two.app".to_string()));
+    a.take("stuck");
+    let links = done(&on_a, invite(other)).links;
+    assert_eq!((links.len(), links[0].address), (1, other));
+    assert_eq!(a.kept(), ["devices/two.app"]);
+}
+
+#[test]
+fn who_leaves_while_it_starts_leaves_nothing_open() {
+    let (a, _b) = two("gone");
+    let on_a = a.client();
+    a.put("slow-help", "");
+    on_a.send(&Ask::Start.message("i1")).unwrap();
+    until("asked", || a.read("argv").contains("--help"));
+    drop(on_a);
+    std::thread::sleep(Duration::from_millis(3500));
+    let served = a.read("serve.pids").lines().count();
+    let stopped = a.read("serve.log").lines().count();
+    assert_eq!(served, stopped, "it still listens");
+}
+
+#[test]
+fn a_server_that_stops_while_it_closes_its_intercom_waits_for_it() {
+    let (a, _b) = two("closing");
+    let on_a = a.client();
+    done(&on_a, Ask::Start);
+    // Its leaving closes it, at the same time as the server's own stop.
+    drop(on_a);
+    a.stop();
+    let left = alive(a.read("serve.pids").trim());
+    if left {
+        kill("-9", a.read("serve.pids").trim());
+    }
+    assert!(!left, "it was left running");
+}
+
+#[test]
+fn an_intercom_that_ends_while_a_session_answers_is_asked_again() {
+    let (a, b) = two("while");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "3");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("slow-on").is_empty());
+    kill("-9", a.read("serve.pids").trim());
+    until("asked again", || {
+        a.read("asked") == "on project\non project\n"
+    });
+}
+
+#[test]
+fn an_agent_that_answers_too_late_is_still_known_as_its_own() {
+    let (a, b) = two("late");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "32");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until_in(60, "asked", || a.read("asked").contains("on project\n"));
+    // Past the next try.
+    std::thread::sleep(Duration::from_secs(7));
+    done(&on_a, Ask::Stop { address: b.address });
+    until("turned off", || a.read("asked").ends_with("off\n"));
+}
+
+#[test]
+fn a_persons_intercom_that_ends_is_replaced() {
+    let (a, b) = two("ends");
+    a.put("theirs", "");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("reached", || a.read("asked") == "on project\n");
+    assert!(state(&on_a).by_hand);
+    a.take("theirs");
+    until_in(45, "its own", || a.read("serve.pids").lines().count() == 1);
+    until("reached again", || {
+        a.read("asked") == "on project\non project\n"
+    });
+    assert!(!state(&on_a).by_hand);
 }
 
 #[test]

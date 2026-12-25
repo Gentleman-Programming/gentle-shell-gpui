@@ -6,8 +6,9 @@
 //! The links themselves (credentials, peers, trust) are Gentle Shell's.
 //!
 //! `<server state>/intercom.json` (owner only) keeps the port and, for each
-//! machine, its address, its name in the intercom and whether it is on: never
-//! a credential. One that can't be read is off.
+//! machine, its address, its name in the intercom and whether it is on, and
+//! the process it runs, to know it again after a hard stop: never a
+//! credential. One that can't be read is off.
 //!
 //! Locks: `work` first, held for a whole change; `inner` only for a moment,
 //! and never while asking the server about its clients or sessions.
@@ -50,6 +51,8 @@ const TAILNET_WAIT: Duration = Duration::from_secs(30);
 /// Between two tries for the sessions that didn't answer, and how many.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
 const AGENT_TRIES: usize = 6;
+/// Between two looks at an intercom a person started.
+const BY_HAND_WAIT: Duration = Duration::from_secs(30);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// How many names a session tries when others have them.
 const ALIAS_TRIES: usize = 5;
@@ -57,6 +60,7 @@ const ALIAS_TRIES: usize = 5;
 /// the session has another alias; and no intercom runs.
 const REFUSED: &str = "session_intercom_refused";
 const NO_DAEMON: &str = "intercom_daemon_unavailable";
+const NO_ANSWER: &str = "its agent did not answer";
 
 /// Why a step failed: the code the app shows, and the detail.
 type Failed = (Failure, String);
@@ -72,6 +76,8 @@ pub(crate) struct Hosted {
 pub(crate) struct Intercom {
     file: PathBuf,
     work: Mutex<()>,
+    /// Held while one is being stopped, so the server doesn't end before it.
+    closing: Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -79,20 +85,32 @@ pub(crate) struct Intercom {
 struct Inner {
     machines: Vec<Machine>,
     port: u16,
+    /// Its saved links couldn't be read, so which were on isn't known.
     unreadable: bool,
+    /// Those links are still in Gentle Shell: nothing is served or saved until
+    /// they are taken back.
+    left_over: bool,
     address: Option<IpAddr>,
     name: String,
     tailnet: Option<String>,
     daemon: Daemon,
+    /// The process started here last, while it wasn't seen to end.
+    process: Option<Process>,
     /// Numbers its daemons, so the end of one isn't taken for another's.
     served: u64,
     /// Tries to bring it back since it last ran for a while.
     tries: usize,
     reviving: bool,
+    /// The last one ended by itself, which `revive` has yet to count.
+    ended: bool,
     failed: Option<Failure>,
     /// The clients that asked for it to run and made no link yet.
     starters: HashSet<u64>,
     reached: HashMap<String, Reached>,
+    /// How many times its intercom ended, and each session's conversation may
+    /// have changed: both end what was asked of an agent before.
+    ends: u64,
+    changes: HashMap<String, u64>,
     settling: bool,
     settle_again: bool,
 }
@@ -122,27 +140,59 @@ enum Daemon {
         stopped: mpsc::Receiver<()>,
     },
     /// A person started it for the same home: used, never stopped.
-    ByHand,
+    ByHand(u64),
+}
+
+/// A process known by its number and by when it began, so another that got the
+/// same number isn't taken for it.
+#[derive(Clone, PartialEq)]
+struct Process {
+    pid: u32,
+    since: String,
 }
 
 /// What was found or done about a session's agent.
 #[derive(Clone)]
 struct Reached {
     generation: u64,
+    /// The title its alias was made from.
     title: String,
     is: Reach,
-    /// Its conversation may have changed, which ends it: asked again.
-    again: bool,
+    /// `Inner::mark` when it was asked: another one now asks it again.
+    mark: (u64, u64),
 }
 
 #[derive(Clone, PartialEq)]
 enum Reach {
     /// Made reachable here, under this alias.
     Here(String),
+    /// Asked to be, under this alias, and it didn't answer in time: it may be.
+    Asked(String),
     /// Already reachable: a person did it, and it stays as it is.
     ByHand,
     /// Its Gentle Shell doesn't know how.
     Old,
+}
+
+impl Reach {
+    /// The alias this server asked for.
+    fn alias(&self) -> Option<&String> {
+        match self {
+            Self::Here(alias) | Self::Asked(alias) => Some(alias),
+            _ => None,
+        }
+    }
+}
+
+impl Inner {
+    fn mark(&self, session: &str) -> (u64, u64) {
+        (self.ends, self.changes.get(session).copied().unwrap_or(0))
+    }
+
+    /// Whether a link is on and no intercom runs.
+    fn needs_one(&self) -> bool {
+        matches!(self.daemon, Daemon::Off) && self.machines.iter().any(|machine| machine.on)
+    }
 }
 
 impl Intercom {
@@ -156,14 +206,17 @@ impl Intercom {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(_) => (Default::default(), true),
         };
-        let (port, machines) = saved;
+        let (port, machines, process) = saved;
         Self {
             file,
             work: Mutex::default(),
+            closing: Mutex::default(),
             inner: Mutex::new(Inner {
                 port: if port == 0 { DEFAULT_PORT } else { port },
                 machines,
+                process,
                 unreadable,
+                left_over: unreadable,
                 ..Inner::default()
             }),
         }
@@ -172,12 +225,19 @@ impl Intercom {
     fn save(&self) -> Result<(), Failed> {
         let text = {
             let inner = self.inner.lock().unwrap();
+            if inner.left_over {
+                return Err((Failure::Broken, "its saved links can't be read".into()));
+            }
             let machines: Vec<Value> = inner
                 .machines
                 .iter()
                 .map(|m| json!({"address": m.address, "name": m.name, "on": m.on}))
                 .collect();
-            json!({"port": inner.port, "machines": machines}).to_string()
+            let mut saved = json!({"port": inner.port, "machines": machines});
+            if let Some(process) = &inner.process {
+                saved["serve"] = json!({"pid": process.pid, "since": process.since});
+            }
+            saved.to_string()
         };
         crate::saved::write_private(&self.file, &text)
             .map_err(|error| (Failure::Broken, format!("could not save it: {error:#}")))
@@ -191,7 +251,7 @@ impl Intercom {
             name: inner.name.clone(),
             tailnet: inner.tailnet.clone(),
             receives: !cfg!(windows),
-            by_hand: matches!(inner.daemon, Daemon::ByHand),
+            by_hand: matches!(inner.daemon, Daemon::ByHand(_)),
             links: inner
                 .machines
                 .iter()
@@ -235,24 +295,27 @@ impl Intercom {
 
     /// Stop the one started here, with the server.
     pub(crate) fn close(&self) {
+        let _closing = self.closing.lock().unwrap();
         let daemon = std::mem::take(&mut self.inner.lock().unwrap().daemon);
         if let Daemon::Ours { stop, stopped, .. } = daemon {
             stop.store(true, Ordering::SeqCst);
-            let _ = stopped.recv_timeout(STOP_GRACE * 2);
+            if stopped.recv_timeout(STOP_GRACE * 2).is_ok() {
+                self.inner.lock().unwrap().process = None;
+                log("save that it stopped", self.save());
+            }
         }
     }
 
     /// Session `id` may be in another conversation: its agent is asked again.
     pub(crate) fn look_again(&self, id: &str) {
-        if let Some(reached) = self.inner.lock().unwrap().reached.get_mut(id) {
-            reached.again = true;
-        }
+        let mut inner = self.inner.lock().unwrap();
+        *inner.changes.entry(id.to_string()).or_default() += 1;
     }
 }
 
-/// The port and machines saved in `text`; `None` unless all of it is right.
-/// Machines whose link was unfinished come back so.
-fn parse(text: &str) -> Option<(u16, Vec<Machine>)> {
+/// The port, machines and process saved in `text`; `None` unless the first two
+/// are right. Machines whose link was unfinished come back so.
+fn parse(text: &str) -> Option<(u16, Vec<Machine>, Option<Process>)> {
     let saved: Value = serde_json::from_str(text).ok()?;
     let machines = saved["machines"]
         .as_array()?
@@ -271,13 +334,26 @@ fn parse(text: &str) -> Option<(u16, Vec<Machine>)> {
             })
         })
         .collect::<Option<_>>()?;
-    Some((u16::try_from(saved["port"].as_u64()?).ok()?, machines))
+    let serve = &saved["serve"];
+    let process = serve["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .zip(serve["since"].as_str())
+        .map(|(pid, since)| Process {
+            pid,
+            since: since.to_string(),
+        });
+    Some((
+        u16::try_from(saved["port"].as_u64()?).ok()?,
+        machines,
+        process,
+    ))
 }
 
 /// Bring back what was on when the server last stopped, and undo what was
 /// halfway.
 pub(crate) fn resume(server: &Arc<Server>) {
-    let (halfway, unreadable, on) = {
+    let (halfway, unreadable, on, left) = {
         let inner = server.intercom.inner.lock().unwrap();
         let halfway: Vec<IpAddr> = inner
             .machines
@@ -286,18 +362,23 @@ pub(crate) fn resume(server: &Arc<Server>) {
             .map(|machine| machine.address)
             .collect();
         let on = inner.machines.iter().any(|machine| machine.on);
-        (halfway, inner.unreadable, on)
+        (halfway, inner.unreadable, on, inner.process.is_some())
     };
-    if halfway.is_empty() && !unreadable && !on {
+    if halfway.is_empty() && !unreadable && !on && !left {
         return;
     }
     apart("intercom-resume", server, move |server| {
+        {
+            let _work = server.intercom.work.lock().unwrap();
+            stop_left(&server);
+        }
         for address in halfway {
             log("undo a link left halfway", undo(&server, address));
         }
         if unreadable {
             eprintln!("intercom: its saved links could not be read; all are off");
-            log("undo the links it can't tell", forget_all(&server));
+            let _work = server.intercom.work.lock().unwrap();
+            log("undo the links it can't tell", forget_left_over(&server));
         }
         if on {
             revive(&server);
@@ -387,24 +468,41 @@ pub(crate) fn answer(server: &Arc<Server>, number: u64, id: &str, ask: Ask) -> V
 
 fn start(server: &Arc<Server>, number: u64) -> Result<(), Failed> {
     let _work = server.intercom.work.lock().unwrap();
-    present(server, number)?;
-    let usage = run(server, &["--help"], None)?;
-    if !names::can_be_linked(&usage.stderr) {
-        return Err((
-            Failure::OldShell,
-            "this machine's Gentle Shell can't be linked".into(),
-        ));
-    }
-    {
+    // Before anything that takes its time: whoever leaves meanwhile is noted
+    // to have started it (`left`), and one gone already is seen here.
+    let by_hand = {
         let mut inner = server.intercom.inner.lock().unwrap();
         inner.starters.insert(number);
-        inner.tries = 0;
+        matches!(inner.daemon, Daemon::ByHand(_))
+    };
+    let started = present(server, number).and_then(|()| {
+        let usage = run(server, &["--help"], None)?;
+        if !names::can_be_linked(&usage.stderr) {
+            return Err((
+                Failure::OldShell,
+                "this machine's Gentle Shell can't be linked".into(),
+            ));
+        }
+        forget_left_over(server)?;
+        server.intercom.inner.lock().unwrap().tries = 0;
         // It may have ended since.
-        if matches!(inner.daemon, Daemon::ByHand) {
-            inner.daemon = Daemon::Off;
+        if !serve_after_by_hand(server)? {
+            serve(server)?;
+        }
+        // Gone while it started: its leaving found nothing to stop.
+        present(server, number)
+    });
+    if started.is_err() {
+        let mut inner = server.intercom.inner.lock().unwrap();
+        inner.starters.remove(&number);
+        drop(inner);
+        close_unneeded(server);
+        // The one a person had ended, and a link still needs one.
+        if by_hand && server.intercom.inner.lock().unwrap().needs_one() {
+            apart("intercom-revive", server, |server| revive(&server));
         }
     }
-    serve(server)?;
+    started?;
     changed(server);
     settle(server);
     Ok(())
@@ -512,6 +610,11 @@ fn finish(server: &Arc<Server>, number: u64, address: IpAddr) -> Result<(), Fail
         let mut inner = server.intercom.inner.lock().unwrap();
         inner.starters.remove(&number);
         inner.unreadable = false;
+        // It ended while no link needed it yet, which counts as a try too.
+        if inner.needs_one() {
+            inner.ended = true;
+            apart("intercom-revive", server, |server| revive(&server));
+        }
     }
     changed(server);
     settle(server);
@@ -521,6 +624,7 @@ fn finish(server: &Arc<Server>, number: u64, address: IpAddr) -> Result<(), Fail
 /// Undo the link with `address` here, whatever of it there is.
 fn undo(server: &Arc<Server>, address: IpAddr) -> Result<(), Failed> {
     let _work = server.intercom.work.lock().unwrap();
+    forget_left_over(server)?;
     let machine = {
         let mut inner = server.intercom.inner.lock().unwrap();
         inner
@@ -584,25 +688,25 @@ fn forget(server: &Arc<Server>, name: &str) -> Result<(), Failed> {
 }
 
 /// Take every link a switch made, told by its name, when which were on can't
-/// be read. Those a person made stay.
-fn forget_all(server: &Arc<Server>) -> Result<(), Failed> {
-    let _work = server.intercom.work.lock().unwrap();
+/// be read. Those a person made stay. Until it works nothing is served and the
+/// file stays as it is. The caller holds `work`.
+fn forget_left_over(server: &Arc<Server>) -> Result<(), Failed> {
+    if !server.intercom.inner.lock().unwrap().left_over {
+        return Ok(());
+    }
     let devices = json_of(run(server, &["devices", "--json"], None)?)?;
     let peers = json_of(run(server, &["peers", "--json"], None)?)?;
-    let known: HashSet<String> = {
-        let inner = server.intercom.inner.lock().unwrap();
-        inner.machines.iter().map(|m| m.name.clone()).collect()
-    };
     let linked: HashSet<&str> = [&devices["devices"], &peers["peers"]]
         .into_iter()
         .filter_map(Value::as_array)
         .flatten()
         .filter_map(|kept| kept["name"].as_str())
-        .filter(|name| names::linked_here(name) && !known.contains(*name))
+        .filter(|name| names::linked_here(name))
         .collect();
     for name in linked {
         forget(server, name)?;
     }
+    server.intercom.inner.lock().unwrap().left_over = false;
     server.intercom.save()
 }
 
@@ -643,42 +747,62 @@ fn begin(
     label: &str,
 ) -> Result<String, Failed> {
     let name = names::machine_name(label);
-    {
-        let mut inner = server.intercom.inner.lock().unwrap();
-        // Another machine under that name was this one before: its links are
-        // replaced by the new ones.
-        inner
-            .machines
-            .retain(|machine| machine.name != name || machine.address == address);
-        let known = inner
-            .machines
-            .iter_mut()
-            .find(|machine| machine.address == address);
-        match known {
-            Some(machine) if machine.name != name => {
+    let busy = || {
+        (
+            Failure::Broken,
+            "another app is changing it now".to_string(),
+        )
+    };
+    let others =
+        |machine: &Machine| !machine.on && machine.client.is_some_and(|client| client != number);
+    // Checked whole before anything changes.
+    let replaced = {
+        let inner = server.intercom.inner.lock().unwrap();
+        let machines = &inner.machines;
+        if let Some(machine) = machines.iter().find(|m| m.address == address) {
+            if machine.name != name {
                 return Err((Failure::Broken, "that machine changed its name".into()));
             }
-            Some(machine) if !machine.on && machine.client == Some(number) => return Ok(name),
-            Some(machine) if !machine.on && machine.client.is_some() => {
-                return Err((Failure::Broken, "another app is changing it now".into()));
+            if others(machine) {
+                return Err(busy());
             }
-            Some(machine) => {
-                machine.on = false;
-                machine.client = Some(number);
-                (machine.invited, machine.accepted) = (false, false);
+            if !machine.on && machine.client == Some(number) {
+                return Ok(name);
             }
-            None => inner.machines.push(Machine {
-                address,
-                name: name.clone(),
-                on: false,
-                client: Some(number),
-                invited: false,
-                accepted: false,
-            }),
         }
+        let same = machines.iter().find(|m| m.name == name);
+        let replaced = same.filter(|machine| machine.address != address);
+        if replaced.is_some_and(others) {
+            return Err(busy());
+        }
+        replaced.map(|machine| machine.address)
+    };
+    // Another machine had that name before: what it was given is taken back
+    // first, and only then is it forgotten.
+    if let Some(replaced) = replaced {
+        forget(server, &name)?;
+        let mut inner = server.intercom.inner.lock().unwrap();
+        inner.machines.retain(|m| m.address != replaced);
+    }
+    {
+        let mut inner = server.intercom.inner.lock().unwrap();
+        inner.machines.retain(|m| m.address != address);
+        inner.machines.push(Machine {
+            address,
+            name: name.clone(),
+            on: false,
+            client: Some(number),
+            invited: false,
+            accepted: false,
+        });
     }
     server.intercom.save()?;
     changed(server);
+    // Gone just now: its leaving may not have seen this one.
+    if !server.has_client(number) {
+        left(server, number);
+    }
+    present(server, number)?;
     Ok(name)
 }
 
@@ -708,8 +832,10 @@ fn changed(server: &Arc<Server>) {
 /// there. The caller holds `work`.
 fn serve(server: &Arc<Server>) -> Result<(), Failed> {
     let address = server.intercom.locate()?;
-    // Windows writes to the others and can't be written to.
+    // Windows writes to the others and can't be written to: being on the
+    // tailnet again is all it needed.
     if cfg!(windows) {
+        server.intercom.inner.lock().unwrap().failed = None;
         return Ok(());
     }
     let (port, linked) = {
@@ -719,6 +845,7 @@ fn serve(server: &Arc<Server>) -> Result<(), Failed> {
         }
         (inner.port, !inner.machines.is_empty())
     };
+    stop_left(server);
     let ran = match spawn(server, SocketAddr::new(address, port)) {
         // Nobody knows its port yet: any free one does.
         Err((Failure::PortTaken, _)) if !linked => spawn(server, SocketAddr::new(address, 0)),
@@ -728,11 +855,18 @@ fn serve(server: &Arc<Server>) -> Result<(), Failed> {
     inner.failed = None;
     let Some((child, port)) = ran else {
         eprintln!("intercom: using the one already running");
-        inner.daemon = Daemon::ByHand;
+        inner.served += 1;
+        let number = inner.served;
+        inner.daemon = Daemon::ByHand(number);
+        drop(inner);
+        apart("intercom-by-hand", server, move |server| {
+            follow_by_hand(&server, SocketAddr::new(address, port), number)
+        });
         return Ok(());
     };
     eprintln!("intercom: serving at {}", SocketAddr::new(address, port));
     inner.port = port;
+    inner.process = process(child.id());
     inner.served += 1;
     let number = inner.served;
     let stop = Arc::new(AtomicBool::new(false));
@@ -743,6 +877,7 @@ fn serve(server: &Arc<Server>) -> Result<(), Failed> {
         stopped,
     };
     drop(inner);
+    log("save its process", server.intercom.save());
     apart("intercom", server, move |server| {
         watch(server, child, number, &stop, &say)
     });
@@ -751,6 +886,137 @@ fn serve(server: &Arc<Server>) -> Result<(), Failed> {
         server.intercom.close();
     }
     Ok(())
+}
+
+/// See that the one a person started still runs, and start its own when it
+/// doesn't. Until it is another's turn or no link needs it.
+fn follow_by_hand(server: &Arc<Server>, at: SocketAddr, number: u64) {
+    loop {
+        let until = Instant::now() + BY_HAND_WAIT;
+        while Instant::now() < until {
+            if server.stopping() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        {
+            let inner = server.intercom.inner.lock().unwrap();
+            if !matches!(inner.daemon, Daemon::ByHand(now) if now == number)
+                || !inner.machines.iter().any(|machine| machine.on)
+            {
+                return;
+            }
+        }
+        if std::net::TcpStream::connect_timeout(&at, STOP_GRACE).is_ok() {
+            continue;
+        }
+        // It ended, or it listens elsewhere: starting one tells. Either way the
+        // sessions are asked again.
+        server.intercom.inner.lock().unwrap().ends += 1;
+        let tried = {
+            let _work = server.intercom.work.lock().unwrap();
+            serve_after_by_hand(server)
+        };
+        match tried {
+            // Another follows it now.
+            Ok(_) => {
+                changed(server);
+                settle(server);
+            }
+            Err((_, why)) => {
+                eprintln!("intercom: {why}");
+                revive(server);
+            }
+        }
+        return;
+    }
+}
+
+/// Start its own in place of a person's that ended; whether there was one to
+/// look at. The caller holds `work`.
+fn serve_after_by_hand(server: &Arc<Server>) -> Result<bool, Failed> {
+    {
+        let mut inner = server.intercom.inner.lock().unwrap();
+        if !matches!(inner.daemon, Daemon::ByHand(_)) {
+            return Ok(false);
+        }
+        inner.daemon = Daemon::Off;
+    }
+    let served = serve(server);
+    let mut inner = server.intercom.inner.lock().unwrap();
+    if !matches!(inner.daemon, Daemon::ByHand(_)) {
+        // Every session's reach ended with it.
+        inner.ends += 1;
+    }
+    drop(inner);
+    served.map(|()| true)
+}
+
+/// Stop the intercom this server left running when it ended with no chance to
+/// stop it. Its sessions ended with the server, so nobody uses it. Only the
+/// very process it started: any other is a person's. The caller holds `work`.
+fn stop_left(server: &Arc<Server>) {
+    let left = server.intercom.inner.lock().unwrap().process.take();
+    let Some(left) = left else { return };
+    #[cfg(unix)]
+    if process(left.pid).as_ref() == Some(&left) {
+        eprintln!("intercom: stopping the one left running");
+        let until = Instant::now() + STOP_GRACE;
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            // SAFETY: plain syscall on the group this server started, whose
+            // leader was just seen to be that same process.
+            unsafe {
+                libc::killpg(left.pid as libc::pid_t, signal);
+            }
+            while Instant::now() < until && process(left.pid).as_ref() == Some(&left) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if process(left.pid).as_ref() != Some(&left) {
+                break;
+            }
+        }
+    }
+    log("save that it stopped", server.intercom.save());
+}
+
+/// Process `pid` as the system knows it now; `None` when there is none, or
+/// when it began can't be told.
+#[cfg(target_os = "linux")]
+fn process(pid: u32) -> Option<Process> {
+    // Its ticks since the system started, and which start that was. The name,
+    // in parentheses, may hold spaces.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let ended = fields.next()? == "Z";
+    let ticks = fields.nth(18)?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    (!ended).then(|| Process {
+        pid,
+        since: format!("{} {ticks}", boot.trim()),
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process(pid: u32) -> Option<Process> {
+    let mut command = pi_rpc::command("/bin/ps");
+    command
+        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let (_, said) = pi_rpc::output_within(&mut command, COMMAND_DEADLINE)?;
+    let (stat, since) = said.trim().split_once(char::is_whitespace)?;
+    (!stat.starts_with('Z')).then(|| Process {
+        pid,
+        since: since.trim().to_string(),
+    })
+}
+
+/// No intercom runs on Windows.
+#[cfg(windows)]
+fn process(_: u32) -> Option<Process> {
+    None
 }
 
 /// Start `intercom serve` at `bind`: it and the port it took once it listens,
@@ -831,10 +1097,13 @@ fn watch(
     if !lost(&server, Some(number)) {
         return;
     }
-    if since.elapsed() >= STEADY {
-        server.intercom.inner.lock().unwrap().tries = 0;
+    {
+        let mut inner = server.intercom.inner.lock().unwrap();
+        inner.ended = true;
+        if since.elapsed() >= STEADY {
+            inner.tries = 0;
+        }
     }
-    eprintln!("intercom: it ended by itself");
     revive(&server);
 }
 
@@ -845,19 +1114,19 @@ fn lost(server: &Arc<Server>, number: Option<u64>) -> bool {
     let had = match &inner.daemon {
         Daemon::Off => false,
         Daemon::Ours { number: had, .. } => Some(*had) == number,
-        Daemon::ByHand => number.is_none(),
+        Daemon::ByHand(_) => number.is_none(),
     };
     if had {
+        inner.process = None;
         inner.daemon = Daemon::Off;
-        for reached in inner.reached.values_mut() {
-            reached.again = true;
-        }
+        inner.ends += 1;
     }
     had
 }
 
 /// Bring its intercom back while a link needs it: a few tries, then it says it
-/// can't. It waits for the tailnet as long as it takes.
+/// can't. One that listens and ends soon after counts as a try like one that
+/// never listened. It waits for the tailnet as long as it takes.
 fn revive(server: &Arc<Server>) {
     if std::mem::replace(&mut server.intercom.inner.lock().unwrap().reviving, true) {
         return;
@@ -865,22 +1134,26 @@ fn revive(server: &Arc<Server>) {
     loop {
         let tried = {
             let _work = server.intercom.work.lock().unwrap();
-            let needed = {
-                let inner = server.intercom.inner.lock().unwrap();
-                matches!(inner.daemon, Daemon::Off) && inner.machines.iter().any(|m| m.on)
+            let (needed, ended) = {
+                let mut inner = server.intercom.inner.lock().unwrap();
+                (inner.needs_one(), std::mem::take(&mut inner.ended))
             };
             if !needed || server.stopping() {
-                break;
+                None
+            } else if ended {
+                Some(Err((Failure::NotRunning, "it ended by itself".into())))
+            } else {
+                Some(serve(server))
             }
-            serve(server)
         };
         let wait = match tried {
-            Ok(()) => {
+            None => None,
+            Some(Ok(())) => {
                 changed(server);
                 settle(server);
-                break;
+                None
             }
-            Err((failure, why)) => {
+            Some(Err((failure, why))) => {
                 eprintln!("intercom: {why}");
                 let (wait, told) = {
                     let mut inner = server.intercom.inner.lock().unwrap();
@@ -902,13 +1175,21 @@ fn revive(server: &Arc<Server>) {
                 wait
             }
         };
-        let Some(wait) = wait else { break };
+        let Some(wait) = wait else {
+            let stopping = server.stopping();
+            // One that ended meanwhile found this still at it, and left.
+            let mut inner = server.intercom.inner.lock().unwrap();
+            if inner.ended && inner.needs_one() && !stopping {
+                continue;
+            }
+            inner.reviving = false;
+            return;
+        };
         let until = Instant::now() + wait;
         while Instant::now() < until && !server.stopping() {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    server.intercom.inner.lock().unwrap().reviving = false;
 }
 
 /// Have the sessions as reachable as the links say, in the background: called
@@ -958,7 +1239,7 @@ fn reach(server: &Arc<Server>) -> bool {
         let reached = inner.reached.values();
         reached.filter(|reached| reached.is == Reach::Old).count()
     };
-    let (on, before, had_old) = {
+    let (on, before, marks, had_old) = {
         let mut inner = server.intercom.inner.lock().unwrap();
         let had_old = old(&inner);
         inner.reached.retain(|id, reached| {
@@ -971,24 +1252,25 @@ fn reach(server: &Arc<Server>) -> bool {
         if on && matches!(inner.daemon, Daemon::Off) {
             return true;
         }
-        (on, inner.reached.clone(), had_old)
+        // As they are before asking: one that changes meanwhile asks again.
+        let marks: Vec<_> = sessions.iter().map(|s| inner.mark(&s.id)).collect();
+        (on, inner.reached.clone(), marks, had_old)
     };
-    let aliases = before.values().filter_map(|reached| match &reached.is {
-        Reach::Here(alias) => Some(alias.clone()),
-        _ => None,
-    });
-    let taken = Mutex::new(aliases.collect::<Vec<_>>());
+    let aliases = before.values().filter_map(|reached| reached.is.alias());
+    let taken = Mutex::new(aliases.cloned().collect::<Vec<_>>());
     let answers: Vec<(&Hosted, Result<Option<Reach>, String>)> = std::thread::scope(|scope| {
         let asked: Vec<_> = sessions
             .iter()
-            .map(|session| {
+            .zip(&marks)
+            .map(|(session, mark)| {
                 let (had, taken) = (before.get(&session.id), &taken);
+                let again = had.is_some_and(|had| had.mark != *mark);
                 // Given out in the order of the list, so those called the
                 // same keep their names after a restart.
-                let alias = on.then(|| reserve(session, had, taken)).flatten();
+                let alias = on.then(|| reserve(session, had, again, taken)).flatten();
                 let ask = move || {
                     if on {
-                        turn_on(server, session, had, alias, taken).map(Some)
+                        turn_on(server, session, had, again, alias, taken).map(Some)
                     } else {
                         turn_off(server, session, had).map(|()| None)
                     }
@@ -1004,20 +1286,31 @@ fn reach(server: &Arc<Server>) -> bool {
     let (mut settled, mut gone) = (true, false);
     let has_old = {
         let mut inner = server.intercom.inner.lock().unwrap();
-        for (session, answer) in answers {
-            let reached = answer.unwrap_or_else(|why| {
-                eprintln!("intercom: session {}: {why}", session.id);
-                gone |= why == NO_DAEMON;
-                settled &= !on;
-                None
-            });
+        for ((session, answer), mark) in answers.into_iter().zip(marks) {
+            let reached = match answer {
+                Ok(reached) => reached,
+                Err(why) => {
+                    eprintln!("intercom: session {}: {why}", session.id);
+                    gone |= why == NO_DAEMON;
+                    settled &= !on;
+                    if on {
+                        // What it was asked before still holds: asked again.
+                        continue;
+                    }
+                    None
+                }
+            };
             match reached {
                 Some(is) => {
+                    settled &= !matches!(is, Reach::Asked(_));
+                    let named = before
+                        .get(&session.id)
+                        .filter(|had| had.is.alias() == is.alias());
                     let reached = Reached {
                         generation: session.generation,
-                        title: session.title.clone(),
+                        title: named.map_or(&session.title, |had| &had.title).clone(),
                         is,
-                        again: false,
+                        mark,
                     };
                     inner.reached.insert(session.id.clone(), reached);
                 }
@@ -1039,16 +1332,16 @@ fn reach(server: &Arc<Server>) -> bool {
 }
 
 /// Take a free alias for `session`; `None` when it keeps the one it has.
-fn reserve(session: &Hosted, had: Option<&Reached>, taken: &Mutex<Vec<String>>) -> Option<String> {
-    let mut taken = taken.lock().unwrap();
-    if let Some(had) = had {
-        match &had.is {
-            Reach::Here(_) if had.title == session.title => return None,
-            Reach::Here(alias) => taken.retain(|taken| taken != alias),
-            _ if !had.again => return None,
-            _ => {}
-        }
+fn reserve(
+    session: &Hosted,
+    had: Option<&Reached>,
+    again: bool,
+    taken: &Mutex<Vec<String>>,
+) -> Option<String> {
+    if had.is_some_and(|had| !again || had.is.alias().is_some()) {
+        return None;
     }
+    let mut taken = taken.lock().unwrap();
     let alias = names::alias(&session.title, taken.iter().map(String::as_str));
     taken.push(alias.clone());
     Some(alias)
@@ -1059,32 +1352,37 @@ fn turn_on(
     server: &Server,
     session: &Hosted,
     had: Option<&Reached>,
+    again: bool,
     mut alias: Option<String>,
     taken: &Mutex<Vec<String>>,
 ) -> Result<Reach, String> {
-    let on = |alias: &str| ask(server, session, json!({"action": "on", "alias": alias}));
+    let on = |alias: &str| match ask(server, session, json!({"action": "on", "alias": alias})) {
+        Ok(_) => Ok(Reach::Here(alias.into())),
+        // It may do it yet: known as asked here, never as a person's.
+        Err(why) if why == NO_ANSWER => Ok(Reach::Asked(alias.into())),
+        Err(code) => Err(code),
+    };
+    let state = || ask(server, session, json!({"action": "state"}));
     if let Some(had) = had {
-        match &had.is {
-            Reach::Here(alias) if had.title == session.title => {
-                if !had.again {
-                    return Ok(had.is.clone());
-                }
+        if !again && !matches!(had.is, Reach::Asked(_)) {
+            return Ok(had.is.clone());
+        }
+        if let Some(alias) = had.is.alias() {
+            // It keeps its alias while it is on, whatever its title does now:
+            // the way to another is turning it off, which drops the messages
+            // it hasn't read. Once it is off, there are none.
+            if had.title == session.title || state()? {
                 match on(alias) {
-                    Ok(_) => return Ok(had.is.clone()),
+                    Ok(is) => return Ok(is),
                     // Under another alias now: a person's.
                     Err(code) if code == REFUSED => {}
                     Err(code) => return Err(code),
                 }
+            } else {
+                taken.lock().unwrap().retain(|taken| taken != alias);
             }
-            // It has another title: its alias follows.
-            Reach::Here(_) => {
-                ask(server, session, json!({"action": "off"}))?;
-            }
-            _ if !had.again => return Ok(had.is.clone()),
-            _ => {}
         }
     }
-    let state = || ask(server, session, json!({"action": "state"}));
     match state() {
         Ok(true) => return Ok(Reach::ByHand),
         Ok(false) => {}
@@ -1099,7 +1397,7 @@ fn turn_on(
             alias
         });
         match on(&alias) {
-            Ok(_) => return Ok(Reach::Here(alias)),
+            Ok(is) => return Ok(is),
             // Someone else's, unless a person turned this one on meanwhile.
             Err(code) if code == REFUSED => {
                 if state()? {
@@ -1113,7 +1411,15 @@ fn turn_on(
 }
 
 fn turn_off(server: &Server, session: &Hosted, had: Option<&Reached>) -> Result<(), String> {
-    if had.is_some_and(|had| matches!(had.is, Reach::Here(_))) {
+    let Some(had) = had else { return Ok(()) };
+    if let Reach::Asked(alias) = &had.is {
+        // Refused under that alias: a person turned it on since, and it stays.
+        let on = json!({"action": "on", "alias": alias});
+        if ask(server, session, on).is_err_and(|code| code == REFUSED) {
+            return Ok(());
+        }
+    }
+    if had.is.alias().is_some() {
         ask(server, session, json!({"action": "off"}))?;
     }
     Ok(())
@@ -1141,7 +1447,7 @@ fn ask(server: &Server, session: &Hosted, params: Value) -> Result<bool, String>
         let record = match records.try_recv() {
             Ok(record) => record,
             Err(error) if error.is_closed() => return Err("its agent stopped".into()),
-            Err(_) if Instant::now() > until => return Err("its agent did not answer".into()),
+            Err(_) if Instant::now() > until => return Err(NO_ANSWER.into()),
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
