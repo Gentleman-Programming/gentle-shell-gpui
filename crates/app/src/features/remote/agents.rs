@@ -5,7 +5,8 @@
 //! goes from one server's answer to the other's request and is kept nowhere.
 //!
 //! On in one machine alone is undone there once both are in reach
-//! ([`mend`]): it is what turning it off leaves while the other is away. A
+//! ([`mend`]): it is what turning it off leaves while the other is away. So
+//! is one with this same computer, listed by another of its addresses. A
 //! link another computer is making is unfinished on one side, never that.
 //!
 //! What a machine removed from the list, or one with a new address, leaves to
@@ -183,7 +184,8 @@ pub(crate) fn still_allowed(cx: &App) -> Vec<String> {
 }
 
 /// The switch of the machine whose key is `fingerprint`; `None` for this
-/// computer and for one that has none.
+/// computer and for one that has none. This same computer, reached another
+/// way, has it only while a link of before is still to be turned off.
 pub(crate) fn row(fingerprint: &str, cx: &App) -> Option<Row> {
     let there = found(fingerprint, cx).filter(|machine| !machine.saved.is_this_machine())?;
     let here = found(THIS_MACHINE, cx)?;
@@ -191,10 +193,6 @@ pub(crate) fn row(fingerprint: &str, cx: &App) -> Option<Row> {
     let kept = known.get(fingerprint).cloned().unwrap_or_default();
     let now = here.agents.fresh && there.agents.fresh;
     let (at, other) = (address(THIS_MACHINE, cx), kept.address);
-    // This same computer, reached another way.
-    if now && at.is_some() && at == other {
-        return None;
-    }
     // What is owed is off for the person, or on in the other one alone.
     let owed: Vec<Owed> = (owing(fingerprint, cx).iter())
         .flat_map(|key| known[key].owed.clone())
@@ -207,12 +205,13 @@ pub(crate) fn row(fingerprint: &str, cx: &App) -> Option<Row> {
     };
     match (here.agents.can, there.agents.can) {
         (_, Can::NotOwner) => return None,
+        (_, Can::Old) | (Can::Old, _) if is_here(there, cx) => return None,
         (_, Can::Old) => return Some(Row::Old(Side::There)),
         (Can::Old, _) => return Some(Row::Old(Side::Here)),
         _ => {}
     }
     let Some(link) = link else {
-        return Some(Row::Unknown);
+        return (!is_here(there, cx)).then_some(Row::Unknown);
     };
     let reach = match link {
         Link::Off => now,
@@ -222,6 +221,10 @@ pub(crate) fn row(fingerprint: &str, cx: &App) -> Option<Row> {
     let trouble = trouble.filter(|trouble| trouble.again != Again::Start);
     let undoing = (undoing && trouble.is_none()).then_some(Work::Stopping);
     let work = there.agents.work.or(undoing);
+    let still_on = trouble.is_some_and(|trouble| trouble.again == Again::TurnOff);
+    if link == Link::Off && !still_on && is_here(there, cx) {
+        return None;
+    }
     Some(Row::Known {
         link,
         now,
@@ -236,6 +239,17 @@ fn found<'a>(fingerprint: &str, cx: &'a App) -> Option<&'a super::Machine> {
     let list = &cx.try_global::<Remote>()?.machines.list;
     list.iter()
         .find(|machine| machine.saved.fingerprint == fingerprint)
+}
+
+/// Whether `there`, which isn't this computer's own entry, is this computer
+/// reached another way.
+fn is_here(there: &super::Machine, cx: &App) -> bool {
+    let now = |here: &super::Machine| here.agents.fresh && there.agents.fresh;
+    let at = address(&there.saved.fingerprint, cx);
+    there.is_this_computer()
+        || found(THIS_MACHINE, cx).is_some_and(now)
+            && at.is_some()
+            && at == address(THIS_MACHINE, cx)
 }
 
 fn key(side: Side, there: &str) -> &str {
@@ -701,6 +715,9 @@ async fn pay_first(there: &str, cx: &mut AsyncApp) -> Result<(), (Side, Why)> {
 
 /// Turn it on in both machines, or leave it off in both.
 pub(crate) fn turn_on(there: &str, cx: &mut App) {
+    if found(there, cx).is_some_and(|machine| is_here(machine, cx)) {
+        return;
+    }
     if !begin(there, Work::Preparing(Side::Here), cx) {
         return;
     }
@@ -850,17 +867,22 @@ async fn undo(there: &str, cx: &mut AsyncApp) -> Result<(), Trouble> {
     undone
 }
 
-/// Turn off every link that is on in one machine alone, when both are in
-/// reach. Both are asked again first: what was heard may be older than what
-/// the other said.
+/// Turn off every link that is on in one machine alone, or with this same
+/// computer, when both are in reach. Both are asked again first: what was
+/// heard may be older than what the other said.
 fn mend(cx: &mut App) {
     let Some(remote) = cx.try_global::<Remote>() else {
         return;
     };
-    let alone = |there: &str, cx: &App| {
+    let wrong = |there: &str, cx: &App| {
         let fresh = |of: &str| found(of, cx).is_some_and(|machine| machine.agents.fresh);
         let link = halves(there, cx).map(|(here, there)| rules::link(here, there));
-        fresh(THIS_MACHINE) && fresh(there) && matches!(link, Some(Link::OnlyOn(_)))
+        let stray = match link {
+            None | Some(Link::Off) => false,
+            Some(Link::OnlyOn(_)) => true,
+            Some(_) => found(there, cx).is_some_and(|machine| is_here(machine, cx)),
+        };
+        fresh(THIS_MACHINE) && fresh(there) && stray
     };
     // Turning off that failed waits for the person, or it would try for ever.
     let idle = |agents: &Agents| {
@@ -870,7 +892,7 @@ fn mend(cx: &mut App) {
     let halfway: Vec<String> = machines
         .filter(|machine| !machine.saved.is_this_machine() && idle(&machine.agents))
         .map(|machine| machine.saved.fingerprint.clone())
-        .filter(|there| alone(there, cx) && owing(there, cx).is_empty())
+        .filter(|there| wrong(there, cx) && owing(there, cx).is_empty())
         .collect();
     for there in halfway {
         if !begin(&there, Work::Stopping, cx) {
@@ -880,7 +902,7 @@ fn mend(cx: &mut App) {
             for of in [THIS_MACHINE, &there] {
                 let _ = ask(of, Ask::State, cx).await;
             }
-            let undone = if cx.update(|cx| alone(&there, cx)) {
+            let undone = if cx.update(|cx| wrong(&there, cx)) {
                 undo(&there, cx).await
             } else {
                 Ok(())

@@ -1,7 +1,7 @@
 //! Every session the app knows, in one list: what the Command center counts,
 //! orders and maps, and how each one opens.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 
 use gentle_core::command_center::{SessionEntry, SessionState, Site, session_state, tell_apart};
 use gentle_core::remote_machines::{THIS_MACHINE, Tone};
@@ -19,7 +19,8 @@ pub(crate) enum SessionKey {
     Pane(PaneId),
     /// It is the pane at `leaf` of the tab `tab`, not built yet.
     Saved { tab: usize, leaf: usize },
-    /// No tab has it: `session` on the machine whose key is `machine`.
+    /// No tab has it: `session` on the machine whose key is `machine`, this
+    /// computer's own one also when it is reached by another address.
     Detached { machine: String, session: String },
 }
 
@@ -45,7 +46,8 @@ enum Found<'a> {
 impl Workspace {
     /// Every session the app knows, each one once: those of the agent tabs,
     /// built or not, in every workspace, then those the servers of this
-    /// computer and of the other machines list and no tab has. A built
+    /// computer and of the other machines list and no tab has. A machine that
+    /// is this computer under another address is this computer. A built
     /// one's state is its session's, and any other's what its server listed.
     /// Those of a machine out of reach stay, [`SessionState::Unopened`]: what
     /// they do isn't known.
@@ -81,9 +83,35 @@ impl Workspace {
     }
 
     fn find_sessions<'a>(&'a self, cx: &'a App) -> Vec<Found<'a>> {
-        let mut found = Vec::new();
-        // The server sessions already listed, by machine and id.
-        let mut held = HashSet::new();
+        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+        let ours = |machine: &str| {
+            let mut machines = machines.iter();
+            machines.any(|m| m.saved.fingerprint == machine && m.is_this_computer())
+        };
+        let mut found: Vec<Found> = Vec::new();
+        // Where each server session is in `found`, by machine and id.
+        let mut held: HashMap<(String, String), usize> = HashMap::new();
+        // One of this computer may have two tabs, one by each address, or be
+        // in one not built yet too: an open one that is in reach is it.
+        let reached = |found: &Found| match found {
+            Found::Built { agent, .. } => 1 + usize::from(!agent.read(cx).out_of_reach(cx)),
+            _ => 0,
+        };
+        let mut add = |at: Option<(String, String)>, session: Found<'a>| {
+            if let Some(at) = at {
+                match held.entry(at) {
+                    Entry::Occupied(same) => {
+                        let same = &mut found[*same.get()];
+                        if reached(&session) > reached(same) {
+                            *same = session;
+                        }
+                        return;
+                    }
+                    Entry::Vacant(new) => new.insert(found.len()),
+                };
+            }
+            found.push(session);
+        };
         for space in &self.spaces {
             for tab in &space.tabs {
                 match &tab.state {
@@ -95,46 +123,44 @@ impl Workspace {
                             let session = agent.read(cx);
                             let served = session.served().map(|id| (THIS_MACHINE, id));
                             let at = session.remote_session();
-                            let follows = at.map(|at| (at.machine.as_str(), at.session.as_str()));
-                            if let Some((machine, id)) = served.or(follows)
-                                && !held.insert((machine.to_owned(), id.to_owned()))
-                            {
-                                continue;
-                            }
-                            found.push(Found::Built { id, agent, space });
+                            let follows = at.map(|at| match at.machine.as_str() {
+                                machine if ours(machine) => (THIS_MACHINE, at.session.as_str()),
+                                machine => (machine, at.session.as_str()),
+                            });
+                            let at = served.or(follows);
+                            let at = at.map(|(machine, id)| (machine.to_owned(), id.to_owned()));
+                            add(at, Found::Built { id, agent, space });
                         }
                     }
                     TabState::Unbuilt(saved) => {
                         for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
-                            let served = pane.served.clone();
-                            if pane.kind != PaneKind::Agent
-                                || served.is_some_and(|id| !held.insert((THIS_MACHINE.into(), id)))
-                            {
+                            if pane.kind != PaneKind::Agent {
                                 continue;
                             }
+                            let at = pane.served.clone().map(|id| (THIS_MACHINE.into(), id));
                             let tab = tab.id;
-                            found.push(Found::Saved {
+                            let saved = Found::Saved {
                                 tab,
                                 leaf,
                                 pane,
                                 space,
-                            });
+                            };
+                            add(at, saved);
                         }
                     }
                 }
             }
         }
-        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
-        for machine in machines {
-            // This computer's own sessions wait for its server to be back.
-            let connected = machine.state == remote::MachineState::Connected;
-            if machine.saved.is_this_machine() && !connected {
-                continue;
-            }
+        // This computer's own sessions wait for its server to be back.
+        let here = remote::this_computer(cx)
+            .filter(|machine| machine.state == remote::MachineState::Connected);
+        let others = machines
+            .iter()
+            .filter(|machine| !machine.is_this_computer());
+        for machine in here.into_iter().chain(others) {
             for info in &machine.sessions {
-                if held.insert((machine.saved.fingerprint.clone(), info.id.clone())) {
-                    found.push(Found::Detached { machine, info });
-                }
+                let at = (machine_key(machine).to_owned(), info.id.clone());
+                add(Some(at), Found::Detached { machine, info });
             }
         }
         found
@@ -167,7 +193,7 @@ impl Workspace {
                 })
             }
             Found::Detached { machine, info } => {
-                let here = machine.saved.is_this_machine();
+                let here = machine.is_this_computer();
                 let workspace = if here {
                     self.workspace_holding(info.cwd.as_deref())
                         .map(|index| space_site(&self.spaces[index]))
@@ -178,7 +204,7 @@ impl Workspace {
                 let failed = state == SessionState::Failed;
                 Some(SessionEntry {
                     key: SessionKey::Detached {
-                        machine: machine.saved.fingerprint.clone(),
+                        machine: machine_key(machine).to_owned(),
                         session: info.id.clone(),
                     },
                     title: info.title.clone(),
@@ -207,14 +233,16 @@ impl Workspace {
     ) -> Option<SessionEntry<SessionKey>> {
         let pane = self.panes.get(&id)?;
         let session = agent.read(cx);
-        // Another machine's session lists under that machine, not here.
-        let away = session
+        let far = session
             .remote_session()
             .filter(|at| at.machine != THIS_MACHINE);
-        let machine = away.and_then(|at| {
+        let machine = far.and_then(|at| {
             let mut machines = remote::get(cx)?.machines().iter();
             machines.find(|m| m.saved.fingerprint == at.machine)
         });
+        // Another machine's session lists under that machine, not here; one
+        // of this computer followed by another address lists here.
+        let away = far.filter(|_| !machine.is_some_and(remote::Machine::is_this_computer));
         let unreached = session.out_of_reach(cx);
         let question = session.question().filter(|_| !unreached);
         let failure = session.failure(cx);
@@ -225,7 +253,7 @@ impl Workspace {
             .count();
         Some(SessionEntry {
             key: SessionKey::Pane(id),
-            title: away.map_or_else(|| pane.title.to_string(), |at| at.title.clone()),
+            title: far.map_or_else(|| pane.title.to_string(), |at| at.title.clone()),
             machine: away.map(|at| {
                 machine.map_or_else(
                     // Not in the list any more: as it was called.
@@ -245,9 +273,16 @@ impl Workspace {
                         self.machine_session_place(machine, info, cx)
                     })
                     .unwrap_or_else(|| other_folders(cx)),
-                None => space_site(space),
+                None => {
+                    // Its tab may be in any workspace.
+                    let listed = far.and_then(|at| {
+                        let info = machine?.sessions.iter().find(|s| s.id == at.session)?;
+                        self.workspace_holding(info.cwd.as_deref())
+                    });
+                    space_site(listed.map_or(space, |index| &self.spaces[index]))
+                }
             },
-            state: if unreached && away.is_some() {
+            state: if unreached && far.is_some() {
                 SessionState::Unopened
             } else {
                 session_state(
@@ -325,10 +360,25 @@ impl Workspace {
     }
 }
 
+/// The key of the sessions of `machine`: this computer has one, by whichever
+/// of its addresses it is reached.
+fn machine_key(machine: &remote::Machine) -> &str {
+    if machine.is_this_computer() {
+        THIS_MACHINE
+    } else {
+        &machine.saved.fingerprint
+    }
+}
+
 /// `session` as the machine whose key is `machine` lists it.
 fn session_ref(machine: &str, session: &str, cx: &App) -> Option<remote::SessionRef> {
     let mut machines = remote::get(cx)?.machines().iter();
     let machine = machines.find(|m| m.saved.fingerprint == machine)?;
+    let machine = if machine.is_this_computer() {
+        remote::this_computer(cx)?
+    } else {
+        machine
+    };
     let info = machine.sessions.iter().find(|s| s.id == session)?;
     Some(remote::SessionRef {
         machine: machine.saved.fingerprint.clone(),
@@ -380,8 +430,7 @@ fn listed_here<'a>(
     cx: &'a App,
 ) -> Option<(&'a remote::Machine, &'a SessionInfo)> {
     let id = pane.served.as_deref()?;
-    let mut machines = remote::get(cx)?.machines().iter();
-    let machine = machines.find(|machine| machine.saved.is_this_machine())?;
+    let machine = remote::this_computer(cx)?;
     let info = machine.sessions.iter().find(|info| info.id == id)?;
     Some((machine, info))
 }
@@ -578,6 +627,39 @@ pub(super) mod tests {
             assert_eq!(found.len(), 7, "still once");
             assert!(matches!(found[0].key, SessionKey::Pane(_)));
             assert_eq!(ws.sessions_needing_you(cx), 2);
+        });
+    }
+
+    /// A session of this computer saved in a tab not built yet and open in
+    /// another one, by this computer's other address, is the open one.
+    #[gpui_kit::test]
+    fn an_open_tab_wins_over_one_not_built(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let one = || vec![listed("one", Activity::Waiting, Some(&temp()))];
+        let (_dir, mac, _servers) = serve(one(), one(), &mut cx);
+        let mut hello = plain::hello();
+        hello["instance"] = json!("run");
+        let _ends = [THIS_MACHINE, &mac.fingerprint].map(|machine| {
+            let (app, server) = pair();
+            cx.update(|_, cx| remote::reconnect(machine, Some(app), &hello, cx));
+            server
+        });
+        let at = remote::SessionRef {
+            machine: mac.fingerprint.clone(),
+            machine_name: mac.name.clone(),
+            session: "one".into(),
+            title: "one".into(),
+        };
+        let open = act(&workspace, &mut cx, |ws, window, cx| {
+            change_saved(ws, 11, |pane| pane.served = Some("one".into()));
+            ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+            ws.focused_pane().unwrap()
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            let found = ws.all_sessions(cx).0.into_iter();
+            let keys: Vec<_> = found.map(|entry| entry.key).collect();
+            let tab = |tab| SessionKey::Saved { tab, leaf: 0 };
+            assert_eq!(keys, [SessionKey::Pane(open), tab(12), tab(21)]);
         });
     }
 

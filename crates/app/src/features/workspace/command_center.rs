@@ -4,9 +4,12 @@
 
 use std::time::Instant;
 
+use gentle_core::remote_machines::THIS_MACHINE;
+
 use super::view::TITLE_ITEM;
 use super::*;
 use crate::features::command_center::{self, CommandCenter, CommandCenterEvent};
+use crate::features::remote;
 
 /// Narrowest window (px at 100 %) whose title bar names the entry; below it
 /// the icon and the count leave the room to the tabs.
@@ -171,7 +174,39 @@ impl Workspace {
             _ => None,
         });
         let agents = agents.collect();
+        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+        let names = machines.iter().filter(|machine| machine.is_this_computer());
+        let names: Vec<_> = names.map(|m| m.saved.fingerprint.clone()).collect();
+        // The one name this computer's sessions go by now, and those that have
+        // a tab by the one it was opened with.
+        let mut now = Vec::new();
+        for entry in sessions.iter().filter(|_| names.len() > 1) {
+            let at = match &entry.key {
+                SessionKey::Detached { machine, session } => {
+                    Some((machine.clone(), session.clone()))
+                }
+                SessionKey::Pane(id) => self.pane_agent(*id, cx).and_then(|agent| {
+                    let agent = agent.read(cx);
+                    let served = agent
+                        .served()
+                        .map(|id| (THIS_MACHINE.to_owned(), id.to_owned()));
+                    let at = agent.remote_session();
+                    served.or(at.map(|at| (at.machine.clone(), at.session.clone())))
+                }),
+                SessionKey::Saved { .. } => None,
+            };
+            now.extend(at.filter(|(machine, _)| names.contains(machine)));
+        }
         view.update(cx, |view, cx| {
+            for (machine, session) in now {
+                let by = |machine: &String| SessionKey::Detached {
+                    machine: machine.clone(),
+                    session: session.clone(),
+                };
+                for name in names.iter().filter(|name| **name != machine) {
+                    view.rekey(&by(name), by(&machine));
+                }
+            }
             view.sync(sessions, agents, spaces, self.current, cx)
         });
     }

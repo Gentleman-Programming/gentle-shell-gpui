@@ -756,3 +756,38 @@ fn an_old_server_a_device_and_an_intercom_that_stopped_are_told_apart(cx: &mut T
         own(cx) == (two.here.borrow().state.clone(), None, false)
     });
 }
+
+/// Another entry of this same computer has no switch; what was on is turned
+/// off on both sides, and a failure can be tried again.
+#[gpui::test]
+fn this_same_computer_is_not_linked_with_itself(cx: &mut TestAppContext) {
+    let two = Two::new("itself", cx);
+    two.turn_on(cx);
+    two.settles(Link::On, cx);
+    let run = |instance: &str| {
+        let mut hello = hello();
+        hello["instance"] = json!(instance);
+        hello
+    };
+    two.here.borrow_mut().connect(&run("this"), cx);
+    two.there.borrow_mut().connect(&run("other"), cx);
+    two.settles(Link::On, cx);
+
+    two.there.borrow_mut().fails = Some(("stop", "broken"));
+    two.there.borrow_mut().connect(&run("this"), cx);
+    two.until("fails", cx, |cx| two.trouble(cx).is_some());
+    assert_eq!(two.trouble(cx).unwrap().again, Again::TurnOff);
+    two.there.borrow_mut().fails = None;
+    cx.update(|cx| try_again(&two.key, Again::TurnOff, cx));
+    two.until("hidden", cx, |cx| two.row(cx).is_none());
+    for server in [&two.here, &two.there] {
+        assert!(server.borrow().state.links.is_empty());
+        server.borrow_mut().asked.clear();
+    }
+    cx.update(|cx| turn_agents_on(&two.key, cx));
+    two.until("nothing", cx, |_| true);
+    assert!(two.here.borrow().asked.is_empty(), "nothing is started");
+
+    two.there.borrow_mut().connect(&run("other"), cx);
+    two.settles(Link::Off, cx);
+}

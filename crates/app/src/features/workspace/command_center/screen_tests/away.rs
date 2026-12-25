@@ -1,13 +1,14 @@
 //! S1, S6: a machine that drops out of reach keeps what was known of its
 //! sessions, and nobody can answer them or write to them until it is back.
 
-use pi_rpc::remote::relay::{self, Activity};
+use gentle_core::remote_machines::{SshAddress, THIS_MACHINE};
+use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 
 use super::super::super::all_sessions::tests::{Served, listed, opened, serve};
 use super::traffic::FAR;
 use super::*;
-use crate::features::remote::{self, MachineState};
+use crate::features::remote::{self, MachineState, SavedMachine, SessionRef};
 
 impl Home {
     /// The machine of `served` drops out of reach.
@@ -147,4 +148,202 @@ fn a_question_out_of_reach_takes_no_answer(cx: &mut TestAppContext) {
         home.keys("backspace");
         home.keys("escape");
     }
+}
+
+/// The sessions this computer's server has in these tests.
+fn ours() -> Vec<SessionInfo> {
+    vec![
+        listed("asks", Activity::Waiting, Some("/srv/app")),
+        listed("works", Activity::Working, Some("/srv/app")),
+    ]
+}
+
+impl Home {
+    /// The server of `machine` answers, in its run `instance`, and lists
+    /// `sessions`: its end of the connection.
+    fn answers(
+        &mut self,
+        machine: &str,
+        instance: Option<&str>,
+        sessions: &[SessionInfo],
+    ) -> Connection {
+        let (app, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let app = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
+        let server = Connection::plain(Stream::Unix(server), "app".into()).unwrap();
+        let mut hello = plain::hello();
+        hello["instance"] = json!(instance);
+        self.cx
+            .update(|_, cx| remote::reconnect(machine, Some(app), &hello, cx));
+        server.send(&relay::sessions(sessions)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.cx.update(|_, cx| {
+            let mut machines = remote::get(cx).unwrap().machines().iter();
+            let found = machines.find(|m| m.saved.fingerprint == machine).unwrap();
+            found.sessions_known()
+        }) {
+            assert!(Instant::now() < deadline, "{machine} never listed");
+            std::thread::sleep(Duration::from_millis(5));
+            self.cx.run_until_parked();
+        }
+        self.redraw();
+        server
+    }
+
+    /// The connection to `machine` ends.
+    fn drops(&mut self, machine: &str) {
+        self.cx.update(|_, cx| {
+            remote::reconnect(machine, None, &plain::hello(), cx);
+            remote::set_machine_state(machine, MachineState::Connecting, cx);
+        });
+        self.redraw();
+    }
+
+    /// This computer's two sessions, once each, in its own box, and the tabs'.
+    #[track_caller]
+    fn one_box(&mut self) {
+        self.says("\"5 sessions\"");
+        assert_eq!(self.labels("command-center-machine").len(), 1);
+        assert_eq!(self.counts(), "Command center · 1 session needs you");
+    }
+}
+
+/// This computer, also saved as a machine by its tailnet address, is one box
+/// with each session once, whichever connects first, and stays so while its
+/// server is started again.
+#[gpui::test]
+fn this_computer_saved_as_a_machine_too_is_one_box(cx: &mut TestAppContext) {
+    for here_first in [true, false] {
+        let mut home = Home::pair(cx);
+        let served = serve(ours(), ours(), &mut home.cx);
+        let mac = served.1.fingerprint.as_str();
+        let mut order = [THIS_MACHINE, mac];
+        if !here_first {
+            order.reverse();
+        }
+        let mut ends: Vec<_> = order
+            .iter()
+            .map(|machine| home.answers(machine, Some("run-1"), &ours()))
+            .collect();
+        home.one_box();
+
+        // Its server starts again, in another run.
+        home.drops(mac);
+        home.one_box();
+        ends.push(home.answers(mac, Some("run-1"), &ours()));
+        home.drops(THIS_MACHINE);
+        home.one_box();
+        home.drops(mac);
+        for machine in order {
+            ends.push(home.answers(machine, Some("run-2"), &ours()));
+            home.one_box();
+        }
+        // The end of the connection by its other address is seen late.
+        ends.push(home.answers(THIS_MACHINE, Some("run-3"), &ours()));
+        home.one_box();
+        ends.push(home.answers(mac, Some("run-3"), &ours()));
+        home.one_box();
+
+        // Another server answers there now.
+        ends.push(home.answers(mac, Some("another"), &ours()));
+        home.says("7 sessions · 2 machines");
+    }
+}
+
+/// A machine whose server is another one shows apart, also when it is called
+/// the same or its server is too old to say.
+#[gpui::test]
+fn another_machine_shows_apart(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let served = serve(ours(), ours(), &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let _old = [THIS_MACHINE, mac].map(|machine| home.answers(machine, None, &ours()));
+    home.says("7 sessions · 2 machines");
+
+    let _same = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &ours()));
+    home.one_box();
+    let mut other = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@other").unwrap());
+    other.name = served.1.name.clone();
+    let key = other.fingerprint.clone();
+    let (app, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let app = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
+    home.cx
+        .update(|_, cx| remote::serve_machine(other, app, &plain::hello(), Vec::new(), cx));
+    let _other = home.answers(&key, Some("its own"), &ours());
+    home.says("7 sessions · 2 machines");
+    assert_eq!(home.counts(), "Command center · 2 sessions need you");
+}
+
+/// A session of this computer open in a tab by its other address is one, in
+/// this computer's box, and is answered there; with a tab of its own too.
+#[gpui::test]
+fn a_tab_by_the_other_address_is_this_computers_session(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let far = || [listed("far", Activity::Waiting, Some("/srv/app"))];
+    let served = serve(far().into(), far().into(), &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let at = |machine: &str| SessionRef {
+        machine: machine.into(),
+        machine_name: "box".into(),
+        session: "far".into(),
+        title: "far".into(),
+    };
+    let open = |home: &mut Home, machine: &str| {
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            ws.on_open_remote_session(&remote::OpenSession(at(machine)), window, cx);
+            let opened = ws.active_session().unwrap();
+            ws.show_command_center(window, cx);
+            opened
+        })
+    };
+    let tab = open(&mut home, mac);
+    home.agents.push(tab);
+    home.back(FAR);
+    home.attached_to(FAR, "s4", json!([]));
+    home.ask(FAR, "yes", confirm());
+    let _ends = [mac, THIS_MACHINE].map(|machine| home.answers(machine, Some("run"), &far()));
+    home.says("\"4 sessions\"");
+    assert_eq!(home.labels("command-center-machine").len(), 1);
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+
+    let tabs = home.tabs();
+    open(&mut home, THIS_MACHINE);
+    assert_eq!(home.tabs(), tabs + 1, "a tab of its own");
+    home.redraw();
+    home.says("\"4 sessions\"");
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+    home.click("command-center-row-1");
+    home.click("command-center-yes");
+    home.click("command-center-send");
+    assert_eq!(home.sent(FAR, 1), [json!(["yes", true])]);
+}
+
+/// While only its other address is connected, this computer's sessions stay,
+/// with what was being written to them, and are written to through it.
+#[gpui::test]
+fn this_computers_sessions_stay_by_its_other_address(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let served = serve(ours(), ours(), &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let _ends = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &ours()));
+    home.click("command-center-row-1");
+    home.click("command-center-message");
+    home.types("go on");
+    home.drops(THIS_MACHINE);
+    home.one_box();
+    assert_eq!(home.message(), "go on");
+    home.quiet_about("out of reach");
+    home.quiet_about("This session closed");
+
+    let tabs = home.tabs();
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.tabs(), tabs + 1);
+    let through = home.workspace.read_with(&home.cx, |ws, cx| {
+        let mut panes = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+        panes.find_map(|agent| Some(agent.read(cx).remote_session()?.machine.clone()))
+    });
+    assert_eq!(through.as_deref(), Some(mac));
+    home.quiet_about("Your message is still here");
+    home.quiet_about("This session closed");
+    home.says("\"5 sessions\"");
 }

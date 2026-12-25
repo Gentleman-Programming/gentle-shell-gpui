@@ -56,6 +56,7 @@ pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
+pub(crate) use machines::this_computer;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,

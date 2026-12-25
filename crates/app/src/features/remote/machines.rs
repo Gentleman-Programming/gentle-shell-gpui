@@ -139,6 +139,12 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    /// The run of its server, as its last `hello` said; none from one that
+    /// doesn't say.
+    instance: Option<String>,
+    /// It is this computer under another address: the run its server and
+    /// this computer's were both last seen to be.
+    same_run: Option<String>,
     first_host_recovery: bool,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
@@ -641,6 +647,12 @@ pub(crate) enum BotCreateError {
 }
 
 impl Machine {
+    /// It is this computer: its own entry, or one saved with another of its
+    /// addresses, whose server is the same one.
+    pub(crate) fn is_this_computer(&self) -> bool {
+        self.saved.is_this_machine() || self.same_run.is_some()
+    }
+
     pub(crate) fn bots_online(&self) -> bool {
         self.bots.supported && self.state == State::Connected && self.connection.is_some()
     }
@@ -854,6 +866,8 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            instance: None,
+            same_run: None,
             first_host_recovery: false,
             exec: false,
             engram: false,
@@ -2130,6 +2144,7 @@ fn attached(
     let close_undo = plain::closes_with_undo(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
@@ -2182,12 +2197,42 @@ fn attached(
         })
         .detach();
     }
+    find_this_computer(fingerprint, cx);
     request_idle_timeout(fingerprint, None, cx);
     super::agents::attached(fingerprint, hello, cx);
     refresh_bots(fingerprint, cx);
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
     execs
+}
+
+/// The machine whose key is `fingerprint` connected: see which of the others
+/// are this computer under another address, by the run each server says it is.
+/// It takes both connections; until then what was known stays.
+fn find_this_computer(fingerprint: &str, cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let list = &mut cx.global_mut::<Remote>().machines.list;
+    let here = list.iter().find(|machine| machine.saved.is_this_machine());
+    let Some(here) = here.filter(|machine| machine.connection.is_some()) else {
+        return;
+    };
+    let run = here.instance.clone();
+    let here_connected = fingerprint == remote_machines::THIS_MACHINE;
+    for machine in list.iter_mut().filter(|machine| {
+        !machine.saved.is_this_machine()
+            && machine.connection.is_some()
+            && (here_connected || machine.saved.fingerprint == fingerprint)
+    }) {
+        if run.is_some() && machine.instance == run {
+            machine.same_run = run.clone();
+        } else if !here_connected || machine.instance != machine.same_run {
+            machine.same_run = None;
+        }
+        // Else this computer's server was started again, and the connection
+        // to the run before it, by its other address, isn't seen to end yet.
+    }
 }
 
 /// Give `message` from the machine to whom it is for: its session list to
@@ -2830,9 +2875,26 @@ pub fn asleep(fingerprint: &str, session: &str, cx: &App) -> bool {
     })
 }
 
+/// The machine that says what this computer's sessions do: this computer's
+/// own entry, or, while that one lists none, another that is this computer
+/// too.
+pub(crate) fn this_computer(cx: &App) -> Option<&Machine> {
+    let list = &cx.try_global::<Remote>()?.machines.list;
+    let own = list.iter().find(|machine| machine.saved.is_this_machine());
+    own.filter(|own| own.sessions_known())
+        .or_else(|| {
+            let mut others = list.iter();
+            others.find(|machine| machine.is_this_computer() && machine.sessions_known())
+        })
+        .or(own)
+}
+
 /// Whether the machine whose key is `fingerprint` is in the list, and out of
-/// reach.
+/// reach. This computer isn't while it is reached by another address.
 pub fn out_of_reach(fingerprint: &str, cx: &App) -> bool {
+    if fingerprint == remote_machines::THIS_MACHINE {
+        return this_computer(cx).is_some_and(|machine| machine.state != State::Connected);
+    }
     cx.try_global::<Remote>().is_some_and(|remote| {
         let mut machines = remote.machines.list.iter();
         let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint);
@@ -3077,6 +3139,8 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        instance: None,
+        same_run: None,
         first_host_recovery: false,
         exec: false,
         engram: false,
