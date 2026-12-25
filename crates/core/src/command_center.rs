@@ -1526,7 +1526,7 @@ impl<K> Light<K> {
     /// it arrives and once it is over.
     pub fn shine(&self, now: u64) -> Option<f32> {
         let over = now.saturating_sub(self.since).checked_sub(TRAVEL)?;
-        (over < ARRIVAL).then(|| 1. - over as f32 / ARRIVAL as f32)
+        (over < ARRIVAL).then_some(1. - over as f32 / ARRIVAL as f32)
     }
 
     fn moves(&self, now: u64) -> bool {
