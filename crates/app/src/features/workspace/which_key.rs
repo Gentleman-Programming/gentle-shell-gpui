@@ -287,7 +287,7 @@ mod tests {
         };
         let (_, cx) = cx.add_window_view(|_, _| Probe(hint));
         for (width, height) in [(400., 360.), (900., 220.), (1400., 900.)] {
-            for scale in [0.8, 1., 1.5] {
+            for scale in [0.5, 0.8, 1., 1.5] {
                 cx.update(|window, _| window.set_rem_size(px(16. * scale)));
                 cx.simulate_resize(size(px(width), px(height)));
                 cx.run_until_parked();
