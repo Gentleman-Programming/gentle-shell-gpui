@@ -466,6 +466,16 @@ impl TranscriptList {
             self.state.reset(shape.len());
             self.heights.clear();
         } else {
+            // At its start the list's top is the row after an empty header: the
+            // island's room, which makes one, has to come into view.
+            let top = self.state.logical_scroll_top();
+            if self.header.is_some_and(|old| old.island != header.island)
+                && top.item_ix <= 1
+                && top.offset_in_item == px(0.)
+                && !self.state.is_following_tail()
+            {
+                self.state.scroll_to(ListOffset::default());
+            }
             if self.header.is_some_and(|old| old != header) {
                 self.state.remeasure_items(0..self.shape.len().min(2));
                 self.heights.retain(|row, _| *row >= 2);
