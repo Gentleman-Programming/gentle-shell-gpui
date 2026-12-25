@@ -1438,6 +1438,7 @@ pub(super) mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        history_choices: Vec::new(),
                         sidebar_visible: false,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                             &crate::features::workspaces::SavedState {
@@ -1637,6 +1638,8 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    done_unseen: false,
+                    seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
                 },
