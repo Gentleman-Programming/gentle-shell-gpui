@@ -394,6 +394,8 @@ impl WebSurface {
             return;
         }
         if let Some(view) = &mut self.view {
+            #[cfg(target_os = "linux")]
+            let visible = visible && (toasts.is_empty() || native::can_clip());
             view.place(window, bounds, visible);
             #[cfg(target_os = "linux")]
             view.clip(window.scale_factor(), bounds, &toasts);

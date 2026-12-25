@@ -51,6 +51,12 @@ fn connect() -> Option<RustConnection> {
     x11rb::connect(None).ok().map(|(conn, _)| conn)
 }
 
+/// Whether X can be asked to cut toasts out of a page. The app doesn't
+/// outlive the X server, so an open connection stays good.
+pub(super) fn can_clip() -> bool {
+    X.with(|x| x.get_or_init(connect).is_some())
+}
+
 /// How deep under an app window the keyboard is looked for: a web view's own
 /// X window is a child of the app's, and WebKit's sit under it.
 const FOCUS_DEPTH: usize = 8;
