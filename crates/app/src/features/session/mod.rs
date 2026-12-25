@@ -24,6 +24,7 @@ pub mod chat_width;
 mod events;
 mod fork;
 mod history;
+mod identity;
 pub mod input_style;
 mod lifecycle;
 
@@ -79,6 +80,9 @@ const TITLE_CHARS: usize = 48;
 /// Requests a tab makes of its window.
 pub enum SessionEvent {
     OpenProviders,
+    /// The composer's profile switch goes on in the Profiles screen, with
+    /// what it already read and asked.
+    ShowProfiles(Entity<crate::features::profiles::ProfilesView>),
     /// An extension's `notify`, for the window's notification center.
     /// Warnings and errors are also toasted by the tab itself.
     Notice {
@@ -165,6 +169,11 @@ struct Chrome {
     models: u64,
     skills: usize,
     todo: Option<TodoBrief>,
+    /// A run that starts and ends in one batch changes nothing else here,
+    /// yet the window must hear of it (issue #586).
+    last_finished: (u64, u64),
+    /// An agent that fails while idle changes nothing else here either.
+    own_agent_failed: bool,
 }
 
 pub struct SessionView {
@@ -347,14 +356,9 @@ pub struct SessionView {
     pending_name: gentle_core::session_name::PendingName,
     session_file: Option<PathBuf>,
     fork_pending: bool,
-    /// A switch to another session (`switch_session`, `/new`, `/clone`) is
-    /// on its way, asked in this conversation: the agent still holds it, so
-    /// a name given meanwhile waits for the answer.
-    switching: Option<u64>,
-    /// Which conversation the tab shows, counting each time another one
-    /// replaces it on this backend (`/new`, `/clone`, switching to
-    /// another session); a restart or resume on the same one keeps it.
-    conversation: u64,
+    /// Which conversation the tab shows; a restart or resume on the same one
+    /// keeps it.
+    identity: identity::Identity,
     title: Option<String>,
     /// The title the tab had when the window last saved it: shown from the
     /// first frame of a restored tab, so it doesn't step through the folder
@@ -398,6 +402,7 @@ pub struct SessionView {
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
     model_search: Entity<InputState>,
+    profile_search: Entity<InputState>,
     history_search: Entity<InputState>,
     /// The `notify` output of the extension command last sent.
     capture: Option<builtins::Capture>,
@@ -460,6 +465,9 @@ impl SessionView {
         let dialog_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
         let model_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "session.tab.search_models"))
+        });
+        let profile_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language::text(cx, "profiles.switch.search"))
         });
         let history_search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -577,10 +585,12 @@ impl SessionView {
             todo_style::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
-            // A language chosen later: the composer and the two pickers keep
-            // the prompt they were made with until they are given the new one.
+            // A language chosen later: the composer and the pickers keep
+            // the prompt they were made with until they are given the new one,
+            // and the live line its title.
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
-                this.refresh_placeholders(window, cx)
+                this.refresh_placeholders(window, cx);
+                this.sync_relay(cx);
             }),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
@@ -663,8 +673,7 @@ impl SessionView {
             pending_name: Default::default(),
             session_file: None,
             fork_pending: false,
-            switching: None,
-            conversation: 0,
+            identity: Default::default(),
             title: None,
             restored_title: None,
             title_asked: None,
@@ -686,6 +695,7 @@ impl SessionView {
             _subscriptions: subscriptions,
             live: view::Live::default(),
             model_search,
+            profile_search,
             history_search,
             capture: None,
             capture_seq: 0,
@@ -708,6 +718,9 @@ impl SessionView {
         let models = language::text(cx, "session.tab.search_models");
         self.model_search
             .update(cx, |state, cx| state.set_placeholder(models, window, cx));
+        let profiles = language::text(cx, "profiles.switch.search");
+        self.profile_search
+            .update(cx, |state, cx| state.set_placeholder(profiles, window, cx));
         let prompts = language::text(cx, "session.tab.search_prompts");
         self.history_search
             .update(cx, |state, cx| state.set_placeholder(prompts, window, cx));
@@ -877,7 +890,7 @@ impl SessionView {
     /// of those arrives.
     pub fn named_title(&self) -> Option<String> {
         self.pending_name
-            .shown(self.conversation)
+            .shown(self.conversation())
             .map(str::to_string)
             .or_else(|| self.session_name.clone())
             .or_else(|| self.title.clone())
@@ -932,6 +945,15 @@ impl SessionView {
     /// Credentials belong to the backend fixed when this agent starts, not
     /// necessarily the choice currently saved for newly opened agents.
     pub(crate) fn credential_backend(&self) -> gentle_core::backend::Backend {
+        // This computer's server runs its agents here: a tab attached to one
+        // started no agent of its own to say so.
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|at| at.machine == gentle_core::remote_machines::THIS_MACHINE)
+        {
+            return gentle_core::backend::Backend::Local;
+        }
         self.runs_on
             .clone()
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))
@@ -951,6 +973,14 @@ impl SessionView {
 
     pub fn is_running(&self) -> bool {
         self.transcript.running
+    }
+
+    /// The last run that finished (settled, neither stopped by the person nor
+    /// cut by the backend going away): its number, counting from 1, and its
+    /// [`Self::conversation`]. What marks a tab as finished unseen (issue
+    /// #586), also when the run began and ended between two reads.
+    pub fn last_finished(&self) -> (u64, u64) {
+        self.identity.last_finished()
     }
 
     /// The backend answered (its model list came back), or it isn't coming
@@ -1149,7 +1179,7 @@ impl SessionView {
     /// See the field: which conversation the tab shows, so the window can
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
-        self.conversation
+        self.identity.current()
     }
 
     /// The agent is at work here (a turn or a `!command`): the theme's
@@ -1196,16 +1226,14 @@ impl SessionView {
         models
     }
 
-    pub fn model_choices(&self) -> Vec<(String, String, String, bool)> {
+    pub fn model_choices(&self) -> Vec<gentle_core::profiles::ModelChoice> {
         self.ordered_models()
-            .iter()
-            .map(|m| {
-                (
-                    m.provider.clone(),
-                    m.id.clone(),
-                    m.name.clone(),
-                    m.reasoning,
-                )
+            .into_iter()
+            .map(|m| gentle_core::profiles::ModelChoice {
+                provider: m.provider,
+                id: m.id,
+                name: m.name,
+                thinking_levels: m.thinking_levels,
             })
             .collect()
     }
@@ -1244,10 +1272,12 @@ impl SessionView {
             running: self.is_running(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),
-            conversation: self.conversation,
+            conversation: self.conversation(),
             models: self.models.rev,
             skills: self.skill_dirs.len(),
             todo: self.todo_brief(cx),
+            last_finished: self.last_finished(),
+            own_agent_failed: self.own_agent_failed(),
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);
@@ -1545,8 +1575,9 @@ impl SessionView {
         true
     }
 
-    /// Text selected in the composer, a dialog's field, the prompt history or
-    /// model search field, or the conversation: what Ctrl+C copies off macOS.
+    /// Text selected in the composer, a dialog's field, the prompt history,
+    /// model or profile search field, or the conversation: what Ctrl+C copies
+    /// off macOS.
     fn has_selected_text(&self, window: &mut Window, cx: &mut App) -> bool {
         self.field_has_selection(cx)
             || !gpui_kit::base::TextSelection::selected_text(window, cx)
@@ -1554,13 +1585,14 @@ impl SessionView {
                 .is_empty()
     }
 
-    /// Text selected in the composer, a dialog's field, the prompt history or
-    /// model search field: the field copies it.
+    /// Text selected in the composer, a dialog's field, the prompt history,
+    /// model or profile search field: the field copies it.
     fn field_has_selection(&self, cx: &App) -> bool {
         self.composer.read(cx).is_copyable()
             || self.dialog_input.read(cx).is_copyable()
             || self.history_search.read(cx).is_copyable()
             || self.model_search.read(cx).is_copyable()
+            || self.profile_search.read(cx).is_copyable()
     }
 
     /// Copy (⌘C / Ctrl+C) ahead of the focused field and the window's own

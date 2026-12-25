@@ -442,6 +442,20 @@ impl SessionView {
         true
     }
 
+    /// The backend is gone: a switch asked of it is never answered, and the
+    /// tab is still on the conversation it was leaving, counted again as that
+    /// one. A name given meanwhile is that one's too when `keep_name` (the
+    /// tab stays there, as when a switch fails), sent once the next backend
+    /// is up.
+    pub(super) fn drop_pending_switches(&mut self, keep_name: bool) {
+        let asked = self.identity.current();
+        self.identity.backend_gone();
+        let stays = self.identity.current();
+        if keep_name && asked != stays {
+            self.pending_name.move_to(asked, stays);
+        }
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.remote.is_none() && crate::features::onboarding::setup_running(cx) {
             self.start_after_setup(window, cx);
@@ -458,19 +472,13 @@ impl SessionView {
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        // A name given during a switch the old backend never answered is the
+        // conversation left's too when this start resumes it; one that asks
+        // for the switch again leaves the name waiting for where it goes.
+        let resumes = self.backend.pending_session == self.session_file();
+        self.drop_pending_switches(resumes);
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
-        // A switch asked of the backend before this one is never answered:
-        // the tab is still on the conversation it was leaving, counted
-        // again as that one. A name given meanwhile is its too when this
-        // start resumes it, as when a switch fails; one that asks for the
-        // switch again leaves the name waiting for where it goes.
-        if let Some(before) = self.switching.take() {
-            if self.backend.pending_session == self.session_file() {
-                self.pending_name.move_to(self.conversation, before);
-            }
-            self.conversation = before;
-        }
         self.reconnecting = false;
         self.backend.stderr.clear();
         #[cfg(test)]
@@ -625,6 +633,7 @@ impl SessionView {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
                         this.backend.launching_session = None;
+                        this.sync_chrome(cx);
                         cx.notify();
                     });
                     return;
@@ -709,6 +718,7 @@ impl SessionView {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
                         this.backend.launching_session = None;
+                        this.sync_chrome(cx);
                         cx.notify();
                     });
                     return;
@@ -756,8 +766,6 @@ impl SessionView {
     }
 
     pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
-        // A switch asked of the backend before this one is never answered.
-        self.switching = None;
         // The server already asked for state and messages. A loss before
         // its snapshot would fail any requests we sent now, including a
         // queued prompt or switch, even if the attachment later recovers.
@@ -962,6 +970,9 @@ impl SessionView {
         let (process, rx) = PiProcess::spawn(spec).expect("the stand-in backend starts");
         // Never the real one when it is first drawn.
         self.backend.started = true;
+        // A process of the tab's own, as a custom command's.
+        self.runs_on
+            .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;

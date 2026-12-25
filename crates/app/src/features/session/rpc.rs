@@ -589,6 +589,37 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Use `profile` in this session on a Shell without `apply_profile`:
+    /// remember it, and send its orchestrator's `model` (provider, id) and
+    /// `thinking`. Without a model the session keeps its own.
+    pub(crate) fn use_profile(
+        &mut self,
+        profile: String,
+        model: Option<(String, String)>,
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let note = format!(
+            "{} \u{201c}{profile}\u{201d} {}",
+            crate::shared::language::text(cx, "workspace.overlay.profile_applied.prefix"),
+            crate::shared::language::text(cx, "workspace.overlay.profile_applied.suffix")
+        );
+        self.note(note, cx);
+        self.set_session_profile(Some(profile), cx);
+        if let Some((provider, id)) = model {
+            self.send_command(
+                serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}),
+                cx,
+            );
+        }
+        if let Some(level) = thinking {
+            self.send_command(
+                serde_json::json!({"type": "set_thinking_level", "level": level}),
+                cx,
+            );
+        }
+    }
+
     /// Whether this tab's Gentle Shell clears the session binding itself
     /// (`clear_profile_binding`); otherwise the Profiles screen sends
     /// `/gentle:profiles clear` as before.
@@ -1054,7 +1085,7 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        let asked = self.conversation;
+        let asked = self.conversation();
         self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
@@ -1066,7 +1097,7 @@ impl SessionView {
                 // conversation names the one before: neither its state nor
                 // its file is this one's. While a switch is on its way, the
                 // one before is still shown (and kept should it fail).
-                if asked == this.conversation || this.switching == Some(asked) {
+                if asked == this.conversation() || asked == this.identity.shown() {
                     this.apply_state(&state);
                     this.state_answered_in(asked, &state);
                     this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
@@ -1131,6 +1162,9 @@ impl SessionView {
 
     /// What `get_state` says of the model, thinking, name and compaction.
     pub(super) fn apply_state(&mut self, state: &Value) {
+        if let Some(id) = state["sessionId"].as_str() {
+            self.identity.identified(id);
+        }
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
@@ -1142,10 +1176,10 @@ impl SessionView {
     /// another conversation (its own /new, /clone, fork or switch) names the
     /// one before: it is not recorded.
     pub(super) fn state_answered_in(&mut self, asked: u64, state: &Value) {
-        if asked == self.conversation {
+        if asked == self.conversation() {
             self.session_seen = state["sessionId"]
                 .as_str()
-                .map(|id| (self.conversation, id.to_string()));
+                .map(|id| (self.conversation(), id.to_string()));
         }
     }
 
@@ -1236,12 +1270,13 @@ impl SessionView {
         let another = !starting
             && match (&self.session_seen, session.as_str()) {
                 (Some((counted, known)), Some(id)) => {
-                    !continues && *counted == self.conversation && known != id
+                    !continues && *counted == self.conversation() && known != id
                 }
                 _ => start_before.is_some() && all.is_some() && !same_start,
             };
         if another {
-            self.conversation += 1;
+            let id = self.identity.ask(false);
+            self.identity.answered(id, true);
         }
         if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
@@ -1254,7 +1289,7 @@ impl SessionView {
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);
-        self.state_answered_in(self.conversation, &snapshot["state"]);
+        self.state_answered_in(self.conversation(), &snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
@@ -1712,91 +1747,69 @@ impl SessionView {
     }
 
     /// `new_session` or `clone` (`/new`, `/clone` from the session feed's
-    /// command list): Pi replaces the session on the same backend, so the
-    /// conversation and the channel start over on the one it reports.
+    /// command list): Pi replaces the session on the same backend.
     pub(super) fn replace_session(&mut self, command: Value, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            self.note("Wait for the conversation fork to finish.".into(), cx);
-            return;
-        }
-        // Counted when asked, not on the answer: what the backend says while
-        // it switches (the new session's startup notices) is the new one's.
-        let before = self.conversation;
-        self.conversation += 1;
-        self.start_switch(before);
-        self.request(command, cx, move |this, result, cx| {
-            this.end_switch(before);
-            if let Some(data) = this.report(result)
-                && data["cancelled"] != true
-            {
-                this.reset_conversation();
+        self.switch(command, false, cx, |this, replaced, cx| {
+            if replaced {
                 // The file is the new session's, which its state read names:
                 // never the one it replaced, should that read fail.
                 this.session_file = None;
-                this.reset_desktop_channel();
-                this.refresh_state(cx);
                 this.refresh_git(cx);
-            } else {
-                this.switch_failed(before, cx);
             }
         });
     }
 
-    /// A switch asked in conversation `before` is on its way (a request is
-    /// only sent with a link; one never answered is cleared by the next
-    /// link, `workspace_linked`).
-    fn start_switch(&mut self, before: u64) {
-        if self.link().is_some() {
-            self.switching = Some(before);
-        }
-    }
-
-    /// The switch asked in `before` was answered. A later switch still on
-    /// its way keeps waiting.
-    fn end_switch(&mut self, before: u64) {
-        if self.switching == Some(before) {
-            self.switching = None;
-        }
-    }
-
-    /// The switch asked in `before` failed or was cancelled: the tab stays
-    /// on that conversation, and a name given meanwhile (shown over it the
-    /// whole time) is its, sent now that the agent answered.
-    fn switch_failed(&mut self, before: u64, cx: &mut Context<Self>) {
-        self.pending_name.move_to(self.conversation, before);
-        self.conversation = before;
-        self.send_pending_name(cx);
-    }
-
     /// RPC `switch_session` to a saved conversation.
     pub fn open_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            self.note("Wait for the conversation fork to finish.".into(), cx);
-            return;
-        }
-        // Another conversation, counted when asked (see `replace_session`);
-        // resuming the one shown (at launch, on a restart) is not.
-        let before = self.conversation;
-        if self.session_file().as_ref() != Some(&path) {
-            self.conversation += 1;
-        }
+        let same = self.session_file().as_ref() == Some(&path);
         let command = json!({"type": "switch_session", "sessionPath": path});
-        self.start_switch(before);
-        self.request(command, cx, move |this, result, cx| {
-            this.end_switch(before);
-            let switched = this
-                .report(result)
-                .is_some_and(|data| data["cancelled"] != true);
+        self.switch(command, same, cx, move |this, switched, _| {
             if this.backend.pending_session.as_ref() == Some(&path) {
                 this.backend.pending_session = None;
             }
             if switched {
-                this.reset_conversation();
                 this.session_file = Some(path);
+            }
+        });
+    }
+
+    /// Ask the backend for another conversation (`same`: for the one shown)
+    /// with `command`; `then` learns whether it happened. The conversation and
+    /// the channel start over on the one it reports. Without a backend nothing
+    /// is sent, so there is no switch to wait for either.
+    fn switch(
+        &mut self,
+        command: Value,
+        same: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
+        if self.fork_pending {
+            self.note("Wait for the conversation fork to finish.".into(), cx);
+            return;
+        }
+        if self.link().is_none() {
+            return;
+        }
+        let asked = self.identity.ask(same);
+        self.request(command, cx, move |this, result, cx| {
+            let switched = this
+                .report(result)
+                .is_some_and(|data| data["cancelled"] != true);
+            let was_pending = this.identity.answered(asked, switched);
+            then(this, switched, cx);
+            if switched {
+                this.reset_conversation();
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
             } else {
-                this.switch_failed(before, cx);
+                // The tab stays where it was: a name given meanwhile (shown
+                // over it the whole time) is that conversation's, sent now
+                // that the agent answered.
+                if was_pending {
+                    this.pending_name.move_to(asked, this.identity.current());
+                }
+                this.send_pending_name(cx);
             }
         });
     }
@@ -1817,7 +1830,7 @@ impl SessionView {
     /// puts the name it had back. The name is this conversation's: another
     /// one shown later on the same backend neither shows nor gets it.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
-        if !self.pending_name.choose(self.conversation, &name) {
+        if !self.pending_name.choose(self.conversation(), &name) {
             return;
         }
         self.send_pending_name(cx);
@@ -1828,7 +1841,7 @@ impl SessionView {
     /// Whether the conversation has a name, its agent's or one given here
     /// still on its way: a model-written title doesn't replace it.
     fn has_name(&self) -> bool {
-        self.session_name.is_some() || self.pending_name.shown(self.conversation).is_some()
+        self.session_name.is_some() || self.pending_name.shown(self.conversation()).is_some()
     }
 
     /// Send the name given here that waits for the agent, when it is up and
@@ -1842,11 +1855,11 @@ impl SessionView {
         if self.link().is_none()
             || self.awaiting_workspace_snapshot
             || self.reconnecting
-            || self.switching.is_some()
+            || self.identity.switching()
         {
             return;
         }
-        let conversation = self.conversation;
+        let conversation = self.conversation();
         let Some((generation, name)) = self.pending_name.take_to_send(conversation) else {
             return;
         };
@@ -1873,7 +1886,7 @@ impl SessionView {
             // refused, was about the one it named. While a switch is on its
             // way that one is still shown, and kept should the switch fail
             // (one that lands clears the name with the rest of its state).
-            if this.conversation != conversation && this.switching != Some(conversation) {
+            if conversation != this.conversation() && conversation != this.identity.shown() {
                 return;
             }
             if this.report(result).is_some() {
@@ -1922,11 +1935,11 @@ impl SessionView {
             || !first
             || self.has_name()
             || self.remote.is_some()
-            || self.title_asked == Some(self.conversation)
+            || self.title_asked == Some(self.conversation())
         {
             return;
         }
-        let conversation = self.conversation;
+        let conversation = self.conversation();
         self.title_asked = Some(conversation);
         let cwd = self.cwd.clone();
         let model = self
@@ -1944,7 +1957,7 @@ impl SessionView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.conversation == conversation && !this.has_name() {
+                if this.conversation() == conversation && !this.has_name() {
                     this.rename(title, cx);
                 }
             });
