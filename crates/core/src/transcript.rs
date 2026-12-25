@@ -831,7 +831,7 @@ const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not writ
 
 /// Whether a user message is that wake: [`AGENT_WAKE`] alone, or followed by
 /// its session's identity, ` [gentle-agents wake: <uuid>]`.
-fn is_agent_wake(text: &str) -> bool {
+pub fn is_agent_wake(text: &str) -> bool {
     let Some(rest) = text.strip_prefix(AGENT_WAKE) else {
         return false;
     };

@@ -901,7 +901,7 @@ fn folder_title(cwd: &std::path::Path) -> String {
 
 /// A user message's first line of text, or the names of its files when it has
 /// none, as a title: at most [`TITLE_CHARS`] characters, `…` when cut. `None`
-/// without either.
+/// without either, or for what wakes an agent, which nobody wrote.
 fn prompt_title(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.as_str(),
@@ -911,6 +911,9 @@ fn prompt_title(content: &Value) -> Option<String> {
             .and_then(|block| block["text"].as_str())?,
         _ => return None,
     };
+    if gentle_core::transcript::is_agent_wake(text) {
+        return None;
+    }
     let text = gentle_core::attachments::summary(text);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
@@ -5008,6 +5011,17 @@ mod tests {
         let files = "Attached files:\n- /up/1/a.pdf\n- C:\\up\\2\\b.txt";
         assert_eq!(title(files).as_deref(), Some("a.pdf, b.txt"));
         assert_eq!(title(&format!("Read\n\n{files}")).as_deref(), Some("Read"));
+    }
+
+    #[test]
+    fn what_wakes_an_agent_does_not_title_its_session() {
+        let title = |text: &str| prompt_title(&json!([{"type":"text","text":text}]));
+        let wake = "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue. [gentle-agents wake: e1b2cc48-d15c-4269-8928-e98c379242d6]";
+        assert_eq!(title(wake), None);
+        assert_eq!(
+            title(&format!("Why {wake}?")).unwrap().get(..4),
+            Some("Why ")
+        );
     }
 
     #[test]
