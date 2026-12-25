@@ -91,6 +91,7 @@ fn note(item: &Item) -> bool {
         blocks,
         streaming,
         error: None,
+        ..
     } = item
     else {
         return false;
@@ -267,6 +268,7 @@ mod tests {
     /// A finished assistant message that only called tools: shows nothing.
     fn calls() -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::ToolCall],
             streaming: false,
             error: None,
@@ -275,6 +277,7 @@ mod tests {
 
     fn answer(text: &str) -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(text.into())],
             streaming: false,
             error: None,
@@ -284,6 +287,7 @@ mod tests {
     /// A finished message that said `text` and called a tool.
     fn noted(text: &str) -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(text.into()), Block::ToolCall],
             streaming: false,
             error: None,
@@ -292,6 +296,7 @@ mod tests {
 
     fn writing(blocks: Vec<Block>) -> Item {
         Item::Assistant {
+            time: None,
             blocks,
             streaming: true,
             error: None,
@@ -300,6 +305,7 @@ mod tests {
 
     fn thought(text: &str) -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking(text.into()), Block::ToolCall],
             streaming: false,
             error: None,
@@ -335,6 +341,7 @@ mod tests {
     #[test]
     fn what_stays_in_view_breaks_a_run() {
         let user = Item::User {
+            time: None,
             text: "hi".into(),
             images: vec![],
         };
