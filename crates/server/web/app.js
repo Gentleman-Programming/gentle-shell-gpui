@@ -79,6 +79,11 @@ export function ago(ms) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+function agoText(ms) {
+  const age = ago(ms);
+  return age === 'now' ? ui('time_now') : age;
+}
+
 function clock(ms) {
   if (!validTime(ms)) return UNKNOWN_TIME;
   const at = new Date(ms);
@@ -2882,13 +2887,13 @@ export function center() {
       state.latest.get(draftKey()), q, line, todo, tasks, about, wholeTodo, crew, all, one, read, person, details && [details.failed, Boolean(details.data)]], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : chosen.agent ? agentPanel(session, one, read) : [
       h('h2', { tabindex: '-1' }, sessionTitle(session)),
       h('p', { class: 'center-facts' }, h('span', { class: `center-state ${CENTER_STATES[said][0]}` }, ui(CENTER_STATES[said][1])),
-        ` · ${[project(session), machineName(machine), age && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
+        ` · ${[project(session), machineName(machine), age && age !== 'now' && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
       session.cwd && pathView(session.cwd),
       line && h('p', { class: 'center-line' }, line),
       said === 'needs_you' && (q?.req.here
         ? [askCard(q, { machine, session, field: false, about, answer: (payload) => fresh() && !q.busy && !q.done && finish(chosen, q, payload) }),
           (q.req.own || q.req.method === 'input') && h('p', { class: 'session-summary' }, ui('center_or_write'))]
-        : h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), ` ${text}`))),
+        : h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
           q && h('p', { class: 'msg' }, ui('center_in_session')))),
       todo && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks)),
       crew && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')), crewList({ machine, session }, all, all === crew.shown ? crew.more : 0)),
@@ -2919,13 +2924,12 @@ export function center() {
       h('small', { title: session.cwd, class: words ? 'center-wrote' : '' }, words && [h('b', {}, words), ' · '], facts, kind !== 'ask' && sinceText(x) && [facts && ' · ', h('time', { datetime: new Date(session.since).toISOString() }, sinceText(x))]),
       line && h('span', { class: 'ca' }, line),
       todo && h('span', { class: 'center-todo' }, todoBar(todo), h('span', {}, todo.now), h('span', {}, todoCount(todo)))),
-    question ? asked && h('span', { class: 'time' }, ago(asked)) : h('span', { class: `center-state ${group}` }, ui(word)));
+    question ? asked && h('span', { class: 'time' }, agoText(asked)) : h('span', { class: `center-state ${group}` }, ui(word)));
   }
   // How long it has been as it is; an unreachable machine's can't be known.
   const sinceText = ({ machine, session }) => {
     if (!validTime(session.since) || !session.since || machine.status === 'unreachable') return '';
-    const age = ago(session.since);
-    return age === 'now' ? ui('time_now') : age;
+    return agoText(session.since);
   };
   const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => {
     const crew = !options && crewOf(x.session);

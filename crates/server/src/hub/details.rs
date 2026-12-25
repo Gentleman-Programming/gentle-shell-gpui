@@ -376,21 +376,25 @@ pub fn checked(details: &Value) -> Value {
         question["of"].as_u64(),
     ) {
         checked["question"] = json!({"id": id, "number": number, "of": of});
-        let texts = |from: &Value, most: usize, wanted: &dyn Fn(&str) -> bool| {
+        // With `bare`, a name stays though nothing is said of it.
+        let texts = |from: &Value, most: usize, bare: bool, wanted: &dyn Fn(&str) -> bool| {
             let texts = from.as_object().into_iter().flatten();
             let texts: Map<String, Value> = texts
                 .filter(|(name, _)| wanted(name))
-                .filter_map(|(name, text)| Some((name.clone(), json!(said(text, most)?))))
+                .filter_map(|(name, text)| {
+                    let text = said(text, most).or(bare.then(String::new))?;
+                    Some((name.clone(), json!(text)))
+                })
                 .take(OPTIONS_MOST)
                 .collect();
             (!texts.is_empty()).then_some(texts)
         };
         let short = |label: &str| label.len() <= 4 * LINE_LETTERS;
-        if let Some(found) = texts(&question["descriptions"], LINE_LETTERS, &short) {
+        if let Some(found) = texts(&question["descriptions"], LINE_LETTERS, true, &short) {
             checked["question"]["descriptions"] = found.into();
         }
         let known = |name: &str| CONTEXT.contains(&name);
-        if let Some(found) = texts(&question["context"], CONTEXT_LETTERS, &known) {
+        if let Some(found) = texts(&question["context"], CONTEXT_LETTERS, false, &known) {
             checked["question"]["context"] = found.into();
         }
     }
@@ -429,6 +433,16 @@ mod tests {
         ] {
             assert_eq!(checked(&odd), json!({}));
         }
+    }
+
+    #[test]
+    fn an_option_nobody_described_is_still_said() {
+        let question = json!({"id": "q", "number": 1, "of": 1,
+            "descriptions": {"The guide": "5 pages", "The website": ""}});
+        assert_eq!(
+            checked(&json!({"question": question}))["question"]["descriptions"],
+            json!({"The guide": "5 pages", "The website": ""})
+        );
     }
 
     #[test]

@@ -192,7 +192,7 @@ h1:focus { outline: none }
 .seg a { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 2px; border-radius: var(--row-radius); color: var(--muted); font-size: var(--tab-size); font-weight: 550; overflow: hidden; white-space: nowrap }
 .seg a:hover { background: var(--hover) }
 .seg a[aria-current=page] { background: var(--raised); color: var(--petal); font-weight: 650 }
-.seg .ct { flex: none; min-width: 16px; height: 16px; border-radius: 999px; background: var(--warning); color: var(--bg); font-size: var(--meta-size); font-weight: 700; display: grid; place-items: center; padding: 0 4px; line-height: 1 }
+.seg .ct { flex: none; white-space: nowrap; min-width: 16px; height: 16px; border-radius: 999px; background: var(--warning); color: var(--bg); font-size: var(--meta-size); font-weight: 700; display: grid; place-items: center; padding: 0 4px; line-height: 1 }
 /* The machine filter. */
 .flt { flex: none; display: flex; align-items: center; padding: 2px var(--inset) 0; overflow-x: auto; scrollbar-width: none }
 .flt::-webkit-scrollbar { display: none }

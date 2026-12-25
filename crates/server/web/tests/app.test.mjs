@@ -8850,6 +8850,15 @@ test('Command center: an open question shows what was said about it, only what c
   assert.doesNotMatch(textOf(c.panel()), /1 of 2/);
 });
 
+test('Command center: a question answered in its conversation shows every option, and one just asked waits for no time', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', here: false })])]);
+  c.details.a = { question: { id: 'q1', number: 1, of: 1, descriptions: { Guide: '5 pages', Website: '' } } };
+  await c.tap(c.queue()[0]);
+  await settled();
+  assert.deepEqual(byTag(classed(c.panel(), 'ask-options')[0], 'LI').map(textOf), ['Guide 5 pages', 'Website']);
+  assert.doesNotMatch(textOf(c.panel()), /waiting now/);
+});
+
 test('Command center: back from a session opened there leads there, with what was written', async (t) => {
   const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-back');
   sources[0].fire('machines', [boxed([doing('w', 'working')])]);
