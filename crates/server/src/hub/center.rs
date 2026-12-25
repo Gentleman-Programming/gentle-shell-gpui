@@ -257,6 +257,7 @@ pub fn arrange(machines: &mut [Value]) {
                 subagents: 0,
                 asked_at: asked,
                 since: asked,
+                about: Vec::new(),
             });
         }
         sites.push(site);
