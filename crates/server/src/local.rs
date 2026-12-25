@@ -415,6 +415,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Drop `listener` and wait for its lock to go. A process another test
+    /// starts at that moment holds a copy of the lock file until its `exec`.
+    fn release(listener: Listener, paths: &Paths) {
+        drop(listener);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while lock_held(paths) {
+            assert!(std::time::Instant::now() < until, "the lock outlived it");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn bind_refuses_to_replace_a_listener_that_has_not_started_accepting_yet() {
         let dir = std::env::temp_dir().join(format!("gss-lock-bind-{}", std::process::id()));
@@ -433,8 +444,7 @@ mod tests {
             "the first listener's endpoint must remain intact"
         );
 
-        drop(first);
-        assert!(!lock_held(&paths));
+        release(first, &paths);
         let second = Listener::bind(&paths).expect("bind succeeds after the first listener drops");
         drop(second);
         let _ = std::fs::remove_dir_all(&dir);
@@ -481,7 +491,7 @@ mod tests {
         for _ in 0..10 {
             let listener =
                 Listener::bind(&paths).expect("transient lock_held probes must not abort bind");
-            drop(listener);
+            release(listener, &paths);
         }
 
         stop.store(true, Ordering::Relaxed);

@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
+/// How long an answer that must come may take: the tests share a loaded CI
+/// runner, and some move tens of MiB.
+const DEADLINE: Duration = Duration::from_secs(30);
+
 /// A stand-in for `gentle-shell --mode rpc`: it answers every command with
 /// success, `get_messages` with one message ("hello", or `$GENTLE_UI_MODE`
 /// when set, with ` prompt=<file>` when started with
@@ -328,8 +332,8 @@ impl Drop for Scratch {
 /// The next message of `kind` (others skipped), within ten seconds.
 fn next(connection: &Connection, kind: &str) -> Value {
     loop {
-        let message = plain::first_message(connection, Duration::from_secs(10))
-            .unwrap_or_else(|| panic!("no {kind} came"));
+        let message =
+            plain::first_message(connection, DEADLINE).unwrap_or_else(|| panic!("no {kind} came"));
         if message["type"] == kind {
             return message;
         }
@@ -338,7 +342,7 @@ fn next(connection: &Connection, kind: &str) -> Value {
 
 fn bot_request(connection: &Connection, message: &Value) -> Value {
     connection.send(message).unwrap();
-    plain::first_message(connection, Duration::from_secs(10)).unwrap()
+    plain::first_message(connection, DEADLINE).unwrap()
 }
 
 fn bot_create(scratch: &Scratch, id: &str) -> Value {
@@ -553,7 +557,7 @@ fn private_bots_refuse_corrupt_state_and_do_not_acknowledge_failed_saves() {
     let answer = connection
         .send(&create)
         .ok()
-        .and_then(|()| plain::first_message(&connection, Duration::from_secs(10)));
+        .and_then(|()| plain::first_message(&connection, DEADLINE));
     std::fs::rename(&parked, state).unwrap();
     assert_eq!(
         answer,
@@ -636,7 +640,7 @@ fn bot_run(kind: &str, bot: &Value, assignment: &Value) -> Value {
 fn run_request(connection: &Connection, message: &Value) -> Value {
     connection.send(message).unwrap();
     loop {
-        let reply = plain::first_message(connection, Duration::from_secs(10)).unwrap();
+        let reply = plain::first_message(connection, DEADLINE).unwrap();
         if reply["id"] == message["id"] {
             return reply;
         }
@@ -944,7 +948,7 @@ fn bot_run_rejects_a_restart_launch_override_before_detaching() {
         ))
         .unwrap();
     loop {
-        let reply = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+        let reply = plain::first_message(&client, DEADLINE).unwrap();
         if reply["type"] != "sessions" {
             assert_eq!(
                 reply,
@@ -1972,7 +1976,7 @@ fn private_bot_assignments_refuse_inaccessible_or_invalid_history_without_replac
         let reply = client
             .send(&submit)
             .ok()
-            .and_then(|()| plain::first_message(&client, Duration::from_secs(10)));
+            .and_then(|()| plain::first_message(&client, DEADLINE));
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             reply,
@@ -2283,7 +2287,7 @@ fn private_bot_replies_keep_last_good_data_on_storage_failure() {
         let refused = client
             .send(&later)
             .ok()
-            .and_then(|()| plain::first_message(&client, Duration::from_secs(10)));
+            .and_then(|()| plain::first_message(&client, DEADLINE));
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             refused,
@@ -3448,7 +3452,7 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
     second.send(&relay::close(&session)).unwrap();
     let (mut detached, mut unlisted) = (false, false);
     while !(detached && unlisted) {
-        let message = plain::first_message(&second, Duration::from_secs(10))
+        let message = plain::first_message(&second, DEADLINE)
             .unwrap_or_else(|| panic!("closed, detached: {detached}, unlisted: {unlisted}"));
         match message["type"].as_str() {
             Some("detached") => {
@@ -4211,11 +4215,12 @@ fn execs_run_side_by_side_while_the_connection_keeps_answering() {
                 "-c",
                 "while [ ! -f go ]; do sleep 0.05; done; echo one",
             ],
-            json!({"timeoutMs": 15000}),
+            // Longer than the waits below, which would otherwise read its timeout.
+            json!({"timeoutMs": 120_000}),
         ))
         .unwrap();
     client.send(&json!({"type": "list"})).unwrap();
-    let first = plain::first_message(&client, Duration::from_secs(10)).expect("an answer");
+    let first = plain::first_message(&client, DEADLINE).expect("an answer");
     assert_eq!(first, json!({"type": "sessions", "sessions": []}));
     client
         .send(&exec(
@@ -6247,7 +6252,7 @@ fn a_stopped_agent_explains_its_exit_and_stderr_to_an_owner() {
     // lines; the reason text is unchanged.
     let (mut failed, mut detached) = (None, None);
     while failed.is_none() || detached.is_none() {
-        let message = plain::first_message(&client, Duration::from_secs(10))
+        let message = plain::first_message(&client, DEADLINE)
             .unwrap_or_else(|| panic!("crash not seen: {failed:?}, {detached:?}"));
         match message["type"].as_str() {
             Some("sessions") if message["sessions"][0]["state"] == "error" => {
@@ -6400,7 +6405,7 @@ fn a_session_closed_with_undo_runs_hidden_until_attached_again_or_its_time_ends(
     client.send(&relay::attach(&session)).unwrap();
     let (mut snapshot, mut listed) = (None, None);
     while snapshot.is_none() || listed.is_none() {
-        let message = plain::first_message(&client, Duration::from_secs(10))
+        let message = plain::first_message(&client, DEADLINE)
             .unwrap_or_else(|| panic!("attached: {snapshot:?}, listed: {listed:?}"));
         match message["type"].as_str() {
             Some("snapshot") => snapshot = Some(message),
@@ -6691,7 +6696,7 @@ fn an_agent_ui_outcome_reaches_only_the_client_whose_event_it_answers() {
         .send(&relay::request(&session, "p1", json!({"type": "ping"})))
         .unwrap();
     loop {
-        let message = plain::first_message(&other, Duration::from_secs(10)).expect("no answer");
+        let message = plain::first_message(&other, DEADLINE).expect("no answer");
         assert_ne!(message["type"], "event", "{message}");
         if message["type"] == "response" {
             break;
@@ -6900,7 +6905,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // Told the new device, and no longer asked about it, in either order.
     let (mut devices, mut answered) = (Vec::new(), false);
     while devices.is_empty() || !answered {
-        let message = plain::first_message(&client, Duration::from_secs(10)).expect("news");
+        let message = plain::first_message(&client, DEADLINE).expect("news");
         match message["type"].as_str() {
             Some("devices") => devices = relay::parse_devices(&message),
             Some("hosting") => answered = relay::parse_hosting(&message).unwrap().request.is_none(),
@@ -6965,7 +6970,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     phone.send(&relay::attach(&session)).unwrap();
     let (mut snapshot, mut shown) = (false, false);
     while !(snapshot && shown) {
-        let message = plain::first_message(&phone, Duration::from_secs(10))
+        let message = plain::first_message(&phone, DEADLINE)
             .unwrap_or_else(|| panic!("attached: {snapshot}, listed: {shown}"));
         match message["type"].as_str() {
             Some("snapshot") => snapshot = true,
@@ -11033,8 +11038,7 @@ fn sent(connection: &Connection, session: &str, id: &str, command: Value, state:
         .unwrap();
     let (mut answered, mut listed) = (false, false);
     while !(answered && listed) {
-        let message =
-            plain::first_message(connection, Duration::from_secs(10)).expect("no answer came");
+        let message = plain::first_message(connection, DEADLINE).expect("no answer came");
         match message["type"].as_str() {
             Some("response") if message["id"] == id => answered = true,
             Some("sessions") if message["sessions"][0]["state"] == state => listed = true,
@@ -11056,8 +11060,7 @@ fn quiet() {
 fn hibernated(connection: &Connection, session: &str) -> Value {
     connection.send(&relay::hibernate(session)).unwrap();
     loop {
-        let message =
-            plain::first_message(connection, Duration::from_secs(10)).expect("no answer came");
+        let message = plain::first_message(connection, DEADLINE).expect("no answer came");
         match message["type"].as_str() {
             Some("error") => panic!("hibernation was refused: {}", message["message"]),
             Some("sessions") if message["sessions"][0]["hibernated"] == true => {
@@ -11526,7 +11529,7 @@ fn idle_sweep_keeps_a_bot_assignment_after_its_ack_deadline() {
 fn assert_work_refuses_hibernation(client: &Connection, session: &str) {
     client.send(&relay::hibernate(session)).unwrap();
     loop {
-        let reply = plain::first_message(client, Duration::from_secs(10)).unwrap();
+        let reply = plain::first_message(client, DEADLINE).unwrap();
         if reply["type"] == "error" {
             assert_eq!(reply["message"], "that session is running a turn");
             assert_eq!(reply["session"], session);
@@ -12343,7 +12346,7 @@ fn a_hibernated_session_closed_with_undo_keeps_its_window() {
     client.send(&relay::attach(&session)).unwrap();
     let (mut snapshot, mut listed) = (None, None);
     while snapshot.is_none() || listed.is_none() {
-        let message = plain::first_message(&client, Duration::from_secs(10))
+        let message = plain::first_message(&client, DEADLINE)
             .unwrap_or_else(|| panic!("attached: {snapshot:?}, {listed:?}"));
         match message["type"].as_str() {
             Some("snapshot") => snapshot = Some(message),
@@ -12644,7 +12647,7 @@ fn a_desktop_request_wakes_a_hibernated_session() {
     // own, in either order.
     let (mut answered, mut widget) = (None, None);
     while answered.is_none() || widget.is_none() {
-        let message = plain::first_message(&client, Duration::from_secs(10))
+        let message = plain::first_message(&client, DEADLINE)
             .unwrap_or_else(|| panic!("answered: {answered:?}, widget: {widget:?}"));
         match message["type"].as_str() {
             Some("response") if message["id"] == "d1" => answered = Some(message),

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
+use super::arrived;
 use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
 
@@ -55,6 +56,8 @@ fn pair() -> (Connection, Connection) {
 /// What the tab sent on its session, in order.
 struct Played {
     session: Arc<RemoteSession>,
+    /// The tab's end of the connection.
+    app: Arc<Connection>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
     sent: Vec<Value>,
@@ -92,7 +95,8 @@ fn tab(
     });
     let (app_side, host_side) = pair();
     let (session, items) = RemoteSession::new(SESSION);
-    session.attach(Arc::new(app_side));
+    let app = Arc::new(app_side);
+    session.attach(app.clone());
     let (view, cx) = cx.add_window_view(|window, cx| {
         let at = remote::SessionRef {
             machine: KEY.into(),
@@ -107,6 +111,7 @@ fn tab(
     });
     let mut played = Played {
         session,
+        app,
         items,
         host: host_side.incoming(),
         sent: Vec::new(),
@@ -141,7 +146,7 @@ impl Played {
         loop {
             cx.run_until_parked();
             let mut moved = false;
-            while let Ok(message) = self.host.try_recv() {
+            for message in arrived(&self.app, &self.host, deadline) {
                 moved = true;
                 if answering {
                     for reply in desktop_answer(&message) {
@@ -155,25 +160,11 @@ impl Played {
                 moved = true;
                 view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
             }
-            if !moved && self.quiet(cx) {
+            if !moved {
                 return;
             }
             assert!(Instant::now() < deadline, "the played exchange never ended");
         }
-    }
-
-    /// Whether the connection is quiet for a moment: what the tab sends
-    /// leaves on a writer thread and crosses a loopback pair, so an empty
-    /// channel right now is not the end of what it sent.
-    fn quiet(&self, cx: &mut VisualTestContext) -> bool {
-        for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(5));
-            cx.run_until_parked();
-            if !self.host.is_empty() {
-                return false;
-            }
-        }
-        true
     }
 
     /// The requests the tab sent to wake its session.
