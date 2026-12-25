@@ -116,7 +116,7 @@ Everything the app stores lives under `dirs::data_dir()/gentle-shell-gpui/`, or 
 | `GENTLE_SHELL_GPUI_WAYLAND` | `platform/display.rs` (`gentle_core::display_server`) | Linux: any value but empty or `0` keeps the window on Wayland under a Wayland session instead of XWayland; the in-app browser then can't embed (see [Linux](#linux)). Under WSLg (`WSL_DISTRO_NAME` set) Wayland is the default, because WSLg frames every XWayland window with a title bar the app can't remove; `0` goes back to XWayland. |
 | `HOME` / `USERPROFILE` | `home.rs` (`home_dir`), `dirs` | Base of all homes and, on macOS/Linux, of the data dir. |
 
-The app always passes `GENTLE_SHELL_INTERACTIVE_HOST=1` and the combined `PATH` to the backend (`LaunchSpec.env`), `GENTLE_SHELL_GPUI_INSTANCE` to agents on this computer, plus, for gentle-ai's managed install, the environment its supervisor would set (`docs/integrations.md`). The rest of the environment (provider keys, `GENTLE_SHELL_NO_AUTO_SETUP`, …) is inherited.
+The app always passes `GENTLE_SHELL_INTERACTIVE_HOST=1` and the combined `PATH` to the backend (`LaunchSpec.env`), `GENTLE_AI_NO_SELF_UPDATE=1` unless you already set that variable yourself (#1407), `GENTLE_SHELL_GPUI_INSTANCE` to agents on this computer, plus, for gentle-ai's managed install, the environment its supervisor would set (`docs/integrations.md`). The rest of the environment (provider keys, `GENTLE_SHELL_NO_AUTO_SETUP`, …) is inherited.
 
 ### Child process PATH
 
