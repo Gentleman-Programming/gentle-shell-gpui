@@ -31,8 +31,10 @@ use super::machines::{machine, on_own_thread, reach, write_agents};
 /// commands there.
 const ANSWER_WAIT: Duration = Duration::from_secs(90);
 
-/// How long what is owed waits to be asked again when it couldn't be done.
+/// How long what is owed waits to be asked again when it couldn't be done. Of
+/// the other machine, twice as long each time, up to [`OWED_LONGEST`].
 const OWED_RETRY: Duration = Duration::from_secs(60);
+const OWED_LONGEST: Duration = Duration::from_secs(60 * 60);
 
 /// How long this computer may take to undo its side of a machine removed
 /// before the person is told it isn't done.
@@ -293,11 +295,12 @@ pub(super) fn attached(fingerprint: &str, hello: &Value, cx: &mut App) {
     }
     // This computer's server is the first any of it is asked of.
     let kept = &cx.global::<Remote>().machines.agents;
-    let owing: Vec<String> = (kept.iter())
-        .filter(|(_, kept)| !kept.owed.is_empty())
-        .filter(|(key, _)| fingerprint == THIS_MACHINE || *key == fingerprint)
-        .map(|(key, _)| key.clone())
-        .collect();
+    let owing = if fingerprint == THIS_MACHINE {
+        let kept = kept.iter().filter(|(_, kept)| !kept.owed.is_empty());
+        kept.map(|(key, _)| key.clone()).collect()
+    } else {
+        owing(fingerprint, cx)
+    };
     for key in owing {
         settle(&key, None, false, cx);
     }
@@ -305,6 +308,12 @@ pub(super) fn attached(fingerprint: &str, hello: &Value, cx: &mut App) {
     let fingerprint = fingerprint.to_string();
     cx.spawn(async move |cx| ask(&fingerprint, Ask::State, cx).await)
         .detach();
+}
+
+/// Whether an answer of this computer's server is awaited.
+#[cfg(test)]
+pub(super) fn awaits(cx: &App) -> bool {
+    found(THIS_MACHINE, cx).is_some_and(|machine| !machine.agents.waiting.is_empty())
 }
 
 /// The connection to it is gone, and the answers still awaited with it. What
@@ -341,9 +350,13 @@ pub(super) fn heard(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
             agents.trouble = None;
         }
         agents.state = Some(state);
-        if let Some(at) = at {
+        if let Some(at) = at.filter(|at| address(fingerprint, cx) != Some(*at)) {
             moved(fingerprint, at, cx);
             keep(fingerprint, |kept| kept.address = Some(at), cx);
+            // One that was in the list before is known by it.
+            for key in owing(fingerprint, cx) {
+                settle(&key, None, false, cx);
+            }
         }
         mend(cx);
         cx.refresh_windows();
@@ -435,7 +448,8 @@ fn owing(there: &str, cx: &App) -> Vec<String> {
 }
 
 /// Ask for what `there` owes until it is done, now or, when `later`, after a
-/// while. `last` is the connection a machine just removed had.
+/// while. `last` is the connection a machine just removed had. Each call
+/// starts the waits over.
 fn settle(there: &str, last: Option<Arc<Connection>>, later: bool, cx: &mut App) {
     let key = there.to_string();
     let task = cx.spawn(async move |cx| {
@@ -443,18 +457,34 @@ fn settle(there: &str, last: Option<Arc<Connection>>, later: bool, cx: &mut App)
         if later {
             cx.background_executor().timer(OWED_RETRY).await;
         }
-        while let Err((on, why)) = pay(&key, last.take(), cx).await {
-            cx.update(|cx| {
+        // Until the other machine is asked again, and how long after that.
+        let (mut left, mut wait) = (Duration::ZERO, OWED_RETRY);
+        loop {
+            let paid = pay(&key, last.take(), left.is_zero(), cx).await;
+            let here = cx.update(|cx| {
+                let kept = &cx.global::<Remote>().machines.agents;
+                let owed = &kept.get(&key).filter(|kept| !kept.owed.is_empty())?.owed;
+                let here = owed.iter().any(|owed| owed.here);
                 // One in reach that can't do it: the person may help.
-                if let (Why::Failed(_), Some(machine)) = (why, machine(&key, cx))
+                if let (Err((on, why @ Why::Failed(_))), Some(machine)) = (paid, machine(&key, cx))
                     && machine.agents.work.is_none()
                 {
                     let again = Again::TurnOff;
                     machine.agents.trouble = Some(Trouble { on, why, again });
                 }
                 cx.refresh_windows();
+                Some(here)
             });
-            cx.background_executor().timer(OWED_RETRY).await;
+            let Some(here) = here else {
+                break;
+            };
+            if left.is_zero() {
+                left = wait;
+                wait = (wait * 2).min(OWED_LONGEST);
+            }
+            let next = if here { OWED_RETRY.min(left) } else { left };
+            cx.background_executor().timer(next).await;
+            left -= next;
         }
         cx.update(|cx| {
             if let Some(machine) = machine(&key, cx)
@@ -470,11 +500,12 @@ fn settle(there: &str, last: Option<Arc<Connection>>, later: bool, cx: &mut App)
     settling.insert(there.to_string(), task);
 }
 
-/// Ask once for each thing `there` owes, this computer's side first; the
-/// first that wasn't done and why.
+/// Ask once for each thing `there` owes, this computer's side first and the
+/// other's only when `both`; the first that wasn't done and why.
 async fn pay(
     there: &str,
     mut last: Option<Arc<Connection>>,
+    both: bool,
     cx: &mut AsyncApp,
 ) -> Result<(), (Side, Why)> {
     let owed = cx.update(|cx| {
@@ -483,6 +514,14 @@ async fn pay(
     });
     let mut paid = Ok(());
     for stop in owed.unwrap_or_default() {
+        // It may have been confirmed to another meanwhile.
+        let still = cx.update(|cx| {
+            let kept = &cx.global::<Remote>().machines.agents;
+            (kept.get(there)).is_some_and(|kept| kept.owed.contains(&stop))
+        });
+        if !still || !(stop.here || both) {
+            continue;
+        }
         let address = stop.address;
         let listed = match stop.here {
             true => Some(THIS_MACHINE.to_string()),
@@ -655,7 +694,7 @@ async fn pay_first(there: &str, cx: &mut AsyncApp) -> Result<(), (Side, Why)> {
             let settling = &mut cx.global_mut::<Remote>().machines.settling;
             settling.remove(&key);
         });
-        pay(&key, None, cx).await?;
+        pay(&key, None, true, cx).await?;
     }
     Ok(())
 }

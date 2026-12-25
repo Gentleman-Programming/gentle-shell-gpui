@@ -13,6 +13,7 @@ use pi_rpc::remote::{Connection, Stream};
 use serde_json::{Value, json};
 
 use super::Scratch;
+use crate::features::remote::agents::awaits;
 use crate::features::remote::{
     Again, AgentsRow, Trouble, Why, Work, add_machine, agents_row, own_agents, reconnect,
     remove_machine, serve_machine, try_again, turn_agents_off, turn_agents_on,
@@ -28,6 +29,8 @@ struct Server {
     fails: Option<(&'static str, &'static str)>,
     /// The step it never answers.
     mute: Option<&'static str>,
+    /// The last one it didn't answer.
+    muted: Option<Value>,
 }
 
 const SECRET: &str = "gss_topsecret";
@@ -63,6 +66,7 @@ impl Server {
             asked: Vec::new(),
             fails: None,
             mute: None,
+            muted: None,
         };
         server.connect(&hello(), cx);
         server
@@ -95,6 +99,7 @@ impl Server {
             let step = message["do"].as_str().unwrap().to_string();
             self.asked.push(step.clone());
             if self.mute == Some(step.as_str()) {
+                self.muted = Some(message["id"].clone());
                 continue;
             }
             if let Some((_, code)) = self.fails.filter(|(fails, _)| *fails == step) {
@@ -127,6 +132,10 @@ impl Server {
         }
     }
 
+    fn stops(&self) -> usize {
+        self.asked.iter().filter(|step| *step == "stop").count()
+    }
+
     fn say(&self) {
         self.connection.send(&self.state.message()).unwrap();
     }
@@ -146,11 +155,15 @@ fn studio() -> Saved {
 
 impl Two {
     fn new(test: &str, cx: &mut TestAppContext) -> Self {
+        Self::with(test, studio(), cx)
+    }
+
+    fn with(test: &str, other: Saved, cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         let scratch = Scratch::new(&format!("agents-{test}"));
         scratch.start(cx);
         let here = Server::new(Saved::this_machine(), "100.64.0.1", cx);
-        let there = Server::new(studio(), "100.64.0.2", cx);
+        let there = Server::new(other, "100.64.0.2", cx);
         let key = there.key.clone();
         Self {
             scratch,
@@ -493,7 +506,10 @@ fn what_a_removed_machine_left_here_is_undone_after_a_restart(cx: &mut TestAppCo
     assert!(kept(&two.scratch).contains(&two.key));
     two.here.borrow_mut().fails = None;
     two.until("here", cx, |cx| {
-        cx.executor().advance_clock(Duration::from_secs(10));
+        // An answer on its way isn't given up by the clock.
+        if !cx.update(|cx| awaits(cx)) {
+            cx.executor().advance_clock(Duration::from_secs(10));
+        }
         two.here.borrow().state.links.is_empty()
     });
     two.until("forgotten", cx, |_| !kept(&two.scratch).contains(&two.key));
@@ -526,7 +542,6 @@ fn a_removed_machine_that_was_away_is_told_once_it_is_back(cx: &mut TestAppConte
     let mut wait = |what: &str, cx: &mut TestAppContext, done: &mut dyn FnMut() -> bool| {
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
-            cx.executor().advance_clock(Duration::from_secs(10));
             cx.run_until_parked();
             here.answer();
             std::thread::sleep(Duration::from_millis(5));
@@ -542,10 +557,8 @@ fn a_removed_machine_that_was_away_is_told_once_it_is_back(cx: &mut TestAppConte
     drop(connection);
     cx.update(|cx| remove_machine(&key, cx));
     assert!(kept(&scratch).contains(&key));
-    let mut left = 20;
     let links = wait("this side", cx, &mut || {
-        left -= 1;
-        left == 0
+        !kept(&scratch).contains("\"here\":true")
     });
     assert_eq!(links, 0, "this side goes first");
     assert!(kept(&scratch).contains(&key), "the other one is still owed");
@@ -563,6 +576,76 @@ fn a_removed_machine_that_was_away_is_told_once_it_is_back(cx: &mut TestAppConte
     answer["id"] = stop["id"].clone();
     connection.send(&answer).unwrap();
     wait("forgotten", cx, &mut || !kept(&scratch).contains(&key));
+}
+
+/// This computer's side is asked every minute; one that never comes back,
+/// less and less, up to once an hour, until one of the two connects.
+#[gpui::test]
+fn a_removed_machine_that_stays_away_is_tried_less_and_less(cx: &mut TestAppContext) {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let away = Saved {
+        name: "laptop".into(),
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        fingerprint: "ab".repeat(32),
+    };
+    let two = Two::with("stays-away", away, cx);
+    two.turn_on(cx);
+    two.settles(Link::On, cx);
+    two.there.borrow().leave(cx);
+    two.here.borrow_mut().fails = Some(("stop", "broken"));
+    cx.update(|cx| remove_machine(&two.key, cx));
+    // How often this computer was asked until the other was tried again.
+    let tried = |clock: bool, cx: &mut TestAppContext| {
+        two.here.borrow_mut().asked.clear();
+        two.until("tried", cx, |cx| {
+            // The connection is closed at once: it can't be reached.
+            let tried = listener.accept().is_ok();
+            if !tried && clock && !cx.update(|cx| awaits(cx)) {
+                cx.executor().advance_clock(Duration::from_secs(60));
+            }
+            tried
+        });
+        two.here.borrow().stops()
+    };
+    assert_eq!(tried(false, cx), 1);
+    let minutes: Vec<usize> = (0..8).map(|_| tried(true, cx)).collect();
+    assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60]);
+    two.here.borrow_mut().connect(&hello(), cx);
+    tried(false, cx);
+    assert_eq!([tried(true, cx), tried(true, cx)], [1, 2]);
+    // Back in the list by another way, it is known by its address.
+    let back = Server::new(studio(), "100.64.0.2", cx);
+    *two.there.borrow_mut() = back;
+    two.until("back", cx, |_| two.there.borrow().stops() == 1);
+}
+
+#[gpui::test]
+fn a_stop_already_confirmed_is_not_sent_again(cx: &mut TestAppContext) {
+    let two = Two::new("confirmed", cx);
+    two.turn_on(cx);
+    two.settles(Link::On, cx);
+    two.here.borrow_mut().mute = Some("stop");
+    two.there.borrow_mut().state.address = Some("100.64.0.9".parse().unwrap());
+    two.there.borrow().say();
+    two.until("owed", cx, |_| two.here.borrow().stops() == 1);
+    // Turning it on waits for this side, and meanwhile both confirm.
+    cx.update(|cx| turn_agents_on(&two.key, cx));
+    two.until("first", cx, |_| two.here.borrow().stops() == 2);
+    two.here.borrow_mut().mute = None;
+    two.there.borrow_mut().connect(&hello(), cx);
+    two.until("confirmed", cx, |_| !kept(&two.scratch).contains("owed"));
+    assert_eq!(two.there.borrow().stops(), 1);
+    // Its own answer comes late, and the new link is made.
+    {
+        let here = two.here.borrow();
+        let mut answer = here.state.message();
+        answer["id"] = here.muted.clone().unwrap();
+        here.connection.send(&answer).unwrap();
+    }
+    two.settles(Link::On, cx);
+    assert_eq!(two.there.borrow().stops(), 1);
 }
 
 #[gpui::test]
