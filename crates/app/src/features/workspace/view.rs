@@ -1754,6 +1754,7 @@ done
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    terminal_first: None,
                     kind: PaneKind::Agent,
                     cwd: dir.0.clone(),
                     path: None,
@@ -2800,6 +2801,7 @@ done"#;
                 ws.panes.insert(
                     id,
                     Pane {
+                        terminal_first: false,
                         item: PaneItem {
                             kind: PaneKind::Terminal,
                             view: cx.new(|_| Invisible).into(),
