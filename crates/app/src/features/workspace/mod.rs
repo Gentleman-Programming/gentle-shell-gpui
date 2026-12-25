@@ -28,7 +28,7 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
-use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView};
+use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
@@ -224,6 +224,13 @@ struct Pane {
     running: bool,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// The agent's last finished run is of the conversation shown and isn't
+    /// `seen_run` (issue #586), as of the last [`Pane::sync_mark`].
+    done_unseen: bool,
+    /// The last finished run (`SessionView::last_finished`) seen here: the
+    /// window stores it while drawing the pane, and a failure of the agent
+    /// counts as seeing it.
+    seen_run: u64,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
     _subscriptions: Vec<Subscription>,
@@ -274,6 +281,22 @@ impl Pane {
         self.needs_you = needs_you;
         self.todo = todo;
         changed
+    }
+
+    /// Work out `done_unseen` anew; whether it changed. An agent known to
+    /// have failed has no success to report, however its failure ends: only
+    /// a run it finishes later does.
+    fn sync_mark(&mut self, cx: &App) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let session = session.read(cx);
+        let (run, finished_in) = session.last_finished();
+        if session.own_agent_failed() || session.listed_failed(cx) {
+            self.seen_run = run;
+        }
+        let done_unseen = self.seen_run != run && finished_in == session.conversation();
+        std::mem::replace(&mut self.done_unseen, done_unseen) != done_unseen
     }
 }
 
@@ -673,9 +696,9 @@ pub struct Workspace {
     /// open opens a tab, one open only once.
     canvas_outside: gentle_core::web_browsers::OutsideCanvas,
     /// The docked browser column's divider is being dragged: where the
-    /// pointer went down (x), the column's width then, and the room it
-    /// shares with the conversation.
-    browser_dock_drag: Option<(f32, f32, f32)>,
+    /// pointer went down (x), the column's width then, the room it shares
+    /// with the conversation, and the saved width then.
+    browser_dock_drag: Option<(f32, f32, f32, f32)>,
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
     browser_dock_room: Rc<stages::BrowserDockRoom>,
@@ -829,8 +852,9 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
-            // A machine removed from the list takes its workspaces along.
-            Self::follow_machine_removals(cx),
+            // A machine removed from the list takes its workspaces along, and
+            // a listed failure clears the agent's "finished" mark.
+            Self::follow_machines(cx),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -870,7 +894,12 @@ impl Workspace {
                 },
             ),
             // Back from a terminal where Gentle Shell may have been updated.
-            cx.observe_window_activation(window, |this, window, cx| this.check_shell(window, cx)),
+            // Activation also changes which pane is seen: redraw so a run
+            // that ended while the window was away clears its "done" dot.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.check_shell(window, cx);
+                cx.notify();
+            }),
         ];
         lifecycle.push(
             cx.subscribe_in(&tab_search, window, |_, _, _: &InputEvent, _, cx| {
@@ -1081,7 +1110,15 @@ impl Workspace {
             from,
         } = request;
         if let Some(folder) = folder {
+            // Only a folder opens nothing to type in: `gsd` typed in the
+            // floating terminal leaves the keyboard there.
+            let typed_in = (prompt.is_none() && url.is_none() && device.is_none())
+                .then(|| self.focused_floating_terminal(window, cx))
+                .flatten();
             self.show_folder(folder, window, cx);
+            if let Some(terminal) = typed_in {
+                terminal.focus(window, cx);
+            }
         }
         if let Some(prompt) = prompt {
             let root = self.root();

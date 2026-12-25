@@ -24,7 +24,10 @@ impl Workspace {
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
+            // Its search did too, when the window is wide enough to draw it.
+            Overlay::Settings(view) if view.read(cx).search_focus(cx).is_focused(window) => {}
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
+            Overlay::Profiles(view) => view.read(cx).focus_handle().focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
             // root tracks while an overlay is shown.
@@ -98,6 +101,7 @@ impl Workspace {
             .into_iter()
             .map(|index| (index, &self.spaces[index]))
             .map(|(index, space)| WorkspaceRow {
+                id: space.id,
                 index,
                 name: space.name.clone(),
                 tabs: space.tabs.len(),
@@ -105,6 +109,23 @@ impl Workspace {
                 activity: self.space_activity(space),
             })
             .collect()
+    }
+
+    /// Bring every pane's "finished" mark up to date, and what an open
+    /// switcher counts with them.
+    pub(super) fn sync_marks(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for pane in self.panes.values_mut() {
+            changed |= pane.sync_mark(cx);
+        }
+        if !changed {
+            return;
+        }
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            let rows = self.workspace_rows();
+            view.update(cx, |view, cx| view.set_activity(rows, cx));
+        }
+        cx.notify();
     }
 
     /// Lists keymap file problems (one line each) among the notifications and
@@ -1121,22 +1142,39 @@ impl Workspace {
     }
 
     pub(super) fn open_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_profile(None, window, cx);
+    }
+
+    /// Open the profiles library, on `profile` when one is given.
+    pub(super) fn open_profile(
+        &mut self,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
         let models = self
             .active_session()
-            .map(|t| t.read(cx).model_choices())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(provider, id, name, reasoning)| ModelChoice {
-                provider,
-                id,
-                name,
-                reasoning,
-            })
-            .collect();
+            .map(|t| session_models(t.read(cx)))
+            .unwrap_or_default();
         let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
+        if let Some(profile) = profile {
+            view.update(cx, |view, cx| view.show_profile(profile, cx));
+        }
+        self.show_profiles(view, window, cx);
+    }
+
+    /// Show the profiles library `view`, which reads and edits the active
+    /// agent's.
+    pub(super) fn show_profiles(
+        &mut self,
+        view: Entity<ProfilesView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |view, cx| view.keep_keyboard(window, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
             let tab = this.active_session();
             match event {
@@ -1166,21 +1204,7 @@ impl Workspace {
                 ProfilesEvent::UseInSession { profile, model, thinking } => {
                     if let Some(tab) = tab {
                         let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        let note = format!(
-                            "{} \u{201c}{profile}\u{201d} {}",
-                            language::text(cx, "workspace.overlay.profile_applied.prefix"),
-                            language::text(cx, "workspace.overlay.profile_applied.suffix")
-                        );
-                        tab.update(cx, |s, cx| {
-                            s.note(note, cx);
-                            s.set_session_profile(Some(profile), cx);
-                            if let Some((provider, id)) = model {
-                                s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            }
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
+                        tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
                     }
                 }
             }
@@ -1411,26 +1435,31 @@ impl Workspace {
         self.show_overlay(Overlay::Usage(view), subscription, window, cx);
     }
 
-    /// The Sign in screen for the active agent: another machine's, when it
-    /// follows one of its sessions, else this computer's.
+    /// The Sign in screen for the active agent, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_providers_on(self.active_machine(cx), window, cx);
+        match self.active_session() {
+            Some(session) => self.open_providers_for(&session, window, cx),
+            None => self.open_providers_here(window, cx),
+        }
     }
 
-    /// The Sign in screen of `machine`, else this computer's.
-    pub(super) fn open_providers_on(
+    /// The Sign in screen where `session`'s agent runs: another machine,
+    /// when it follows one of its sessions, else its own backend.
+    pub(super) fn open_providers_for(
         &mut self,
-        machine: Option<crate::features::providers::OnMachine>,
+        session: &Entity<SessionView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match machine {
-            Some(machine) => {
-                let view = cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx));
-                self.attach_providers(view, window, cx);
+        let view = match Self::machine_of(session, cx) {
+            Some(machine) => cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx)),
+            None => {
+                let agent = session.read(cx);
+                let (cwd, backend) = (agent.cwd().clone(), agent.credential_backend());
+                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx))
             }
-            None => self.open_providers_here(window, cx),
-        }
+        };
+        self.attach_providers(view, window, cx);
     }
 
     /// This computer's Sign in screen.
@@ -1448,7 +1477,7 @@ impl Workspace {
     /// The other machine `session`'s agent runs on, when it follows one of
     /// its sessions: its credentials are that machine's. This machine's own
     /// server's sessions use this computer's.
-    pub(super) fn machine_of(
+    fn machine_of(
         session: &Entity<SessionView>,
         cx: &App,
     ) -> Option<crate::features::providers::OnMachine> {
@@ -1657,7 +1686,7 @@ mod tests {
     use gpui_kit::{
         AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
         KeyBinding, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
-        Window, WindowOptions, div, px,
+        Window, WindowOptions, div, px, size,
     };
 
     use gentle_core::commands::Screen;
@@ -1788,7 +1817,14 @@ mod tests {
             ws.close_overlay(window, cx);
 
             ws.open_profiles(window, cx);
-            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+            let Some((Overlay::Profiles(profiles), _)) = &ws.overlay else {
+                panic!("Profiles is open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
+            assert!(
+                profiles.contains_focused(window, cx),
+                "Profiles took the keyboard"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1886,7 +1922,14 @@ mod tests {
         cx.update(|window, cx| {
             let ws = workspace.read(cx);
             assert!(ws.overlay.is_some(), "Profiles is open");
-            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+            let Some((Overlay::Profiles(profiles), _)) = &ws.overlay else {
+                panic!("Profiles is open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
+            assert!(
+                profiles.contains_focused(window, cx),
+                "Profiles took the keyboard"
+            );
         });
 
         // Its field takes the keyboard, then the field closes: nothing
@@ -1900,8 +1943,12 @@ mod tests {
         draw(&mut cx);
         draw(&mut cx);
         cx.update(|window, cx| {
+            let Some((Overlay::Profiles(profiles), _)) = &workspace.read(cx).overlay else {
+                panic!("Profiles is still open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
             assert!(
-                workspace.read(cx).focus.is_focused(window),
+                profiles.contains_focused(window, cx),
                 "the screen took the keyboard back"
             );
         });
@@ -1914,6 +1961,193 @@ mod tests {
                 "Esc closed the screen"
             );
         });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Configuration takes the keyboard as it opens: its search field holds
+    /// it (not the workspace behind the screen), so typing searches, Tab
+    /// stays in the field instead of walking the tree behind the modal, Esc
+    /// still closes the screen and closing gives the keyboard back to the
+    /// pane.
+    #[gpui::test]
+    fn configuration_search_takes_the_keyboard(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-settings-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        let search = cx.update(|_, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            view.read(cx).search_focus(cx)
+        });
+        cx.update(|window, cx| {
+            assert!(search.is_focused(window), "the search took the keyboard");
+            assert!(
+                !workspace.read(cx).focus.is_focused(window) && !pane.is_focused(window),
+                "nothing behind the screen holds the keyboard"
+            );
+        });
+
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        cx.update(|window, _| {
+            assert!(search.is_focused(window), "Tab stayed in the screen");
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A workspace drawn in a window `width` wide, with a terminal pane that
+    /// holds the keyboard, Esc bound to CloseOverlay and the workspace's own
+    /// lost-focus listener, as the app registers it in `Workspace::new`.
+    fn configuration_window(
+        cx: &mut TestAppContext,
+        name: &str,
+        width: f32,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        FocusHandle,
+        std::path::PathBuf,
+    ) {
+        let root = std::env::temp_dir().join(format!("gs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let watching = Workspace::watch_lost_focus(window, cx);
+                ws._lifecycle.push(watching);
+            })
+        });
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        cx.simulate_resize(size(px(width), px(900.)));
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+        (workspace, cx, pane, root)
+    }
+
+    /// Esc closes Configuration and hands the keyboard back to the pane.
+    fn esc_closes_configuration(
+        workspace: &Entity<Workspace>,
+        pane: &FocusHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
+        });
+    }
+
+    /// In a window too narrow for the category rail the search isn't drawn
+    /// until the category picker opens; the keyboard stays where Esc reaches
+    /// CloseOverlay, so the screen still closes with it.
+    #[gpui::test]
+    fn configuration_closes_with_esc_in_a_narrow_window(cx: &mut TestAppContext) {
+        let (workspace, mut cx, pane, root) = configuration_window(cx, "settings-narrow", 600.);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        draw(&mut cx);
+        esc_closes_configuration(&workspace, &pane, &mut cx);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The window shrinks under Configuration and its search, which held the
+    /// keyboard, is no longer drawn: Esc still closes the screen.
+    #[gpui::test]
+    fn configuration_closes_with_esc_after_the_window_shrinks(cx: &mut TestAppContext) {
+        let (workspace, mut cx, pane, root) = configuration_window(cx, "settings-shrinks", 1280.);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            assert!(view.read(cx).search_focus(cx).is_focused(window));
+        });
+        cx.simulate_resize(size(px(600.), px(900.)));
+        draw(&mut cx);
+        draw(&mut cx);
+        esc_closes_configuration(&workspace, &pane, &mut cx);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2186,6 +2420,46 @@ mod tests {
             })
         }
 
+        /// A canvas pane follows its floating agent to another conversation:
+        /// a notice of the new one opens it and is read with it, and one of
+        /// the last conversation no longer opens (review on issue #586).
+        #[gpui_kit::test]
+        fn a_canvas_agents_notices_follow_its_conversation(cx: &mut TestAppContext) {
+            use crate::features::notices::Reach;
+            use pi_rpc::Incoming;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "canvas-notices", hello);
+            let agent = canvas_agent(&workspace, &dir, Default::default(), &mut cx);
+            for session in ["a", "b"] {
+                let shown = json!({"type": pi_rpc::remote::SNAPSHOT,
+                    "messages": [], "state": {"sessionId": session}});
+                let error = json!({"id": session, "method": "notify",
+                    "message": format!("from {session}"), "notifyType": "error"});
+                let batch = [
+                    Incoming::Event(shown),
+                    Incoming::Ui(serde_json::from_value(error).unwrap()),
+                ];
+                cx.update(|window, cx| {
+                    agent.update(cx, |agent, cx| agent.handle_batch(batch, window, cx))
+                });
+                cx.run_until_parked();
+            }
+            let notices = workspace.update(&mut cx, |ws, cx| {
+                ws.read_notices_of(ws.focused_pane().unwrap(), cx);
+                let store = ws.notices.read(cx);
+                store
+                    .iter()
+                    .filter(|notice| notice.message.starts_with("from "))
+                    .map(|notice| {
+                        let reach = ws.notice_reach(&notice.origin.unwrap());
+                        (notice.message.clone(), reach, notice.read)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(notices[0], ("from b".into(), Reach::Open, true));
+            assert_eq!(notices[1].1, Reach::SessionGone);
+        }
+
         /// A Sign in button in a canvas' floating agent signs in where that
         /// agent runs, this computer, while the workspace's active agent
         /// follows another machine; a button in that tab still goes there.
@@ -2229,6 +2503,85 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(starts.get(), before + 1, "the canvas' agent restarted");
             drop(agent);
+        }
+
+        /// Changing the saved backend leaves a running agent where it is:
+        /// its Sign in, from its button or the workspace, is that backend's.
+        /// The terminal button would open the saved one, so it isn't offered.
+        #[gpui_kit::test]
+        fn a_sign_in_uses_the_backend_its_agent_runs_on(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use gentle_core::backend::Backend;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "backend", hello);
+            let backend = Backend::Command {
+                prefix: vec!["orb".into(), "-m".into(), "dev".into(), "--".into()],
+            };
+            let agent = cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    let saved = super::super::SavedPane {
+                        kind: super::super::PaneKind::Agent,
+                        cwd: dir.0.join("gone"),
+                        path: None,
+                        session: None,
+                        title: None,
+                        served: None,
+                    };
+                    let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+                    // Set as its start would, before showing it starts it.
+                    let agent = ws.panes[&pane].session.clone().unwrap();
+                    agent.update(cx, |agent, _| agent.set_fork_backend(backend.clone()));
+                    ws.push_pane_tab(pane, window, cx);
+                    assert_eq!(agent.read(cx).credential_backend(), backend);
+                    assert_ne!(
+                        crate::features::backend::for_tab(&saved.cwd),
+                        backend,
+                        "another one is saved"
+                    );
+                    agent
+                })
+            });
+            for from_button in [true, false] {
+                if from_button {
+                    agent.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
+                } else {
+                    cx.update(|window, cx| {
+                        workspace.update(cx, |ws, cx| ws.open_providers(window, cx))
+                    });
+                }
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                    assert_eq!(view.remote_backend(), Some(&backend));
+                    assert!(!view.offers_terminal());
+                });
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// An agent on the backend its folder still opens keeps the terminal
+        /// button; `/login` never had it.
+        #[gpui_kit::test]
+        fn a_sign_in_offers_a_terminal_on_the_backend_it_opens(cx: &mut TestAppContext) {
+            use gentle_core::backend::Backend;
+            use gpui_kit::AppContext as _;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (_workspace, mut cx, _dir, _) = studio(cx, "terminal", hello);
+            let cwd = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app");
+            let backend = Backend::Wsl {
+                distro: "Ubuntu".into(),
+            };
+            assert_eq!(crate::features::backend::for_tab(&cwd), backend);
+            cx.update(|window, cx| {
+                let agent =
+                    cx.new(|cx| ProvidersView::for_agent(cwd.clone(), backend.clone(), window, cx));
+                assert!(agent.read(cx).offers_terminal());
+                let command =
+                    cx.new(|cx| ProvidersView::for_command(cwd, backend, false, window, cx));
+                assert!(!command.read(cx).offers_terminal());
+            });
         }
 
         /// A local tab's Sign in stays this computer's.
