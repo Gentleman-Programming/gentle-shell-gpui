@@ -1051,7 +1051,7 @@ impl Workspace {
     /// that has it shows, also when it spells the file differently. Else the
     /// agent in that folder switches to it; with none there (another
     /// project's, or the only agent was closed) it opens in a new agent tab.
-    fn open_conversation(
+    pub(super) fn open_conversation(
         &mut self,
         path: PathBuf,
         cwd: PathBuf,
@@ -1062,6 +1062,10 @@ impl Workspace {
         let mut files: Vec<PathBuf> = open.map(|tab| tab.file).collect();
         files.push(path.clone());
         let folder = cwd.clone();
+        // Chosen now: the user may show another tab meanwhile.
+        let agent = self
+            .active_session()
+            .filter(|tab| *tab.read(cx).cwd() == cwd);
         cx.spawn_in(window, async move |this, cx| {
             let resolved = cx
                 .background_executor()
@@ -1079,10 +1083,11 @@ impl Workspace {
                     this.open_by_key(&key, window, cx);
                     return;
                 }
-                match this
-                    .active_session()
-                    .filter(|tab| *tab.read(cx).cwd() == cwd)
-                {
+                // Closed meanwhile, it has no tab to show it in.
+                let mut panes = this.panes.values();
+                let agent =
+                    agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                match agent {
                     Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
                     None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
                 }

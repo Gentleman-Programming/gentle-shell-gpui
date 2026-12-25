@@ -1113,6 +1113,35 @@ pub(super) mod tests {
         }
     }
 
+    /// The conversation chosen in Sessions goes where it was chosen: the
+    /// agent in front then, or a new tab when there was none, whatever the
+    /// user shows while the files are compared.
+    #[gpui::test]
+    fn a_chosen_conversation_opens_where_it_was_chosen(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let file = dir.0.join("free.jsonl");
+        std::fs::write(&file, "").unwrap();
+        for (at_home, tabs) in [(false, 2), (true, 3)] {
+            let (workspace, mut cx, _) = restored(cx);
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.activate(0, window, cx);
+                if at_home {
+                    ws.show_command_center(window, cx);
+                }
+            });
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.open_conversation(file.clone(), std::env::temp_dir(), window, cx);
+                if at_home {
+                    ws.activate(0, window, cx);
+                } else {
+                    ws.show_command_center(window, cx);
+                }
+            });
+            let open = workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs.len());
+            assert_eq!(open, tabs, "chosen at the Command center: {at_home}");
+        }
+    }
+
     /// Naming the tab behind it, from its menu, gives the keyboard back to
     /// the Command center, not to the hidden pane.
     #[gpui::test]
