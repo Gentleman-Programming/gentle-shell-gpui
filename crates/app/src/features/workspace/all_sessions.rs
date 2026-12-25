@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use gentle_core::command_center::{SessionEntry, SessionState, session_state};
+use gentle_core::command_center::{SessionEntry, SessionState, Site, session_state, tell_apart};
 use gentle_core::remote_machines::{THIS_MACHINE, Tone};
 use pi_rpc::remote::relay::SessionInfo;
 
@@ -47,12 +47,17 @@ impl Workspace {
     /// built or not, in every workspace, then those the servers of this
     /// computer and of the connected machines list and no tab has. A built
     /// one's state is its session's, and any other's what its server listed.
+    /// With them, the open workspaces in their order. Machines and workspaces
+    /// called the same say what tells them apart.
     /// Reading them starts, wakes and asks nothing.
-    pub(super) fn all_sessions(&self, cx: &App) -> Vec<SessionEntry<SessionKey>> {
+    pub(super) fn all_sessions(&self, cx: &App) -> (Vec<SessionEntry<SessionKey>>, Vec<Site>) {
         let found = self.find_sessions(cx).into_iter();
-        found
+        let mut sessions: Vec<_> = found
             .filter_map(|session| self.session_entry(session, cx))
-            .collect()
+            .collect();
+        let mut spaces: Vec<_> = self.spaces.iter().map(space_site).collect();
+        tell_apart(&mut sessions, &mut spaces);
+        (sessions, spaces)
     }
 
     /// How many sessions wait for the user, wherever they run. Every redraw
@@ -142,7 +147,7 @@ impl Workspace {
                     key: SessionKey::Saved { tab, leaf },
                     title: sidebars::saved_title(&pane, cx).to_string(),
                     machine: None,
-                    workspace: space.name.clone(),
+                    workspace: space_site(space),
                     state,
                     running_subagents: 0,
                     subagents: 0,
@@ -153,7 +158,7 @@ impl Workspace {
                 let here = machine.saved.is_this_machine();
                 let workspace = if here {
                     self.workspace_holding(info.cwd.as_deref())
-                        .map(|index| self.spaces[index].name.clone())
+                        .map(|index| space_site(&self.spaces[index]))
                 } else {
                     self.machine_session_place(machine, info, cx)
                 };
@@ -164,7 +169,7 @@ impl Workspace {
                         session: info.id.clone(),
                     },
                     title: info.title.clone(),
-                    machine: (!here).then(|| machine.saved.name.clone()),
+                    machine: (!here).then(|| machine_site(machine)),
                     workspace: workspace.unwrap_or_else(|| other_folders(cx)),
                     state,
                     running_subagents: 0,
@@ -190,6 +195,10 @@ impl Workspace {
         let away = session
             .remote_session()
             .filter(|at| at.machine != THIS_MACHINE);
+        let machine = away.and_then(|at| {
+            let mut machines = remote::get(cx)?.machines().iter();
+            machines.find(|m| m.saved.fingerprint == at.machine)
+        });
         let question = session.question();
         let subagents = session.subagents();
         let running = subagents
@@ -199,17 +208,25 @@ impl Workspace {
         Some(SessionEntry {
             key: SessionKey::Pane(id),
             title: away.map_or_else(|| pane.title.to_string(), |at| at.title.clone()),
-            machine: away.map(|at| at.machine_name.clone()),
+            machine: away.map(|at| {
+                machine.map_or_else(
+                    // Not in the list any more: as it was called.
+                    || Site {
+                        id: at.machine.clone(),
+                        name: at.machine_name.clone(),
+                        at: String::new(),
+                    },
+                    machine_site,
+                )
+            }),
             workspace: match away {
-                Some(at) => remote::get(cx)
-                    .and_then(|state| {
-                        let mut machines = state.machines().iter();
-                        let machine = machines.find(|m| m.saved.fingerprint == at.machine)?;
+                Some(at) => machine
+                    .and_then(|machine| {
                         let info = machine.sessions.iter().find(|s| s.id == at.session)?;
                         self.machine_session_place(machine, info, cx)
                     })
                     .unwrap_or_else(|| other_folders(cx)),
-                None => space.name.clone(),
+                None => space_site(space),
             },
             state: session_state(
                 question.is_some(),
@@ -217,6 +234,7 @@ impl Workspace {
                 session.own_agent_failed() || session.listed_failed(cx),
                 pane.done_unseen,
                 session.listed_asleep(cx),
+                running,
             ),
             running_subagents: running,
             subagents: subagents.len(),
@@ -264,10 +282,28 @@ impl Workspace {
     }
 }
 
+/// A workspace of this computer.
+fn space_site(space: &Space) -> Site {
+    let root = space.root.to_string_lossy();
+    Site::folder(format!("space:{}", space.id), space.name.clone(), &root)
+}
+
+fn machine_site(machine: &remote::Machine) -> Site {
+    Site {
+        id: machine.saved.fingerprint.clone(),
+        name: machine.saved.name.clone(),
+        at: machine.saved.address(),
+    }
+}
+
 /// Where a session runs when no workspace holds its folder, as the sidebar
 /// says it.
-fn other_folders(cx: &App) -> String {
-    language::text(cx, "workspace.sidebar.other_folders")
+fn other_folders(cx: &App) -> Site {
+    Site {
+        id: "other".into(),
+        name: language::text(cx, "workspace.sidebar.other_folders"),
+        at: String::new(),
+    }
 }
 
 /// What the session of `pane`, saved in a tab not built yet, does and since
@@ -342,13 +378,16 @@ mod tests {
         }
     }
 
+    /// Where the settings are, the other machine, and the servers' ends.
+    type Served = (crate::TestDir, SavedMachine, [Connection; 2]);
+
     /// This computer's server lists `here` and the machine `box`'s lists
     /// `there`. The connections are the servers' ends.
     fn serve(
         here: Vec<SessionInfo>,
         there: Vec<SessionInfo>,
         cx: &mut VisualTestContext,
-    ) -> (crate::TestDir, SavedMachine, [Connection; 2]) {
+    ) -> Served {
         // The connections read on their own threads.
         cx.executor().allow_parking();
         let dir = crate::TestDir::new();
@@ -406,8 +445,12 @@ mod tests {
             let on_box = Some(other_machine.name.clone());
             let found: Vec<_> = ws
                 .all_sessions(cx)
+                .0
                 .into_iter()
-                .map(|e| (e.key, e.machine, e.workspace, e.state, e.asked_at))
+                .map(|e| {
+                    let machine = e.machine.map(|machine| machine.name);
+                    (e.key, machine, e.workspace.name, e.state, e.asked_at)
+                })
                 .collect();
             let (a, b): (String, String) = ("A".into(), "B".into());
             assert_eq!(
@@ -455,7 +498,7 @@ mod tests {
             ws.ensure_tab_built(0, 0, window, cx)
         });
         workspace.read_with(&cx, |ws, cx| {
-            let found = ws.all_sessions(cx);
+            let (found, _) = ws.all_sessions(cx);
             assert_eq!(found.len(), 7, "still once");
             assert!(matches!(found[0].key, SessionKey::Pane(_)));
             assert_eq!(ws.sessions_needing_you(cx), 2);
@@ -524,7 +567,7 @@ mod tests {
         there: bool,
         workspace: &Entity<Workspace>,
         cx: &mut VisualTestContext,
-    ) -> (impl Sized + use<>, [SessionKey; 2], fn(&str) -> bool) {
+    ) -> (Served, [SessionKey; 2], fn(&str) -> bool) {
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1000.)));
         let inside = temp();
         let older = listed("older", Activity::Waiting, Some(&inside));
@@ -553,7 +596,8 @@ mod tests {
         };
         // The older one's tab is in A, the newer one's in B.
         let older: fn(&str) -> bool = if there {
-            |row| row.contains("older")
+            // Not the "Other folders" both are in.
+            |row| row.contains(" older")
         } else {
             |row| row.ends_with('A')
         };
@@ -629,6 +673,226 @@ mod tests {
         }
     }
 
+    /// S3, S8: the map shows the sessions with no tab as their servers list
+    /// them, by machine and folder. Finding, unfolding and choosing them asks
+    /// no server and starts no agent.
+    #[gpui_kit::test]
+    fn the_map_only_reads_what_servers_list(cx: &mut TestAppContext) {
+        let (workspace, mut cx, started) = launched(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1000.)));
+        let asleep = SessionInfo {
+            hibernated: true,
+            ..listed("off", Activity::Idle, None)
+        };
+        let quiet = ["first", "second", "third"].map(|id| listed(id, Activity::Idle, None));
+        let mut there = vec![listed("far", Activity::Waiting, None), asleep];
+        there.extend(quiet);
+        let here = vec![listed("loose", Activity::Working, Some(&temp()))];
+        let (_dir, _machine, servers) = serve(here, there, &mut cx);
+        let heard_of = |kind: &str, cx: &mut VisualTestContext| {
+            act(&workspace, cx, |_, _, cx| cx.notify());
+            let label = |row: &Value| row["aria"]["label"].as_str().unwrap().to_owned();
+            let mut heard: Vec<_> = nodes(kind, cx).iter().map(label).collect();
+            heard.sort();
+            heard
+        };
+        let click = |part: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(part).expect(part).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            act(&workspace, cx, |_, _, cx| cx.notify());
+        };
+        let parents = heard_of("command-center-map-parent", &mut cx);
+        assert_eq!(
+            parents,
+            [
+                "A, 3 sessions",
+                "B, 1 session",
+                "Other folders, 5 sessions",
+                "This computer, 4 sessions",
+                "box, 5 sessions",
+            ]
+        );
+        let cards = heard_of("command-center-card", &mut cx);
+        assert!(cards.contains(&"1. far, needs you".into()), "{cards:?}");
+        assert!(cards.contains(&"loose, working".into()), "{cards:?}");
+        assert!(!cards.iter().any(|card| card.contains("off")), "{cards:?}");
+        assert_eq!(
+            heard_of("command-center-fold", &mut cx),
+            ["Show 3 idle · 1 asleep"]
+        );
+        click("command-center-fold-box-Other folders", &mut cx);
+        let cards = heard_of("command-center-card", &mut cx);
+        assert!(cards.contains(&"off, asleep".into()), "{cards:?}");
+        click("command-center-find", &mut cx);
+        cx.simulate_input("off");
+        assert_eq!(heard_of("command-center-card", &mut cx), ["off, asleep"]);
+        click("command-center-card-5", &mut cx);
+        assert!(heard(&mut cx).contains("Its tab isn't open yet"));
+        assert!(at_home(&workspace, &mut cx));
+        assert_eq!(started.get(), 0);
+        for server in &servers {
+            assert!(server.incoming().try_recv().is_err(), "asked a server");
+        }
+    }
+
+    /// The map's machines and workspaces, as a screen reader hears them.
+    fn parents(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        act(workspace, cx, |_, _, cx| cx.notify());
+        let label = |row: &Value| row["aria"]["label"].as_str().unwrap().to_owned();
+        let mut heard: Vec<_> = nodes("command-center-map-parent", cx)
+            .iter()
+            .map(label)
+            .collect();
+        heard.sort();
+        heard
+    }
+
+    /// S3, L34: two machines with one name are two machines, and every place
+    /// that names one says which.
+    #[gpui_kit::test]
+    fn two_machines_with_one_name_are_told_apart(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1000.)));
+        let there = vec![listed("first", Activity::Waiting, Some("/srv/app"))];
+        let (_dir, first, _servers) = serve(Vec::new(), there, &mut cx);
+        let address = SshAddress::parse("ssh://me@elsewhere").unwrap();
+        let mut second = SavedMachine::over_ssh(&address);
+        second.name = first.name.clone();
+        let (ours, _theirs) = pair();
+        cx.update(|_, cx| {
+            let there = vec![listed("second", Activity::Idle, Some("/srv/app"))];
+            remote::serve_machine(second, ours, &plain::hello(), there, cx)
+        });
+        let heard = parents(&workspace, &mut cx);
+        for machine in [
+            "box (me@box), 1 session",
+            "box (me@elsewhere), 1 session",
+            "app, 1 session",
+        ] {
+            assert!(heard.contains(&machine.to_string()), "{heard:?}");
+        }
+        assert_eq!(
+            rows(&workspace, &mut cx),
+            ["1. first, box (me@box) · app"],
+            "in the list"
+        );
+        let click = |cx: &mut VisualTestContext, part: &'static str| {
+            let at = cx.debug_bounds(part).expect(part).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            act(&workspace, cx, |_, _, cx| cx.notify());
+        };
+        click(&mut cx, "command-center-target");
+        assert!(heard_in(&mut cx, "second · box (me@elsewhere) · app"));
+        click(&mut cx, "command-center-target-4");
+        assert!(heard_in(&mut cx, "\"box (me@elsewhere) · app\""), "context");
+    }
+
+    fn heard_in(cx: &mut VisualTestContext, words: &str) -> bool {
+        heard(cx).contains(words)
+    }
+
+    /// S3, L34: two folders with one name on a machine are two workspaces,
+    /// and each folds on its own.
+    #[gpui_kit::test]
+    fn two_folders_with_one_name_are_told_apart(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1400.)));
+        let sessions = ["a", "b"].into_iter().flat_map(|client| {
+            (0..4).map(move |n| {
+                let folder = format!("/srv/client-{client}/api");
+                listed(&format!("{client}{n}"), Activity::Idle, Some(&folder))
+            })
+        });
+        let (_dir, _machine, _servers) = serve(Vec::new(), sessions.collect(), &mut cx);
+        let heard = parents(&workspace, &mut cx);
+        for folder in ["api (client-a), 4 sessions", "api (client-b), 4 sessions"] {
+            assert!(heard.contains(&folder.to_string()), "{heard:?}");
+        }
+        let fold = cx.debug_bounds("command-center-fold-box-api (client-a)");
+        cx.simulate_click(fold.unwrap().center(), gpui_kit::Modifiers::none());
+        act(&workspace, &mut cx, |_, _, cx| cx.notify());
+        let cards = nodes("command-center-card", &mut cx);
+        let of = |client: &str| {
+            let label = |card: &&Value| card["aria"]["label"].as_str().unwrap().starts_with(client);
+            cards.iter().filter(label).count()
+        };
+        assert_eq!((of("a"), of("b")), (4, 0), "only the one unfolded");
+    }
+
+    /// L34: two workspaces of this computer with one name are two too, also
+    /// as the one a new session opens in.
+    #[gpui_kit::test]
+    fn two_workspaces_with_one_name_are_told_apart(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1000.)));
+        act(&workspace, &mut cx, |ws, _, _| {
+            for (space, folder) in ws.spaces.iter_mut().zip(["/work/one/api", "/work/two/api"]) {
+                space.name = "api".into();
+                space.root = folder.into();
+            }
+        });
+        let heard = parents(&workspace, &mut cx);
+        for space in ["api (one), 2 sessions", "api (two), 1 session"] {
+            assert!(heard.contains(&space.to_string()), "{heard:?}");
+        }
+        assert!(heard_in(&mut cx, "New session in api (one)"));
+
+        // Also while it has no session, as the map says the other one.
+        act(&workspace, &mut cx, |ws, _, cx| {
+            ws.spaces[1].tabs.clear();
+            ws.current = 1;
+            cx.notify();
+        });
+        let heard = parents(&workspace, &mut cx);
+        assert!(heard.contains(&"api (one), 2 sessions".into()), "{heard:?}");
+        assert!(heard_in(&mut cx, "New session in api (two)"));
+    }
+
+    /// "Later" outlives a machine out of reach, and ends with the session it
+    /// was said of.
+    #[gpui_kit::test]
+    fn later_ends_with_its_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let ((_dir, other_machine, _servers), _, older) = two_waiting(true, &workspace, &mut cx);
+        rows(&workspace, &mut cx);
+        let first = cx.debug_bounds("command-center-row-1").unwrap().center();
+        cx.simulate_click(first, gpui_kit::Modifiers::none());
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let (view, _) = ws.command_center.as_ref().unwrap();
+            view.update(cx, |view, cx| view.later(window, cx));
+        });
+        let waiting = |session: &str, since: u64| SessionInfo {
+            since: Some(since),
+            ..listed(session, Activity::Waiting, None)
+        };
+        let machine = other_machine.fingerprint.as_str();
+        let mut kept = Vec::new();
+        for (closed, last) in [(false, true), (true, false)] {
+            cx.update(|_, cx| remote::reconnect(machine, None, &plain::hello(), cx));
+            assert!(rows(&workspace, &mut cx).is_empty());
+            let (app, server) = pair();
+            cx.update(|_, cx| remote::reconnect(machine, Some(app), &plain::hello(), cx));
+            let mut lists = |sessions: &[SessionInfo]| {
+                server.send(&relay::sessions(sessions)).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let rows = rows(&workspace, &mut cx);
+                    if rows.len() == sessions.len() {
+                        return rows;
+                    }
+                    assert!(Instant::now() < deadline, "{rows:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            if closed {
+                lists(&[waiting("newer", 9)]);
+            }
+            let listed = lists(&[waiting("newer", 9), waiting("older", 7)]);
+            assert_eq!(older(&listed[1]), last, "closed: {closed}, {listed:?}");
+            kept.push(server);
+        }
+    }
+
     /// The count follows what a server lists while the Command center shows.
     /// A machine out of reach says nothing about now.
     #[gpui_kit::test]
@@ -697,7 +961,7 @@ mod tests {
         let here = vec![listed("loose", Activity::Idle, Some(&temp()))];
         let (_dir, ..) = serve(here, Vec::new(), &mut cx);
         let keys = workspace.read_with(&cx, |ws, cx| {
-            let found = ws.all_sessions(cx).into_iter();
+            let found = ws.all_sessions(cx).0.into_iter();
             found.map(|entry| entry.key).collect::<Vec<_>>()
         });
         assert_eq!(keys.len(), 4);

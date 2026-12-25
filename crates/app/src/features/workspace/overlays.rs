@@ -1061,7 +1061,17 @@ impl Workspace {
     ) {
         let front = self.focused_pane();
         let open = self.keyed_conversations(front, cx);
-        if let Some((key, _)) = open.iter().find(|(_, tab)| tab.file == path) {
+        // The one in front may have it under another folder's path: only then
+        // are the files compared, for each one's name is its own.
+        let leads = front.map(SessionKey::Pane);
+        let other = open.first().is_some_and(|(key, tab)| {
+            Some(key) == leads.as_ref()
+                && tab.file != path
+                && tab.file.file_name() == path.file_name()
+        });
+        if let Some((key, _)) = open.iter().find(|(_, tab)| tab.file == path)
+            && !other
+        {
             self.open_by_key(key, window, cx);
             return;
         }

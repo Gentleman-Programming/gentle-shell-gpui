@@ -1,28 +1,39 @@
-//! The screen's render: the field to talk, and under it the map's place with
-//! the panel beside it, or the panel alone in one column when both don't fit
+//! The screen's render: the field to talk, and under it the map with the panel
+//! beside it, or in one column with the panel first when both don't fit
 //! (`gentle_core::command_center::panel_beside`).
 
-use gentle_core::command_center::{OWN_WORDS, PANEL_WIDTH, SessionEntry, panel_beside};
+use gentle_core::command_center::{
+    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, one_line, panel_beside,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
+use super::map::state_words;
 use super::{
     Chosen, CommandCenter, CommandCenterEvent, Note, Place, Standing, Talk, asks_for_words,
 };
 use crate::features::session::SessionView;
-use crate::features::session::command_center::{QuestionKind, SessionQuestion, SubagentState};
+use crate::features::session::command_center::{
+    QuestionKind, SessionQuestion, SessionSubagent, SubagentState,
+};
 use crate::features::workspace::SessionKey;
 use crate::shared::button::ActionButton;
 use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
-/// The most lines shown of what a session last said: the rest is in its tab.
+/// The most lines shown of what a session last said, and the most letters
+/// drawn and read out, more than they hold: the rest is in its tab.
 const SAID_LINES: usize = 12;
+const SAID_MOST: usize = 2000;
+
+/// The most letters drawn and read out of a text that takes one line or two.
+pub(super) const LINE_MOST: usize = 400;
 
 /// The field's width at most while it is alone, px at 100 %. Over the panel
 /// it is as wide as what is under it.
@@ -32,6 +43,9 @@ const TALK_MAX_WIDTH: f32 = 760.;
 /// line, px at 100 %, and the padding and borders, which don't scale.
 const ANSWER_LINE: f32 = 20.;
 const ANSWER_EDGES: f32 = 18.;
+
+/// Around the screen's parts and between them, px at 100 %.
+const GAP: f32 = 16.;
 
 /// The height at most of the menu of sessions, px at 100 %.
 const MENU_MAX_HEIGHT: f32 = 360.;
@@ -46,7 +60,11 @@ pub fn needs_you_text(count: usize, cx: &App) -> String {
 }
 
 /// A text a screen reader finds as `role`.
-fn text(id: impl Into<ElementId>, role: Role, text: impl Into<SharedString>) -> Stateful<Div> {
+pub(super) fn text(
+    id: impl Into<ElementId>,
+    role: Role,
+    text: impl Into<SharedString>,
+) -> Stateful<Div> {
     let text = text.into();
     div()
         .id(id)
@@ -62,7 +80,7 @@ fn heading(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
         .text_color(ui::fg())
 }
 
-fn quiet(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
+pub(super) fn quiet(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
     text(id, Role::Paragraph, words)
         .text_xs()
         .text_color(ui::muted())
@@ -71,12 +89,12 @@ fn quiet(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
 /// The machine and the workspace a session runs in.
 fn place(entry: &SessionEntry<SessionKey>) -> String {
     match &entry.machine {
-        Some(machine) => format!("{machine} · {}", entry.workspace),
-        None => entry.workspace.clone(),
+        Some(machine) => format!("{} · {}", machine.name, entry.workspace.name),
+        None => entry.workspace.name.clone(),
     }
 }
 
-fn button(id: &'static str, label: String) -> ActionButton {
+pub(super) fn button(id: &'static str, label: String) -> ActionButton {
     ui::tab_stop(ActionButton::new(id).small())
         .debug_selector(move || id.into())
         .label(label)
@@ -86,7 +104,8 @@ impl Render for CommandCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.note_keyboard(window, cx);
         self.drawn = self.on_screen();
-        let beside = panel_beside(self.available(window));
+        let available = self.available(window);
+        let beside = panel_beside(available.width) && !self.sessions.is_empty();
         let talk = self.render_talk(window, cx);
         let screen = v_flex()
             .id("command-center")
@@ -118,19 +137,15 @@ impl Render for CommandCenter {
         }
         let panel = self.render_panel(window, cx);
         if beside {
-            screen.gap_4().p_4().child(talk).child(
+            let width = available.width - PANEL_WIDTH - 3. * GAP;
+            let map = self.render_map(width, None, window, cx);
+            return screen.gap_4().p_4().child(talk).child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
                     .gap_4()
-                    // The map's place.
-                    .child(
-                        div()
-                            .debug_selector(|| "command-center-map".into())
-                            .flex_1()
-                            .min_w_0(),
-                    )
+                    .child(map)
                     .child(
                         v_flex()
                             .flex_none()
@@ -138,41 +153,89 @@ impl Render for CommandCenter {
                             .min_h_0()
                             .child(v_flex().size_full().scroll_y().child(panel)),
                     ),
-            )
-        } else {
-            screen.child(
-                v_flex()
-                    .size_full()
-                    .gap_4()
-                    .p_4()
-                    .scroll_y()
-                    .child(talk)
-                    .child(panel),
-            )
+            );
         }
+        let width = available.width - 2. * GAP;
+        let map = (!self.sessions.is_empty()).then(|| {
+            let map = self.render_map(width, Some(available.height), window, cx);
+            map.relative().child(self.hold_map(cx))
+        });
+        screen.child(
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("command-center-page")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.page)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_4()
+                                .p_4()
+                                .child(talk)
+                                .child(panel)
+                                .children(map),
+                        ),
+                )
+                .vertical_scrollbar(&self.page),
+        )
     }
 }
 
 impl CommandCenter {
-    /// The screen's width in px at 100 %: as measured last frame, or the
+    /// The screen's size in px at 100 %: as measured last frame, or the
     /// window's on the first one.
-    fn available(&self, window: &Window) -> f32 {
-        match self.width.get() {
-            width if width > 0. => width,
-            _ => window.viewport_size().width.as_f32() * 16. / window.rem_size().as_f32(),
+    fn available(&self, window: &Window) -> Size<f32> {
+        match self.size.get() {
+            measured if measured.width > 0. => measured,
+            _ => at_100(window.viewport_size(), window),
         }
     }
 
-    /// Records the screen's width and redraws when it changes, so a resize,
+    /// Records the screen's size and redraws when it changes, so a resize,
     /// the sidebars or the interface size reach the layout.
     fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = self.width.clone();
+        let size = self.size.clone();
         let view = cx.entity().downgrade();
         canvas(
             move |bounds, window, cx| {
-                let measured = bounds.size.width.as_f32() * 16. / window.rem_size().as_f32();
-                if (measured - width.get()).abs() >= 0.5 {
-                    width.set(measured);
+                let (measured, was) = (at_100(bounds.size, window), size.get());
+                let changed = |a: f32, b: f32| (a - b).abs() >= 0.5;
+                if changed(measured.width, was.width) || changed(measured.height, was.height) {
+                    size.set(measured);
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// In the only column, keeps the map under the pointer, or with the
+    /// keyboard, where it is when what is over it takes more room, or less.
+    fn hold_map(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (page, was) = (self.page.clone(), self.map_at.clone());
+        let focus = self.map.focus.clone();
+        let view = cx.entity().downgrade();
+        canvas(
+            move |bounds, window, cx| {
+                // In the column, whatever it is scrolled to.
+                let scrolled = page.offset().y;
+                let at = Bounds::new(bounds.origin - point(px(0.), scrolled), bounds.size);
+                let Some(was) = was.replace(Some(at)) else {
+                    return;
+                };
+                let pointer = window.mouse_position() - point(px(0.), scrolled);
+                let moved = at.top() - was.top();
+                let looked_at = was.contains(&pointer) || focus.is_focused(window);
+                if moved.abs() >= px(0.5) && looked_at {
+                    page.set_offset(point(px(0.), scrolled - moved));
                     let _ = view.update(cx, |_, cx| cx.notify());
                 }
             },
@@ -333,13 +396,15 @@ impl CommandCenter {
     ) -> ActionButton {
         button(id, language::text(cx, "command_center.open"))
             .icon(Icon::new(IconName::ExternalLink))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(CommandCenterEvent::Open(key.clone()));
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pressed() {
+                    cx.emit(CommandCenterEvent::Open(key.clone()));
+                }
             }))
     }
 
     /// What needs the user, or what the chosen session is at.
-    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let note = self
             .answered
             .as_ref()
@@ -367,7 +432,8 @@ impl CommandCenter {
         let count = waiting.len();
         let rows = waiting.into_iter().enumerate().filter_map(|(ix, key)| {
             let entry = self.entry(&key)?;
-            let asks = self.asks(&key, cx).map(|question| question.title);
+            let asks = self.asks(&key, cx);
+            let asks = asks.map(|question| one_line(&question.title, LINE_MOST));
             let from = format!("{} · {}", entry.title, place(entry));
             let (first, second) = match asks {
                 Some(asks) => (asks, from),
@@ -393,7 +459,9 @@ impl CommandCenter {
                             ),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose(Some(key.clone()), window, cx)
+                        if this.pressed() {
+                            this.choose(Some(key.clone()), window, cx)
+                        }
                     }))
                     .test_support(),
             )
@@ -433,6 +501,10 @@ impl CommandCenter {
         let count = self.for_you.keys().count();
         let number = self.for_you.number(&key).filter(|_| gone.is_none());
         let place = entry.as_ref().map(place).unwrap_or_default();
+        // Its question already says that it needs the user.
+        let state = entry
+            .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
+            .map(|entry| state_words(entry.state, entry.running_subagents, cx));
         let position = match number {
             Some(number) => language::text(cx, "command_center.position")
                 .replacen("{}", &number.to_string(), 1)
@@ -448,33 +520,37 @@ impl CommandCenter {
             Some(question) => (question.title.clone(), format!("{title} · {place}")),
             None => (title, place),
         };
-        let panel =
-            v_flex()
-                .min_w_0()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_2()
-                        .child(quiet("command-center-position", position).flex_1())
-                        .child(
-                            ui::header_actions().child(
-                                button("command-center-see-all", back)
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
+        let panel = v_flex()
+            .min_w_0()
+            .gap_3()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .child(quiet("command-center-position", position).flex_1())
+                    .child(
+                        ui::header_actions().child(
+                            button("command-center-see-all", back)
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.pressed() {
                                         this.choose(None, window, cx)
-                                    })),
-                            ),
+                                    }
+                                })),
                         ),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_1()
-                        .child(heading("command-center-title", head))
-                        .child(quiet("command-center-where", sub)),
-                );
+                    ),
+            )
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(heading("command-center-title", head))
+                    .child(quiet("command-center-where", sub))
+                    .children(state.map(|(words, color)| {
+                        quiet("command-center-state", words).text_color(color)
+                    })),
+            );
         if let Some(gone) = gone {
             // What was written for it is still the user's.
             let kept = self
@@ -511,7 +587,11 @@ impl CommandCenter {
                 row.child(
                     button("command-center-later", later)
                         .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| this.later(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.pressed() {
+                                this.later(window, cx)
+                            }
+                        })),
                 )
             });
         panel
@@ -673,6 +753,50 @@ impl CommandCenter {
     }
 }
 
+/// `size` in px at 100 %.
+fn at_100(size: Size<Pixels>, window: &Window) -> Size<f32> {
+    size.map(|side| side.as_f32() * 16. / window.rem_size().as_f32())
+}
+
+/// What a row says of a subagent.
+pub(super) struct SubagentWords {
+    /// What it does: its task, else its step, else the agent it is.
+    pub(super) task: String,
+    /// The rest of it, the agent it is at the end: what yields first.
+    pub(super) more: Option<String>,
+    pub(super) state: String,
+    pub(super) color: Hsla,
+    pub(super) heard: String,
+}
+
+pub(super) fn subagent_words(subagent: &SessionSubagent, cx: &App) -> SubagentWords {
+    let (key, color) = match subagent.state {
+        SubagentState::Running => ("command_center.subagent.running", ui::petal()),
+        SubagentState::Waiting => ("command_center.subagent.waiting", ui::info()),
+        SubagentState::Finished => ("command_center.subagent.finished", ui::success()),
+        SubagentState::Failed => ("command_center.subagent.failed", ui::danger()),
+        SubagentState::Stopped => ("command_center.subagent.stopped", ui::muted()),
+    };
+    let state = language::text(cx, key);
+    let says = [&subagent.label, &subagent.doing].into_iter().flatten();
+    let says = says.map(|text| one_line(text, LINE_MOST));
+    let mut says = says.filter(|text| !text.is_empty()).collect::<Vec<_>>();
+    says.push(subagent.agent.clone());
+    let task = says.remove(0);
+    let more = (!says.is_empty()).then(|| says.join(" · "));
+    let heard = match &more {
+        Some(more) => format!("{task}, {state}, {more}"),
+        None => format!("{task}, {state}"),
+    };
+    SubagentWords {
+        task,
+        more,
+        state,
+        color,
+        heard,
+    }
+}
+
 /// A row to choose or answer with, which Tab reaches.
 fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     let row = ui::option_row(id, false)
@@ -693,7 +817,13 @@ fn status(id: &'static str, words: String) -> Stateful<Div> {
 /// subagents.
 fn render_state(agent: &Entity<SessionView>, cx: &App) -> Div {
     let agent = agent.read(cx);
-    let said = agent.last_said().map(|said| said.trim().to_string());
+    let said = agent.last_said().map(|said| {
+        let said = said.trim();
+        match said.char_indices().nth(SAID_MOST) {
+            Some((end, _)) => format!("{}…", &said[..end]),
+            None => said.to_string(),
+        }
+    });
     let tasks = agent.todo_brief(cx).map(|brief| brief.lines);
     let subagents = agent.subagents();
     let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();
@@ -720,43 +850,27 @@ fn render_state(agent: &Entity<SessionView>, cx: &App) -> Div {
         .children(tasks.map(|lines| text("command-center-tasks", Role::Paragraph, lines)))
         .when(!subagents.is_empty(), |state| {
             let rows = subagents.into_iter().enumerate().map(|(ix, subagent)| {
-                let (key, color) = match subagent.state {
-                    SubagentState::Running => ("command_center.subagent.running", ui::petal()),
-                    SubagentState::Waiting => ("command_center.subagent.waiting", ui::info()),
-                    SubagentState::Finished => ("command_center.subagent.finished", ui::success()),
-                    SubagentState::Failed => ("command_center.subagent.failed", ui::danger()),
-                    SubagentState::Stopped => ("command_center.subagent.stopped", ui::muted()),
-                };
-                let word = language::text(cx, key);
-                let name = match subagent.label {
-                    Some(label) => format!("{} · {label}", subagent.agent),
-                    None => subagent.agent,
-                };
-                let doing = subagent.doing;
-                let mut heard = format!("{name}, {word}");
-                if let Some(doing) = &doing {
-                    heard = format!("{heard}, {doing}");
-                }
+                let words = subagent_words(&subagent, cx);
                 h_flex()
                     .id(("command-center-subagent", ix))
                     .role(Role::ListItem)
-                    .aria_label(heard)
+                    .aria_label(words.heard)
                     .min_w_0()
                     .gap_2()
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().child(name))
-                            .children(doing.map(|doing| {
+                            .child(div().truncate().child(words.task))
+                            .children(words.more.map(|more| {
                                 div()
                                     .truncate()
                                     .text_xs()
                                     .text_color(ui::muted())
-                                    .child(doing)
+                                    .child(more)
                             })),
                     )
-                    .child(ui::chip(word, color).flex_none())
+                    .child(ui::chip(words.state, words.color).flex_none())
             });
             state.child(
                 section("command-center-subagents", "command_center.subagents")

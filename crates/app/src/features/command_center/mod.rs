@@ -8,6 +8,7 @@
 //! (`workspace/command_center.rs`). Showing, choosing and reading start and
 //! ask nothing: only sending does.
 
+mod map;
 mod view;
 
 use std::cell::Cell;
@@ -25,6 +26,7 @@ use crate::features::session::SessionView;
 use crate::features::session::command_center::{NotTaken, QuestionKind, SessionQuestion, Taken};
 use crate::features::workspace::SessionKey;
 use crate::shared::language;
+use map::Map;
 
 pub use view::needs_you_text;
 
@@ -69,8 +71,14 @@ pub struct CommandCenter {
     press: Option<Press>,
     /// What was read on the last frame.
     drawn: OnScreen,
-    /// The screen's measured width, px at 100 %.
-    width: Rc<Cell<f32>>,
+    /// The screen's measured size, px at 100 %.
+    size: Rc<Cell<Size<f32>>>,
+    map: Map,
+    /// The scroll of the only column, when there is no room for two.
+    page: ScrollHandle,
+    /// Where the map was in that column on the last frame, until the user
+    /// goes to another session.
+    map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// A conversation to write to: the one the session `key` showed when it was
@@ -180,7 +188,7 @@ enum Standing {
 impl EventEmitter<CommandCenterEvent> for CommandCenter {}
 
 impl CommandCenter {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             sessions: Vec::new(),
             agents: HashMap::new(),
@@ -197,7 +205,10 @@ impl CommandCenter {
             had_keyboard: None,
             press: None,
             drawn: (None, None),
-            width: Rc::default(),
+            size: Rc::default(),
+            map: Map::new(window, cx),
+            page: ScrollHandle::new(),
+            map_at: Rc::default(),
         }
     }
 
@@ -214,6 +225,13 @@ impl CommandCenter {
         self.agents = agents;
         self.workspace = workspace;
         self.follow_opened(cx);
+        let put_off = self.for_you.put_off().map(|key| self.talk(key, cx));
+        let closed: Vec<_> = put_off
+            .filter(|talk| self.place(talk, cx) == Place::Closed)
+            .collect();
+        for talk in closed {
+            self.for_you.forget(&talk.key);
+        }
         self.for_you.update(&self.sessions);
         self.follow_tab(cx);
         for talk in self.talks() {
@@ -315,7 +333,7 @@ impl CommandCenter {
             return;
         }
         let to = self.talk(&from.key, cx);
-        self.move_talk(&from, &to);
+        self.move_talk(&from, &to, cx);
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = None;
         }
@@ -325,6 +343,7 @@ impl CommandCenter {
     /// the user was answering something else.
     pub fn shown(&mut self, cx: &mut Context<Self>) {
         self.had_keyboard = None;
+        self.map.had_focus = false;
         if let Some(talk) = self.target() {
             let reading = self.to_read(&talk, cx);
             if let Some(chosen) = &mut self.chosen {
@@ -335,28 +354,44 @@ impl CommandCenter {
     }
 
     /// The session `from` goes by `to` now: its tab was built.
-    pub fn rekey(&mut self, from: &SessionKey, to: SessionKey) {
+    pub fn rekey(&mut self, from: &SessionKey, to: SessionKey, cx: &App) {
         let first = |key| Talk {
             key,
             conversation: 0,
         };
-        self.move_talk(&first(from.clone()), &first(to));
+        self.move_talk(&first(from.clone()), &first(to), cx);
     }
 
-    /// What was chosen, written and put off of `from` is of `to`.
-    fn move_talk(&mut self, from: &Talk, to: &Talk) {
+    /// What was chosen, written and put off of `from` is of `to`. Each has one
+    /// message at most: an empty one gives way to the other's.
+    fn move_talk(&mut self, from: &Talk, to: &Talk, cx: &App) {
         self.for_you.rekey(&from.key, &to.key);
         if let Some(chosen) = &mut self.chosen
             && chosen.talk == *from
         {
             chosen.talk = to.clone();
         }
-        for (talk, _) in &mut self.messages {
-            if talk.as_ref() == Some(from) {
-                *talk = Some(to.clone());
+        let at = |of: &Talk, messages: &[(Option<Talk>, Field)]| {
+            let mut messages = messages.iter();
+            messages.position(|(talk, _)| talk.as_ref() == Some(of))
+        };
+        if let Some(ix) = at(from, &self.messages) {
+            match at(to, &self.messages) {
+                Some(_) if blank(&self.messages[ix].1, cx) => {
+                    self.messages.remove(ix);
+                }
+                Some(old) if blank(&self.messages[old].1, cx) => {
+                    self.messages[ix].0 = Some(to.clone());
+                    self.messages.remove(old);
+                }
+                // Both written: what was for `from` stays in the menu.
+                Some(_) => {}
+                None => self.messages[ix].0 = Some(to.clone()),
             }
         }
-        if let Some(title) = self.titles.remove(from) {
+        if at(from, &self.messages).is_none()
+            && let Some(title) = self.titles.remove(from)
+        {
             self.titles.insert(to.clone(), title);
         }
     }
@@ -385,7 +420,7 @@ impl CommandCenter {
             });
             if let Some(tab) = tab.map(|(tab, _)| tab.clone()) {
                 let to = self.talk(&tab, cx);
-                self.move_talk(&talk, &to);
+                self.move_talk(&talk, &to, cx);
             }
         }
     }
@@ -407,17 +442,28 @@ impl CommandCenter {
         match self.had_keyboard.clone() {
             Some(had) if Some(&had) == answer.as_ref() => had.focus(window, cx),
             Some(had) if had == self.panel_focus && !self.bare() => had.focus(window, cx),
+            Some(had) if self.in_map(&had, cx) && !self.sessions.is_empty() => {
+                had.focus(window, cx)
+            }
             _ => self.focus_message(window, cx),
         }
     }
 
     /// Remember who has the keyboard, for [`Self::take_keyboard`].
     fn note_keyboard(&mut self, window: &Window, cx: &App) {
-        if self.writing(window, cx) {
+        let on_map = window.focused(cx).filter(|on| self.in_map(on, cx));
+        if on_map.is_some() {
+            self.had_keyboard = on_map;
+        } else if self.writing(window, cx) {
             self.had_keyboard = window.focused(cx);
         } else if self.panel_focus.contains_focused(window, cx) {
             self.had_keyboard = Some(self.panel_focus.clone());
         }
+    }
+
+    /// Whether `on` is the map's own: its search or its rows.
+    fn in_map(&self, on: &FocusHandle, cx: &App) -> bool {
+        *on == self.map.focus || *on == self.map.search.read(cx).focus_handle(cx)
     }
 
     /// Whether there is no session to show a panel for.
@@ -514,6 +560,12 @@ impl CommandCenter {
         press.is_some_and(|press| press.on == self.on_screen())
     }
 
+    /// Whether there is a press under way, to choose or show something with:
+    /// the second click of a double one does nothing to what it finds.
+    fn pressed(&mut self) -> bool {
+        self.press.take().is_some()
+    }
+
     // ── Choosing ────────────────────────────────────────────────────────────
 
     /// Read the session `key`, and talk to it; `None` is the list, and a new
@@ -533,6 +585,12 @@ impl CommandCenter {
         });
         self.sent = None;
         self.answered = None;
+        if let Some(chosen) = &self.chosen {
+            self.map.reveal(&chosen.talk.key);
+            // The panel is over the map there.
+            self.page.set_offset(Point::default());
+            self.map_at.set(None);
+        }
         self.panel_focus.focus(window, cx);
         cx.notify();
     }
@@ -593,7 +651,9 @@ impl CommandCenter {
         let answers = self.answers.iter().map(|draft| &draft.field);
         let messages = self.messages.iter().map(|(_, field)| field);
         let mut fields = messages.chain(answers);
+        let search = self.map.search.read(cx).focus_handle(cx);
         fields.any(|field| field.input.read(cx).focus_handle(cx).is_focused(window))
+            || search.is_focused(window)
     }
 
     /// 1 to 9 open that session of the list, unless the user is writing.
@@ -672,19 +732,14 @@ impl CommandCenter {
         });
     }
 
-    /// The message for a new session went to `key`, in `workspace`.
-    pub fn sent_to_new(
-        &mut self,
-        key: SessionKey,
-        workspace: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The message for a new session went to `key`, in the shown workspace.
+    pub fn sent_to_new(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, field)) = self.messages.iter().find(|(to, _)| to.is_none()) {
             field
                 .input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        let workspace = self.workspace.as_deref().unwrap_or_default();
         let said = language::text(cx, "command_center.sent_new").replace("{}", workspace);
         self.sent = Some(Note {
             open: Some(key),
@@ -910,6 +965,8 @@ impl CommandCenter {
                 let answer = UiAnswer::Value(words.text.clone());
                 if self.deliver(talk, asks, answer, window, cx) {
                     self.words_went(words, window, cx);
+                } else if let Some(why) = self.answered.take() {
+                    self.words_failed(talk, &words.list, why.text, cx);
                 }
                 return;
             }
@@ -918,8 +975,19 @@ impl CommandCenter {
             _ => "command_center.own_words_lost",
         };
         let list = self.own_words.remove(at).list;
-        let mut why = language::text(cx, why);
-        if !self.reads(talk, &list) {
+        self.words_failed(talk, &list, language::text(cx, why), cx);
+    }
+
+    /// The panel says `why` the words for `list` of `talk` weren't passed on,
+    /// and whose they were when it shows something else.
+    fn words_failed(
+        &mut self,
+        talk: &Talk,
+        list: &SessionQuestion,
+        mut why: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reads(talk, list) {
             why = format!("{}: {why}", self.title(talk));
         }
         self.answered = Some(Note::refused(why));

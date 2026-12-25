@@ -964,6 +964,15 @@ impl SessionView {
             apply_incoming(&this, &rx, cx).await;
         });
     }
+
+    /// Write `mark` to the stand-in backend, the way answers go: whatever was
+    /// sent before reaches it first. False when nothing reads it any more.
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark(&self, mark: &str) -> bool {
+        let answer = pi_rpc::UiAnswer::Value(String::new());
+        self.link()
+            .is_some_and(|link| link.respond_ui(mark, answer).is_ok())
+    }
 }
 
 /// Wait while this machine's server is still being reached (the app just

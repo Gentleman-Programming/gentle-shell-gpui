@@ -34,7 +34,7 @@ impl Workspace {
         self.take_pane_mode_card(cx);
         self.home = Some(Instant::now());
         if self.command_center.is_none() {
-            let view = cx.new(CommandCenter::new);
+            let view = cx.new(|cx| CommandCenter::new(window, cx));
             let events = cx.subscribe_in(&view, window, Self::on_command_center);
             self.command_center = Some((view, events));
         }
@@ -85,9 +85,8 @@ impl Workspace {
         }
         self.add_pane_tab(pane, window, cx);
         self.schedule_save(cx);
-        let workspace = self.space().map_or("", |space| space.name.as_str());
         view.update(cx, |view, cx| {
-            view.sent_to_new(SessionKey::Pane(pane), workspace, window, cx)
+            view.sent_to_new(SessionKey::Pane(pane), window, cx)
         });
         cx.notify();
     }
@@ -97,13 +96,14 @@ impl Workspace {
         let Some((view, _)) = &self.command_center else {
             return;
         };
-        let sessions = self.all_sessions(cx);
+        let (sessions, spaces) = self.all_sessions(cx);
         let agents = sessions.iter().filter_map(|entry| match entry.key {
             SessionKey::Pane(id) => Some((entry.key.clone(), self.pane_agent(id, cx)?.downgrade())),
             _ => None,
         });
         let agents = agents.collect();
-        let workspace = self.space().map(|space| space.name.clone());
+        let workspace = spaces.into_iter().nth(self.current);
+        let workspace = workspace.map(|space| space.name);
         view.update(cx, |view, cx| view.sync(sessions, agents, workspace, cx));
     }
 
@@ -287,7 +287,7 @@ pub(super) mod tests {
     use crate::platform::instance::OpenRequest;
     use crate::shared::pane::PaneTree;
 
-    fn saved_agent(id: usize) -> Tab {
+    pub(in super::super) fn saved_agent(id: usize) -> Tab {
         Tab {
             id,
             pinned: false,
@@ -1260,6 +1260,25 @@ pub(super) mod tests {
                 assert_eq!(tab, shown, "{chosen:?} from {front:?}");
             }
         }
+    }
+
+    /// Also when the tab in front spells the file its own way, and another
+    /// one the way it was chosen.
+    #[gpui::test]
+    fn the_one_in_front_opens_however_it_spells_the_file(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let file = dir.0.join("held.jsonl");
+        std::fs::write(&file, "").unwrap();
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        let respelled = dir.0.join("sub").join("..").join("held.jsonl");
+        let (workspace, mut cx, _) = restored(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            change_saved(ws, 11, |pane| pane.session = Some(file.clone()));
+            change_saved(ws, 12, |pane| pane.session = Some(respelled.clone()));
+            ws.go_to_tab(12, window, cx);
+            ws.open_conversation(file.clone(), std::env::temp_dir(), window, cx);
+        });
+        workspace.read_with(&cx, |ws, _| assert_eq!(ws.tab().unwrap().id, 12));
     }
 
     /// A conversation a tab has under the very path chosen shows at once: no
