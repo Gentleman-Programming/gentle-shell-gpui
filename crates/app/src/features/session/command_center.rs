@@ -7,11 +7,13 @@ use std::time::Instant;
 use gentle_core::transcript::{Block, Dirty, Item};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
+use pi_rpc::remote::relay::SessionInfo;
 
 use super::SessionView;
 use super::state::BackendStatus;
 use super::submit::shell_command;
 use super::view::checkbox_option;
+use crate::shared::language;
 
 /// What a session asks the user now.
 #[derive(Clone, Debug, PartialEq)]
@@ -161,7 +163,55 @@ impl SessionView {
 
     /// Whether a message it took waits for its agent to be up.
     pub(crate) fn message_waits(&self) -> bool {
-        self.backend.pending_prompt.is_some() && !self.stopped()
+        self.holds_message() && !self.stopped()
+    }
+
+    /// Whether it has a message its agent didn't get, up or not.
+    pub(crate) fn holds_message(&self) -> bool {
+        self.backend.pending_prompt.is_some()
+    }
+
+    /// Take back the message that waits for its agent: it gets it no more.
+    pub(crate) fn take_waiting_message(&mut self) -> Option<String> {
+        self.backend.pending_prompt.take()
+    }
+
+    /// The error its last turn ended in. None while another one runs or was
+    /// asked for, and none for a turn the user stopped.
+    pub(super) fn turn_error(&self) -> Option<&str> {
+        let transcript = self.history.live().unwrap_or(&self.transcript);
+        if transcript.running {
+            return None;
+        }
+        let mut items = transcript.items.iter().rev();
+        items.find_map(|item| match item {
+            // How the transcript keeps a message the user cut short.
+            Item::Assistant { error, .. } => {
+                Some(error.as_deref().filter(|error| *error != "Aborted"))
+            }
+            Item::User { .. } => Some(None),
+            _ => None,
+        })?
+    }
+
+    /// What its tab calls starting its agent again, when it offers that.
+    pub(crate) fn restart_label(&self) -> Option<&'static str> {
+        match self.backend.status {
+            BackendStatus::Exited(_) => Some("session.view.restart"),
+            BackendStatus::Failed(_) | BackendStatus::FolderMissing => {
+                Some("session.view.try_again")
+            }
+            BackendStatus::Starting | BackendStatus::Ready(_) => None,
+        }
+    }
+
+    /// Start its agent again, as its tab's button does.
+    pub(crate) fn start_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.backend.status, BackendStatus::FolderMissing) {
+            self.retry_start(window, cx);
+        } else {
+            self.restart_stopped(window, cx);
+        }
     }
 
     pub(crate) fn subagents(&self) -> Vec<SessionSubagent> {
@@ -266,6 +316,12 @@ impl SessionView {
         }
         Ok(Taken::OnceUp)
     }
+}
+
+/// Why the session its server lists as failed did.
+pub(crate) fn listed_failure(info: &SessionInfo, cx: &App) -> String {
+    let stopped = || language::text(cx, "session.view.stopped");
+    info.error.clone().unwrap_or_else(stopped)
 }
 
 /// What an assistant message says: its last text that isn't blank.

@@ -59,6 +59,8 @@ pub enum SessionState {
     /// A run finished and the user hasn't seen it.
     DoneUnseen,
     Idle,
+    /// Its tab wasn't opened since the app started: what it does isn't known.
+    Unopened,
     Asleep,
 }
 
@@ -125,6 +127,8 @@ pub struct SessionEntry<K> {
     pub machine: Option<Site>,
     pub workspace: Site,
     pub state: SessionState,
+    /// Why it failed, when it did.
+    pub failure: Option<String>,
     pub running_subagents: usize,
     /// All its subagents, the running ones included.
     pub subagents: usize,
@@ -682,6 +686,7 @@ mod tests {
             machine: None,
             workspace: site("app"),
             state,
+            failure: None,
             running_subagents: 0,
             subagents: 0,
             asked_at: None,

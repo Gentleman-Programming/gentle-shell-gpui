@@ -2,6 +2,7 @@
 //! the keyboard. What reached an agent is what its backend read.
 
 mod map;
+mod truth;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -621,7 +622,7 @@ fn a_click_on_a_question_that_just_changed_sends_nothing(cx: &mut TestAppContext
 }
 
 /// S6: what only its tab can answer, and a session whose tab isn't built,
-/// offer to open it and nothing else.
+/// offer to open it.
 #[gpui::test]
 fn what_cannot_be_answered_here_offers_to_open(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
@@ -652,12 +653,9 @@ fn what_cannot_be_answered_here_offers_to_open(cx: &mut TestAppContext) {
         ..home
     };
     home.target("command-center-target-0");
-    home.says("isn't open yet");
+    home.says("Open it to read it and answer");
     assert!(home.shows("command-center-open"));
     home.types("hello");
-    home.keys("enter");
-    home.says("hello");
-    home.says("Open it to write to it");
     assert_eq!(home.started.get(), 0);
     assert!(
         home.workspace

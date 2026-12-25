@@ -32,6 +32,9 @@ use crate::shared::{language, ui};
 const SAID_LINES: usize = 12;
 const SAID_MOST: usize = 2000;
 
+/// The most lines shown of why a session failed: its tab has it all.
+const FAILURE_LINES: usize = 6;
+
 /// The most letters drawn and read out of a text that takes one line or two.
 pub(super) const LINE_MOST: usize = 400;
 
@@ -102,6 +105,7 @@ pub(super) fn button(id: &'static str, label: String) -> ActionButton {
 
 impl Render for CommandCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.take_back(window, cx);
         self.note_keyboard(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
@@ -158,7 +162,7 @@ impl Render for CommandCenter {
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
             let map = self.render_map(width, Some(available.height), window, cx);
-            map.relative().child(self.hold_map(cx))
+            map.relative().child(self.hold_map(window, cx))
         });
         screen.child(
             div()
@@ -219,9 +223,10 @@ impl CommandCenter {
 
     /// In the only column, keeps the map under the pointer, or with the
     /// keyboard, where it is when what is over it takes more room, or less.
-    fn hold_map(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn hold_map(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (page, was) = (self.page.clone(), self.map_at.clone());
         let focus = self.map.focus.clone();
+        let rests = self.map.pointer_rests(window);
         let view = cx.entity().downgrade();
         canvas(
             move |bounds, window, cx| {
@@ -233,7 +238,7 @@ impl CommandCenter {
                 };
                 let pointer = window.mouse_position() - point(px(0.), scrolled);
                 let moved = at.top() - was.top();
-                let looked_at = was.contains(&pointer) || focus.is_focused(window);
+                let looked_at = (was.contains(&pointer) && !rests) || focus.is_focused(window);
                 if moved.abs() >= px(0.5) && looked_at {
                     page.set_offset(point(px(0.), scrolled - moved));
                     let _ = view.update(cx, |_, cx| cx.notify());
@@ -375,6 +380,9 @@ impl CommandCenter {
         } else {
             ui::success()
         };
+        // As long as it does: it may be answered while the note is there.
+        let to = note.to.as_ref().and_then(|key| self.entry(key));
+        let asks = to.is_some_and(|entry| entry.state == SessionState::NeedsYou);
         h_flex()
             .flex_wrap()
             .min_w_0()
@@ -386,6 +394,17 @@ impl CommandCenter {
                     .clone()
                     .map(|key| self.open_button(open_id, key, cx).xsmall()),
             )
+            .when(asks, |row| {
+                let waits = language::text(cx, "command_center.still_waits");
+                let answer = language::text(cx, "command_center.answer");
+                row.child(status("command-center-sent-waits", waits)).child(
+                    button("command-center-sent-answer", answer)
+                        .xsmall()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.go_to_question(window, cx)),
+                        ),
+                )
+            })
     }
 
     fn open_button(
@@ -472,14 +491,27 @@ impl CommandCenter {
         } else {
             "command_center.list.hint_none"
         };
+        // What those need isn't known: nobody says that they need nothing.
+        let states = self.sessions.iter().map(|entry| entry.state);
+        let unopened = states.filter(|state| *state == SessionState::Unopened);
+        let unopened = unopened.count();
+        let title = match (count, unopened) {
+            (0, 1..) => language::text(cx, "command_center.needs_you.none_open"),
+            _ => needs_you_text(count, cx),
+        };
         v_flex()
             .min_w_0()
             .gap_2()
-            .child(heading(
-                "command-center-needs-you",
-                needs_you_text(count, cx),
-            ))
+            .child(heading("command-center-needs-you", title))
             .child(v_flex().gap_1().children(rows))
+            .when(unopened > 0, |list| {
+                let say = match unopened {
+                    1 => language::text(cx, "command_center.unopened.one"),
+                    _ => language::text(cx, "command_center.unopened.many")
+                        .replace("{}", &unopened.to_string()),
+                };
+                list.child(quiet("command-center-not-opened", say))
+            })
             .child(quiet("command-center-hint", language::text(cx, hint)))
     }
 
@@ -501,8 +533,17 @@ impl CommandCenter {
         let count = self.for_you.keys().count();
         let number = self.for_you.number(&key).filter(|_| gone.is_none());
         let place = entry.as_ref().map(place).unwrap_or_default();
+        let failure = entry.as_ref().filter(|_| gone.is_none());
+        let failure = failure.and_then(|entry| entry.failure.as_deref());
+        let failure = failure.map(|why| {
+            let why = cut(why.trim());
+            text("command-center-failure", Role::Paragraph, why)
+                .text_xs()
+                .line_clamp(FAILURE_LINES)
+        });
         // Its question already says that it needs the user.
         let state = entry
+            .as_ref()
             .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
             .map(|entry| state_words(entry.state, entry.running_subagents, cx));
         let position = match number {
@@ -549,7 +590,8 @@ impl CommandCenter {
                     .child(quiet("command-center-where", sub))
                     .children(state.map(|(words, color)| {
                         quiet("command-center-state", words).text_color(color)
-                    })),
+                    }))
+                    .children(failure),
             );
         if let Some(gone) = gone {
             // What was written for it is still the user's.
@@ -578,9 +620,20 @@ impl CommandCenter {
                 .child(h_flex().child(self.open_button("command-center-open", key, cx)));
         };
         let answers = self.render_answers(&talk, reading, true, window, cx);
+        let restart = agent.read(cx).restart_label();
         let actions = h_flex()
             .flex_wrap()
             .gap_2()
+            .children(restart.map(|label| {
+                let agent = agent.clone();
+                button("command-center-restart", language::text(cx, label))
+                    .icon(Icon::new(IconName::RotateCw))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.pressed() {
+                            agent.update(cx, |agent, cx| agent.start_again(window, cx));
+                        }
+                    }))
+            }))
             .child(self.open_button("command-center-open", key, cx))
             .when(number.is_some(), |row| {
                 let later = language::text(cx, "command_center.later");
@@ -807,6 +860,14 @@ fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
     ui::tab_stop(row)
 }
 
+/// At most [`SAID_MOST`] letters of `text`.
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(SAID_MOST) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 fn status(id: &'static str, words: String) -> Stateful<Div> {
     text(id, Role::Status, words)
         .text_xs()
@@ -817,13 +878,7 @@ fn status(id: &'static str, words: String) -> Stateful<Div> {
 /// subagents.
 fn render_state(agent: &Entity<SessionView>, cx: &App) -> Div {
     let agent = agent.read(cx);
-    let said = agent.last_said().map(|said| {
-        let said = said.trim();
-        match said.char_indices().nth(SAID_MOST) {
-            Some((end, _)) => format!("{}…", &said[..end]),
-            None => said.to_string(),
-        }
-    });
+    let said = agent.last_said().map(|said| cut(said.trim()));
     let tasks = agent.todo_brief(cx).map(|brief| brief.lines);
     let subagents = agent.subagents();
     let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();

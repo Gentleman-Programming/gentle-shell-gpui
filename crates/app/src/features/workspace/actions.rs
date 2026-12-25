@@ -107,18 +107,7 @@ impl Workspace {
             return;
         }
         let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
-        let listed = here
-            .then(|| {
-                let remote = crate::features::remote::get(cx)?;
-                let machine = remote
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.is_this_machine())?;
-                let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
-                Some((listed.cwd.clone(), listed.session_file.clone()))
-            })
-            .flatten();
-        let (listed_cwd, listed_file) = listed.unwrap_or_default();
+        let (listed_cwd, listed_file) = self.listed_place(&at, cx);
         match self.workspace_holding(listed_cwd.as_deref()) {
             Some(index) if index != self.current => self.switch_workspace(index, window, cx),
             Some(_) => {}
@@ -131,9 +120,43 @@ impl Workspace {
         if self.ask_for_workspace(window, cx) {
             return;
         }
-        let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
-        let session = if here && !attach_only {
-            let file = listed_file.map(PathBuf::from);
+        let served = here && !attach_only;
+        let pane = self.relay_pane(at, listed_cwd, listed_file, served, window, cx);
+        self.close_overlay(window, cx);
+        self.push_pane_tab(pane, window, cx);
+    }
+
+    /// The folder and the conversation file of session `at`, as this
+    /// computer's server lists it; none for another machine's.
+    fn listed_place(
+        &self,
+        at: &crate::features::remote::SessionRef,
+        cx: &App,
+    ) -> (Option<String>, Option<String>) {
+        let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        let listed = here.then(|| {
+            let mut machines = crate::features::remote::get(cx)?.machines().iter();
+            let machine = machines.find(|m| m.saved.is_this_machine())?;
+            let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
+            Some((listed.cwd.clone(), listed.session_file.clone()))
+        });
+        listed.flatten().unwrap_or_default()
+    }
+
+    /// A pane that follows session `at`, or, `served` by this computer's
+    /// server, is on its agent.
+    fn relay_pane(
+        &mut self,
+        at: crate::features::remote::SessionRef,
+        cwd: Option<String>,
+        file: Option<String>,
+        served: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let cwd = cwd.map_or_else(|| self.root(), PathBuf::from);
+        let session = if served {
+            let file = file.map(PathBuf::from);
             cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, file, window, cx))
         } else {
             // An assignment is already bound to this exact server session.
@@ -141,9 +164,31 @@ impl Workspace {
             // launch tab can start a different agent if its listing is stale.
             cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx))
         };
-        let pane = self.agent_pane(session, cwd, None, window, cx);
-        self.close_overlay(window, cx);
-        self.push_pane_tab(pane, window, cx);
+        self.agent_pane(session, cwd, None, window, cx)
+    }
+
+    /// Give session `at`, which no tab has, one that waits behind what is
+    /// shown: in the workspace that holds its folder, else in the shown one.
+    /// False with no workspace.
+    pub(super) fn open_relay_session_behind(
+        &mut self,
+        at: crate::features::remote::SessionRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.spaces.is_empty() {
+            return false;
+        }
+        let (cwd, file) = self.listed_place(&at, cx);
+        let space = self.workspace_holding(cwd.as_deref());
+        let served = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        let pane = self.relay_pane(at, cwd, file, served, window, cx);
+        let shown = self.current;
+        self.current = space.unwrap_or(shown);
+        self.add_pane_tab(pane, window, cx);
+        self.current = shown;
+        self.schedule_save(cx);
+        true
     }
 
     pub(super) fn on_new_canvas_tab(
@@ -859,6 +904,7 @@ impl Workspace {
             _ => false,
         };
         self.overlay = None;
+        self.no_folder_chosen(cx);
         if retry {
             self.retry_failed_sessions(window, cx);
         }

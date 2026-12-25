@@ -61,7 +61,7 @@ pub(super) struct Map {
     /// Whether it had the keyboard on the last frame.
     pub(super) had_focus: bool,
     /// Where the pointer was when it left the window, which goes on saying it
-    /// is there.
+    /// is there, or when the screen came back.
     left_at: Option<Point<Pixels>>,
     scroll: ScrollHandle,
     /// Blank room over the rows, so the one under the pointer can stay there.
@@ -117,6 +117,23 @@ impl Map {
         }
     }
 
+    /// The screen comes back: from the first row, whatever the pointer rests
+    /// on.
+    pub(super) fn back_to_top(&mut self, window: &Window) {
+        self.had_focus = false;
+        self.left_at = Some(window.mouse_position());
+        self.scroll.set_offset(Point::default());
+        self.lead = 0.;
+        self.drawn.clear();
+        self.reveal = None;
+    }
+
+    /// Whether the pointer hasn't moved since it left, or since the screen
+    /// came back under it.
+    pub(super) fn pointer_rests(&self, window: &Window) -> bool {
+        self.left_at == Some(window.mouse_position())
+    }
+
     /// Scroll to the card of `key` the next time the map is drawn.
     pub(super) fn reveal(&mut self, key: &SessionKey) {
         self.reveal = Some((Spot::Session(key.clone()), None));
@@ -126,7 +143,7 @@ impl Map {
     fn pointed(&self, window: &Window) -> Option<&Spot<SessionKey>> {
         let view = self.scroll.bounds();
         let pointer = window.mouse_position();
-        if !view.contains(&pointer) || self.left_at == Some(pointer) {
+        if !view.contains(&pointer) || self.pointer_rests(window) {
             return None;
         }
         let height = self.room - view.size.height / unit(window);
@@ -187,6 +204,7 @@ pub(super) fn state_words(state: SessionState, running: usize, cx: &App) -> (Str
         SessionState::Working => ("command_center.state.working", ui::accent()),
         SessionState::DoneUnseen => ("command_center.state.done", ui::success()),
         SessionState::Idle => ("command_center.state.idle", ui::muted()),
+        SessionState::Unopened => ("command_center.state.unopened", ui::faint()),
         SessionState::Asleep => ("command_center.state.asleep", ui::faint()),
     };
     let words = language::text(cx, key).replace("{}", &running.to_string());

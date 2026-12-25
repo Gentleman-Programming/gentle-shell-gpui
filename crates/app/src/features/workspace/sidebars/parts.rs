@@ -324,7 +324,11 @@ impl Workspace {
                     use gentle_core::tab_attention::{TabStatus, tab_status};
                     let selected = entry.shown && pane.is_some() && pane == entry.pane;
                     let status = tab_status(needs_you, running, done_unseen);
+                    // It outranks a success, as in a tab's row.
+                    let failed = matches!(status, None | Some(TabStatus::DoneUnseen))
+                        && pane.is_some_and(|id| self.pane_failed(id, cx));
                     let color = match status {
+                        _ if failed => ui::danger(),
                         Some(TabStatus::NeedsYou) => ui::warning(),
                         Some(TabStatus::Running) => ui::accent(),
                         Some(TabStatus::DoneUnseen) => ui::success(),
@@ -356,12 +360,16 @@ impl Workspace {
                                 .text_color(ui::fg())
                                 .child(title),
                         )
-                        .children(expanded_agent_status(
-                            running,
-                            needs_you,
-                            status == Some(TabStatus::DoneUnseen),
-                            cx.reduce_motion(),
-                        ))
+                        .children(if failed {
+                            Some(failed_agent_status())
+                        } else {
+                            expanded_agent_status(
+                                running,
+                                needs_you,
+                                status == Some(TabStatus::DoneUnseen),
+                                cx.reduce_motion(),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(pane) = pane {
                                 this.reveal_pane(pane, window, cx);

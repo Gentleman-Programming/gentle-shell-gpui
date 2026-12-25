@@ -40,7 +40,7 @@ impl Workspace {
         }
         self.sync_command_center(cx);
         if let Some((view, _)) = &self.command_center {
-            view.update(cx, |view, cx| view.shown(cx));
+            view.update(cx, |view, cx| view.shown(window, cx));
         }
         // One selection: the Command center, not a machine.
         self.selected_machine = None;
@@ -60,17 +60,45 @@ impl Workspace {
         match event {
             CommandCenterEvent::NewSession(text) => self.start_with(text, window, cx),
             CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
+            CommandCenterEvent::OpenBehind(key, text) => {
+                self.open_behind(key, window, cx);
+                self.sync_command_center(cx);
+                if let Some((view, _)) = &self.command_center {
+                    view.update(cx, |view, cx| view.send_opened(text, window, cx));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// The message that waits for a folder to be chosen, now that one was.
+    pub(super) fn message_for_the_folder(&self, cx: &mut Context<Self>) -> Option<String> {
+        let (view, _) = self.command_center.as_ref()?;
+        view.update(cx, |view, _| view.take_first_message())
+    }
+
+    /// The explorer goes: the message that waited for its folder stays.
+    pub(super) fn no_folder_chosen(&self, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.no_folder(cx));
         }
     }
 
     /// Send `text` to a new session of the shown workspace, in a tab that
-    /// waits behind the Command center.
-    fn start_with(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// waits behind the Command center. With no workspace it waits for the
+    /// folder the explorer asks for.
+    pub(super) fn start_with(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((view, _)) = &self.command_center else {
             return;
         };
         let view = view.clone();
         if self.ask_for_workspace(window, cx) {
+            view.update(cx, |view, cx| {
+                view.wait_for_folder(text);
+                if !matches!(self.overlay, Some((Overlay::Explorer(_), _))) {
+                    view.no_folder(cx);
+                }
+            });
             return;
         }
         let pane = self.new_agent_pane(self.root(), None, None, false, window, cx);
@@ -86,7 +114,7 @@ impl Workspace {
         self.add_pane_tab(pane, window, cx);
         self.schedule_save(cx);
         view.update(cx, |view, cx| {
-            view.sent_to_new(SessionKey::Pane(pane), window, cx)
+            view.sent_to_new(SessionKey::Pane(pane), &agent, text, window, cx)
         });
         cx.notify();
     }

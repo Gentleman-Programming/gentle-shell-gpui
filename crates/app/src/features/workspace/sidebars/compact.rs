@@ -241,6 +241,7 @@ impl Workspace {
                             Some(TabStatus::NeedsYou) => ui::warning(),
                             Some(TabStatus::Running) => ui::accent(),
                             Some(TabStatus::DoneUnseen) => ui::success(),
+                            None if pane.is_some_and(|id| self.pane_failed(id, cx)) => ui::danger(),
                             None if asleep => ui::faint(),
                             None if selected => ui::fg(),
                             None => ui::muted(),

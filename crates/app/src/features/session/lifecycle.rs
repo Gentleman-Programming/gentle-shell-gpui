@@ -575,6 +575,7 @@ impl SessionView {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
                     this.backend.launching_session = None;
+                    this.sync_chrome(cx);
                     cx.notify();
                 });
                 return;
@@ -655,6 +656,7 @@ impl SessionView {
                             let _ = this.update(cx, |this, cx| {
                                 this.backend.status = BackendStatus::Failed(why);
                                 this.backend.launching_session = None;
+                                this.sync_chrome(cx);
                                 cx.notify();
                             });
                             return;

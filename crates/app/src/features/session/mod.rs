@@ -177,7 +177,7 @@ struct Chrome {
     /// yet the window must hear of it (issue #586).
     last_finished: (u64, u64),
     /// An agent that fails while idle changes nothing else here either.
-    own_agent_failed: bool,
+    failed: bool,
 }
 
 pub struct SessionView {
@@ -1263,7 +1263,7 @@ impl SessionView {
             skills: self.skill_dirs.len(),
             todo: self.todo_brief(cx),
             last_finished: self.last_finished(),
-            own_agent_failed: self.own_agent_failed(),
+            failed: self.agent_failed() || self.turn_error().is_some(),
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);

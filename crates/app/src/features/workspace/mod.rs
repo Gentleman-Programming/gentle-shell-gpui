@@ -288,7 +288,7 @@ impl Pane {
         changed
     }
 
-    /// Work out `done_unseen` anew; whether it changed. An agent known to
+    /// Work out `done_unseen` anew; whether it changed. A session known to
     /// have failed has no success to report, however its failure ends: only
     /// a run it finishes later does.
     fn sync_mark(&mut self, cx: &App) -> bool {
@@ -297,7 +297,7 @@ impl Pane {
         };
         let session = session.read(cx);
         let (run, finished_in) = session.last_finished();
-        if session.own_agent_failed() || session.listed_failed(cx) {
+        if session.failed(cx) {
             self.seen_run = run;
         }
         let done_unseen = self.seen_run != run && finished_in == session.conversation();

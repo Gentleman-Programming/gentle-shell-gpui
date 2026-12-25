@@ -9,7 +9,7 @@ use pi_rpc::remote::relay::SessionInfo;
 
 use super::*;
 use crate::features::remote;
-use crate::features::session::command_center::SubagentState;
+use crate::features::session::command_center::{SubagentState, listed_failure};
 
 /// How a session of [`Workspace::all_sessions`] opens. Once its tab is
 /// built, a [`Self::Saved`] session is a [`Self::Pane`].
@@ -143,12 +143,15 @@ impl Workspace {
                 space,
             } => {
                 let (state, asked_at) = saved_state(&pane, cx);
+                let failed = state == SessionState::Failed;
+                let info = listed_here(&pane, cx).filter(|_| failed);
                 Some(SessionEntry {
                     key: SessionKey::Saved { tab, leaf },
                     title: sidebars::saved_title(&pane, cx).to_string(),
                     machine: None,
                     workspace: space_site(space),
                     state,
+                    failure: info.map(|(_, info)| listed_failure(info, cx)),
                     running_subagents: 0,
                     subagents: 0,
                     asked_at,
@@ -163,6 +166,7 @@ impl Workspace {
                     self.machine_session_place(machine, info, cx)
                 };
                 let (state, asked_at) = listed_state(machine, info);
+                let failed = state == SessionState::Failed;
                 Some(SessionEntry {
                     key: SessionKey::Detached {
                         machine: machine.saved.fingerprint.clone(),
@@ -172,6 +176,7 @@ impl Workspace {
                     machine: (!here).then(|| machine_site(machine)),
                     workspace: workspace.unwrap_or_else(|| other_folders(cx)),
                     state,
+                    failure: failed.then(|| listed_failure(info, cx)),
                     running_subagents: 0,
                     subagents: 0,
                     asked_at,
@@ -200,6 +205,7 @@ impl Workspace {
             machines.find(|m| m.saved.fingerprint == at.machine)
         });
         let question = session.question();
+        let failure = session.failure(cx);
         let subagents = session.subagents();
         let running = subagents
             .iter()
@@ -231,12 +237,13 @@ impl Workspace {
             state: session_state(
                 question.is_some(),
                 session.is_running(),
-                session.own_agent_failed() || session.listed_failed(cx),
+                failure.is_some(),
                 pane.done_unseen,
                 session.listed_asleep(cx),
                 running,
                 session.message_waits(),
             ),
+            failure,
             running_subagents: running,
             subagents: subagents.len(),
             asked_at: question.map(|question| question.asked_at),
@@ -264,23 +271,52 @@ impl Workspace {
                 self.go_to_tab(*tab, window, cx);
             }
             SessionKey::Detached { machine, session } => {
-                let at = remote::get(cx).and_then(|state| {
-                    let mut machines = state.machines().iter();
-                    let machine = machines.find(|m| m.saved.fingerprint == *machine)?;
-                    let info = machine.sessions.iter().find(|s| s.id == *session)?;
-                    Some(remote::SessionRef {
-                        machine: machine.saved.fingerprint.clone(),
-                        machine_name: machine.saved.name.clone(),
-                        session: info.id.clone(),
-                        title: info.title.clone(),
-                    })
-                });
-                if let Some(at) = at {
+                if let Some(at) = session_ref(machine, session, cx) {
                     self.on_open_remote_session(&remote::OpenSession(at), window, cx);
                 }
             }
         }
     }
+
+    /// Give the session `key` names its tab, behind what is shown; it stays
+    /// without one when it is gone.
+    pub(super) fn open_behind(
+        &mut self,
+        key: &SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            SessionKey::Pane(_) => {}
+            SessionKey::Saved { tab, .. } => {
+                let place = self.spaces.iter().enumerate().find_map(|(space, found)| {
+                    let at = found.tabs.iter().position(|found| found.id == *tab)?;
+                    Some((space, at))
+                });
+                if let Some((space, tab)) = place {
+                    self.ensure_tab_built(space, tab, window, cx);
+                }
+            }
+            SessionKey::Detached { machine, session } => {
+                if let Some(at) = session_ref(machine, session, cx) {
+                    self.open_relay_session_behind(at, window, cx);
+                }
+            }
+        }
+    }
+}
+
+/// `session` as the machine whose key is `machine` lists it.
+fn session_ref(machine: &str, session: &str, cx: &App) -> Option<remote::SessionRef> {
+    let mut machines = remote::get(cx)?.machines().iter();
+    let machine = machines.find(|m| m.saved.fingerprint == machine)?;
+    let info = machine.sessions.iter().find(|s| s.id == session)?;
+    Some(remote::SessionRef {
+        machine: machine.saved.fingerprint.clone(),
+        machine_name: machine.saved.name.clone(),
+        session: info.id.clone(),
+        title: info.title.clone(),
+    })
 }
 
 /// A workspace of this computer.
@@ -308,15 +344,30 @@ fn other_folders(cx: &App) -> Site {
 }
 
 /// What the session of `pane`, saved in a tab not built yet, does and since
-/// when it asks, as this computer's server last listed it.
+/// when it asks, as this computer's server last listed it. With nothing going
+/// on there, its last turn isn't known until its tab is opened.
 fn saved_state(pane: &SavedPane, cx: &App) -> (SessionState, Option<u64>) {
-    let listed = pane.served.as_deref().and_then(|id| {
-        let mut machines = remote::get(cx)?.machines().iter();
-        let machine = machines.find(|machine| machine.saved.is_this_machine())?;
-        let info = machine.sessions.iter().find(|info| info.id == id)?;
-        Some(listed_state(machine, info))
-    });
-    listed.unwrap_or((SessionState::Idle, None))
+    match listed_here(pane, cx).map(|(machine, info)| listed_state(machine, info)) {
+        None | Some((SessionState::Idle, _)) => (SessionState::Unopened, None),
+        Some(listed) => listed,
+    }
+}
+
+/// The session of `pane` as this computer's server last listed it.
+fn listed_here<'a>(
+    pane: &SavedPane,
+    cx: &'a App,
+) -> Option<(&'a remote::Machine, &'a SessionInfo)> {
+    let id = pane.served.as_deref()?;
+    let mut machines = remote::get(cx)?.machines().iter();
+    let machine = machines.find(|machine| machine.saved.is_this_machine())?;
+    let info = machine.sessions.iter().find(|info| info.id == id)?;
+    Some((machine, info))
+}
+
+/// Whether the session of `pane`, in a tab not built yet, failed.
+pub(super) fn saved_failed(pane: &SavedPane, cx: &App) -> bool {
+    saved_state(pane, cx).0 == SessionState::Failed
 }
 
 /// Whether the session of `pane`, in a tab not built yet, waits for the user.
@@ -441,7 +492,7 @@ mod tests {
         };
         let there = other_machine.fingerprint.as_str();
         workspace.read_with(&cx, |ws, cx| {
-            use SessionState::{Asleep, Idle, NeedsYou, Working};
+            use SessionState::{Asleep, NeedsYou, Unopened, Working};
             let other = language::text(cx, "workspace.sidebar.other_folders");
             let on_box = Some(other_machine.name.clone());
             let found: Vec<_> = ws
@@ -458,8 +509,8 @@ mod tests {
                 found,
                 [
                     (tab(11), None, a.clone(), NeedsYou, Some(7)),
-                    (tab(12), None, a.clone(), Idle, None),
-                    (tab(21), None, b, Idle, None),
+                    (tab(12), None, a.clone(), Unopened, None),
+                    (tab(21), None, b, Unopened, None),
                     (detached(THIS_MACHINE, "loose"), None, a, NeedsYou, Some(7)),
                     (
                         detached(THIS_MACHINE, "elsewhere"),
@@ -730,7 +781,7 @@ mod tests {
         // How many there are is of all of them, not of the ones found.
         assert!(heard(&mut cx).contains("9 sessions · 2 machines"));
         click("command-center-card-5", &mut cx);
-        assert!(heard(&mut cx).contains("Its tab isn't open yet"));
+        assert!(heard(&mut cx).contains("Open it to read it and answer"));
         assert!(at_home(&workspace, &mut cx));
         assert_eq!(started.get(), 0);
         for server in &servers {

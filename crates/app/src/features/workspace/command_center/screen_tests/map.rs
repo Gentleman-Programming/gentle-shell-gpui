@@ -8,7 +8,7 @@ use super::*;
 
 impl Home {
     /// Workspace A with `count` more tabs, not built, called "Quiet 0" on.
-    fn with_quiet(cx: &mut TestAppContext, count: usize) -> Self {
+    pub(super) fn with_quiet(cx: &mut TestAppContext, count: usize) -> Self {
         let mut home = Self::new(cx);
         act(&home.workspace, &mut home.cx, |ws, _, cx| {
             for n in 0..count {
@@ -68,12 +68,12 @@ impl Home {
     }
 
     #[track_caller]
-    fn bounds(&mut self, part: &'static str) -> Bounds<Pixels> {
+    pub(super) fn bounds(&mut self, part: &'static str) -> Bounds<Pixels> {
         let bounds = self.cx.debug_bounds(part);
         bounds.unwrap_or_else(|| panic!("no {part}"))
     }
 
-    fn point_at(&mut self, part: &'static str) {
+    pub(super) fn point_at(&mut self, part: &'static str) {
         let at = self.bounds(part).center();
         self.cx
             .simulate_mouse_move(at, None::<gpui_kit::MouseButton>, Modifiers::none());
@@ -126,7 +126,7 @@ impl Home {
         nodes[0]["aria"]["label"].as_str().unwrap().to_owned()
     }
 
-    fn wheel(&mut self, part: &'static str, y: f32) {
+    pub(super) fn wheel(&mut self, part: &'static str, y: f32) {
         let position = self.bounds(part).center();
         self.cx.simulate_event(ScrollEvent {
             position,
@@ -252,7 +252,7 @@ fn a_big_group_folds_and_unfolds(cx: &mut TestAppContext) {
     };
     assert_eq!(titles(&mut home).len(), 2, "{:?}", titles(&mut home));
     let fold = home.heard_of("command-center-fold");
-    assert_eq!(fold[0].0, "Show 1 working · 5 idle");
+    assert_eq!(fold[0].0, "Show 1 working · 5 not opened yet");
     home.point_at("command-center-fold-A");
     let line = home.bounds("command-center-fold-A").top();
     home.click("command-center-fold-A");
@@ -261,7 +261,7 @@ fn a_big_group_folds_and_unfolds(cx: &mut TestAppContext) {
     assert_eq!(home.bounds("command-center-fold-A").top(), line);
     assert_eq!(
         home.heard_of("command-center-fold")[0].0,
-        "Fold 1 working · 5 idle"
+        "Fold 1 working · 5 not opened yet"
     );
     home.at_tab(11);
     home.back_home();
@@ -290,7 +290,7 @@ fn a_session_is_found_by_its_name(cx: &mut TestAppContext) {
     home.types("quiet 3");
     home.redraw();
     let cards = home.heard_of("command-center-card");
-    assert_eq!(cards, [("Quiet 3, idle".to_string(), false)]);
+    assert_eq!(cards, [("Quiet 3, not opened yet".to_string(), false)]);
     assert!(home.heard_of("command-center-fold").is_empty());
     // A digit is text there too.
     home.ask(ONE, "o", confirm());
@@ -363,7 +363,7 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
     home.keys("tab tab tab tab");
     assert!(home.active().starts_with("1. One"));
     home.keys("down");
-    assert_eq!(home.active(), "Show 41 idle");
+    assert_eq!(home.active(), "Show 1 idle · 40 not opened yet");
     home.keys("enter");
     home.redraw();
     home.keys("down");
@@ -805,7 +805,7 @@ fn the_arrows_go_to_the_row_that_takes_the_place(cx: &mut TestAppContext) {
     home.click("command-center-message");
     home.keys("tab tab tab tab end up up up");
     home.redraw();
-    assert_eq!(home.active(), "Quiet 57, idle");
+    assert_eq!(home.active(), "Quiet 57, not opened yet");
     let close = |home: &mut Home, space: usize, tab: usize| {
         act(&home.workspace, &mut home.cx, |ws, _, cx| {
             ws.spaces[space].tabs.remove(tab);
@@ -813,12 +813,12 @@ fn the_arrows_go_to_the_row_that_takes_the_place(cx: &mut TestAppContext) {
         });
     };
     close(&mut home, 0, 59);
-    assert_eq!(home.active(), "Quiet 58, idle");
+    assert_eq!(home.active(), "Quiet 58, not opened yet");
     assert!(home.in_sight("command-center-card-59"));
     home.keys("end");
     assert_eq!(home.active(), "Three, idle");
     close(&mut home, 1, 0);
-    assert_eq!(home.active(), "Quiet 59, idle");
+    assert_eq!(home.active(), "Quiet 59, not opened yet");
     assert!(home.in_sight("command-center-card-60"));
     home.keys("enter");
     home.redraw();

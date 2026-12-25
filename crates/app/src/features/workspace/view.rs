@@ -1,6 +1,6 @@
 //! Title bar chrome, tabs, pane tree and pane rendering.
 
-use super::all_sessions::saved_needs_you;
+use super::all_sessions::{saved_failed, saved_needs_you};
 use super::badge::{Mark, workspace_avatar};
 use super::menu::WorkspaceMenuSource;
 use super::tab_panel::TabMenu;
@@ -36,12 +36,27 @@ impl Workspace {
             .is_some_and(|session| session.read(cx).listed_asleep(cx))
     }
 
-    /// A pane's session is listed stopped, failing, on its own machine.
+    /// A pane's session failed: its agent, or its last turn.
     pub(super) fn pane_failed(&self, id: PaneId, cx: &App) -> bool {
         self.panes
             .get(&id)
             .and_then(|pane| pane.session.as_ref())
-            .is_some_and(|session| session.read(cx).listed_failed(cx))
+            .is_some_and(|session| session.read(cx).failed(cx))
+    }
+
+    /// A session of `tab` failed; of one not built yet, as its server lists
+    /// it.
+    pub(super) fn tab_failed(&self, tab: &Tab, cx: &App) -> bool {
+        match &tab.state {
+            TabState::Built { tree, .. } => {
+                let mut panes = tree.leaves().into_iter();
+                panes.any(|id| self.pane_failed(id, cx))
+            }
+            TabState::Unbuilt(saved) => {
+                let panes = saved.layout.leaves();
+                panes.iter().any(|pane| saved_failed(pane, cx))
+            }
+        }
     }
 
     /// The sleep mark shared by horizontal tabs and the workspace navigator.
@@ -295,6 +310,7 @@ impl Workspace {
                     .map(|(i, tab)| {
                         let active = Some(i) == shown;
                         let status = self.strip_status(tab, cx);
+                        let failed = self.tab_failed(tab, cx);
                         let asleep = self.tab_asleep(tab, cx);
                         let focused = tab.focused();
                         let saved = tab.state.saved_focused();
@@ -425,6 +441,14 @@ impl Workspace {
                                                 .bg(ui::accent()),
                                         )
                                         .into_any_element(),
+                                        // It outranks a success, as in a row
+                                        // of the sidebar.
+                                        Some(TabStatus::DoneUnseen) | None if failed => div()
+                                            .debug_selector(|| "tab-failed".into())
+                                            .size(rems(7. / 16.))
+                                            .rounded_full()
+                                            .bg(ui::danger())
+                                            .into_any_element(),
                                         Some(TabStatus::DoneUnseen) => div()
                                             .size(rems(7. / 16.))
                                             .rounded_full()
@@ -1720,16 +1744,16 @@ pub(super) mod tests {
                     let tab = space.tabs.iter().find(|tab| tab.focused() == Some(agent));
                     let rows = ws.sidebar_tabs(0, cx);
                     let row = rows.iter().find(|row| row.pane == Some(agent)).unwrap();
-                    assert!(!row.failed, "no red dot of its own");
-                    [
+                    let done = [
                         ws.strip_status(tab.unwrap(), cx) == Some(TabStatus::DoneUnseen),
                         row.done_unseen,
                         ws.space_activity(space, cx).done == 1,
                         drawn,
-                    ]
+                    ];
+                    (done, row.failed)
                 })
             };
-            assert_eq!(shown(&mut cx), [true; 4], "{what}: finished unseen");
+            assert_eq!(shown(&mut cx), ([true; 4], false), "{what}: finished");
 
             if let Some(event) = event {
                 feed(&session, [event], &mut cx);
@@ -1749,11 +1773,16 @@ pub(super) mod tests {
                 }
             }
             let is = shown(&mut cx);
-            if is != [served || what == "exited 0"; 4] {
+            let fine = served || what == "exited 0";
+            if is != ([fine; 4], !fine) {
                 wrong.push((what, is));
             }
         }
-        assert_eq!(wrong, [], "[strip, row, workspace, drawn] finished");
+        assert_eq!(
+            wrong,
+            [],
+            "([strip, row, workspace, drawn] finished, red row)"
+        );
     }
 
     /// Issue #586 (review): a tab saved with a session of this machine's
@@ -1912,7 +1941,7 @@ done
         list(Listed::Idle, &mut cx);
         session.update(&mut cx, |session, cx| session.rename("crash".into(), cx));
         wait("alive", &mut cx, &|session| !up(session), &session);
-        check("its process crashed", unmarked, &mut cx);
+        check("its process crashed", ([false; 3], true), &mut cx);
         session.update_in(&mut cx, |session, window, cx| {
             session.restart_for_update(window, cx)
         });

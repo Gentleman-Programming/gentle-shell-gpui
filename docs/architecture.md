@@ -186,7 +186,7 @@ workspace/
 ├── panes.rs        # create, split, focus and close panes
 ├── closed.rs       # reopening closed panes and tabs where they were
 ├── spaces.rs       # named workspaces
-├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it, the sessions its screen lists and the new ones it starts (the screen itself: `features/command_center/`)
+├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it, the sessions its screen lists, and the ones a message starts or opens behind it (the screen itself: `features/command_center/`)
 ├── all_sessions.rs # every session the app knows, each once (tabs built or not, and what the servers list without a tab), and opening one by its key
 ├── menu.rs         # right-click menus (workspace, tab, empty area) and inline workspace rename
 ├── tabs.rs         # tabs and renaming

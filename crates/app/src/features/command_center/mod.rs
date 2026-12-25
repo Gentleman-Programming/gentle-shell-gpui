@@ -37,6 +37,9 @@ pub enum CommandCenterEvent {
     NewSession(String),
     /// Show a session in its tab.
     Open(SessionKey),
+    /// Give a session with no tab open its own, behind this screen, and this
+    /// message, which [`CommandCenter::send_opened`] sends.
+    OpenBehind(SessionKey, String),
 }
 
 pub struct CommandCenter {
@@ -60,6 +63,10 @@ pub struct CommandCenter {
     titles: HashMap<Talk, String>,
     /// One for each session at most.
     own_words: Vec<OwnWords>,
+    /// A first message, while the user chooses the folder it goes to.
+    first: Option<String>,
+    /// The messages taken by sessions whose agent isn't up yet.
+    on_the_way: Vec<OnTheWay>,
     /// What came of the last message, under the field.
     sent: Option<Note>,
     /// What came of the last answer, in the panel.
@@ -146,12 +153,25 @@ struct OwnWords {
     _agent: Subscription,
 }
 
+/// A message that waits for the agent of its session. Until it has it, it is
+/// the user's: it goes back to its field when it can't arrive.
+struct OnTheWay {
+    /// Whose field it was written in.
+    from: Option<Talk>,
+    key: SessionKey,
+    text: String,
+    agent: WeakEntity<SessionView>,
+    _agent: Subscription,
+}
+
 /// Something to say about what was just sent.
 struct Note {
     text: String,
     refused: bool,
     /// The session it went to, to open it.
     open: Option<SessionKey>,
+    /// The session whose question the message didn't answer, if it has one.
+    to: Option<SessionKey>,
 }
 
 impl Note {
@@ -160,6 +180,7 @@ impl Note {
             text,
             refused: false,
             open: None,
+            to: None,
         }
     }
 
@@ -168,6 +189,7 @@ impl Note {
             text,
             refused: true,
             open: None,
+            to: None,
         }
     }
 }
@@ -199,6 +221,8 @@ impl CommandCenter {
             answers: Vec::new(),
             titles: HashMap::new(),
             own_words: Vec::new(),
+            first: None,
+            on_the_way: Vec::new(),
             sent: None,
             answered: None,
             panel_focus: cx.focus_handle(),
@@ -339,11 +363,13 @@ impl CommandCenter {
         }
     }
 
-    /// The screen is shown again: the panel reads what is asked now, unless
-    /// the user was answering something else.
-    pub fn shown(&mut self, cx: &mut Context<Self>) {
+    /// The screen is shown again, from its top: the panel reads what is asked
+    /// now, unless the user was answering something else.
+    pub fn shown(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.had_keyboard = None;
-        self.map.had_focus = false;
+        self.map.back_to_top(window);
+        self.page.set_offset(Point::default());
+        self.map_at.set(None);
         if let Some(talk) = self.target() {
             let reading = self.to_read(&talk, cx);
             if let Some(chosen) = &mut self.chosen {
@@ -676,7 +702,15 @@ impl CommandCenter {
 
     /// The field for the session talked to.
     fn message(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
-        let target = self.target();
+        self.message_for(self.target(), window, cx)
+    }
+
+    fn message_for(
+        &mut self,
+        target: Option<Talk>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
         if let Some((_, field)) = self.messages.iter().find(|(to, _)| *to == target) {
             return field.input.clone();
         }
@@ -703,9 +737,13 @@ impl CommandCenter {
             return;
         };
         let agent = match self.place(&talk, cx) {
-            Place::Here => self
-                .agent(&talk.key)
-                .ok_or("command_center.refused.unopened"),
+            Place::Here => match self.agent(&talk.key) {
+                Some(agent) => Ok(agent),
+                None => {
+                    cx.emit(CommandCenterEvent::OpenBehind(talk.key, text));
+                    return;
+                }
+            },
             Place::Moved => Err("command_center.moved"),
             Place::Away => Err("command_center.refused.away"),
             Place::Closed => Err("command_center.closed"),
@@ -717,23 +755,163 @@ impl CommandCenter {
                 return;
             }
         };
-        let taken = agent.update(cx, |agent, cx| agent.send_message(&text, window, cx));
+        self.give(talk, &agent, &text, window, cx);
+    }
+
+    /// The session talked to has its tab now: send it `text`.
+    pub fn send_opened(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = self.target();
+        let agent = talk.as_ref().and_then(|talk| self.agent(&talk.key));
+        if let (Some(talk), Some(agent)) = (talk, agent) {
+            self.give(talk, &agent, text, window, cx);
+        } else {
+            let why = language::text(cx, "command_center.refused.no_tab");
+            self.sent = Some(Note::refused(why));
+        }
+        cx.notify();
+    }
+
+    /// Send `text`, written for `talk`, to its `agent`.
+    fn give(
+        &mut self,
+        talk: Talk,
+        agent: &Entity<SessionView>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let taken = agent.update(cx, |agent, cx| agent.send_message(text, window, cx));
         self.sent = Some(match taken {
             Ok(when) => {
+                let input = self.message_for(Some(talk.clone()), window, cx);
                 input.update(cx, |input, cx| input.set_value("", window, cx));
+                if when == Taken::OnceUp {
+                    self.follow_message(Some(talk.clone()), talk.key.clone(), agent, text, cx);
+                }
                 let said = match when {
                     Taken::Now => "command_center.sent",
                     Taken::OnceUp => "command_center.sent_once_up",
                 };
                 let said = language::text(cx, said).replace("{}", &self.title(&talk));
-                Note::said(said)
+                Note {
+                    to: Some(talk.key),
+                    ..Note::said(said)
+                }
             }
             Err(why) => Note::refused(refusal(why, cx)),
         });
     }
 
-    /// The message for a new session went to `key`, in the shown workspace.
-    pub fn sent_to_new(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+    /// Wait for `agent`, of the session `key`, to get `text`.
+    fn follow_message(
+        &mut self,
+        from: Option<Talk>,
+        key: SessionKey,
+        agent: &Entity<SessionView>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let to = key.clone();
+        let got = cx.observe(agent, move |this, agent, cx| {
+            if !agent.read(cx).holds_message() {
+                this.on_the_way.retain(|message| message.agent != agent);
+                this.arrived(&to, cx);
+            }
+            cx.notify();
+        });
+        self.on_the_way.push(OnTheWay {
+            from,
+            key,
+            text: text.to_string(),
+            agent: agent.downgrade(),
+            _agent: got,
+        });
+    }
+
+    /// The agent of `key` got the message: the note no longer says that it
+    /// waits.
+    fn arrived(&mut self, key: &SessionKey, cx: &App) {
+        let Some(talk) = self.target().filter(|talk| talk.key == *key) else {
+            return;
+        };
+        let said = language::text(cx, "command_center.sent").replace("{}", &self.title(&talk));
+        if let Some(note) = &mut self.sent
+            && note.to.as_ref() == Some(key)
+        {
+            note.text = said;
+        }
+    }
+
+    /// Take back the messages whose session closed, or whose agent stopped,
+    /// before it got them.
+    fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for message in std::mem::take(&mut self.on_the_way) {
+            let open = self.entry(&message.key).is_some();
+            let text = match message.agent.upgrade() {
+                Some(agent) if open && agent.read(cx).message_waits() => {
+                    self.on_the_way.push(message);
+                    continue;
+                }
+                Some(agent) => agent.update(cx, |agent, _| agent.take_waiting_message()),
+                None => Some(message.text),
+            };
+            let Some(mut text) = text else {
+                continue;
+            };
+            let input = self.message_for(message.from.clone(), window, cx);
+            input.update(cx, |input, cx| {
+                if !input.value().trim().is_empty() {
+                    text = format!("{text}\n{}", input.value());
+                }
+                input.set_value(text, window, cx)
+            });
+            let mut why = language::text(
+                cx,
+                match open {
+                    true => "command_center.refused.not_up",
+                    false => "command_center.refused.closed",
+                },
+            );
+            if message.from != self.target() {
+                let whose = match &message.from {
+                    Some(talk) => self.title(talk),
+                    None => language::text(cx, "command_center.new_session"),
+                };
+                why = format!("{whose}: {why}");
+            }
+            self.sent = Some(Note::refused(why));
+        }
+    }
+
+    /// The first message waits for the folder the user is to choose.
+    pub fn wait_for_folder(&mut self, text: &str) {
+        self.first = Some(text.to_string());
+    }
+
+    /// The message that waits for a folder, which was chosen.
+    pub fn take_first_message(&mut self) -> Option<String> {
+        self.first.take()
+    }
+
+    /// No folder was chosen: a message that waited for one stays.
+    pub fn no_folder(&mut self, cx: &mut Context<Self>) {
+        if self.first.take().is_some() {
+            let why = language::text(cx, "command_center.refused.no_folder");
+            self.sent = Some(Note::refused(why));
+            cx.notify();
+        }
+    }
+
+    /// `text`, for a new session, went to `key`, in the shown workspace.
+    pub fn sent_to_new(
+        &mut self,
+        key: SessionKey,
+        agent: &Entity<SessionView>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_message(None, key.clone(), agent, text, cx);
         if let Some((_, field)) = self.messages.iter().find(|(to, _)| to.is_none()) {
             field
                 .input
@@ -755,6 +933,25 @@ impl CommandCenter {
             _ => language::text(cx, "command_center.refused.new"),
         };
         self.sent = Some(Note::refused(why));
+        cx.notify();
+    }
+
+    /// Go to the question of the session talked to, to answer it.
+    fn go_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(talk) = self.target().filter(|_| self.pressed()) else {
+            return;
+        };
+        let reading = self.to_read(&talk, cx);
+        if let Some(chosen) = &mut self.chosen {
+            chosen.reading = reading;
+        }
+        match self.read() {
+            Some((_, question)) if self.answer_shown(&talk, &question, cx) => {
+                let input = self.answer_field(&talk, &question, window, cx);
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            _ => self.panel_focus.focus(window, cx),
+        }
         cx.notify();
     }
 

@@ -21,6 +21,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
@@ -427,10 +428,22 @@ impl Workspace {
             &view,
             window,
             |this, _, event: &ExplorerEvent, window, cx| {
+                // The Command center's message that waited for this folder.
+                let message = match event {
+                    ExplorerEvent::OpenAgent(_) | ExplorerEvent::OpenTerminal(_) => {
+                        this.message_for_the_folder(cx)
+                    }
+                    _ => None,
+                };
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.show_command_center(window, cx);
+                            this.start_with(&message, window, cx);
+                            return;
+                        }
                         // "Open Gentle Shell in this folder": a workspace that
                         // has no agent yet gets one; one that has is shown.
                         if !this.agent_tabs().contains(&true) {
@@ -439,6 +452,9 @@ impl Workspace {
                     }
                     ExplorerEvent::OpenTerminal(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.start_with(&message, window, cx);
+                        }
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
