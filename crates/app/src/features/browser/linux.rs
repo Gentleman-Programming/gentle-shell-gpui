@@ -214,13 +214,13 @@ fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
             }
         }
     });
-    // The page never got there and the one before stays.
+    // The page never got there and the one before stays. Any address: a
+    // redirect may have left Outlook by then, and a load dropped for one of
+    // Outlook fails before that one is asked about.
     page.connect_load_failed({
-        let (safari, settle) = (safari.clone(), settle.clone());
-        move |page, _, url, _| {
-            if safari(url).is_some() {
-                settle(page);
-            }
+        let settle = settle.clone();
+        move |page, _, _, _| {
+            settle(page);
             false
         }
     });
