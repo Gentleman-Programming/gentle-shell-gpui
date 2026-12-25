@@ -24,7 +24,7 @@ use gpui_kit::*;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
-use super::layout::{control, field, section, section_described, setting, stacked};
+use super::layout::{control, field, section, section_described, setting, stacked, switch};
 use crate::features::remote;
 use crate::features::workspace::remote_close;
 use crate::shared::{button::ActionButton, language, qr, ui};
@@ -355,6 +355,8 @@ pub(super) struct RemoteUi {
     /// The new name of the machine being renamed, whose key is `renaming`.
     machine_name: Entity<InputState>,
     renaming: Option<String>,
+    /// The machine whose agents' switch waits for a yes ([`agents`]).
+    linking: Option<String>,
     /// Why the name typed was refused.
     name_refused: Option<&'static str>,
     /// The add count last seen: a newer one clears `machine_add`.
@@ -469,6 +471,7 @@ impl RemoteUi {
             machine_device,
             machine_name,
             renaming: None,
+            linking: None,
             name_refused: None,
             seen_adds: remote::get(cx).map_or(0, |state| state.adds()),
             ntfy_url,
@@ -1392,6 +1395,7 @@ impl SettingsView {
                 |(ix, (saved, connection, sessions, open_error, host, idle_timeout))| {
                     v_flex()
                         .child(self.machine_row(ix, &saved, &connection, host, cx))
+                        .children(self.agents_rows(ix, &saved, cx))
                         .children(idle_timeout)
                         .when(!saved.is_this_machine(), |rows| {
                             rows.children(self.new_session_row(
@@ -1831,6 +1835,7 @@ impl HostPart {
     }
 }
 
+mod agents;
 #[cfg(test)]
 mod host_offer_tests;
 #[cfg(test)]

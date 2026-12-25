@@ -3582,6 +3582,165 @@ exec /bin/cat >/dev/null
 
     #[cfg(unix)]
     #[gpui::test]
+    fn agents_of_two_machines_are_linked_from_their_row(cx: &mut TestAppContext) {
+        use gentle_core::remote_machines::{SshAddress, THIS_MACHINE};
+        use gpui_kit::{Modifiers, VisualTestContext, px, size};
+        use pi_rpc::remote::intercom::{Ask, Link, LinkState, State};
+        use pi_rpc::remote::{Connection, Stream};
+        use serde_json::json;
+        use std::{
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+
+        use crate::features::remote;
+
+        fn relay_pair() -> (Connection, Connection) {
+            let (desktop, relay) = UnixStream::pair().unwrap();
+            (
+                Connection::plain(Stream::Unix(desktop), "desktop".into()).unwrap(),
+                Connection::plain(Stream::Unix(relay), "relay".into()).unwrap(),
+            )
+        }
+
+        /// Answer both servers' asks until `selector` shows.
+        fn until(
+            cx: &mut VisualTestContext,
+            servers: &mut [(Connection, State); 2],
+            selector: &'static str,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                for (relay, state) in servers.iter_mut() {
+                    let incoming = relay.incoming();
+                    while let Ok(message) = incoming.try_recv() {
+                        let Ok(ask) = Ask::parse(&message) else {
+                            continue;
+                        };
+                        let link = |state| move |address| Link { address, state };
+                        match ask {
+                            Ask::Finish { address } => {
+                                state.links = vec![link(LinkState::On)(address)]
+                            }
+                            Ask::Stop { .. } => state.links.clear(),
+                            _ => {}
+                        }
+                        let mut answer = state.message();
+                        answer["id"] = message["id"].clone();
+                        if message["do"] == "invite" {
+                            answer["token"] = json!("gss_x");
+                            answer["fingerprint"] = json!("abc");
+                        }
+                        relay.send(&answer).unwrap();
+                    }
+                }
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                if cx.debug_bounds(selector).is_some() {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no {selector}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let press_space = |cx: &mut VisualTestContext| {
+            let keystroke = gpui_kit::Keystroke::parse("space").unwrap();
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+        };
+        const OFF: &str = "remote-agents:ssh://me@studio:false:";
+        const ON: &str = "remote-agents:ssh://me@studio:true:";
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            // Into view first: the body clips what it scrolls.
+            let body = cx.debug_bounds("settings-body").expect("settings body");
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            if !body.contains(&at) {
+                cx.simulate_event(gpui_kit::ScrollEvent {
+                    position: body.center(),
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                        px(0.),
+                        body.center().y - at.y,
+                    )),
+                    ..Default::default()
+                });
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, Modifiers::none());
+        };
+
+        let (settings, mut cx) = settings_capture_window(cx);
+        let studio = remote::SavedMachine::over_ssh(&SshAddress::parse("me@studio").unwrap());
+        let hello = json!({"type": "hello", "version": 1, "exec": true, "intercom": true});
+        let (here, here_relay) = relay_pair();
+        let (there, there_relay) = relay_pair();
+        cx.update(|_, cx| {
+            remote::load(None, None, false, cx);
+            remote::set_this_machine(remote::MachineState::Connecting, cx);
+            remote::reconnect(THIS_MACHINE, Some(here), &hello, cx);
+            let (placeholder, _peer) = relay_pair();
+            remote::serve_machine(studio.clone(), placeholder, &hello, Vec::new(), cx);
+            remote::reconnect(&studio.fingerprint, Some(there), &hello, cx);
+            settings.update(cx, |settings, cx| settings.show_remote_access(cx));
+        });
+        // Narrow: the switch and the question still fit.
+        cx.simulate_resize(size(px(560.), px(900.)));
+        let state = |last: u8, by_hand: bool| State {
+            address: Some([100, 64, 0, last].into()),
+            port: 47473,
+            name: format!("m{last}"),
+            receives: true,
+            by_hand,
+            ..State::default()
+        };
+        let mut servers = [(here_relay, state(1, false)), (there_relay, state(2, true))];
+        until(&mut cx, &mut servers, OFF);
+        // Asked in place before the first time; no answer changes nothing.
+        click(OFF, &mut cx);
+        until(&mut cx, &mut servers, "remote-agents-question");
+        let cancel = cx.debug_bounds("remote-agents-cancel").unwrap();
+        assert!(cancel.right() <= px(560.), "{cancel:?}");
+        click("remote-agents-cancel", &mut cx);
+        until(&mut cx, &mut servers, OFF);
+        assert!(cx.debug_bounds("remote-agents-question").is_none());
+        // By keyboard, from the switch the click leaves focused: asked, taken
+        // back, asked again.
+        click(OFF, &mut cx);
+        until(&mut cx, &mut servers, "remote-agents-question");
+        press_space(&mut cx);
+        until(&mut cx, &mut servers, OFF);
+        assert!(cx.debug_bounds("remote-agents-question").is_none());
+        press_space(&mut cx);
+        until(&mut cx, &mut servers, "remote-agents-question");
+        click("remote-agents-turn-on", &mut cx);
+        cx.run_until_parked();
+        until(&mut cx, &mut servers, ON);
+        assert!(cx.debug_bounds("remote-agents-question").is_none());
+        // Its intercom stopped there: said under it, with what to do.
+        servers[1].1.failed = Some("not_running".into());
+        servers[1].0.send(&servers[1].1.message()).unwrap();
+        until(&mut cx, &mut servers, "remote-agents-again");
+        servers[1].1.failed = None;
+        click("remote-agents-again", &mut cx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cx.debug_bounds("remote-agents-again").is_some() {
+            assert!(Instant::now() < deadline, "the notice stays");
+            until(&mut cx, &mut servers, ON);
+        }
+        // Off at once, and on again without the question.
+        click(ON, &mut cx);
+        until(&mut cx, &mut servers, OFF);
+        click(OFF, &mut cx);
+        until(&mut cx, &mut servers, ON);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn hibernation_idle_timeout_configuration_follows_the_owner_relay(cx: &mut TestAppContext) {
         use gentle_core::remote_machines::{SshAddress, THIS_MACHINE};
         use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size};

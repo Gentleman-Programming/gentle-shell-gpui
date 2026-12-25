@@ -33,7 +33,7 @@ if [ "$1" = intercom ]; then
       [ -f old ] && { said 'gentle-shell intercom: expected serve, pair' >&2; exit 2; }
       said 'gentle-shell intercom: expected serve, pair, link, unlink, peers, devices, revoke, trust or untrust' >&2; exit 2 ;;
     serve)
-      [ -f theirs ] && { said 'gentle-shell intercom: An intercom daemon is already listening on /x' >&2; exit 1; }
+      [ -f theirs ] && { said 'gentle-shell intercom: An intercom daemon is already listening on '"$PWD/theirs.sock" >&2; exit 1; }
       [ -f fail-serve ] && { said 'gentle-shell intercom: boom' >&2; exit 1; }
       said "$$" >> serve.pids; said "$PPID" > server.pid
       port=${3##*:}
@@ -561,6 +561,27 @@ fn an_intercom_that_listens_and_dies_is_not_restarted_for_ever() {
     assert_eq!(done(&on_a, Ask::Start).failed, None);
 }
 
+/// The intercom a person started on `machine`, as others see it: its socket
+/// and, where the server would have its own, its port.
+struct Theirs {
+    _socket: std::os::unix::net::UnixListener,
+    port: Option<std::net::TcpListener>,
+}
+
+impl Theirs {
+    fn start(machine: &Machine, port: u16) -> Self {
+        machine.put("theirs", "");
+        std::fs::create_dir_all(machine.dir.join("state")).unwrap();
+        let saved = json!({"port": port, "machines": []}).to_string();
+        std::fs::write(machine.dir.join("state/intercom.json"), saved).unwrap();
+        let socket = machine.dir.join("home/theirs.sock");
+        Self {
+            _socket: std::os::unix::net::UnixListener::bind(socket).unwrap(),
+            port: Some(std::net::TcpListener::bind((machine.address, port)).unwrap()),
+        }
+    }
+}
+
 /// `machine`'s server ends with no chance to stop anything: its intercom's
 /// process, which lives on.
 fn hard_stop(machine: &Machine) -> String {
@@ -628,7 +649,7 @@ fn a_process_that_may_not_be_its_own_is_left_alone() {
 #[test]
 fn what_a_person_turned_on_by_hand_stays() {
     let (a, b) = two("hand");
-    a.put("theirs", "");
+    let _theirs = Theirs::start(&a, 47481);
     // Even under the name this server would give it.
     a.put("by-hand", "project\n");
     a.put("peers/two", "by hand\n");
@@ -779,18 +800,55 @@ fn an_agent_that_answers_too_late_is_still_known_as_its_own() {
 #[test]
 fn a_persons_intercom_that_ends_is_replaced() {
     let (a, b) = two("ends");
-    a.put("theirs", "");
+    let theirs = Theirs::start(&a, 47482);
     let (on_a, on_b) = (a.client(), b.client());
     a.open(&on_a);
-    turn_on((&a, &on_a), (&b, &on_b));
+    let sides = [((&a, &on_a), (&b, &on_b)), ((&b, &on_b), (&a, &on_a))];
+    for (giver, holder) in sides {
+        give(giver, holder);
+    }
+    // A link that takes its time is still one.
+    std::thread::sleep(Duration::from_secs(32));
+    for ((_, client), (other, _)) in sides {
+        let address = other.address;
+        done(client, Ask::Finish { address });
+    }
     until("reached", || a.read("asked") == "on project\n");
     assert!(state(&on_a).by_hand);
     a.take("theirs");
+    drop(theirs);
     until_in(45, "its own", || a.read("serve.pids").lines().count() == 1);
     until("reached again", || {
         a.read("asked") == "on project\non project\n"
     });
     assert!(!state(&on_a).by_hand);
+}
+
+#[test]
+fn a_persons_intercom_at_another_address_is_said_and_left_alone() {
+    let (a, b) = two("away");
+    let mut theirs = Theirs::start(&a, 47483);
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("reached", || a.read("asked") == "on project\n");
+    let served = || a.read("argv").matches("serve --bind").count();
+    let before = served();
+    // Nobody can write to it at this machine's address now.
+    theirs.port = None;
+    until_in(45, "said", || {
+        state(&on_a).failed.as_deref() == Some("by_hand_elsewhere")
+    });
+    std::thread::sleep(Duration::from_secs(32));
+    assert_eq!(served(), before, "it is alive: nothing starts");
+    assert_eq!(a.read("asked"), "on project\n", "nor is asked again");
+    assert!(state(&on_a).by_hand);
+    // And a link can't start with one there.
+    let refused = ask(&on_a, Ask::Start);
+    assert_eq!(
+        intercom::failure(&refused).map(|(code, _)| code),
+        Some("by_hand_elsewhere")
+    );
 }
 
 #[test]

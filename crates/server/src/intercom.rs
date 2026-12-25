@@ -174,6 +174,14 @@ enum Reach {
     Old,
 }
 
+/// The intercom that runs after asking for one.
+enum Ran {
+    /// This server's, and its port.
+    Ours(Child, u16),
+    /// A person's, and its local socket.
+    Theirs(String),
+}
+
 impl Reach {
     /// The alias this server asked for.
     fn alias(&self) -> Option<&String> {
@@ -489,6 +497,12 @@ fn start(server: &Arc<Server>, number: u64) -> Result<(), Failed> {
         if !serve_after_by_hand(server)? {
             serve(server)?;
         }
+        if server.intercom.inner.lock().unwrap().failed == Some(Failure::ByHandElsewhere) {
+            return Err((
+                Failure::ByHandElsewhere,
+                "the one started by hand listens elsewhere".into(),
+            ));
+        }
         // Gone while it started: its leaving found nothing to stop.
         present(server, number)
     });
@@ -611,7 +625,8 @@ fn finish(server: &Arc<Server>, number: u64, address: IpAddr) -> Result<(), Fail
         inner.starters.remove(&number);
         inner.unreadable = false;
         // It ended while no link needed it yet, which counts as a try too.
-        if inner.needs_one() {
+        // Windows runs none.
+        if !cfg!(windows) && inner.needs_one() {
             inner.ended = true;
             apart("intercom-revive", server, |server| revive(&server));
         }
@@ -851,22 +866,31 @@ fn serve(server: &Arc<Server>) -> Result<(), Failed> {
         Err((Failure::PortTaken, _)) if !linked => spawn(server, SocketAddr::new(address, 0)),
         ran => ran,
     }?;
+    let (child, port) = match ran {
+        Ran::Ours(child, port) => (child, port),
+        Ran::Theirs(socket) => {
+            let at = SocketAddr::new(address, port);
+            let away = (!answers(at)).then_some(Failure::ByHandElsewhere);
+            eprintln!("intercom: using the one already running");
+            let number = {
+                let mut inner = server.intercom.inner.lock().unwrap();
+                inner.failed = away;
+                inner.served += 1;
+                inner.daemon = Daemon::ByHand(inner.served);
+                inner.served
+            };
+            apart("intercom-by-hand", server, move |server| {
+                follow_by_hand(&server, &socket, at, number)
+            });
+            return Ok(());
+        }
+    };
+    let process = process(child.id());
     let mut inner = server.intercom.inner.lock().unwrap();
     inner.failed = None;
-    let Some((child, port)) = ran else {
-        eprintln!("intercom: using the one already running");
-        inner.served += 1;
-        let number = inner.served;
-        inner.daemon = Daemon::ByHand(number);
-        drop(inner);
-        apart("intercom-by-hand", server, move |server| {
-            follow_by_hand(&server, SocketAddr::new(address, port), number)
-        });
-        return Ok(());
-    };
     eprintln!("intercom: serving at {}", SocketAddr::new(address, port));
     inner.port = port;
-    inner.process = process(child.id());
+    inner.process = process;
     inner.served += 1;
     let number = inner.served;
     let stop = Arc::new(AtomicBool::new(false));
@@ -888,9 +912,9 @@ fn serve(server: &Arc<Server>) -> Result<(), Failed> {
     Ok(())
 }
 
-/// See that the one a person started still runs, and start its own when it
-/// doesn't. Until it is another's turn or no link needs it.
-fn follow_by_hand(server: &Arc<Server>, at: SocketAddr, number: u64) {
+/// See that the one a person started still runs and can be written to, and
+/// start its own when it doesn't. Until it is another's turn or it is let go.
+fn follow_by_hand(server: &Arc<Server>, socket: &str, at: SocketAddr, number: u64) {
     loop {
         let until = Instant::now() + BY_HAND_WAIT;
         while Instant::now() < until {
@@ -899,20 +923,25 @@ fn follow_by_hand(server: &Arc<Server>, at: SocketAddr, number: u64) {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        let away = (!answers(at)).then_some(Failure::ByHandElsewhere);
         {
-            let inner = server.intercom.inner.lock().unwrap();
-            if !matches!(inner.daemon, Daemon::ByHand(now) if now == number)
-                || !inner.machines.iter().any(|machine| machine.on)
-            {
+            let runs = runs_at(socket);
+            let mut inner = server.intercom.inner.lock().unwrap();
+            if !matches!(inner.daemon, Daemon::ByHand(now) if now == number) {
                 return;
             }
+            if runs {
+                let told = std::mem::replace(&mut inner.failed, away) != away;
+                drop(inner);
+                if told {
+                    changed(server);
+                }
+                continue;
+            }
+            // Every session's reach ended with it, also if a person started
+            // another since.
+            inner.ends += 1;
         }
-        if std::net::TcpStream::connect_timeout(&at, STOP_GRACE).is_ok() {
-            continue;
-        }
-        // It ended, or it listens elsewhere: starting one tells. Either way the
-        // sessions are asked again.
-        server.intercom.inner.lock().unwrap().ends += 1;
         let tried = {
             let _work = server.intercom.work.lock().unwrap();
             serve_after_by_hand(server)
@@ -930,6 +959,23 @@ fn follow_by_hand(server: &Arc<Server>, at: SocketAddr, number: u64) {
         }
         return;
     }
+}
+
+/// Whether anything listens at `at`.
+fn answers(at: SocketAddr) -> bool {
+    std::net::TcpStream::connect_timeout(&at, STOP_GRACE).is_ok()
+}
+
+/// Whether the intercom whose local socket this is runs.
+#[cfg(unix)]
+fn runs_at(socket: &str) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+/// Windows has no `intercom serve`.
+#[cfg(not(unix))]
+fn runs_at(_: &str) -> bool {
+    false
 }
 
 /// Start its own in place of a person's that ended; whether there was one to
@@ -956,13 +1002,14 @@ fn serve_after_by_hand(server: &Arc<Server>) -> Result<bool, Failed> {
 /// stop it. Its sessions ended with the server, so nobody uses it. Only the
 /// very process it started: any other is a person's. The caller holds `work`.
 fn stop_left(server: &Arc<Server>) {
-    let left = server.intercom.inner.lock().unwrap().process.take();
+    let kept = || server.intercom.inner.lock().unwrap();
+    let left = kept().process.clone();
     let Some(left) = left else { return };
     #[cfg(unix)]
     if process(left.pid).as_ref() == Some(&left) {
         eprintln!("intercom: stopping the one left running");
-        let until = Instant::now() + STOP_GRACE;
         for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let until = Instant::now() + STOP_GRACE;
             // SAFETY: plain syscall on the group this server started, whose
             // leader was just seen to be that same process.
             unsafe {
@@ -975,7 +1022,13 @@ fn stop_left(server: &Arc<Server>) {
                 break;
             }
         }
+        // Still there: it is known again the next time.
+        if process(left.pid).as_ref() == Some(&left) {
+            eprintln!("intercom: it doesn't stop");
+            return;
+        }
     }
+    kept().process = None;
     log("save that it stopped", server.intercom.save());
 }
 
@@ -1021,7 +1074,7 @@ fn process(_: u32) -> Option<Process> {
 
 /// Start `intercom serve` at `bind`: it and the port it took once it listens,
 /// or `None` when one already runs.
-fn spawn(server: &Arc<Server>, bind: SocketAddr) -> Result<Option<(Child, u16)>, Failed> {
+fn spawn(server: &Arc<Server>, bind: SocketAddr) -> Result<Ran, Failed> {
     let broken = |why: String| (Failure::NotRunning, why);
     let mut command = intercom(server, &["serve", "--bind", &bind.to_string(), "--json"])?;
     command
@@ -1061,15 +1114,15 @@ fn spawn(server: &Arc<Server>, bind: SocketAddr) -> Result<Option<(Child, u16)>,
         .ok()
         .and_then(|ready| u16::try_from(ready["port"].as_u64()?).ok());
     if let Some(port) = port {
-        return Ok(Some((child, port)));
+        return Ok(Ran::Ours(child, port));
     }
     pi_rpc::stop_tree(&mut child, STOP_GRACE);
     let said = reading
         .ok()
         .and_then(|reading| reading.join().ok())
         .unwrap_or_default();
-    if names::serves_already(&said) {
-        return Ok(None);
+    if let Some(socket) = names::serves_already(&said) {
+        return Ok(Ran::Theirs(socket.to_string()));
     }
     Err((Failure::of_serve(&said), first_line(&said)))
 }

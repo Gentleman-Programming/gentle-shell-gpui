@@ -66,6 +66,9 @@ const SHARED_FILE: &str = "machines-shared.json";
 /// after a restart cut its cleanup short.
 const REMOVED_FILE: &str = "machines-removed.json";
 
+/// What is kept of each machine's agents (`super::agents::Kept`), by its key.
+const AGENTS_FILE: &str = "machines-agents.json";
+
 /// How long a machine waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -168,7 +171,9 @@ pub struct Machine {
     starting: HashMap<String, async_channel::Sender<Result<String, String>>>,
     /// Why the last session it was asked to start didn't.
     pub open_error: Option<String>,
-    connection: Option<Arc<Connection>>,
+    /// Whether its agents and this computer's write to each other.
+    pub(super) agents: super::agents::Agents,
+    pub(super) connection: Option<Arc<Connection>>,
     /// The tabs following its sessions.
     followers: Vec<Follower>,
     /// Connects, reads and reconnects; dropping it closes the connection.
@@ -205,6 +210,7 @@ pub(super) struct Machines {
     /// too. One gone from the host's list isn't: it may come back, and what
     /// was kept for it shows again then.
     pub(super) forgotten: Vec<String>,
+    pub(super) agents: HashMap<String, super::agents::Kept>,
     _adding: Task<()>,
 }
 
@@ -250,8 +256,15 @@ impl Machines {
             first_host: None,
             opens: 0,
             forgotten: Vec::new(),
+            agents: HashMap::new(),
             _adding: Task::ready(()),
         };
+        machines.agents = machines
+            .dir
+            .as_deref()
+            .and_then(|dir| std::fs::read_to_string(dir.join(AGENTS_FILE)).ok())
+            .map(|text| super::agents::parse(&text))
+            .unwrap_or_default();
         machines.forgotten = machines.dir.as_deref().map_or_else(Vec::new, read_removed);
         machines.host = machines
             .dir
@@ -850,6 +863,7 @@ impl Machine {
             browsing: HashMap::new(),
             starting: HashMap::new(),
             open_error: None,
+            agents: Default::default(),
             connection: None,
             followers: Vec::new(),
             _follow: follow,
@@ -928,7 +942,7 @@ enum Attachment {
 }
 
 /// The machine whose key is `fingerprint`.
-fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
+pub(super) fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
     if !cx.has_global::<Remote>() {
         return None;
     }
@@ -2024,6 +2038,12 @@ async fn serve(
                 let daily = kind == Some("bot_activation_daily");
                 let idle_timeout = kind == Some("idle_timeout");
                 let error = kind == Some("error");
+                if (kind == Some("intercom") || error)
+                    && is_current_connection(fingerprint, source, cx)
+                    && super::agents::heard(fingerprint, &message, cx)
+                {
+                    return;
+                }
                 if (assignment || run || daily || idle_timeout || error)
                     && is_current_connection(fingerprint, source, cx)
                 {
@@ -2160,6 +2180,7 @@ fn attached(
         .detach();
     }
     request_idle_timeout(fingerprint, None, cx);
+    super::agents::attached(fingerprint, hello, cx);
     refresh_bots(fingerprint, cx);
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
@@ -2520,13 +2541,20 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     if shared != heard {
         share(&shared, cx);
     }
-    let machines = &mut cx.global_mut::<Remote>().machines;
     let listed = |machine: &Machine| {
         machine.saved.is_this_machine()
             || list
                 .iter()
                 .any(|saved| saved.fingerprint == machine.saved.fingerprint)
     };
+    let gone: Vec<String> = (cx.global::<Remote>().machines.list.iter())
+        .filter(|machine| !listed(machine))
+        .map(|machine| machine.saved.fingerprint.clone())
+        .collect();
+    for gone in gone {
+        super::agents::removed(&gone, cx);
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
     for machine in &mut machines.list {
         if !listed(machine) {
             for follower in machine.followers() {
@@ -2948,6 +2976,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     machine.runner.connect(None);
     machine.terminal_sessions = false;
     machine.idle_timeout = None;
+    super::agents::lost(&mut machine.agents);
     machine.terminals = None;
     machine.terminals_error = None;
     machine.listed = false;
@@ -3047,6 +3076,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         browsing: HashMap::new(),
         starting: HashMap::new(),
         open_error: None,
+        agents: Default::default(),
         connection: None,
         followers: Vec::new(),
         _follow: Task::ready(()),
@@ -3736,6 +3766,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
                 machines.set_host(None);
             }
             share(&list, cx);
+            super::agents::removed(fingerprint, cx);
             let machines = &mut cx.global_mut::<Remote>().machines;
             machines.error = None;
             machines.added = None;
@@ -3833,6 +3864,16 @@ fn read_removed(dir: &Path) -> Vec<String> {
 /// Save the keys of the machines removed here, atomically.
 fn write_removed(dir: &Path, removed: &[String]) -> Result<(), String> {
     write_text(dir, REMOVED_FILE, &json!(removed).to_string())
+}
+
+/// Save what is kept of each machine's agents. Its failure costs only being
+/// asked again, so it isn't said.
+pub(super) fn write_agents(machines: &Machines) {
+    if let Some(dir) = machines.dir.as_deref()
+        && let Err(error) = write_text(dir, AGENTS_FILE, &super::agents::to_text(&machines.agents))
+    {
+        eprintln!("{error}");
+    }
 }
 
 /// Save `text` in `file` atomically: a temp file renamed over it.

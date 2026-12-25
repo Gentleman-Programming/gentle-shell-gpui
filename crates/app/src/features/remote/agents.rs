@@ -1,0 +1,602 @@
+//! Letting the agents of this computer and of another machine write to each
+//! other, one switch per machine. Each server owns its half
+//! (`pi_rpc::remote::intercom`); here both are asked, in order, over the
+//! connections the app has, and what they say is what shows. A credential
+//! goes from one server's answer to the other's request and is kept nowhere.
+//!
+//! On in one machine alone is undone there once both are in reach
+//! ([`mend`]): it is what turning it off leaves while the other is away. A
+//! link another computer is making is unfinished on one side, never that.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gentle_core::intercom::{self as rules, Failure, Half, Link, Side};
+use gentle_core::remote_machines::THIS_MACHINE;
+use gpui_kit::*;
+use pi_rpc::remote::Connection;
+use pi_rpc::remote::intercom::{self as wire, Ask, LinkState};
+use serde_json::{Value, json};
+
+use super::Remote;
+use super::machines::{machine, write_agents};
+
+/// How long a server may take to answer: a step may run a few Gentle Shell
+/// commands there.
+const ANSWER_WAIT: Duration = Duration::from_secs(90);
+
+/// How long the connection of a machine removed here is kept, for its server
+/// to get the `stop` sent last.
+const LAST_WORD: Duration = Duration::from_secs(5);
+
+/// What the app knows of one machine's half.
+#[derive(Default)]
+pub(super) struct Agents {
+    /// Whether its server can, as its last `hello` said.
+    can: Can,
+    /// Its state as last said, and whether it said it over this connection.
+    state: Option<wire::State>,
+    fresh: bool,
+    /// The asks not answered yet, by id.
+    waiting: HashMap<String, async_channel::Sender<Value>>,
+    work: Option<Work>,
+    trouble: Option<Trouble>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Can {
+    #[default]
+    Unknown,
+    Yes,
+    /// Its server is from before this.
+    Old,
+    /// This computer may not run programs there.
+    NotOwner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    Preparing(Side),
+    Stopping,
+}
+
+/// Why it couldn't be done, on which machine, and what trying again does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Trouble {
+    pub on: Side,
+    pub why: Why,
+    pub again: Again,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    Failed(Failure),
+    /// It gave no answer, or the connection ended first.
+    Silent,
+    OtherTailnet,
+    /// Neither can be written to: both run Windows.
+    NobodyReceives,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Again {
+    TurnOn,
+    TurnOff,
+    /// Start its intercom, which a link that is on needs.
+    Start,
+}
+
+/// What this computer keeps of a machine: its last tailnet address, which
+/// tells its link while it is away, and whether it was ever turned on here.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Kept {
+    pub address: Option<IpAddr>,
+    #[serde(default)]
+    pub asked: bool,
+}
+
+/// How a machine's row shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// Nothing is known until it connects.
+    Unknown,
+    /// The server of that one is from before this.
+    Old(Side),
+    Known {
+        link: Link,
+        /// Both servers say it now, and not as last known.
+        now: bool,
+        /// Something can be asked: of both to turn it on, of one to turn it off.
+        open: bool,
+        work: Option<Work>,
+        trouble: Option<Trouble>,
+        /// It was never turned on here.
+        first: bool,
+    },
+}
+
+/// What a machine's server says of itself while a link of its is on.
+pub(crate) fn own(fingerprint: &str, cx: &App) -> Option<(wire::State, Option<Trouble>)> {
+    let agents = &found(fingerprint, cx)?.agents;
+    let state = agents.state.clone().filter(|_| agents.fresh)?;
+    let start = |trouble: &Trouble| trouble.again == Again::Start;
+    Some((state, agents.trouble.filter(start)))
+}
+
+/// The switch of the machine whose key is `fingerprint`; `None` for this
+/// computer and for one that has none.
+pub(crate) fn row(fingerprint: &str, cx: &App) -> Option<Row> {
+    let there = found(fingerprint, cx).filter(|machine| !machine.saved.is_this_machine())?;
+    let here = found(THIS_MACHINE, cx)?;
+    let known = &cx.global::<Remote>().machines.agents;
+    let kept = known.get(fingerprint).copied().unwrap_or_default();
+    let now = here.agents.fresh && there.agents.fresh;
+    let (at, other) = (address(THIS_MACHINE, cx), kept.address);
+    // This same computer, reached another way.
+    if now && at.is_some() && at == other {
+        return None;
+    }
+    let link = halves(fingerprint, cx).map(|(here, there)| rules::link(here, there));
+    match (here.agents.can, there.agents.can) {
+        (_, Can::NotOwner) => return None,
+        (_, Can::Old) => return Some(Row::Old(Side::There)),
+        (Can::Old, _) => return Some(Row::Old(Side::Here)),
+        _ => {}
+    }
+    let Some(link) = link else {
+        return Some(Row::Unknown);
+    };
+    let reach = match link {
+        Link::Off => now,
+        _ => (here.agents.fresh && other.is_some()) || (there.agents.fresh && at.is_some()),
+    };
+    let work = there.agents.work;
+    Some(Row::Known {
+        link,
+        now,
+        open: reach && work.is_none(),
+        work,
+        trouble: there
+            .agents
+            .trouble
+            .filter(|trouble| trouble.again != Again::Start),
+        first: !kept.asked,
+    })
+}
+
+fn found<'a>(fingerprint: &str, cx: &'a App) -> Option<&'a super::Machine> {
+    let list = &cx.try_global::<Remote>()?.machines.list;
+    list.iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+}
+
+fn key(side: Side, there: &str) -> &str {
+    match side {
+        Side::Here => THIS_MACHINE,
+        Side::There => there,
+    }
+}
+
+fn address(fingerprint: &str, cx: &App) -> Option<IpAddr> {
+    cx.global::<Remote>()
+        .machines
+        .agents
+        .get(fingerprint)?
+        .address
+}
+
+fn half(state: &wire::State, other: Option<IpAddr>) -> Half {
+    let link = state.links.iter().find(|link| Some(link.address) == other);
+    match link.map(|link| link.state) {
+        None => Half::Off,
+        Some(LinkState::Unfinished) => Half::Unfinished,
+        Some(LinkState::On) => Half::On,
+    }
+}
+
+/// Both halves of the link with `there`, as last said. One that said nothing
+/// yet counts as the other, which has to know of a link; `None` when that
+/// tells nothing.
+fn halves(there: &str, cx: &App) -> Option<(Half, Half)> {
+    let half = |of: &str, other: &str| {
+        let state = found(of, cx)?.agents.state.as_ref()?;
+        Some(half(state, address(other, cx)))
+    };
+    match (half(THIS_MACHINE, there), half(there, THIS_MACHINE)) {
+        (Some(here), Some(there)) => Some((here, there)),
+        (Some(one), None) | (None, Some(one)) if one != Half::Off => Some((one, one)),
+        _ => None,
+    }
+}
+
+/// Its server's `hello` says whether it can: how its links stand is asked.
+pub(super) fn attached(fingerprint: &str, hello: &Value, cx: &mut App) {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return;
+    };
+    machine.agents.fresh = false;
+    machine.agents.can = if wire::supports(hello) {
+        Can::Yes
+    } else if hello["exec"] == true {
+        Can::Old
+    } else {
+        Can::NotOwner
+    };
+    if machine.agents.can != Can::Yes {
+        return;
+    }
+    // Its answer is taken by [`heard`], with every other.
+    let fingerprint = fingerprint.to_string();
+    cx.spawn(async move |cx| ask(&fingerprint, Ask::State, cx).await)
+        .detach();
+}
+
+/// The connection to it is gone, and the answers still awaited with it. What
+/// it said stays, as last known.
+pub(super) fn lost(agents: &mut Agents) {
+    agents.fresh = false;
+    agents.waiting.clear();
+    // What it didn't undo, it is asked again once it is back.
+    if agents
+        .trouble
+        .is_some_and(|trouble| trouble.again == Again::TurnOff)
+    {
+        agents.trouble = None;
+    }
+}
+
+/// Take `message` when it is about this: an answer, or how its links stand
+/// after a change.
+pub(super) fn heard(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return false;
+    };
+    let agents = &mut machine.agents;
+    let waiting = message["id"]
+        .as_str()
+        .and_then(|id| agents.waiting.remove(id));
+    if message["type"] != "intercom" && waiting.is_none() {
+        return false;
+    }
+    if let Some(state) = wire::State::parse(message) {
+        let at = state.address;
+        agents.fresh = true;
+        if state.failed.is_none() && agents.trouble.is_some_and(|it| it.again == Again::Start) {
+            agents.trouble = None;
+        }
+        agents.state = Some(state);
+        if at.is_some() {
+            keep(fingerprint, |kept| kept.address = at, cx);
+        }
+        mend(cx);
+        cx.refresh_windows();
+    }
+    if let Some(waiting) = waiting {
+        let _ = waiting.try_send(message.clone());
+    }
+    true
+}
+
+/// Change what is kept of a machine, and save it when it changed. One that
+/// can't be saved is asked again after a restart.
+fn keep(fingerprint: &str, change: impl FnOnce(&mut Kept), cx: &mut App) {
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    let kept = machines.agents.entry(fingerprint.to_string()).or_default();
+    let before = *kept;
+    change(kept);
+    if *kept != before {
+        write_agents(machines);
+    }
+}
+
+/// Send one ask and wait for its answer.
+async fn ask(fingerprint: &str, ask: Ask, cx: &mut AsyncApp) -> Result<Value, Why> {
+    let (id, answer) = cx
+        .update(|cx| {
+            let machine = machine(fingerprint, cx)?;
+            let connection = machine.connection.clone()?;
+            let id = next_id();
+            let (say, answer) = async_channel::bounded(1);
+            connection.send(&ask.message(&id)).ok()?;
+            machine.agents.waiting.insert(id.clone(), say);
+            Some((id, answer))
+        })
+        .ok_or(Why::Silent)?;
+    // An answer that never comes leaves nobody waiting.
+    let late = fingerprint.to_string();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(ANSWER_WAIT).await;
+        cx.update(|cx| {
+            if let Some(machine) = machine(&late, cx) {
+                machine.agents.waiting.remove(&id);
+            }
+        });
+    })
+    .detach();
+    let answer = answer.recv().await.map_err(|_| Why::Silent)?;
+    if let Some((code, _)) = wire::failure(&answer) {
+        return Err(Why::Failed(
+            Failure::from_code(code).unwrap_or(Failure::Broken),
+        ));
+    }
+    if answer["type"] != "intercom" {
+        return Err(Why::Failed(Failure::Broken));
+    }
+    Ok(answer)
+}
+
+fn next_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("agents-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn set_work(there: &str, work: Option<Work>, cx: &mut App) {
+    if let Some(machine) = machine(there, cx) {
+        machine.agents.work = work;
+        cx.refresh_windows();
+    }
+}
+
+/// Take `work` for `there` unless some is under way, forgetting what failed.
+fn begin(there: &str, work: Work, cx: &mut App) -> bool {
+    match machine(there, cx).map(|machine| &mut machine.agents) {
+        Some(agents) if agents.work.is_none() => {
+            agents.trouble = None;
+            agents.work = Some(work);
+            cx.refresh_windows();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn end(there: &str, trouble: Option<Trouble>, cx: &mut App) {
+    if let Some(machine) = machine(there, cx) {
+        machine.agents.trouble = trouble;
+    }
+    set_work(there, None, cx);
+    mend(cx);
+}
+
+/// Turn it on in both machines, or leave it off in both.
+pub(crate) fn turn_on(there: &str, cx: &mut App) {
+    if !begin(there, Work::Preparing(Side::Here), cx) {
+        return;
+    }
+    let there = there.to_string();
+    cx.spawn(async move |cx| {
+        let made = make(&there, cx).await;
+        if made.is_err() {
+            // Each server undoes its half; one out of reach does it by itself.
+            let _ = undo(&there, cx).await;
+        }
+        cx.update(|cx| {
+            if made.is_ok() {
+                keep(&there, |kept| kept.asked = true, cx);
+            }
+            let again = Again::TurnOn;
+            let trouble = made.err().map(|(on, why)| Trouble { on, why, again });
+            end(&there, trouble, cx);
+        });
+    })
+    .detach();
+}
+
+async fn make(there: &str, cx: &mut AsyncApp) -> Result<(), (Side, Why)> {
+    let at = |side: Side, cx: &mut AsyncApp| {
+        cx.update(|cx| set_work(there, Some(Work::Preparing(side)), cx));
+    };
+    let mut states = Vec::new();
+    for side in [Side::Here, Side::There] {
+        at(side, cx);
+        let started = ask(key(side, there), Ask::Start, cx).await;
+        let state = started
+            .map(|answer| wire::State::parse(&answer))
+            .map_err(|why| (side, why))?;
+        let state = state.ok_or((side, Why::Silent))?;
+        let address = state
+            .address
+            .ok_or((side, Why::Failed(Failure::NoTailnet)))?;
+        states.push((side, address, state));
+    }
+    let [here, other] = &states[..] else {
+        return Err((Side::There, Why::Silent));
+    };
+    if here.2.tailnet.is_some() && other.2.tailnet.is_some() && here.2.tailnet != other.2.tailnet {
+        return Err((Side::There, Why::OtherTailnet));
+    }
+    if !here.2.receives && !other.2.receives {
+        return Err((Side::There, Why::NobodyReceives));
+    }
+    for (giver, holder) in [(other, here), (here, other)] {
+        if !giver.2.receives {
+            continue;
+        }
+        at(giver.0, cx);
+        let invite = Ask::Invite {
+            address: holder.1,
+            name: holder.2.name.clone(),
+        };
+        let invited = ask(key(giver.0, there), invite, cx).await;
+        let (token, fingerprint) = invited
+            .and_then(|answer| wire::invitation(&answer).ok_or(Why::Silent))
+            .map_err(|why| (giver.0, why))?;
+        at(holder.0, cx);
+        let accept = Ask::Accept {
+            address: giver.1,
+            port: giver.2.port,
+            name: giver.2.name.clone(),
+            token,
+            fingerprint,
+        };
+        ask(key(holder.0, there), accept, cx)
+            .await
+            .map_err(|why| (blamed(giver.0, holder.0, why), why))?;
+    }
+    for side in [here, other] {
+        let to = if side.0 == Side::Here { other } else { here };
+        at(side.0, cx);
+        ask(key(side.0, there), Ask::Finish { address: to.1 }, cx)
+            .await
+            .map_err(|why| (side.0, why))?;
+    }
+    Ok(())
+}
+
+/// Which machine to look at when `holder` couldn't get to `giver`.
+fn blamed(giver: Side, holder: Side, why: Why) -> Side {
+    match why {
+        Why::Failed(
+            Failure::Firewall | Failure::NotRunning | Failure::Unreachable | Failure::SomethingElse,
+        ) => giver,
+        _ => holder,
+    }
+}
+
+/// Turn it off in every machine in reach: this one first, at once. The other
+/// one, when it is away, is told once it is back ([`mend`]).
+pub(crate) fn turn_off(there: &str, cx: &mut App) {
+    if !begin(there, Work::Stopping, cx) {
+        return;
+    }
+    let there = there.to_string();
+    cx.spawn(async move |cx| {
+        let undone = undo(&there, cx).await;
+        cx.update(|cx| end(&there, undone.err(), cx));
+    })
+    .detach();
+}
+
+async fn undo(there: &str, cx: &mut AsyncApp) -> Result<(), Trouble> {
+    let mut undone = Ok(());
+    for (side, other) in [(Side::Here, Side::There), (Side::There, Side::Here)] {
+        let (of, other) = (key(side, there), key(other, there));
+        let to = cx.update(|cx| {
+            let fresh = found(of, cx).is_some_and(|machine| machine.agents.fresh);
+            // Without the other's address there is no link, and its own says
+            // only that this app needs its intercom no more.
+            let to = address(other, cx).or_else(|| address(of, cx));
+            to.filter(|_| fresh)
+        });
+        let Some(address) = to else { continue };
+        if let Err(why) = ask(of, Ask::Stop { address }, cx).await {
+            // One that went away meanwhile is told once it is back.
+            let here = cx.update(|cx| found(of, cx).is_some_and(|m| m.agents.fresh));
+            if here && undone.is_ok() {
+                let again = Again::TurnOff;
+                undone = Err(Trouble {
+                    on: side,
+                    why,
+                    again,
+                });
+            }
+        }
+    }
+    undone
+}
+
+/// Turn off every link that is on in one machine alone, when both are in
+/// reach. Both are asked again first: what was heard may be older than what
+/// the other said.
+fn mend(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return;
+    };
+    let alone = |there: &str, cx: &App| {
+        let fresh = |of: &str| found(of, cx).is_some_and(|machine| machine.agents.fresh);
+        let link = halves(there, cx).map(|(here, there)| rules::link(here, there));
+        fresh(THIS_MACHINE) && fresh(there) && matches!(link, Some(Link::OnlyOn(_)))
+    };
+    let idle = |agents: &Agents| agents.work.is_none() && agents.trouble.is_none();
+    let machines = remote.machines.list.iter();
+    let halfway: Vec<String> = machines
+        .filter(|machine| !machine.saved.is_this_machine() && idle(&machine.agents))
+        .map(|machine| machine.saved.fingerprint.clone())
+        .filter(|there| alone(there, cx))
+        .collect();
+    for there in halfway {
+        if !begin(&there, Work::Stopping, cx) {
+            continue;
+        }
+        cx.spawn(async move |cx| {
+            for of in [THIS_MACHINE, &there] {
+                let _ = ask(of, Ask::State, cx).await;
+            }
+            let undone = if cx.update(|cx| alone(&there, cx)) {
+                undo(&there, cx).await
+            } else {
+                Ok(())
+            };
+            cx.update(|cx| end(&there, undone.err(), cx));
+        })
+        .detach();
+    }
+}
+
+/// Do again what failed.
+pub(crate) fn try_again(fingerprint: &str, again: Again, cx: &mut App) {
+    match again {
+        Again::TurnOn => turn_on(fingerprint, cx),
+        Again::TurnOff => turn_off(fingerprint, cx),
+        Again::Start => {
+            let of = fingerprint.to_string();
+            cx.spawn(async move |cx| {
+                let started = ask(&of, Ask::Start, cx).await;
+                cx.update(|cx| {
+                    if let Some(machine) = machine(&of, cx) {
+                        // Which of the two it is, its own row says.
+                        machine.agents.trouble = started.err().map(|why| Trouble {
+                            on: Side::There,
+                            why,
+                            again,
+                        });
+                        cx.refresh_windows();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+/// The machine is about to leave this computer's list, where its switch is:
+/// its link is taken back from every one in reach.
+pub(super) fn removed(there: &str, cx: &mut App) {
+    let linked = halves(there, cx).is_some_and(|halves| halves != (Half::Off, Half::Off));
+    let sides = [(THIS_MACHINE, there), (there, THIS_MACHINE)];
+    let mut last: Vec<Arc<Connection>> = Vec::new();
+    for (of, other) in sides.into_iter().filter(|_| linked) {
+        let connection = found(of, cx).and_then(|machine| machine.connection.clone());
+        if let (Some(connection), Some(address)) = (connection, address(other, cx))
+            && connection
+                .send(&Ask::Stop { address }.message(&next_id()))
+                .is_ok()
+        {
+            last.push(connection);
+        }
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    if machines.agents.remove(there).is_some() {
+        write_agents(machines);
+    }
+    if last.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(LAST_WORD).await;
+        drop(last);
+    })
+    .detach();
+}
+
+/// What was kept in `text`.
+pub(super) fn parse(text: &str) -> HashMap<String, Kept> {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+pub(super) fn to_text(kept: &HashMap<String, Kept>) -> String {
+    json!(kept).to_string()
+}

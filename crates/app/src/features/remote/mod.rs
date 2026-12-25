@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use crate::shared::{data_dir, qr::Qr, themes};
 
+mod agents;
 mod login;
 mod machines;
 mod runner;
@@ -42,6 +43,10 @@ mod terminals;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agents::{
+    Again, Row as AgentsRow, Trouble, Why, Work, own as own_agents, row as agents_row, try_again,
+    turn_off as turn_agents_off, turn_on as turn_agents_on,
+};
 pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;

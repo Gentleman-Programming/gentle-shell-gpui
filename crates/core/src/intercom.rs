@@ -104,12 +104,14 @@ pub enum Failure {
     Unreachable,
     /// Something else answers there.
     SomethingElse,
+    /// The intercom a person started there isn't at its tailnet address.
+    ByHandElsewhere,
     /// Its saved links can't be read or changed.
     Broken,
 }
 
 impl Failure {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::OldShell,
         Self::NoTailnet,
         Self::PortTaken,
@@ -117,6 +119,7 @@ impl Failure {
         Self::Firewall,
         Self::Unreachable,
         Self::SomethingElse,
+        Self::ByHandElsewhere,
         Self::Broken,
     ];
 
@@ -130,6 +133,7 @@ impl Failure {
             Self::Firewall => "firewall",
             Self::Unreachable => "unreachable",
             Self::SomethingElse => "something_else",
+            Self::ByHandElsewhere => "by_hand_elsewhere",
             Self::Broken => "broken",
         }
     }
@@ -161,10 +165,48 @@ impl Failure {
     }
 }
 
-/// Whether `intercom serve` ended because one already runs for this home: the
-/// one a person started, which is used and never stopped.
-pub fn serves_already(stderr: &str) -> bool {
-    stderr.contains("already listening on")
+/// One of the two machines of a link: this computer, or the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Here,
+    There,
+}
+
+/// What one machine's server says of a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Half {
+    Off,
+    Unfinished,
+    On,
+}
+
+/// How a link stands on both machines together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Off,
+    On,
+    /// Being made or undone, or left halfway.
+    Unfinished,
+    /// On in one and gone from the other, so it is turned off there too.
+    OnlyOn(Side),
+}
+
+pub fn link(here: Half, there: Half) -> Link {
+    match (here, there) {
+        (Half::On, Half::On) => Link::On,
+        (Half::Off, Half::Off) => Link::Off,
+        (Half::On, Half::Off) => Link::OnlyOn(Side::Here),
+        (Half::Off, Half::On) => Link::OnlyOn(Side::There),
+        _ => Link::Unfinished,
+    }
+}
+
+/// The local socket of the intercom that already runs for this home, when that
+/// is why `intercom serve` ended: the one a person started, which is used and
+/// never stopped.
+pub fn serves_already(stderr: &str) -> Option<&str> {
+    let (_, socket) = stderr.split_once("already listening on ")?;
+    socket.lines().next()
 }
 
 /// Whether the usage `gentle-shell intercom --help` prints is that of one a
@@ -184,6 +226,18 @@ mod tests {
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c))
+    }
+
+    #[test]
+    fn a_link_being_made_is_never_taken_for_one_on_in_one_side() {
+        assert_eq!(link(Half::On, Half::On), Link::On);
+        assert_eq!(link(Half::Off, Half::Off), Link::Off);
+        assert_eq!(link(Half::On, Half::Off), Link::OnlyOn(Side::Here));
+        assert_eq!(link(Half::Off, Half::On), Link::OnlyOn(Side::There));
+        for half in [Half::Off, Half::On, Half::Unfinished] {
+            assert_eq!(link(half, Half::Unfinished), Link::Unfinished);
+            assert_eq!(link(Half::Unfinished, half), Link::Unfinished);
+        }
     }
 
     #[test]
@@ -265,10 +319,9 @@ mod tests {
         ] {
             assert_eq!(Failure::of_check(reason), expected);
         }
-        assert!(serves_already(
-            "gentle-shell intercom: An intercom daemon is already listening on /tmp/x"
-        ));
-        assert!(!serves_already("listen EADDRINUSE"));
+        let said = "gentle-shell intercom: An intercom daemon is already listening on /tmp/x y\n";
+        assert_eq!(serves_already(said), Some("/tmp/x y"));
+        assert_eq!(serves_already("listen EADDRINUSE"), None);
     }
 
     #[test]
