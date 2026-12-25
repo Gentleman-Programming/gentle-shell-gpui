@@ -10,7 +10,8 @@ use serde_json::json;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use super::{
-    KEY, decide, get, heard_from_this_machine, listening, load, set, test_notify, this_machine_lost,
+    KEY, decide, get, heard_from_this_machine, listening, load, set, test_notify,
+    this_machine_lost, web_forward_url, web_proxy_from_text, web_public_url, web_serve_target,
 };
 use crate::shared::themes;
 
@@ -88,6 +89,139 @@ fn listening_as(setting: &RemoteHost, error: Option<&str>) -> Hosting {
         request: None,
         tailnet: None,
     }
+}
+
+#[test]
+fn the_proxy_fields_become_settings_checked_like_the_server_will() {
+    let proxy = web_proxy_from_text(
+        " 192.168.1.10 ",
+        " ",
+        "192.168.1.0/24, 10.0.0.5,, ",
+        "Cf-Access-Authenticated-User-Email",
+        "me@example.com",
+        "Phone.Example.com",
+    )
+    .unwrap();
+    assert_eq!(proxy.bind, Some("192.168.1.10".parse().unwrap()));
+    let trusted: Vec<_> = proxy.trusted.iter().map(ToString::to_string).collect();
+    assert_eq!(trusted, ["192.168.1.0/24", "10.0.0.5"]);
+    assert_eq!(proxy.host.as_deref(), Some("phone.example.com"));
+    assert_eq!(proxy.socket, None);
+    // All fields empty is today's behavior.
+    assert_eq!(
+        web_proxy_from_text("", "", " ", "", "", ""),
+        Ok(pi_rpc::remote::proxy::WebProxy::default())
+    );
+    // What the model refuses is told as it says it, and not sent.
+    let refused = |bind, socket, trusted, header, owner, host| {
+        web_proxy_from_text(bind, socket, trusted, header, owner, host).unwrap_err()
+    };
+    assert_eq!(
+        refused("192.168.1.10", "", "", "", "", ""),
+        "a bind address other than loopback needs at least one trusted proxy"
+    );
+    assert_eq!(
+        refused("", "", "", "X-User", "", ""),
+        "an identity header and an owner go together"
+    );
+    assert_eq!(
+        refused("", "", "proxy.lan", "X-User", "me", ""),
+        "proxy.lan: not an IP address or CIDR range"
+    );
+    assert_eq!(refused("lan", "", "", "", "", ""), "lan: not an IP address");
+    assert_eq!(
+        refused("", "", "", "X-User", "me", "https://phone.example.com"),
+        "the public host must be a host name, without scheme or port"
+    );
+}
+
+#[test]
+fn the_socket_field_becomes_the_socket_checked_like_the_server_will() {
+    let on_socket = web_proxy_from_text("", " /run/gentle/phone.sock ", "", "X-User", "me", "");
+    let refused = |bind, socket, header, owner| {
+        web_proxy_from_text(bind, socket, "", header, owner, "").unwrap_err()
+    };
+    if cfg!(windows) {
+        assert_eq!(
+            on_socket.unwrap_err(),
+            "a socket is not available on Windows"
+        );
+        return;
+    }
+    assert_eq!(
+        on_socket.unwrap().socket,
+        Some(PathBuf::from("/run/gentle/phone.sock"))
+    );
+    assert_eq!(
+        refused("127.0.0.1", "/run/gentle/phone.sock", "X-User", "me"),
+        "a socket and a bind address can't go together; choose one"
+    );
+    assert_eq!(
+        refused("", "run/phone.sock", "X-User", "me"),
+        "the socket path must be absolute"
+    );
+    assert_eq!(
+        refused("", "/run/gentle/phone.sock", "", ""),
+        "a socket needs an identity header and an owner"
+    );
+}
+
+#[test]
+fn the_proxy_is_told_where_to_forward_and_where_the_phone_opens() {
+    let mut web = wire::WebStatus {
+        on: true,
+        port: 8123,
+        error: None,
+        prefix: "secret".into(),
+        proxy: Default::default(),
+    };
+    assert_eq!(web_forward_url(&web), "http://127.0.0.1:8123/secret/");
+    assert_eq!(web_public_url(&web), None);
+    web.proxy = web_proxy_from_text(
+        "192.168.1.10",
+        "",
+        "10.0.0.0/8",
+        "X-User",
+        "me",
+        "Phone.Example.com",
+    )
+    .unwrap();
+    assert_eq!(web_forward_url(&web), "http://192.168.1.10:8123/secret/");
+    assert_eq!(
+        web_public_url(&web).as_deref(),
+        Some("https://phone.example.com/secret/")
+    );
+    web.proxy = web_proxy_from_text("fd00::5", "", "fd00::/8", "X-User", "me", "").unwrap();
+    assert_eq!(web_forward_url(&web), "http://[fd00::5]:8123/secret/");
+    // On a socket, no port: the proxy forwards to the socket file.
+    web.proxy = pi_rpc::remote::proxy::WebProxy {
+        socket: Some("/run/gentle/phone.sock".into()),
+        ..Default::default()
+    };
+    assert_eq!(web_forward_url(&web), "unix:/run/gentle/phone.sock");
+    assert_eq!(web_serve_target(&web), "unix:/run/gentle/phone.sock");
+}
+
+/// `tailscale serve` is told the bind address too, so it reaches the
+/// listener wherever it listens: the address the proxy forwards to.
+#[test]
+fn tailscale_serve_targets_the_address_phone_access_listens_on() {
+    let mut web = wire::WebStatus {
+        on: true,
+        port: 47472,
+        error: None,
+        prefix: "secret".into(),
+        proxy: Default::default(),
+    };
+    assert_eq!(web_serve_target(&web), "http://127.0.0.1:47472/secret");
+    web.proxy = web_proxy_from_text("192.168.1.10", "", "10.0.0.0/8", "X-User", "me", "").unwrap();
+    assert_eq!(web_serve_target(&web), "http://192.168.1.10:47472/secret");
+    web.proxy = web_proxy_from_text("::1", "", "", "", "", "").unwrap();
+    assert_eq!(web_serve_target(&web), "http://[::1]:47472/secret");
+    assert_eq!(
+        web_forward_url(&web),
+        format!("{}/", web_serve_target(&web))
+    );
 }
 
 /// The relay tags the generative UI's events and routes their outcome by
