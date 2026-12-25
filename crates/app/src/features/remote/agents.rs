@@ -510,7 +510,10 @@ fn mend(cx: &mut App) {
         let link = halves(there, cx).map(|(here, there)| rules::link(here, there));
         fresh(THIS_MACHINE) && fresh(there) && matches!(link, Some(Link::OnlyOn(_)))
     };
-    let idle = |agents: &Agents| agents.work.is_none() && agents.trouble.is_none();
+    // Turning off that failed waits for the person, or it would try for ever.
+    let idle = |agents: &Agents| {
+        agents.work.is_none() && agents.trouble.is_none_or(|it| it.again != Again::TurnOff)
+    };
     let machines = remote.machines.list.iter();
     let halfway: Vec<String> = machines
         .filter(|machine| !machine.saved.is_this_machine() && idle(&machine.agents))

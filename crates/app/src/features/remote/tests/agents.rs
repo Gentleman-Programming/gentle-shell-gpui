@@ -365,6 +365,27 @@ fn off_while_the_other_is_away_closes_this_side_and_the_other_once_back(cx: &mut
 }
 
 #[gpui::test]
+fn a_try_that_failed_while_it_was_away_does_not_keep_the_other_side_on(cx: &mut TestAppContext) {
+    let two = Two::new("away-try", cx);
+    two.turn_on(cx);
+    two.settles(Link::On, cx);
+    two.there.borrow().leave(cx);
+    cx.update(|cx| turn_agents_off(&two.key, cx));
+    two.until("here", cx, |_| two.here.borrow().state.links.is_empty());
+    two.until("ended", cx, |cx| {
+        matches!(two.row(cx), Some(AgentsRow::Known { work: None, .. }))
+    });
+    cx.update(|cx| turn_agents_on(&two.key, cx));
+    two.until("fails", cx, |cx| two.trouble(cx).is_some());
+    let trouble = two.trouble(cx).unwrap();
+    assert_eq!((trouble.why, trouble.again), (Why::Silent, Again::TurnOn));
+    assert_eq!(two.there.borrow().state.links.len(), 1);
+    two.there.borrow_mut().connect(&hello(), cx);
+    two.settles(Link::Off, cx);
+    assert!(two.there.borrow().state.links.is_empty());
+}
+
+#[gpui::test]
 fn a_restarted_app_can_turn_off_what_it_cannot_reach(cx: &mut TestAppContext) {
     let two = Two::new("restart", cx);
     two.turn_on(cx);
