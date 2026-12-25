@@ -629,7 +629,8 @@ fn a_session_is_found_with_or_without_accents(cx: &mut TestAppContext) {
         if home.heard_of("command-center-card").len() != 1 {
             missed.push((title, query));
         }
-        home.keys("secondary-a backspace");
+        home.keys(SELECT_ALL);
+        home.keys("backspace");
         home.redraw();
         assert!(home.heard_of("command-center-card").is_empty());
     }

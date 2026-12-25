@@ -68,6 +68,12 @@ fn confirm() -> UiMethod {
     }
 }
 
+const SELECT_ALL: &str = if cfg!(target_os = "macos") {
+    "cmd-a"
+} else {
+    "ctrl-a"
+};
+
 impl Home {
     fn new(cx: &mut TestAppContext) -> Self {
         let (workspace, mut cx, started) = launched(cx);
@@ -362,7 +368,8 @@ fn a_message_that_is_not_taken_stays(cx: &mut TestAppContext) {
     home.says("couldn't start");
 
     home.target("command-center-target-0");
-    home.keys("secondary-a backspace");
+    home.keys(SELECT_ALL);
+    home.keys("backspace");
     home.types("!");
     home.keys("enter");
     home.says("There is nothing to run");
