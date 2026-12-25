@@ -1,6 +1,9 @@
 //! `gentle-screen` on Linux: X11 (or XWayland) through x11rb. Windows are
 //! the window manager's client list, captures are the root window's pixels
-//! under a window (what a compositor shows), and input is XTEST.
+//! under a window (what a compositor shows), and input is XTEST. Under
+//! Hyprland, windows and pictures come from `hyprctl` and `grim` instead
+//! (`hyprland.rs`): XWayland windows still take XTEST input, and native
+//! Wayland ones take typing and keys through `wtype`.
 
 use std::time::{Duration, Instant};
 
@@ -13,6 +16,12 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+
+use super::hyprland::{self, Session};
+
+fn on_hyprland() -> bool {
+    hyprland::current() == Session::Hyprland
+}
 
 /// An X connection and its first screen's root window.
 struct Display {
@@ -125,7 +134,7 @@ impl Display {
             )
             .map_err(x)?
             .reply()
-            .map_err(x)?;
+            .map_err(|e| hyprland::capture_error(hyprland::current(), x(e)))?;
         let setup = self.conn.setup();
         let bits = setup
             .pixmap_formats
@@ -159,6 +168,9 @@ impl Display {
 
 /// Visible app windows, frontmost first.
 pub fn windows() -> Result<Vec<Window>, String> {
+    if on_hyprland() {
+        return hyprland::windows(&hyprland::system);
+    }
     let d = connect()?;
     let mut ids = client_list(&d)?;
     // Stacking lists bottom to top.
@@ -174,6 +186,9 @@ pub fn windows() -> Result<Vec<Window>, String> {
 /// Window `id` as `windows` would list it, without reading the others;
 /// `None` when it isn't one of the window manager's shown app windows.
 pub fn window(id: u64) -> Result<Option<Window>, String> {
+    if on_hyprland() {
+        return hyprland::window(&hyprland::system, id);
+    }
     let d = connect()?;
     let Ok(id) = u32::try_from(id) else {
         return Ok(None);
@@ -273,11 +288,17 @@ fn describe(d: &Display, a: &Atoms, id: u32) -> Result<Option<Window>, String> {
 
 /// What the screen shows where `w` is.
 pub fn capture_window(w: &Window) -> Result<RgbImage, String> {
+    if on_hyprland() {
+        return hyprland::capture(&hyprland::system, Some(w));
+    }
     connect()?.capture(w.x, w.y, w.width, w.height)
 }
 
 /// The whole screen.
 pub fn capture_screen() -> Result<RgbImage, String> {
+    if on_hyprland() {
+        return hyprland::capture(&hyprland::system, None);
+    }
     let d = connect()?;
     d.capture(0., 0., f64::from(d.width), f64::from(d.height))
 }
@@ -294,8 +315,18 @@ pub fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Ok when the X server takes fake input (XTEST).
+/// Ok when the X server takes fake input (XTEST). Under Hyprland a missing
+/// X server isn't fatal: native windows take keys through `wtype`, and
+/// with no XWayland there are no X11 windows to send XTEST to.
 pub fn input_ready() -> Result<(), String> {
+    let ready = xtest_ready();
+    if ready.is_err() && on_hyprland() {
+        return Ok(());
+    }
+    ready
+}
+
+fn xtest_ready() -> Result<(), String> {
     let d = connect()?;
     let xtest = d
         .conn
@@ -311,6 +342,11 @@ pub fn input_ready() -> Result<(), String> {
 /// it's active and, for input at `point`, no other app's window covers it
 /// there.
 pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
+    if on_hyprland() {
+        // Ids are Hyprland addresses there, not X11 windows.
+        let wait = Duration::from_secs(1);
+        return hyprland::focus(&hyprland::system, w, point, wait, super::FOCUS_FAILED);
+    }
     let d = connect()?;
     let id = w.id as u32;
     let active = d.atom("_NET_ACTIVE_WINDOW")?;
@@ -383,7 +419,10 @@ pub fn scroll(w: &Window, x_: f64, y: f64, dy: f64) -> Result<(), String> {
 /// nothing here). Characters the keyboard lacks go on spare keycodes a run
 /// at a time, so the wait for apps to read the new mapping is paid once per
 /// run, not once per character.
-pub fn type_text(_: &Window, text: &str, _per_key: bool) -> Result<(), String> {
+pub fn type_text(w: &Window, text: &str, per_key: bool) -> Result<(), String> {
+    if on_hyprland() && hyprland::type_text(&hyprland::system, w, text, per_key)? {
+        return Ok(());
+    }
     let d = connect()?;
     let keyboard = Keyboard::load(&d)?;
     let syms: Vec<u32> = text
@@ -412,7 +451,10 @@ pub fn type_text(_: &Window, text: &str, _per_key: bool) -> Result<(), String> {
 }
 
 /// Press `chord`'s modifiers and key, then release them in reverse.
-pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
+pub fn key(w: &Window, chord: &Chord) -> Result<(), String> {
+    if on_hyprland() && hyprland::key(&hyprland::system, w, chord)? {
+        return Ok(());
+    }
     let d = connect()?;
     let keyboard = Keyboard::load(&d)?;
     let m = chord.modifiers;
