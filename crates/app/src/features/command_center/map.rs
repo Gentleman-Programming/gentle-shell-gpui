@@ -30,6 +30,7 @@ use super::motion::Folding;
 use super::traffic::Sight;
 use super::view::{button, quiet, subagent_words, text, waits};
 use super::{CommandCenter, KEYS, LINE_MOST, Recipient};
+use crate::features::remote;
 use crate::features::session::command_center::{SessionSubagent, SubagentState};
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
@@ -270,9 +271,25 @@ pub(super) fn unit(window: &Window) -> Pixels {
     window.rem_size() / 16.
 }
 
+/// Whether what `entry` does isn't known because its machine is out of reach.
+pub(super) fn unreached(entry: &SessionEntry<SessionKey>) -> bool {
+    entry.state == SessionState::Unopened && entry.machine.is_some()
+}
+
+/// What `entry` does in words, and its color.
+pub(super) fn entry_words(entry: &SessionEntry<SessionKey>, cx: &App) -> (String, Hsla) {
+    let far = entry.machine.is_some();
+    state_words(entry.state, entry.running_subagents, far, cx)
+}
+
 /// A state in words, of a session with that many subagents `running`, and its
-/// color.
-pub(super) fn state_words(state: SessionState, running: usize, cx: &App) -> (String, Hsla) {
+/// color; `far` when it is another machine's.
+pub(super) fn state_words(
+    state: SessionState,
+    running: usize,
+    far: bool,
+    cx: &App,
+) -> (String, Hsla) {
     let (key, color) = match state {
         SessionState::SubagentsWork if running == 1 => {
             ("command_center.state.subagent", ui::accent())
@@ -284,6 +301,8 @@ pub(super) fn state_words(state: SessionState, running: usize, cx: &App) -> (Str
         SessionState::Working => ("command_center.state.working", ui::accent()),
         SessionState::DoneUnseen => ("command_center.state.done", ui::success()),
         SessionState::Idle => ("command_center.state.idle", ui::muted()),
+        // Any other machine lists what its sessions do, while it is in reach.
+        SessionState::Unopened if far => ("command_center.state.unreached", ui::faint()),
         SessionState::Unopened => ("command_center.state.unopened", ui::faint()),
         SessionState::Asleep => ("command_center.state.asleep", ui::faint()),
     };
@@ -291,9 +310,14 @@ pub(super) fn state_words(state: SessionState, running: usize, cx: &App) -> (Str
     (words, color)
 }
 
-/// How many sessions are in a state.
-pub(super) fn count_words(count: usize, state: SessionState, cx: &App) -> (String, Hsla) {
-    let (words, color) = state_words(state, count, cx);
+/// How many sessions are in a state, as [`state_words`].
+pub(super) fn count_words(
+    count: usize,
+    state: SessionState,
+    far: bool,
+    cx: &App,
+) -> (String, Hsla) {
+    let (words, color) = state_words(state, count, far, cx);
     let words = match state {
         SessionState::NeedsYou if count > 1 => language::text(cx, "command_center.state.need_you"),
         _ => words,
@@ -400,7 +424,7 @@ fn dot(color: Hsla, works: bool, cx: &App) -> Div {
 /// The dot of a folded session: hollow when nothing goes on in it.
 fn state_dot(state: SessionState, cx: &App) -> Div {
     use SessionState::{Asleep, Idle, Unopened};
-    let (_, color) = state_words(state, 0, cx);
+    let (_, color) = state_words(state, 0, false, cx);
     match state {
         Idle | Unopened | Asleep => dot(transparent_black(), false, cx)
             .border_1()
@@ -1058,7 +1082,7 @@ impl CommandCenter {
         cx: &App,
     ) -> (String, String, Hsla, Option<usize>) {
         let number = self.for_you.number(&entry.key);
-        let (mut state, color) = state_words(entry.state, entry.running_subagents, cx);
+        let (mut state, color) = entry_words(entry, cx);
         if let Some(waits) = waits(entry, cx) {
             state = format!("{state} · {waits}");
         }
@@ -1518,7 +1542,7 @@ impl CommandCenter {
         };
         let words = counts
             .iter()
-            .map(|(state, count)| count_words(*count, *state, cx).0);
+            .map(|(state, count)| count_words(*count, *state, machine.is_some(), cx).0);
         let words = words.collect::<Vec<_>>().join(", ");
         let dots = counts
             .iter()
@@ -1577,11 +1601,17 @@ fn render_machine(ix: usize, site: Option<&Site>, sessions: usize, cx: &App) -> 
     if let Some(os) = os.and_then(system) {
         about = format!("{os}, {about}");
     }
+    let away = site.is_some_and(|site| remote::out_of_reach(&site.id, cx));
+    let away = away.then(|| language::text(cx, "phone.ui.not_reachable"));
+    let heard = match &away {
+        Some(away) => format!("{name}, {about}, {away}"),
+        None => format!("{name}, {about}"),
+    };
     h_flex()
         .id(("command-center-machine", ix))
         .role(Role::TreeItem)
         .aria_level(1)
-        .aria_label(format!("{name}, {about}"))
+        .aria_label(heard)
         .size_full()
         .gap(rems(10. / 16.))
         .child(
@@ -1600,4 +1630,11 @@ fn render_machine(ix: usize, site: Option<&Site>, sessions: usize, cx: &App) -> 
                 .text_color(ui::muted())
                 .child(about),
         )
+        .children(away.map(|away| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(ui::warning())
+                .child(away)
+        }))
 }

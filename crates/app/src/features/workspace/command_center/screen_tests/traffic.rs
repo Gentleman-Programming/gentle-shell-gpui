@@ -10,7 +10,7 @@ use super::super::super::all_sessions::tests::{Served, listed, opened, serve};
 use super::*;
 
 /// The agent of the machine `box`'s session, after [`Home::apart`].
-const FAR: usize = 3;
+pub(super) const FAR: usize = 3;
 
 impl Home {
     /// Things move, as without the reduced motion of these tests.
@@ -63,7 +63,7 @@ impl Home {
     }
 
     /// `n`'s conversation comes whole, as Pi's session `id`.
-    fn attached_to(&mut self, n: usize, id: &str, messages: Value) {
+    pub(super) fn attached_to(&mut self, n: usize, id: &str, messages: Value) {
         let snapshot = json!({"type": SNAPSHOT, "messages": messages, "state": {"sessionId": id}});
         self.feed(n, [event(snapshot)]);
     }
@@ -76,7 +76,7 @@ impl Home {
     }
 
     /// ONE and TWO are Pi's sessions "s1" and "s2".
-    fn pair(cx: &mut TestAppContext) -> Self {
+    pub(super) fn pair(cx: &mut TestAppContext) -> Self {
         let mut home = Self::new(cx);
         home.attached_to(ONE, "s1", json!([]));
         home.attached_to(TWO, "s2", json!([]));

@@ -1260,7 +1260,7 @@ impl SessionView {
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
-            needs_you: self.needs_you(),
+            needs_you: self.needs_you() && !self.out_of_reach(cx),
             question: self.question().map(|question| question.id),
             session_file: self.session_file(),
             conversation: self.conversation(),

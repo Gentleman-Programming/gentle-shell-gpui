@@ -275,7 +275,11 @@ impl Pane {
         let title = (self.item.title)(cx);
         let (running, needs_you, todo) = self.session.as_ref().map_or((false, false, None), |s| {
             let s = s.read(cx);
-            (s.is_running(), s.needs_you(), s.todo_brief(cx))
+            (
+                s.is_running(),
+                s.needs_you() && !s.out_of_reach(cx),
+                s.todo_brief(cx),
+            )
         });
         let changed = title != self.title
             || running != self.running

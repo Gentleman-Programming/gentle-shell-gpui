@@ -191,7 +191,8 @@ impl SessionView {
             Some(pi_rpc::remote::RESOLVED) => {
                 let id = event["id"].as_str().unwrap_or_default();
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
-                    self.extension.dialogs.remove(index);
+                    let closed = self.extension.dialogs.remove(index);
+                    self.dialog_closed(closed);
                     if index == 0 {
                         self.prepare_dialog(window, cx);
                     }
@@ -314,9 +315,11 @@ impl SessionView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         let front = this.extension.dialogs.front().is_some_and(|d| d.id == id);
-                        let open = this.extension.dialogs.len();
-                        this.extension.dialogs.retain(|d| d.id != id);
-                        let expired = this.extension.dialogs.len() < open;
+                        let mut dialogs = this.extension.dialogs.iter();
+                        let at = dialogs.position(|d| d.id == id);
+                        let closed = at.and_then(|at| this.extension.dialogs.remove(at));
+                        let expired = closed.is_some();
+                        this.dialog_closed(closed);
                         // Unanswered: Pi resolved it, and the devices hear so.
                         if expired && let Some(link) = this.link() {
                             link.expire_ui(&id);
@@ -763,6 +766,20 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
+    /// The feed may keep on record what the `closed` dialog asked.
+    fn dialog_closed(&mut self, closed: Option<Dialog>) {
+        let Some(closed) = closed else {
+            return;
+        };
+        if let UiMethod::Select { title, .. }
+        | UiMethod::Confirm { title, .. }
+        | UiMethod::Input { title, .. }
+        | UiMethod::Editor { title, .. } = &closed.method
+        {
+            self.desktop.sections_mut().dialog_closed(title);
+        }
+    }
+
     /// Initialize even off screen, but only move the keyboard within this
     /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -823,7 +840,8 @@ impl SessionView {
                 .link()
                 .is_some_and(|link| link.respond_ui(id, answer).is_ok());
         if delivered {
-            self.extension.dialogs.pop_front();
+            let closed = self.extension.dialogs.pop_front();
+            self.dialog_closed(closed);
             self.prepare_dialog(window, cx);
             self.sync_chrome(cx);
             cx.notify();
@@ -847,6 +865,7 @@ impl SessionView {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
+        self.dialog_closed(Some(dialog));
         if index == 0 {
             self.prepare_dialog(window, cx);
         }

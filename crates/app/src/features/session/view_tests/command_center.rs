@@ -246,6 +246,59 @@ fn a_closed_dialog_gives_the_feeds_question_its_grace_again(cx: &mut TestAppCont
     assert_eq!(question_id(&view, cx), None);
 }
 
+/// A question the app gets by dialogs waits for nobody once one of them
+/// closed, wherever it was answered, until the next one is here: also the same
+/// one again. Another dialog's end says nothing of it.
+#[gpui::test]
+fn a_question_that_comes_by_dialogs_waits_only_with_one(cx: &mut TestAppContext) {
+    let titled = |title: &str| UiMethod::Select {
+        title: title.into(),
+        options: vec!["80".into()],
+    };
+    for kind in ["questionnaire", "choice"] {
+        let (view, cx) = tab(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.open_feed();
+            let mut asks = json!({
+                "kind": kind, "tool": null, "toolCallId": null, "question": "Which port?",
+                "header": "Port", "options": [], "multi": false, "custom": false,
+                "questions": [], "promptKind": null, "terminalOnly": true, "openedAt": "t1",
+            });
+            if kind == "questionnaire" {
+                asks["questions"] = json!([
+                    {"question": "Which port?", "header": "Port", "multi": false,
+                        "custom": false, "options": []},
+                    {"question": "Which host?", "header": null, "multi": false,
+                        "custom": false, "options": []},
+                ]);
+            }
+            view.receive_ui(feed_event(2, asks), window, cx);
+        });
+        ask(&view, cx, "other", titled("Pick a model"));
+        let resolved = |id: &str| json!({"type": pi_rpc::remote::RESOLVED, "id": id});
+        events(&view, cx, &[resolved("other")]);
+        past_the_grace(cx);
+        assert_eq!(question_id(&view, cx).as_deref(), Some("t1"), "{kind}");
+        let title = match kind {
+            "choice" => "Which port?",
+            _ => ": Which host?",
+        };
+        for (id, there) in [("a", true), ("b", false)] {
+            ask(&view, cx, id, titled(title));
+            assert_eq!(question_id(&view, cx).as_deref(), Some(id), "{kind}");
+            if there {
+                events(&view, cx, &[resolved(id)]);
+            } else {
+                view.update_in(cx, |view, window, cx| {
+                    view.answer_dialog(UiAnswer::Value("80".into()), window, cx)
+                });
+            }
+            past_the_grace(cx);
+            assert_eq!(question_id(&view, cx), None, "{kind}, {id}");
+        }
+    }
+}
+
 /// How many times the window was told the chrome changed, while the
 /// subscription lives.
 fn chrome_changes(

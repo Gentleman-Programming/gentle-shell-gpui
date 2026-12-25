@@ -8,6 +8,7 @@ use gentle_core::command_center::{
 };
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -17,7 +18,7 @@ use gpui_kit::*;
 use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
 
-use super::map::{count_words, number_badge, state_words, tasks_done};
+use super::map::{count_words, entry_words, number_badge, state_words, tasks_done, unreached};
 use super::{
     Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place, Recipient,
     Standing, Talk,
@@ -119,29 +120,31 @@ pub(super) fn waits(entry: &SessionEntry<SessionKey>, cx: &App) -> Option<String
     Some(language::text(cx, unit).replace("{}", &count.to_string()))
 }
 
-/// A line of `color` around what has the keyboard, over its border.
-fn ring(color: Hsla, inset: bool) -> Vec<BoxShadow> {
+/// A line of `color` around what has the keyboard, inside its border:
+/// outside, it would show through what has no surface of its own.
+fn ring(color: Hsla) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color,
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(1.),
-        inset,
+        inset: true,
     }]
 }
 
 /// A button Tab reaches, with a line around it that is seen at a glance.
 fn reached(button: ActionButton) -> ActionButton {
-    ui::tab_stop(button).focus_visible(|on| {
-        on.border_color(ui::petal())
-            .shadow(ring(ui::petal(), false))
-    })
+    ui::tab_stop(button).focus_visible(focused)
+}
+
+fn focused(on: StyleRefinement) -> StyleRefinement {
+    on.border_color(ui::petal()).shadow(ring(ui::petal()))
 }
 
 /// The main button of its group, which is `petal` itself.
 fn main_button(id: &'static str, label: String) -> ActionButton {
     let button = button(id, label).primary();
-    button.focus_visible(|on| on.border_color(ui::fg()).shadow(ring(ui::fg(), false)))
+    button.focus_visible(|on| on.border_color(ui::fg()).shadow(ring(ui::fg())))
 }
 
 pub(super) fn button(id: &'static str, label: String) -> ActionButton {
@@ -495,30 +498,48 @@ impl CommandCenter {
             let how = how.replace("{}", &self.title(&to));
             return line.child(quiet("command-center-type-to", how).truncate());
         }
-        let (mut says, mut counts) = (String::new(), Vec::new());
-        for (state, count) in totals(&self.sessions) {
-            if !says.is_empty() {
-                says.push_str(" · ");
-            }
-            let from = says.len();
-            says.push_str(&count_words(count, state, cx).0);
-            let strong = HighlightStyle {
-                color: Some(ui::fg()),
-                font_weight: Some(FontWeight::SEMIBOLD),
-                ..Default::default()
-            };
-            counts.push((from..from + count.to_string().len(), strong));
+        let (away, known): (Vec<_>, Vec<_>) = self.sessions.iter().partition(|it| unreached(it));
+        let known = totals(known).into_iter();
+        let mut counts: Vec<_> = known.map(|(state, count)| (state, count, false)).collect();
+        if !away.is_empty() {
+            counts.push((SessionState::Unopened, away.len(), true));
         }
+        let counts = counts.into_iter();
+        let says: Vec<_> = counts
+            .map(|(state, count, far)| (count, count_words(count, state, far, cx).0))
+            .collect();
+        let heard: Vec<_> = says.iter().map(|(_, says)| says.as_str()).collect();
+        let height = rems(LINE / 16.);
+        // What doesn't fit whole goes to the next line, which isn't seen.
         line.child(
-            div()
+            h_flex()
                 .id("command-center-totals")
+                .debug_selector(|| "command-center-totals".into())
                 .role(Role::Paragraph)
-                .aria_label(says.clone())
+                .aria_label(heard.join(" · "))
                 .min_w_0()
-                .truncate()
+                .h(height)
+                .overflow_hidden()
+                .flex_wrap()
                 .text_sm()
                 .text_color(ui::muted())
-                .child(StyledText::new(says).with_highlights(counts)),
+                .children(says.into_iter().enumerate().map(|(ix, (count, says))| {
+                    let strong = HighlightStyle {
+                        color: Some(ui::fg()),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    };
+                    let before = if ix > 0 { " · " } else { "" };
+                    let number = before.len()..before.len() + count.to_string().len();
+                    let says = StyledText::new(format!("{before}{says}"));
+                    h_flex()
+                        .debug_selector(move || format!("command-center-total-{ix}"))
+                        .flex_none()
+                        .h(height)
+                        .max_w_full()
+                        .whitespace_nowrap()
+                        .child(says.with_highlights([(number, strong)]))
+                })),
         )
     }
 
@@ -790,10 +811,10 @@ impl CommandCenter {
             "command_center.list.hint_none"
         };
         // What those need isn't known: nobody says that they need nothing.
-        let states = self.sessions.iter().map(|entry| entry.state);
-        let unopened = states.filter(|state| *state == SessionState::Unopened);
-        let unopened = unopened.count();
-        let title = match (count, unopened) {
+        let unknown = self.sessions.iter();
+        let unknown = unknown.filter(|entry| entry.state == SessionState::Unopened);
+        let unopened = unknown.clone().filter(|entry| !unreached(entry)).count();
+        let title = match (count, unknown.count()) {
             (0, 1..) => language::text(cx, "command_center.needs_you.none_open"),
             _ => needs_you_text(count, cx),
         };
@@ -843,7 +864,7 @@ impl CommandCenter {
             if found.is_empty() {
                 continue;
             }
-            let title = count_words(found.len(), state, cx).0;
+            let title = count_words(found.len(), state, false, cx).0;
             let shown = match self.all_news.contains(&state) {
                 true => found.len(),
                 false => found.len().min(NEWS_MOST),
@@ -852,7 +873,7 @@ impl CommandCenter {
                 let ix = drawn + ix;
                 let from = format!("{} · {}", entry.title, place(entry));
                 let why = entry.failure.as_ref().map(|why| one_line(why, LINE_MOST));
-                let mut label = format!("{from}, {}", state_words(state, 0, cx).0);
+                let mut label = format!("{from}, {}", state_words(state, 0, false, cx).0);
                 if let Some(why) = &why {
                     label = format!("{label}, {why}");
                 }
@@ -941,7 +962,7 @@ impl CommandCenter {
         let state = entry
             .as_ref()
             .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
-            .map(|entry| state_words(entry.state, entry.running_subagents, cx));
+            .map(|entry| entry_words(entry, cx));
         let mut position = match number {
             Some(number) => language::text(cx, "command_center.position")
                 .replacen("{}", &number.to_string(), 1)
@@ -1471,9 +1492,11 @@ impl CommandCenter {
         };
         let area = v_flex().min_w_0().gap_1();
         let live = standing == Standing::Current;
-        // An answered one stays where it is until the next one comes.
+        let away = standing == Standing::Away;
+        // An answered one stays where it is until the next one comes, and any
+        // while its machine is out of reach.
         let answered = standing == Standing::Answered;
-        let shown = live || answered;
+        let shown = live || answered || away;
         let area = match &question.kind {
             QuestionKind::Choose(options) if shown => {
                 let options = options.iter().enumerate();
@@ -1550,7 +1573,7 @@ impl CommandCenter {
                         message.clone(),
                     ))
                 })
-                .when(live, |area| {
+                .when(live || away, |area| {
                     let give = |id, key, yes: bool| {
                         let label = language::text(cx, key);
                         let words = label.clone();
@@ -1558,9 +1581,11 @@ impl CommandCenter {
                             true => main_button(id, label),
                             false => button(id, label),
                         };
-                        button.on_click(cx.listener(move |this, _, window, cx| {
-                            this.answer(UiAnswer::Confirmed(yes), &words, window, cx)
-                        }))
+                        button
+                            .disabled(away)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.answer(UiAnswer::Confirmed(yes), &words, window, cx)
+                            }))
                     };
                     area.child(
                         h_flex()
@@ -1569,7 +1594,7 @@ impl CommandCenter {
                             .child(give("command-center-no", "session.dialogs.no", false)),
                     )
                 }),
-            QuestionKind::OpenSession if live => {
+            QuestionKind::OpenSession if live || away => {
                 let say = match told.several {
                     true => "command_center.takes_several",
                     false => "command_center.needs_tab",
@@ -1619,6 +1644,10 @@ impl CommandCenter {
             )
         });
         Some(match standing {
+            Standing::Away => {
+                let say = language::text(cx, "command_center.away");
+                area.child(status("command-center-standing", say).mt_1())
+            }
             Standing::Answered => {
                 let say = language::text(cx, "command_center.next_question");
                 area.child(quiet("command-center-next", say).mt_1())
@@ -1691,6 +1720,7 @@ impl CommandCenter {
                 false => row.opacity(0.6),
             })
             .test_support()
+            .a11y_disabled(!live)
             .into_any_element()
     }
 }
@@ -1840,8 +1870,7 @@ fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .py_1()
         .border_1()
         .border_color(transparent_black());
-    ui::tab_stop(row)
-        .focus_visible(|on| on.border_color(ui::petal()).shadow(ring(ui::petal(), true)))
+    ui::tab_stop(row).focus_visible(focused)
 }
 
 /// An option, over what it means and how it would look, when that is known.
@@ -1876,4 +1905,19 @@ fn status(id: &'static str, words: String) -> Stateful<Div> {
     text(id, Role::Status, words)
         .text_xs()
         .text_color(ui::warning())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StyleRefinement, focused};
+
+    /// A quiet button has no surface: a shadow outside it would fill it, and
+    /// its muted words would be lost on the accent.
+    #[test]
+    fn the_keyboards_line_stays_on_the_edge_of_a_button() {
+        let shadows = focused(StyleRefinement::default()).box_shadow;
+        let shadows = shadows.expect("a line around it");
+        assert!(!shadows.is_empty());
+        assert!(shadows.iter().all(|shadow| shadow.inset));
+    }
 }

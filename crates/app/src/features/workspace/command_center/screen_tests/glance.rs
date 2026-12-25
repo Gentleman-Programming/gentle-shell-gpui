@@ -313,3 +313,37 @@ fn the_words_are_the_same_everywhere(cx: &mut TestAppContext) {
     home.redraw();
     home.says("See all 2");
 }
+
+/// With no room for all of the line under the field, each state it says is
+/// whole: a count never goes without its word.
+#[gpui::test]
+fn a_narrow_line_says_whole_counts(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 5);
+    home.ask(ONE, "q", confirm());
+    home.turn(TWO, "error");
+    home.works(THREE);
+    // 720 x 480 at 150 %, and less.
+    for width in [480., 330., 260.] {
+        home.cx.simulate_resize(size(px(width), px(320.)));
+        home.redraw();
+        home.redraw();
+        let line = home.bounds("command-center-totals");
+        let mut hidden = 0;
+        for ix in [
+            "command-center-total-0",
+            "command-center-total-1",
+            "command-center-total-2",
+            "command-center-total-3",
+        ] {
+            let total = home.bounds(ix);
+            let under = total.top() >= line.bottom();
+            assert!(under || total.right() <= line.right(), "{ix} at {width}");
+            hidden += usize::from(under);
+        }
+        assert!(hidden < 4, "{width}");
+        if width < 300. {
+            assert!(hidden > 0, "nothing to leave out");
+        }
+        home.says("1 needs you · 1 failed · 1 working · 5 not opened yet");
+    }
+}

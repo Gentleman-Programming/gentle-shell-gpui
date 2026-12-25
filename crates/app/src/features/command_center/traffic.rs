@@ -513,8 +513,8 @@ impl CommandCenter {
             width: wide,
             height: NOTE.1,
         };
-        let from = language::text(cx, "command_center.from");
-        let from = from.replace("{}", &self.names(&light.message, cx).0);
+        let from = &light.message.from;
+        let from = from_words(from, &self.names(&light.message, cx).0, cx);
         let from = match light.count {
             1 => from,
             count => format!("{from} ({count})"),
@@ -621,5 +621,38 @@ fn shine(color: Hsla, blur: f32, spread: f32, inset: bool) -> BoxShadow {
         blur_radius: px(blur),
         spread_radius: px(spread),
         inset,
+    }
+}
+
+/// Who a message is from, who is called `name`.
+fn from_words(from: &Party<SessionKey>, name: &str, cx: &App) -> String {
+    match from {
+        Party::You => language::text(cx, "command_center.from_you"),
+        _ => language::text(cx, "command_center.from").replace("{}", name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::{Party, SessionKey, from_words, language};
+
+    #[gpui::test]
+    fn a_message_says_who_it_is_from(cx: &mut TestAppContext) {
+        let said = |language: &str, from: Party<SessionKey>, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                language::use_for_test(language, cx);
+                let you = language::text(cx, "command_center.you");
+                let name = match from {
+                    Party::You => you,
+                    _ => "Uno".into(),
+                };
+                from_words(&from, &name, cx)
+            })
+        };
+        assert_eq!(said("en", Party::You, cx), "From you");
+        assert_eq!(said("es", Party::You, cx), "De ti");
+        assert_eq!(said("es", Party::Away, cx), "De Uno");
     }
 }

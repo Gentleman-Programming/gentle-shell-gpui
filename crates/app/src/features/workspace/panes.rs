@@ -301,9 +301,10 @@ impl Workspace {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
-                let (file, conversation) = {
+                let (file, conversation, away) = {
                     let session = session.read(cx);
-                    (session.session_file(), session.conversation())
+                    let away = session.out_of_reach(cx);
+                    (session.session_file(), session.conversation(), away)
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
@@ -314,7 +315,7 @@ impl Workspace {
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
                 pane.conversation = conversation;
                 // Answered (here or from a paired device): its notices are moot.
-                let answered = waited && !pane.needs_you;
+                let answered = waited && !pane.needs_you && !away;
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);

@@ -27,7 +27,7 @@ use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
-use crate::features::remote::{self, MachineState};
+use crate::features::remote;
 use crate::features::session::SessionView;
 use crate::features::session::command_center::{
     NotTaken, QuestionKind, SessionQuestion, SessionSubagent, Taken, checkbox_option,
@@ -312,6 +312,8 @@ enum Standing {
     Current,
     /// The words written for it are on their way.
     Passing,
+    /// Its machine is out of reach: nothing answers it until it is back.
+    Away,
     /// It was answered, and the next one of the same go comes.
     Answered,
     /// What is being read waits for no answer any more.
@@ -490,23 +492,16 @@ impl CommandCenter {
     }
 
     fn place(&self, talk: &Talk, cx: &App) -> Place {
-        if self.entry(&talk.key).is_some() {
-            return match self.talk(&talk.key, cx) == *talk {
-                true => Place::Here,
-                false => Place::Moved,
-            };
-        }
-        // Out of reach, a machine lists nothing.
         if let SessionKey::Detached { machine, .. } = &talk.key
-            && let Some(state) = remote::get(cx)
+            && remote::out_of_reach(machine, cx)
         {
-            let mut machines = state.machines().iter();
-            let machine = machines.find(|found| found.saved.fingerprint == *machine);
-            if machine.is_some_and(|machine| machine.state != MachineState::Connected) {
-                return Place::Away;
-            }
+            return Place::Away;
         }
-        Place::Closed
+        match self.entry(&talk.key) {
+            Some(_) if self.talk(&talk.key, cx) == *talk => Place::Here,
+            Some(_) => Place::Moved,
+            None => Place::Closed,
+        }
     }
 
     /// Whether something is written.
@@ -809,12 +804,19 @@ impl CommandCenter {
         let asks = self.asks_in(talk, cx);
         match (&chosen.reading, asks) {
             (Some(reading), _) if self.passing(talk, &reading.id) => Standing::Passing,
+            (Some(_), _) if self.unreached(&talk.key, cx) => Standing::Away,
             (Some(_), _) if chosen.answered.is_some() => Standing::Answered,
             (Some(reading), Some(asks)) if reading.id == asks.id => Standing::Current,
             (Some(_), _) => Standing::Gone,
             (None, Some(_)) => Standing::New,
             (None, None) => Standing::Current,
         }
+    }
+
+    /// Whether the session `key`, which has its tab, is out of reach.
+    fn unreached(&self, key: &SessionKey, cx: &App) -> bool {
+        let agent = self.agent(key);
+        agent.is_some_and(|agent| agent.read(cx).out_of_reach(cx))
     }
 
     /// Whether the user's words for the list `id` of `talk` are on their way.
@@ -1551,6 +1553,11 @@ impl CommandCenter {
     ) -> bool {
         self.note = None;
         cx.notify();
+        if self.unreached(&talk.key, cx) {
+            let why = language::text(cx, "command_center.refused.away");
+            self.note = Some(Note::refused(why));
+            return false;
+        }
         let here = self.place(talk, cx) == Place::Here;
         let agent = self.agent(&talk.key).filter(|_| here);
         let delivered = agent.is_some_and(|agent| {

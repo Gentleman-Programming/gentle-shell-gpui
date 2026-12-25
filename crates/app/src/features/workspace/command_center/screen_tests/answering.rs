@@ -103,6 +103,32 @@ fn a_questionnaire_stays_until_it_ends(cx: &mut TestAppContext) {
     assert_eq!(home.talks_to(), "Two");
 }
 
+/// S22: answered, the session waits for nobody until its next question is
+/// here, however long that takes: it isn't listed, nothing answers it, and it
+/// works.
+#[gpui::test]
+fn between_two_questions_a_session_works(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.works(ONE);
+    home.ask(ONE, "p", titled("Port: Which port?", &["80", "81"]));
+    home.questionnaire(ONE, both());
+    home.keys("1");
+    home.keys("2 enter");
+    assert_eq!(home.sent(ONE, 1), [json!(["p", "81"])]);
+    past_the_grace(&mut home.cx);
+    home.redraw();
+    home.says("Waiting for its next question");
+    home.says("One, working, A");
+    home.keys("escape");
+    home.redraw();
+    home.says("No session needs you");
+    assert!(!home.shows("command-center-row-1"));
+    home.ask(ONE, "h", titled("Host: Which host?", &["a", "b"]));
+    home.redraw();
+    home.says("1 session needs you");
+    assert_eq!(home.rows(), ["1. Host: Which host?, One · A"]);
+}
+
 /// The same with words of the user's own, and when the rest is never asked:
 /// then the next session opens.
 #[gpui::test]

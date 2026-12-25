@@ -2830,6 +2830,16 @@ pub fn asleep(fingerprint: &str, session: &str, cx: &App) -> bool {
     })
 }
 
+/// Whether the machine whose key is `fingerprint` is in the list, and out of
+/// reach.
+pub fn out_of_reach(fingerprint: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        let mut machines = remote.machines.list.iter();
+        let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint);
+        machine.is_some_and(|machine| machine.state != State::Connected)
+    })
+}
+
 /// Attach a shown tab that was left out of a reconnect because its session
 /// slept. Once sent, the snapshot is on its way: other frames must not attach
 /// again, even if the session has meanwhile been listed awake.

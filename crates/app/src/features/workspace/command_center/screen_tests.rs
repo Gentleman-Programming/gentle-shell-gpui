@@ -2,6 +2,7 @@
 //! the keyboard. What reached an agent is what its backend read.
 
 mod answering;
+mod away;
 mod glance;
 mod keyboard;
 mod map;

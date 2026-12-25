@@ -93,7 +93,8 @@ pub enum SessionState {
     /// A run finished and the user hasn't seen it.
     DoneUnseen,
     Idle,
-    /// Its tab wasn't opened since the app started: what it does isn't known.
+    /// What it does isn't known: its tab wasn't opened since the app started,
+    /// or its machine is out of reach.
     Unopened,
     Asleep,
 }

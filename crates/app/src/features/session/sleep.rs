@@ -48,6 +48,14 @@ impl SessionView {
             .is_some_and(|(machine, session)| crate::features::remote::asleep(machine, session, cx))
     }
 
+    /// Whether the session can't be told anything now: its machine is out of
+    /// reach, or it waits to attach again. One left asleep there only sleeps.
+    pub(crate) fn out_of_reach(&self, cx: &App) -> bool {
+        let machine = self.remote.as_ref().map(|at| at.machine.as_str());
+        machine.is_some_and(|machine| crate::features::remote::out_of_reach(machine, cx))
+            || (self.reconnecting && !self.listed_asleep(cx))
+    }
+
     /// Whether the tab's agent is a process of its own (a WSL distro's, a
     /// custom command's), by the backend it runs on: a restored tab still
     /// keeps the id of the server session it had before. Unknown until a

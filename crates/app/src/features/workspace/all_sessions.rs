@@ -45,8 +45,10 @@ enum Found<'a> {
 impl Workspace {
     /// Every session the app knows, each one once: those of the agent tabs,
     /// built or not, in every workspace, then those the servers of this
-    /// computer and of the connected machines list and no tab has. A built
+    /// computer and of the other machines list and no tab has. A built
     /// one's state is its session's, and any other's what its server listed.
+    /// Those of a machine out of reach stay, [`SessionState::Unopened`]: what
+    /// they do isn't known.
     /// With them, the open workspaces in their order. Machines and workspaces
     /// called the same say what tells them apart.
     /// Reading them starts, wakes and asks nothing.
@@ -66,7 +68,10 @@ impl Workspace {
         let found = self.find_sessions(cx).into_iter();
         found
             .filter(|session| match session {
-                Found::Built { agent, .. } => agent.read(cx).question().is_some(),
+                Found::Built { agent, .. } => {
+                    let agent = agent.read(cx);
+                    agent.question().is_some() && !agent.out_of_reach(cx)
+                }
                 Found::Saved { pane, .. } => saved_needs_you(pane, cx),
                 Found::Detached { machine, info } => {
                     listed_state(machine, info).0 == SessionState::NeedsYou
@@ -121,7 +126,9 @@ impl Workspace {
         }
         let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
         for machine in machines {
-            if machine.state != remote::MachineState::Connected {
+            // This computer's own sessions wait for its server to be back.
+            let connected = machine.state == remote::MachineState::Connected;
+            if machine.saved.is_this_machine() && !connected {
                 continue;
             }
             for info in &machine.sessions {
@@ -208,7 +215,8 @@ impl Workspace {
             let mut machines = remote::get(cx)?.machines().iter();
             machines.find(|m| m.saved.fingerprint == at.machine)
         });
-        let question = session.question();
+        let unreached = session.out_of_reach(cx);
+        let question = session.question().filter(|_| !unreached);
         let failure = session.failure(cx);
         let subagents = session.subagents();
         let running = subagents
@@ -239,15 +247,19 @@ impl Workspace {
                     .unwrap_or_else(|| other_folders(cx)),
                 None => space_site(space),
             },
-            state: session_state(
-                question.is_some(),
-                session.is_running(),
-                failure.is_some(),
-                pane.done_unseen,
-                session.listed_asleep(cx),
-                running,
-                session.message_waits(),
-            ),
+            state: if unreached && away.is_some() {
+                SessionState::Unopened
+            } else {
+                session_state(
+                    question.is_some(),
+                    session.is_running(),
+                    failure.is_some(),
+                    pane.done_unseen,
+                    session.listed_asleep(cx),
+                    running,
+                    session.message_waits(),
+                )
+            },
             failure,
             running_subagents: running,
             subagents: subagents.len(),
@@ -385,8 +397,11 @@ pub(super) fn saved_needs_you(pane: &SavedPane, cx: &App) -> bool {
 }
 
 /// What `machine` lists its session `info` as doing, and since when it asks.
-/// Out of reach, nothing it listed counts as going on.
+/// Out of reach, nothing it listed is known to go on.
 fn listed_state(machine: &remote::Machine, info: &SessionInfo) -> (SessionState, Option<u64>) {
+    if machine.state != remote::MachineState::Connected {
+        return (SessionState::Unopened, None);
+    }
     let state = match machine.status(info).map(|status| status.tone) {
         Some(Tone::Waiting) => SessionState::NeedsYou,
         Some(Tone::Error) => SessionState::Failed,
