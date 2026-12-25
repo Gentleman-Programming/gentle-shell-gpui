@@ -176,6 +176,14 @@ impl Sections {
         (now.saturating_duration_since(seen) >= QUESTION_GRACE).then_some(question)
     }
 
+    /// A dialog closed: the next one of the question on record may still
+    /// come, so its [`QUESTION_GRACE`] starts again.
+    pub(in crate::features::session) fn restart_grace(&mut self) {
+        if let Some(seen) = &mut self.question_seen {
+            seen.at = Instant::now();
+        }
+    }
+
     /// When the question on record was first seen, in Unix milliseconds.
     pub(in crate::features::session) fn question_since(&self) -> Option<u64> {
         self.question_seen.as_ref().map(|seen| seen.unix_ms)

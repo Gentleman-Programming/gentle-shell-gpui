@@ -749,6 +749,10 @@ impl SessionView {
     /// Initialize even off screen, but only move the keyboard within this
     /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension.dialogs.is_empty() && self.desktop.sections().question_pending() {
+            self.desktop.sections_mut().restart_grace();
+            self.mention_after_grace(cx);
+        }
         let field = match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { placeholder, .. }) => Some((None, placeholder.clone())),
             Some(UiMethod::Editor { prefill, .. }) => Some((prefill.clone(), None)),

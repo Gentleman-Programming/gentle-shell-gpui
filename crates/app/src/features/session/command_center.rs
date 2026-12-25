@@ -47,7 +47,7 @@ pub(crate) struct SessionSubagent {
     /// What it was started for, when that is known.
     pub(crate) label: Option<String>,
     pub(crate) state: SubagentState,
-    /// The last step it reported.
+    /// The last step it reported, unless it only repeats its state.
     pub(crate) doing: Option<String>,
 }
 
@@ -159,6 +159,11 @@ impl SessionView {
         )
     }
 
+    /// Whether a message it took waits for its agent to be up.
+    pub(crate) fn message_waits(&self) -> bool {
+        self.backend.pending_prompt.is_some() && !self.stopped()
+    }
+
     pub(crate) fn subagents(&self) -> Vec<SessionSubagent> {
         self.helpers()
             .iter()
@@ -167,7 +172,9 @@ impl SessionView {
                 agent: helper.agent().to_string(),
                 label: helper.label().map(str::to_string),
                 state: SubagentState::of(helper.status()),
-                doing: helper.last_step(),
+                doing: helper
+                    .last_step()
+                    .filter(|step| *step != helper.status().replace('_', " ")),
             })
             .collect()
     }

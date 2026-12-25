@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::super::{Overlay, SessionView, Workspace};
 use super::tests::{act, at_home, heard, launched, nodes};
 use crate::features::session::InertTestBackend;
+use crate::features::session::view_tests::command_center::{feed_asks, feed_event, past_the_grace};
 
 /// The Command center over the agents of the tabs 11, 12 and 21, each with a
 /// backend that writes down what it reads.
@@ -290,6 +291,34 @@ fn a_message_goes_to_a_new_session_in_the_workspace(cx: &mut TestAppContext) {
     assert_eq!(shown.as_ref(), Some(&home.agents[3]));
 }
 
+/// L46: a session whose agent isn't up yet with a message for it says it is
+/// starting, not that it is idle, on its card and in its context.
+#[gpui::test]
+fn a_session_with_a_message_on_its_way_says_it_starts(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.types("fix the build");
+    home.keys("enter");
+    let starting = |home: &mut Home| {
+        home.redraw();
+        let cards = home.heard_of("command-center-card").into_iter();
+        cards
+            .filter(|(card, _)| card.ends_with(", starting"))
+            .count()
+    };
+    assert_eq!(starting(&mut home), 1);
+    home.target("command-center-target-2");
+    let says = home.heard().matches("\"starting\"").count();
+    assert!(says > 0, "its context says it too");
+    let agent = home.workspace.read_with(&home.cx, |ws, _| {
+        let tab = ws.spaces[0].tabs.last().unwrap();
+        ws.panes[&tab.leaves()[0]].session.clone().unwrap()
+    });
+    home.agents.push(agent);
+    home.back(3);
+    assert_eq!(home.sent(3, 1), [json!("fix the build")]);
+    assert_eq!(starting(&mut home), 0, "it has it");
+}
+
 /// S2: nothing, or only spaces, sends nothing.
 #[gpui::test]
 fn a_blank_message_sends_nothing(cx: &mut TestAppContext) {
@@ -458,6 +487,44 @@ fn own_words_go_to_the_question_that_asks_for_them(cx: &mut TestAppContext) {
     home.ask(ONE, "s2", write("Deploy: Where to?"));
     assert_eq!(home.sent(ONE, 3)[2..], [json!(["s2", "on the moon"])]);
     home.says("Sent to One: on the moon");
+}
+
+/// L46: the agent's feed has the question on record until it is over. Between
+/// its list and its field there is no dialog: that is no other question, and
+/// the words arrive, once. Something else asked in the terminal is.
+#[gpui::test]
+fn own_words_wait_while_the_feed_still_asks(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    for n in [ONE, TWO] {
+        let agent = home.agents[n].clone();
+        home.cx
+            .update(|_, cx| agent.update(cx, |agent, _| agent.open_feed()));
+        home.feed(n, [event(json!({"type": "agent_start"}))]);
+        home.feed(n, [Incoming::Ui(feed_asks(2, "Where to?", "t1", false))]);
+        home.ask(n, "s", select(&["Here", "Type something."]));
+        home.click("command-center-row-1");
+        home.click("command-center-answer-field");
+        home.types("on the moon");
+        past_the_grace(&mut home.cx);
+        home.keys("enter");
+        assert_eq!(home.sent(n, 1), [json!(["s", "Type something."])]);
+        home.says("Passing on your words");
+        if n == ONE {
+            home.ask(n, "s2", write("Deploy: Where to?"));
+            let sent = home.sent(n, 2);
+            assert_eq!(sent[1..], [json!(["s2", "on the moon"])]);
+            home.says("Sent to One: on the moon");
+            home.feed(n, [Incoming::Ui(feed_event(3, Value::Null))]);
+            past_the_grace(&mut home.cx);
+            home.quiet_about("One, needs you");
+        } else {
+            home.feed(n, [Incoming::Ui(feed_asks(3, "Push?", "t2", true))]);
+            past_the_grace(&mut home.cx);
+            home.says("didn't ask for your words");
+            home.says("on the moon");
+            assert_eq!(home.sent(n, 1).len(), 1);
+        }
+    }
 }
 
 /// S6: when that question doesn't come, for another came or the run ended,

@@ -54,6 +54,8 @@ pub enum SessionState {
     Working,
     /// Its own turn is over, and it has subagents running.
     SubagentsWork,
+    /// Its agent isn't up yet, and a message waits for it.
+    Starting,
     /// A run finished and the user hasn't seen it.
     DoneUnseen,
     Idle,
@@ -62,7 +64,7 @@ pub enum SessionState {
 
 /// A session's state: the sidebar row's ([`row_status`]), and asleep or idle
 /// when that has nothing to report. One whose turn is over isn't done while
-/// it has `running_subagents`.
+/// it has `running_subagents`, nor quiet while a `message_waits` for its agent.
 pub fn session_state(
     needs_you: bool,
     running: bool,
@@ -70,12 +72,14 @@ pub fn session_state(
     done_unseen: bool,
     asleep: bool,
     running_subagents: usize,
+    message_waits: bool,
 ) -> SessionState {
     match row_status(needs_you, running, failed, done_unseen) {
         Some(RowStatus::Tab(TabStatus::NeedsYou)) => SessionState::NeedsYou,
         Some(RowStatus::Tab(TabStatus::Running)) => SessionState::Working,
         Some(RowStatus::Failed) => SessionState::Failed,
         _ if running_subagents > 0 => SessionState::SubagentsWork,
+        _ if message_waits => SessionState::Starting,
         Some(RowStatus::Tab(TabStatus::DoneUnseen)) => SessionState::DoneUnseen,
         None if asleep => SessionState::Asleep,
         None => SessionState::Idle,
@@ -750,15 +754,32 @@ mod tests {
     #[test]
     fn a_state_follows_the_rows_priority_then_asleep_then_idle() {
         use SessionState::*;
-        assert_eq!(session_state(true, true, true, true, true, 1), NeedsYou);
-        assert_eq!(session_state(false, true, true, true, true, 1), Working);
-        assert_eq!(session_state(false, false, true, true, true, 1), Failed);
-        let done = |running| session_state(false, false, false, true, true, running);
-        assert_eq!(done(0), DoneUnseen);
-        assert_eq!(done(1), SubagentsWork, "its turn is over, not its work");
-        assert_eq!(session_state(false, false, false, false, true, 0), Asleep);
-        let quiet = |running| session_state(false, false, false, false, false, running);
-        assert_eq!((quiet(0), quiet(2)), (Idle, SubagentsWork));
+        let of = |needs_you, running, failed, done, asleep, subagents| {
+            [false, true].map(|message_waits| {
+                session_state(
+                    needs_you,
+                    running,
+                    failed,
+                    done,
+                    asleep,
+                    subagents,
+                    message_waits,
+                )
+            })
+        };
+        assert_eq!(of(true, true, true, true, true, 1), [NeedsYou; 2]);
+        assert_eq!(of(false, true, true, true, true, 1), [Working; 2]);
+        assert_eq!(of(false, false, true, true, true, 1), [Failed; 2]);
+        let done = |running| of(false, false, false, true, true, running);
+        assert_eq!(done(0), [DoneUnseen, Starting]);
+        assert_eq!(
+            done(1),
+            [SubagentsWork; 2],
+            "its turn is over, not its work"
+        );
+        assert_eq!(of(false, false, false, false, true, 0), [Asleep, Starting]);
+        let quiet = |running| of(false, false, false, false, false, running);
+        assert_eq!((quiet(0), quiet(2)), ([Idle, Starting], [SubagentsWork; 2]));
     }
 
     #[test]

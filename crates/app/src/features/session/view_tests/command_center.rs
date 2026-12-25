@@ -46,6 +46,57 @@ fn events(view: &Entity<SessionView>, cx: &mut VisualTestContext, events: &[Valu
     });
 }
 
+impl SessionView {
+    /// Give the tab a session feed that asks nothing yet.
+    pub(crate) fn open_feed(&mut self) {
+        let probe = self.desktop.ready(true).sends.remove(0);
+        let capabilities = response(
+            probe.request.request_id(),
+            json!({
+                "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                "methods": ["capabilities", "get_snapshot"], "events": ["session_snapshot"],
+            }),
+        );
+        let snapshot = self.desktop.ui(&capabilities).sends.remove(0);
+        self.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {"session": {}}}),
+        ));
+    }
+}
+
+/// The feed's event `seq`: the session waits on `question`, since `opened`.
+pub(crate) fn feed_asks(seq: u64, question: &str, opened: &str, terminal_only: bool) -> UiRequest {
+    let kind = if terminal_only {
+        "consent"
+    } else {
+        "questionnaire"
+    };
+    feed_event(
+        seq,
+        json!({
+            "kind": kind, "tool": null, "toolCallId": null, "question": question,
+            "header": null, "options": [], "multi": false, "custom": false, "questions": [],
+            "promptKind": null, "terminalOnly": terminal_only, "openedAt": opened,
+        }),
+    )
+}
+
+/// The feed's event `seq`: the session waits on `pending`, or on nothing.
+pub(crate) fn feed_event(seq: u64, pending: Value) -> UiRequest {
+    widget(json!({
+        "schema": SCHEMA, "kind": "event", "seq": seq, "event": "session_snapshot",
+        "data": {"sections": {"pendingQuestion": pending}},
+    }))
+}
+
+/// Past [`QUESTION_GRACE`], by the clock and by the timers.
+pub(crate) fn past_the_grace(cx: &mut VisualTestContext) {
+    std::thread::sleep(QUESTION_GRACE);
+    cx.executor().advance_clock(QUESTION_GRACE);
+    cx.run_until_parked();
+}
+
 fn question_id(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Option<String> {
     view.read_with(cx, |view, _| view.question().map(|question| question.id))
 }
@@ -134,44 +185,57 @@ fn the_question_says_how_it_is_answered(cx: &mut TestAppContext) {
 fn a_question_for_the_terminal_opens_its_session(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update_in(cx, |view, window, cx| {
-        let probe = view.desktop.ready(true).sends.remove(0);
-        let snapshot = view
-            .desktop
-            .ui(&response(
-                probe.request.request_id(),
-                json!({
-                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
-                    "methods": ["capabilities", "get_snapshot"], "events": ["session_snapshot"],
-                }),
-            ))
-            .sends
-            .remove(0);
-        view.desktop.ui(&response(
-            snapshot.request.request_id(),
-            json!({"schema": SCHEMA, "sequence": 1, "state": {"session": {}}}),
-        ));
-        let question = widget(json!({
-            "schema": SCHEMA, "kind": "event", "seq": 2, "event": "session_snapshot",
-            "data": {"sections": {"pendingQuestion": {
-                "kind": "consent", "tool": null, "toolCallId": null,
-                "question": "Allow the push?", "header": null, "options": [], "multi": false,
-                "custom": false, "questions": [], "promptKind": null, "terminalOnly": true,
-                "openedAt": "2026-11-17T10:00:00Z",
-            }}},
-        }));
-        view.receive_ui(question, window, cx);
+        view.open_feed();
+        view.receive_ui(feed_asks(2, "Allow the push?", "t1", true), window, cx);
         assert!(view.question().is_none(), "its dialog may still come");
     });
     let (changes, _changes) = chrome_changes(&view, cx);
-    std::thread::sleep(QUESTION_GRACE);
-    cx.executor().advance_clock(QUESTION_GRACE);
-    cx.run_until_parked();
+    past_the_grace(cx);
     view.read_with(cx, |view, _| {
         let question = view.question().expect("a question");
         assert_eq!(question.title, "Allow the push?");
         assert_eq!(question.kind, QuestionKind::OpenSession);
     });
     assert_eq!(*changes.borrow(), 1);
+}
+
+/// L46: answered, a question the feed still has on record doesn't count, for
+/// its next dialog may come. One nothing else answers counts again after the
+/// grace, since when it was asked, and the window hears of it.
+#[gpui::test]
+fn a_closed_dialog_gives_the_feeds_question_its_grace_again(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.open_feed();
+        view.receive_ui(feed_asks(2, "Allow the push?", "t1", true), window, cx);
+    });
+    past_the_grace(cx);
+    let asked = view.read_with(cx, |view, _| view.question().unwrap().asked_at);
+    for (id, resolved) in [("a", false), ("b", true)] {
+        ask(&view, cx, id, select(&["Yes"]));
+        if resolved {
+            let resolved = json!({"type": pi_rpc::remote::RESOLVED, "id": id});
+            events(&view, cx, &[resolved]);
+        } else {
+            view.update_in(cx, |view, window, cx| {
+                view.answer_dialog(UiAnswer::Value("Yes".into()), window, cx)
+            });
+        }
+        assert_eq!(question_id(&view, cx), None, "{id}");
+        let (changes, _changes) = chrome_changes(&view, cx);
+        past_the_grace(cx);
+        assert_eq!(question_id(&view, cx).as_deref(), Some("t1"), "{id}");
+        assert_eq!(*changes.borrow(), 1, "{id}");
+        let since = view.read_with(cx, |view, _| view.question().unwrap().asked_at);
+        assert_eq!(since, asked, "{id}");
+    }
+    ask(&view, cx, "c", select(&["Yes"]));
+    view.update_in(cx, |view, window, cx| {
+        view.answer_dialog(UiAnswer::Value("Yes".into()), window, cx);
+        view.receive_ui(feed_event(3, Value::Null), window, cx);
+    });
+    past_the_grace(cx);
+    assert_eq!(question_id(&view, cx), None);
 }
 
 /// How many times the window was told the chrome changed, while the
@@ -345,6 +409,42 @@ fn the_widgets_subagents_say_their_state_and_step(cx: &mut TestAppContext) {
             assert_eq!(subagent.state, state, "{status}");
             assert_eq!(subagent.label.as_deref(), Some("Map auth"));
             assert_eq!(subagent.doing.as_deref(), Some("reading auth.ts"));
+        }
+    });
+}
+
+/// L46: a step that only repeats the state says nothing.
+#[gpui::test]
+fn a_subagents_step_that_repeats_its_state_is_not_said(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let steps = [
+        ("running", "running", None),
+        ("completed", "completed", None),
+        ("timed_out", "timed out", None),
+        ("running", "writing", Some("writing")),
+        ("failed", "interrupted", Some("interrupted")),
+    ];
+    let tasks: Vec<Value> = steps
+        .iter()
+        .enumerate()
+        .map(|(n, (status, step, _))| {
+            json!({"summary": {"id": n.to_string(), "agent": "explore", "status": status,
+                               "lastStep": step}})
+        })
+        .collect();
+    let document = json!({"schema": "gentle-agents.activity/v1", "summary": {}, "tasks": tasks});
+    let widget = UiMethod::SetWidget {
+        key: "gentle-agents".into(),
+        lines: Some(vec![document.to_string()]),
+        placement: None,
+    };
+    ask(&view, cx, "w", widget);
+    view.read_with(cx, |view, _| {
+        for (n, (status, step, doing)) in steps.into_iter().enumerate() {
+            let subagents = view.subagents().into_iter();
+            let mut subagents = subagents.filter(|s| s.id == n.to_string());
+            let said = subagents.next().unwrap().doing;
+            assert_eq!(said.as_deref(), doing, "{status}: {step}");
         }
     });
 }

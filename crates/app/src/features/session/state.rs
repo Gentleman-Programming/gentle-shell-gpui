@@ -1550,6 +1550,10 @@ pub(in crate::features::session) mod desktop {
             &self.sections
         }
 
+        pub(in crate::features::session) fn sections_mut(&mut self) -> &mut sections::Sections {
+            &mut self.sections
+        }
+
         /// Whether the session sections moved since the last call.
         pub(in crate::features::session) fn take_sections_changed(&mut self) -> bool {
             self.sections.take_changed()

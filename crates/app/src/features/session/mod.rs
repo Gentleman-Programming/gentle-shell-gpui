@@ -47,7 +47,7 @@ mod view;
 mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
-mod view_tests;
+pub(super) mod view_tests;
 
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};

@@ -40,13 +40,13 @@ impl Home {
         self.redraw();
     }
 
-    fn redraw(&mut self) {
+    pub(super) fn redraw(&mut self) {
         act(&self.workspace, &mut self.cx, |_, _, cx| cx.notify());
     }
 
     /// What a screen reader hears of the map's rows whose id has `kind`, and
     /// whether each is selected.
-    fn heard_of(&mut self, kind: &str) -> Vec<(String, bool)> {
+    pub(super) fn heard_of(&mut self, kind: &str) -> Vec<(String, bool)> {
         let nodes = nodes(kind, &mut self.cx).into_iter();
         let mut heard: Vec<_> = nodes
             .map(|node| {
@@ -901,6 +901,29 @@ fn a_session_says_its_subagents_work(cx: &mut TestAppContext) {
     home.feed(THREE, [event(json!({"type": "agent_start"}))]);
     home.redraw();
     home.says("Three, working");
+}
+
+/// L46: after a restart only the step is left of a subagent, and it repeats
+/// its state: the agent it is names it.
+#[gpui::test]
+fn a_subagent_is_never_called_by_its_state(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    let tasks = json!([
+        {"summary": {"id": "a", "agent": "explore", "status": "completed", "lastStep": "completed"}},
+        {"summary": {"id": "b", "agent": "worker", "label": "Map auth", "status": "running",
+                     "lastStep": "running"}},
+    ]);
+    let activity = json!({"schema": "gentle-agents.activity/v1", "summary": {}, "tasks": tasks});
+    let widget = UiMethod::SetWidget {
+        key: "gentle-agents".into(),
+        lines: Some(vec![activity.to_string()]),
+        placement: None,
+    };
+    home.ask(THREE, "a", widget);
+    home.redraw();
+    let agents = home.heard_of("command-center-map-agent");
+    let agents: Vec<_> = agents.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(agents, ["Map auth, working, worker", "explore, finished"]);
 }
 
 /// L32: a card is as tall as its text. Under its question goes the last thing

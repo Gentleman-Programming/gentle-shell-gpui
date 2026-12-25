@@ -235,6 +235,7 @@ impl Workspace {
                 pane.done_unseen,
                 session.listed_asleep(cx),
                 running,
+                session.message_waits(),
             ),
             running_subagents: running,
             subagents: subagents.len(),

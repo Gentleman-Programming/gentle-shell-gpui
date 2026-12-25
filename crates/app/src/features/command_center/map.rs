@@ -181,6 +181,7 @@ pub(super) fn state_words(state: SessionState, running: usize, cx: &App) -> (Str
             ("command_center.state.subagent", ui::accent())
         }
         SessionState::SubagentsWork => ("command_center.state.subagents", ui::accent()),
+        SessionState::Starting => ("bots.state.starting", ui::accent()),
         SessionState::NeedsYou => ("command_center.state.needs_you", ui::warning()),
         SessionState::Failed => ("command_center.state.failed", ui::danger()),
         SessionState::Working => ("command_center.state.working", ui::accent()),
@@ -204,7 +205,8 @@ fn count_words(count: usize, state: SessionState, cx: &App) -> (String, Hsla) {
 
 /// Whether something goes on in a session in this state.
 fn works(state: SessionState) -> bool {
-    matches!(state, SessionState::Working | SessionState::SubagentsWork)
+    use SessionState::{Starting, SubagentsWork, Working};
+    matches!(state, Working | SubagentsWork | Starting)
 }
 
 fn sessions_text(count: usize, cx: &App) -> String {
