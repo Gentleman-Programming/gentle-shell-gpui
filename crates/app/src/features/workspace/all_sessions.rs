@@ -726,6 +726,8 @@ mod tests {
         click("command-center-find", &mut cx);
         cx.simulate_input("off");
         assert_eq!(heard_of("command-center-card", &mut cx), ["off, asleep"]);
+        // How many there are is of all of them, not of the ones found.
+        assert!(heard(&mut cx).contains("9 sessions · 2 machines"));
         click("command-center-card-5", &mut cx);
         assert!(heard(&mut cx).contains("Its tab isn't open yet"));
         assert!(at_home(&workspace, &mut cx));

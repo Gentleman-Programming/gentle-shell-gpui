@@ -7,6 +7,8 @@
 //! The height of a row is known without drawing it, so only the ones in sight
 //! are drawn, and a row that something moves can be kept in its place.
 
+use std::collections::HashSet;
+
 use gentle_core::command_center::{
     CARD_GAP, CARD_HEAD, CARD_TEXT, FOLDED_ROW, Folds, GroupId, Holds, MACHINE_ROW, Row, SUBAGENT,
     SUBAGENTS_BESIDE, SessionEntry, SessionState, Site, Spot, WORKSPACE_ROW, card_height,
@@ -461,11 +463,11 @@ impl CommandCenter {
             })
             .collect();
         let none = rows.is_empty();
-        let machines = rows
-            .iter()
-            .filter(|row| matches!(row.spot, Spot::Machine(_)));
+        // Both of all the sessions, whatever the search finds.
         let mut summary = sessions_text(self.sessions.len(), cx);
-        let machines = machines.count();
+        let machines = self.sessions.iter().map(|session| &session.machine);
+        let machines: HashSet<_> = machines.map(|m| m.as_ref().map(|m| &m.id)).collect();
+        let machines = machines.len();
         if machines > 1 {
             let on = language::text(cx, "command_center.map.machines");
             summary = format!("{summary} · {}", on.replace("{}", &machines.to_string()));
@@ -991,7 +993,15 @@ impl CommandCenter {
                     Spot::Session(session) => {
                         // Held, the key does nothing to what comes next.
                         let acts = !goes || self.pressed();
-                        if acts && self.map.folds.every_subagent(session) == folds {
+                        let mut entries = self.sessions.iter();
+                        let entry = entries.find(|entry| entry.key == *session);
+                        let more = entry.is_some_and(|entry| {
+                            subagent_lines(entry.subagents, false) < entry.subagents
+                        });
+                        if acts
+                            && (folds || more)
+                            && self.map.folds.every_subagent(session) == folds
+                        {
                             self.map.folds.toggle_subagents(session);
                             self.map.cursor = Some((spot.clone(), None));
                             self.map.reveal = self.map.cursor.clone();

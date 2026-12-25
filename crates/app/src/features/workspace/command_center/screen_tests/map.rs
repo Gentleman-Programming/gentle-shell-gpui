@@ -781,6 +781,21 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
     }
 }
 
+/// Right on a card that already shows all its subagents does nothing, also
+/// for when it has more of them.
+#[gpui::test]
+fn right_unfolds_only_what_is_folded(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    let agents = ["a", "b", "c", "d", "e", "f"].map(|id| (id, id, "running"));
+    home.subagents(THREE, &agents[..4]);
+    home.keys("tab tab tab tab end right");
+    home.subagents(THREE, &agents);
+    assert!(!home.shows("command-center-agent-2-5"), "nobody asked");
+    home.keys("end right");
+    home.redraw();
+    assert!(home.shows("command-center-agent-2-5"));
+}
+
 /// The session the arrows are on closes: they go to the row that takes its
 /// place, or to the one over it when it was the last, always in sight.
 #[gpui::test]
