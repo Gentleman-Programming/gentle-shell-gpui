@@ -143,7 +143,8 @@ fn a_question_out_of_reach_takes_no_answer(cx: &mut TestAppContext) {
         let machine = served.1.fingerprint.as_str();
         home.cx
             .update(|_, cx| remote::set_machine_state(machine, MachineState::Connected, cx));
-        home.keys("cmd-a backspace");
+        home.keys(SELECT_ALL);
+        home.keys("backspace");
         home.keys("escape");
     }
 }
