@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
+use crate::hub::center::Question;
 use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
@@ -676,8 +677,11 @@ struct Session {
     launch: Option<Launch>,
     /// Selects the dedicated launch profile on restart, not session access.
     bot_id: Option<String>,
-    /// The dialogs the agent waits on, oldest first.
-    questions: Vec<UiRequest>,
+    /// The dialogs the agent waits on, oldest first, each with when it
+    /// arrived (Unix ms).
+    questions: Vec<(UiRequest, u64)>,
+    /// The id of the one the list last said.
+    asks: Option<String>,
     /// A run is going: from `agent_start` to `agent_settled`.
     running: bool,
     /// Subagents and background jobs it started that still run (`agent:` or
@@ -1299,18 +1303,28 @@ impl State {
                 session_file: s.session_file.clone(),
             })
             .collect();
-        wire::sessions(&list)
+        let mut message = wire::sessions(&list);
+        for (ix, session) in self.sessions.iter().enumerate() {
+            let asked = session.questions.first();
+            if let Some(question) = asked.and_then(|(asked, at)| Question::of(asked, *at)) {
+                message["sessions"][ix]["question"] = question.to_json();
+            }
+        }
+        message
     }
 
-    /// Bring session `id`'s listed activity up to date; whether it changed,
-    /// so the list must be sent again.
+    /// Bring session `id`'s listed activity and question up to date; whether
+    /// either changed, so the list must be sent again.
     fn refresh(&mut self, id: &str) -> bool {
         let Some(session) = self.session(id) else {
             return false;
         };
+        let asks = session.questions.first().map(|(asked, _)| asked.id.clone());
+        let same = asks == session.asks;
+        session.asks = asks;
         let now = session.current();
         if now == session.activity {
-            return false;
+            return !same;
         }
         session.activity = now;
         session.note_activity();
@@ -1516,6 +1530,7 @@ impl Server {
             launch: entry.launch.clone(),
             bot_id: entry.bot_id.clone(),
             questions: Vec::new(),
+            asks: None,
             running: false,
             background: Default::default(),
             cancels: Default::default(),
@@ -4021,6 +4036,7 @@ impl Server {
                 launch: start.launch,
                 bot_id: start.bot_id,
                 questions: Vec::new(),
+                asks: None,
                 running: false,
                 background: Default::default(),
                 cancels: Default::default(),
@@ -4267,7 +4283,7 @@ impl Server {
                         if let Some(timeout) = request.timeout {
                             self.expire_later(id, request.id.clone(), timeout);
                         }
-                        session.questions.push(request);
+                        session.questions.push((request, now_ms()));
                         state.touched(id);
                     }
                 }
@@ -4467,7 +4483,7 @@ impl Server {
             let mut state = server.state.lock().unwrap();
             if let Some(session) = state.session(&id) {
                 let open = session.questions.len();
-                session.questions.retain(|q| q.id != question);
+                session.questions.retain(|(q, _)| q.id != question);
                 if session.questions.len() < open {
                     if let Some(process) = &session.process {
                         process.expire_ui(&question);
@@ -4704,9 +4720,9 @@ fn answer_fits(session: &Session, id: &str, answer: &UiAnswer) -> Result<usize, 
     let index = session
         .questions
         .iter()
-        .position(|question| question.id == id)
+        .position(|(question, _)| question.id == id)
         .ok_or("that question was already answered, or it expired")?;
-    if !session.questions[index].method.accepts(answer) {
+    if !session.questions[index].0.method.accepts(answer) {
         return Err("that answer does not fit the question".into());
     }
     Ok(index)

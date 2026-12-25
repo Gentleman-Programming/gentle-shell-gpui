@@ -5543,6 +5543,65 @@ fn phone_access_does_not_restart_a_session_another_client_just_gave_work() {
     assert_eq!(running_agents(&scratch), 1);
 }
 
+/// The phone's list says what a session asks, the oldest question first, and
+/// moves on to the next one; an answer that names one already closed is
+/// refused and closes nothing.
+#[test]
+fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() {
+    let scratch = Scratch::new("webcenter");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    let mut events = Events::open(port, "/api/events");
+    let mut asking = |id: Option<&str>| loop {
+        let machine = events.next_of("machines")[0].clone();
+        let listed = &machine["sessions"][0];
+        let asked = listed["question"]["id"].as_str();
+        if listed["id"] == session.as_str() && asked == id {
+            break machine;
+        }
+    };
+    let idle = asking(None);
+    assert_eq!(
+        idle["center"],
+        json!({"place": 0, "name": idle["name"], "cards": [],
+            "folded": [{"state": "idle", "sessions": [session]}]})
+    );
+
+    for id in ["q1", "q2"] {
+        let ask = json!({"type": "ask", "tag": id});
+        client.send(&relay::request(&session, id, ask)).unwrap();
+        next(&client, "response");
+    }
+    let machine = asking(Some("q1"));
+    let mut listed = machine["sessions"][0].clone();
+    let asked = listed["question"]["asked"].take();
+    assert!(asked.as_u64().is_some_and(|at| at > 1_700_000_000_000));
+    assert_eq!(
+        listed["question"],
+        json!({"id": "q1", "method": "confirm", "title": "Go?", "message": "Sure?",
+            "asked": null, "here": true})
+    );
+    assert_eq!(
+        listed["center"],
+        json!({"state": "needs_you", "project": "project", "number": 1})
+    );
+    assert_eq!(machine["center"]["cards"], json!([session]));
+
+    let answer = |id: &str| {
+        let body = json!({"machine": "this", "session": session, "id": id, "confirmed": true});
+        http(port, "POST", "/api/answer", None, Some(&body))
+    };
+    assert_eq!(answer("q1"), (200, json!({"ok": true})));
+    // Still waiting, on the next one.
+    assert_eq!(asking(Some("q2"))["sessions"][0]["state"], "waiting");
+    let closed = json!({"error": "that question was already answered, or it expired"});
+    assert_eq!(answer("q1"), (200, closed));
+    // Refused, it left the open one open.
+    assert_eq!(answer("q2"), (200, json!({"ok": true})));
+    assert_eq!(asking(None)["sessions"][0]["state"], "idle");
+}
+
 /// The new agent can't start: the phone is told why, not that it restarted.
 /// Whoever followed the session gets the `detached` it always got.
 #[test]

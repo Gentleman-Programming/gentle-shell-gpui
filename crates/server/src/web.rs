@@ -8,7 +8,8 @@
 //! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
-//!   of the hub (`hub.rs`) on connect and on every change.
+//!   of the hub (`hub.rs`) on connect and on every change, with what the
+//!   Command center draws ([`crate::hub::center`]).
 //! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
 //!   with `cwd` where the root's canonical folder reads otherwise. `owner`
 //!   keeps them: `desktop`, or `server` on a host without the app.

@@ -229,9 +229,11 @@ h1:focus { outline: none }
 .session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
 .session-page .pri { flex: 0 1 auto; min-width: 0 }
 .session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
-.session-menu { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
-.session-menu a { flex-direction: column; padding: 4px 2px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
+.session-menu { display: grid; grid-template-columns: repeat(7, minmax(44px, auto)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
+.session-menu a { flex-direction: column; padding: 4px 1px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
 .session-menu a:focus-visible { outline-offset: -2px }
+/* Seven names at 320 px: tighter letters, not a name cut in two. */
+@media (max-width: 22rem) { .session-menu a { padding-inline: 0; letter-spacing: -.045em } }
 .session-menu .tab-label { max-width: 100% }
 .session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
 .session-menu .tab-icon > svg { width: 1.25rem; height: 1.25rem; stroke-width: 2 }
@@ -293,6 +295,35 @@ h1:focus { outline: none }
 .space-row:hover { background: var(--hover) }
 .space-row > svg { color: var(--muted) }
 .space-row .project-icon { width: 1.625rem; height: 1.625rem; border-radius: var(--small-radius); color: var(--space-ink, var(--muted)); background: color-mix(in srgb, currentColor 18%, transparent); font-size: var(--tab-size) }
+/* The Command center: one input, whom it writes to, who needs you and a box per machine. */
+.center-title { margin: var(--gap) 0; font-size: var(--title-size) }
+.center-box-input .ft { gap: var(--gap); padding: 4px }
+.center-box-input textarea { width: 100%; field-sizing: content }
+.center-box-input .ft > .btn { flex: none }
+.center-to { flex: 1; min-width: 0; display: flex; align-items: center }
+.center-pick { min-width: 0; padding: 0 var(--gutter); gap: 4px; font-size: var(--tab-size) }
+.center-pick > span, .center-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.center-pick > svg { flex: none }
+.center-name { padding-left: var(--gap); font-weight: 650 }
+.center-note { margin: var(--gutter) 0; font-size: var(--tab-size); overflow-wrap: anywhere }
+.center-note:not(.err) { color: var(--muted) }
+.center-note:empty { display: none }
+.center-panel:not([hidden]) { display: grid; gap: var(--gap); margin: var(--gap) 0; padding: var(--inset); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--panel-radius); min-width: 0 }
+.center-panel h2 { font-size: var(--title-size); overflow-wrap: anywhere }
+.center-facts, .center-line { font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
+.center-panel .path { min-width: 0 }
+.center-you .shead { color: var(--fg); font-size: var(--tab-size) }
+.center-box { margin-top: var(--section) }
+.center-box h2 { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gutter); margin-bottom: var(--gutter); font-size: var(--tab-size); overflow-wrap: anywhere }
+.center-box h2 small { color: var(--muted); font-weight: 400 }
+.center-you .session-row, .center-box .session-row { width: 100%; text-align: left }
+.session-row[aria-pressed=true] { background: var(--raised) }
+.center-state { flex: none; font-size: var(--tab-size); font-weight: 650; color: var(--muted) }
+.center-state.need { color: var(--warning) }
+.center-state.error { color: var(--error) }
+.center-state.working { color: var(--petal) }
+.center-fold { width: 100%; justify-content: space-between; font-size: var(--tab-size) }
+.center-fold[aria-expanded=true] .tw { transform: rotate(90deg) }
 /* The phone uses Gentleman-Cute. Use the existing roles; the desktop derives
    its teal and purple by rotating the info hue, and champagne is its heading. */
 .space-row [data-color=accent] { --space-ink: var(--petal) }

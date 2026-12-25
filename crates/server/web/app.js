@@ -1168,7 +1168,8 @@ function route(acknowledgedWorkspace) {
     view = conversation(parts[1], parts[2], fromWorkspace
       ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back'),
         closeHref: workspaceHref(back[1], back[2], back[3].slice(1)) }
-      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
+      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') }
+        : history.state?.fromCenter === true ? { backHref: '#/center', backLabel: ui('back_to_center') } : undefined);
   } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
@@ -1178,6 +1179,10 @@ function route(acknowledgedWorkspace) {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
+  else if (parts[0] === 'center') {
+    view = center();
+    lang = botLang;
+  }
   else {
     view = inbox(parts[0] === 'spaces' && parts.length === 1);
     lang = botLang;
@@ -1259,7 +1264,7 @@ export function stateTag(group) {
 let workspaceCreation = null;
 
 export function inbox(spaces = false) {
-  const sections = sessionMenu(spaces);
+  const sections = sessionMenu(spaces ? '#/spaces' : '#/');
   const sub = h('p', { class: 'session-summary', role: 'status' });
   const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
   let catalog = null;
@@ -1702,7 +1707,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   let menu = null;
   let closing = null;
   const stopRequested = new Set();
-  const sections = sessionMenu(true);
+  const sections = sessionMenu('#/spaces');
   const title = h('h1', { tabindex: '-1' });
   const note = h('p', { class: 'session-summary workspace-notice', role: 'status', hidden: true });
   const error = h('p', { class: 'err workspace-notice', role: 'alert' });
@@ -2166,18 +2171,26 @@ function sectionLink(href, glyph, label, attrs, badge) {
     h('span', { class: 'tab-label' }, label));
 }
 
-function sessionMenu(spaces) {
-  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
-  const inboxLabel = ui('nav_inbox');
-  const inboxLink = sectionLink('#/', 'inbox', inboxLabel, { 'aria-current': spaces ? null : 'page' }, badge);
-  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
-    sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': spaces ? 'page' : null }), sectionLinks(botTexts));
+// The sections, the one at `current` marked; the Command center and the Inbox
+// count who needs you.
+function sessionMenu(current) {
+  const counted = (href, glyph, name, label) => {
+    const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
+    const link = sectionLink(href, glyph, name, { 'aria-label': label, 'aria-current': current === href ? 'page' : null }, badge);
+    return { link, show(need) {
+      badge.hidden = need === 0;
+      badge.textContent = String(need);
+      link.setAttribute('aria-label', need ? `${label}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : label);
+    } };
+  };
+  const command = counted('#/center', 'grid', ui('nav_center'), ui('center_title'));
+  const inboxTab = counted('#/', 'inbox', ui('nav_inbox'), ui('nav_inbox'));
+  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, command.link, inboxTab.link,
+    sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': current === '#/spaces' ? 'page' : null }), sectionLinks(botTexts));
   return { nav, updateBadge() {
-    const need = (state.machines || []).reduce((n, machine) =>
-      n + (machine.sessions || []).filter((session) => session.state === 'waiting').length, 0);
-    badge.hidden = need === 0;
-    badge.textContent = String(need);
-    inboxLink.setAttribute('aria-label', need ? `${inboxLabel}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : inboxLabel);
+    const count = (needs) => (state.machines || []).reduce((n, machine) => n + (machine.sessions || []).filter(needs).length, 0);
+    command.show(count((session) => session.center?.state === 'needs_you'));
+    inboxTab.show(count((session) => session.state === 'waiting'));
   } };
 }
 
@@ -2236,6 +2249,436 @@ function actionLine(machine, session) {
   if (session.state === 'idle' && session.restored) return ui('session_restored');
   if (session.state === 'error' && machine.status === 'unreachable') return ui('ended_error');
   return '';
+}
+
+// ---------------------------------------------------------------------------
+// The Command center: who needs you, answered there, and every machine's
+// sessions under one input. The host says each session's state, number and
+// names, and each machine's cards and folds (`center` in the machines' list);
+// this only draws them.
+
+// The inbox group whose colour and mark a state wears, and its word.
+const CENTER_STATES = {
+  needs_you: ['need', 'tag_need'],
+  failed: ['error', 'tag_error'],
+  working: ['working', 'tag_working'],
+  idle: ['open', 'center_idle'],
+  asleep: ['asleep', 'tag_asleep'],
+  unknown: ['offline', 'center_unknown'],
+};
+// Presses closer than this are one series: only its first can answer.
+const SERIES = 500;
+// What is written to each session, and to a new one (''), until the page closes.
+const centerDrafts = new Map();
+let centerPlace = null; // where the user chose to start sessions: {machine, root}
+
+export function center() {
+  let chosen = null; // {machine, session}, whom the input writes to; null for a new session
+  let left = false;
+  let sending = false;
+  let own = null; // words for the field that the list they answer opens: {to, list, text, sent}
+  let answered = null; // {id, k}: the question just answered, until the list moves on
+  let press = null; // what was on screen when the press under way began
+  let pressedAt = -Infinity;
+  let before = 0; // where the page was when a session was chosen
+  let picker = null;
+  const questions = new Map(); // each question's sending and answered state
+  const unfolded = new Set();
+
+  const sections = sessionMenu('#/center');
+  const to = h('div', { class: 'center-to' });
+  const input = h('textarea', { rows: '2', 'aria-describedby': 'center-note', oninput: () => {
+    centerDrafts.set(draftKey(), input.value);
+    pressedAt = -Infinity; // a tap after writing is no second tap
+    drawInput();
+  } });
+  const submit = h('button', { class: 'btn primary small', type: 'button', onclick: () => fresh() && send() });
+  const note = h('p', { class: 'center-note', id: 'center-note', role: 'status' });
+  const panel = h('section', { class: 'center-panel', hidden: true });
+  const forYou = h('section', { class: 'center-you' });
+  const boxes = h('div', {});
+  const scroll = h('div', { class: 'scroll session-scroll' },
+    h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
+    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, boxes);
+  const main = h('main', { class: 'session-page' },
+    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, sections.nav);
+  screen.replaceChildren(main);
+
+  const keyOf = (target) => (target ? key(target.machine, target.session) : '');
+  const draftKey = () => keyOf(chosen);
+  const stateOf = (session) => {
+    const said = session?.center?.state || 'unknown';
+    return isStale() && said === 'working' ? 'unknown' : said; // nothing works on a list that stopped
+  };
+  const project = (session) => session?.center?.project || basename(session?.cwd);
+  const machineName = (machine) => machine?.center?.name || machine?.name || '';
+  const online = (machine) => machine?.status === 'connected' && !isStale();
+  const everyone = () => (state.machines || []).flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
+  const needing = () => everyone().filter(({ session }) => stateOf(session) === 'needs_you')
+    .sort((a, b) => a.session.center.number - b.session.center.number);
+
+  function questionOf(target) {
+    const { session } = findSession(target?.machine, target?.session);
+    const req = session?.question;
+    if (!req || stateOf(session) !== 'needs_you') return null;
+    const k = `${keyOf(target)}\n${req.id}`;
+    if (!questions.has(k)) questions.set(k, { busy: false, done: false, error: '' });
+    return Object.assign(questions.get(k), { req });
+  }
+
+  // -- a press answers only what was on screen when it began
+
+  const shown = () => `${draftKey()}\n${questionOf(chosen)?.req.id ?? ''}`;
+  main.addEventListener('pointerdown', (event) => {
+    press = { on: shown(), series: event.timeStamp - pressedAt < SERIES };
+    pressedAt = event.timeStamp;
+  }, true);
+  main.addEventListener('keydown', (event) => {
+    press = { on: event.repeat ? null : shown() }; // a held key goes on pressing
+  }, true);
+  function fresh() {
+    const began = press;
+    press = null;
+    return !began || (!began.series && began.on === shown());
+  }
+
+  // -- whom the input writes to
+
+  function choose(target, { byItself = false } = {}) {
+    own = null; // its words are still in its draft
+    answered = null;
+    if (!chosen) before = scroll.scrollTop;
+    chosen = target;
+    input.value = centerDrafts.get(draftKey()) || '';
+    if (!byItself) say('');
+    draw();
+    if (byItself) return;
+    scroll.scrollTop = target ? 0 : before;
+    if (target) panel.querySelector('h2')?.focus();
+  }
+
+  const toggle = ({ machine, session }) => {
+    const target = { machine: machine.id, session: session.id };
+    choose(keyOf(target) === draftKey() ? null : target);
+  };
+
+  function place() {
+    const machine = (id) => (state.machines || []).find((m) => m.id === id && online(m));
+    if (centerPlace) return machine(centerPlace.machine) ? { machine: machine(centerPlace.machine), root: centerPlace.root } : null;
+    const [last] = everyone().filter((x) => online(x.machine) && x.session.cwd).sort((a, b) => Number(b.machine.host === true) - Number(a.machine.host === true) || sinceOf(b.session) - sinceOf(a.session));
+    return last ? { machine: last.machine, root: last.session.cwd } : null;
+  }
+
+  async function pickPlace() {
+    const list = h('div', { class: 'workspace-browser' }, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_spaces')));
+    const sheet = openSheet(ui('center_where'), list, { closeLabel: ui('center_close'), lang: botLang });
+    picker = sheet;
+    const catalog = await readWorkspaces();
+    if (left || picker !== sheet) return;
+    const machines = (state.machines || []).filter(online);
+    const groups = spaceGroups(machines, everyone().filter((x) => machines.includes(x.machine) && x.session.cwd), catalog.workspaces, '');
+    refill(list, [
+      groups.filter(({ machine }) => machine).map(({ machine, folders }) => [
+        h('h3', { class: 'label eyebrow' }, machineName(machine)),
+        h('ul', { class: 'opts' }, folders.map(({ root, name }) => h('li', {}, h('button', { class: 'opt compact', type: 'button', onclick: () => {
+          centerPlace = { machine: machine.id, root };
+          sheet.close();
+          draw();
+        } }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, name), pathView(root, false)), icon('chev', 'go'))))),
+      ]),
+      h('a', { class: 'btn sec', href: '#/machines', onclick: () => sheet.close() }, icon('folder', 'm'), ui('center_other_folder')),
+    ]);
+  }
+
+  // -- sending
+
+  // What the text would do: start a session, message one, or answer its
+  // question; null when it can do nothing there.
+  function purpose() {
+    if (!chosen) return isStale() || !state.machines ? null : 'start';
+    const { machine, session } = findSession(chosen.machine, chosen.session);
+    if (!session || !online(machine)) return null;
+    if (stateOf(session) !== 'needs_you') return 'message';
+    const q = questionOf(chosen);
+    return q?.req.here && !q.busy && !q.done && (q.req.own || q.req.method === 'input') ? 'answer' : null;
+  }
+
+  const refusal = (error) => (wasAnswered(error) ? error.message : ui('center_unconfirmed'));
+  function say(text, bad = false) {
+    note.textContent = text;
+    note.className = `center-note${bad ? ' err' : ''}`;
+  }
+  // `text` went to `target`: its draft goes, unless more was written since.
+  function went(target, text) {
+    const k = keyOf(target);
+    if ((centerDrafts.get(k) || '').trim() !== text) return;
+    centerDrafts.delete(k);
+    if (k === draftKey()) input.value = '';
+  }
+
+  async function send() {
+    const text = input.value.trim();
+    const what = purpose();
+    if (!text || !what || sending || own) return;
+    if (what === 'answer') return answerWritten(chosen, questionOf(chosen), text);
+    const at = place();
+    if (what === 'start' && !at) return pickPlace();
+    let target = chosen;
+    sending = true;
+    say('');
+    draw();
+    try {
+      if (what === 'start') {
+        const data = await request('api/open', { machine: at.machine.id, cwd: at.root });
+        if (!data?.session) throw new Error(ui('center_unconfirmed'));
+        // From here the text is that session's: sent again, it starts no other.
+        target = { machine: at.machine.id, session: data.session };
+        centerDrafts.set(keyOf(target), text);
+        went(null, text);
+      }
+      await request('api/command', { ...target, command: { type: 'prompt', message: text, streamingBehavior: 'steer' } });
+      went(target, text);
+      say(ui(what === 'start' ? 'center_started' : 'center_sent'));
+    } catch (error) {
+      if (!chosen && target && !left) choose(target, { byItself: true });
+      say(refusal(error), true);
+    }
+    sending = false;
+    if (!left) draw();
+  }
+
+  async function give(target, q, payload) {
+    Object.assign(q, { busy: true, error: '' });
+    draw();
+    try {
+      await request('api/answer', { ...target, id: q.req.id, ...payload });
+      q.done = true;
+    } catch (error) {
+      q.error = refusal(error);
+    }
+    q.busy = false;
+    return q.done;
+  }
+
+  // An answer that ends its question: the next one opens once the list moves on.
+  async function finish(target, q, payload, text) {
+    if (await give(target, q, payload)) {
+      if (text) went(target, text);
+      if (keyOf(target) === draftKey()) answered = { k: keyOf(target), id: q.req.id };
+    }
+    if (!left) draw();
+  }
+
+  async function answerWritten(target, q, text) {
+    if (!q.req.own) return finish(target, q, { value: text }, text);
+    // The words wait for the field that this choice opens.
+    const words = { to: target, list: q.req, text, sent: false };
+    own = words;
+    const sent = await give(target, q, { value: q.req.own });
+    if (own === words) {
+      words.sent = sent;
+      if (!sent) own = null;
+    }
+    if (!left) draw();
+  }
+
+  // Anything but that field, or the end of its run, and they stay written.
+  function passWords() {
+    if (!own?.sent || isStale()) return;
+    const { to: target, list, text } = own;
+    const { session } = findSession(target.machine, target.session);
+    const q = questionOf(target);
+    if (q ? q.req.id === list.id : stateOf(session) === 'working') return;
+    own = null;
+    if (q?.req.method === 'input' && q.req.title === list.title) finish(target, q, { value: text }, text);
+    else say(ui('center_words_kept'), true);
+  }
+
+  // Once what was answered is over: the next who needs you, unless this one
+  // asks again or something is being written to it.
+  function moveOn() {
+    if (!answered || answered.k !== draftKey()) return;
+    const q = questionOf(chosen);
+    if (q?.req.id === answered.id) return;
+    answered = null;
+    if (q || input.value.trim()) return;
+    const [next] = needing();
+    chosen = next ? { machine: next.machine.id, session: next.session.id } : null;
+    input.value = centerDrafts.get(draftKey()) || '';
+    say(ui('center_answered'));
+  }
+
+  // -- drawing: a region is redrawn only when what it says changed, so a tap
+  // under way and the focus keep their button
+
+  const drawn = new Map();
+  function show(region, says, make) {
+    const now = JSON.stringify(says);
+    if (drawn.get(region) === now) return;
+    drawn.set(region, now);
+    refill(region, make());
+  }
+
+  function drawInput() {
+    const what = purpose();
+    const { session } = findSession(chosen?.machine, chosen?.session);
+    const at = chosen ? null : place();
+    const name = session ? sessionTitle(session) : ui('center_gone');
+    const waits = session && stateOf(session) === 'needs_you' ? (questionOf(chosen)?.req.here ? 'center_pick_below' : 'center_in_session') : 'center_not_here';
+    const hint = { start: 'center_write_new', message: 'center_write_message', answer: 'center_write_answer' }[what] || waits;
+    input.placeholder = ui(hint);
+    input.setAttribute('aria-label', chosen ? ui('center_to', { name }) : ui('new_session'));
+    submit.textContent = ui(sending || own ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
+    submit.disabled = !input.value.trim() || !what || sending || Boolean(own);
+    show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
+      ? [h('span', { class: 'center-name' }, name),
+        h('button', { class: 'iconbtn', type: 'button', 'data-key': 'close', 'aria-label': ui('center_close'), onclick: () => choose(null) }, icon('x'))]
+      : h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
+        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))));
+  }
+
+  // The chosen session: what the phone knows of it, its question, and the way
+  // into its conversation.
+  function drawPanel() {
+    const { machine, session } = findSession(chosen?.machine, chosen?.session);
+    const held = panel.contains(document.activeElement);
+    panel.hidden = !chosen;
+    const said = session && stateOf(session);
+    const q = questionOf(chosen);
+    const age = session?.question?.asked ? ago(session.question.asked) : null;
+    const line = session && actionLine(machine, session);
+    const href = chosen && sessionHref(chosen.machine, chosen.session);
+    show(panel, [chosen, said, session?.title, session?.cwd, project(session), session?.error, machineName(machine), machine?.status, isStale(), age,
+      state.latest.get(draftKey()), q], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : [
+      h('h2', { tabindex: '-1' }, sessionTitle(session)),
+      h('p', { class: 'center-facts' }, h('span', { class: `center-state ${CENTER_STATES[said][0]}` }, ui(CENTER_STATES[said][1])),
+        ` · ${[project(session), machineName(machine), age && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
+      session.cwd && pathView(session.cwd),
+      line && h('p', { class: 'center-line' }, line),
+      said === 'needs_you' && (q?.req.here
+        ? [askCard(q, { machine, session, field: false, answer: (payload) => fresh() && !q.busy && !q.done && finish(chosen, q, payload) }),
+          (q.req.own || q.req.method === 'input') && h('p', { class: 'session-summary' }, ui('center_or_write'))]
+        : h('div', { class: 'ask' }, h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), q && h('p', { class: 'msg' }, ui('center_in_session')))),
+      h('a', { class: 'btn sec', href, 'data-key': 'open', onclick: (event) => {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        history.pushState({ fromCenter: true }, '', href);
+        route();
+      } }, ui('center_open')),
+    ]));
+    if (held && !panel.contains(document.activeElement)) panel.querySelector('h2')?.focus();
+  }
+
+  function sessionButton(x, { question = false } = {}) {
+    const { machine, session } = x;
+    const [group, word] = CENTER_STATES[stateOf(session)];
+    const { asked, title } = session.question || {};
+    const k = key(machine.id, session.id);
+    return h('button', { class: `card session-row ${question ? 'center-ask' : 'center-row'}`, type: 'button', 'aria-pressed': String(k === draftKey()),
+      'data-key': `${question ? 'ask' : 'row'}-${k}`, onclick: () => toggle(x) },
+    h('span', { class: `inbox-state ${group}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[group] || 'clock', group === 'working' ? 'spin' : '')),
+    h('span', { class: 'session-copy' },
+      question ? [h('strong', { class: 'ct' }, title || ui(session.question ? 'ask_allow' : 'center_unsaid')), h('span', {}, sessionTitle(session))]
+        : h('strong', { class: 'ct' }, sessionTitle(session)),
+      h('small', {}, [project(session), question && machineName(machine)].filter(Boolean).join(' · '))),
+    question ? asked && h('span', { class: 'time' }, ago(asked)) : h('span', { class: `center-state ${group}` }, ui(word)));
+  }
+  const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionButton(x, options))));
+  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session)];
+
+  function drawForYou() {
+    const need = needing();
+    const known = !isStale() && (state.machines || []).every((m) => m.sessionsKnown !== false);
+    show(forYou, [need.map((x) => [rowSays(x), machineName(x.machine), x.session.question?.title, x.session.question?.asked && ago(x.session.question.asked)]),
+      draftKey(), known, !state.machines], () => (!state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
+      : need.length ? [h('h2', { class: 'shead need' }, h('i', { class: 'session-dot', 'aria-hidden': 'true' }), ui('center_for_you', { n: need.length })), rows(need, { question: true })]
+        : h('p', { class: 'session-empty' }, ui(known ? 'center_nobody' : 'center_nobody_known'))));
+  }
+
+  function drawBoxes() {
+    const machines = [...(state.machines || [])].sort((a, b) => (a.center?.place ?? 0) - (b.center?.place ?? 0));
+    show(boxes, [draftKey(), isStale(), [...unfolded], machines.map((m) => [m.id, m.status, m.os, m.lastSeen && lastSeen(m), m.center, (m.sessions || []).map((session) => rowSays({ machine: m, session }))])],
+      () => machines.map((machine) => {
+        const status = machine.status === 'connected' ? null : machine.status === 'connecting' ? ui('center_connecting') : unreachableText(machine);
+        const pick = (ids) => ids.map((id) => ({ machine, session: machine.sessions.find((x) => x.id === id) })).filter((x) => x.session);
+        const cards = pick(machine.center?.cards || []);
+        const folded = machine.center?.folded || [];
+        const open = unfolded.has(machine.id);
+        return h('section', { class: 'center-box' },
+          h('h2', {}, icon(osIcon(machine.os)), machineName(machine), status && h('small', {}, ` ${status}`)),
+          cards.length > 0 && rows(cards),
+          folded.length > 0 && h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(open), 'data-key': `fold-${machine.id}`, onclick: () => {
+            if (!unfolded.delete(machine.id)) unfolded.add(machine.id);
+            draw();
+          } }, folded.map(({ state: said, sessions }) => ui(`center_fold_${said}`, { n: sessions.length })).join(' · '), icon('chev', 'tw')),
+          open && folded.length > 0 && rows(folded.flatMap(({ sessions }) => pick(sessions))),
+          !cards.length && !folded.length && !status && h('p', { class: 'session-summary' }, ui('center_no_sessions')));
+      }));
+  }
+
+  function draw() {
+    passWords();
+    moveOn();
+    sections.updateBadge();
+    drawInput();
+    drawPanel();
+    drawForYou();
+    drawBoxes();
+  }
+  input.value = centerDrafts.get('') || '';
+  draw();
+  const stopTick = every(30000, draw);
+  return { machines: draw, leave() { left = true; picker?.close(); stopTick(); } };
+}
+
+// A question the agent waits on: `answer` gets what is chosen. With `field`
+// false the words are written elsewhere, beside what says whose question it is.
+function askCard(q, { machine, session, answer, field: written = true }) {
+  const r = q.req;
+  const id = `ask-${r.id}`;
+  const disabled = q.busy || q.done;
+  let body;
+  if (r.method === 'confirm') {
+    body = [
+      r.message ? h('div', { class: 'cmd' }, r.message) : null,
+      h('div', { class: 'acts' },
+        h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-deny`, onclick: () => answer({ confirmed: false }) }, ui('ask_deny')),
+        h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-ok`, onclick: () => answer({ confirmed: true }) }, ui('ask_approve'))),
+    ];
+  } else if (r.method === 'select') {
+    body = [
+      r.message ? h('p', { class: 'msg' }, r.message) : null,
+      h('div', { class: 'choices' }, (r.options || []).filter((option) => option !== r.own).map((option, i) => {
+        const label = typeof option === 'string' ? option : option?.label ?? String(option);
+        return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) }, label, icon('chev', 'go'));
+      })),
+      h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('ask_dismiss')),
+    ];
+  } else if (!written) {
+    body = h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('ask_dismiss'));
+  } else {
+    const field = r.method === 'editor'
+      ? h('textarea', { id: `${id}-v`, disabled }, r.prefill || '')
+      : h('input', { id: `${id}-v`, type: 'text', placeholder: r.placeholder || '', disabled, autocomplete: 'off' });
+    field.dataset.key = `${id}-v`;
+    if (q.draft != null) field.value = q.draft;
+    field.addEventListener('input', () => { q.draft = field.value; });
+    body = h('form', { class: 'choices', onsubmit: (e) => {
+      e.preventDefault();
+      answer({ value: field.value });
+    } },
+    h('label', { class: 'sr', for: `${id}-v` }, r.title || ui('ask_answer')),
+    field,
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('ask_cancel')),
+      h('button', { class: 'btn primary', type: 'submit', disabled, 'data-key': `${id}-ok` }, ui('ask_send'))));
+  }
+  return h('article', { class: 'ask', 'aria-labelledby': `${id}-q` },
+    h('p', { class: 'qh' }, icon('error', 'm'), [ui('question'), ...(written ? [basename(session?.cwd), machine?.name] : [])].filter(Boolean).join(' · ')),
+    h('h2', { class: 'q', id: `${id}-q` }, r.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
+    body,
+    h('p', { class: 'outcome', role: 'status' }, q.busy ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
+    h('p', { class: 'err', role: 'alert' }, q.error));
 }
 
 // ---------------------------------------------------------------------------
@@ -3698,7 +4141,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     const asked = JSON.stringify([...c.questions.values()].map((q) => [q.req.id, q.busy, q.done, q.error]));
     if (asked !== c.asked) {
       c.asked = asked;
-      refill(asks, [...c.questions.values()].map(askCard));
+      refill(asks, [...c.questions.values()].map((q) => askCard(q, { ...meta(), answer: (payload) => sendAnswer(q, payload) })));
     }
     drawQueue(working && !off);
     drawTodo();
@@ -3756,54 +4199,6 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   function tick() {
     takeUnsent();
     elapsedText.textContent = isWorking() && c.startedAt ? elapsed(Date.now() - c.startedAt) : '';
-  }
-
-  function askCard(q) {
-    const r = q.req;
-    const id = `ask-${r.id}`;
-    const disabled = q.busy || q.done;
-    const answer = (payload) => sendAnswer(q, payload);
-    const { machine, session } = meta();
-    let body;
-    if (r.method === 'confirm') {
-      body = [
-        r.message ? h('div', { class: 'cmd' }, r.message) : null,
-        h('div', { class: 'acts' },
-          h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-deny`, onclick: () => answer({ confirmed: false }) }, 'Deny'),
-          h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-ok`, onclick: () => answer({ confirmed: true }) }, 'Approve')),
-      ];
-    } else if (r.method === 'select') {
-      body = [
-        r.message ? h('p', { class: 'msg' }, r.message) : null,
-        h('div', { class: 'choices' }, (r.options || []).map((option, i) => {
-          const label = typeof option === 'string' ? option : option?.label ?? String(option);
-          return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) }, label, icon('chev', 'go'));
-        })),
-        h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, 'Dismiss'),
-      ];
-    } else {
-      const field = r.method === 'editor'
-        ? h('textarea', { id: `${id}-v`, disabled }, r.prefill || '')
-        : h('input', { id: `${id}-v`, type: 'text', placeholder: r.placeholder || '', disabled, autocomplete: 'off' });
-      field.dataset.key = `${id}-v`;
-      if (q.draft != null) field.value = q.draft;
-      field.addEventListener('input', () => { q.draft = field.value; });
-      body = h('form', { class: 'choices', onsubmit: (e) => {
-        e.preventDefault();
-        answer({ value: field.value });
-      } },
-      h('label', { class: 'sr', for: `${id}-v` }, r.title || 'Answer'),
-      field,
-      h('div', { class: 'acts' },
-        h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, 'Cancel'),
-        h('button', { class: 'btn primary', type: 'submit', disabled, 'data-key': `${id}-ok` }, 'Send')));
-    }
-    return h('article', { class: 'ask', 'aria-labelledby': `${id}-q` },
-      h('p', { class: 'qh' }, icon('error', 'm'), [ui('question'), basename(session?.cwd), machine?.name].filter(Boolean).join(' · ')),
-      h('h2', { class: 'q', id: `${id}-q` }, r.title || (r.method === 'confirm' ? 'Allow this?' : 'The agent asks')),
-      body,
-      h('p', { class: 'outcome', role: 'status' }, q.busy ? 'Sending…' : q.done ? 'Answered. Waiting for the agent…' : ''),
-      h('p', { class: 'err', role: 'alert' }, q.error));
   }
 
   // -- actions

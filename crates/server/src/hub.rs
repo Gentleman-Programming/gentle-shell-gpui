@@ -37,6 +37,8 @@ use serde_json::{Value, json};
 use crate::local;
 use crate::paths::Paths;
 
+pub mod center;
+
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
 
@@ -134,6 +136,8 @@ struct Seen {
     sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
+    /// The question each one waits on, by its id, when its server says it.
+    questions: HashMap<String, center::Question>,
 }
 
 impl Seen {
@@ -144,6 +148,7 @@ impl Seen {
             os: None,
             sessions_known: false,
             sessions: Vec::new(),
+            questions: HashMap::new(),
         }
     }
 
@@ -193,6 +198,11 @@ impl Seen {
                 });
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
+                }
+                if self.sessions_known
+                    && let Some(question) = self.questions.get(&session.id)
+                {
+                    entry["question"] = question.for_phone();
                 }
                 entry
             })
@@ -440,7 +450,7 @@ impl Hub {
         // Out of the lock: it may run `tailscale status` and `hostname`.
         let this_name = self.name.get_or_init(host_name);
         let links = self.links.lock().unwrap();
-        let list: Vec<Value> = links
+        let mut list: Vec<Value> = links
             .iter()
             .filter(|link| !link.itself.load(Ordering::SeqCst))
             .map(|link| {
@@ -453,6 +463,7 @@ impl Hub {
                 link.seen.lock().unwrap().to_json(&link.id, &name, this)
             })
             .collect();
+        center::arrange(&mut list);
         Value::Array(list)
     }
 
@@ -1318,10 +1329,10 @@ fn notify(hub: &Weak<Hub>) {
 /// Take `message` from `link`'s server: its sessions, or an answer.
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "sessions" {
-        link.seen
-            .lock()
-            .unwrap()
-            .listed(wire::parse_sessions(message));
+        let mut seen = link.seen.lock().unwrap();
+        seen.listed(wire::parse_sessions(message));
+        seen.questions = center::questions(message);
+        drop(seen);
         notify(hub);
         return;
     }

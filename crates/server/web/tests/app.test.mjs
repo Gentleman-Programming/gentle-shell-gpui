@@ -2902,14 +2902,14 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   sources[0].fire('machines', []);
   const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
   const heading = () => textOf(byTag(root, 'H1')[0]);
-  const expected = [['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
+  const expected = [['#/center', 'Centro'], ['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
     ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
     const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
-    const icons = ['inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
+    const icons = ['grid', 'inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
     assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
     assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
@@ -2944,8 +2944,8 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   }
 });
 
-test('phone views: the compact menu has six columns below the scroll area, inside the shell safe area', () => {
-  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(0, 1fr\)\)/);
+test('phone views: the compact menu gives its seven columns 44 px each, below the scroll area, inside the shell safe area', () => {
+  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(7, minmax\(44px, auto\)\)/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
@@ -2961,7 +2961,7 @@ test('phone views: the compact menu has six columns below the scroll area, insid
   assert.match(rule('.workspace-detail > .navbar'), /grid-template-columns: 44px minmax\(0, 1fr\) 44px/);
 });
 
-test('phone views: empty and live workspace detail each keep the same six Sections destinations', async (t) => {
+test('phone views: empty and live workspace detail each keep the same seven Sections destinations', async (t) => {
   const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
   const { root, sources, go, follow } = await phoneViews(t, 'es-MX', (path) => {
     if (path === 'api/workspaces') return answer({ workspaces: [saved] });
@@ -2969,7 +2969,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   });
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
-    ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
+    ['#/center', 'Centro', 'Centro de mando'], ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
     ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
   ];
   const checkSections = () => {
@@ -8532,4 +8532,213 @@ test('a sent message shows its text and the names of its files, each with its wh
 test('a queued message of files alone is listed by their names', async (t) => {
   const { rows } = await queuedOf(t, { steering: ['Attached files:\n- /up/a.pdf\n- /up/b.pdf'] });
   assert.deepEqual(rows(), ['a.pdf, b.pdfEdit']);
+});
+
+// The Command center. The host says each session's state, number and names,
+// and each machine's cards and folds (`center`): these say them by hand.
+const asks = (id, number, question, extra = {}) => ({ id, state: 'waiting', title: `Talk ${id}`, cwd: `/w/${id}`,
+  question: question && { method: 'select', title: `Which for ${id}?`, options: ['Red', 'Blue'], asked: Date.now() - 300000, here: true, ...question },
+  center: { state: 'needs_you', project: `proj-${id}`, number }, ...extra });
+const doing = (id, state, extra = {}) => ({ id, state: 'idle', title: `Talk ${id}`, cwd: `/w/${id}`, center: { state, project: `proj-${id}` }, ...extra });
+const boxed = (sessions, extra = {}) => studio(sessions, { sessionsKnown: true, ...extra, center: { place: 0, name: extra.name || 'studio',
+  cards: sessions.filter((x) => !['idle', 'asleep', 'unknown'].includes(x.center.state)).map((x) => x.id),
+  folded: ['idle', 'asleep', 'unknown'].map((state) => ({ state, sessions: sessions.filter((x) => x.center.state === state).map((x) => x.id) }))
+    .filter((group) => group.sessions.length), ...extra.center } });
+
+function centerOf(t, machines, route) {
+  const posts = [];
+  const env = page(t, machines, async (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    const body = JSON.parse(options.body);
+    posts.push([path, body]);
+    return (await route?.(path, body)) ?? answer({ ok: true, success: true, session: 'fresh' });
+  });
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  const view = app.center();
+  env.leaves.push(() => view.leave());
+  const [main] = byTag(env.root, 'MAIN');
+  let at = 0;
+  const down = (after = 1000) => { at += after; return main.fire('pointerdown', { timeStamp: at }); };
+  return { ...env, posts, down,
+    feed(...list) { app.state.machines = list; view.machines(); },
+    async tap(name, after) {
+      const button = typeof name === 'string' ? buttonNamed(env.root, name) : name;
+      assert.ok(button, `${name} is there`);
+      await down(after);
+      if (!button.disabled) await button.click();
+      await settled();
+    },
+    async write(text) {
+      const [field] = byTag(env.root, 'TEXTAREA');
+      field.value = text;
+      await field.fire('input');
+    },
+    field: () => byTag(env.root, 'TEXTAREA')[0],
+    queue: () => classed(env.root, 'center-ask'),
+    row: (id) => classed(env.root, 'center-row').find((row) => row.dataset?.key === `row-m\n${id}` || row.getAttribute('data-key') === `row-m\n${id}`),
+    panel: () => classed(env.root, 'center-panel')[0],
+    said: () => textOf(classed(env.root, 'center-note')[0]),
+  };
+}
+const answersOf = (posts) => posts.filter(([path]) => path === 'api/answer').map(([, body]) => body);
+
+test('Command center: who needs you is listed in the host’s order, answered there, and the next one follows', async (t) => {
+  const c = centerOf(t, [boxed([asks('b', 2, { id: 'qb' }), doing('w', 'working'), asks('a', 1, { id: 'qa' })])]);
+  assert.match(textOf(c.root), /2 for you/);
+  assert.equal(classed(byTag(c.root, 'NAV')[0], 'ct')[0].textContent, '2', 'the tab counts them');
+  assert.deepEqual(c.queue().map((row) => row.textContent.includes('Which for a?')), [true, false]);
+  for (const text of ['Talk a', 'proj-a', 'studio', '5m']) assert.ok(c.queue()[0].textContent.includes(text), text);
+  await c.tap(c.queue()[0]);
+  assert.match(textOf(c.panel()), /Which for a\?/);
+  await c.tap('Blue');
+  assert.deepEqual(c.posts, [['api/answer', { machine: 'm', session: 'a', id: 'qa', value: 'Blue' }]]);
+  c.feed(boxed([asks('b', 1, { id: 'qb' }), doing('w', 'working'), doing('a', 'working')]));
+  assert.match(textOf(c.panel()), /Which for b\?/, 'the next one opens');
+  await c.tap('Red');
+  c.feed(boxed([doing('b', 'working'), doing('w', 'working'), doing('a', 'working')]));
+  assert.equal(c.panel().hidden, true);
+  assert.match(textOf(c.root), /Nobody needs you/);
+});
+
+test('Command center: a press answers only the question on screen when it began, never as the next tap of a series', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
+  await c.tap(c.queue()[0]);
+  await c.down();
+  c.feed(boxed([asks('a', 1, { id: 'q2' })]));
+  await buttonNamed(c.root, 'Red').click();
+  await settled();
+  assert.deepEqual(c.posts, [], 'it began on q1');
+  await c.tap('Red', 200);
+  assert.deepEqual(c.posts, [], 'the second tap of a series');
+  await c.tap('Red');
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['q2']);
+});
+
+test('Command center: writing between two quick taps ends their series', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working')])]);
+  await c.tap(c.row('w'));
+  await c.write('go on');
+  await c.tap('Send', 200);
+  assert.deepEqual(c.posts.map(([path]) => path), ['api/command']);
+});
+
+test('Command center: a held key answers once', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
+  await c.tap(c.queue()[0]);
+  const [main] = byTag(c.root, 'MAIN');
+  await main.fire('keydown', { key: 'Enter', timeStamp: 1 });
+  await buttonNamed(c.root, 'Red').click();
+  await settled();
+  c.feed(boxed([asks('a', 1, { id: 'q2' })]));
+  await main.fire('keydown', { key: 'Enter', repeat: true, timeStamp: 2 });
+  await buttonNamed(c.root, 'Red').click();
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['q1']);
+});
+
+const OWN = 'Type something.';
+test('Command center: own words go through the option that asks for them, and only to the field it opens', async (t) => {
+  const list = { id: 'q1', options: ['Red', OWN], own: OWN };
+  const c = centerOf(t, [boxed([asks('a', 1, list), asks('b', 2, { id: 'qb' })])]);
+  await c.tap(c.queue()[0]);
+  assert.equal(buttonNamed(c.root, OWN), undefined, 'the input stands for it');
+  await c.write('Green, please');
+  await c.tap('Answer');
+  assert.deepEqual(answersOf(c.posts).map(({ value }) => value), [OWN]);
+  c.feed(boxed([doing('a', 'working'), asks('b', 1, { id: 'qb' })]));
+  assert.match(textOf(c.panel()), /Talk a/, 'it waits there');
+  c.feed(boxed([asks('b', 1, { id: 'qb' }), asks('a', 2, { id: 'q2', method: 'input', title: 'Which for a?', options: undefined })]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).at(-1), { machine: 'm', session: 'a', id: 'q2', value: 'Green, please' });
+  assert.equal(c.field().value, '');
+});
+
+test('Command center: own words nobody asks for stay written', async (t) => {
+  const list = { id: 'q1', options: ['Red', OWN], own: OWN };
+  const c = centerOf(t, [boxed([asks('a', 1, list)])]);
+  await c.tap(c.queue()[0]);
+  await c.write('Green');
+  await c.tap('Answer');
+  c.feed(boxed([asks('a', 1, { id: 'q9', title: 'Something else?' })]));
+  await settled();
+  assert.equal(answersOf(c.posts).length, 1);
+  assert.equal(c.field().value, 'Green');
+  assert.match(c.said(), /weren’t sent/);
+});
+
+test('Command center: a refused answer says why and closes nothing', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', method: 'input', options: undefined })])],
+    () => answer({ error: 'that question was already answered, or it expired' }));
+  await c.tap(c.queue()[0]);
+  await c.write('Mine');
+  await c.tap('Answer');
+  assert.match(textOf(c.panel()), /already answered, or it expired/);
+  assert.equal(c.field().value, 'Mine');
+});
+
+test('Command center: what can’t be answered whole there, or an older server doesn’t say, is offered as Open session', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', options: ['[ ] Red', 'Done'], here: false }), asks('old', 2, null)])]);
+  for (const [at, says] of [[0, /Which for a\?/], [1, /doesn’t say what it asks/]]) {
+    await c.tap(c.queue()[at]);
+    assert.match(textOf(c.panel()), says);
+    assert.equal(buttonNamed(c.root, 'Done'), undefined);
+    await c.write('words');
+    await c.tap('Send');
+    assert.ok(byTag(c.panel(), 'A').some((a) => textOf(a) === 'Open session' && a.getAttribute('href').startsWith('#/s/m/')));
+  }
+  assert.deepEqual(c.posts, []);
+});
+
+test('Command center: a tap chooses a session, another or Close goes back, and each keeps what was written to it', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working'), doing('i', 'idle')])]);
+  await c.write('for a new one');
+  await c.tap(c.row('w'));
+  assert.equal(c.field().value, '');
+  assert.match(textOf(c.panel()), /Talk w.*Working.*proj-w/);
+  await c.write('for w');
+  await c.tap(c.row('w'));
+  assert.equal(c.field().value, 'for a new one');
+  await c.tap(c.row('w'));
+  assert.equal(c.field().value, 'for w');
+  await c.tap('Close');
+  assert.equal(c.field().value, 'for a new one');
+  await c.tap(c.row('w'));
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/command', { machine: 'm', session: 'w', command: { type: 'prompt', message: 'for w', streamingBehavior: 'steer' } }]]);
+  assert.equal(c.field().value, '');
+  // The new session's text is another test's too: this page keeps it.
+  await c.tap('Close');
+  await c.write('');
+});
+
+test('Command center: with nobody chosen the text starts a session, and one it can’t reach keeps it', async (t) => {
+  let fail = false;
+  const c = centerOf(t, [boxed([doing('w', 'working', { since: 5 })])], (path) => (fail && path === 'api/command' ? answer({ error: 'no agent' }) : null));
+  await c.write('build it');
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/open', { machine: 'm', cwd: '/w/w' }],
+    ['api/command', { machine: 'm', session: 'fresh', command: { type: 'prompt', message: 'build it', streamingBehavior: 'steer' } }]]);
+  assert.equal(c.field().value, '');
+  fail = true;
+  await c.write('again');
+  await c.tap('Send');
+  assert.equal(c.field().value, 'again');
+  assert.match(c.said(), /no agent/);
+  await c.write('');
+});
+
+test('Command center: a box per machine in the host’s order, quiet ones folded with their counts, and one out of reach says so', async (t) => {
+  const c = centerOf(t, [
+    boxed([doing('u', 'unknown', { state: 'working' })], { id: 'far', name: 'far', host: false, status: 'unreachable', lastSeen: null, sessionsKnown: false, center: { place: 1 } }),
+    boxed([doing('w', 'working'), doing('f', 'failed'), doing('i', 'idle'), doing('j', 'idle'), doing('z', 'asleep')]),
+  ]);
+  const boxes = classed(c.root, 'center-box');
+  assert.deepEqual(boxes.map((box) => textOf(byTag(box, 'H2')[0])), ['studio', 'far Not reachable']);
+  assert.match(textOf(c.root), /Nobody needs you on the machines that answer/);
+  assert.deepEqual(classed(boxes[0], 'center-row').map((row) => textOf(classed(row, 'center-state')[0])), ['Working', 'Error']);
+  assert.doesNotMatch(textOf(boxes[1]), /Working/, 'nothing is claimed of it');
+  const fold = buttonNamed(boxes[0], '2 idle · 1 asleep');
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  await c.tap(fold);
+  assert.equal(classed(classed(c.root, 'center-box')[0], 'center-row').length, 5);
 });
