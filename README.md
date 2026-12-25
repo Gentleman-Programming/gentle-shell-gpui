@@ -326,7 +326,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 | --- | --- | --- |
 | **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**. |
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
-| **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
+| **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu, `webkit2gtk-4.1` on Arch-based distributions). |
 
 To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app. Windows files are not signed yet: see the [code signing policy](docs/code-signing-policy.md), [privacy](docs/privacy.md) and [how to uninstall](docs/install.md#uninstall).
 
@@ -345,10 +345,11 @@ Needs Gentle Shell, Node.js and Rust 1.100 or newer ([requirements](docs/install
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
 cd gentle-shell-gpui
-cargo run --release -- .
+cargo build --release
+cargo run --release -p gentle-shell-gpui -- .
 ```
 
-`.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
+The build makes the app and `gentle-shell-server`, which local agent tabs need beside it. `.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
 `--version` (`-V`) prints the app's version and `--help` (`-h`) lists the options; both exit without opening a window. An option the app doesn't know is reported and ignored, never opened as the folder.
 
 **[Install guide →](docs/install.md)** — requirements, options, updating, and packages.
