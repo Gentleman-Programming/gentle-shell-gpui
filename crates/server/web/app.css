@@ -183,7 +183,7 @@ code, pre, .mono { font-family: var(--mono) }
 .navbar .pad { width: 0; flex: none }
 /* Headings take focus on a screen change only to announce it. */
 h1:focus { outline: none }
-/* The one primary of the Inbox: a pill, bigger to touch than it looks. */
+/* The one primary of a session view: a pill, bigger to touch than it looks. */
 .pri { min-height: 44px; display: inline-flex; align-items: center; flex: none }
 .pri > span { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 10px; border-radius: 999px; background: var(--petal); color: var(--bg); font-weight: 650; font-size: var(--tab-size) }
 .pri:hover > span { background: color-mix(in srgb, var(--petal) 86%, var(--fg)) }
@@ -222,18 +222,16 @@ h1:focus { outline: none }
 .foot { flex: none; padding: var(--gap) var(--section) var(--gap); display: grid; gap: var(--gutter) }
 .time { font: var(--tab-size) var(--mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums }
 
-/* Phone Inbox and Spaces keep their denser rows and navigation local. */
+/* The Command center and Spaces keep their denser rows and navigation local. */
 .session-page, .workspace-detail { width: 100%; max-width: 42rem; margin: 0 auto; min-width: 0 }
 .session-page .topbar { justify-content: space-between; padding: 0 var(--inset) }
 .session-brand { display: flex; align-items: center; gap: var(--gutter); min-width: 0; font-weight: 720; overflow-wrap: anywhere }
 .session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
 .session-page .pri { flex: 0 1 auto; min-width: 0 }
 .session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
-.session-menu { display: grid; grid-template-columns: repeat(7, minmax(44px, auto)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
+.session-menu { display: grid; grid-template-columns: repeat(6, minmax(44px, auto)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
 .session-menu a { flex-direction: column; padding: 4px 1px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
 .session-menu a:focus-visible { outline-offset: -2px }
-/* Seven names at 320 px: tighter letters, not a name cut in two. */
-@media (max-width: 22rem) { .session-menu a { padding-inline: 0; letter-spacing: -.045em } }
 .session-menu .tab-label { max-width: 100% }
 .session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
 .session-menu .tab-icon > svg { width: 1.25rem; height: 1.25rem; stroke-width: 2 }
@@ -263,13 +261,9 @@ h1:focus { outline: none }
 .session-page .fb { max-width: 100% }
 .session-page .fb > span { max-width: 100%; height: auto; min-height: 32px; white-space: normal; overflow-wrap: anywhere }
 .session-page .shead { padding-left: var(--gutter); padding-right: var(--gutter) }
-.session-page .shead .eyebrow { color: var(--fg); text-transform: none; font-size: var(--tab-size); letter-spacing: 0 }
-.session-page .shead .count { margin-left: auto }
-.session-page .shead .tw { margin-left: 0 }
 .session-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted) }
 .shead.need .session-dot { background: var(--warning) }
 .shead.error .session-dot { background: var(--error) }
-.shead.working .session-dot { background: var(--info) }
 .session-page .session-rows { display: block; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
 .session-rows > li + li { border-top: 1px solid var(--edge) }
 .card.session-row { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--inset); border: 0; background: transparent }
@@ -277,16 +271,14 @@ h1:focus { outline: none }
 .card.session-row:focus-visible, .space-row:focus-visible, .workspace-agent:focus-visible { outline-offset: -2px }
 .card.session-row::after { content: none }
 .card.session-row > svg { color: var(--muted) }
-.inbox-state { display: grid; place-items: center; flex: none; align-self: start; width: 2.1rem; height: 2.1rem; border-radius: var(--row-radius); color: var(--muted); background: color-mix(in srgb, currentColor 12%, var(--surface)) }
-.inbox-state.need { color: var(--warning) }
-.inbox-state.error { color: var(--error) }
-.inbox-state.working { color: var(--petal) }
-.inbox-state.open { color: var(--success) }
-.session-context { display: flex; align-items: baseline; gap: var(--gutter); max-width: 100% }
-.session-context svg { align-self: center }
-.session-activity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--gap); margin-top: 2px; max-width: 100% }
+.state-tile { display: grid; place-items: center; flex: none; align-self: start; width: 2.1rem; height: 2.1rem; border-radius: var(--row-radius); color: var(--muted); background: color-mix(in srgb, currentColor 12%, var(--surface)) }
+.state-tile.need { color: var(--warning) }
+.state-tile.error { color: var(--error) }
+.state-tile.working { color: var(--petal) }
+.state-tile.open { color: var(--success) }
 .project-icon { flex: none; display: grid; place-items: center; border-radius: var(--row-radius); font-weight: 700 }
 .session-copy { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere }
+.card .session-copy .ca { grid-column: auto }
 .session-copy small { color: var(--muted); font-size: var(--tab-size) }
 .session-copy .st { justify-self: start; margin: 0; height: auto; min-height: 22px; white-space: normal }
 .space-machine h2 { display: flex; align-items: center; gap: var(--gap); margin: var(--section) 0 var(--gap); font-size: var(--tab-size); overflow-wrap: anywhere }
@@ -340,6 +332,8 @@ h1:focus { outline: none }
 .ask-options b { color: var(--fg) }
 .described { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere }
 .described small { color: var(--muted); font-size: var(--tab-size) }
+.center-find { margin-top: var(--section) }
+.center-find .session-summary { margin-top: var(--gutter) }
 .center-fold { width: 100%; justify-content: space-between; font-size: var(--tab-size) }
 .center-fold[aria-expanded=true] .tw { transform: rotate(90deg) }
 /* The phone uses Gentleman-Cute. Use the existing roles; the desktop derives
@@ -489,7 +483,7 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .hint { margin: var(--gutter) var(--gutter) 0 var(--inset); font-size: var(--tab-size); color: var(--muted) }
 .split > div { min-width: 0 }
 
-/* A bot: its assignments are Inbox cards; one without a session opens its
+/* A bot: its assignments are session cards; one without a session opens its
    clamped text in place and may offer Start. Its settings stack in one scroll. */
 .card .ct.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden }
 /* Its hit area reaches into the card's padding without moving the text. */

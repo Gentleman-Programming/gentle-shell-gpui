@@ -5,6 +5,7 @@
 
 use gentle_core::todo_view::{Progress, current};
 use gentle_core::tools::{TodoTask, todo_tasks};
+use pi_rpc::desktop_rpc::{PROMPT_COMMAND, WIDGET_KEY};
 use serde_json::{Map, Value, json};
 
 /// The most letters of each text: the task under way and a failure go in the
@@ -55,11 +56,79 @@ pub struct Told {
     failed: Option<String>,
     /// The ask tool calls under way, by call, with what they were given.
     asks: Vec<(String, Value)>,
+    /// The `/resume`s asked of its agent, by the id their answer carries.
+    switches: Vec<String>,
+    /// It went to another conversation, whose file isn't known yet.
+    moved: bool,
+    /// Something the list says may have changed since [`Self::changed`].
+    news: bool,
 }
 
 impl Told {
+    /// Take in the agent's next `record`: every one, in the order it wrote
+    /// them, so nothing of a conversation it left follows the change.
+    pub fn note(&mut self, record: &Value) {
+        if self.leaves(record) {
+            *self = Self {
+                moved: true,
+                news: true,
+                ..Self::default()
+            };
+        } else {
+            self.news |= self.hears(record);
+        }
+    }
+
+    /// Whether something the list says may have changed since the last time.
+    pub fn changed(&mut self) -> bool {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Remember that `command`, tagged for its agent, asks it to go to
+    /// another conversation, when it is a `/resume`: only its id tells the
+    /// answer from another one's.
+    pub fn asked(&mut self, command: &Value) {
+        let payload = command["message"]
+            .as_str()
+            .and_then(|message| message.strip_prefix(PROMPT_COMMAND))
+            .and_then(|payload| serde_json::from_str::<Value>(payload).ok());
+        if let Some(payload) = payload.filter(|payload| payload["method"] == "switch_session")
+            && let Some(id) = payload["requestId"].as_str()
+        {
+            if self.switches.len() == ASKS_MOST {
+                self.switches.remove(0);
+            }
+            self.switches.push(id.into());
+        }
+    }
+
+    /// Whether `record` confirms that its agent changed conversation; one
+    /// refused or cancelled leaves it where it was.
+    fn leaves(&mut self, record: &Value) -> bool {
+        match record["type"].as_str() {
+            Some("response") => {
+                matches!(
+                    record["command"].as_str(),
+                    Some("new_session" | "switch_session" | "fork" | "clone")
+                ) && record["success"] == true
+                    && record["data"]["cancelled"] != true
+            }
+            Some("extension_ui_request") if record["widgetKey"] == WIDGET_KEY => {
+                let line = record["widgetLines"][0].as_str().unwrap_or_default();
+                let answer: Value = serde_json::from_str(line).unwrap_or_default();
+                let asked = |id: &String| answer["requestId"] == id.as_str();
+                let Some(ix) = self.switches.iter().position(asked) else {
+                    return false;
+                };
+                self.switches.remove(ix);
+                answer["ok"] == true && answer["data"]["changed"] == true
+            }
+            _ => false,
+        }
+    }
+
     /// Take in `event`; whether something the list says may have changed.
-    pub fn note(&mut self, event: &Value) -> bool {
+    fn hears(&mut self, event: &Value) -> bool {
         let call = event["toolCallId"].as_str().unwrap_or_default();
         match event["type"].as_str() {
             Some("tool_execution_start")
@@ -107,9 +176,12 @@ impl Told {
         }
     }
 
-    /// Its conversation may be another one: the to-do was the other's.
-    pub fn forget_todo(&mut self) {
-        self.todo = None;
+    /// Its conversation has another file. Unless it said so itself, its
+    /// to-do was the other's.
+    pub fn other_file(&mut self) {
+        if !std::mem::take(&mut self.moved) {
+            self.todo = None;
+        }
     }
 
     /// What the list says of it: its to-do while it is `running`, and why it
@@ -266,22 +338,6 @@ pub fn checked(details: &Value) -> Value {
         }
     }
     checked
-}
-
-/// Whether `command`, sent to an agent, leaves its conversation for another.
-pub fn leaves_conversation(command: &Value) -> bool {
-    match command["type"].as_str() {
-        Some("new_session" | "switch_session" | "fork" | "clone") => true,
-        Some("prompt") => matches!(
-            command["message"]
-                .as_str()
-                .unwrap_or_default()
-                .split_whitespace()
-                .next(),
-            Some("/new" | "/resume" | "/fork" | "/clone")
-        ),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

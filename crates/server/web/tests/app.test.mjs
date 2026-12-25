@@ -140,7 +140,7 @@ test('an earlier page goes before the snapshot and the message being written goe
   applyRecord({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'new' } });
   assert.deepEqual(words(c), ['first', 'old answer', 'now', 'new']);
   assert.equal(c.before, 'e2');
-  assert.equal(latest.length, seen, 'the inbox keeps the latest action');
+  assert.equal(latest.length, seen, 'the list keeps the latest action');
   assert.equal(c.questions.size, 1);
   prepend({ messages: [], historyBefore: null });
   assert.equal(c.before, null);
@@ -224,7 +224,7 @@ test('parentPath and joinPath handle POSIX and Windows paths', () => {
   assert.equal(joinPath('C:\\Users', 'me'), 'C:\\Users\\me');
 });
 
-test('a malformed hash routes to the inbox and an invalid time reads as unknown', () => {
+test('a malformed hash has no parts and an invalid time reads as unknown', () => {
   assert.deepEqual(routeParts('#/s/%E0%A4%A/x'), []);
   assert.deepEqual(routeParts('#/s/m%201/s1'), ['s', 'm 1', 's1']);
   assert.equal(ago(Number.NaN), 'unknown time');
@@ -232,7 +232,7 @@ test('a malformed hash routes to the inbox and an invalid time reads as unknown'
   assert.equal(ago('soon'), 'unknown time');
 });
 
-test('groupOf maps states to inbox groups, unknown ones to done', () => {
+test('groupOf maps states to their group, unknown ones to open', () => {
   assert.deepEqual(['waiting', 'error', 'working', 'idle', 'odd'].map(groupOf), ['need', 'error', 'working', 'open', 'open']);
 });
 
@@ -1618,7 +1618,7 @@ const machinesForBots = [
 ];
 const answer = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
 
-// The bot screen: one bot of one machine, its assignments as Inbox cards.
+// The bot screen: one bot of one machine, its assignments as session cards.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const session = (n) => `00000000000000${n}0`;
 const two = 'ssh://two';
@@ -1656,7 +1656,7 @@ function openBot(t, { list, other = () => assert.fail('unexpected request'), mac
 const reads = (calls) => calls.filter(([path, method]) => path.startsWith('api/bot-assignments?') && method === 'GET').length;
 const posts = (calls) => calls.filter(([, method]) => method === 'POST').map(([path, , body]) => [path, body]);
 
-test('the bot screen groups its assignments as Inbox cards by state, newest first, and a card with a session opens it', async (t) => {
+test('the bot screen groups its assignments as session cards by state, newest first, and a card with a session opens it', async (t) => {
   const runs = {
     [work(1).id]: { state: 'delivered', sessionId: session(1), sessionAvailable: true, activity: 'idle' },
     [work(2).id]: { state: 'notDelivered', sessionId: null, sessionAvailable: false, reason: 'the bot workspace is unavailable' },
@@ -1694,7 +1694,7 @@ test('the bot screen groups its assignments as Inbox cards by state, newest firs
   assert.equal(queuedTag.className, 'st info');
   assert.equal(queuedTag.textContent, 'Queued');
   assert.equal(ofClass(queuedTag, 'i').length, 1, 'with its clock');
-  // Every section carries its mark, as the Inbox's do.
+  // Every section carries its mark, as a session's do.
   const markOf = (h2) => ofClass(ofClass(h2, 'shead')[0], 'i')[0].childNodes[0].getAttribute('href');
   assert.deepEqual(byTag(root, 'H2').filter((h2) => ofClass(h2, 'shead').length).map(markOf),
     ['#i-error', '#i-mark', '#i-clock', '#i-check']);
@@ -1704,7 +1704,7 @@ test('the bot screen groups its assignments as Inbox cards by state, newest firs
   assert.equal(reply.tagName, 'SPAN', 'a mark inside the link, not a second control');
   assert.equal(reply.textContent, 'Reply');
   assert.equal(ofClass(cards[0], 'st')[0].className.includes('need'), true);
-  // Done work is one folded row, as the Inbox folds Open, and its cards show when asked.
+  // Done work is one folded row, as the Command center folds the quiet ones, and its cards show when asked.
   const doneCards = () => ofClass(root, 'cards').at(-1);
   const doneRow = () => ofClass(root, 'shead').find((el) => hasClass(el, 'rest'));
   assert.equal(doneRow().getAttribute('aria-expanded'), 'false');
@@ -1954,7 +1954,7 @@ const overviewRows = (root) => byTag(root, 'A').filter((a) => a.className.split(
   ofClass(a, 'ct')[0].textContent, ofClass(a, 'ca')[0].textContent, ofClass(a, 'chip')[0].textContent,
 ]]);
 
-test('a Bots tab right after Inbox lists every connected machine’s bots as Inbox cards with their latest state, only reading', async (t) => {
+test('a Bots tab right after Spaces lists every connected machine’s bots as session cards with their latest state, only reading', async (t) => {
   fakeDom();
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
   const tabs = app.sectionLinks(botCatalog);
@@ -2632,7 +2632,7 @@ function page(t, machines = [], route) {
   const bar = new Dom('p');
   app.useShell(root, bar);
   app.useTexts(botCatalog);
-  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), openShown: false });
+  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), unfolded: new Set() });
   t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
     for (const leave of leaves) leave();
@@ -2678,114 +2678,6 @@ test('a card’s one line of text is plain words, not markdown', () => {
   assert.equal(app.plainLine('1. [the docs](https://x.y) are ready'), 'the docs are ready');
   assert.equal(app.plainLine('snake_case_name stays'), 'snake_case_name stays');
   assert.equal(app.plainLine(''), '');
-});
-
-test('an unreachable machine says Offline once, in its filter chip, with no notice row above the sections', (t) => {
-  const { root, leaves } = page(t, [studio([]), { id: 'v', name: 'vps', status: 'unreachable', sessions: [] }, { id: 'w', name: 'wasp', status: 'unreachable', lastSeen: Date.now() - 60000, sessions: [] }]);
-  leaves.push(app.inbox().leave);
-  assert.equal(all(root).filter((n) => n.className === 'notice').length, 0, 'no notice row: the chip and the group say where it is');
-  const chips = all(root).filter((n) => n.className === 'fb').map(textOf);
-  assert.deepEqual(chips, ['All', 'studio', 'vps · Offline', 'wasp · Offline']);
-  for (const line of chips.filter((chip) => /offline/i.test(chip))) assert.equal(line.match(/offline/gi).length, 1, line);
-  assert.equal(all(root).filter((n) => /not reachable/i.test(textOf(n))).length, 0, 'the Inbox never says it twice');
-});
-
-test('the Inbox puts an unreachable machine’s sessions in Offline, dimmed and without a spinner', (t) => {
-  const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }]),
-    { id: 'v', name: 'vps', status: 'unreachable', lastSeen: Date.now(), sessions: [
-      { id: 'b', state: 'working', title: 'Gone', since: Date.now() },
-      { id: 'c', state: 'error', title: 'Failed', error: 'Build failed\nStack trace' },
-      { id: 'd', state: 'error', title: 'Ended' },
-    ] }]);
-  leaves.push(app.inbox().leave);
-  const cards = all(root).filter((n) => String(n.className).split(' ').includes('card'));
-  const gone = cards.find((c) => textOf(c).includes('Gone'));
-  assert.ok(gone.className.includes('offline') && gone.className.includes('off'));
-  assert.equal(all(gone).filter((n) => hasClass(n, 'spin')).length, 0, 'no spinner on stale work');
-  assert.equal(byTag(gone, 'USE')[0].getAttribute('href'), '#i-off');
-  assert.doesNotMatch(textOf(ofClass(gone, 'session-activity')[0]), /Offline/, 'the group heading already names this state');
-  const failed = cards.find((c) => textOf(c).includes('Failed'));
-  assert.deepEqual(ofClass(failed, 'ca').map(textOf), ['Build failed']);
-  assert.match(byTag(ofClass(failed, 'session-activity')[0], 'SMALL').map(textOf).join(' '), /^Last seen /);
-  const ended = cards.find((c) => textOf(c).includes('Ended'));
-  assert.deepEqual(ofClass(ended, 'ca').map(textOf), ['This session stopped with an error']);
-  const alive = cards.find((c) => textOf(c).includes('Alive'));
-  assert.equal(all(alive).filter((n) => hasClass(n, 'spin')).length, 1, 'live work keeps its spinner');
-});
-
-test('the Inbox labels hibernated sessions in the selected language without changing their link', (t) => {
-  const { root, leaves } = page(t, [studio([
-    { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
-    { id: session(2), state: 'idle', title: 'Awake session' },
-  ])]);
-  const view = app.inbox();
-  leaves.push(view.leave);
-  const badgeOf = (id) => {
-    const card = cardsOf(root).find((card) => card.getAttribute('href') === `#/s/m/${id}`);
-    assert.ok(card, 'the session card keeps its usual link');
-    return ofClass(card, 'st')[0] || ofClass(card, 'sr')[0];
-  };
-  assert.equal(textOf(badgeOf(session(1))), 'Asleep');
-  assert.equal(badgeOf(session(1)).className, 'st');
-  assert.equal(textOf(badgeOf(session(2))), 'Open');
-
-  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
-  view.machines();
-  assert.equal(textOf(badgeOf(session(1))), 'En reposo');
-  assert.equal(textOf(badgeOf(session(2))), 'Abierta');
-});
-
-for (const [source, status, linked] of [
-  ['machine', 'unreachable', true],
-  ['host', 'connected', false],
-]) {
-  test(`the Inbox shows Offline instead of Asleep when the ${source} is unreachable`, (t) => {
-    const { root, leaves } = page(t, [studio([
-      { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
-    ], { status })]);
-    app.state.linked = linked;
-    leaves.push(app.inbox().leave);
-    const [card] = cardsOf(root);
-    assert.match(textOf(card), /Offline/);
-    assert.doesNotMatch(textOf(card), /Asleep/);
-  });
-}
-
-test('when the host itself is gone working cards stop spinning and say Offline', (t) => {
-  const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }, { id: 'c', state: 'waiting', title: 'Asks', since: Date.now() }])]);
-  const view = app.inbox();
-  leaves.push(view.leave);
-  assert.equal(all(root).filter((n) => hasClass(n, 'spin')).length, 1);
-  app.state.linked = false;
-  view.machines();
-  assert.equal(all(root).filter((n) => hasClass(n, 'spin')).length, 0, 'the spinner is gone');
-  const alive = all(root).find((n) => String(n.className).includes('card') && textOf(n).includes('Alive'));
-  assert.match(textOf(alive), /Offline/);
-  const asks = all(root).find((n) => String(n.className).includes('card') && textOf(n).includes('Asks'));
-  assert.equal(byTag(asks, 'USE')[0].getAttribute('href'), '#i-bell', 'the card still belongs to Needs you');
-});
-
-test('Inbox leads with the agent, stacks folder and machine, and only shows useful state details', (t) => {
-  const now = Date.now();
-  const cwd = '/fixture/project';
-  const { root, leaves } = page(t, [studio([
-    { id: 'waiting', cwd, title: 'Review changes', state: 'waiting', since: now },
-    { id: 'failed', cwd, title: 'Build assets', state: 'error', error: 'Build failed\nPrivate trace', since: now },
-    { id: 'working', cwd, title: 'Run tests', state: 'working', since: now },
-    { id: 'idle', cwd, title: 'Plan release', state: 'idle', restored: true, since: now },
-  ])]);
-  leaves.push(app.inbox().leave);
-  const rows = ofClass(root, 'session-row');
-  assert.deepEqual(rows.map((row) => ofClass(row, 'ct')[0].textContent), ['Review changes', 'Build assets', 'Run tests', 'Plan release']);
-  for (const row of rows) {
-    const metadata = ofClass(row, 'session-context');
-    assert.deepEqual(metadata.map(textOf), ['project', 'studio']);
-    assert.equal(metadata[0].getAttribute('title'), cwd);
-    assert.equal(byTag(row, 'TIME')[0].getAttribute('datetime'), new Date(now).toISOString());
-    assert.deepEqual(ofClass(row, 'st'), [], 'a card does not repeat its section state');
-  }
-  assert.deepEqual(rows.map((row) => byTag(row, 'USE')[0].getAttribute('href')), ['#i-bell', '#i-error', '#i-spin', '#i-check']);
-  assert.deepEqual(rows.map((row) => ofClass(row, 'ca').map(textOf)), [[], ['Build failed'], [], ['Restored after a restart']]);
 });
 
 // Boot the real hash router against the same DOM and stream fakes as the other screens.
@@ -2843,41 +2735,32 @@ async function phoneViews(t, language, request = (path) => {
   } };
 }
 
-test('Inbox activity supersedes the restored hint and remains visible alongside last seen when offline', async (t) => {
-  const { root, sources, follow } = await phoneViews(t, 'en-x-inbox-activity');
-  const machine = studio([{ id: 'restored', state: 'idle', restored: true, title: 'Review' }]);
-  const row = () => linkByHref(root, '#/s/m/restored');
-  sources[0].fire('machines', [machine]);
-  await follow(row());
+test('Command center: a session’s latest action supersedes the restored hint and stays when its machine goes', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-activity');
+  const machine = (state, extra) => boxed([doing('r', state, { restored: true, title: 'Review' })], extra);
+  const row = () => ofClass(root, 'center-row')[0];
+  sources[0].fire('machines', [machine('idle')]);
+  await buttonNamed(root, '1 idle').click();
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Restored after a restart']);
+  go('#/s/m/r');
   sources[1].fire('snapshot', { messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Finished review' }] }] });
   await settle();
   await follow(ofClass(root, 'back')[0]);
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review'], 'still unfolded, too');
+  sources[0].fire('machines', [machine('unknown', { status: 'unreachable' })]);
   assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review']);
-  sources[0].fire('machines', [{ ...machine, status: 'unreachable' }]);
-  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review']);
-  assert.match(byTag(ofClass(row(), 'session-activity')[0], 'SMALL').map(textOf).join(' '), /^Last seen /);
-});
-
-test('Inbox links expose localized status to assistive tech even without visible activity', async (t) => {
-  const { root, sources } = await phoneViews(t, 'es-x-inbox-status');
-  sources[0].fire('machines', [studio([{ id: 'waiting', state: 'waiting', title: 'Revisar' }])]);
-  const row = linkByHref(root, '#/s/m/waiting');
-  assert.deepEqual(ofClass(row, 'session-activity'), []);
-  assert.deepEqual(ofClass(row, 'st'), []);
-  const [status] = ofClass(row, 'sr');
-  assert.equal(status?.textContent, 'Te necesita');
-  assert.equal(status.getAttribute('aria-hidden'), null);
+  assert.match(textOf(ofClass(root, 'center-box')[0]), /studio Not reachable/i);
 });
 
 const sessionMachines = () => {
   const now = Date.now();
   return [studio([
-    { id: 'a', cwd: '/work/shop', title: 'Approve design', state: 'waiting', since: now },
-    { id: 'b', cwd: '/work/shop', title: 'Track orders', state: 'idle', since: now - 1000 },
-    { id: 'c', cwd: '/other/shop', title: 'Fix receipt', state: 'error', error: 'Build failed', since: now - 2000 },
-  ]), studio([
-    { id: 'gone /?', cwd: '/work/shop', title: 'Remote inventory', state: 'working', since: now },
-  ], { id: 'ssh://vps', name: 'vps', host: false, status: 'unreachable' })];
+    { id: 'a', cwd: '/work/shop', title: 'Approve design', state: 'waiting', since: now, center: { state: 'needs_you', project: 'shop', number: 1 } },
+    { id: 'b', cwd: '/work/shop', title: 'Track orders', state: 'idle', since: now - 1000, center: { state: 'idle', project: 'shop' } },
+    { id: 'c', cwd: '/other/shop', title: 'Fix receipt', state: 'error', error: 'Build failed', since: now - 2000, center: { state: 'failed', project: 'shop (other)' } },
+  ], { center: { cards: ['a', 'c'], folded: [{ state: 'idle', sessions: ['b'] }] } }), studio([
+    { id: 'gone /?', cwd: '/work/shop', title: 'Remote inventory', state: 'working', since: now, center: { state: 'unknown', project: 'shop' } },
+  ], { center: { place: 1, cards: [], folded: [{ state: 'unknown', sessions: ['gone /?'] }] }, id: 'ssh://vps', name: 'vps', host: false, status: 'unreachable' })];
 };
 const sessionLinks = (root) => byTag(root, 'A').map((a) => a.getAttribute('href')).filter((href) => href?.startsWith('#/s/'));
 const linkByHref = (root, href) => byTag(root, 'A').find((a) => a.getAttribute('href') === href);
@@ -2897,29 +2780,28 @@ async function searchSessions(root, text) {
   await field.fire('input');
 }
 
-test('phone views: one Sections landmark in Spanish routes to every original page and Spaces', async (t) => {
+test('phone views: one Sections landmark in Spanish routes to every page', async (t) => {
   const { root, sources, follow } = await phoneViews(t, 'es');
   sources[0].fire('machines', []);
   const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
   const heading = () => textOf(byTag(root, 'H1')[0]);
-  const expected = [['#/center', 'Centro'], ['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
+  const expected = [['#/', 'Centro'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
     ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
     const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
-    const icons = ['grid', 'inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
+    const icons = ['grid', 'folder', 'agents', 'server', 'chart', 'gear'];
     assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
     assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
     assert.equal(byTag(root, 'A').filter((a) => a.getAttribute('href') === '#/').length, 1);
     assert.deepEqual(links.filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.getAttribute('href')), [active]);
-    assert.equal(byTag(root, 'HEADER').flatMap((bar) => byTag(bar, 'A')).find((a) => textOf(a) === 'Nueva sesión')?.getAttribute('href'), '#/machines');
     assert.equal(root.getAttribute('lang'), 'es');
     assert.equal(heading(), title);
   };
-  checkMenu('#/', 'Bandeja');
+  checkMenu('#/', 'Centro de mando');
   assert.equal(buttonNamed(root, 'Nuevo espacio'), undefined);
   await follow(linkByHref(sections(), '#/spaces'));
   checkMenu('#/spaces', 'Espacios');
@@ -2935,17 +2817,17 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   assert.ok(hasClass(create, 'iconbtn'), 'the plus keeps the full icon-button target');
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
-  checkMenu('#/', 'Bandeja');
+  checkMenu('#/', 'Centro de mando');
   for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
-    checkMenu('#/', 'Bandeja');
+    checkMenu('#/', 'Centro de mando');
   }
 });
 
-test('phone views: the compact menu gives its seven columns 44 px each, below the scroll area, inside the shell safe area', () => {
-  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(7, minmax\(44px, auto\)\)/);
+test('phone views: the compact menu gives its six columns 44 px each, below the scroll area, inside the shell safe area', () => {
+  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(44px, auto\)\)/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
@@ -2961,7 +2843,7 @@ test('phone views: the compact menu gives its seven columns 44 px each, below th
   assert.match(rule('.workspace-detail > .navbar'), /grid-template-columns: 44px minmax\(0, 1fr\) 44px/);
 });
 
-test('phone views: empty and live workspace detail each keep the same seven Sections destinations', async (t) => {
+test('phone views: empty and live workspace detail each keep the same six Sections destinations', async (t) => {
   const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
   const { root, sources, go, follow } = await phoneViews(t, 'es-MX', (path) => {
     if (path === 'api/workspaces') return answer({ workspaces: [saved] });
@@ -2969,7 +2851,7 @@ test('phone views: empty and live workspace detail each keep the same seven Sect
   });
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
-    ['#/center', 'Centro', 'Centro de mando'], ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
+    ['#/', 'Centro', 'Centro de mando'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
     ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
   ];
   const checkSections = () => {
@@ -2998,7 +2880,7 @@ test('phone views: empty and live workspace detail each keep the same seven Sect
   assert.equal(heading(), 'Espacios');
   go(detail);
   await nextTurn();
-  sources[0].fire('machines', [studio([{ id: 'a', cwd: saved.root, title: 'Agent', state: 'waiting' }])]);
+  sources[0].fire('machines', [studio([{ id: 'a', cwd: saved.root, title: 'Agent', state: 'waiting', center: { state: 'needs_you', number: 1 } }])]);
   for (const [href, , title] of destinations) {
     const menu = checkSections();
     assert.equal(sources.length, 1, 'detail only subscribes to the machine list');
@@ -3120,9 +3002,9 @@ test('phone views: every workspace row opens its canonical conversation and Back
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
   go('#/s/m/b');
   assert.equal(back().getAttribute('href'), '#/');
-  assert.equal(back().getAttribute('aria-label'), 'Back to Inbox');
+  assert.equal(back().getAttribute('aria-label'), 'Back to the Command center');
   await follow(back());
-  assert.equal(textOf(byTag(root, 'H1')[0]), 'Inbox');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
   assert.equal(sources[0].readyState, 1);
   assert.deepEqual(writes, []);
 });
@@ -3163,9 +3045,8 @@ test('phone views: workspace and session names are rendered as text, not markup'
   const { root, sources, follow } = await phoneViews(t, 'en-GB');
   const folder = '<mark data-space="demo">';
   const title = '<em data-session="demo">Draft</em>';
-  sources[0].fire('machines', [studio([{ id: 'demo', cwd: `/work/${folder}`, title, state: 'idle' }])]);
-  const href = '#/s/m/demo';
-  const row = linkByHref(root, href);
+  sources[0].fire('machines', [boxed([doing('demo', 'working', { cwd: `/work/${folder}`, title })])]);
+  const row = ofClass(root, 'center-row')[0];
   assert.equal(ofClass(row, 'ct')[0].textContent, title);
   assert.match(row.textContent, /<em data-session="demo">Draft<\/em>/);
   assert.equal(byTag(row, 'MARK').length + byTag(row, 'EM').length, 0);
@@ -3180,34 +3061,42 @@ test('phone views: workspace and session names are rendered as text, not markup'
   assert.equal(byTag(root, 'EM').length, 0);
 });
 
-test('phone views: Inbox searches folders and titles, keeps state groups, and opens the encoded session', async (t) => {
-  const { root, sources, go } = await phoneViews(t, 'en');
-  const machines = sessionMachines();
-  sources[0].fire('machines', machines);
-  assert.deepEqual(heads(root), [['Needs you', '1'], ['Error', '1'], ['Offline', '1'], ['Open', '1']]);
-  const openButton = () => byTag(root, 'BUTTON').find((el) => el.getAttribute('aria-controls') === 'group-open');
-  const openList = () => byTag(root, 'UL').find((el) => el.getAttribute('id') === 'group-open');
-  assert.equal(openList().hidden, false);
-  await openButton().click();
-  assert.equal(openButton().getAttribute('aria-expanded'), 'false');
-  assert.equal(openList().hidden, true);
+test('Command center: searches folders and titles of every session, the quiet ones too, and opens the encoded session', async (t) => {
+  const { root, sources, follow } = await phoneViews(t, 'en');
+  sources[0].fire('machines', sessionMachines());
+  const titles = () => ofClass(root, 'center-row').map((row) => ofClass(row, 'ct')[0].textContent);
+  const summary = () => textOf(byTag(ofClass(root, 'center-find')[0], 'P')[0]);
+  assert.deepEqual(titles(), ['Approve design', 'Fix receipt'], 'the quiet ones are folded');
+  assert.equal(summary(), '4 sessions · All machines');
   await searchSessions(root, '  /work/SHOP  ');
-  assert.equal(openList().hidden, false);
-  assert.deepEqual(heads(root), [['Needs you', '1'], ['Offline', '1'], ['Open', '1']]);
-  const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
-  assert.deepEqual(sessionLinks(root), ['#/s/m/a', remote, '#/s/m/b']);
+  assert.deepEqual(titles(), ['Approve design', 'Track orders', 'Remote inventory']);
+  assert.equal(summary(), '3 sessions · All machines');
+  assert.deepEqual(ofClass(root, 'center-box').map((box) => byTag(box, 'UL').length), [1, 1], 'one list per machine');
+  assert.match(textOf(root), /1 for you/, 'who needs you stays, whatever is searched');
   await searchSessions(root, 'TRACK orders');
-  assert.deepEqual(heads(root), [['Open', '1']]);
-  assert.deepEqual(sessionLinks(root), ['#/s/m/b']);
+  assert.deepEqual(titles(), ['Track orders']);
+  assert.equal(ofClass(root, 'center-box').length, 1, 'no empty boxes');
   await searchSessions(root, 'no match');
-  assert.deepEqual(sessionLinks(root), []);
-  assert.equal(byTag(root, 'P').map(textOf).find((text) => text.startsWith('No matches')), 'No matches. Clear the search to see all sessions.');
+  assert.deepEqual(titles(), []);
+  assert.match(textOf(root), /No matches\. Clear the search to see all sessions\./);
   await searchSessions(root, '');
-  assert.deepEqual(heads(root), [['Needs you', '1'], ['Error', '1'], ['Offline', '1'], ['Open', '1']]);
-  assert.deepEqual(sessionLinks(root), ['#/s/m/a', '#/s/m/c', remote, '#/s/m/b']);
-  assert.equal(openList().hidden, true, 'clearing search restores the folded Open group');
-  go(linkByHref(root, '#/s/m/a').getAttribute('href'));
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
+  assert.deepEqual(titles(), ['Approve design', 'Fix receipt'], 'clearing the search folds them again');
+  await searchSessions(root, 'inventory');
+  await ofClass(root, 'center-row')[0].click();
+  await follow(byTag(ofClass(root, 'center-panel')[0], 'A')[0]);
+  assert.equal(location.hash, '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F');
+  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
+});
+
+test('phone views: old addresses of the Command center and the Command center open the Command center', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-old-addresses');
+  sources[0].fire('machines', sessionMachines());
+  for (const href of ['#/inbox', '#/center', '#/s/%E0%A4%A/x', '#/nothing/there', '#/']) {
+    go('#/spaces');
+    go(href);
+    assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center', href);
+    assert.deepEqual(byTag(byTag(root, 'NAV')[0], 'A').filter((a) => a.getAttribute('aria-current')).map((a) => a.getAttribute('href')), ['#/'], href);
+  }
 });
 
 test('phone views: Spaces groups by exact folder and machine, and searches within its machine filter', async (t) => {
@@ -3218,7 +3107,6 @@ test('phone views: Spaces groups by exact folder and machine, and searches withi
     byTag(row, 'STRONG')[0].textContent, ofClass(row, 'space-path')[0]?.textContent,
     ofClass(row, 'space-count')[0]?.getAttribute('aria-label'),
   ]);
-  const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
   const allFolders = [
     ['shop', '/work/shop', '2 sessions'],
     ['shop', '/other/shop', '1 session'],
@@ -3239,14 +3127,14 @@ test('phone views: Spaces groups by exact folder and machine, and searches withi
   const checkGlobalBadge = () => {
     const tab = linkByHref(root, '#/');
     const [badge] = ofClass(tab, 'ct');
-    assert.equal(badge.hidden, false, 'machine selection does not hide the global Inbox badge');
+    assert.equal(badge.hidden, false, 'machine selection does not hide who needs you');
     assert.equal(badge.textContent, '1');
-    assert.equal(tab.getAttribute('aria-label'), 'Inbox, 1 needs you');
+    assert.equal(tab.getAttribute('aria-label'), 'Command center, 1 needs you');
   };
   checkGlobalBadge();
   go(linkByHref(root, '#/').getAttribute('href'));
   assert.equal(buttonNamed(root, 'vps · Offline').getAttribute('aria-pressed'), 'true');
-  assert.deepEqual(sessionLinks(root), [remote]);
+  assert.deepEqual(ofClass(root, 'center-box').map((box) => textOf(byTag(box, 'H2')[0]).split(' ')[0]), ['vps'], 'one filter for both');
   checkGlobalBadge();
   go(linkByHref(root, '#/spaces').getAttribute('href'));
   assert.deepEqual(folders(), [allFolders[2]]);
@@ -3281,7 +3169,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
     requests.push([path, request?.method ?? 'GET']);
     return answer({ workspaces: saved });
   });
-  assert.deepEqual(requests, [], 'Inbox does not read the catalog');
+  assert.deepEqual(requests, [], 'the Command center does not read the catalog');
   go('#/spaces');
   await nextTurn();
   assert.deepEqual(requests, [['api/workspaces', 'GET']]);
@@ -3289,7 +3177,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
     saved.map(({ name, color }) => [name, color, '—']), 'rows are visible before sessions are known, without claiming zero');
   assert.equal(byTag(root, 'EM').length, 0, 'an alias is text');
 
-  const local = studio([{ id: 'exact', cwd: '/fixture/1', title: 'Run report', state: 'waiting' },
+  const local = studio([{ id: 'exact', cwd: '/fixture/1', title: 'Run report', state: 'waiting', center: { state: 'needs_you', number: 1 } },
     { id: 'nested', cwd: '/fixture/1/tool', title: 'Update fixture', state: 'idle' }], { sessionsKnown: true });
   const remote = { ...studio([{ id: 'remote', cwd: '/fixture/1', title: 'Read report', state: 'idle' }]),
     id: 'remote', host: 'true', name: 'Remote' };
@@ -3321,7 +3209,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
   await buttonNamed(root, 'Remote').click();
   assert.deepEqual(spaceRows(root), []);
   assert.equal(summaryOf(root), '0 spaces · 0 sessions');
-  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Inbox, 1 needs you');
+  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Command center, 1 needs you');
   await searchSessions(root, '');
   assert.deepEqual(spaceRows(root).map(({ name }) => name), ['1']);
   await buttonNamed(root, 'studio').click();
@@ -4398,17 +4286,17 @@ function conversationOf(t, session, machine = studio([session])) {
 }
 const classed = (root, cls) => all(root).filter((n) => hasClass(n, cls));
 
-test('standalone conversation Details still confirms a close and returns to Inbox', async (t) => {
+test('standalone conversation Details still confirms a close and returns to the Command center', async (t) => {
   const writes = [];
   const { root, appEl, sources, go } = await phoneViews(t, 'en-AU-x-close-conversation', (path, options) => {
     writes.push([path, options.method, JSON.parse(options.body)]);
     return answer({ ok: true });
   });
-  sources[0].fire('machines', [studio([{ id: 'a', title: 'Called from Inbox', cwd: '/fixture/inbox' }])]);
+  sources[0].fire('machines', [studio([{ id: 'a', title: 'Called from afar', cwd: '/fixture/afar' }])]);
   go('#/s/m/a');
   await buttonNamed(root, 'Details: machine, folder, model').click();
   await buttonNamed(appEl, 'Close this session…').click();
-  assert.match(textOf(appEl), /Close “Called from Inbox”\?/);
+  assert.match(textOf(appEl), /Close “Called from afar”\?/);
   assert.deepEqual(writes, []);
   await buttonNamed(appEl, 'Close session').click();
   assert.deepEqual(writes, [['api/close', 'POST', { machine: 'm', session: 'a' }]]);
@@ -5838,15 +5726,15 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
-// The working line says what the Inbox says: a session whose agent waits on a
+// The working line says what the Command center says: a session whose agent waits on a
 // subagent or a background process is working, with no turn of its own running.
-test('the working line shows while the Inbox says Working with no turn running, the composer still sends a prompt, and the line goes when the Inbox stops saying it', async (t) => {
+test('the working line shows while the Command center says Working with no turn running, the composer still sends a prompt, and the line goes when the Command center stops saying it', async (t) => {
   const busy = { id: 's7', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
   const { root, stream, view } = conversationOf(t, busy);
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
   await settle();
   const strip = classed(root, 'strip')[0];
-  assert.equal(strip.hidden, false, 'the Inbox says Working: so does the conversation');
+  assert.equal(strip.hidden, false, 'the Command center says Working: so does the conversation');
   assert.equal(textOf(all(strip).find((n) => n.getAttribute?.('role') === 'status')), 'Working');
   // What is sent is a prompt, not a steer: no turn of the agent's own runs.
   const act = classed(root, 'act')[0];
@@ -5865,38 +5753,38 @@ test('the working line shows while the Inbox says Working with no turn running, 
   assert.deepEqual(commands().slice(before), [{ type: 'prompt', message: 'and then the docs' }]);
   app.state.machines = [studio([{ ...busy, state: 'idle' }])];
   view.machines();
-  assert.equal(strip.hidden, true, 'the Inbox says it is done: the line goes');
+  assert.equal(strip.hidden, true, 'the Command center says it is done: the line goes');
 });
 
-// Once the host goes quiet the Inbox no longer says Working: neither does the
+// Once the host goes quiet the Command center no longer says Working: neither does the
 // conversation, unless a turn of the agent's own runs.
-test('the working line the Inbox gave goes when the host goes quiet, and a running turn keeps it', async (t) => {
+test('the working line the Command center gave goes when the host goes quiet, and a running turn keeps it', async (t) => {
   const busy = { id: 's8', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
   const { root, stream, view } = conversationOf(t, busy);
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
   await settle();
   const strip = classed(root, 'strip')[0];
-  assert.equal(strip.hidden, false, 'connected, the Inbox says Working');
+  assert.equal(strip.hidden, false, 'connected, the Command center says Working');
   Object.assign(app.state, { linked: false, tried: true });
   view.machines();
-  assert.equal(strip.hidden, true, 'the Inbox no longer says Working: the line goes');
+  assert.equal(strip.hidden, true, 'the Command center no longer says Working: the line goes');
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
   await settle();
   assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
 });
 
-// The Inbox puts an unreachable machine's sessions in Offline, whatever state
+// The Command center puts an unreachable machine's sessions in Offline, whatever state
 // they were last in: the conversation doesn't say Working for them either.
-test('the working line the Inbox gave goes when the session\'s machine is out of reach, and a running turn keeps it', async (t) => {
+test('the working line the Command center gave goes when the session\'s machine is out of reach, and a running turn keeps it', async (t) => {
   const busy = { id: 's9', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
   const { root, stream, view } = conversationOf(t, busy);
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
   await settle();
   const strip = classed(root, 'strip')[0];
-  assert.equal(strip.hidden, false, 'reachable, the Inbox says Working');
+  assert.equal(strip.hidden, false, 'reachable, the Command center says Working');
   app.state.machines = [studio([busy], { status: 'unreachable' })];
   view.machines();
-  assert.equal(strip.hidden, true, 'the Inbox says Offline: the line goes');
+  assert.equal(strip.hidden, true, 'the Command center says Offline: the line goes');
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
   await settle();
   assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
@@ -8810,6 +8698,61 @@ test('Command center: a running session shows its to-do in its row, and all of i
   assert.equal(lines().length, 30);
 });
 
+test('Command center: a long to-do opens around the task in progress, or the first unfinished one when none is', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: { done: 0, doing: 1, blocked: 0, total: 40, rev: 1 } })])]);
+  const long = (now) => Array.from({ length: 40 }, (_, n) => ({ title: `Task ${n}.`, status: n === now ? 'in_progress' : n >= 1 && n < 5 ? 'done' : 'pending' }));
+  const shown = () => byTag(classed(c.panel(), 'plan')[0], 'LI').map((line) => Number(/Task (\d+)\./.exec(textOf(line))[1]));
+  c.details.w = { todo: long(30) };
+  await c.tap(c.row('w'));
+  assert.ok(shown().includes(30), shown().join());
+  c.details.w = { todo: long(-1) };
+  c.feed(boxed([doing('w', 'working', { todo: { done: 4, doing: 0, blocked: 0, total: 40, rev: 2 } })]));
+  await settled();
+  assert.ok(shown().includes(0), shown().join());
+});
+
+test('Command center: a failed read of what a session said is read again when it says something new or is chosen again, and what was read stays while it still holds', async (t) => {
+  const asking = (extra) => boxed([asks('a', 1, { id: 'q1', asked: 1 }, { todo: plan, ...extra })]);
+  const c = centerOf(t, [asking()]);
+  let fail = true;
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (path, options) => {
+    if (!fail || !path.startsWith('api/session-details?')) return fetched(path, options);
+    c.reads.push('failed');
+    return Promise.reject(new TypeError('gone'));
+  };
+  const about = { question: { id: 'q1', number: 1, of: 2, context: { risk: 'Old links' } }, todo: tasks };
+  c.details.a = about;
+  const lines = () => (classed(c.panel(), 'plan')[0] ? byTag(classed(c.panel(), 'plan')[0], 'LI').length : 0);
+  await c.tap(c.queue()[0]);
+  assert.deepEqual([c.reads, lines()], [['failed'], 0]);
+  // Drawn again, or a list that says nothing new of it: no other read.
+  await c.write('x');
+  c.feed(asking(), boxed([doing('z', 'idle')], { id: 'other', name: 'other' }));
+  await settled();
+  assert.deepEqual(c.reads, ['failed']);
+  fail = false;
+  c.feed(asking({ title: 'Renamed' }));
+  await settled();
+  assert.deepEqual([c.reads, lines()], [['failed', 'a'], 5]);
+  assert.match(textOf(c.panel()), /Old links/);
+  // The to-do moved on and its read failed: its old tasks go, the question's stay.
+  fail = true;
+  c.feed(asking({ todo: { ...plan, rev: 2 } }));
+  await settled();
+  assert.equal(lines(), 0);
+  assert.match(textOf(c.panel()), /Old links/);
+  // Read again and failed again: what still holds stays.
+  c.feed(asking({ todo: { ...plan, rev: 2 }, title: 'Again' }));
+  await settled();
+  assert.match(textOf(c.panel()), /Old links/);
+  fail = false;
+  c.reads.length = 0;
+  await c.tap(c.queue()[0]);
+  await c.tap(c.queue()[0]);
+  assert.deepEqual([c.reads, lines()], [['a'], 5]);
+});
+
 test('Command center: nothing is said of the to-do of a session that stopped or can’t be known', async (t) => {
   const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
   c.details.w = { todo: tasks };
@@ -8872,7 +8815,6 @@ test('Command center: an open question shows what was said about it, only what c
 test('Command center: back from a session opened there leads there, with what was written', async (t) => {
   const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-back');
   sources[0].fire('machines', [boxed([doing('w', 'working')])]);
-  go('#/center');
   const field = () => byTag(root, 'TEXTAREA')[0];
   await classed(root, 'center-row')[0].click();
   field().value = 'half a thought';
@@ -8881,10 +8823,67 @@ test('Command center: back from a session opened there leads there, with what wa
   assert.equal(location.hash, '#/s/m/w');
   const back = ofClass(root, 'back')[0];
   assert.equal(back.getAttribute('aria-label'), 'Back to the Command center');
+  assert.equal(back.getAttribute('href'), '#/');
   await follow(back);
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
   await classed(root, 'center-row')[0].click();
   assert.equal(field().value, 'half a thought');
+});
+
+test('Command center: a row says what the session did last or how it stopped, how long ago, and where', async (t) => {
+  const now = Date.now();
+  const c = centerOf(t, [boxed([doing('w', 'working', { since: now - 300000 }), doing('f', 'failed', { failed: '529', since: now }), doing('i', 'idle', { since: now, restored: true })]),
+    boxed([doing('g', 'unknown', { state: 'error', error: 'Build failed\nPrivate trace', since: now })], { id: 'v', name: 'vps', status: 'unreachable', center: { place: 1 } })]);
+  await c.tap('1 idle');
+  await c.tap('1 sessions from before');
+  const rows = classed(c.root, 'center-row');
+  assert.deepEqual(rows.map((row) => [ofClass(row, 'ct')[0].textContent, ofClass(row, 'ca').map(textOf).join(), byTag(row, 'TIME').map(textOf).join()]),
+    [['Talk w', '', '5m'], ['Talk f', '', 'now'], ['Talk i', 'Restored after a restart', 'now'], ['Talk g', 'Build failed', '']]);
+  assert.equal(byTag(rows[0], 'SMALL')[0].getAttribute('title'), '/w/w');
+  assert.equal(byTag(rows[0], 'TIME')[0].getAttribute('datetime'), new Date(now - 300000).toISOString());
+  assert.deepEqual(rows.map((row) => byTag(row, 'USE')[0].getAttribute('href')), ['#i-spin', '#i-error', '#i-check', '#i-off']);
+  assert.equal(classed(rows[3], 'spin').length, 0);
+});
+
+test('Command center: Asleep in the phone’s language, and nothing works or sleeps once the host is gone', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q' }), doing('w', 'working'), doing('z', 'asleep', { hibernated: true })])]);
+  const word = (id) => textOf(classed(c.row(id), 'center-state')[0]);
+  await c.tap('1 asleep');
+  assert.equal(word('z'), 'Asleep');
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  c.feed(boxed([asks('a', 1, { id: 'q' }), doing('w', 'working'), doing('z', 'asleep', { hibernated: true, title: 'Otra' })]));
+  assert.equal(word('z'), 'En reposo');
+  app.useTexts(botCatalog);
+  app.state.linked = false;
+  c.feed(...app.state.machines);
+  assert.deepEqual([word('w'), word('z'), word('a')], ['Not known now', 'Not known now', 'Needs you']);
+  assert.equal(classed(c.root, 'spin').length, 0);
+  assert.ok(buttonNamed(c.root, '1 sessions from before'), 'the fold says the same');
+});
+
+test('Command center: a machine out of reach says Offline in its filter, and with no machines it says how to add one', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working')]), boxed([], { id: 'v', name: 'vps', status: 'unreachable', center: { place: 1 } })]);
+  const chips = () => classed(c.root, 'fb').map(textOf);
+  assert.deepEqual(chips(), ['All', 'studio', 'vps · Offline']);
+  await c.tap(classed(c.root, 'fb')[2]);
+  assert.deepEqual(classed(c.root, 'center-row'), []);
+  await c.tap(classed(c.root, 'fb')[0]);
+  assert.equal(classed(c.root, 'center-row').length, 1);
+  c.feed();
+  assert.match(textOf(c.root), /No machines yet/);
+  assert.doesNotMatch(textOf(c.root), /Nobody needs you/);
+  assert.equal(classed(c.root, 'center-find')[0].hidden, true);
+});
+
+test('the Plan sheet names each task’s state', async (t) => {
+  const env = conversationOf(t, { id: 's5', state: 'working', title: 'Plan', cwd: '/w' });
+  const list = ['done', 'in_progress', 'blocked', 'pending', 'dropped'].map((status) => ({ title: `Task ${status}`, status }));
+  env.stream.fire('snapshot', { messages: [{ role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: list } } }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  await classed(env.root, 'todo-pill')[0].click();
+  assert.equal(byTag(env.appEl, 'H2').at(-1).textContent, 'Plan');
+  assert.deepEqual(classed(env.appEl, 'ps').map(textOf), ['Done', 'Doing', 'Blocked', 'Pending', 'Dropped']);
 });
 
 // Last: the folder chosen here is kept until the page closes, for any test after.

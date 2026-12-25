@@ -136,7 +136,7 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  openShown: true, // the Inbox's Open group can be folded
+  unfolded: new Set(), // the machines whose quiet sessions the Command center shows
   filter: null, // the machine the session views show, or all
   unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
   profileEdits: new Map(), // `${machine}\n${profile}` -> its edits (`editOf`) and what came of them, kept until the page closes
@@ -223,7 +223,7 @@ function stream(url, handlers, onLink) {
   };
 }
 
-// An inbox card's latest action holds only while its session keeps the state
+// A session's latest action holds only while its session keeps the state
 // and since it was seen under.
 function forgetStaleLatest(before, after) {
   const sessions = (list) => new Map((list || []).flatMap((m) => (m?.sessions || []).map((s) => [key(m.id, s.id), s])));
@@ -1131,7 +1131,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
 let view = null; // the current screen: {machines?, revive?, streamDown?, leave?}, and a conversation's {machine, session, usesProfile, readProfile, drawBar}
 let firstRoute = true;
 
-// The hash's path segments; a malformed escape leads to the inbox.
+// The hash's path segments; a malformed escape leads to the Command center.
 export function routeParts(hash) {
   try {
     return String(hash).replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
@@ -1168,8 +1168,7 @@ function route(acknowledgedWorkspace) {
     view = conversation(parts[1], parts[2], fromWorkspace
       ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back'),
         closeHref: workspaceHref(back[1], back[2], back[3].slice(1)) }
-      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') }
-        : history.state?.fromCenter === true ? { backHref: '#/center', backLabel: ui('back_to_center') } : undefined);
+      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
   } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
@@ -1179,12 +1178,9 @@ function route(acknowledgedWorkspace) {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
-  else if (parts[0] === 'center') {
-    view = center();
-    lang = botLang;
-  }
   else {
-    view = inbox(parts[0] === 'spaces' && parts.length === 1);
+    // Any other address, `#/inbox` and `#/center` too: the Command center.
+    view = parts[0] === 'spaces' && parts.length === 1 ? spacesScreen() : center();
     lang = botLang;
   }
   screen.setAttribute('lang', lang);
@@ -1193,7 +1189,7 @@ function route(acknowledgedWorkspace) {
   firstRoute = false;
 }
 
-function backLink(href = '#/', label = 'Back to Inbox') {
+function backLink(href = '#/', label = ui('back_to_center')) {
   return h('a', { class: 'back', href, 'aria-label': label }, icon('back'));
 }
 
@@ -1230,22 +1226,11 @@ function every(ms, fn) {
 }
 
 // ---------------------------------------------------------------------------
-// 1 · Inbox by state and Spaces by machine and folder
+// 1 · Spaces by machine and folder
 
-const GROUPS = [
-  { id: 'need', states: ['waiting'] },
-  { id: 'error', states: ['error'] },
-  { id: 'working', states: ['working'] },
-  // A machine that does not answer: its sessions, dimmed and still.
-  { id: 'offline', states: [] },
-  // Idle but still open: ready for a message, not over.
-  { id: 'open', states: ['idle'] },
-];
-
-// The inbox group of a session state; an unknown state counts as open.
-export function groupOf(sessionState) {
-  return GROUPS.find((g) => g.states.includes(sessionState))?.id || 'open';
-}
+// The group of a session state; idle and any other is open, ready for a message.
+const GROUPS = new Map([['waiting', 'need'], ['error', 'error'], ['working', 'working']]);
+export const groupOf = (sessionState) => GROUPS.get(sessionState) || 'open';
 
 const sinceOf = (session) => (validTime(session.since) ? session.since : 0);
 const sessionGroup = ({ machine, session }) => machine.status === 'unreachable' ? 'offline' : groupOf(session.state);
@@ -1263,16 +1248,16 @@ export function stateTag(group) {
 // An uncertain write is not safe to repeat. Keep that outcome even across navigation.
 let workspaceCreation = null;
 
-export function inbox(spaces = false) {
-  const sections = sessionMenu(spaces ? '#/spaces' : '#/');
+export function spacesScreen() {
+  const sections = sessionMenu('#/spaces');
   const sub = h('p', { class: 'session-summary', role: 'status' });
-  const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
+  const catalogNote = h('p', { class: 'session-summary', role: 'status', hidden: true });
   let catalog = null;
   let left = false;
   let creation;
-  const createNote = spaces && h('p', { class: 'session-summary', id: 'spaces-create-status', role: 'status' });
-  const createLabel = spaces && ui('workspace_create');
-  const create = spaces && h('button', { class: 'iconbtn spaces-create', type: 'button', 'aria-haspopup': 'dialog',
+  const createNote = h('p', { class: 'session-summary', id: 'spaces-create-status', role: 'status' });
+  const createLabel = ui('workspace_create');
+  const create = h('button', { class: 'iconbtn spaces-create', type: 'button', 'aria-haspopup': 'dialog',
     'aria-label': createLabel, title: createLabel, 'aria-describedby': 'spaces-create-status', onclick: () => {
       if (!workspaceCreationHost || workspaceCreation || creation?.body.isConnected) return;
       const from = location.hash;
@@ -1295,34 +1280,25 @@ export function inbox(spaces = false) {
     if (createNote.textContent !== text) createNote.textContent = text;
     creation?.refresh();
   }
-  const searchLabel = ui(spaces ? 'search_spaces' : 'search_inbox');
+  const searchLabel = ui('search_spaces');
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
   const list = h('div', {});
-  const heading = h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox'));
+  const heading = h('h1', { tabindex: '-1' }, ui('nav_spaces'));
   screen.replaceChildren(h('main', { class: 'session-page' },
     h('header', { class: 'topbar' },
       h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
       h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
     h('div', { class: 'scroll session-scroll' },
       h('div', { class: 'session-hero' },
-        h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
-        spaces ? h('div', { class: 'spaces-heading' }, heading, create) : heading,
+        h('p', { class: 'eyebrow' }, ui('spaces_kicker')),
+        h('div', { class: 'spaces-heading' }, heading, create),
         sub, catalogNote, createNote),
       h('label', { class: 'session-search' }, magnifier(), search), filters, list),
     sections.nav));
 
-  const noMachines = () => h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
-    h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint')));
-
   function draw() {
     sections.updateBadge();
-    if (!state.machines && !spaces) {
-      filters.hidden = true;
-      sub.textContent = '';
-      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
-      return;
-    }
     const listed = state.machines || [];
     const selected = listed.find((m) => m.id === state.filter);
     if (!selected) state.filter = null;
@@ -1331,86 +1307,46 @@ export function inbox(spaces = false) {
     const all = selected ? everything.filter((x) => x.machine === selected) : everything;
 
     filters.hidden = listed.length < 2;
-    refill(filters, [
-      filterButton(null, ui('filter_all'), null, draw),
-      ...listed.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
-    ]);
+    refill(filters, filterRow(listed, draw));
     const stale = isStale();
     all.sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
-    if (spaces) {
-      syncCreation();
-      const query = search.value?.trim().toLowerCase() || '';
-      const showCatalog = !selected || selected.host === true;
-      const saved = showCatalog ? catalog?.workspaces || [] : [];
-      const catalogStatus = showCatalog && (catalog ? catalog.notice : 'loading_spaces');
-      const projects = spaceGroups(machines, all, saved, query);
-      const n = projects.reduce((total, { folders }) => total + folders.length, 0);
-      // Saved labels can share a root. Count each session once per machine, including filtered results.
-      const sessions = projects.reduce((total, { folders }) =>
-        total + new Set(folders.flatMap((folder) => folder.items.map(({ session }) => session.id))).size, 0);
-      const unknown = !state.machines || machines.some((machine) => !sessionsKnown(machine, stale)) || (saved.length && !machines.some((machine) => machine.host === true));
-      const text = [n || !catalogStatus ? ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }) : null,
-        sessions || !unknown ? sessionCount(sessions) : null].filter(Boolean).join(' · ');
-      if (sub.textContent !== text) sub.textContent = text;
-      const note = catalogStatus ? ui(catalogStatus) : '';
-      catalogNote.hidden = !note;
-      if (catalogNote.textContent !== note) catalogNote.textContent = note;
-
-      refill(list, projects.length ? projects.map(({ machine, folders }) => {
-        const labels = new Map();
-        for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
-        return h('section', { class: 'space-machine' },
-          h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
-          folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1)));
-      }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
-        : catalogStatus ? null : !listed.length ? noMachines()
-        : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
-      return;
-    }
-
-    const query = search.value?.trim().toLocaleLowerCase() || '';
-    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
-      .some((text) => text?.toLocaleLowerCase().includes(query)));
-    const text = [sessionCount(matches.length), machines.length === 1 ? machines[0].name : machines.length ? ui('all_machines') : null]
-      .filter(Boolean).join(' · ');
+    syncCreation();
+    const query = search.value?.trim().toLowerCase() || '';
+    const showCatalog = !selected || selected.host === true;
+    const saved = showCatalog ? catalog?.workspaces || [] : [];
+    const catalogStatus = showCatalog && (catalog ? catalog.notice : 'loading_spaces');
+    const projects = spaceGroups(machines, all, saved, query);
+    const n = projects.reduce((total, { folders }) => total + folders.length, 0);
+    // Saved labels can share a root. Count each session once per machine, including filtered results.
+    const sessions = projects.reduce((total, { folders }) =>
+      total + new Set(folders.flatMap((folder) => folder.items.map(({ session }) => session.id))).size, 0);
+    const unknown = !state.machines || machines.some((machine) => !sessionsKnown(machine, stale)) || (saved.length && !machines.some((machine) => machine.host === true));
+    const text = [n || !catalogStatus ? ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }) : null,
+      sessions || !unknown ? sessionCount(sessions) : null].filter(Boolean).join(' · ');
     if (sub.textContent !== text) sub.textContent = text;
-    if (!listed.length) {
-      refill(list, noMachines());
-    } else if (query && !matches.length) {
-      refill(list, h('p', { class: 'session-empty' }, ui('no_matching_sessions')));
-    } else {
-      const sections = [];
-      if (!query && !all.some((x) => ['need', 'error', 'working'].includes(sessionGroup(x)))) {
-        sections.push(h('p', { class: 'session-empty' }, ui('nothing_needs_you')));
-      }
-      for (const { id } of GROUPS) {
-        const items = matches.filter((x) => sessionGroup(x) === id);
-        if (!items.length) continue;
-        const label = h('span', { class: `eyebrow ${id}` }, ui(`group_${id}`));
-        const title = [h('i', { class: 'session-dot', 'aria-hidden': 'true' }), label, h('span', { class: 'count' }, String(items.length))];
-        const cards = h('ul', { class: 'cards session-rows', id: `group-${id}` }, items.map((x) => h('li', {}, sessionRow(x, stale))));
-        if (id === 'open' && !query) {
-          cards.hidden = !state.openShown;
-          sections.push(h('h2', {}, h('button', {
-            class: 'shead open', type: 'button', 'aria-expanded': String(state.openShown), 'aria-controls': 'group-open', 'data-key': 'group-open',
-            onclick: () => { state.openShown = !state.openShown; draw(); },
-          }, title, icon('chev', 'tw'))), cards);
-        } else {
-          sections.push(h('h2', { class: `shead ${id}` }, title), cards);
-        }
-      }
-      refill(list, sections);
-    }
+    const note = catalogStatus ? ui(catalogStatus) : '';
+    catalogNote.hidden = !note;
+    if (catalogNote.textContent !== note) catalogNote.textContent = note;
+
+    refill(list, projects.length ? projects.map(({ machine, folders }) => {
+      const labels = new Map();
+      for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
+      return h('section', { class: 'space-machine' },
+        h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
+        folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1)));
+    }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
+      : catalogStatus ? null : !listed.length ? noMachines()
+      : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
   }
   search.addEventListener('input', draw);
   draw();
-  if (spaces) readWorkspaces().then((result) => {
+  readWorkspaces().then((result) => {
     if (left) return;
     catalog = result;
     draw();
   });
   const stopTick = every(30000, draw);
-  return { machines: draw, workspaceCreationChanged: spaces ? syncCreation : undefined,
+  return { machines: draw, workspaceCreationChanged: syncCreation,
     leave() { left = true; creation?.close(); stopTick(); } };
 }
 
@@ -2155,6 +2091,15 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   };
 }
 
+const noMachines = () => h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
+  h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint')));
+
+// The machine filter of the session views: all, and each machine.
+const filterRow = (listed, draw) => [
+  filterButton(null, ui('filter_all'), null, draw),
+  ...listed.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
+];
+
 // One machine of the filter, or all (`id` null).
 function filterButton(id, label, link, draw) {
   return h('button', {
@@ -2171,26 +2116,19 @@ function sectionLink(href, glyph, label, attrs, badge) {
     h('span', { class: 'tab-label' }, label));
 }
 
-// The sections, the one at `current` marked; the Command center and the Inbox
-// count who needs you.
+// The sections, the one at `current` marked; the Command center counts who
+// needs you.
 function sessionMenu(current) {
-  const counted = (href, glyph, name, label) => {
-    const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
-    const link = sectionLink(href, glyph, name, { 'aria-label': label, 'aria-current': current === href ? 'page' : null }, badge);
-    return { link, show(need) {
-      badge.hidden = need === 0;
-      badge.textContent = String(need);
-      link.setAttribute('aria-label', need ? `${label}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : label);
-    } };
-  };
-  const command = counted('#/center', 'grid', ui('nav_center'), ui('center_title'));
-  const inboxTab = counted('#/', 'inbox', ui('nav_inbox'), ui('nav_inbox'));
-  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, command.link, inboxTab.link,
+  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
+  const label = ui('center_title');
+  const command = sectionLink('#/', 'grid', ui('nav_center'), { 'aria-label': label, 'aria-current': current === '#/' ? 'page' : null }, badge);
+  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, command,
     sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': current === '#/spaces' ? 'page' : null }), sectionLinks(botTexts));
   return { nav, updateBadge() {
-    const count = (needs) => (state.machines || []).reduce((n, machine) => n + (machine.sessions || []).filter(needs).length, 0);
-    command.show(count((session) => session.center?.state === 'needs_you'));
-    inboxTab.show(count((session) => session.state === 'waiting'));
+    const need = (state.machines || []).reduce((n, machine) => n + (machine.sessions || []).filter((session) => session.center?.state === 'needs_you').length, 0);
+    badge.hidden = need === 0;
+    badge.textContent = String(need);
+    command.setAttribute('aria-label', need ? `${label}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : label);
   } };
 }
 
@@ -2204,35 +2142,7 @@ export function sectionLinks(texts) {
   ].filter(Boolean);
 }
 
-const INBOX_MARKS = { need: 'bell', error: 'error', working: 'spin', offline: 'off', open: 'check' };
-
-function sessionRow({ machine, session }, stale) {
-  const off = machine.status === 'unreachable';
-  const group = sessionGroup({ machine, session });
-  const asleep = session.hibernated === true;
-  // Keep the group, but neither working nor asleep is current when the host goes quiet.
-  const shown = stale && (group === 'working' || asleep) ? 'offline' : group;
-  const showAsleep = asleep && shown !== 'offline';
-  const last = shown === 'offline' ? lastSeen(machine) : '';
-  const line = actionLine(machine, session);
-  const age = validTime(session.since) ? ago(session.since) : null;
-  const href = sessionHref(machine.id, session.id);
-  return h('a', { class: `card session-row ${shown}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id) },
-    h('span', { class: `inbox-state ${shown}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[shown], shown === 'working' ? 'spin' : '')),
-    h('span', { class: 'session-copy' },
-      h('strong', { class: 'ct' }, sessionTitle(session)),
-      shown === group && h('span', { class: showAsleep ? 'st' : 'sr' }, ui(showAsleep ? 'tag_asleep' : TAGS[shown])),
-      session.cwd && h('small', { class: 'session-context', title: session.cwd }, icon('folder', 'm'), basename(session.cwd) || session.cwd),
-      h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machine.name),
-      (line || last || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
-        shown !== group && h('small', {}, ui(TAGS[shown])),
-        last && h('small', {}, last),
-        line && h('span', { class: 'ca' }, line),
-        session.since && !off && (age
-          ? h('time', { class: 'time', datetime: new Date(session.since).toISOString() }, age === 'now' ? ui('time_now') : age)
-          : h('span', { class: 'time' }, ui('time_unknown'))))),
-    icon('chev', 'm'));
-}
+const STATE_MARKS = { need: 'bell', error: 'error', working: 'spin', offline: 'off', open: 'check' };
 
 function stateMark(group, off) {
   if (off || group === 'offline') return icon('off', 'off', 'Not reachable');
@@ -2257,7 +2167,7 @@ function actionLine(machine, session) {
 // names, and each machine's cards and folds (`center` in the machines' list);
 // this only draws them.
 
-// The inbox group whose colour and mark a state wears, and its word.
+// The group whose colour and mark a state wears, and its word.
 const CENTER_STATES = {
   needs_you: ['need', 'tag_need'],
   failed: ['error', 'center_failed'],
@@ -2286,11 +2196,10 @@ export function center() {
   let before = 0; // where the page was when a session was chosen
   let picker = null;
   const questions = new Map(); // each question's sending and answered state
-  const unfolded = new Set();
-  let details = null; // {wanted, k, data}: what was read of the chosen session beyond the list
+let details = null; // {wanted, k, todo, says, failed, data}: what was read of the chosen session beyond the list
   let wholeTodo = false; // a long to-do shows every task
 
-  const sections = sessionMenu('#/center');
+  const sections = sessionMenu('#/');
   const to = h('div', { class: 'center-to' });
   const input = h('textarea', { rows: '2', 'aria-describedby': 'center-note', oninput: () => {
     centerDrafts.set(draftKey(), input.value);
@@ -2302,10 +2211,15 @@ export function center() {
   const panel = h('section', { class: 'center-panel', hidden: true });
   const forYou = h('section', { class: 'center-you' });
   const failed = h('section', { class: 'center-you' });
+  const searchLabel = ui('search_sessions');
+  const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off', oninput: () => drawBoxes() });
+  const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label') });
+  const count = h('p', { class: 'session-summary', role: 'status' });
+  const finding = h('section', { class: 'center-find', hidden: true }, h('label', { class: 'session-search' }, magnifier(), search), filters, count);
   const boxes = h('div', {});
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
-    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, failed, boxes);
+    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, failed, finding, boxes);
   const main = h('main', { class: 'session-page' },
     h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, sections.nav);
   screen.replaceChildren(main);
@@ -2314,7 +2228,8 @@ export function center() {
   const draftKey = () => keyOf(chosen);
   const stateOf = (session) => {
     const said = session?.center?.state || 'unknown';
-    return isStale() && said === 'working' ? 'unknown' : said; // nothing works on a list that stopped
+    // Neither working nor asleep is current on a list that stopped.
+    return isStale() && ['working', 'asleep'].includes(said) ? 'unknown' : said;
   };
   const project = (session) => session?.center?.project || basename(session?.cwd);
   const machineName = (machine) => machine?.center?.name || machine?.name || '';
@@ -2338,27 +2253,35 @@ export function center() {
   const todoOf = (session) => (['needs_you', 'working'].includes(stateOf(session)) && session.todo) || null;
   const known = (q) => (q && details?.data?.question?.id === q.req.id ? details.data.question : null);
 
-  function readDetails() {
+  // `news`: the list came again. A read that failed is tried again once it
+  // says something new of the session, never on a timer.
+  function readDetails(news) {
     const { machine, session } = findSession(chosen?.machine, chosen?.session);
     const q = questionOf(chosen);
-    const todo = session && todoOf(session);
-    if (!online(machine) || !(todo || q)) {
+    const todo = JSON.stringify(session && todoOf(session));
+    if (!online(machine) || !(todo !== 'null' || q)) {
       details = null;
       return;
     }
     const k = draftKey();
     const wanted = JSON.stringify([k, todo, q?.req.id]);
-    if (details?.wanted === wanted) return;
-    const reading = { wanted, k, data: details?.k === k ? details.data : null };
+    const says = JSON.stringify(session);
+    const last = details;
+    if (last?.wanted === wanted && !(news && last.failed && last.says !== says)) return;
+    const reading = { wanted, k, todo, says, failed: false, data: last?.k === k ? last.data : null };
     details = reading;
     const got = (data) => {
       if (left || details !== reading) return;
       reading.data = data;
       draw();
     };
-    // An older server doesn't say: then neither does this.
+    // An older server doesn't say: then neither does this. What was read
+    // before stays while it is of the same to-do; a question's names it.
     request(`api/session-details?machine=${encodeURIComponent(chosen.machine)}&session=${encodeURIComponent(chosen.session)}`)
-      .then(got, () => got(null));
+      .then(got, () => {
+        reading.failed = true;
+        got(last?.k === k && last.data ? { question: last.data.question, todo: last.todo === todo ? last.data.todo : null } : null);
+      });
   }
 
   // -- a press does only what was on screen when it began: it answers that
@@ -2592,7 +2515,8 @@ export function center() {
   const todoCount = ({ done, total }) => ui('center_todo_count', { done, total });
 
   function todoList(tasks) {
-    const now = Math.max(0, tasks.findIndex(({ status }) => status !== 'done'));
+    const doing = tasks.findIndex(({ status }) => status === 'in_progress');
+    const now = doing < 0 ? Math.max(0, tasks.findIndex(({ status }) => status !== 'done')) : doing;
     const from = wholeTodo || tasks.length <= TODO_PARTS ? 0 : Math.min(Math.max(0, now - 3), tasks.length - TODO_PARTS);
     const lines = wholeTodo ? tasks : tasks.slice(from, from + TODO_PARTS);
     return [planList(lines), lines.length < tasks.length && h('button', { class: 'ghost', type: 'button', 'data-key': 'todo-more', onclick: () => {
@@ -2628,12 +2552,7 @@ export function center() {
         : h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), ` ${text}`))),
           q && h('p', { class: 'msg' }, ui('center_in_session')))),
       todo && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks)),
-      h('a', { class: 'btn sec', href, 'data-key': 'open', onclick: (event) => {
-        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-        history.pushState({ fromCenter: true }, '', href);
-        route();
-      } }, ui('center_open')),
+      h('a', { class: 'btn sec', href, 'data-key': 'open' }, ui('center_open')),
     ]));
     if (held && !panel.contains(document.activeElement)) panel.querySelector('h2')?.focus();
   }
@@ -2645,25 +2564,36 @@ export function center() {
     const k = key(machine.id, session.id);
     const kind = question ? 'ask' : why ? 'failed' : 'row';
     const todo = kind === 'row' && todoOf(session);
+    // What it did last, or how it stopped, unless its reason is said above.
+    const line = kind === 'row' && !todo && stateOf(session) !== 'failed' && actionLine(machine, session);
+    const facts = [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ');
     return h('button', { class: `card session-row center-${kind}`, type: 'button', 'aria-pressed': String(k === draftKey()),
       'data-key': `${kind}-${k}`, onclick: () => toggle(x) },
-    h('span', { class: `inbox-state ${group}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[group] || 'clock', group === 'working' ? 'spin' : '')),
+    h('span', { class: `state-tile ${group}`, 'aria-hidden': 'true' }, icon(STATE_MARKS[group] || 'clock', group === 'working' ? 'spin' : '')),
     h('span', { class: 'session-copy' },
       question ? [h('strong', { class: 'ct' }, title || ui(session.question ? 'ask_allow' : 'center_unsaid')), h('span', {}, sessionTitle(session))]
         : h('strong', { class: 'ct' }, sessionTitle(session)),
       why && h('span', { class: 'center-why' }, reason(session)),
-      h('small', {}, [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ')),
+      h('small', { title: session.cwd }, facts, kind !== 'ask' && sinceText(x) && [facts && ' · ', h('time', { datetime: new Date(session.since).toISOString() }, sinceText(x))]),
+      line && h('span', { class: 'ca' }, line),
       todo && h('span', { class: 'center-todo' }, todoBar(todo), h('span', {}, todo.now), h('span', {}, todoCount(todo)))),
     question ? asked && h('span', { class: 'time' }, ago(asked)) : h('span', { class: `center-state ${group}` }, ui(word)));
   }
+  // How long it has been as it is; an unreachable machine's can't be known.
+  const sinceText = ({ machine, session }) => {
+    if (!validTime(session.since) || !session.since || machine.status === 'unreachable') return '';
+    const age = ago(session.since);
+    return age === 'now' ? ui('time_now') : age;
+  };
   const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionButton(x, options))));
-  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), todoOf(session)];
+  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
+    todoOf(session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
     const need = needing();
     const known = !isStale() && (state.machines || []).every((m) => m.sessionsKnown !== false);
     show(forYou, [need.map((x) => [rowSays(x), machineName(x.machine), x.session.question?.title, x.session.question?.asked && ago(x.session.question.asked)]),
-      draftKey(), known, !state.machines], () => (!state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
+      draftKey(), known, state.machines?.length], () => (!state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')) : !state.machines.length ? noMachines()
       : need.length ? [h('h2', { class: 'shead need' }, h('i', { class: 'session-dot', 'aria-hidden': 'true' }), ui('center_for_you', { n: need.length })), rows(need, { question: true })]
         : h('p', { class: 'session-empty' }, ui(known ? 'center_nobody' : 'center_nobody_known'))));
   }
@@ -2674,31 +2604,54 @@ export function center() {
       ? [h('h2', { class: 'shead error' }, h('i', { class: 'session-dot', 'aria-hidden': 'true' }), ui('center_failed_n', { n: items.length })), rows(items, { why: true })] : []));
   }
 
+  function foldSays(quiet) {
+    const counts = new Map();
+    for (const { session } of quiet) counts.set(stateOf(session), (counts.get(stateOf(session)) || 0) + 1);
+    return [...counts].map(([said, n]) => ui(`center_fold_${said}`, { n })).join(' · ');
+  }
+
+  // Every session, by machine: all of them, or the ones the search and the
+  // filter ask for.
   function drawBoxes() {
-    const machines = [...(state.machines || [])].sort((a, b) => (a.center?.place ?? 0) - (b.center?.place ?? 0));
-    show(boxes, [draftKey(), isStale(), [...unfolded], machines.map((m) => [m.id, m.status, m.os, m.lastSeen && lastSeen(m), m.center, (m.sessions || []).map((session) => rowSays({ machine: m, session }))])],
-      () => machines.map((machine) => {
+    const listed = [...(state.machines || [])].sort((a, b) => (a.center?.place ?? 0) - (b.center?.place ?? 0));
+    const selected = listed.find((machine) => machine.id === state.filter);
+    if (!selected) state.filter = null;
+    const query = search.value?.trim().toLocaleLowerCase() || '';
+    const wanted = (session) => !query || [sessionTitle(session), session.cwd].some((text) => text?.toLocaleLowerCase().includes(query));
+    const machines = (selected ? [selected] : listed).map((machine) => ({ machine, sessions: (machine.sessions || []).filter(wanted) }))
+      .filter(({ sessions }) => !query || sessions.length);
+    const n = machines.reduce((sum, { sessions }) => sum + sessions.length, 0);
+    finding.hidden = !listed.length;
+    filters.hidden = listed.length < 2;
+    show(filters, [state.filter, listed.map((m) => [m.id, m.name, m.status])], () => filterRow(listed, drawBoxes));
+    const text = [sessionCount(n), selected ? selected.name : listed.length === 1 ? listed[0].name : ui('all_machines')].join(' · ');
+    if (count.textContent !== text) count.textContent = text;
+    show(boxes, [draftKey(), isStale(), query, [...state.unfolded], listed.length, machines.map(({ machine: m, sessions }) => [m.id, m.status, m.os, m.lastSeen && lastSeen(m), m.center, sessions.map((session) => rowSays({ machine: m, session }))])],
+      () => (query && !n ? h('p', { class: 'session-empty' }, ui('no_matching_sessions')) : machines.map(({ machine, sessions }) => {
         const status = machine.status === 'connected' ? null : machine.status === 'connecting' ? ui('center_connecting') : unreachableText(machine);
-        const pick = (ids) => ids.map((id) => ({ machine, session: machine.sessions.find((x) => x.id === id) })).filter((x) => x.session);
-        const cards = pick(machine.center?.cards || []);
+        const pick = (ids) => ids.map((id) => ({ machine, session: sessions.find((x) => x.id === id) })).filter((x) => x.session);
         const folded = machine.center?.folded || [];
-        const open = unfolded.has(machine.id);
+        const rest = folded.flatMap(({ sessions: ids }) => pick(ids));
+        // A search shows what it finds, folded or not, in one list.
+        const cards = [...pick(machine.center?.cards || []), ...(query ? rest : [])];
+        const quiet = query ? [] : rest;
+        const open = state.unfolded.has(machine.id);
         return h('section', { class: 'center-box' },
           h('h2', {}, icon(osIcon(machine.os)), machineName(machine), status && h('small', {}, ` ${status}`)),
           cards.length > 0 && rows(cards),
-          folded.length > 0 && h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(open), 'data-key': `fold-${machine.id}`, onclick: () => {
-            if (!unfolded.delete(machine.id)) unfolded.add(machine.id);
+          quiet.length > 0 && h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(open), 'data-key': `fold-${machine.id}`, onclick: () => {
+            if (!state.unfolded.delete(machine.id)) state.unfolded.add(machine.id);
             draw();
-          } }, folded.map(({ state: said, sessions }) => ui(`center_fold_${said}`, { n: sessions.length })).join(' · '), icon('chev', 'tw')),
-          open && folded.length > 0 && rows(folded.flatMap(({ sessions }) => pick(sessions))),
+          } }, foldSays(quiet), icon('chev', 'tw')),
+          open && quiet.length > 0 && rows(quiet),
           !cards.length && !folded.length && !status && h('p', { class: 'session-summary' }, ui('center_no_sessions')));
-      }));
+      })));
   }
 
-  function draw() {
+  function draw(news = false) {
     passWords();
     moveOn();
-    readDetails();
+    readDetails(news === true);
     sections.updateBadge();
     drawInput();
     drawPanel();
@@ -2709,7 +2662,7 @@ export function center() {
   input.value = centerDrafts.get('') || '';
   draw();
   const stopTick = every(30000, draw);
-  return { machines: draw, leave() { left = true; picker?.close(); stopTick(); } };
+  return { machines: () => draw(true), leave() { left = true; picker?.close(); stopTick(); } };
 }
 
 // What the agent said so that a question can be answered away from its
@@ -3272,8 +3225,8 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
 
 // A session transcript, built from its snapshot and live records. The
 // conversation screen renders `items` (re-rendering those in `dirty`, or all
-// of them after `reset`); `session()` is its inbox entry and `onLatest(latest)`
-// gets the latest action for the inbox card.
+// of them after `reset`); `session()` is its entry in the list and `onLatest(latest)`
+// gets the latest action for its row in the Command center.
 export function transcriptModel({ session = () => null, onLatest = () => {} } = {}) {
   const c = {
     items: [],
@@ -3506,7 +3459,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     for (const q of Array.isArray(snap?.questions) ? snap.questions : []) addQuestion(q, kept);
     c.loaded = true;
     c.ended = null;
-    // The latest action, for the inbox card.
+    // The latest action, for its row in the Command center.
     for (let i = c.items.length - 1; i >= 0; i--) {
       const item = c.items[i];
       if (item.kind === 'tool') {
@@ -3694,7 +3647,7 @@ function findQueued(returned, shown, at) {
   return now[was.indexOf(at) - gone] ?? -1;
 }
 
-export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
+export function conversation(machineId, sessionId, { backHref = '#/', backLabel = ui('back_to_center'), closeHref = backHref } = {}) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
@@ -4214,11 +4167,11 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     const over = Boolean(c.ended) || c.gone;
     const working = isWorking() && !over;
     const waits = [...c.questions.values()].some((q) => !q.done);
-    // Working, as the Inbox says it too (a subagent or a background process
+    // Working, as the Command center says it too (a subagent or a background process
     // the agent waits on, with no turn running), or a question waiting: the
     // screen says what it is about to do. Not once the session is over: the
     // card above the composer says why. Nor once the host goes quiet or the
-    // machine is out of reach: the Inbox no longer says Working then.
+    // machine is out of reach: the Command center no longer says Working then.
     const busy = working || (meta().session?.state === 'working' && !over && !off && !isStale());
     strip.hidden = !busy && !(waits && !over);
     strip.classList.toggle('waits', waits);
@@ -5355,7 +5308,7 @@ function machinesScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Private bots: one bot's assignments on its owning machine, as Inbox cards.
+// Private bots: one bot's assignments on its owning machine, as session cards.
 
 // The language the catalog answers in; screens in it say so (`lang`), so a
 // screen reader pronounces them right.
@@ -5393,7 +5346,7 @@ const runLabel = (run) => run.state !== 'delivered'
 const assignmentLabel = (texts, run) => (validRun(run) && texts[`bots.status.${runLabel(run)}`]) ||
   texts['phone.bots.assignment_recorded'] || texts['phone.bots.queued'];
 
-// An assignment as a card shows it: its group on the bot screen, the Inbox
+// An assignment as a card shows it: its group on the bot screen, the session
 // mark (`need`, `working`, `error`, `open`, or `off`) and one status line.
 // Its session in the machines stream wins over the list's activity, so the
 // card follows the session without reading the list again.
@@ -5843,7 +5796,7 @@ function newBotSheet(texts, machines) {
 }
 
 // The Bots tab: each connected machine's bots and what their latest
-// assignment is doing, as Inbox cards. It only reads; a card opens that
+// assignment is doing, as session cards. It only reads; a card opens that
 // bot's screen, and its one action makes a new one.
 export function botsOverview(root, texts) {
   const t = (name) => texts[`phone.bots.${name}`];
@@ -5930,12 +5883,12 @@ export function botsOverview(root, texts) {
   };
 }
 
-// The bot screen's groups, in the Inbox's order: what needs the owner first.
+// The bot screen's groups, in the order of what needs you: what needs the owner first.
 const BOT_GROUPS = ['need', 'working', 'waiting', 'rest'];
 const BOT_MARKS = { need: 'error', working: 'mark', waiting: 'clock', rest: 'check' };
 
 // One bot of one machine (`target` {machine, bot}, from `#/bots/<machine>/<bot>`):
-// its assignments as Inbox cards grouped by state, newest first, and a
+// its assignments as session cards grouped by state, newest first, and a
 // composer that queues new work and starts it. The list reads itself again
 // when that machine's sessions change, when the app comes back, and after
 // every action; never twice at once. The gear opens what is not daily use.
@@ -6178,7 +6131,7 @@ export function botsScreen(root, texts, target) {
         const label = h('span', { class: `eyebrow ${group}` }, t(`group_${group}`));
         const count = h('span', { class: 'count' }, String(rows.length));
         if (group !== 'rest') return [h('h2', { class: `shead ${group}` }, icon(BOT_MARKS[group], 'm'), label, count), cards];
-        // Done work is folded into a row of its own, as the Inbox folds Open.
+        // Done work is folded into a row of its own, as the Command center folds the quiet ones.
         cards.hidden = !doneShown;
         return [h('h2', {}, h('button', {
           class: 'shead rest', type: 'button', 'aria-expanded': String(doneShown), 'aria-controls': id, 'data-key': id,

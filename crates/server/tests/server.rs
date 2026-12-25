@@ -127,6 +127,17 @@ while IFS= read -r line; do
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     # The records in the file `emit` of its folder.
     *'"type":"emit"'*) cat emit ;;
+    # Another conversation: what the one it leaves still said (`tail`), then
+    # the outcome in `moved`, or that it changed.
+    *'"type":"new_session"'*|*'"type":"switch_session"'*|*'"type":"fork"'*|*'"type":"clone"'*)
+      command=$(printf '%s' "$line" | sed -n 's/.*"type":"\([a-z_]*\)".*/\1/p')
+      if [ -f tail ]; then cat tail; fi
+      if [ "$tag" = refuse ]; then
+        printf '{"type":"response","id":"%s","command":"%s","success":false,"error":"no"}\n' "$id" "$command"
+        continue
+      fi
+      data='{"cancelled":false}'
+      if [ -f moved ]; then data=$(cat moved); fi ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"latestart"'*) sleep 1; printf '{"type":"agent_start"}\n' ;;
@@ -173,6 +184,11 @@ while IFS= read -r line; do
     *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"agentstray"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
+    *gentle:desktop*switch_session*)
+      request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
+      answer='\"ok\":true,\"data\":{\"id\":\"5e21\",\"changed\":true}'
+      if [ -f switched ]; then answer=$(cat switched); fi
+      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",%s}"]}\n' "$request" "$answer" ;;
     *gentle:desktop*)
       case "$line" in *save_profile*) printf '%s\n' "$line" >> desktop-saves ;; esac
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
@@ -5714,6 +5730,86 @@ fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_ask
     assert_eq!(new.get("todo"), None);
 }
 
+/// What was said in a conversation is kept until its agent confirms that it
+/// went to another: asked and refused, or cancelled, it is still there. Once
+/// it did, nothing said before that shows under the new one.
+#[test]
+fn phone_access_forgets_what_a_session_said_only_once_it_changed_conversation() {
+    let mut told = Told::new("webmoved");
+    let project = told.scratch.project().join("project");
+    let ask = json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "ask_user_choice",
+        "args": {"question": "Go?", "options": [], "context": {"risk": "Old links"}}});
+    let plan = |title: &str| todo_result(json!([{"title": title, "status": "in_progress"}]));
+    let all = [json!({"type": "agent_start"}), plan("Find it"), ask];
+    let switch = |told: &Told| {
+        let body = json!({"machine": "this", "session": told.session, "method": "switch_session",
+            "params": {"scope": "project", "id": "5e21"}});
+        let port = (told.port, told.prefix.as_str());
+        http(port, "POST", "/api/desktop", None, Some(&body)).1
+    };
+    told.emit(&all);
+    told.does(json!({"type": "ask", "tag": "q1"}));
+    told.listed(|session| session["state"] == "waiting");
+    let before = told.details();
+    assert_eq!(before["question"]["context"], json!({"risk": "Old links"}));
+    for kind in ["new_session", "switch_session", "fork", "clone"] {
+        told.does(json!({"type": kind, "tag": "refuse"}));
+        assert_eq!(told.details(), before, "{kind} was refused");
+        std::fs::write(project.join("moved"), r#"{"cancelled":true}"#).unwrap();
+        told.does(json!({"type": kind}));
+        assert_eq!(told.details(), before, "{kind} was cancelled");
+        std::fs::remove_file(project.join("moved")).unwrap();
+    }
+    // Words that only look like a command are a message.
+    told.does(json!({"type": "prompt", "message": "/new is not a command here"}));
+    assert_eq!(told.details(), before);
+
+    // It changes, and what the old one says up to then goes with it.
+    let tail = format!(
+        "{}\n{}\n",
+        plan("Late"),
+        json!({"type": "agent_settled", "aborted": true})
+    );
+    for kind in ["new_session", "switch_session", "fork", "clone"] {
+        told.emit(&all);
+        told.listed(|session| session["todo"]["now"] == "Find it");
+        std::fs::write(project.join("tail"), &tail).unwrap();
+        told.does(json!({"type": kind}));
+        std::fs::remove_file(project.join("tail")).unwrap();
+        told.emit(&[json!({"type": "agent_start"})]);
+        assert_eq!(told.details(), json!({}), "{kind} changed it");
+        told.emit(&[plan("New")]);
+        told.listed(|session| session["todo"]["now"] == "New");
+        told.does(json!({"type": "settle"}));
+        told.listed(|session| session["state"] == "idle");
+        assert_eq!(told.details(), json!({}));
+    }
+
+    // The same through `/resume`, which waits for an idle session.
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+            "stopReason": "error", "errorMessage": "529"}}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["failed"] == "529");
+    for answer in [
+        r#"\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no\"}"#,
+        r#"\"ok\":true,\"data\":{\"id\":\"5e21\",\"changed\":false,\"cancelled\":true}"#,
+    ] {
+        std::fs::write(project.join("switched"), answer).unwrap();
+        switch(&told);
+        told.does(json!({"type": "name"}));
+        told.does(json!({"type": "warn"}));
+        let mut events = Events::open((told.port, told.prefix.as_str()), "/api/events");
+        let listed = events.next_of("machines")[0]["sessions"][0].clone();
+        assert_eq!(listed["failed"], "529", "{answer}");
+    }
+    std::fs::remove_file(project.join("switched")).unwrap();
+    assert_eq!(switch(&told)["ok"], true);
+    told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+}
+
 /// What a sleeping session last planned is nobody's work now, and asking for
 /// it starts no agent.
 #[test]
@@ -5757,10 +5853,7 @@ fn phone_access_says_a_turn_failed_until_one_ends_well() {
     let failed = told.listed(|session| session["failed"].is_string());
     assert_eq!(failed["failed"], format!("{}…", "9".repeat(200)));
     assert_eq!(failed["center"]["state"], "failed");
-    assert_eq!(
-        failed["state"], "idle",
-        "the Inbox and notifications as ever"
-    );
+    assert_eq!(failed["state"], "idle", "the notifications as ever");
     told.emit(&turn("stop", "", false));
     let good = told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
     assert_eq!(good["center"]["state"], "idle");

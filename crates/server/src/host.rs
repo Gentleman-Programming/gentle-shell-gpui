@@ -55,7 +55,7 @@ use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
 use crate::hub::center::Question;
-use crate::hub::details::{self, Told};
+use crate::hub::details::Told;
 use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
@@ -803,7 +803,7 @@ impl Session {
     }
 
     fn sync_work(&mut self) {
-        if self.work.sync() {
+        if self.work.sync(&mut self.told) {
             self.note_activity();
         }
     }
@@ -869,7 +869,8 @@ impl Work {
 
     /// Whether the agent emitted an event or answered a non-read request.
     /// All other Desktop widget records are replies or widget clears.
-    fn sync(&mut self) -> bool {
+    /// `told` hears every record.
+    fn sync(&mut self, told: &mut Told) -> bool {
         let Some(records) = &self.records else {
             return false;
         };
@@ -878,6 +879,7 @@ impl Work {
             let Ok(record) = records.try_recv() else {
                 break;
             };
+            told.note(&record);
             active |= match record["type"].as_str() {
                 // The tap synthesizes these for answers and expiry. The
                 // server already records those at the source.
@@ -1605,7 +1607,7 @@ impl Server {
         let renamed = name.is_some_and(|name| session.rename(&name));
         if file.is_some() && session.session_file != file {
             if session.session_file.is_some() {
-                session.told.forget_todo();
+                session.told.other_file();
             }
             session.session_file = file;
             self.intercom.look_again(id);
@@ -1617,16 +1619,6 @@ impl Server {
             state.announce();
         }
         crate::intercom::settle(self);
-    }
-
-    /// Session `id` goes to another conversation: what its agent said of the
-    /// one it leaves no longer holds.
-    fn forget_told(&self, id: &str) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(session) = state.session(id) {
-            session.told = Told::default();
-            state.touched(id);
-        }
     }
 
     /// Whether `file` is the conversation file known of session `id`.
@@ -2750,6 +2742,7 @@ impl Server {
             } if command["type"] == "get_session_details" => {
                 let mut state = self.state.lock().unwrap();
                 let found = state.session(&session).ok_or(NO_SESSION)?;
+                found.sync_work();
                 let question = found.questions.first().and_then(|(request, _)| {
                     let title = match &request.method {
                         UiMethod::Select { title, .. }
@@ -2905,14 +2898,10 @@ impl Server {
                             | "get_fork_messages"
                     )
                 );
-                let leaves = details::leaves_conversation(&command);
-                let sent = self.request(number, &session, id, pure_read, |tag| {
+                self.request(number, &session, id, pure_read, |tag| {
                     wire::tagged_command(command, tag)
-                });
-                if leaves && sent.is_ok() {
-                    self.forget_told(&session);
-                }
-                sent.map_err(Refusal::from)
+                })
+                .map_err(Refusal::from)
             }
             // Tagged with the attachment, so its answer reaches only it.
             DeviceMessage::Desktop {
@@ -2920,17 +2909,11 @@ impl Server {
                 id,
                 payload,
                 pure_read,
-            } => {
-                let method = serde_json::from_str::<Value>(&payload);
-                let leaves = method.is_ok_and(|asked| asked["method"] == "switch_session");
-                let sent = self.request(number, &session, id, pure_read, |tag| {
+            } => self
+                .request(number, &session, id, pure_read, |tag| {
                     wire::desktop_command(&payload, tag)
-                });
-                if leaves && sent.is_ok() {
-                    self.forget_told(&session);
-                }
-                sent.map_err(Refusal::from)
-            }
+                })
+                .map_err(Refusal::from),
             DeviceMessage::Answer {
                 session,
                 id,
@@ -3383,6 +3366,7 @@ impl Server {
             .clone();
         let found = state.session(session).ok_or(NO_SESSION)?;
         found.sync_work();
+        found.told.asked(&command);
         let process = found.process.as_ref().ok_or("that session hibernated")?;
         // The state lock keeps the response from being handled before its
         // id is known.
@@ -4347,7 +4331,8 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if !request.method.is_dialog() {
-                            if note_agents_ended(&mut session.background, &request) {
+                            let told = session.told.changed();
+                            if note_agents_ended(&mut session.background, &request) || told {
                                 state.touched(id);
                             }
                             continue;
@@ -4364,7 +4349,7 @@ impl Server {
                     let mut retitled = false;
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
-                        let told = session.told.note(&event);
+                        let told = session.told.changed();
                         match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
@@ -4992,6 +4977,9 @@ impl Forwarder {
                     && Arc::ptr_eq(current, &ours)
                 {
                     session.sync_work();
+                    if session.told.changed() {
+                        state.touched(&self.session);
+                    }
                 }
                 drop(state);
                 if let Some(serial) = request.history
