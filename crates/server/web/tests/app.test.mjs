@@ -18,6 +18,10 @@ import {
   transcriptModel,
 } from '../app.js';
 
+// The phone's own words, as the page gives them: English, the catalogs' source.
+const english = JSON.parse(readFileSync(new URL('../../../core/locales/en.json', import.meta.url), 'utf8'));
+app.useTexts(english);
+
 test('testSummary sums cargo crates and reads node and plain summaries', () => {
   const cargo = 'test result: ok. 3 passed; 0 failed; 0 ignored\n…\ntest result: FAILED. 4 passed; 2 failed; 0 ignored';
   assert.deepEqual(testSummary(cargo), { passed: 7, failed: 2 });
@@ -2637,7 +2641,7 @@ function page(t, machines = [], route) {
   t.after(() => {
     for (const leave of leaves) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
-    app.useTexts(null);
+    app.useTexts(english);
     Object.assign(app.state, { machines: null, linked: false, tried: false });
   });
   return { root, appEl, bar, sources, leaves };
@@ -2819,6 +2823,7 @@ async function phoneViews(t, language, request = (path) => {
     replaceState(state, _unused, href) { this.state = state; location.hash = href; },
   };
   const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+  document.documentElement = {};
   document.getElementById = (id) => ({ screen: env.root, banner: env.bar,
     'bot-text': { textContent: JSON.stringify({ en: botCatalog, es: spanish }) } })[id];
   t.mock.method(globalThis, 'setInterval', () => 0);
@@ -2842,6 +2847,55 @@ async function phoneViews(t, language, request = (path) => {
     if (!prevented) go(link.getAttribute('href'));
   } };
 }
+
+const languages = (root) => byTag(root, 'BUTTON').filter((b) => String(b.getAttribute('data-key')).startsWith('lang-'));
+const languageButton = (root, code) => languages(root).find((b) => b.getAttribute('data-key') === `lang-${code}`);
+const languageMarked = (root) => languages(root).filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.getAttribute('data-key'));
+
+test('changing the language keeps no Inbox summary in the previous one', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-latest', () => answer({}));
+  const row = () => linkByHref(root, '#/s/m/busy');
+  sources[0].fire('machines', [studio([{ id: 'busy', state: 'working', title: 'Review' }])]);
+  await follow(row());
+  sources[1].fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  sources[1].fire('record', { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'cargo test' } });
+  await settle();
+  go('#/');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Running cargo test']);
+  go('#/settings');
+  await languageButton(root, 'es').click();
+  go('#/');
+  assert.equal(root.getAttribute('lang'), 'es');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), []);
+});
+
+test('dates follow the language chosen, not the phone’s', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-dates', () => answer({}));
+  sources[0].fire('machines', [{ ...studio([{ id: 'far', state: 'idle', title: 'Far' }]), status: 'unreachable', lastSeen: Date.UTC(2025, 0, 15, 12) }]);
+  const seen = () => byTag(ofClass(linkByHref(root, '#/s/m/far'), 'session-activity')[0], 'SMALL').map(textOf).join(' ');
+  assert.match(seen(), /Jan 15/);
+  go('#/settings');
+  await languageButton(root, 'es').click();
+  go('#/');
+  assert.match(seen(), /15 ene/);
+});
+
+test('a language the phone could not keep is still the one marked while it is in use', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-unsaved', () => answer({}));
+  const setItem = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('full'); };
+  sources[0].fire('machines', []);
+  go('#/settings');
+  assert.doesNotMatch(textOf(root), /couldn’t be saved/);
+  assert.deepEqual(languageMarked(root), ['lang-system']);
+  await languageButton(root, 'es').click();
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Ajustes');
+  assert.deepEqual(languageMarked(root), ['lang-es']);
+  assert.match(textOf(root), /No se pudo guardar el idioma/);
+  localStorage.setItem = setItem;
+  await languageButton(root, 'en').click();
+  assert.doesNotMatch(textOf(root), /couldn’t be saved/);
+});
 
 test('Inbox activity supersedes the restored hint and remains visible alongside last seen when offline', async (t) => {
   const { root, sources, follow } = await phoneViews(t, 'en-x-inbox-activity');
@@ -2936,7 +2990,7 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
   checkMenu('#/', 'Bandeja');
-  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
+  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
@@ -2970,7 +3024,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
     ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
-    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
+    ['#/machines', 'Máquinas', 'Máquinas'], ['#/stats', 'Uso', 'Uso'], ['#/settings', 'Ajustes', 'Ajustes'],
   ];
   const checkSections = () => {
     const navs = byTag(root, 'NAV').filter((nav) => !nav.hidden);
@@ -5944,7 +5998,7 @@ test('the approval trail renders for every way of answering', () => {
   assert.match(said(answered(q('confirm', 'npm publish'), { confirmed: false }, at)), /^Denied · /);
   assert.match(said(answered(q('select', 'pick'), { value: 'All projects' }, at)), /^Answered · .* All projects$/);
   assert.match(said(answered(q('select', 'pick'), { cancelled: true }, at)), /^Dismissed · /);
-  app.useTexts(null);
+  app.useTexts(english);
   delete globalThis.document; delete globalThis.Node;
 });
 
@@ -7873,7 +7927,7 @@ test('when the themes can’t be read, Settings still offers the host’s, the c
   const env = await openSettings(t, { custom: mine, choice: { kind: 'preset', ...PRESETS[3] } }, { themes: () => answer({ error: 'no such API' }, 404), machines: null });
   assert.deepEqual(env.names(), ['Follow the host', 'Nord', 'Mine'], 'even before the host lists its machines');
   assert.deepEqual(env.checked(), ['Nord']);
-  assert.match(textOf(env.root), /no such API/);
+  assert.match(textOf(env.root), /The host has nothing there/);
   await env.pick('Mine');
   assert.equal(env.look.bg(), '#123456');
 });
