@@ -49,6 +49,8 @@ The app does not reimplement Gentle Shell. Each tab starts `gentle-shell --mode 
 
 ## Your workspace
 
+<img width="100%" src="images/command-center.jpg" alt="The Command center: every session of this computer with its state, its to-do and its subagents, and at the side the question that waits for you with its context">
+
 ### Workspaces and tiling — Every project in its place
 
 Manage Desktop workspaces from your terminal with the installed `gsd` command:
