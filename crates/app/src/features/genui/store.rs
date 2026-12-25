@@ -114,11 +114,20 @@ fn edits_file(dir: &Path) -> PathBuf {
 
 /// What `file` keeps by session file; nothing when it can't be read.
 fn read_sessions(file: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v.get("sessions").and_then(Value::as_object).cloned())
-        .unwrap_or_default()
+    stored_sessions(file).unwrap_or_default()
+}
+
+/// The same for who writes it back: a file that isn't there or is damaged
+/// has nothing to keep, but one that can't be read now must not be replaced.
+fn stored_sessions(file: &Path) -> io::Result<Map<String, Value>> {
+    let text = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(Map::new()),
+        read => read?,
+    };
+    let value = serde_json::from_str::<Value>(&text).ok();
+    let sessions = value.and_then(|v| v.get("sessions").and_then(Value::as_object).cloned());
+    Ok(sessions.unwrap_or_default())
 }
 
 /// The ids pinned in the conversation saved at `session`, in pin order.
@@ -145,7 +154,7 @@ pub fn set_pins(dir: &Path, session: &Path, ids: &[String]) -> io::Result<()> {
 /// whose file was deleted are dropped on the way; one whose folder isn't
 /// there either is out of this computer's sight (WSL, a container).
 fn write_session(path: &Path, session: &Path, value: Option<Value>) -> io::Result<()> {
-    let mut sessions = read_sessions(path);
+    let mut sessions = stored_sessions(path)?;
     let key = session.to_string_lossy().into_owned();
     match value {
         Some(value) => sessions.insert(key.clone(), value),
@@ -267,6 +276,36 @@ mod tests {
         assert_eq!(pins(&dir, &b), Vec::<String>::new());
         set_pins(&dir, &a, &[]).unwrap();
         assert!(pins(&dir, &a).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file that is there and can't be read now isn't an empty one: writing
+    /// one conversation would drop the others'.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp("unreadable");
+        let (a, b) = (dir.join("a.jsonl"), dir.join("b.jsonl"));
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        let entry: Map<String, Value> = [("plan".to_string(), json!({}))].into_iter().collect();
+        set_pins(&dir, &a, &["plan".into()]).unwrap();
+        set_edits(&dir, &a, &entry).unwrap();
+        let allow = |mode| {
+            for file in [pins_file(&dir), edits_file(&dir)] {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        allow(0o000);
+        // Whoever may read everything (root) has nothing to show here.
+        if std::fs::read(edits_file(&dir)).is_err() {
+            assert!(set_edits(&dir, &b, &entry).is_err(), "edits");
+            assert!(set_pins(&dir, &b, &["plan".into()]).is_err(), "pins");
+        }
+        allow(0o600);
+        assert_eq!(edits(&dir, &a), entry, "the other conversation's edits");
+        assert_eq!(pins(&dir, &a), ["plan"], "the other conversation's pins");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
