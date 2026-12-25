@@ -92,10 +92,21 @@ impl Workspace {
         // Where each server session is in `found`, by machine and id.
         let mut held: HashMap<(String, String), usize> = HashMap::new();
         // One of this computer may have two tabs, one by each address, or be
-        // in one not built yet too: an open one that is in reach is it.
+        // in one not built yet too: an open one that is in reach is it. One
+        // whose address is cut gives way to what the other address lists.
         let reached = |found: &Found| match found {
-            Found::Built { agent, .. } => 1 + usize::from(!agent.read(cx).out_of_reach(cx)),
-            _ => 0,
+            Found::Built { agent, .. } => {
+                let agent = agent.read(cx);
+                let cut = agent
+                    .remote_session()
+                    .is_some_and(|at| ours(&at.machine) && remote::out_of_reach(&at.machine, cx));
+                match agent.out_of_reach(cx) {
+                    false => 3,
+                    true if !cut => 2,
+                    true => 0,
+                }
+            }
+            _ => 1,
         };
         let mut add = |at: Option<(String, String)>, session: Found<'a>| {
             if let Some(at) = at {

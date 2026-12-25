@@ -317,6 +317,45 @@ fn a_tab_by_the_other_address_is_this_computers_session(cx: &mut TestAppContext)
     assert_eq!(home.sent(FAR, 1), [json!(["yes", true])]);
 }
 
+/// Its tab by the other address, once that is cut, doesn't hide what this
+/// computer's own server still lists; back, the tab is the session again.
+#[gpui::test]
+fn a_tab_whose_address_is_cut_gives_way(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let far = || [listed("far", Activity::Waiting, Some("/srv/app"))];
+    let served = serve(far().into(), far().into(), &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let key = super::super::super::SessionKey::Detached {
+        machine: mac.into(),
+        session: "far".into(),
+    };
+    let tab = opened(&key, &home.workspace, &mut home.cx);
+    home.agents.push(tab);
+    home.attached_to(FAR, "s4", json!([]));
+    home.ask(FAR, "yes", confirm());
+    let _ends = [mac, THIS_MACHINE].map(|machine| home.answers(machine, Some("run"), &far()));
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+    home.click("command-center-row-1");
+    home.click("command-center-message");
+    home.types("go on");
+
+    home.feed(FAR, [event(json!({"type": pi_rpc::remote::RECONNECTING}))]);
+    home.drops(mac);
+    home.says("\"4 sessions\"");
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+    home.quiet_about("not reachable");
+    assert_eq!(home.message(), "go on");
+    home.quiet_about("This session closed");
+    home.quiet_about("out of reach");
+
+    let _end = home.answers(mac, Some("run"), &far());
+    home.attached_to(FAR, "s4", json!([]));
+    home.redraw();
+    home.says("\"4 sessions\"");
+    assert_eq!(home.message(), "go on");
+    home.quiet_about("This session closed");
+}
+
 /// While only its other address is connected, this computer's sessions stay,
 /// with what was being written to them, and are written to through it.
 #[gpui::test]

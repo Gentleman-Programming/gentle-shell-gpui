@@ -560,12 +560,8 @@ impl CommandCenter {
     }
 
     /// The session `from` goes by `to` now: its tab was built.
-    pub fn rekey(&mut self, from: &SessionKey, to: SessionKey) {
-        let first = |key| Talk {
-            key,
-            conversation: 0,
-        };
-        self.move_talk(&first(from.clone()), &first(to));
+    pub fn rekey(&mut self, from: &SessionKey, to: SessionKey, cx: &App) {
+        self.move_talk(&self.talk(from, cx), &self.talk(&to, cx));
     }
 
     /// What was chosen, written and put off of `from` is of `to`.

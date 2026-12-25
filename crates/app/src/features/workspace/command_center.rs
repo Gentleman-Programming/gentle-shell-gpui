@@ -189,9 +189,19 @@ impl Workspace {
         // The one name this computer's sessions go by now, and those that have
         // a tab by the one it was opened with.
         let mut now = Vec::new();
+        // The tabs that gave way to what another address lists.
+        let mut gone = Vec::new();
         for entry in sessions.iter().filter(|_| names.len() > 1) {
             let at = match &entry.key {
                 SessionKey::Detached { machine, session } => {
+                    let tabs = self.panes.iter().filter(|(_, pane)| {
+                        let at = pane.session.as_ref().map(|agent| agent.read(cx));
+                        let at = at.and_then(|agent| agent.remote_session());
+                        at.is_some_and(|at| names.contains(&at.machine) && at.session == *session)
+                    });
+                    let ours = names.contains(machine);
+                    let tabs = tabs.filter(|_| ours).map(|(id, _)| SessionKey::Pane(*id));
+                    gone.extend(tabs.map(|tab| (tab, entry.key.clone())));
                     Some((machine.clone(), session.clone()))
                 }
                 SessionKey::Pane(id) => self.pane_agent(*id, cx).and_then(|agent| {
@@ -207,13 +217,16 @@ impl Workspace {
             now.extend(at.filter(|(machine, _)| names.contains(machine)));
         }
         view.update(cx, |view, cx| {
+            for (tab, session) in gone {
+                view.rekey(&tab, session, cx);
+            }
             for (machine, session) in now {
                 let by = |machine: &String| SessionKey::Detached {
                     machine: machine.clone(),
                     session: session.clone(),
                 };
                 for name in names.iter().filter(|name| **name != machine) {
-                    view.rekey(&by(name), by(&machine));
+                    view.rekey(&by(name), by(&machine), cx);
                 }
             }
             view.sync(sessions, agents, spaces, self.current, cx)
