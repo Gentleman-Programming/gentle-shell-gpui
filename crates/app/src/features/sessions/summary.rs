@@ -88,6 +88,48 @@ pub(super) fn cached_summary_in(
     summary
 }
 
+/// The session header: the first parsed entry of a session file.
+struct Header {
+    id: String,
+    cwd: PathBuf,
+    created_ms: Option<i64>,
+}
+
+/// The header `entry` carries when it is a session header (`type:
+/// "session"` with an id); `None` for any other entry.
+fn header_of(entry: &LightEntry) -> Option<Header> {
+    if str_of(&entry.kind) != Some("session") {
+        return None;
+    }
+    let id = str_of(&entry.id)?;
+    let cwd = PathBuf::from(str_of(&entry.cwd).unwrap_or_default());
+    let created_ms = str_of(&entry.timestamp).and_then(parse_iso_ms);
+    Some(Header {
+        id: id.to_string(),
+        cwd,
+        created_ms,
+    })
+}
+
+/// The session id `path`'s header holds right now, read fresh from disk and
+/// stopping at that header (never through the summary cache); `Ok(None)`
+/// when the file no longer reads as a session. Blocking.
+pub(super) fn session_id(path: &Path) -> std::io::Result<Option<String>> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let Ok(entry) = serde_json::from_slice::<LightEntry>(&line) else {
+            continue;
+        };
+        return Ok(header_of(&entry).map(|header| header.id));
+    }
+}
+
 /// Summarize one session file the way Pi's `buildSessionInfo` does.
 /// `Ok(None)` for a file that is not a session.
 pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<SessionSummary>> {
@@ -100,7 +142,7 @@ pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<Sessi
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut scanned = 0u64;
-    let mut header: Option<(String, PathBuf, Option<i64>)> = None;
+    let mut header: Option<Header> = None;
     let mut name = None;
     let mut first_message: Option<String> = None;
     let mut message_count = 0;
@@ -121,23 +163,15 @@ pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<Sessi
         let Ok(entry) = serde_json::from_slice::<LightEntry>(&line) else {
             continue;
         };
-        let kind = str_of(&entry.kind).unwrap_or_default();
-        let Some(_) = &header else {
+        if header.is_none() {
             // The first parsed entry must be the header.
-            let Some(id) = str_of(&entry.id) else {
+            let Some(found) = header_of(&entry) else {
                 return Ok(None);
             };
-            if kind != "session" {
-                return Ok(None);
-            }
-            let cwd = PathBuf::from(str_of(&entry.cwd).unwrap_or_default());
-            header = Some((
-                id.to_string(),
-                cwd,
-                str_of(&entry.timestamp).and_then(parse_iso_ms),
-            ));
+            header = Some(found);
             continue;
-        };
+        }
+        let kind = str_of(&entry.kind).unwrap_or_default();
         match kind {
             "session_info" => {
                 name = str_of(&entry.name)
@@ -184,7 +218,12 @@ pub(super) fn summarize(file: File, path: &Path) -> std::io::Result<Option<Sessi
             _ => {}
         }
     }
-    let Some((id, cwd, created_ms)) = header else {
+    let Some(Header {
+        id,
+        cwd,
+        created_ms,
+    }) = header
+    else {
         return Ok(None);
     };
     let modified_ms = if truncated {

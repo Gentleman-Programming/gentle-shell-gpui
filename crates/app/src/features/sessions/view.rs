@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gentle_core::backend::Backend;
 use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -12,6 +13,7 @@ use pi_rpc::desktop_rpc::{
 };
 
 use super::discovery::{find_session, list_sessions};
+use super::manage::SessionHome;
 use super::{OpenTab, Pending, RowKey, Scope, SessionsEvent, SessionsView, Source};
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadFailure, ReadOutcome, ReadRequest, ReadSupport, SessionView,
@@ -38,6 +40,17 @@ pub(super) fn current_rows(current: Option<&Path>, sessions: &[SessionSummary]) 
         .collect()
 }
 
+/// `path`, a session file as this computer reads it, as the agent tab in
+/// `tab_cwd` reads it when it switches to it there (`switch_session
+/// {sessionPath}`): a file in the share of the WSL distro that folder is in
+/// (where its agent runs) as the distro spells it (`/home/…`); any other as
+/// it is.
+pub(super) fn session_path_for_tab(path: &Path, tab_cwd: &Path) -> PathBuf {
+    gentle_core::backend::Backend::for_folder(&tab_cwd.to_string_lossy())
+        .and_then(|distro| distro.distro_path(&path.to_string_lossy()))
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
 /// One listed session, from either source.
 #[derive(Clone, Copy)]
 pub(super) enum Row<'a> {
@@ -45,27 +58,18 @@ pub(super) enum Row<'a> {
     Shell(&'a SessionEntry),
 }
 
-impl Row<'_> {
-    /// The session to open, owned (a click handler outlives the list).
-    pub(super) fn target(self) -> Target {
-        match self {
-            Row::File(session) => Target::File(Box::new(session.clone())),
-            Row::Shell(entry) => Target::Shell(Box::new(entry.clone())),
-        }
-    }
-}
-
-/// A session to open, rename or delete, from either source.
+/// A session to open, rename or delete, from either source: a file row
+/// with the home of the store it was listed from (`None`: none was).
 #[derive(Clone)]
 pub(super) enum Target {
-    File(Box<SessionSummary>),
+    File(Box<SessionSummary>, Option<SessionHome>),
     Shell(Box<SessionEntry>),
 }
 
 impl Target {
     pub(super) fn key(&self) -> RowKey {
         match self {
-            Target::File(session) => RowKey::File(session.path.clone()),
+            Target::File(session, _) => RowKey::File(session.path.clone()),
             Target::Shell(entry) => RowKey::Shell(entry.id.clone()),
         }
     }
@@ -151,12 +155,12 @@ impl SessionsView {
             .entries
             .iter()
             .find(|e| e.id == id)
-            .map(|e| Row::Shell(e).target())
+            .map(|e| self.target(Row::Shell(e)))
             .or_else(|| {
                 self.sessions
                     .iter()
                     .find(|s| s.id == id)
-                    .map(|s| Row::File(s).target())
+                    .map(|s| self.target(Row::File(s)))
             });
         if let Some(target) = target {
             self.open_target(&target, cx);
@@ -219,6 +223,7 @@ impl SessionsView {
             machine,
             source: Source::Files,
             sessions: Vec::new(),
+            files_home: None,
             current_rows: Vec::new(),
             entries: Vec::new(),
             next_cursor: None,
@@ -340,22 +345,25 @@ impl SessionsView {
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
-        let agent = pi_rpc::resolve_homes().agent;
         let cwd = self.cwd.clone();
         let scope = self.scope;
         let current = self.current.clone();
         // Replacing the task drops (cancels) any load still in flight.
         self._load = cx.spawn(async move |this, cx| {
-            let (sessions, current_rows) = cx
+            let (sessions, home, current_rows) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sessions = list_sessions(&agent, &cwd, scope);
+                    // The app's home once it is the saved backend's, with its
+                    // owner: it may ask that backend, never on the UI thread.
+                    let app = crate::features::backend::app_agent_home();
+                    let (sessions, home) = list_sessions(&app, &cwd, scope);
                     let current_rows = current_rows(current.as_deref(), &sessions);
-                    (sessions, current_rows)
+                    (sessions, SessionHome::new(home, &app), current_rows)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.sessions = sessions;
+                this.files_home = Some(home);
                 this.current_rows = current_rows;
                 this.loading = false;
                 cx.notify();
@@ -462,6 +470,15 @@ impl SessionsView {
         }
     }
 
+    /// `row`'s session to open, rename or delete, owned (a click handler
+    /// outlives the list); a file row's with the home it was listed from.
+    pub(super) fn target(&self, row: Row) -> Target {
+        match row {
+            Row::File(session) => Target::File(Box::new(session.clone()), self.files_home.clone()),
+            Row::Shell(entry) => Target::Shell(Box::new(entry.clone())),
+        }
+    }
+
     /// Whether `row` is the tab's session; drawn per row, so it compares
     /// paths resolved when the list loaded.
     pub(super) fn is_current(&self, row: Row) -> bool {
@@ -509,19 +526,26 @@ impl SessionsView {
 
     /// What Enter in the filter does: open the first visible match.
     pub(super) fn open_first(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.visible(cx).first().map(|row| row.target()) {
+        if let Some(target) = self.visible(cx).first().map(|row| self.target(*row)) {
             self.open_target(&target, cx);
         }
     }
 
     pub(super) fn open_target(&mut self, target: &Target, cx: &mut Context<Self>) {
         match target {
-            Target::File(session) => self.open(session, cx),
+            Target::File(session, home) => {
+                self.open(session, home.as_ref().map(SessionHome::owner), cx)
+            }
             Target::Shell(entry) => self.open_entry(entry, cx),
         }
     }
 
-    pub(super) fn open(&mut self, session: &SessionSummary, cx: &mut Context<Self>) {
+    pub(super) fn open(
+        &mut self,
+        session: &SessionSummary,
+        owner: Option<&Backend>,
+        cx: &mut Context<Self>,
+    ) {
         // Not `is_current`: a session found by id may not be listed.
         if self
             .current
@@ -536,10 +560,20 @@ impl SessionsView {
         } else {
             session.cwd.clone()
         };
-        cx.emit(SessionsEvent::Open {
-            path: session.path.clone(),
-            cwd,
-        });
+        if let Some(reason) = owner.and_then(|owner| super::other_backend_refusal(owner, &cwd, cx))
+        {
+            self.error = Some(reason);
+            cx.notify();
+            return;
+        }
+        // The active tab of this folder switches to it, and reads the path
+        // where its agent runs; a new tab converts it as it launches.
+        let path = if self.session.is_some() && cwd == self.cwd {
+            session_path_for_tab(&session.path, &self.cwd)
+        } else {
+            session.path.clone()
+        };
+        cx.emit(SessionsEvent::Open { path, cwd });
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the
@@ -602,20 +636,33 @@ impl SessionsView {
         if self.refuse_elsewhere(cx) {
             return;
         }
-        let agent = pi_rpc::resolve_homes().agent;
+        let cwd = self.cwd.clone();
         let id = entry.id;
         self._load = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
-                .spawn(async move { find_session(&agent, &id) })
+                .spawn(async move {
+                    let app = crate::features::backend::app_agent_home();
+                    find_session(&app, &cwd, &id)
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| match found {
-                Some(session) => this.open(&session, cx),
-                None => {
-                    this.error = Some(language::text(cx, "sessions.error.file_not_found"));
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.open_found(found, cx));
         });
+    }
+
+    /// Open `found`, the session `open_from_file` looked up with the home of
+    /// the store it was found in, or say its file was not found.
+    pub(super) fn open_found(
+        &mut self,
+        found: Option<(SessionSummary, (PathBuf, Backend))>,
+        cx: &mut Context<Self>,
+    ) {
+        match found {
+            Some((session, (_, owner))) => self.open(&session, Some(&owner), cx),
+            None => {
+                self.error = Some(language::text(cx, "sessions.error.file_not_found"));
+                cx.notify();
+            }
+        }
     }
 }

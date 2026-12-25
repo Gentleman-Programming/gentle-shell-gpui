@@ -57,25 +57,57 @@ pub fn file_title(path: &Path) -> Option<String> {
 }
 
 /// The saved sessions of `cwd`'s project, newest first, with their files
-/// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
+/// resolved so a tab's spelling of one still matches, the backend `cwd`'s
 /// agents run on (whose own spelling of an open tab's file
-/// [`newest_unopened`] maps back). Blocking: call off the UI thread.
+/// [`newest_unopened`] maps back), and the owner of the store that listed
+/// them (`SessionStore::home`, the backend that keeps its sessions;
+/// `cwd`'s backend only when its own home was found), listed with `app_home`
+/// (the home the app reads and its owner, one `backend::app_agent_home`
+/// snapshot) when it is the backend's own. Blocking: call off the UI thread.
 pub(crate) fn project_sessions(
-    agent_home: &Path,
+    app_home: &(PathBuf, gentle_core::backend::Backend),
     cwd: &Path,
-) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
-    // Resolved once: the listing and the open-path mapping use the same one.
+) -> (
+    Vec<SessionSummary>,
+    gentle_core::backend::Backend,
+    gentle_core::backend::Backend,
+) {
+    // Resolved once: the listing, the store and the open-path mapping use
+    // the same one.
     let backend = crate::features::backend::for_tab(cwd);
     let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
+    let store = discovery::SessionStore::for_backend(app_home, &backend);
+    let owner = store.home().1;
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sessions = discovery::list_project_sessions(agent_home, &project, Scope::Project)
+    let sessions = discovery::list_project_sessions(&store, &project, Scope::Project)
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);
             session
         })
         .collect();
-    (sessions, backend)
+    (sessions, backend, owner)
+}
+
+/// Why a conversation kept by a store owned by `owner` cannot open in `cwd`:
+/// its folder would run on another backend ([`Backend::keeps_conversation_on`]),
+/// naming both and how to open it there. `None` when it can open.
+pub(crate) fn other_backend_refusal(
+    owner: &gentle_core::backend::Backend,
+    cwd: &Path,
+    cx: &App,
+) -> Option<String> {
+    let backend = crate::features::backend::for_tab(cwd);
+    if owner.keeps_conversation_on(&backend) {
+        return None;
+    }
+    let owner_name = owner.label_text(&|key| crate::shared::language::text(cx, key));
+    let backend_name = backend.label_text(&|key| crate::shared::language::text(cx, key));
+    Some(
+        crate::shared::language::text(cx, "sessions.error.other_backend")
+            .replace("{owner}", &owner_name)
+            .replace("{backend}", &backend_name),
+    )
 }
 
 /// An open tab's session file as this computer spells it: a tab on
@@ -181,6 +213,27 @@ pub struct OpenTab {
     pub session: Option<Entity<SessionView>>,
 }
 
+impl OpenTab {
+    /// The tab's file as this computer spells it ([`tab_file_on_host`]),
+    /// through the folder its agent works in when the tab is built; a saved
+    /// tab not built yet keeps its file as it is.
+    pub(crate) fn host_file(&self, cx: &App) -> PathBuf {
+        let cwd = self.session.as_ref().map(|s| s.read(cx).cwd().clone());
+        tab_file_on_host(&self.file, cwd.as_deref())
+    }
+}
+
+/// `file`, a session file as the agent tab in `tab_cwd` reports it, as this
+/// computer spells it: a tab in a WSL distro's folder (where its agent
+/// runs, as `session_path_for_tab` approximates it) names it as that distro
+/// does (`/home/me/sessions/a.jsonl` is
+/// `\\wsl.localhost\<distro>\home\me\sessions\a.jsonl`); any other as it is.
+pub(crate) fn tab_file_on_host(file: &Path, tab_cwd: Option<&Path>) -> PathBuf {
+    tab_cwd
+        .and_then(|cwd| gentle_core::backend::Backend::for_folder(&cwd.to_string_lossy()))
+        .map_or_else(|| file.to_path_buf(), |distro| on_host(file, &distro))
+}
+
 /// Which row an action is about, from either source.
 #[derive(Clone, PartialEq, Eq)]
 enum RowKey {
@@ -256,6 +309,9 @@ pub struct SessionsView {
     source: Source,
     /// The files' summaries (`Source::Files`).
     sessions: Vec<SessionSummary>,
+    /// The home of the store `sessions` were listed from: their rename and
+    /// delete read it rather than asking for it again.
+    files_home: Option<manage::SessionHome>,
     /// The listed files that are `current` under any spelling, resolved
     /// when the list loads so drawing a row never touches the disk.
     current_rows: Vec<PathBuf>,

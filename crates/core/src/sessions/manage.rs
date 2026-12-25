@@ -159,12 +159,17 @@ pub enum DeleteBlocker {
     OpenInTab,
     /// A Gentle Shell somewhere (a terminal, another app) runs it.
     Running,
+    /// Whether a Gentle Shell runs it couldn't be checked (a snapshot that
+    /// may be its own couldn't be read, or names no process to test).
+    Unverified,
 }
 
 /// Whether deleting a session would pull it from under someone: a tab that
 /// shows it, or a snapshot publisher that `gone` cannot prove has exited (a
 /// crashed session leaves its snapshot behind until the next start sweeps
-/// it).
+/// it): [`DeleteBlocker::Running`] for a publisher's process, else
+/// [`DeleteBlocker::Unverified`] for one nothing could check
+/// ([`Publisher::Unknown`]).
 pub fn delete_blocker(
     open_in_tab: bool,
     publishers: &[Publisher],
@@ -173,13 +178,15 @@ pub fn delete_blocker(
     if open_in_tab {
         return Some(DeleteBlocker::OpenInTab);
     }
-    publishers
+    let running = publishers
         .iter()
-        .any(|publisher| match publisher {
-            Publisher::Pid(pid) => !gone(*pid),
-            Publisher::Unknown => true,
-        })
-        .then_some(DeleteBlocker::Running)
+        .any(|publisher| matches!(publisher, Publisher::Pid(pid) if !gone(*pid)));
+    if running {
+        return Some(DeleteBlocker::Running);
+    }
+    publishers
+        .contains(&Publisher::Unknown)
+        .then_some(DeleteBlocker::Unverified)
 }
 
 #[cfg(test)]
@@ -328,9 +335,23 @@ mod tests {
             delete_blocker(false, &[Publisher::Pid(1), Publisher::Pid(2)], gone),
             Some(DeleteBlocker::Running)
         );
+        // S28: a publisher nothing could check is reported as unchecked, not
+        // as running; a provably live one still says it runs.
         assert_eq!(
             delete_blocker(false, &[Publisher::Unknown], |_| true),
+            Some(DeleteBlocker::Unverified)
+        );
+        assert_eq!(
+            delete_blocker(false, &[Publisher::Unknown, Publisher::Pid(2)], gone),
             Some(DeleteBlocker::Running)
+        );
+        assert_eq!(
+            delete_blocker(false, &[Publisher::Pid(1), Publisher::Unknown], gone),
+            Some(DeleteBlocker::Unverified)
+        );
+        assert_eq!(
+            delete_blocker(true, &[Publisher::Unknown], gone),
+            Some(DeleteBlocker::OpenInTab)
         );
         assert_eq!(
             delete_blocker(true, &[], gone),
