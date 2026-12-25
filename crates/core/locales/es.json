@@ -2939,6 +2939,7 @@
   "command_center.from": "De {}",
   "command_center.told": "{from} a {to}: {text}",
   "command_center.a_subagent": "Un subagente",
+  "command_center.agent_on": "Un agente en {}",
   "command_center.another_session": "Otra sesión",
   "command_center.tasks": "Sus tareas",
   "command_center.tasks.done": "{} de {}",

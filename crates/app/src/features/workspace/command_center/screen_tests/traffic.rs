@@ -3,8 +3,14 @@
 //! each other.
 
 use pi_rpc::remote::SNAPSHOT;
+use pi_rpc::remote::relay::Activity;
 
+use super::super::super::SessionKey;
+use super::super::super::all_sessions::tests::{Served, listed, opened, serve};
 use super::*;
+
+/// The agent of the machine `box`'s session, after [`Home::apart`].
+const FAR: usize = 3;
 
 impl Home {
     /// Things move, as without the reduced motion of these tests.
@@ -86,6 +92,184 @@ impl Home {
         self.gets(ONE, "orchestrator_send_message", about);
         self.redraw();
     }
+}
+
+impl Home {
+    /// [`Self::pair`] and FAR, a session of another machine, in its own tab.
+    fn apart(cx: &mut TestAppContext) -> (Self, Served) {
+        let mut home = Self::pair(cx);
+        let there = vec![listed("far", Activity::Idle, Some("/srv/app"))];
+        let served = serve(Vec::new(), there, &mut home.cx);
+        let key = SessionKey::Detached {
+            machine: served.1.fingerprint.clone(),
+            session: "far".into(),
+        };
+        let far = opened(&key, &home.workspace, &mut home.cx);
+        home.agents.push(far);
+        home.attached_to(FAR, "s4", json!([]));
+        (home, served)
+    }
+
+    /// The end of a message that `n`'s session writes to the machine
+    /// `to`'s, as its Gentle Shell tells it: known by `id` there too, or not
+    /// with an older one.
+    fn writes_away(&mut self, n: usize, to: &str, text: &str, id: Option<&str>) {
+        let tool = "orchestrator_send_message";
+        let recipient = format!("{to}/f39a7540-c744-4154-93b5-1621613b58b3");
+        let args = json!({"recipient_session_id": recipient, "message": text, "reason": "r"});
+        self.calls(n, tool, args);
+        let about = json!({"messageId": id.unwrap_or("only-here"), "senderSessionId": "s",
+            "recipientSessionId": recipient, "state": "accepted", "message": text, "reason": "r",
+            "senderLabel": "", "recipientLabel": format!("{to} / Backend"),
+            "remote": {"messageId": id, "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+                "machine": to, "direction": "outgoing"}});
+        self.gets(n, tool, about);
+        self.redraw();
+    }
+
+    /// The other end of it, in the conversation of `n`'s session, which
+    /// trusts the machine `from`.
+    fn hears_from(&mut self, n: usize, from: &str, text: &str, id: Option<&str>) {
+        let about = json!({"recipientSessionId": "s", "recipientLabel": "",
+            "direction": "incoming", "message": text, "senderLabel": format!("agent on {from}"),
+            "remote": {"messageId": id, "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+                "machine": from, "direction": "incoming", "deviceId": "dev_a1b0fe739d9b47a1"}});
+        let text = "Message from an agent on another of the user's machines, not the user: …";
+        self.hears(n, "gentle-agents.orchestrator-message", text, about);
+        self.redraw();
+    }
+
+    fn quiet_map(&mut self) {
+        for part in [
+            "command-center-light-0",
+            "command-center-told-0",
+            "command-center-arrow-0",
+        ] {
+            assert!(!self.shows(part), "{part}");
+        }
+    }
+}
+
+/// S35: a message between two machines is one trip, from the card of who wrote
+/// it to the card of who got it, once both ends told it: either comes first,
+/// and one told again is the same one.
+#[gpui::test]
+fn a_light_goes_from_one_machine_to_another(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::apart(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.moving();
+    let (one, far) = ("command-center-card-0", "command-center-card-2");
+    let ways = [
+        ((ONE, "One", one), (FAR, "far", far), "box.app"),
+        ((FAR, "far", far), (ONE, "One", one), "laptop.app"),
+    ];
+    for (n, ((from, writes, leaves), (to, gets, arrives), machine)) in ways.into_iter().enumerate()
+    {
+        for sender_first in [true, false] {
+            let text = format!("Message {n} {sender_first}");
+            let id = Some(text.as_str());
+            for sends in [sender_first, !sender_first] {
+                assert!(!home.shows("command-center-light-0"), "one end only");
+                match sends {
+                    true => home.writes_away(from, machine, &text, id),
+                    false => home.hears_from(to, "other.app", &text, id),
+                }
+            }
+            let (one, other) = (home.bounds(leaves), home.bounds(arrives));
+            let light = home.bounds("command-center-light-0").center();
+            let near =
+                |card: &gpui_kit::Bounds<gpui_kit::Pixels>| card.dilate(px(3.)).contains(&light);
+            assert!(near(&one) && !near(&other), "{light:?} {one:?} {other:?}");
+            assert!(!home.shows("command-center-light-1"));
+            home.after(400);
+            assert!(home.shows("command-center-light-0"));
+            assert!(!home.shows("command-center-told-0"));
+            home.after(30);
+            assert!(!home.shows("command-center-light-0"));
+            assert_eq!(home.bounds("command-center-shine-0"), other);
+            assert!(home.shows("command-center-told-0"));
+            let says = format!("{writes} to {gets}: {text}");
+            assert_eq!(home.latest(), says);
+            assert_eq!(home.labels("command-center-arrow"), [says]);
+            home.after(3000);
+            // Told again, by either end, it is the same one.
+            home.writes_away(from, machine, &text, id);
+            home.hears_from(to, "other.app", &text, id);
+            assert!(!home.shows("command-center-light-0"));
+            home.after(500);
+            assert!(!home.shows("command-center-told-0"));
+        }
+    }
+    home.quiet_about("Backend");
+}
+
+/// S35: with reduced motion it is there at once, and nothing moves.
+#[gpui::test]
+fn a_message_from_another_machine_is_told_without_motion_too(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::apart(cx);
+    home.hears_from(ONE, "box.app", "Hi", Some("m"));
+    home.quiet_map();
+    home.writes_away(FAR, "laptop.app", "Hi", Some("m"));
+    assert!(home.shows("command-center-told-0"));
+    assert!(!home.shows("command-center-light-0"));
+    assert_eq!(home.frames(), 0);
+}
+
+/// S35: while one end is known, or when nothing joins both, its card says in
+/// words who, with the machine's name, and nothing guesses the other: not by
+/// the machine, the text or the title.
+#[gpui::test]
+fn one_end_alone_is_said_in_words(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::apart(cx);
+    home.works(ONE);
+    home.works(TWO);
+    home.works(FAR);
+    home.writes_away(ONE, "box.app", "Hi", Some("m1"));
+    home.quiet_map();
+    home.says("One, working, A, → Backend · box: Hi");
+    assert_eq!(home.latest(), "One to Backend · box: Hi");
+    // The same words, and another message.
+    home.hears_from(FAR, "laptop.app", "Hi", Some("m2"));
+    home.quiet_map();
+    home.says("← An agent on laptop: Hi");
+    // An older one gives no id to either end.
+    home.writes_away(TWO, "box.app", "Old", None);
+    home.hears_from(FAR, "laptop.app", "Old", None);
+    home.after(100);
+    home.quiet_map();
+    home.says("Two, working, A, → Backend · box: Old");
+    home.says("← An agent on laptop: Old");
+}
+
+/// S35: what an agent reads later didn't arrive then, and what a conversation
+/// brings when it is loaded or attached again is over.
+#[gpui::test]
+fn what_is_read_later_or_loaded_lights_nothing(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::apart(cx);
+    home.works(ONE);
+    home.works(FAR);
+    let remote = json!({"messageId": "m", "activationId": "a", "machine": "laptop.app",
+        "direction": "incoming", "deviceId": "dev_a1b0fe739d9b47a1", "readLater": true});
+    let read = json!({"messages": [{"direction": "incoming", "message": "Hi",
+        "senderLabel": "agent on laptop.app", "remote": remote}]});
+    home.calls(FAR, "intercom_read", json!({}));
+    home.gets(FAR, "intercom_read", read);
+    home.redraw();
+    assert!(!home.shows("command-center-latest"));
+    home.writes_away(ONE, "box.app", "Hi", Some("m"));
+    home.after(100);
+    home.quiet_map();
+    let past = json!([{"role": "custom", "customType": "gentle-agents.orchestrator-message",
+        "content": "Message", "display": true, "details": {"gentleAgents": {
+            "direction": "incoming", "message": "Hi", "senderLabel": "agent on laptop.app",
+            "remote": {"messageId": "m", "activationId": "a", "machine": "laptop.app",
+                "direction": "incoming", "deviceId": "dev_a1b0fe739d9b47a1"}}}}]);
+    home.attached_to(FAR, "s4", past);
+    home.redraw();
+    home.after(100);
+    home.quiet_map();
+    assert_eq!(home.latest(), "One to Backend · box: Hi");
 }
 
 /// S28: the light goes down the line that joins a session and its subagent,

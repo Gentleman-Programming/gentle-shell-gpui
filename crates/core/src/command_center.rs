@@ -1163,6 +1163,12 @@ pub enum End {
     Subagent(String),
     /// Another session, by its Pi id, and what it is called when it says so.
     Other { id: String, name: Option<String> },
+    /// A session of a linked machine, by what each is called there. Which one
+    /// it is, only the message's id says, once that end tells it too.
+    Linked {
+        machine: String,
+        session: Option<String>,
+    },
 }
 
 /// A message that really went from one to another.
@@ -1216,10 +1222,13 @@ impl Letter {
                 Some(Self::new(from, End::Itself, Said::Message, text))
             }
             "gentle-agents.orchestrator-message" => {
-                let from = other(about, "sender")?;
                 let said = part("message")?;
+                let (from, id) = match linked(about) {
+                    Some(from) => (from, about["remote"]["messageId"].as_str()),
+                    None => (other(about, "sender")?, part("correlationId")),
+                };
                 let letter = Self::new(from, End::Itself, Said::Message, said);
-                Some(letter.known(part("correlationId")))
+                Some(letter.known(id))
             }
             _ => None,
         }
@@ -1233,6 +1242,21 @@ fn other(about: &Value, side: &str) -> Option<End> {
     Some(End::Other {
         id: part("SessionId")?.to_owned(),
         name: name.filter(|name| !name.is_empty()).map(str::to_owned),
+    })
+}
+
+/// The session of another machine a message goes to or comes from.
+fn linked(about: &Value) -> Option<End> {
+    let remote = &about["remote"];
+    let machine = remote["machine"].as_str()?;
+    let label = about["recipientLabel"].as_str().unwrap_or_default();
+    let session = label.strip_prefix(machine);
+    let session = session.and_then(|label| label.strip_prefix(" / "));
+    // Without a name there, it is called by its id.
+    let session = session.filter(|session| Some(*session) != remote["activationId"].as_str());
+    Some(End::Linked {
+        machine: crate::intercom::plain_machine(machine).to_owned(),
+        session: session.map(str::to_owned),
     })
 }
 
@@ -1393,8 +1417,13 @@ impl Launches {
                 "subagent_send_message" => (Said::Message, None, None),
                 "subagent_reply" => (Said::Reply, None, None),
                 "orchestrator_send_message" => {
-                    let to = other(about, "recipient")?;
-                    (Said::Message, Some(to), about["messageId"].as_str())
+                    let (to, id) = match linked(about) {
+                        // The one outside is only this session's when the
+                        // other machine gave none.
+                        Some(to) => (to, &about["remote"]["messageId"]),
+                        None => (other(about, "recipient")?, &about["messageId"]),
+                    };
+                    (Said::Message, Some(to), id.as_str())
                 }
                 _ => return None,
             };
@@ -1507,6 +1536,8 @@ pub struct Traffic<K> {
     /// wrote to each other; one may not be on the map.
     pub between: Vec<Message<K>>,
     known: Vec<String>,
+    /// The messages between two machines that only one end told, by their id.
+    halves: Vec<(String, Message<K>)>,
     lights: Vec<Light<K>>,
     waiting: Vec<Light<K>>,
 }
@@ -1517,6 +1548,7 @@ impl<K> Default for Traffic<K> {
             latest: None,
             between: Vec::new(),
             known: Vec::new(),
+            halves: Vec::new(),
             lights: Vec::new(),
             waiting: Vec::new(),
         }
@@ -1573,10 +1605,50 @@ impl<K: Clone + PartialEq> Traffic<K> {
         self.forget(now);
     }
 
+    /// One end, on the map, told a message between two machines, whose other
+    /// end is away; `id` is what that one tells it by. With both it is one
+    /// message, and it goes as any other; until then it is only written.
+    pub fn tell_end(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        let Some(id) = id else {
+            return self.tell(end, None, false, now);
+        };
+        if self.known.contains(&id) {
+            return;
+        }
+        let wrote = |end: &Message<K>| end.to == Party::Away;
+        let Some(ix) = self.halves.iter().position(|(known, _)| *known == id) else {
+            self.halves.push((id, end.clone()));
+            let old = self.halves.len().saturating_sub(REMEMBERED);
+            self.halves.drain(..old);
+            return self.tell(end, None, false, now);
+        };
+        if wrote(&self.halves[ix].1) == wrote(&end) {
+            return;
+        }
+        let (_, before) = self.halves.remove(ix);
+        self.between.retain(|told| *told != before);
+        let (from, to) = if wrote(&end) {
+            (end, before)
+        } else {
+            (before, end)
+        };
+        let whole = Message {
+            to: to.to,
+            names: (from.names.0.clone(), to.names.1),
+            ..from
+        };
+        self.tell(whole, Some(id), seen, now);
+    }
+
     /// Past [`PAIRS`], the oldest are tied no more, but for the ones whose
     /// light is still to arrive.
     fn forget(&mut self, now: u64) {
-        let mut over = self.between.len().saturating_sub(PAIRS);
+        // One end just told takes nobody's place: its other end may make it a
+        // message of a pair that is tied.
+        let last = self.between.last();
+        let half = last.is_some_and(|last| self.halves.iter().any(|(_, half)| half == last));
+        let most = PAIRS + usize::from(half);
+        let mut over = self.between.len().saturating_sub(most);
         let going = self.lights.iter().filter(|light| light.moves(now));
         let going: Vec<_> = going.chain(&self.waiting).collect();
         self.between.retain(|told| {
@@ -2698,6 +2770,46 @@ mod tests {
         Letter { id, ..letter }
     }
 
+    /// S35: both ends of a message between two machines are known by the id
+    /// the one that got it gave, and a session with no name there has none.
+    #[test]
+    fn a_message_between_machines_is_known_by_the_id_of_its_other_end() {
+        let remote = |machine: &str, id: Value| json!({"messageId": id, "machine": machine, "activationId": "act-1"});
+        let wrote = |label: &str, id: Value| {
+            let about = json!({"messageId": "here", "recipientSessionId": "studio.app/act-1",
+                "recipientLabel": label, "message": "Hi", "remote": remote("studio.app", id)});
+            let mut told = told(
+                "orchestrator_send_message",
+                json!({"message": "Hi"}),
+                json!({"gentleAgents": about}),
+            );
+            told.remove(0)
+        };
+        let to = |machine: &str, session: Option<&str>| End::Linked {
+            machine: machine.into(),
+            session: session.map(str::to_owned),
+        };
+        let sent = |to| letter(End::Itself, to, Said::Message, "Hi");
+        assert_eq!(
+            wrote("studio.app / Backend", json!("m")),
+            known(sent(to("studio", Some("Backend"))), "m")
+        );
+        assert_eq!(
+            wrote("studio.app / act-1", Value::Null),
+            sent(to("studio", None))
+        );
+        // One linked by hand is called as its person called it.
+        let about =
+            json!({"recipientLabel": "", "message": "Hi", "remote": remote("workbox", json!("m"))});
+        let got = Letter::received(
+            "gentle-agents.orchestrator-message",
+            &json!({"gentleAgents": about}),
+            "Message from an agent",
+        );
+        let from = letter(to("workbox", None), End::Itself, Said::Message, "Hi");
+        assert_eq!(got, Some(known(from, "m")));
+    }
+
     /// S28: only what one really tells another is a message, and it says who,
     /// to whom and what.
     #[test]
@@ -2998,6 +3110,36 @@ mod tests {
         assert_eq!(going(&traffic).len(), 4);
         traffic.step(9640, all);
         assert_eq!(going(&traffic).len(), 6);
+    }
+
+    /// S35: one end alone lights nothing and unties nobody, and both are one
+    /// message between the two that told it.
+    #[test]
+    fn two_ends_of_a_message_are_one() {
+        let mut traffic = Traffic::default();
+        for to in 2..=7 {
+            traffic.tell(message(1, to, "before"), None, true, 0);
+        }
+        traffic.step(0, |_| false);
+        traffic.step(WAITS, |_| false);
+        let ends = |text: &str| {
+            let mut ends = [message(1, 7, text), message(1, 7, text)];
+            (ends[0].to, ends[1].from) = (Party::Away, Party::Away);
+            (ends[0].names.1, ends[1].names.0) = ("there".into(), "here".into());
+            ends
+        };
+        let id = || Some("m".to_owned());
+        let [sent, got] = ends("now");
+        traffic.tell_end(got.clone(), id(), true, WAITS);
+        traffic.tell_end(got, id(), true, WAITS);
+        traffic.step(WAITS, |_| true);
+        assert!(traffic.lights().is_empty());
+        traffic.tell_end(sent, id(), true, WAITS);
+        traffic.step(WAITS, |_| true);
+        assert_eq!(going(&traffic), [("7".into(), "now".into(), 1)]);
+        assert_eq!(traffic.latest, Some(message(1, 7, "now")));
+        let tied: Vec<_> = traffic.between.iter().map(|told| told.to.clone()).collect();
+        assert_eq!(tied, [2, 3, 4, 5, 6, 7].map(Party::Session));
     }
 
     /// Only the last few that wrote to each other stay tied: the oldest leaves

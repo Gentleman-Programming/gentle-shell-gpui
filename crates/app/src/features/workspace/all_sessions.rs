@@ -399,7 +399,7 @@ fn listed_state(machine: &remote::Machine, info: &SessionInfo) -> (SessionState,
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
@@ -430,7 +430,7 @@ mod tests {
         )
     }
 
-    fn listed(id: &str, activity: Activity, cwd: Option<&str>) -> SessionInfo {
+    pub(in super::super) fn listed(id: &str, activity: Activity, cwd: Option<&str>) -> SessionInfo {
         SessionInfo {
             activity: Some(activity),
             since: Some(7),
@@ -440,11 +440,11 @@ mod tests {
     }
 
     /// Where the settings are, the other machine, and the servers' ends.
-    type Served = (crate::TestDir, SavedMachine, [Connection; 2]);
+    pub(in super::super) type Served = (crate::TestDir, SavedMachine, [Connection; 2]);
 
     /// This computer's server lists `here` and the machine `box`'s lists
     /// `there`. The connections are the servers' ends.
-    fn serve(
+    pub(in super::super) fn serve(
         here: Vec<SessionInfo>,
         there: Vec<SessionInfo>,
         cx: &mut VisualTestContext,
@@ -666,7 +666,7 @@ mod tests {
     }
 
     /// The tab of `key`, opened from the Command center.
-    fn opened(
+    pub(in super::super) fn opened(
         key: &SessionKey,
         workspace: &Entity<Workspace>,
         cx: &mut VisualTestContext,

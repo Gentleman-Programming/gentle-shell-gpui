@@ -59,6 +59,12 @@ pub fn linked_here(name: &str) -> bool {
         && fitting(name, '-', NAME_MOST).as_deref() == Some(name)
 }
 
+/// What a person calls the machine the intercom calls `name`.
+pub fn plain_machine(name: &str) -> &str {
+    let linked = linked_here(name).then(|| name.strip_suffix(LINKED));
+    linked.flatten().unwrap_or(name)
+}
+
 /// `text` in the letters the intercom takes, accents left out and `gap` for
 /// everything else, up to `most` of them; `None` when nothing is left.
 fn fitting(text: &str, gap: char, most: usize) -> Option<String> {

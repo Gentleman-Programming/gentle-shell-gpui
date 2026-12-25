@@ -139,7 +139,16 @@ impl CommandCenter {
                     }
                 }
             }
+            End::Linked { machine, session } => {
+                let name = match session {
+                    Some(session) => format!("{session} · {machine}"),
+                    None => language::text(cx, "command_center.agent_on").replace("{}", machine),
+                };
+                (Party::Away, name)
+            }
         };
+        let linked = [&letter.from, &letter.to];
+        let linked = linked.iter().any(|end| matches!(end, End::Linked { .. }));
         let ((from, writes), (to, gets)) = (party(&letter.from), party(&letter.to));
         let message = Message {
             from,
@@ -148,7 +157,12 @@ impl CommandCenter {
             said: letter.said,
             text: letter.text.clone(),
         };
-        self.tell(message, letter.id.clone(), cx);
+        if !linked {
+            return self.tell(message, letter.id.clone(), cx);
+        }
+        let (seen, now) = (self.shows, self.now(cx));
+        self.traffic.tell_end(message, letter.id.clone(), seen, now);
+        cx.notify();
     }
 
     /// The user's `text` reached the session `key`.
