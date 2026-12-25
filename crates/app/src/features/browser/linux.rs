@@ -7,7 +7,7 @@
 //! Wayland keeps the canvas in the browser Gentle Shell opened.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::c_ulong;
 use std::path::{Path, PathBuf};
 
@@ -60,23 +60,20 @@ fn website_data(app: Option<PathBuf>, profile: &Profile) -> Option<PathBuf> {
     }
 }
 
-/// A profile's context. wry writes cookies to disk only for a context with a
-/// folder.
-fn web_context(profile: &Profile) -> wry::WebContext {
-    let dir = website_data(crate::shared::data_dir::app(), profile);
-    wry::WebContext::new(dir.filter(|dir| can_keep_sign_ins(dir)))
-}
-
-/// Sign-ins are saved only where nobody else can read them; elsewhere they
-/// last until the app quits.
-fn can_keep_sign_ins(dir: &Path) -> bool {
-    keep_cookies_private(dir)
-        .inspect_err(|error| {
-            eprintln!(
-                "gentle-shell-gpui: sign-ins won't be saved, their file can't be private: {error}"
-            );
-        })
-        .is_ok()
+/// The folder a profile's context opens with. Without one wry takes WebKit's
+/// default store, which is Shared's: so Shared can go on without saving
+/// sign-ins, and any other profile would end up in Shared's data.
+fn context_folder(profile: &Profile, dir: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let error = match dir.as_deref().map(keep_cookies_private) {
+        Some(Ok(())) => return Ok(dir),
+        Some(Err(error)) => format!("its sign-ins can't be kept private: {error}"),
+        None => "it has no folder".to_string(),
+    };
+    if profile.is_shared() {
+        eprintln!("gentle-shell-gpui: Shared won't save sign-ins: {error}");
+        return Ok(None);
+    }
+    Err(format!("The browser could not open this profile: {error}."))
 }
 
 /// Sign-ins are the user's alone: WebKit would create the file readable by
@@ -245,11 +242,16 @@ impl NativeView {
             build(wry::WebViewBuilder::new())
         } else {
             CONTEXTS.with_borrow_mut(|contexts| {
-                let context = contexts
-                    .entry(profile.clone())
-                    .or_insert_with(|| web_context(profile));
-                build(wry::WebViewBuilder::new_with_web_context(context))
-            })
+                let context = match contexts.entry(profile.clone()) {
+                    Entry::Occupied(context) => context.into_mut(),
+                    Entry::Vacant(place) => {
+                        let dir = website_data(crate::shared::data_dir::app(), profile);
+                        let dir = context_folder(profile, dir)?;
+                        place.insert(wry::WebContext::new(dir))
+                    }
+                };
+                Ok::<_, String>(build(wry::WebViewBuilder::new_with_web_context(context)))
+            })?
         }
         .map_err(|error| {
             format!("The browser could not start: {error}. It needs WebKitGTK 4.1.")
@@ -417,9 +419,27 @@ mod tests {
         keep_cookies_private(&dir).unwrap();
         assert_eq!(mode(&file), 0o600);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a sign-in");
-        // No private file, no saved sign-ins.
-        assert!(can_keep_sign_ins(&dir));
-        assert!(!can_keep_sign_ins(&file));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn only_shared_opens_without_its_folder() {
+        let home = std::env::temp_dir().join(format!("gs-folder-{}", std::process::id()));
+        let good = home.join("agent");
+        // A file where the folder should be: nothing can be kept in it.
+        std::fs::create_dir_all(&home).unwrap();
+        let bad = home.join("not-a-folder");
+        std::fs::write(&bad, "").unwrap();
+        for profile in [Profile::Shared, Profile::Agent] {
+            assert_eq!(
+                context_folder(&profile, Some(good.clone())),
+                Ok(Some(good.clone()))
+            );
+        }
+        for dir in [Some(bad), None] {
+            assert_eq!(context_folder(&Profile::Shared, dir.clone()), Ok(None));
+            assert!(context_folder(&Profile::Agent, dir).is_err());
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 
