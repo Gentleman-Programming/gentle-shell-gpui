@@ -161,7 +161,8 @@ impl Drop for FlushDisplay {
 fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
     use webkit2gtk::{
         LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt as _, PolicyDecisionType,
-        SettingsExt as _, URIRequestExt as _, WebViewExt as _, glib::object::Cast as _,
+        SettingsExt as _, URIRequestExt as _, WebResourceExt as _, WebViewExt as _,
+        glib::object::{Cast as _, ObjectExt as _},
     };
     use wry::WebViewExtUnix as _;
     let page = webview.webview();
@@ -177,8 +178,8 @@ fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
     if let Some(agent) = safari(url) {
         name(&page, Some(&agent));
     }
-    // Before the request leaves, redirects included. Frames ask here too, so
-    // only the page's own load, below, goes back to WebKitGTK's name.
+    // Before the request leaves, redirects included. Frames ask here too, and
+    // nothing tells them apart yet: the signals below take the name back.
     page.connect_decide_policy({
         let safari = safari.clone();
         move |page, decision, kind| {
@@ -195,11 +196,51 @@ fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
             false
         }
     });
-    page.connect_load_changed(move |page, event| {
-        // Only now is the address the new page's when a page opened it itself.
-        if event == LoadEvent::Committed && page.uri().is_none_or(|url| safari(&url).is_none()) {
-            name(page, None);
+    // The name the page showing goes by.
+    let settle = {
+        let safari = safari.clone();
+        move |page: &webkit2gtk::WebView| {
+            if page.uri().is_none_or(|url| safari(&url).is_none()) {
+                name(page, None);
+            }
         }
+    };
+    page.connect_load_changed({
+        let settle = settle.clone();
+        move |page, event| {
+            // Only now is the address the new page's when a page opened it itself.
+            if event == LoadEvent::Committed {
+                settle(page);
+            }
+        }
+    });
+    // The page never got there and the one before stays.
+    page.connect_load_failed({
+        let (safari, settle) = (safari.clone(), settle.clone());
+        move |page, _, url, _| {
+            if safari(url).is_some() {
+                settle(page);
+            }
+            false
+        }
+    });
+    // A frame's request, redirects included, left with the name; the page
+    // around it keeps its own. (`sent-request` would say it all, but its
+    // binding aborts without a redirect.)
+    page.connect_resource_load_started(move |page, resource, _| {
+        if page.main_resource().as_ref() == Some(resource) {
+            return;
+        }
+        let (page, safari, settle) = (page.downgrade(), safari.clone(), settle.clone());
+        let sent = move |resource: &webkit2gtk::WebResource| {
+            if let Some(page) = page.upgrade()
+                && resource.uri().is_some_and(|url| safari(&url).is_some())
+            {
+                settle(&page);
+            }
+        };
+        sent(resource);
+        resource.connect_uri_notify(sent);
     });
 }
 
