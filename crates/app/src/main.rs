@@ -130,6 +130,8 @@ fn main() {
         prompt: prompt.clone(),
         url: url.clone(),
         device: None,
+        // Only a page is attributed to the caller's workspace.
+        from: url.as_ref().and_then(|_| instance::caller_folder()),
     };
     // `gentle-open` run by an agent shows the page in the app that started
     // the agent, whatever data folder the agent's environment implies.
@@ -202,5 +204,5 @@ fn main() {
             eprintln!("Could not copy Gentle Shell's settings to its new folder: {error}")
         }
     }
-    app::run(folder, prompt, url, requests);
+    app::run(folder, prompt, url, request.from, requests);
 }

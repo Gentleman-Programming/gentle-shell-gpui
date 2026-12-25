@@ -14,7 +14,9 @@ use crate::shared::button::ActionButton;
 use crate::shared::floating;
 use crate::shared::language;
 use gentle_core::browser::CardLayout;
+use gentle_core::page_owner;
 use gentle_core::web::same_page;
+use gentle_core::web_browsers::PageScope;
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Selectable};
@@ -35,6 +37,21 @@ impl BrowserDockRoom {
     }
 }
 
+/// Where the workspaces' folders lead, links resolved.
+#[derive(Default)]
+pub(super) struct Roots {
+    resolved: std::collections::HashMap<PathBuf, PathBuf>,
+    looking: std::collections::HashSet<PathBuf>,
+}
+
+/// A command's request for a page.
+struct Caller {
+    folder: PathBuf,
+    created: bool,
+    /// The workspaces the page got from it.
+    given: Vec<u64>,
+}
+
 /// One web page, shown (floating, or docked in the window's right column) or
 /// kept in the tray.
 pub(super) struct Stage {
@@ -47,6 +64,14 @@ pub(super) struct Stage {
     shown: bool,
     /// The agent pane that opened it, named in the tray.
     origin: Option<PaneId>,
+    /// The workspaces it belongs to ([`Space::id`]); empty while unknown.
+    spaces: Vec<u64>,
+    /// Requests for it whose workspaces a running lookup may still change.
+    callers: Vec<Caller>,
+    /// Out of view in the shown workspace: not drawn, its page kept alive.
+    elsewhere: bool,
+    /// Shown while out of view, so it still has no place among the cards.
+    untiled: bool,
     /// What the tray last drew for it: title and address. The page's own
     /// redraws only redraw the window when this changes.
     summary: (String, String),
@@ -65,8 +90,12 @@ impl Stage {
             .filter(|id| tab.state.contains(id) && panel.surface().read(cx).has_keyboard())
     }
 
+    fn in_view(&self) -> bool {
+        self.shown && !self.elsewhere
+    }
+
     fn card_shown(&self, cx: &App) -> bool {
-        self.shown && self.panel.read(cx).pane().is_none()
+        self.in_view() && self.panel.read(cx).pane().is_none()
     }
 
     /// The floating card, while shown.
@@ -111,6 +140,238 @@ fn address(url: &str) -> String {
 }
 
 impl Workspace {
+    // ── Which workspace each page is from ───────────────────────────────────
+
+    fn space_of(&self, pane: PaneId) -> Option<u64> {
+        self.pane_location(pane)
+            .map(|(space, _)| self.spaces[space].id)
+    }
+
+    /// Learn where the workspaces' folders lead: a command reports the folder
+    /// a link leads to, while a workspace may be the link. A new workspace's
+    /// is looked up when it is first drawn, all of them `again` on each
+    /// request (a link may change, a drive come back). A dead drive can hold
+    /// a lookup for good, so they run on threads of their own, one per folder.
+    fn resolve_roots(&mut self, again: bool, window: &mut Window, cx: &mut Context<Self>) {
+        for space in &self.spaces {
+            let root = &space.root;
+            if (!again && self.roots.resolved.contains_key(root))
+                || !self.roots.looking.insert(root.clone())
+            {
+                continue;
+            }
+            let root = root.clone();
+            let path = root.clone();
+            let lookup = cx
+                .background_executor()
+                .scheduler_executor()
+                .spawn_dedicated(move |_| async move { dunce::canonicalize(path) });
+            cx.spawn_in(window, async move |this, cx| {
+                let found = lookup.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.roots.looking.remove(&root);
+                    // Without an answer, what was known holds, or the folder
+                    // as written, until a request looks again.
+                    if let Ok(found) = found {
+                        this.roots.resolved.insert(root, found);
+                    } else if !this.roots.resolved.contains_key(&root) {
+                        this.roots.resolved.insert(root.clone(), root);
+                    }
+                    this.settle_callers(window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The page `id` was asked for from `folder`: it belongs to the workspaces
+    /// holding it, as known now, and again when the lookups end. `created`:
+    /// the page is new, so its Repository profile is that workspace's folder.
+    fn claim_for_caller(
+        &mut self,
+        id: u64,
+        folder: Option<PathBuf>,
+        created: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(folder), Some(stage)) =
+            (folder, self.stages.iter_mut().find(|stage| stage.id == id))
+        {
+            stage.callers.push(Caller {
+                folder,
+                created,
+                given: Vec::new(),
+            });
+            self.resolve_roots(true, window, cx);
+        }
+        self.settle_callers(window, cx);
+    }
+
+    /// Give each page still waiting for a lookup the workspaces of its
+    /// callers' folders, in place of those it got before.
+    fn settle_callers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.roots.looking.is_empty();
+        for index in 0..self.stages.len() {
+            let mut callers = std::mem::take(&mut self.stages[index].callers);
+            for caller in &mut callers {
+                let owners = self.spaces_at(&caller.folder);
+                let stage = &mut self.stages[index];
+                stage.spaces.retain(|id| !caller.given.contains(id));
+                caller.given = owners;
+                caller.given.retain(|id| !stage.spaces.contains(id));
+                stage.spaces.extend(&caller.given);
+                if caller.created
+                    && let Some(space) = self
+                        .spaces
+                        .iter()
+                        .find(|space| caller.given.contains(&space.id))
+                {
+                    let root = space.root.display().to_string();
+                    stage
+                        .panel
+                        .update(cx, |panel, _| panel.set_repository(Some(root)));
+                }
+            }
+            if !last {
+                self.stages[index].callers = callers;
+            }
+        }
+        self.sync_page_scope(window, cx);
+        cx.notify();
+    }
+
+    /// The workspaces a command run in `folder` belongs to.
+    fn spaces_at(&self, folder: &Path) -> Vec<u64> {
+        let roots: Vec<_> = self
+            .spaces
+            .iter()
+            .map(|space| {
+                self.roots
+                    .resolved
+                    .get(&space.root)
+                    .unwrap_or(&space.root)
+                    .to_string_lossy()
+            })
+            .collect();
+        let roots: Vec<&str> = roots.iter().map(|root| root.as_ref()).collect();
+        page_owner::owners(&folder.to_string_lossy(), &roots)
+            .into_iter()
+            .map(|index| self.spaces[index].id)
+            .collect()
+    }
+
+    /// The open workspaces a page is from: the one holding its pane, else
+    /// those that opened it.
+    fn page_spaces(&self, stage: &Stage, cx: &App) -> Vec<&Space> {
+        if let Some(pane) = stage.panel.read(cx).pane()
+            && let Some((space, _)) = self.pane_location(pane)
+        {
+            return vec![&self.spaces[space]];
+        }
+        self.spaces
+            .iter()
+            .filter(|space| stage.spaces.contains(&space.id))
+            .collect()
+    }
+
+    fn claim_stage(
+        &mut self,
+        id: u64,
+        spaces: impl IntoIterator<Item = u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(stage) = self.stages.iter_mut().find(|stage| stage.id == id) else {
+            return;
+        };
+        for space in spaces {
+            // Asked for here, so no lookup takes it back.
+            for caller in &mut stage.callers {
+                caller.given.retain(|given| *given != space);
+            }
+            if !stage.spaces.contains(&space) {
+                stage.spaces.push(space);
+                cx.notify();
+            }
+        }
+        self.sync_page_scope(window, cx);
+    }
+
+    /// A page `gentle-open` asked for from the folder `from`. Opened outside
+    /// the app it touches no card, so none changes workspace.
+    pub(super) fn open_caller_page(
+        &mut self,
+        url: String,
+        from: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outside = external::agent_pages(cx).outside();
+        self.open_agent_page(url.clone(), None, false, window, cx);
+        if !outside && let Some((id, _)) = self.stage_for(&url, cx) {
+            self.claim_for_caller(id, from, false, window, cx);
+        }
+    }
+
+    /// Before a page leaves its pane: it stays in that pane's workspace,
+    /// where the pane may have been moved to.
+    pub(super) fn keep_pane_space(&mut self, panel: &Entity<BrowserPanel>, pane: PaneId) {
+        let Some(space) = self.space_of(pane) else {
+            return;
+        };
+        if let Some(stage) = self.stages.iter_mut().find(|stage| stage.panel == *panel)
+            && !stage.spaces.contains(&space)
+        {
+            stage.spaces.push(space);
+        }
+    }
+
+    /// Put each page in or out of view for the shown workspace and the
+    /// "Show pages" setting.
+    pub(super) fn sync_page_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resolve_roots(false, window, cx);
+        let scoped = external::page_scope(cx) == PageScope::Workspace;
+        let current = self.space().map(|space| space.id);
+        let elsewhere: Vec<bool> = self
+            .stages
+            .iter()
+            .map(|stage| {
+                let spaces = self.page_spaces(stage, cx);
+                scoped
+                    && !spaces.is_empty()
+                    && !spaces.iter().any(|space| Some(space.id) == current)
+            })
+            .collect();
+        let mut retile = false;
+        let mut returned = false;
+        for (stage, elsewhere) in self.stages.iter_mut().zip(elsewhere) {
+            returned |= stage.elsewhere && !elsewhere;
+            stage.elsewhere = elsewhere;
+            if !elsewhere && std::mem::take(&mut stage.untiled) {
+                retile |= stage.shown;
+            }
+        }
+        if retile || (returned && self.cards_stacked(cx)) {
+            self.tile_stages(window, cx);
+        }
+    }
+
+    /// Whether a floating card sits exactly on another: each workspace lays
+    /// out its own, so they may have taken the same corner.
+    fn cards_stacked(&self, cx: &App) -> bool {
+        let frames: Vec<_> = self
+            .stages
+            .iter()
+            .filter(|stage| stage.card_shown(cx) && !stage.docked(cx))
+            .map(|stage| stage.panel.read(cx).frame())
+            .collect();
+        frames
+            .iter()
+            .enumerate()
+            .any(|(i, frame)| frames[..i].contains(frame))
+    }
+
     // ── Opening ─────────────────────────────────────────────────────────────
 
     /// The card already showing `url` ([`same_page`]), whoever opened it:
@@ -135,6 +396,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some((id, entity)) = self.stage_for(&url, cx) {
+            let space = origin.and_then(|pane| self.space_of(pane));
+            self.claim_stage(id, space, window, cx);
             if !entity.read(cx).is_design() {
                 entity.update(cx, |panel, cx| panel.navigate(url, None, cx));
             }
@@ -218,6 +481,9 @@ impl Workspace {
             .find(|stage| stage.panel.read(cx).is_design())
             .map(|stage| (stage.id, stage.panel.clone()))
             .or_else(|| self.stage_for(&url, cx));
+        if let Some((id, _)) = &found {
+            self.claim_stage(*id, self.space_of(origin), window, cx);
+        }
         let outside = external::agent_pages(cx).outside();
         let card = match found {
             Some((id, panel))
@@ -258,7 +524,10 @@ impl Workspace {
 
     fn new_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| BrowserPanel::blank(window, cx));
+        let id = self.next_stage;
         self.add_stage(panel, None, true, window, cx);
+        let here = self.space().map(|space| space.id);
+        self.claim_stage(id, here, window, cx);
     }
 
     fn add_stage(
@@ -296,6 +565,8 @@ impl Workspace {
                                         this.toggle_pane_zoom(window, cx);
                                     }
                                 }
+                                let here = this.space().map(|space| space.id);
+                                this.claim_stage(existing, here, window, cx);
                                 this.set_stage_shown(existing, true, window, cx);
                             }
                             _ => {
@@ -353,6 +624,7 @@ impl Workspace {
             });
         }
         let summary = Stage::summary(&panel, cx);
+        let spaces = origin.and_then(|pane| self.space_of(pane));
         let mut stage = Stage {
             id,
             dock_slot: id,
@@ -360,13 +632,17 @@ impl Workspace {
             panel,
             shown: false,
             origin,
+            spaces: spaces.into_iter().collect(),
+            callers: Vec::new(),
+            elsewhere: false,
+            untiled: false,
             summary,
             _subscriptions: subscriptions,
         };
         stage.set_shown(shown, cx);
         self.stages.push(stage);
         if shown {
-            self.tile_stages(window, cx);
+            self.place_shown(self.stages.len() - 1, window, cx);
         }
         cx.notify();
     }
@@ -396,7 +672,7 @@ impl Workspace {
         let location = (self.current, self.tab().map(|t| t.id));
         for stage in &self.stages {
             if stage.shown && stage.panel.read(cx).is_maximized() {
-                if stage.maximized_in.is_some_and(|origin| origin != location) {
+                if stage.elsewhere || stage.maximized_in.is_some_and(|origin| origin != location) {
                     stage.panel.update(cx, |panel, cx| panel.restore(cx));
                 } else {
                     return Some(stage.panel.clone());
@@ -435,16 +711,32 @@ impl Workspace {
             }
             return;
         }
+        let was_in_view = stage.in_view();
         stage.set_shown(shown, cx);
-        self.tile_stages(window, cx);
+        stage.untiled = false;
+        if shown {
+            self.place_shown(index, window, cx);
+        } else if was_in_view {
+            self.tile_stages(window, cx);
+        }
         cx.notify();
+    }
+
+    /// Lay out a card just shown, or leave that for when it comes into view.
+    fn place_shown(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_page_scope(window, cx);
+        let stage = &mut self.stages[index];
+        stage.untiled = stage.elsewhere;
+        if !stage.elsewhere {
+            self.tile_stages(window, cx);
+        }
     }
 
     fn hide_all_stages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown: Vec<_> = self
             .stages
             .iter()
-            .filter(|s| s.shown)
+            .filter(|s| s.in_view())
             .map(|s| s.id)
             .collect();
         for id in shown {
@@ -462,7 +754,7 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.detach_browser(&stage.panel, window, cx);
-        if stage.shown {
+        if stage.in_view() {
             self.tile_stages(window, cx);
         }
         cx.notify();
@@ -487,7 +779,7 @@ impl Workspace {
     /// the switcher's card commands.
     pub(super) fn focused_card(&self, window: &Window, cx: &App) -> Option<BrowserCard> {
         let stage = self.stages.iter().find(|stage| {
-            stage.shown
+            stage.in_view()
                 && !stage.panel.read(cx).responsive_suspended()
                 && stage.panel.read(cx).has_keyboard(window, cx)
         })?;
@@ -505,7 +797,7 @@ impl Workspace {
     pub(super) fn card_maximized(&self, cx: &App) -> bool {
         self.stages.iter().any(|stage| {
             let panel = stage.panel.read(cx);
-            stage.shown
+            stage.in_view()
                 && !panel.responsive_suspended()
                 && panel.mode() == floating::Mode::Floating
                 && panel.is_maximized()
@@ -545,6 +837,7 @@ impl Workspace {
     pub fn browser_request(
         &mut self,
         op: serde_json::Value,
+        from: Option<PathBuf>,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -589,77 +882,13 @@ impl Workspace {
                     let _ = reply.send(answer);
                     return;
                 }
-                let profile = profile.as_deref().map(Profile::parse);
-                let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
-                // No page by that name, but one already shows the URL (the
-                // design canvas, a `gentle-open` page): the agent takes that
-                // card instead of opening a second one on the same page.
-                let same = match (&found, &url) {
-                    (None, Some(url)) => self.stage_for(url, cx),
-                    _ => None,
+                let page = DrivenPage {
+                    name,
+                    url,
+                    profile: profile.as_deref().map(Profile::parse),
+                    show,
                 };
-                let (id, panel) = match (found, same) {
-                    (Some((id, panel)), _) => {
-                        panel.update(cx, |panel, cx| {
-                            if let Some(profile) = profile {
-                                panel.set_profile(profile, cx);
-                            }
-                            panel.set_driven(true, cx);
-                            if let Some(url) = url
-                                && !same_page(panel.url(), &url)
-                            {
-                                panel.navigate(url, None, cx);
-                            }
-                        });
-                        (id, panel)
-                    }
-                    (None, Some((id, panel))) => {
-                        panel.update(cx, |panel, cx| {
-                            // A card another agent named keeps its name;
-                            // the answer's `tab` says which it is.
-                            if panel.name().is_none() {
-                                panel.set_name(name.clone(), cx);
-                            }
-                            if let Some(profile) = profile {
-                                panel.set_profile(profile, cx);
-                            }
-                            panel.set_driven(true, cx);
-                        });
-                        (id, panel)
-                    }
-                    (None, None) => {
-                        let Some(url) = url else {
-                            let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
-                            return;
-                        };
-                        let root = self.root().display().to_string();
-                        let panel = cx.new(|cx| {
-                            let mut panel = BrowserPanel::new(url, None, cx);
-                            panel.set_name(name.clone(), cx);
-                            panel.set_repository(Some(root));
-                            panel.set_profile(profile.unwrap_or(Profile::Agent), cx);
-                            panel.set_driven(true, cx);
-                            panel
-                        });
-                        let id = self.next_stage;
-                        self.add_stage(panel.clone(), None, show, window, cx);
-                        (id, panel)
-                    }
-                };
-                if show {
-                    self.set_stage_shown(id, true, window, cx);
-                }
-                let tab = self.tab_label(id, cx);
-                let surface = panel.read(cx).surface().clone();
-                cx.spawn_in(window, async move |_, cx| {
-                    let mut answer =
-                        crate::features::browser::automation::opened(surface, cx).await;
-                    if let Some(state) = answer.get_mut("ok") {
-                        state["tab"] = json!(tab);
-                    }
-                    let _ = reply.send(answer);
-                })
-                .detach();
+                self.open_driven(page, from, reply, window, cx);
             }
             other => {
                 let tab = other.tab().unwrap_or_default().to_string();
@@ -688,6 +917,11 @@ impl Workspace {
                         }
                         // The user picks on a page they can see.
                         if matches!(op, Op::Pick { .. }) {
+                            // A page in a pane is revealed where it is.
+                            if panel.read(cx).pane().is_none() {
+                                let here = self.space().map(|space| space.id);
+                                self.claim_stage(id, here, window, cx);
+                            }
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
@@ -707,6 +941,115 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// `gentle-browser open`, run in the folder `from`. Answers once the
+    /// page loaded.
+    fn open_driven(
+        &mut self,
+        page: DrivenPage,
+        from: Option<PathBuf>,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::browser::{Profile, error};
+        let DrivenPage {
+            name,
+            url,
+            profile,
+            show,
+        } = page;
+        let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
+        // No page by that name, but one already shows the URL (the
+        // design canvas, a `gentle-open` page): the agent takes that
+        // card instead of opening a second one on the same page.
+        let same = match (&found, &url) {
+            (None, Some(url)) => self.stage_for(url, cx),
+            _ => None,
+        };
+        let mut created = false;
+        let (id, panel) = match (found, same) {
+            (Some((id, panel)), _) => {
+                panel.update(cx, |panel, cx| {
+                    if let Some(profile) = profile {
+                        panel.set_profile(profile, cx);
+                    }
+                    panel.set_driven(true, cx);
+                    if let Some(url) = url
+                        && !same_page(panel.url(), &url)
+                    {
+                        panel.navigate(url, None, cx);
+                    }
+                });
+                (id, panel)
+            }
+            (None, Some((id, panel))) => {
+                panel.update(cx, |panel, cx| {
+                    // A card another agent named keeps its name;
+                    // the answer's `tab` says which it is.
+                    if panel.name().is_none() {
+                        panel.set_name(name.clone(), cx);
+                    }
+                    if let Some(profile) = profile {
+                        panel.set_profile(profile, cx);
+                    }
+                    panel.set_driven(true, cx);
+                });
+                (id, panel)
+            }
+            (None, None) => {
+                let Some(url) = url else {
+                    let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
+                    return;
+                };
+                created = true;
+                let root = self.root().display().to_string();
+                let panel = cx.new(|cx| {
+                    let mut panel = BrowserPanel::new(url, None, cx);
+                    panel.set_name(name.clone(), cx);
+                    panel.set_repository(Some(root));
+                    panel.set_profile(profile.unwrap_or(Profile::Agent), cx);
+                    panel.set_driven(true, cx);
+                    panel
+                });
+                let id = self.next_stage;
+                self.add_stage(panel.clone(), None, false, window, cx);
+                (id, panel)
+            }
+        };
+        self.claim_for_caller(id, from, created, window, cx);
+        // Showing a page in a pane goes to that pane: not from another
+        // workspace, where the user is doing something else.
+        let away = panel.read(cx).pane().is_some()
+            && self
+                .stages
+                .iter()
+                .any(|stage| stage.id == id && stage.elsewhere);
+        if show && !away {
+            self.set_stage_shown(id, true, window, cx);
+        }
+        let surface = panel.read(cx).surface().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut answer = crate::features::browser::automation::opened(surface, cx).await;
+            // Loading takes a while: the user may have changed workspace, or
+            // closed this page or one before it, which changes its number.
+            let state = this.update_in(cx, |this, window, cx| {
+                this.sync_page_scope(window, cx);
+                let stage = this.stages.iter().find(|stage| stage.id == id)?;
+                Some((this.tab_label(id, cx), stage.in_view()))
+            });
+            if let Ok(Some((tab, shown))) = state {
+                if let Some(page) = answer.get_mut("ok") {
+                    page["tab"] = serde_json::json!(tab);
+                    page["shown"] = serde_json::json!(shown);
+                }
+            } else {
+                answer = error("closed", "the page was closed");
+            }
+            let _ = reply.send(answer);
+        })
+        .detach();
     }
 
     /// A page by the name it was opened with, or its number in `tabs`.
@@ -743,7 +1086,7 @@ impl Workspace {
                     "tab": self.tab_label(stage.id, cx),
                     "url": panel.url(),
                     "title": panel.title(cx),
-                    "shown": stage.shown,
+                    "shown": stage.in_view(),
                     "driven": panel.is_driven(),
                     "profile": panel.profile(cx).key(),
                 })
@@ -773,7 +1116,7 @@ impl Workspace {
                     tab.is_some_and(|tab| tab.state.contains(&id))
                         && pane_zoom.is_none_or(|target| target == id)
                 } else {
-                    browser_pane_zoom.is_none() && !panel.responsive_suspended()
+                    !stage.elsewhere && browser_pane_zoom.is_none() && !panel.responsive_suspended()
                 };
                 if visible {
                     drawn.push(stage);
@@ -1319,11 +1662,11 @@ impl Workspace {
 
     // ── The tray ────────────────────────────────────────────────────────────
 
-    /// The title bar's Pages button: open a new page or manage existing cards.
-    pub(super) fn render_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows: Vec<TrayRow> = self
-            .stages
+    fn tray_rows(&self, cx: &App) -> Vec<TrayRow> {
+        let named = external::page_scope(cx) == PageScope::All;
+        self.stages
             .iter()
+            .filter(|stage| !stage.elsewhere)
             .map(|stage| {
                 let (title, mut status) = stage.summary.clone();
                 let suspended = stage.panel.read(cx).responsive_suspended();
@@ -1333,24 +1676,44 @@ impl Workspace {
                         language::text(cx, "workspace.browser.suspended")
                     ));
                 }
+                let source: SharedString = stage
+                    .origin
+                    .map(|origin| self.pane_title(origin))
+                    .unwrap_or_default();
+                let mut meta = status;
+                if named {
+                    let names: Vec<&str> = self
+                        .page_spaces(stage, cx)
+                        .iter()
+                        .map(|space| space.name.as_str())
+                        .collect();
+                    if !names.is_empty() {
+                        meta = format!("{} · {meta}", names.join(", "));
+                    }
+                }
+                if !source.is_empty() {
+                    meta.push_str(&format!(" · {source}"));
+                }
                 TrayRow {
                     id: stage.id,
                     design: stage.panel.read(cx).is_design(),
                     title,
-                    status,
+                    meta,
                     color: if stage.shown && !suspended {
                         ui::accent()
                     } else {
                         ui::faint()
                     },
-                    source: stage
-                        .origin
-                        .map(|origin| self.pane_title(origin))
-                        .unwrap_or_default(),
+                    source,
                     shown: stage.shown,
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// The title bar's Pages button: open a new page or manage existing cards.
+    pub(super) fn render_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rows = self.tray_rows(cx);
         let count = rows.len();
         let weak = cx.entity().downgrade();
         Some(
@@ -1379,15 +1742,24 @@ impl Workspace {
     }
 }
 
+/// The page a `gentle-browser open` asks for.
+struct DrivenPage {
+    name: Option<String>,
+    url: Option<String>,
+    profile: Option<gentle_core::browser::Profile>,
+    show: bool,
+}
+
 /// What the tray shows for one stage, captured when the window draws.
 #[derive(Clone)]
 struct TrayRow {
     id: u64,
     design: bool,
     title: String,
-    status: String,
+    /// The row's second line.
+    meta: String,
     color: Hsla,
-    /// The agent tab that opened it.
+    /// The agent tab that opened it, whole in the row's tooltip.
     source: SharedString,
     shown: bool,
 }
@@ -1471,15 +1843,11 @@ fn tray_panel(
         } else {
             IconName::Globe
         };
-        let mut meta = row.source.to_string();
-        if !meta.is_empty() {
-            meta.push_str("  ·  ");
-        }
-        meta.push_str(&row.status);
         let open = pick.clone();
         let toggle = workspace.clone();
         let close = workspace.clone();
         let shown = row.shown;
+        let source = row.source;
         h_flex()
             .id(("instance", id as usize))
             .w_full()
@@ -1515,6 +1883,9 @@ fn tray_panel(
                     .min_w_0()
                     .gap_0p5()
                     .cursor_pointer()
+                    .when(!source.is_empty(), |d| {
+                        d.tooltip(move |window, cx| ui::tooltip(source.clone()).build(window, cx))
+                    })
                     .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
                         open(Some(id), state, window, cx);
                     }))
@@ -1530,7 +1901,7 @@ fn tray_panel(
                             .text_size(rems(11. / 16.))
                             .text_color(ui::faint())
                             .truncate()
-                            .child(meta),
+                            .child(row.meta),
                     )
                     .test_support(),
             )
@@ -1762,6 +2133,7 @@ mod tests {
                     _surge_end: None,
                     stages: Vec::new(),
                     next_stage: 1,
+                    roots: Default::default(),
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
@@ -3369,7 +3741,7 @@ mod tests {
     fn browser_open(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
         let (reply, _answer) = std::sync::mpsc::channel();
         let op = serde_json::json!({"op": "open", "url": CANVAS, "name": "gentle-design"});
-        workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+        workspace.update(cx, |w, cx| w.browser_request(op, None, reply, window, cx));
     }
 
     /// What the agent in the bug report did: the design tool opened the
@@ -3405,7 +3777,7 @@ mod tests {
             let placeholder = "http://localhost:${PORT}/";
             let mut ask = |op: serde_json::Value| {
                 let (reply, answer) = std::sync::mpsc::channel();
-                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                workspace.update(cx, |w, cx| w.browser_request(op, None, reply, window, cx));
                 answer.try_recv().ok()
             };
             let unloadable =
@@ -3528,7 +3900,7 @@ mod tests {
             workspace.update(cx, |w, cx| w.set_stage_shown(1, false, window, cx));
             let (reply, _answer) = std::sync::mpsc::channel();
             let op = serde_json::json!({"op": "open", "url": CANVAS, "show": false});
-            workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+            workspace.update(cx, |w, cx| w.browser_request(op, None, reply, window, cx));
             assert!(!workspace.read(cx).stages[0].shown);
             canvas_opened(workspace, window, cx);
             let workspace = workspace.read(cx);
@@ -3567,6 +3939,724 @@ mod tests {
         assert!(opens(reopen(), second * 20));
         assert!(opens(open(), second * 30));
         assert!(!opens(CanvasNotice::Stopped, second * 40));
+    }
+
+    // ── Pages per workspace ─────────────────────────────────────────────────
+
+    use super::super::PaneId;
+    use gentle_core::web_browsers::PageScope;
+    use gpui_kit::VisualTestContext;
+
+    const DEV: &str = "http://localhost:3000/";
+
+    fn scoped(name: &str) -> bool {
+        super::super::view::tests::isolated(&format!("features::workspace::stages::tests::{name}"))
+    }
+
+    /// Workspaces A (shown) and B, each with an agent tab; returns the panes.
+    fn two_workspaces(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext, PaneId, PaneId) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1800.), gpui_kit::px(900.)));
+        let (a, b) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            super::external::set_test_page_scope(PageScope::Workspace, cx);
+            ws.update(cx, |w, cx| {
+                w.switch_workspace(1, window, cx);
+                w.open_agent_tab(w.root(), window, cx);
+                let b = w.focused_pane().unwrap();
+                w.switch_workspace(0, window, cx);
+                w.open_agent_tab(w.root(), window, cx);
+                (w.focused_pane().unwrap(), b)
+            })
+        });
+        cx.run_until_parked();
+        (ws, cx, a, b)
+    }
+
+    fn act<R>(
+        ws: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        f: impl FnOnce(&mut Workspace, &mut Window, &mut gpui_kit::Context<Workspace>) -> R,
+    ) -> R {
+        let out = cx.update(|window, cx| ws.update(cx, |w, cx| f(w, window, cx)));
+        cx.run_until_parked();
+        out
+    }
+
+    fn switch(ws: &Entity<Workspace>, cx: &mut VisualTestContext, index: usize) {
+        act(ws, cx, |w, window, cx| {
+            w.switch_workspace(index, window, cx)
+        });
+    }
+
+    fn scope(ws: &Entity<Workspace>, cx: &mut VisualTestContext, scope: PageScope) {
+        act(ws, cx, |_, _, cx| {
+            super::external::set_test_page_scope(scope, cx);
+            cx.notify();
+        });
+    }
+
+    /// The tray's rows: page id and second line.
+    fn rows(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(u64, String)> {
+        act(ws, cx, |w, _, cx| {
+            w.tray_rows(cx)
+                .into_iter()
+                .map(|r| (r.id, r.meta))
+                .collect()
+        })
+    }
+
+    fn row(id: u64, meta: &str) -> (u64, String) {
+        (id, meta.to_string())
+    }
+
+    /// Whether the card of page `index` is part of the window.
+    fn drawn(ws: &Entity<Workspace>, cx: &mut VisualTestContext, index: usize) -> bool {
+        act(ws, cx, |w, _, cx| {
+            w.visible_browser_dock(cx).contains(&index) || w.stages[index].element(cx).is_some()
+        })
+    }
+
+    #[gpui::test]
+    fn a_workspaces_cards_leave_and_return_without_being_closed(cx: &mut TestAppContext) {
+        if scoped("a_workspaces_cards_leave_and_return_without_being_closed") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), true, window, cx)
+        });
+        let surface = act(&ws, &mut cx, |w, _, cx| {
+            w.stages[0].panel.read(cx).surface().clone()
+        });
+        assert!(drawn(&ws, &mut cx, 0));
+        assert!(!surface.read_with(&cx, |s, _| s.is_covered()));
+        // The address first: it is what a narrow row keeps.
+        let title = act(&ws, &mut cx, |w, _, _| w.pane_title(a));
+        assert_eq!(
+            rows(&ws, &mut cx),
+            [row(1, &format!("localhost:3000/ · {title}"))]
+        );
+
+        switch(&ws, &mut cx, 1);
+        assert!(!drawn(&ws, &mut cx, 0));
+        assert!(surface.read_with(&cx, |s, _| s.is_covered()));
+        assert_eq!(rows(&ws, &mut cx), []);
+        ws.read_with(&cx, |w, _| {
+            assert!(w.stages[0].shown, "the preference is kept");
+        });
+
+        switch(&ws, &mut cx, 0);
+        assert!(drawn(&ws, &mut cx, 0));
+        assert!(!surface.read_with(&cx, |s, _| s.is_covered()));
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages[0].panel.read(cx).surface(), &surface);
+        });
+    }
+
+    #[gpui::test]
+    fn all_workspaces_keeps_every_card_and_names_where_each_is_from(cx: &mut TestAppContext) {
+        if scoped("all_workspaces_keeps_every_card_and_names_where_each_is_from") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), true, window, cx)
+        });
+        scope(&ws, &mut cx, PageScope::All);
+        switch(&ws, &mut cx, 1);
+        assert!(drawn(&ws, &mut cx, 0));
+        let title = act(&ws, &mut cx, |w, _, _| w.pane_title(a));
+        assert!(!title.is_empty());
+        let from = |name: &str| row(1, &format!("{name} · localhost:3000/ · {title}"));
+        assert_eq!(rows(&ws, &mut cx), [from("A")]);
+        act(&ws, &mut cx, |w, _, cx| {
+            w.rename_workspace(0, "Shop".into(), cx)
+        });
+        assert_eq!(rows(&ws, &mut cx), [from("Shop")]);
+        // The tooltip has the whole title when the row cuts it.
+        act(&ws, &mut cx, |w, _, cx| {
+            assert_eq!(w.tray_rows(cx)[0].source, title)
+        });
+    }
+
+    #[gpui::test]
+    fn a_page_of_no_known_workspace_shows_everywhere(cx: &mut TestAppContext) {
+        if scoped("a_page_of_no_known_workspace_shows_everywhere") {
+            return;
+        }
+        let (ws, mut cx, _, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), None, true, window, cx);
+            w.open_web(CANVAS.into(), Some(b), false, window, cx);
+        });
+        for index in [1, 0] {
+            switch(&ws, &mut cx, index);
+            assert!(drawn(&ws, &mut cx, 0));
+        }
+        assert_eq!(rows(&ws, &mut cx), [row(1, "localhost:3000/")]);
+        // B closed: its page has no workspace left.
+        act(&ws, &mut cx, |w, window, cx| {
+            w.delete_workspace(1, window, cx)
+        });
+        assert_eq!(rows(&ws, &mut cx).len(), 2);
+        scope(&ws, &mut cx, PageScope::All);
+        assert_eq!(
+            rows(&ws, &mut cx),
+            [
+                row(1, "localhost:3000/"),
+                row(2, "127.0.0.1:59156/fGw3aH90fb17vXLE/")
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_page_keeps_its_workspace_after_its_tab_closes(cx: &mut TestAppContext) {
+        if scoped("a_page_keeps_its_workspace_after_its_tab_closes") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), false, window, cx);
+            w.close_tab_now(0, window, cx);
+            assert!(w.pane_location(a).is_none());
+        });
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
+        switch(&ws, &mut cx, 1);
+        assert_eq!(rows(&ws, &mut cx), []);
+    }
+
+    #[gpui::test]
+    fn a_url_two_workspaces_open_is_one_card_in_both(cx: &mut TestAppContext) {
+        if scoped("a_url_two_workspaces_open_is_one_card_in_both") {
+            return;
+        }
+        let (ws, mut cx, a, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), false, window, cx);
+            w.open_web(DEV.into(), Some(b), false, window, cx);
+            w.open_web(CANVAS.into(), Some(a), false, window, cx);
+            let notice = CanvasNotice::Open {
+                url: CANVAS.into(),
+                refreshed: false,
+            };
+            w.show_design_canvas(notice, b, window, cx);
+        });
+        for index in [1, 0] {
+            switch(&ws, &mut cx, index);
+            assert_eq!(rows(&ws, &mut cx).len(), 2);
+        }
+        scope(&ws, &mut cx, PageScope::All);
+        assert!(
+            rows(&ws, &mut cx)[0]
+                .1
+                .starts_with("A, B · localhost:3000/")
+        );
+    }
+
+    /// The user asks for another workspace's page from a new page's address.
+    #[gpui::test]
+    fn an_address_of_another_workspaces_page_adds_this_one(cx: &mut TestAppContext) {
+        if scoped("an_address_of_another_workspaces_page_adds_this_one") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), false, window, cx)
+        });
+        switch(&ws, &mut cx, 1);
+        open_blank(&mut cx);
+        cx.simulate_input(DEV);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(drawn(&ws, &mut cx, 0));
+        let listed = rows(&ws, &mut cx);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].1.starts_with("localhost:3000/"));
+    }
+
+    #[gpui::test]
+    fn hide_all_leaves_other_workspaces_cards_shown(cx: &mut TestAppContext) {
+        if scoped("hide_all_leaves_other_workspaces_cards_shown") {
+            return;
+        }
+        let (ws, mut cx, a, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            w.open_web(CANVAS.into(), Some(b), true, window, cx);
+            w.hide_all_stages(window, cx);
+        });
+        ws.read_with(&cx, |w, _| {
+            assert!(!w.stages[0].shown);
+            assert!(w.stages[1].shown);
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_page_belongs_to_the_active_workspace(cx: &mut TestAppContext) {
+        if scoped("a_new_page_belongs_to_the_active_workspace") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        switch(&ws, &mut cx, 1);
+        open_blank(&mut cx);
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
+        switch(&ws, &mut cx, 0);
+        assert_eq!(rows(&ws, &mut cx), []);
+        assert!(!drawn(&ws, &mut cx, 0));
+    }
+
+    #[gpui::test]
+    fn a_maximized_card_does_not_cover_another_workspace(cx: &mut TestAppContext) {
+        if scoped("a_maximized_card_does_not_cover_another_workspace") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            super::set_card_layout(
+                super::CardLayout {
+                    docked: false,
+                    ..Default::default()
+                },
+                false,
+                cx,
+            );
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            panel.update(cx, |panel, cx| panel.maximize(window, cx));
+        });
+        ws.read_with(&cx, |w, cx| assert!(w.card_maximized(cx)));
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            assert!(!w.card_maximized(cx));
+            assert!(w.maximized_browser(cx).is_none());
+            assert!(w.focused_card(window, cx).is_none());
+        });
+        assert!(!drawn(&ws, &mut cx, 0));
+    }
+
+    /// Cards shown while their workspace is away get their places on return.
+    #[gpui::test]
+    fn a_card_shown_out_of_view_is_placed_when_it_comes_back(cx: &mut TestAppContext) {
+        if scoped("a_card_shown_out_of_view_is_placed_when_it_comes_back") {
+            return;
+        }
+        let (ws, mut cx, _, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            super::set_card_layout(
+                super::CardLayout {
+                    docked: false,
+                    ..Default::default()
+                },
+                false,
+                cx,
+            );
+            w.open_web(DEV.into(), Some(b), true, window, cx);
+            w.open_web(CANVAS.into(), Some(b), true, window, cx);
+        });
+        assert!(!drawn(&ws, &mut cx, 0));
+        switch(&ws, &mut cx, 1);
+        let [first, second] = act(&ws, &mut cx, |w, _, cx| {
+            [0, 1].map(|i| {
+                w.stages[i]
+                    .panel
+                    .read(cx)
+                    .geometry
+                    .card
+                    .get()
+                    .expect("drawn")
+            })
+        });
+        assert!(
+            !first.intersects(&second),
+            "side by side: {first:?} {second:?}"
+        );
+    }
+
+    /// Workspaces lay their cards out apart, so two may hold the same corner;
+    /// showing them together moves them side by side, once.
+    #[gpui::test]
+    fn cards_placed_in_the_same_corner_do_not_stack_when_shown_together(cx: &mut TestAppContext) {
+        if scoped("cards_placed_in_the_same_corner_do_not_stack_when_shown_together") {
+            return;
+        }
+        let (ws, mut cx, a, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            super::set_card_layout(super::CardLayout::default(), false, cx);
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+        });
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), Some(b), true, window, cx)
+        });
+        let frames = |cx: &mut VisualTestContext| {
+            act(&ws, cx, |w, _, cx| {
+                [0, 1].map(|i| w.stages[i].panel.read(cx).frame())
+            })
+        };
+        let [first, second] = frames(&mut cx);
+        assert_eq!(first, second, "the same corner, apart");
+        // Back and forth, each stays where it was.
+        switch(&ws, &mut cx, 0);
+        assert_eq!(frames(&mut cx), [first, second]);
+        scope(&ws, &mut cx, PageScope::All);
+        let together = frames(&mut cx);
+        assert_ne!(together[0], together[1]);
+        switch(&ws, &mut cx, 1);
+        assert_eq!(frames(&mut cx), together);
+    }
+
+    fn ask(
+        ws: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        from: Option<std::path::PathBuf>,
+        op: serde_json::Value,
+    ) {
+        let (reply, _answer) = std::sync::mpsc::channel();
+        act(ws, cx, |w, window, cx| {
+            w.browser_request(op, from, reply, window, cx)
+        });
+    }
+
+    /// `gentle-open` and `gentle-browser` carry only the folder they ran in.
+    #[gpui::test]
+    fn a_commands_page_belongs_to_the_workspace_of_its_folder(cx: &mut TestAppContext) {
+        if scoped("a_commands_page_belongs_to_the_workspace_of_its_folder") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(inside.join("src")).unwrap();
+        act(&ws, &mut cx, |w, _, _| w.spaces[1].root = inside.clone());
+        let from = Some(inside.join("src"));
+        act(&ws, &mut cx, |w, window, cx| {
+            let request = crate::platform::instance::OpenRequest {
+                url: Some(DEV.into()),
+                from: from.clone(),
+                ..Default::default()
+            };
+            w.open_request(request, window, cx);
+        });
+        ask(
+            &ws,
+            &mut cx,
+            from.clone(),
+            serde_json::json!({"op": "open", "url": CANVAS, "name": "dev"}),
+        );
+        assert_eq!(rows(&ws, &mut cx), []);
+        switch(&ws, &mut cx, 1);
+        assert_eq!(rows(&ws, &mut cx).len(), 2);
+        // The same page asked for from A's folder is then in both.
+        ask(
+            &ws,
+            &mut cx,
+            Some(std::env::temp_dir()),
+            serde_json::json!({"op": "open", "name": "dev"}),
+        );
+        switch(&ws, &mut cx, 0);
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
+    }
+
+    /// A command reports the folder a link leads to, so a workspace opened
+    /// through a link is matched by where it leads, even inside another one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_workspace_opened_through_a_link_gets_its_commands_pages(cx: &mut TestAppContext) {
+        if scoped("a_workspace_opened_through_a_link_gets_its_commands_pages") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let scratch = crate::TestDir::new();
+        let base = scratch.0.canonicalize().unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        act(&ws, &mut cx, |w, _, _| {
+            w.spaces[0].root = base.clone();
+            w.spaces[1].root = link;
+        });
+        ask(
+            &ws,
+            &mut cx,
+            Some(real.join("src")),
+            serde_json::json!({"op": "open", "url": DEV, "name": "dev"}),
+        );
+        assert_eq!(rows(&ws, &mut cx), []);
+        switch(&ws, &mut cx, 1);
+        assert_eq!(rows(&ws, &mut cx), [row(1, "localhost:3000/")]);
+    }
+
+    /// A page docked again stays in the workspace its pane was moved to.
+    #[gpui::test]
+    fn a_page_docked_from_a_moved_pane_stays_where_it_is(cx: &mut TestAppContext) {
+        if scoped("a_page_docked_from_a_moved_pane_stays_where_it_is") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            w.promote_browser(&panel, window, cx);
+            let tab = w.tab().unwrap().id;
+            w.move_tab_to_workspace(tab, 1, window, cx);
+        });
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            let panel = w.stages[0].panel.clone();
+            assert!(panel.read(cx).pane().is_some());
+            w.detach_browser(&panel, window, cx);
+        });
+        assert!(drawn(&ws, &mut cx, 0));
+        // The workspace that opened it keeps it too.
+        switch(&ws, &mut cx, 0);
+        assert!(drawn(&ws, &mut cx, 0));
+    }
+
+    /// Pages opening in the user's browser touch no card, so none changes
+    /// workspace.
+    #[gpui::test]
+    fn a_page_opened_outside_leaves_the_card_where_it_was(cx: &mut TestAppContext) {
+        if scoped("a_page_opened_outside_leaves_the_card_where_it_was") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(&inside).unwrap();
+        act(&ws, &mut cx, |w, window, cx| {
+            w.spaces[1].root = inside.clone();
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            let request = crate::platform::instance::OpenRequest {
+                url: Some(DEV.into()),
+                from: Some(inside.clone()),
+                ..Default::default()
+            };
+            w.open_request(request, window, cx);
+        });
+        switch(&ws, &mut cx, 1);
+        assert_eq!(rows(&ws, &mut cx), []);
+    }
+
+    /// An agent's page is its own workspace's, whichever one is shown: its
+    /// Repository profile too, and `tabs` says it is out of view.
+    #[gpui::test]
+    fn a_page_opened_for_another_workspace_uses_its_folder_and_says_it_is_not_shown(
+        cx: &mut TestAppContext,
+    ) {
+        if scoped("a_page_opened_for_another_workspace_uses_its_folder_and_says_it_is_not_shown") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(&inside).unwrap();
+        act(&ws, &mut cx, |w, _, _| w.spaces[1].root = inside.clone());
+        ask(
+            &ws,
+            &mut cx,
+            Some(inside.clone()),
+            serde_json::json!({"op": "open", "url": DEV, "name": "dev"}),
+        );
+        let shown = |cx: &mut VisualTestContext| {
+            act(&ws, cx, |w, _, cx| w.browser_tabs(cx)[0]["shown"].clone())
+        };
+        assert_eq!(shown(&mut cx), false);
+        act(&ws, &mut cx, |w, _, cx| {
+            let panel = w.stages[0].panel.read(cx);
+            assert_eq!(panel.repository(), inside.to_str());
+        });
+        switch(&ws, &mut cx, 1);
+        assert_eq!(shown(&mut cx), true);
+    }
+
+    /// A folder that couldn't be read, or a link that changed, is looked up
+    /// again by the next request, and its page corrected.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn each_request_looks_the_workspaces_folders_up_again(cx: &mut TestAppContext) {
+        if scoped("each_request_looks_the_workspaces_folders_up_again") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let scratch = crate::TestDir::new();
+        let base = scratch.0.canonicalize().unwrap();
+        let link = base.join("link");
+        let [first, second] = ["first", "second"].map(|name| {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            base.join(name)
+        });
+        act(&ws, &mut cx, |w, _, cx| {
+            w.spaces[1].root = link.clone();
+            cx.notify();
+        });
+        let open = |name: &str| {
+            let url = format!("http://localhost:3000/{name}");
+            serde_json::json!({"op": "open", "url": url, "name": name})
+        };
+        let owned = |cx: &mut VisualTestContext, index: usize| {
+            act(&ws, cx, |w, _, _| {
+                w.stages[index].spaces == [w.spaces[1].id]
+            })
+        };
+        for (index, target) in [first, second].into_iter().enumerate() {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            ask(&ws, &mut cx, Some(target), open(&format!("page-{index}")));
+            assert!(owned(&mut cx, index));
+            let repository = act(&ws, &mut cx, |w, _, cx| {
+                w.stages[index]
+                    .panel
+                    .read(cx)
+                    .repository()
+                    .map(String::from)
+            });
+            assert_eq!(repository.as_deref(), link.to_str());
+        }
+    }
+
+    /// An open is settled when it is asked: another workspace's page never
+    /// shows up here, and hiding or closing it right after holds.
+    #[gpui::test]
+    fn what_the_user_does_after_an_open_holds(cx: &mut TestAppContext) {
+        if scoped("what_the_user_does_after_an_open_holds") {
+            return;
+        }
+        let (ws, mut cx, _, _) = two_workspaces(cx);
+        let inside = std::env::temp_dir().join("b");
+        std::fs::create_dir_all(&inside).unwrap();
+        act(&ws, &mut cx, |w, _, _| w.spaces[1].root = inside.clone());
+        let open =
+            |w: &mut Workspace, window: &mut Window, cx: &mut gpui_kit::Context<Workspace>| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                let op = serde_json::json!({"op": "open", "url": DEV, "name": "dev"});
+                w.browser_request(op, Some(inside.clone()), reply, window, cx);
+                answer
+            };
+        act(&ws, &mut cx, |w, window, cx| {
+            open(w, window, cx);
+            assert!(w.tray_rows(cx).is_empty());
+        });
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            assert!(w.stages[0].shown);
+            open(w, window, cx);
+            w.hide_all_stages(window, cx);
+        });
+        act(&ws, &mut cx, |w, _, _| assert!(!w.stages[0].shown));
+        let answer = act(&ws, &mut cx, |w, window, cx| {
+            let answer = open(w, window, cx);
+            let id = w.stages[0].id;
+            w.remove_stage(id, window, cx);
+            answer
+        });
+        act(&ws, &mut cx, |w, _, _| assert!(w.stages.is_empty()));
+        let answer = answer.try_recv().expect("answered");
+        assert_eq!(answer["error"]["kind"], "closed");
+    }
+
+    /// An agent reopening a page in another workspace's pane doesn't take the
+    /// user there.
+    #[gpui::test]
+    fn a_pane_page_opened_for_another_workspace_does_not_switch_to_it(cx: &mut TestAppContext) {
+        if scoped("a_pane_page_opened_for_another_workspace_does_not_switch_to_it") {
+            return;
+        }
+        let (ws, mut cx, _, b) = two_workspaces(cx);
+        switch(&ws, &mut cx, 1);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(b), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            w.promote_browser(&panel, window, cx);
+        });
+        let open = serde_json::json!({"op": "open", "url": DEV});
+        switch(&ws, &mut cx, 0);
+        ask(&ws, &mut cx, None, open.clone());
+        act(&ws, &mut cx, |w, _, cx| {
+            assert_eq!(w.current, 0);
+            assert_eq!(w.browser_tabs(cx)[0]["shown"], false);
+        });
+        // With every workspace's pages in view, it goes to the pane.
+        scope(&ws, &mut cx, PageScope::All);
+        ask(&ws, &mut cx, None, open);
+        act(&ws, &mut cx, |w, _, _| assert_eq!(w.current, 1));
+    }
+
+    /// Showing, hiding or closing a page out of view leaves the cards in view
+    /// as they are, a maximized one included.
+    #[gpui::test]
+    fn a_page_out_of_view_does_not_move_the_cards_in_view(cx: &mut TestAppContext) {
+        if scoped("a_page_out_of_view_does_not_move_the_cards_in_view") {
+            return;
+        }
+        let (ws, mut cx, a, b) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            let floating = super::CardLayout {
+                docked: false,
+                ..Default::default()
+            };
+            super::set_card_layout(floating, false, cx);
+            w.open_web(DEV.into(), Some(a), true, window, cx);
+            let panel = w.stages[0].panel.clone();
+            panel.update(cx, |panel, cx| panel.maximize(window, cx));
+        });
+        let maximized = |cx: &mut VisualTestContext, after: &str| {
+            let kept = act(&ws, cx, |w, _, cx| w.card_maximized(cx));
+            assert!(kept, "after {after}");
+        };
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), Some(b), true, window, cx)
+        });
+        maximized(&mut cx, "opening");
+        let id = act(&ws, &mut cx, |w, _, _| w.stages[1].id);
+        for shown in [false, true] {
+            act(&ws, &mut cx, |w, window, cx| {
+                w.set_stage_shown(id, shown, window, cx)
+            });
+            maximized(&mut cx, if shown { "showing" } else { "hiding" });
+        }
+        act(&ws, &mut cx, |w, window, cx| w.remove_stage(id, window, cx));
+        maximized(&mut cx, "closing");
+    }
+
+    #[gpui::test]
+    fn asking_the_user_to_pick_brings_the_page_to_this_workspace(cx: &mut TestAppContext) {
+        if scoped("asking_the_user_to_pick_brings_the_page_to_this_workspace") {
+            return;
+        }
+        let (ws, mut cx, a, _) = two_workspaces(cx);
+        act(&ws, &mut cx, |w, window, cx| {
+            w.open_web(DEV.into(), Some(a), false, window, cx)
+        });
+        switch(&ws, &mut cx, 1);
+        ask(
+            &ws,
+            &mut cx,
+            None,
+            serde_json::json!({"op": "pick", "tab": "1"}),
+        );
+        assert!(drawn(&ws, &mut cx, 0));
+        assert_eq!(rows(&ws, &mut cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_pages_setting_is_saved_and_read_back(cx: &mut TestAppContext) {
+        if scoped("the_pages_setting_is_saved_and_read_back") {
+            return;
+        }
+        cx.update(|cx| {
+            super::external::init(cx);
+            assert_eq!(super::external::page_scope(cx), PageScope::Workspace);
+            super::external::set_page_scope(PageScope::All, cx);
+            super::external::set_test_page_scope(PageScope::Workspace, cx);
+            super::external::init(cx);
+            assert_eq!(super::external::page_scope(cx), PageScope::All);
+        });
     }
 
     /// Issue #1082: dragging the docked column's divider leftwards widens it

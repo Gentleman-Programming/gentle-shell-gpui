@@ -252,6 +252,8 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Workspace");
         self.follow_bot_launches(window, cx);
+        // Before anything asks which cards are in view.
+        self.sync_page_scope(window, cx);
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();

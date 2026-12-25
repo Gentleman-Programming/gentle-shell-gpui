@@ -72,6 +72,43 @@ impl AgentPages {
     }
 }
 
+/// Key of the app's `settings.json` for [`PageScope`].
+pub const PAGE_SCOPE_KEY: &str = "pagesScope";
+
+/// Which pages the window shows: the tray's list and the cards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageScope {
+    /// Those of the workspace in view, and those of no known workspace.
+    #[default]
+    Workspace,
+    /// Every page, whatever workspace it belongs to.
+    All,
+}
+
+impl PageScope {
+    pub const ALL: [PageScope; 2] = [PageScope::Workspace, PageScope::All];
+
+    /// What the settings file calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            PageScope::Workspace => "workspace",
+            PageScope::All => "all",
+        }
+    }
+
+    /// The saved value; anything else is the default.
+    pub fn from_json(value: &Value) -> PageScope {
+        match value.as_str() {
+            Some("all") => PageScope::All,
+            _ => PageScope::Workspace,
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.id())
+    }
+}
+
 /// Gentle Shell's switch for its design canvas (gentle-shell#3517): `0`
 /// keeps `gentle_design open` from launching the system browser, while the
 /// canvas still starts and its `design_canvas` `open` event still carries
@@ -627,5 +664,16 @@ mod tests {
         assert_eq!(program, PathBuf::from("/usr/bin/firefox"));
         assert_eq!(args, [OsString::from(url)]);
         assert!(launch(Os::Linux, Path::new("/usr/bin/firefox"), "-new-window").is_none());
+    }
+    #[test]
+    fn pages_show_per_workspace_unless_all_was_saved() {
+        assert_eq!(PageScope::default(), PageScope::Workspace);
+        for scope in PageScope::ALL {
+            assert_eq!(PageScope::from_json(&scope.to_json()), scope);
+        }
+        assert_eq!(PageScope::All.to_json(), "all");
+        for other in [Value::from("everything"), Value::from(1), Value::Null] {
+            assert_eq!(PageScope::from_json(&other), PageScope::Workspace);
+        }
     }
 }

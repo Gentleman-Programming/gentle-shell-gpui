@@ -688,6 +688,7 @@ pub struct Workspace {
     /// the rest wait in the title bar's instance tray.
     stages: Vec<Stage>,
     next_stage: u64,
+    roots: stages::Roots,
     /// Pages agents opened in the browser outside the app, so one a tool
     /// keeps printing opens there once.
     opened_outside: std::collections::HashSet<String>,
@@ -787,11 +788,12 @@ impl Workspace {
 
     /// Restores the saved workspaces. `folder` (the command-line argument)
     /// selects the workspace rooted there, creating it when new; `prompt`
-    /// opens in a new agent tab.
+    /// opens in a new agent tab, and `url` as a page asked for in `from`.
     pub fn new(
         folder: Option<PathBuf>,
         prompt: Option<String>,
         url: Option<String>,
+        from: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -959,6 +961,7 @@ impl Workspace {
             surge_runs: 0,
             stages: Vec::new(),
             next_stage: 1,
+            roots: Default::default(),
             opened_outside: Default::default(),
             canvas_outside: Default::default(),
             browser_dock_drag: None,
@@ -1023,7 +1026,7 @@ impl Workspace {
         }
         this.show_launch(folder, prompt, window, cx);
         if let Some(url) = url {
-            this.open_agent_page(url, None, false, window, cx);
+            this.open_caller_page(url, from, window, cx);
         }
         // A machine removed in a run that stopped before saving without its
         // workspaces: they go now ([`remote::Remote::forgot_machine`]).
@@ -1104,6 +1107,7 @@ impl Workspace {
             prompt,
             url,
             device,
+            from,
         } = request;
         if let Some(folder) = folder {
             // Only a folder opens nothing to type in: `gsd` typed in the
@@ -1121,7 +1125,7 @@ impl Workspace {
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
         }
         if let Some(url) = url {
-            self.open_agent_page(url, None, false, window, cx);
+            self.open_caller_page(url, from, window, cx);
         }
         if let Some(args) = device {
             self.device_request(&args, cx);

@@ -937,6 +937,11 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn repository(&self) -> Option<&str> {
+        self.repository.as_deref()
+    }
+
     pub fn set_repository(&mut self, repository: Option<String>) {
         self.repository = repository;
     }
@@ -1054,6 +1059,10 @@ impl BrowserPanel {
     pub fn set_frame(&mut self, frame: floating::Frame, cx: &mut Context<Self>) {
         self.card.set_frame(frame);
         cx.notify();
+    }
+
+    pub fn frame(&self) -> floating::Frame {
+        self.card.frame()
     }
 
     /// Whether the card is showing Gentle Design's canvas (so a canvas

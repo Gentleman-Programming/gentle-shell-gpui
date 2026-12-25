@@ -125,6 +125,7 @@ pub fn run(
     folder: Option<PathBuf>,
     prompt: Option<String>,
     url: Option<String>,
+    from: Option<PathBuf>,
     requests: async_channel::Receiver<instance::Incoming>,
 ) {
     let app = gpui_kit::application().with_assets(assets::AppAssets);
@@ -202,7 +203,7 @@ pub fn run(
         let opening = gpui_kit::open_window(options, cx, {
             let built = built.clone();
             move |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(folder, prompt, url, window, cx));
+                let workspace = cx.new(|cx| Workspace::new(folder, prompt, url, from, window, cx));
                 integration::attach_sidebar(&workspace, window, cx);
                 // The pop-up needs the window's root, which `open_window` adds
                 // once this closure returns.
@@ -305,10 +306,10 @@ pub fn run(
                         continue;
                     }
                     // An agent driving a page doesn't pull the window forward.
-                    instance::Incoming::Browser { op, reply } => {
+                    instance::Incoming::Browser { op, from, reply } => {
                         let answered = handle.update(cx, |_, window, cx| {
                             workspace.update(cx, |w, cx| {
-                                w.browser_request(op, reply.clone(), window, cx)
+                                w.browser_request(op, from, reply.clone(), window, cx)
                             })
                         });
                         if !matches!(answered, Ok(Ok(()))) {

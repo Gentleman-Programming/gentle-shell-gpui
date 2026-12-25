@@ -23,6 +23,28 @@ use pi_rpc::workspace_ipc::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The folder this command runs in, where any link in it leads: the app
+/// matches it to a workspace without touching the disk.
+pub fn caller_folder() -> Option<PathBuf> {
+    let folder = std::env::current_dir().ok()?;
+    let path = folder.clone();
+    let resolved = answer_in(Duration::from_millis(500), move || {
+        dunce::canonicalize(path)
+    });
+    Some(resolved.and_then(Result::ok).unwrap_or(folder))
+}
+
+/// What `read` answers within `limit`. A dead drive never answers: its thread
+/// is left behind, and ends with the command.
+fn answer_in<T: Send + 'static>(
+    limit: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (answer, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || answer.send(read()));
+    answers.recv_timeout(limit).ok()
+}
+
 /// What a second launch asks the running app to do.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenRequest {
@@ -34,6 +56,9 @@ pub struct OpenRequest {
     /// `gentle-device`'s arguments, for the device panel.
     #[serde(default)]
     pub device: Option<Vec<String>>,
+    /// The folder the command ran in, to tell which workspace its page is.
+    #[serde(default)]
+    pub from: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,6 +99,7 @@ pub enum Incoming {
     /// A `gentle-browser` operation and where its answer goes.
     Browser {
         op: serde_json::Value,
+        from: Option<PathBuf>,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     },
 }
@@ -210,12 +236,17 @@ fn browser_at(
 ) -> Result<serde_json::Value, String> {
     let record = read_record(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
+    // Read before connecting: the app waits for a connected command's request.
+    let from = (op["op"] == "open").then(caller_folder).flatten();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
         .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
     let _ = stream.set_read_timeout(Some(timeout));
     let message = Message {
         token: record.token,
-        request: OpenRequest::default(),
+        request: OpenRequest {
+            from,
+            ..Default::default()
+        },
         browser: Some(op.clone()),
         workspace: None,
     };
@@ -368,9 +399,10 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                     // An operation may wait (for the page, or for the user to
                     // pick an element): answered on a thread of its own.
                     let tx = tx.clone();
+                    let from = message.request.from;
                     let _ = std::thread::Builder::new()
                         .name("browser-op".into())
-                        .spawn(move || answer_browser(stream, op, &tx));
+                        .spawn(move || answer_browser(stream, op, from, &tx));
                     continue;
                 }
                 let _ = stream.write_all(b"ok\n");
@@ -431,11 +463,15 @@ fn answer_guarded<T: Serialize>(
 fn answer_browser(
     mut stream: TcpStream,
     op: serde_json::Value,
+    from: Option<PathBuf>,
     tx: &async_channel::Sender<Incoming>,
 ) {
     let (reply, answer) = std::sync::mpsc::channel();
     let wait = gentle_core::browser::answer_within(&op);
-    let answer = if tx.send_blocking(Incoming::Browser { op, reply }).is_err() {
+    let answer = if tx
+        .send_blocking(Incoming::Browser { op, from, reply })
+        .is_err()
+    {
         gentle_core::browser::error("closed", "the app is closing")
     } else {
         answer.recv_timeout(wait).unwrap_or_else(|_| {
@@ -471,6 +507,14 @@ fn new_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::{Incoming, OpenRequest, forward, listen};
+
+    #[test]
+    fn a_folder_that_never_answers_does_not_hold_the_command() {
+        let (_never, stuck) = std::sync::mpsc::channel::<()>();
+        let limit = std::time::Duration::from_millis(20);
+        assert!(super::answer_in(limit, move || stuck.recv()).is_none());
+        assert_eq!(super::answer_in(limit * 100, || 1), Some(1));
+    }
 
     #[test]
     fn stale_workspace_endpoint_can_be_refused_or_time_out() {
@@ -617,6 +661,7 @@ mod tests {
             prompt: Some("hola".into()),
             url: None,
             device: None,
+            from: None,
         };
         assert!(forward(&path, &request), "a live primary accepts");
         match rx.recv_blocking().unwrap() {
@@ -628,6 +673,42 @@ mod tests {
         std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
         assert!(!forward(&path, &request));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_callers_folder_travels_with_a_request_and_may_be_missing() {
+        let older: OpenRequest =
+            serde_json::from_str(r#"{"folder":null,"prompt":null,"url":"http://x/"}"#).unwrap();
+        assert_eq!(older.from, None);
+
+        let scratch = crate::TestDir::new();
+        let path = scratch.0.join("instance.json");
+        let rx = listen(&path).unwrap();
+        let request = OpenRequest {
+            url: Some("http://x/".into()),
+            from: Some("/work/app".into()),
+            ..Default::default()
+        };
+        assert!(forward(&path, &request));
+        match rx.recv_blocking().unwrap() {
+            Incoming::Open(received) => assert_eq!(received, request),
+            _ => panic!("expected an open request"),
+        }
+        let client = std::thread::spawn(move || {
+            super::browser_at(
+                &path,
+                &serde_json::json!({"op": "open"}),
+                std::time::Duration::from_secs(5),
+            )
+        });
+        match rx.recv_blocking().unwrap() {
+            Incoming::Browser { from, reply, .. } => {
+                assert_eq!(from, super::caller_folder());
+                reply.send(serde_json::json!({"ok": {}})).unwrap();
+            }
+            _ => panic!("expected a browser operation"),
+        }
+        client.join().unwrap().unwrap();
     }
 
     #[test]
