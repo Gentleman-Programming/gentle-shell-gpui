@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use gentle_core::command_center::{
-    Folds, ForYou, OWN_WORDS, SessionEntry, SessionState, Site, session_state, tell_apart,
+    Folds, ForYou, SessionEntry, SessionState, Site, own_words, session_state, tell_apart,
 };
 use gentle_core::paths;
 use pi_rpc::remote::relay::Activity;
@@ -138,8 +138,8 @@ impl Question {
         };
         let mut value = self.to_json();
         value["here"] = json!(here && !self.cut);
-        if self.options.iter().any(|option| option == OWN_WORDS) {
-            value["own"] = json!(OWN_WORDS);
+        if let Some(own) = own_words(&self.options) {
+            value["own"] = json!(own);
         }
         value
     }
@@ -457,11 +457,10 @@ mod tests {
         for toggle in ["[x] A", "[ ] A", "☐ A"] {
             assert!(!here(select(json!([toggle, "Done"]))), "{toggle}");
         }
-        let own = asks(select(json!(["A", OWN_WORDS]))).for_phone();
-        assert_eq!(
-            (&own["here"], &own["own"]),
-            (&json!(true), &json!(OWN_WORDS))
-        );
+        for row in gentle_core::command_center::OWN_WORDS {
+            let own = asks(select(json!(["A", row]))).for_phone();
+            assert_eq!((&own["here"], &own["own"]), (&json!(true), &json!(row)));
+        }
         assert_eq!(asks(select(json!(["A"]))).for_phone().get("own"), None);
     }
 
