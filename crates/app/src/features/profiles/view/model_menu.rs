@@ -1,9 +1,9 @@
-//! The route table's model picker: a searchable list of the models Pi
+//! A row's model picker: a searchable list of the models Pi
 //! knows, grouped by provider, in an island like the composer's picker, with
 //! ↑/↓/Enter/Esc.
 
 use crate::shared::button::ActionButton;
-use gentle_core::profiles::normalize_model_id;
+use gentle_core::profiles::{Shared, normalize_model_id};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -67,12 +67,6 @@ impl ProfilesView {
             .collect()
     }
 
-    /// The model a row shows now, as its route id; `None` when it inherits
-    /// (or, on the every-agent row, when the agents differ).
-    fn row_model(&self, key: &str) -> Option<String> {
-        self.current_value(key, |e| &e.model).ok().flatten()
-    }
-
     /// Open the picker on route `key` (closing any other), or close it.
     pub(super) fn set_model_menu(
         &mut self,
@@ -96,8 +90,8 @@ impl ProfilesView {
             self.model_cursor = picks
                 .iter()
                 .position(|pick| match (pick, &current) {
-                    (Pick::Inherit, None) => true,
-                    (Pick::Model(i), Some(id)) => self.models[*i].route_id() == *id,
+                    (Pick::Inherit, Shared::Same(None)) => true,
+                    (Pick::Model(i), Shared::Same(Some(id))) => self.models[*i].route_id() == *id,
                     _ => false,
                 })
                 .unwrap_or(0);
@@ -169,7 +163,12 @@ impl ProfilesView {
             Pick::Inherit => self.set_model(key, None, cx),
             Pick::Model(i) => {
                 let id = normalize_model_id(&self.models[i].route_id());
-                if id.is_some() && id != self.row_model(key) {
+                // An agent of the row may still have another.
+                let set = self
+                    .target_keys(key)
+                    .iter()
+                    .all(|key| self.draft.get(key).and_then(|e| e.model.as_ref()) == id.as_ref());
+                if id.is_some() && !set {
                     self.set_model(key, id, cx);
                 }
             }
@@ -187,7 +186,11 @@ impl ProfilesView {
     ) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let open = self.model_menu.as_deref() == Some(key);
-        let current = self.row_model(key);
+        // `None` when the agents differ: then no row is the chosen one.
+        let current = match self.row_model(key) {
+            Shared::Same(model) => Some(model),
+            Shared::Mixed => None,
+        };
         // Only the open picker builds its rows.
         let rows = if open {
             self.model_rows(cx)
@@ -250,7 +253,7 @@ impl ProfilesView {
                     let (title, detail, icon, chosen): (SharedString, Option<SharedString>, _, _) =
                         match pick {
                             Pick::Inherit => {
-                                (inherit.clone().into(), None, None, current.is_none())
+                                (inherit.clone().into(), None, None, current == Some(None))
                             }
                             Pick::Model(i) => {
                                 let model = &models[i];
@@ -258,7 +261,8 @@ impl ProfilesView {
                                     model.name.clone().into(),
                                     Some(model.id.clone().into()),
                                     None,
-                                    current.as_deref() == Some(model.route_id().as_str()),
+                                    current.as_ref().and_then(Option::as_deref)
+                                        == Some(model.route_id().as_str()),
                                 )
                             }
                             Pick::Custom => (
@@ -275,6 +279,7 @@ impl ProfilesView {
                         };
                     let weak = weak.clone();
                     let key = key.clone();
+                    let name = title.clone();
                     list = list.child(
                         ui::picker_row(
                             ("model-menu-row", index),
@@ -304,10 +309,14 @@ impl ProfilesView {
                                         .child(id)
                                 })),
                         )
+                        .role(Role::ListBoxOption)
+                        .aria_label(name)
+                        .aria_selected(chosen)
                         .when(pick == Pick::Custom, |d| d.mt_1())
                         .on_click(move |_, window, cx| {
                             let _ = weak.update(cx, |this, cx| this.choose(&key, pick, window, cx));
-                        }),
+                        })
+                        .test_support(),
                     );
                 }
                 let content = v_flex()

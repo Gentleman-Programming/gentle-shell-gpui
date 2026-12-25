@@ -444,19 +444,18 @@ mod tests {
             pinned: false,
             focused: 0,
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                cx.set_global(PaneFactories {
-                    terminal: Some(Rc::new(terminal)),
-                    ..Default::default()
-                });
-                // The app's root, so the notice of a folder that's gone shows.
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let view = cx.new(|_| Invisible);
-                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(terminal)),
+                ..Default::default()
+            });
+            // The app's root, so the notice of a folder that's gone shows.
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|_| Invisible);
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
             })
-            .unwrap();
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
                 let mut source = Space::new("Source".into(), root.join("source"));
@@ -512,6 +511,7 @@ mod tests {
                     sidebar_agents: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
+                    history_choices: Vec::new(),
                     sidebar_visible: false,
                     layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                         &crate::features::workspaces::SavedState {
@@ -554,6 +554,7 @@ mod tests {
                     leader: None,
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
+                    remote_closed: Default::default(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],
@@ -562,6 +563,7 @@ mod tests {
                     project_group_styles: Vec::new(),
                     group_logos: Default::default(),
                     group_rename: None,
+                    machine_spaces: Default::default(),
                     music: cx.new(|cx| Music::new(window, cx)),
                     devices: cx.new(DevicePanel::new),
                     focus: cx.focus_handle(),
@@ -621,6 +623,8 @@ mod tests {
             title: "Pane".into(),
             running: false,
             needs_you: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
         }

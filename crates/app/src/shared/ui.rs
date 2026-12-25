@@ -20,8 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, canvas, div, ease_out_quint, point, px, rems, rgb,
+    ParentElement as _, Pixels, Rems, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, canvas, div,
+    ease_out_quint, point, px, rems, rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -953,11 +954,15 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
 }
 
 /// A clickable [`kbd`]: same cap, with a pointer and a hover; the caller adds
-/// `.on_click(...)` doing what the key does.
+/// `.on_click(...)` doing what the key does, a better `.aria_label(..)` when
+/// the cap alone ("↵", "esc") doesn't say it, and `.test_support()` last.
 pub fn key_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
-    kbd(text)
+    let text: SharedString = text.into();
+    kbd(text.clone())
         .id(id)
+        .role(Role::Button)
+        .aria_label(text)
         .cursor_pointer()
         .hover(|d| d.text_color(fg()).border_color(petal().opacity(0.6)))
 }
@@ -1126,7 +1131,8 @@ pub fn search_well(search: &gpui_kit::Entity<InputState>) -> Div {
 }
 
 /// An island picker row. Highlight follows the cursor, while the check marks
-/// the applied choice. The caller supplies the row content and click handler.
+/// the applied choice. The caller supplies the row content, its
+/// `.aria_label(..)` and click handler, and adds `.test_support()` last.
 pub fn picker_row(
     id: impl Into<ElementId>,
     highlighted: bool,
@@ -1137,6 +1143,8 @@ pub fn picker_row(
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(chosen)
         .w_full()
         .gap_2()
         .px_3()
@@ -1166,11 +1174,14 @@ pub fn accent_bar() -> Div {
 
 /// A full-width choice row of a dialog list (an extension's select, a
 /// sign-in method): a hover surface, and the [`accent_bar`] on the keyboard
-/// cursor. The caller adds the content and the click handler.
+/// cursor. The caller adds the content, its `.aria_label(..)` and the click
+/// handler, and `.test_support()` last.
 pub fn option_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(selected)
         .relative()
         .w_full()
         .gap_3()
@@ -1348,14 +1359,17 @@ impl PopoverKeys {
 /// are drawn as given, so a translated text fits: static ones pass as they
 /// are (`&["Off", "On"]`), owned ones as a slice of the texts (`&[String]`,
 /// `&Vec<String>`).
+/// `label` names the group for screen readers ("Theme, tab 2 of 3").
 pub fn segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &[impl Into<SharedString> + Clone],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         labels.iter().map(|label| (None, label.clone().into())),
         selected,
         on_select,
@@ -1364,14 +1378,17 @@ pub fn segmented(
 
 /// [`segmented`] with an icon before each label ("📁 This project",
 /// "🌐 All").
+/// `label` names the group for screen readers.
 pub fn segmented_icons(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: &[(IconName, impl Into<SharedString> + Clone)],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         options
             .iter()
             .map(|(icon, label)| (Some(*icon), label.clone().into())),
@@ -1382,13 +1399,17 @@ pub fn segmented_icons(
 
 fn segmented_options(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: impl Iterator<Item = (Option<IconName>, SharedString)>,
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
+        .id(id)
+        .role(Role::TabList)
+        .aria_label(label)
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -1404,6 +1425,9 @@ fn segmented_options(
             let on_select = on_select.clone();
             div()
                 .id((id, i))
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1444,7 +1468,17 @@ fn segmented_options(
                     }))
                 })
                 .child(label)
+                .test_support()
         }))
+}
+
+/// A control Tab reaches, with the app's keyboard focus: its 1 px border in
+/// [`petal`] while the keyboard is what brought it there. The element draws
+/// a border of its own (an [`ActionButton`] or [`segmented`] does).
+pub fn tab_stop<E: gpui_kit::InteractiveElement>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|style| style.border_color(petal()))
 }
 
 /// A fixed group of header actions. Flexible text and optional metadata
@@ -1455,8 +1489,11 @@ pub fn header_actions() -> Div {
 
 /// A full segmented selector when space permits, otherwise an icon-only
 /// menu with the same options and current selection.
+/// `label` names the group for screen readers and heads the menu button's
+/// tooltip, which also names that button.
 pub fn adaptive_segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &'static [&'static str],
     selected: Option<usize>,
     compact: bool,
@@ -1464,12 +1501,12 @@ pub fn adaptive_segmented(
 ) -> impl IntoElement {
     use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 
+    let label: SharedString = label.into();
     if compact {
         let on_select = std::rc::Rc::new(on_select);
-        let tooltip = selected.and_then(|index| labels.get(index)).map_or_else(
-            || "View mode".to_string(),
-            |label| format!("View mode: {label}"),
-        );
+        let tooltip = selected
+            .and_then(|index| labels.get(index))
+            .map_or_else(|| label.to_string(), |choice| format!("{label}: {choice}"));
         ActionButton::new(id)
             .ghost()
             .xsmall()
@@ -1490,7 +1527,7 @@ pub fn adaptive_segmented(
             })
             .into_any_element()
     } else {
-        segmented(id, labels, selected, on_select).into_any_element()
+        segmented(id, label, labels, selected, on_select).into_any_element()
     }
 }
 
@@ -1959,6 +1996,54 @@ pub fn shimmer(text: impl Into<SharedString>, base: Hsla, highlight: Hsla) -> Di
         .child(frames_every(SLOW_FRAME))
 }
 
+/// A live one-line title that changes in place: for a moment after `before`
+/// gave way to `title`, the old one leaves upward (160 ms) while the new one
+/// rises into its place (240 ms). Both [`shimmer`]; what doesn't fit ends in
+/// an ellipsis. Pass no `before` with reduced motion.
+#[track_caller]
+pub fn relay(
+    title: SharedString,
+    before: Option<(SharedString, std::time::Instant)>,
+    base: Hsla,
+    highlight: Hsla,
+) -> Div {
+    const LEAVE: f32 = 0.16;
+    const ENTER: f32 = 0.24;
+    const FRAME: Duration = Duration::from_millis(16);
+    let line = |text| {
+        shimmer(text, base, highlight)
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+    };
+    let box_ = div().relative().min_w_0().overflow_hidden();
+    let Some((before, since)) = before
+        .map(|(before, at)| (before, at.elapsed().as_secs_f32()))
+        .filter(|(_, since)| *since < ENTER)
+    else {
+        return box_.child(line(title));
+    };
+    let entered = ease_out_quint()(since / ENTER);
+    box_.child(
+        line(title)
+            .relative()
+            .top(px((1. - entered) * 12.))
+            .opacity(entered),
+    )
+    .when(since < LEAVE, |d| {
+        let left = ease_out_quint()(since / LEAVE);
+        d.child(
+            line(before)
+                .absolute()
+                .left_0()
+                .top(px(left * -10.))
+                .opacity(1. - left),
+        )
+    })
+    .child(frames_every(FRAME))
+}
+
 /// A short bright streak orbiting a rounded box clockwise, its tail fading
 /// out, for work in progress (round the composer's action button while the
 /// agent works). It fills its bounds; `radius` is their corner radius,
@@ -1981,7 +2066,8 @@ pub fn orbit(color: Hsla, radius: Rems) -> Div {
         .child(frames_every(SLOW_FRAME))
 }
 
-/// A sidebar section tab: inactive sections are icons, the active one has a label.
+/// A sidebar section tab: inactive sections are icons, the active one has a
+/// label. The caller adds the click handler and `.test_support()` last.
 pub(crate) fn sidebar_section_tab(
     icon: IconName,
     label: impl Into<SharedString>,
@@ -1991,6 +2077,9 @@ pub(crate) fn sidebar_section_tab(
     let label: SharedString = label.into();
     h_flex()
         .id(label.clone())
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
         .h(rems(26. / 16.))
         .min_w(rems(32. / 16.))
         .px_2()

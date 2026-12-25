@@ -46,10 +46,15 @@ pub use surface::WebSurface;
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let source = include_str!("gentle-browser.ts").replace(
-        "__GENTLE_APP__",
-        &serde_json::Value::from(exe.to_string_lossy()).to_string(),
-    );
+    let source = include_str!("gentle-browser.ts")
+        .replace(
+            "// __HOST_PATH__",
+            include_str!("../../shared/host-path.ts"),
+        )
+        .replace(
+            "__GENTLE_APP__",
+            &serde_json::Value::from(exe.to_string_lossy()).to_string(),
+        );
     let path = crate::shared::data_dir::app()?
         .join("extensions")
         .join("gentle-browser.ts");
@@ -1023,17 +1028,23 @@ impl BrowserPanel {
         }
     }
 
-    /// Follow the page's own navigation (an agent's link), for the header.
+    /// Follow the page's own navigation (an agent's link), for the header
+    /// and for a view built later (a parked page started again).
     pub fn set_url(&mut self, url: String, cx: &mut Context<Self>) {
         if self.url != url {
+            self.surface
+                .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
             cx.notify();
         }
     }
 
     /// Load what the page opened in a new window in its place; the header
-    /// (and what Copy copies) follows it.
+    /// (and what Copy copies) follows it, unless the page can't load.
     fn follow_popup(&mut self, url: String, cx: &mut Context<Self>) {
+        if gentle_core::web::loadable_url(&url).is_none() {
+            return;
+        }
         self.surface
             .update(cx, |surface, cx| surface.load(url.clone(), cx));
         self.set_url(url, cx);
@@ -1052,8 +1063,11 @@ impl BrowserPanel {
     }
 
     /// Show `url`, or reload when it is already showing (the canvas was
-    /// refreshed).
+    /// refreshed). A URL the page can't load leaves the card as it was.
     pub fn navigate(&mut self, url: String, label: Option<String>, cx: &mut Context<Self>) {
+        if gentle_core::web::loadable_url(&url).is_none() {
+            return;
+        }
         self.surface
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
@@ -1260,6 +1274,13 @@ impl BrowserPanel {
             })
     }
 
+    /// [`Self::tipped`] for an icon-only button, which takes its tooltip as
+    /// its accessible name (a label it shows wins over it).
+    fn tipped_button(&self, button: ActionButton, label: impl Into<SharedString>) -> Stateful<Div> {
+        let label = label.into();
+        self.tipped(button.aria_label(label.clone()), label)
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.title(cx);
         let icon = if self.label.is_some() {
@@ -1423,6 +1444,7 @@ impl BrowserPanel {
                     })
                     .child(
                         ActionButton::new("browser-profile")
+                            .aria_expanded(self.choosing.is_some())
                             .disabled(self.address_field.is_some())
                             .secondary()
                             .xsmall()
@@ -1448,7 +1470,7 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::RotateCw))
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.reload"))
+                                self.tipped_button(button, language::text(cx, "browser.reload"))
                             }),
                     )
                     .child(
@@ -1461,7 +1483,7 @@ impl BrowserPanel {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copied_url.clone()))
                             })
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.copy_url"))
+                                self.tipped_button(button, language::text(cx, "browser.copy_url"))
                             }),
                     )
                     .child(
@@ -1474,7 +1496,10 @@ impl BrowserPanel {
                                 this.choose(Some(Choosing::Clearing), cx)
                             }))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.profiles.clear"))
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.profiles.clear"),
+                                )
                             }),
                     )
                     .child(
@@ -1485,7 +1510,10 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::ArrowUpRight))
                             .on_click(move |_, _, cx| external::open(&url, cx))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.open_external"))
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.open_external"),
+                                )
                             }),
                     )
                     .when(!in_pane, |row| {
@@ -1499,7 +1527,10 @@ impl BrowserPanel {
                                         cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Promote)),
                                     )
                                     .map(|button| {
-                                        self.tipped(button, language::text(cx, "browser.to_pane"))
+                                        self.tipped_button(
+                                            button,
+                                            language::text(cx, "browser.to_pane"),
+                                        )
                                     }),
                             ),
                         )
@@ -1525,7 +1556,7 @@ impl BrowserPanel {
                                     )
                                 }))
                                 .map(|button| {
-                                    self.tipped(
+                                    self.tipped_button(
                                         button,
                                         language::text(
                                             cx,
@@ -1563,7 +1594,7 @@ impl BrowserPanel {
                                     cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)),
                                 )
                                 .map(|button| {
-                                    self.tipped(
+                                    self.tipped_button(
                                         button,
                                         language::text(
                                             cx,
@@ -1586,7 +1617,7 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::Minus))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide)))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.hide_tip"))
+                                self.tipped_button(button, language::text(cx, "browser.hide_tip"))
                             }),
                     )
                     .child(
@@ -1595,7 +1626,9 @@ impl BrowserPanel {
                             .xsmall()
                             .icon(Icon::new(IconName::X))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close)))
-                            .map(|button| self.tipped(button, language::text(cx, "browser.close"))),
+                            .map(|button| {
+                                self.tipped_button(button, language::text(cx, "browser.close"))
+                            }),
                     ),
             )
     }
@@ -1662,6 +1695,7 @@ impl BrowserPanel {
                             .map_or_else(|| kind.clone(), |name| format!("{name} · {kind}"));
                         let selected = profile == current;
                         ActionButton::new(("browser-profile-pick", ix))
+                            .aria_toggled(selected.into())
                             .secondary()
                             .small()
                             .icon(Icon::new(if selected {
@@ -2028,6 +2062,39 @@ mod tests {
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.url(), "https://example.com/next")
+        });
+    }
+
+    /// An address the web view can't load (a dev command's
+    /// `localhost:${PORT}` placeholder) leaves the card as it was: the header
+    /// keeps showing the page that is loaded, whether a navigation or a
+    /// popup asked for it. A loadable address still takes the card.
+    #[gpui::test]
+    fn a_rejected_address_keeps_the_cards_address(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            BrowserPanel::new("http://localhost:5173/".into(), Some("Design".into()), cx)
+        });
+        panel.update(cx, |panel, cx| {
+            panel.navigate("http://localhost:${PORT}/".into(), None, cx)
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.url(), "http://localhost:5173/");
+            assert!(panel.is_design());
+            panel
+                .surface()
+                .read(cx)
+                .request_popup("http://localhost:PORT/");
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "http://localhost:5173/")
+        });
+        panel.update(cx, |panel, cx| {
+            panel.navigate("http://localhost:3000/".into(), None, cx)
+        });
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "http://localhost:3000/")
         });
     }
 

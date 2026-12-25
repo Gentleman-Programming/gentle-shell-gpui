@@ -1,5 +1,6 @@
 //! The `/` command menu over the composer.
 
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -8,10 +9,11 @@ use gpui_kit::*;
 use crate::features::session::builtins;
 use crate::features::session::{self, SessionView};
 use crate::shared::{language, ui};
-use gentle_core::commands::SlashCommand;
+use gentle_core::commands::{self, SlashCommand};
 
 impl SessionView {
-    /// The commands the `/` menu offers for the composer's text, in
+    /// The commands the `/` menu offers for the composer's text, ranked by
+    /// [`commands::slash_matches`] (the exact name first) over
     /// [`SessionView::commands`]' order (hidden ones left out). Empty when
     /// the text isn't a bare `/name` being typed.
     fn slash_matches(&self, text: &str) -> Vec<SlashCommand> {
@@ -21,10 +23,7 @@ impl SessionView {
         if query.contains(char::is_whitespace) {
             return Vec::new();
         }
-        self.commands()
-            .into_iter()
-            .filter(|command| command.name.contains(query))
-            .collect()
+        commands::slash_matches(self.commands(), query)
     }
 
     /// The highlighted row of the `/` menu showing `count` rows for `text`.
@@ -197,6 +196,9 @@ impl SessionView {
                                                 .debug_selector(move || {
                                                     format!("slash-command-{i}")
                                                 })
+                                                .role(Role::ListBoxOption)
+                                                .aria_label(format!("/{name}"))
+                                                .aria_selected(i == cursor)
                                                 .w_full()
                                                 .px_2()
                                                 .py_1p5()
@@ -278,6 +280,8 @@ impl SessionView {
                                                         this.pick_command(&name, window, cx)
                                                     },
                                                 ))
+                                                .test_support()
+                                                .a11y_disabled(pending)
                                         },
                                     )),
                             )

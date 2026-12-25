@@ -177,7 +177,10 @@ impl Workspace {
     /// Gentle Design's canvas: kept in the tray when it opens, reloaded in
     /// place when it refreshes, removed when it stops. On **In my browser**
     /// each new open opens it in the browser outside the app (the page then
-    /// reloads itself), a refresh opens nothing ([`opens_outside`]).
+    /// reloads itself), a refresh opens nothing ([`opens_outside`]). A design
+    /// card left in the tray from before (opened while pages stayed inside)
+    /// gives way to that, so the choice holds; one the user is looking at or
+    /// an agent drives keeps the canvas.
     pub(super) fn show_design_canvas(
         &mut self,
         canvas: CanvasNotice,
@@ -209,17 +212,34 @@ impl Workspace {
         };
         // The design card, or a card already showing the canvas's page
         // (`gentle-open` of its URL), which becomes the design card.
-        let card = self
+        let found = self
             .stages
             .iter()
-            .find_map(|stage| design(stage, cx))
-            .or_else(|| self.stage_for(&url, cx).map(|(_, panel)| panel));
+            .find(|stage| stage.panel.read(cx).is_design())
+            .map(|stage| (stage.id, stage.panel.clone()))
+            .or_else(|| self.stage_for(&url, cx));
+        let outside = external::agent_pages(cx).outside();
+        let card = match found {
+            Some((id, panel))
+                if outside
+                    && opens_outside(&canvas)
+                    && !panel.read(cx).is_driven()
+                    && self
+                        .stages
+                        .iter()
+                        .any(|stage| stage.id == id && !stage.shown) =>
+            {
+                self.remove_stage(id, window, cx);
+                None
+            }
+            found => found.map(|(_, panel)| panel),
+        };
         let label = Some(language::text(cx, "workspace.browser.design_canvas"));
         match (card, canvas) {
             (Some(entity), CanvasNotice::Open { .. }) => {
                 entity.update(cx, |panel, cx| panel.navigate(url, label, cx))
             }
-            (None, canvas) if external::agent_pages(cx).outside() => {
+            (None, canvas) if outside => {
                 if opens_outside(&canvas)
                     && self.canvas_outside.opens(&url, std::time::Instant::now())
                 {
@@ -544,6 +564,17 @@ impl Workspace {
                 format!("no page named \"{tab}\" is open (see `gentle-browser tabs`)"),
             )
         };
+        // Only an http(s) page the web view can load opens: the page would
+        // stay where it was while the answer said it moved.
+        let refused = |url: &str| {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                Some(error("bad_url", "only http(s) pages open here"))
+            } else if gentle_core::web::loadable_url(url).is_none() {
+                Some(error("bad_url", "the browser can't load this URL"))
+            } else {
+                None
+            }
+        };
         match op {
             Op::Tabs => {
                 let _ = reply.send(ok(json!({ "tabs": self.browser_tabs(cx) })));
@@ -554,10 +585,8 @@ impl Workspace {
                 profile,
                 show,
             } => {
-                if let Some(url) = &url
-                    && !(url.starts_with("http://") || url.starts_with("https://"))
-                {
-                    let _ = reply.send(error("bad_url", "only http(s) pages open here"));
+                if let Some(answer) = url.as_deref().and_then(refused) {
+                    let _ = reply.send(answer);
                     return;
                 }
                 let profile = profile.as_deref().map(Profile::parse);
@@ -638,6 +667,12 @@ impl Workspace {
                     let _ = reply.send(not_found(&tab));
                     return;
                 };
+                if let Op::Goto { url, .. } = &other
+                    && let Some(answer) = refused(url)
+                {
+                    let _ = reply.send(answer);
+                    return;
+                }
                 match other {
                     Op::Close { .. } => {
                         self.remove_stage(id, window, cx);
@@ -1224,7 +1259,8 @@ impl Workspace {
                     "browser-dock-divider",
                     cx,
                     move |this, at, cx| {
-                        this.browser_dock_drag = Some((at.x.as_f32(), width, room));
+                        let saved = card_layout(cx).dock_width;
+                        this.browser_dock_drag = Some((at.x.as_f32(), width, room, saved));
                         cx.notify();
                     },
                 ))
@@ -1249,7 +1285,7 @@ impl Workspace {
     /// While the docked column's divider is dragged, a layer over the window
     /// follows the pointer; the width is saved when it is let go.
     pub(super) fn browser_dock_drag_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (start_x, start_width, room) = self.browser_dock_drag?;
+        let (start_x, start_width, room, start_saved) = self.browser_dock_drag?;
         Some(floating::pointer_layer(
             CursorStyle::ResizeLeftRight,
             cx,
@@ -1257,11 +1293,15 @@ impl Workspace {
             move |_, at, cx| {
                 // The column grows leftwards from the window's right edge.
                 let asked = start_width + start_x - at.x.as_f32();
-                if card_layout(cx).dock_width > start_width && asked >= start_width {
-                    return;
-                }
+                // Drawn narrower than saved, the column is at its widest for
+                // now: asking for at least that keeps the saved width.
+                let dock_width = if start_saved > start_width && asked >= start_width {
+                    start_saved
+                } else {
+                    floating::dock_width(asked, room)
+                };
                 let layout = CardLayout {
-                    dock_width: floating::dock_width(asked, room),
+                    dock_width,
                     ..card_layout(cx)
                 };
                 if layout != card_layout(cx) {
@@ -1381,6 +1421,8 @@ fn tray_panel(
             d.child(
                 div()
                     .id("instances-hide-all")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "workspace.browser.hide_all"))
                     .px_2()
                     .h(rems(24. / 16.))
                     .flex()
@@ -1393,7 +1435,8 @@ fn tray_panel(
                     .child(language::text(cx, "workspace.browser.hide_all"))
                     .on_click(move |_, window, cx| {
                         let _ = workspace.update(cx, |this, cx| this.hide_all_stages(window, cx));
-                    }),
+                    })
+                    .test_support(),
             )
         });
     let pick = {
@@ -1409,15 +1452,18 @@ fn tray_panel(
             });
         }
     };
+    let new_page_label = language::text(cx, "browser.new_page");
     let new_page = ui::option_row("instances-new", cursor == 0)
+        .aria_label(new_page_label.clone())
         .debug_selector(|| "new-page".into())
         .on_hover(keys.hover(0))
         .child(Icon::new(IconName::Plus).xsmall())
-        .child(language::text(cx, "browser.new_page"))
+        .child(new_page_label)
         .on_click(cx.listener({
             let pick = pick.clone();
             move |state, _, window, cx| pick(None, state, window, cx)
-        }));
+        }))
+        .test_support();
     let rows = rows.into_iter().enumerate().map(|(i, row)| {
         let id = row.id;
         let icon = if row.design {
@@ -1461,6 +1507,9 @@ fn tray_panel(
                 // The row's text opens the card and closes the list.
                 v_flex()
                     .id(("instance-open", id as usize))
+                    .role(Role::ListBoxOption)
+                    .aria_label(row.title.clone())
+                    .aria_selected(i + 1 == cursor)
                     .debug_selector(move || format!("page-row-{id}"))
                     .flex_1()
                     .min_w_0()
@@ -1482,7 +1531,8 @@ fn tray_panel(
                             .text_color(ui::faint())
                             .truncate()
                             .child(meta),
-                    ),
+                    )
+                    .test_support(),
             )
             .child(
                 h_flex()
@@ -1567,9 +1617,15 @@ impl Selectable for TrayTrigger {
 }
 
 impl RenderOnce for TrayTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
             .id("instances-tray")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "workspace.browser.pages_opened"))
+            .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .debug_selector(|| "pages-tray".into())
             .relative()
             .size(rems(28. / 16.))
@@ -1610,6 +1666,7 @@ impl RenderOnce for TrayTrigger {
                         .child(self.count.to_string()),
                 )
             })
+            .test_support()
     }
 }
 
@@ -1648,11 +1705,10 @@ mod tests {
         test: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App),
     ) {
         cx.update(gpui_kit::init);
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
                 let root = std::env::temp_dir();
@@ -1674,6 +1730,7 @@ mod tests {
                     sidebar_agents: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
+                    history_choices: Vec::new(),
                     sidebar_visible: false,
                     layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                         &crate::features::workspaces::SavedState {
@@ -1716,6 +1773,7 @@ mod tests {
                     leader: None,
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
+                    remote_closed: Default::default(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -1724,6 +1782,7 @@ mod tests {
                     project_group_styles: Vec::new(),
                     group_logos: Default::default(),
                     group_rename: None,
+                    machine_spaces: Default::default(),
                     music: cx.new(|cx| Music::new(window, cx)),
                     devices: cx.new(DevicePanel::new),
                     focus: cx.focus_handle(),
@@ -3334,6 +3393,47 @@ mod tests {
         });
     }
 
+    /// `gentle-browser open` and `goto` of a URL the web view can't load (a
+    /// `localhost:${PORT}` placeholder) answer `bad_url` and leave every card
+    /// as it was, instead of answering for the page that stayed. A non-http
+    /// URL keeps its own answer.
+    #[gpui::test]
+    fn the_browser_refuses_a_url_it_cant_load(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            browser_open(workspace, window, cx);
+            let placeholder = "http://localhost:${PORT}/";
+            let mut ask = |op: serde_json::Value| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                answer.try_recv().ok()
+            };
+            let unloadable =
+                json!({"error": {"kind": "bad_url", "message": "the browser can't load this URL"}});
+            assert_eq!(
+                ask(json!({"op": "open", "url": placeholder, "name": "dev"})),
+                Some(unloadable.clone())
+            );
+            assert_eq!(
+                ask(json!({"op": "open", "url": placeholder, "name": "gentle-design"})),
+                Some(unloadable.clone())
+            );
+            assert_eq!(
+                ask(json!({"op": "goto", "tab": "gentle-design", "url": placeholder})),
+                Some(unloadable)
+            );
+            assert_eq!(
+                ask(json!({"op": "goto", "tab": "gentle-design", "url": "file:///tmp/x"})),
+                Some(
+                    json!({"error": {"kind": "bad_url", "message": "only http(s) pages open here"}})
+                )
+            );
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert_eq!(workspace.stages[0].panel.read(cx).url(), CANVAS);
+        });
+    }
+
     /// The physical prefix came from this page, not the last GPUI field.
     #[gpui::test]
     fn browser_pane_leader_restores_its_source(cx: &mut TestAppContext) {
@@ -3385,6 +3485,59 @@ mod tests {
         });
     }
 
+    /// "In my browser" chosen after a design card was left in the tray: the
+    /// next open of the canvas goes to the browser and the card goes away,
+    /// instead of keeping every later canvas (and its web process) inside.
+    #[gpui::test]
+    fn in_my_browser_a_design_card_left_in_the_tray_gives_way(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            canvas_opened(workspace, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            let refresh = CanvasNotice::Open {
+                url: CANVAS.into(),
+                refreshed: true,
+            };
+            workspace.update(cx, |w, cx| w.show_design_canvas(refresh, 1, window, cx));
+            assert_eq!(
+                workspace.read(cx).stages.len(),
+                1,
+                "a refresh opens nothing"
+            );
+            canvas_opened(workspace, window, cx);
+            let workspace = workspace.read(cx);
+            assert!(workspace.stages.is_empty());
+            assert!(workspace.opened_outside.contains(CANVAS));
+        });
+    }
+
+    /// A design card on screen, or one an agent drives, keeps the canvas on
+    /// "In my browser": nobody loses the page they are looking at or using.
+    #[gpui::test]
+    fn in_my_browser_a_design_card_in_use_keeps_the_canvas(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            canvas_opened(workspace, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            workspace.update(cx, |w, cx| w.set_stage_shown(1, true, window, cx));
+            canvas_opened(workspace, window, cx);
+            workspace.update(cx, |w, cx| w.set_stage_shown(1, false, window, cx));
+            let (reply, _answer) = std::sync::mpsc::channel();
+            let op = serde_json::json!({"op": "open", "url": CANVAS, "show": false});
+            workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+            assert!(!workspace.read(cx).stages[0].shown);
+            canvas_opened(workspace, window, cx);
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert!(workspace.stages[0].panel.read(cx).is_design());
+            assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
     /// "In my browser": the open, the closed tab's open again, a refresh and
     /// the two reports of one open, as `show_design_canvas` decides them
     /// before starting the browser.
@@ -3414,5 +3567,99 @@ mod tests {
         assert!(opens(reopen(), second * 20));
         assert!(opens(open(), second * 30));
         assert!(!opens(CanvasNotice::Stopped, second * 40));
+    }
+
+    /// Issue #1082: dragging the docked column's divider leftwards widens it
+    /// for the whole drag, not just its first step; while the Files sidebar
+    /// squeezes it, a drag keeps the wider saved width for when room is back.
+    #[gpui::test]
+    fn browser_dock_divider_widens_for_the_whole_drag(cx: &mut TestAppContext) {
+        use super::super::view::tests::isolated;
+        use super::{card_layout, set_card_layout};
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px, size};
+
+        // Ending a drag saves the layout to settings.json.
+        if isolated(
+            "features::workspace::stages::tests::browser_dock_divider_widens_for_the_whole_drag",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| {
+                crate::features::files::FileTreeView::new(std::env::temp_dir(), window, cx)
+            });
+            let mut layout = card_layout(cx);
+            layout.docked = true;
+            layout.dock_width = 600.;
+            set_card_layout(layout, false, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.sidebar = Some(tree);
+                ws.open_web("about:blank#dock".into(), None, true, window, cx);
+            });
+        });
+        let column = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                workspace.read(cx).browser_dock_room.get().1
+            })
+        };
+        let saved = |cx: &mut VisualTestContext| cx.update(|_, cx| card_layout(cx).dock_width);
+        let toggle_files = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.toggle_sidebar(window, cx);
+                    // Skip the slide: the test checks where it lands.
+                    ws.files_sidebar_motion
+                        .advance(std::time::Instant::now(), true);
+                })
+            })
+        };
+        // Moves the divider by each step in turn (negative: leftwards, wider).
+        let drag = |cx: &mut VisualTestContext, steps: &[f32]| {
+            let card = cx.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.stages[0].panel.read(cx).geometry.card.get().unwrap()
+            });
+            let mut at = point(card.left() - px(3.), card.center().y);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            for step in steps {
+                at.x += px(*step);
+                cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+                cx.run_until_parked();
+            }
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            column(cx)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+
+        assert!(near(column(&mut cx), 600.));
+        let wide = drag(&mut cx, &[-40.; 5]);
+        assert!(near(wide, 800.), "every step widens: {wide}");
+
+        toggle_files(&mut cx);
+        let squeezed = column(&mut cx);
+        assert!(
+            squeezed < wide,
+            "the sidebar squeezes the column: {squeezed}"
+        );
+        // At its widest for now: asking for more, or narrowing and coming
+        // back, keeps the saved width.
+        assert!(near(drag(&mut cx, &[-40.; 3]), squeezed));
+        assert!(near(drag(&mut cx, &[10., -10.]), squeezed));
+        assert!(near(saved(&mut cx), 800.), "saved: {}", saved(&mut cx));
+
+        toggle_files(&mut cx);
+        assert!(
+            near(column(&mut cx), 800.),
+            "the room is back, so is the width"
+        );
+        let wider = drag(&mut cx, &[-20.; 5]);
+        assert!(near(wider, 900.), "it still widens: {wider}");
+        assert!(near(drag(&mut cx, &[20.; 3]), 840.), "and narrows");
     }
 }
