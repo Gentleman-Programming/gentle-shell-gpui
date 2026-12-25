@@ -158,57 +158,66 @@ impl Render for CommandCenter {
             return screen.child(v_flex().size_full().justify_center().p_4().child(talk));
         }
         let panel = self.render_panel(cx);
+        let latest = self.render_latest(cx);
         if beside {
             let width = available.width - PANEL_WIDTH - 3. * GAP;
             let map = self.render_map(width, None, window, cx);
-            return screen.gap_4().p_4().child(talk).child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .gap_4()
-                    .child(map)
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .w(rems(PANEL_WIDTH / 16.))
-                            .min_h_0()
-                            .child(
-                                v_flex()
-                                    .size_full()
-                                    .scroll_y()
-                                    .child(panel.pr(rems(PANEL_RIGHT / 16.))),
-                            ),
-                    ),
-            );
+            return screen
+                .gap_4()
+                .p_4()
+                .child(talk)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_stretch()
+                        .gap_4()
+                        .child(map)
+                        .child(
+                            v_flex()
+                                .flex_none()
+                                .w(rems(PANEL_WIDTH / 16.))
+                                .min_h_0()
+                                .child(
+                                    v_flex()
+                                        .size_full()
+                                        .scroll_y()
+                                        .child(panel.pr(rems(PANEL_RIGHT / 16.))),
+                                ),
+                        ),
+                )
+                .children(latest);
         }
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
             let map = self.render_map(width, Some(available.height), window, cx);
             map.relative().child(self.hold_map(window, cx))
         });
-        screen.child(
-            div()
-                .relative()
-                .size_full()
-                .child(
-                    div()
-                        .id("command-center-page")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.page)
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_4()
-                                .p_4()
-                                .child(talk)
-                                .child(panel)
-                                .children(map),
-                        ),
-                )
-                .vertical_scrollbar(&self.page),
-        )
+        screen
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("command-center-page")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.page)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_4()
+                                    .p_4()
+                                    .child(talk)
+                                    .child(panel)
+                                    .children(map),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.page),
+            )
+            .children(latest.map(|latest| div().flex_none().px_4().py_2().child(latest)))
     }
 }
 

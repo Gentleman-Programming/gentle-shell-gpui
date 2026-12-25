@@ -409,6 +409,8 @@ pub(super) struct TurnActivity {
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
+    /// The helpers being launched, until they are listed.
+    pub(super) launches: gentle_core::command_center::Launches,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
 }

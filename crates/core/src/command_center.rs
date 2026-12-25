@@ -4,6 +4,8 @@
 
 use crate::tab_attention::{RowStatus, TabStatus, row_status};
 use crate::tools::TodoTask;
+use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
@@ -39,6 +41,10 @@ const COLUMN_GAP: f32 = 54.;
 const ROW_GAP: f32 = 16.;
 /// The room on the left for the line that joins the message with each box.
 pub const SPINE: f32 = 27.;
+/// Where the line from the message field goes down, and how far under a box's
+/// top it goes in.
+pub const SPINE_LINE: f32 = 8.;
+pub const SPINE_IN: f32 = 22.;
 const BOX_GAP: f32 = 27.;
 const BOX_PAD: f32 = 12.;
 /// A box's top, with its machine's name.
@@ -52,6 +58,7 @@ const PILL_MIN_WIDTH: f32 = 170.;
 /// add under them.
 pub const CARD_HEAD: f32 = 52.;
 pub const CARD_TASKS: f32 = 32.;
+pub const CARD_SAYS: f32 = 22.;
 /// What hangs from it: a card for each subagent and the line that shows the
 /// rest, how far under the one before, and how far in they and the line that
 /// joins them to their session are.
@@ -480,6 +487,8 @@ pub struct Folds<K> {
     expanded: HashSet<Option<String>>,
     every_subagent: HashSet<K>,
     slots: HashMap<Option<String>, Slots<K>>,
+    /// The sessions that wrote to each other.
+    tied: HashSet<K>,
 }
 
 /// The sessions of a machine in the order they show.
@@ -504,6 +513,7 @@ impl<K> Default for Folds<K> {
             expanded: HashSet::new(),
             every_subagent: HashSet::new(),
             slots: HashMap::new(),
+            tied: HashSet::new(),
         }
     }
 }
@@ -523,6 +533,11 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         }
     }
 
+    /// The sessions that wrote to each other, which always have a card.
+    pub fn tie(&mut self, tied: impl IntoIterator<Item = K>) {
+        self.tied = tied.into_iter().collect();
+    }
+
     /// Whether the user unfolded what `machine` folds.
     pub fn expanded(&self, machine: &Option<String>) -> bool {
         self.expanded.contains(machine)
@@ -534,7 +549,7 @@ impl<K: Clone + Eq + Hash> Folds<K> {
 
     /// The boxes of the map, with `columns` cards side by side: this computer
     /// first, then the machines by name. The sessions that need the user,
-    /// failed or are `chosen` have a card; the ones at work or finished
+    /// failed, wrote to each other or are `chosen` have a card; the ones at work or finished
     /// unseen too, while they fit in two rows, the ones there already first;
     /// the quiet ones fold. A `held` one stays where it is, card or pill,
     /// whatever it does, and so do the others of its box: the place one
@@ -609,6 +624,7 @@ impl<K: Clone + Eq + Hash> Folds<K> {
             if stays(&slots.pills) {
                 folded.push(session);
             } else if chosen == Some(key)
+                || self.tied.contains(key)
                 || matches!(session.state, SessionState::NeedsYou | SessionState::Failed)
                 || stays(&slots.cards)
             {
@@ -710,6 +726,8 @@ pub struct Item<'a, K> {
 pub struct Carries {
     /// It has a list of tasks.
     pub tasks: bool,
+    /// It says in words who it wrote to, or who wrote to it.
+    pub says: bool,
     /// The [`subagent_lines`] that hang from it, and whether the last one
     /// [`subagents_fold`].
     pub lines: usize,
@@ -801,7 +819,9 @@ pub fn lay_out<'a, K: Clone>(
                 sessions.filter_map(|(ix, card)| Some((ix, (*card)?, carries((*card)?))));
             let sessions: Vec<_> = sessions.collect();
             let tasks = sessions.iter().any(|(.., carries)| carries.tasks);
-            let height = CARD_HEAD + if tasks { CARD_TASKS } else { 0. };
+            let says = sessions.iter().any(|(.., carries)| carries.says);
+            let room = |has: bool, room: f32| if has { room } else { 0. };
+            let height = CARD_HEAD + room(tasks, CARD_TASKS) + room(says, CARD_SAYS);
             let mut under: f32 = 0.;
             for (ix, session, carries) in sessions {
                 let hangs = hanging(carries);
@@ -1054,6 +1074,680 @@ impl<'a> ToDo<'a> {
     }
 }
 
+/// What a message is, for its color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// What a subagent is launched for.
+    Task,
+    Message,
+    /// To what a subagent asked.
+    Reply,
+    Question,
+    Result,
+    Failure,
+}
+
+/// Who writes or gets a message, seen from the session whose events tell it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// That session.
+    Itself,
+    /// Its subagent, by its id.
+    Subagent(String),
+    /// Another session, by its Pi id, and what it is called when it says so.
+    Other { id: String, name: Option<String> },
+}
+
+/// A message that really went from one to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Letter {
+    /// What both ends know it by, when they do.
+    pub id: Option<String>,
+    pub from: End,
+    pub to: End,
+    pub said: Said,
+    pub text: String,
+}
+
+/// The most letters of a message that a light, an arrow and the last line
+/// have.
+pub const LETTER_MOST: usize = 160;
+
+impl Letter {
+    fn new(from: End, to: End, said: Said, text: &str) -> Self {
+        Self {
+            id: None,
+            from,
+            to,
+            said,
+            text: one_line(&without_marks(text), LETTER_MOST),
+        }
+    }
+
+    fn known(self, id: Option<&str>) -> Self {
+        let id = id.map(str::to_owned);
+        Self { id, ..self }
+    }
+
+    /// What a message Gentle Shell put in a session's conversation tells: a
+    /// subagent asked or told it something, or ended, or another session
+    /// wrote to it. None for any other.
+    pub fn received(kind: &str, details: &Value, text: &str) -> Option<Self> {
+        let about = &details["gentleAgents"];
+        let part = |key: &str| about[key].as_str();
+        match kind {
+            "gentle-agents.result" => ending(about, text),
+            "gentle-agents.message" => {
+                let from = End::Subagent(part("taskId")?.into());
+                if part("kind") == Some("query") {
+                    let asked = text
+                        .split_once("\nQuestion: ")
+                        .map_or(text, |(_, asked)| asked);
+                    let letter = Self::new(from, End::Itself, Said::Question, asked);
+                    return Some(letter.known(part("requestId")));
+                }
+                Some(Self::new(from, End::Itself, Said::Message, text))
+            }
+            "gentle-agents.orchestrator-message" => {
+                let from = other(about, "sender")?;
+                let said = part("message")?;
+                let letter = Self::new(from, End::Itself, Said::Message, said);
+                Some(letter.known(part("correlationId")))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The session at that `side` of a message between two.
+fn other(about: &Value, side: &str) -> Option<End> {
+    let part = |key: &str| about[format!("{side}{key}")].as_str();
+    let name = part("Label").map(str::trim);
+    Some(End::Other {
+        id: part("SessionId")?.to_owned(),
+        name: name.filter(|name| !name.is_empty()).map(str::to_owned),
+    })
+}
+
+/// What a subagent said as it ended, or what it asks: none while it works.
+fn ending(about: &Value, text: &str) -> Option<Letter> {
+    let task = about["taskId"].as_str()?;
+    let (said, text, id) = match about["status"].as_str()? {
+        "completed" => {
+            // After the line that says which one it is.
+            let answer = text
+                .split_once(").\n\n")
+                .or(text.split_once(" finished.\n\n"));
+            let answer = answer.map_or(text, |(_, answer)| answer);
+            (Said::Result, answer, Some(task))
+        }
+        "failed" | "cancelled" | "timed_out" => {
+            let why = about["error"].as_str().unwrap_or(text);
+            (Said::Failure, why, Some(task))
+        }
+        _ => {
+            let asked = about["question"].as_str()?;
+            (Said::Question, asked, about["requestId"].as_str())
+        }
+    };
+    let from = End::Subagent(task.to_owned());
+    Some(Letter::new(from, End::Itself, said, text).known(id))
+}
+
+/// The tools that write to somebody, or read what a subagent answered.
+/// `orchestrator_consult` isn't one: it
+/// reads what another session published, and that one gets nothing.
+pub fn writes(tool: &str) -> bool {
+    launches(tool)
+        || matches!(
+            tool,
+            "subagent_result"
+                | "subagent_send_message"
+                | "subagent_reply"
+                | "orchestrator_send_message"
+        )
+}
+
+fn launches(tool: &str) -> bool {
+    matches!(tool, "subagent_run" | "subagent_continue")
+}
+
+/// The subagents a session is launching: they are known by what they are told
+/// before by who they are.
+#[derive(Debug, Default)]
+pub struct Launches(Vec<Launch>);
+
+#[derive(Debug)]
+struct Launch {
+    call: String,
+    agent: String,
+    task: String,
+    /// Which one it was, once the call says it.
+    id: Option<String>,
+    /// The ones there before it.
+    before: Vec<String>,
+}
+
+impl Launch {
+    fn letter(&self, id: &str) -> Letter {
+        let to = End::Subagent(id.to_owned());
+        Letter::new(End::Itself, to, Said::Task, &self.task)
+    }
+}
+
+impl Launches {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The backend went: nothing more is known of them.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The tool `call` started, with the subagents there now, each with its
+    /// agent.
+    pub fn started(&mut self, call: &str, tool: &str, args: &Value, now: &[(String, String)]) {
+        let part = |key: &str| args[key].as_str().map(str::to_owned);
+        if !launches(tool) {
+            return;
+        }
+        // One that goes on is a new one of the same agent.
+        let same = || {
+            let task = args["task_id"].as_str()?;
+            now.iter().find(|(id, _)| id == task)
+        };
+        let agent = part("agent").or_else(|| Some(same()?.1.clone()));
+        if let (Some(agent), Some(task)) = (agent, part("task").or_else(|| part("prompt"))) {
+            self.0.push(Launch {
+                call: call.to_owned(),
+                agent,
+                task,
+                id: None,
+                before: now.iter().map(|(id, _)| id.clone()).collect(),
+            });
+        }
+    }
+
+    /// The subagents there now: what the new ones were told.
+    pub fn listed(&mut self, now: &[(String, String)]) -> Vec<Letter> {
+        let mut taken: Vec<String> = self.0.iter().filter_map(|one| one.id.clone()).collect();
+        let mut told = Vec::new();
+        self.0.retain(|launch| {
+            let new = |(id, agent): &&(String, String)| match &launch.id {
+                Some(known) => id == known,
+                None => {
+                    *agent == launch.agent && !launch.before.contains(id) && !taken.contains(id)
+                }
+            };
+            let Some((id, _)) = now.iter().find(new) else {
+                return true;
+            };
+            taken.push(id.clone());
+            told.push(launch.letter(id));
+            false
+        });
+        for launch in &mut self.0 {
+            launch.before.extend(taken.iter().cloned());
+        }
+        told
+    }
+
+    /// What the tool `call` told, now that it ended: nothing when it failed.
+    pub fn ended(
+        &mut self,
+        call: &str,
+        tool: &str,
+        args: &Value,
+        failed: bool,
+        details: &Value,
+        text: &str,
+    ) -> Vec<Letter> {
+        let about = &details["gentleAgents"];
+        if launches(tool) || tool == "subagent_result" {
+            let ends = ending(about, text);
+            let launch = self.0.iter().position(|launch| launch.call == call);
+            let task = launch.and_then(|ix| match about["taskId"].as_str() {
+                // Still at work: it is told once it is there.
+                Some(id) if ends.is_none() => {
+                    self.0[ix].id = Some(id.to_owned());
+                    None
+                }
+                id => {
+                    let launch = self.0.remove(ix);
+                    Some(launch.letter(id?))
+                }
+            });
+            return task.into_iter().chain(ends).collect();
+        }
+        let part = |key: &str| args[key].as_str();
+        let letter = || {
+            let (said, to, id) = match tool {
+                "subagent_send_message" => (Said::Message, None, None),
+                "subagent_reply" => (Said::Reply, None, None),
+                "orchestrator_send_message" => {
+                    let to = other(about, "recipient")?;
+                    (Said::Message, Some(to), about["messageId"].as_str())
+                }
+                _ => return None,
+            };
+            let to = to.or_else(|| Some(End::Subagent(part("task_id")?.to_owned())))?;
+            Some(Letter::new(End::Itself, to, said, part("message")?).known(id))
+        };
+        let sent = !failed && details["error"].is_null();
+        sent.then(letter).flatten().into_iter().collect()
+    }
+}
+
+/// Who writes or gets a message, on the map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Party<K> {
+    You,
+    Session(K),
+    Subagent(K, String),
+    /// A session that isn't on the map.
+    Away,
+}
+
+/// A message on the map. The names are the ones each had then: they may be
+/// gone when it is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message<K> {
+    pub from: Party<K>,
+    pub to: Party<K>,
+    pub names: (String, String),
+    pub said: Said,
+    pub text: String,
+}
+
+/// How long a light travels, how long who gets it shines, and how long what
+/// it says stays from when it leaves, in milliseconds.
+pub const TRAVEL: u64 = 420;
+pub const ARRIVAL: u64 = 220;
+pub const SHOWN: u64 = 2700;
+/// How many lights go at once, and how long one waits for its turn, or for
+/// who gets it to be on the map, before it is only written.
+const AT_ONCE: usize = 4;
+const WAITS: u64 = 2000;
+/// The messages between sessions remembered, to know the ones that both ends
+/// tell.
+const REMEMBERED: usize = 64;
+
+impl<K: PartialEq> Message<K> {
+    /// Whether `other` goes between the same two, either way.
+    pub fn along(&self, other: &Self) -> bool {
+        self.goes_as(&other.from, &other.names.0, &other.to, &other.names.1)
+            || self.goes_as(&other.to, &other.names.1, &other.from, &other.names.0)
+    }
+
+    /// Only their names tell apart the sessions that aren't on the map.
+    fn goes_as(&self, from: &Party<K>, writes: &str, to: &Party<K>, gets: &str) -> bool {
+        let same = |one: &Party<K>, name: &str, other: &Party<K>, called: &str| {
+            one == other && (*one != Party::Away || name == called)
+        };
+        same(&self.from, &self.names.0, from, writes) && same(&self.to, &self.names.1, to, gets)
+    }
+
+    /// Whether `other` goes the same way.
+    fn after(&self, other: &Self) -> bool {
+        self.goes_as(&other.from, &other.names.0, &other.to, &other.names.1)
+    }
+
+    /// Between two sessions, one of them on the map.
+    fn between_sessions(&self) -> bool {
+        use Party::{Away, Session};
+        matches!(
+            (&self.from, &self.to),
+            (Session(_), Session(_) | Away) | (Away, Session(_))
+        )
+    }
+}
+
+/// A message that goes, or arrived and is being read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Light<K> {
+    /// The last one of the `count` that go together.
+    pub message: Message<K>,
+    pub count: usize,
+    /// When it left, or since when it waits.
+    since: u64,
+}
+
+impl<K> Light<K> {
+    /// How much of the way it went at `now`, from 0 to 1.
+    pub fn travelled(&self, now: u64) -> f32 {
+        (now.saturating_sub(self.since) as f32 / TRAVEL as f32).min(1.)
+    }
+
+    /// How much is left of the shine of who got it, from 1 to 0; none until
+    /// it arrives and once it is over.
+    pub fn shine(&self, now: u64) -> Option<f32> {
+        let over = now.saturating_sub(self.since).checked_sub(TRAVEL)?;
+        (over < ARRIVAL).then(|| 1. - over as f32 / ARRIVAL as f32)
+    }
+
+    fn moves(&self, now: u64) -> bool {
+        now < self.since + TRAVEL + ARRIVAL
+    }
+}
+
+/// What the sessions tell each other, as the map shows it.
+#[derive(Debug)]
+pub struct Traffic<K> {
+    /// What the last message said, also the one no light took.
+    pub latest: Option<Message<K>>,
+    /// The last one between each two sessions; one may not be on the map.
+    pub between: Vec<Message<K>>,
+    known: Vec<String>,
+    lights: Vec<Light<K>>,
+    waiting: Vec<Light<K>>,
+}
+
+impl<K> Default for Traffic<K> {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            between: Vec::new(),
+            known: Vec::new(),
+            lights: Vec::new(),
+            waiting: Vec::new(),
+        }
+    }
+}
+
+impl<K: Clone + PartialEq> Traffic<K> {
+    /// A `message` went at `now`, known by `id` when both ends tell it: once
+    /// is enough. A light goes with it when the map is `seen`.
+    pub fn tell(&mut self, message: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        if let Some(id) = id {
+            if self.known.contains(&id) {
+                return;
+            }
+            self.known.push(id);
+            let old = self.known.len().saturating_sub(REMEMBERED);
+            self.known.drain(..old);
+        }
+        self.latest = Some(message.clone());
+        if message.between_sessions() {
+            self.between.retain(|before| !before.along(&message));
+            self.between.push(message.clone());
+        }
+        if !seen {
+            return;
+        }
+        let goes = self.lights.iter();
+        let goes = goes.filter(|light| light.moves(now) && light.message.along(&message));
+        let mut ahead = goes.count();
+        let mut last = None;
+        for (ix, light) in self.waiting.iter().enumerate() {
+            if light.message.along(&message) {
+                (ahead, last) = (ahead + 1, Some(ix));
+            }
+        }
+        // What waits behind another on its line goes with what comes after.
+        let joins = last.filter(|ix| ahead > 1 && message.after(&self.waiting[*ix].message));
+        match joins {
+            Some(ix) => {
+                let light = &mut self.waiting[ix];
+                (light.message, light.since) = (message, now);
+                light.count += 1;
+            }
+            None => self.waiting.push(Light {
+                message,
+                count: 1,
+                since: now,
+            }),
+        }
+    }
+
+    /// The ones whose turn came leave, when the map has who writes and who
+    /// gets them (`found`), and the ones read go.
+    pub fn step(&mut self, now: u64, found: impl Fn(&Message<K>) -> bool) {
+        self.lights.retain(|light| now < light.since + SHOWN);
+        self.waiting.retain(|light| now < light.since + WAITS);
+        let mut waiting: Vec<Light<K>> = Vec::new();
+        for light in std::mem::take(&mut self.waiting) {
+            let going = || self.lights.iter().filter(|light| light.moves(now));
+            let taken = |other: &Light<K>| other.message.along(&light.message);
+            let turn = going().count() < AT_ONCE && !going().chain(&waiting).any(taken);
+            if turn && found(&light.message) {
+                // Who gets it reads the last one.
+                self.lights
+                    .retain(|before| before.moves(now) || before.message.to != light.message.to);
+                self.lights.push(Light {
+                    since: now,
+                    ..light
+                });
+            } else {
+                waiting.push(light);
+            }
+        }
+        self.waiting = waiting;
+    }
+
+    /// The lights that go or were just read.
+    pub fn lights(&self) -> &[Light<K>] {
+        &self.lights
+    }
+
+    /// The map isn't seen any more: no light waits for it.
+    pub fn unseen(&mut self) {
+        self.lights.clear();
+        self.waiting.clear();
+    }
+
+    /// Whether something moves at `now`.
+    pub fn moves(&self, now: u64) -> bool {
+        self.lights.iter().any(|light| light.moves(now))
+    }
+
+    /// In how long something changes by itself, but for what moves.
+    pub fn next(&self, now: u64) -> Option<u64> {
+        let read = self.lights.iter().map(|light| light.since + SHOWN);
+        let waits = self.waiting.iter().map(|light| light.since + WAITS);
+        // The turn of the ones that wait comes as those that go arrive.
+        let going = self.lights.iter().filter(|light| light.moves(now));
+        let turns = going.map(|light| light.since + TRAVEL + ARRIVAL);
+        let turns = turns.filter(|_| !self.waiting.is_empty());
+        let next = read.chain(waits).chain(turns).min()?;
+        Some(next.saturating_sub(now))
+    }
+}
+
+/// A point of the map, px at 100 %.
+pub type At = (f32, f32);
+
+/// How far apart two lines that would go over each other are.
+const LANE: f32 = 6.;
+const LANES: [f32; 7] = [0., 1., -1., 2., -2., 3., -3.];
+
+/// How far over something a way goes along it: in the middle of the room over
+/// a card, or over a pill.
+fn over(to: &Place) -> f32 {
+    let room = if to.height > PILL { ROW_GAP } else { PILL_GAP };
+    to.top - room / 2.
+}
+
+/// The way from the message field to what is at `to` in the box `within`: down
+/// the line that joins them, and then by the left of the box and over `to`.
+pub fn way_from_you(within: Place, to: Place) -> Vec<At> {
+    let down = within.left + BOX_PAD / 2.;
+    let (above, middle) = (over(&to), to.left + to.width / 2.);
+    let mut way = match within.left {
+        0. => vec![(down, 0.)],
+        _ => {
+            let turn = within.top + SPINE_IN;
+            vec![(SPINE_LINE, 0.), (SPINE_LINE, turn), (down, turn)]
+        }
+    };
+    way.extend([(down, above), (middle, above), (middle, to.top)]);
+    way
+}
+
+/// The way from a session's card to that line of its subagents, by the line
+/// that joins them.
+pub fn way_to_subagent(card: Place, line: usize, folds: bool) -> Vec<At> {
+    let to = subagent_place(card, line, folds);
+    let (down, middle) = (card.left + HANG_LINE, to.top + to.height / 2.);
+    vec![
+        (down, card.top + card.height),
+        (down, middle),
+        (to.left, middle),
+    ]
+}
+
+/// The way between two cards of a map `width` wide, by the room between the
+/// columns and the rows, over no card; when their boxes are `apart`, by the left
+/// of them. `others` are the ways it goes beside.
+pub fn way_between(from: Place, to: Place, apart: bool, width: f32, others: &[Vec<At>]) -> Vec<At> {
+    let columns = columns(width);
+    let left = if columns > 1 { SPINE } else { 0. };
+    let across = from.width + COLUMN_GAP;
+    let column = |at: &Place| ((at.left - left - BOX_PAD) / across).round() as usize;
+    let (one, other) = (column(&from), column(&to));
+    let beside = from.top == to.top && one.abs_diff(other) == 1;
+    // The room on the left of a column; before the first, only the box's own.
+    let room = |column: usize, lane: f32| match column {
+        0 => left + BOX_PAD / 2. + lane / 4.,
+        _ => left + BOX_PAD + column as f32 * across - COLUMN_GAP / 2. + lane,
+    };
+    let (leaves, comes) = match one.cmp(&other) {
+        // It gets there from the room between the columns, which has more.
+        _ if apart && columns > 1 => (one, other.max(1)),
+        _ if apart => (one, other),
+        Ordering::Less => (one + 1, other),
+        Ordering::Greater => (one, other + 1),
+        Ordering::Equal if one + 1 < columns => (one + 1, one + 1),
+        Ordering::Equal => (one, one),
+    };
+    let side = |at: &Place, column: usize, room: usize| match room == column {
+        true => at.left,
+        false => at.left + at.width,
+    };
+    let way = |lane: f32| {
+        let lane = lane * LANE;
+        let middle = |at: &Place| at.top + CARD_HEAD / 2. + lane;
+        let above = |at: &Place| over(at) + lane / 3.;
+        let mut way = vec![(side(&from, one, leaves), middle(&from))];
+        if !beside {
+            let (down, up) = (room(leaves, lane), room(comes, lane));
+            way.push((down, middle(&from)));
+            if apart && leaves > 0 {
+                way.extend([(down, above(&from)), (room(0, lane), above(&from))]);
+            }
+            if apart && comes > 0 {
+                way.extend([(room(0, lane), above(&to)), (up, above(&to))]);
+            }
+            if !apart && leaves != comes {
+                way.extend([(down, above(&to)), (up, above(&to))]);
+            }
+            way.push((up, middle(&to)));
+        }
+        way.push((side(&to, other, comes), middle(&to)));
+        way
+    };
+    let free = |way: &Vec<At>| !others.iter().any(|other| over_each_other(way, other));
+    LANES
+        .map(way)
+        .into_iter()
+        .find(free)
+        .unwrap_or_else(|| way(0.))
+}
+
+/// Whether two ways go over each other somewhere, instead of only crossing.
+fn over_each_other(one: &[At], other: &[At]) -> bool {
+    let near = |one: f32, other: f32| (one - other).abs() < 0.5;
+    let common = |one: (f32, f32), other: (f32, f32)| {
+        one.0.max(one.1).min(other.0.max(other.1)) - one.0.min(one.1).max(other.0.min(other.1))
+    };
+    let share = |a: &[At], b: &[At]| {
+        let ((a, to_a), (b, to_b)) = ((a[0], a[1]), (b[0], b[1]));
+        let level = near(a.1, to_a.1) && near(b.1, to_b.1) && near(a.1, b.1);
+        let plumb = near(a.0, to_a.0) && near(b.0, to_b.0) && near(a.0, b.0);
+        level && common((a.0, to_a.0), (b.0, to_b.0)) > 0.5
+            || plumb && common((a.1, to_a.1), (b.1, to_b.1)) > 0.5
+    };
+    one.windows(2)
+        .any(|a| other.windows(2).any(|b| share(a, b)))
+}
+
+/// The part of a `way` from `from` to `to`, from 0 to 1.
+pub fn stretch(way: &[At], from: f32, to: f32) -> Vec<At> {
+    let whole = length(way);
+    let (from, to) = (from * whole, to * whole);
+    let mut gone = 0.;
+    let mut part = Vec::new();
+    for ends in way.windows(2) {
+        let long = far(ends[0], ends[1]);
+        let at = |on: f32| {
+            let on = if long > 0. {
+                ((on - gone) / long).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let along = |one: f32, other: f32| one + (other - one) * on;
+            (along(ends[0].0, ends[1].0), along(ends[0].1, ends[1].1))
+        };
+        if from <= gone + long && to >= gone {
+            part.extend([at(from), at(to)]);
+        }
+        gone += long;
+    }
+    part.dedup();
+    part
+}
+
+/// How long a `way` is.
+pub fn length(way: &[At]) -> f32 {
+    way.windows(2).map(|ends| far(ends[0], ends[1])).sum()
+}
+
+fn far(one: At, other: At) -> f32 {
+    (one.0 - other.0).hypot(one.1 - other.1)
+}
+
+/// The part of a `way` that is seen between `top` and `bottom`: a light leaves
+/// from the edge, or stops there, when its ends aren't in sight.
+pub fn in_sight(way: &[At], top: f32, bottom: f32) -> Vec<At> {
+    let seen = |ends: &[At]| {
+        let (one, other) = (ends[0].1, ends[1].1);
+        one.max(other) >= top && one.min(other) <= bottom
+    };
+    let mut pieces = way.windows(2);
+    let (Some(first), Some(last)) = (pieces.position(seen), way.windows(2).rposition(seen)) else {
+        return Vec::new();
+    };
+    let ends = way[first..=last + 1].iter();
+    let mut part: Vec<At> = ends.map(|(x, y)| (*x, y.clamp(top, bottom))).collect();
+    part.dedup();
+    part
+}
+
+/// The start of `text` in two lines of `most` letters: what an arrow has room
+/// to say.
+pub fn two_lines(text: &str, most: usize) -> [String; 2] {
+    let mut lines = [String::new(), String::new()];
+    let mut at = 0;
+    for word in text.split_whitespace() {
+        let line = &mut lines[at];
+        let long = line.chars().count() + word.chars().count();
+        if line.is_empty() {
+            *line = one_line(word, most - usize::from(word.chars().count() > most));
+        } else if long < most {
+            line.push(' ');
+            line.push_str(word);
+        } else if at == 0 {
+            at = 1;
+            lines[at] = one_line(word, most - usize::from(word.chars().count() > most));
+        } else {
+            // What doesn't fit is cut there.
+            line.extend((!line.ends_with('…')).then_some('…'));
+            break;
+        }
+    }
+    lines
+}
+
 /// How to keep something `at` its place on screen once its top is at `top` of
 /// the map: the blank room over the map, needed when there is nothing to
 /// scroll back to, and how far to scroll.
@@ -1064,6 +1758,7 @@ pub fn keep_in_place(at: f32, top: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// A machine or a workspace whose id is its name.
     fn site(name: &str) -> Site {
@@ -1619,6 +2314,7 @@ mod tests {
             tasks: session.key == 3,
             lines: session.subagents,
             folds: session.key == 4,
+            ..Default::default()
         });
         let spots: Vec<_> = map.items.iter().map(|item| item.spot.clone()).collect();
         let session = Spot::Session;
@@ -1883,5 +2579,548 @@ mod tests {
         // Only the title counts, not the workspace.
         assert!(found(&sessions, "web").is_empty());
         assert_eq!(found(&sessions, "  "), ["here: +7"]);
+    }
+
+    /// The letters of a tool that `call`ed and ended well.
+    fn told(tool: &str, args: Value, details: Value) -> Vec<Letter> {
+        Launches::default().ended("t", tool, &args, false, &details, "All **good**")
+    }
+
+    fn agent(id: &str) -> End {
+        End::Subagent(id.into())
+    }
+
+    fn letter(from: End, to: End, said: Said, text: &str) -> Letter {
+        Letter {
+            id: None,
+            from,
+            to,
+            said,
+            text: text.into(),
+        }
+    }
+
+    /// The `letter`, known by `id` wherever it is told.
+    fn known(letter: Letter, id: &str) -> Letter {
+        let id = Some(id.into());
+        Letter { id, ..letter }
+    }
+
+    /// S28: only what one really tells another is a message, and it says who,
+    /// to whom and what.
+    #[test]
+    fn a_message_is_what_one_really_tells_another() {
+        use Said::*;
+        let me = || End::Itself;
+        assert_eq!(
+            told(
+                "subagent_send_message",
+                json!({"task_id": "a", "message": "Skip\ntask 5"}),
+                json!({})
+            ),
+            [letter(me(), agent("a"), Message, "Skip task 5")]
+        );
+        assert_eq!(
+            told(
+                "subagent_reply",
+                json!({"task_id": "a", "request_id": "q", "message": "The first"}),
+                json!({})
+            ),
+            [letter(me(), agent("a"), Reply, "The first")]
+        );
+        let task =
+            |status: &str| json!({"gentleAgents": {"taskId": "a", "agent": "x", "status": status}});
+        let report = "Subagent x (task a, \"Look\") finished.\n\nAll **good**";
+        let received =
+            |kind: &str, details: Value, text: &str| Letter::received(kind, &details, text);
+        assert_eq!(
+            received("gentle-agents.result", task("completed"), report),
+            Some(known(letter(agent("a"), me(), Result, "All good"), "a"))
+        );
+        assert_eq!(
+            received(
+                "gentle-agents.result",
+                task("failed"),
+                "Subagent x failed: 529"
+            ),
+            Some(known(
+                letter(agent("a"), me(), Failure, "Subagent x failed: 529"),
+                "a"
+            ))
+        );
+        let asks = json!({"gentleAgents": {"taskId": "a", "kind": "query", "requestId": "q"}});
+        let text = "Subagent x asks:\nTask ID: a\nRequest ID: q\nQuestion: Which one?";
+        assert_eq!(
+            received("gentle-agents.message", asks, text),
+            Some(known(letter(agent("a"), me(), Question, "Which one?"), "q"))
+        );
+        let says = json!({"gentleAgents": {"taskId": "a", "kind": "notification"}});
+        assert_eq!(
+            received("gentle-agents.message", says, "Half way"),
+            Some(letter(agent("a"), me(), Message, "Half way"))
+        );
+        let other = |id: &str, name: Option<&str>| End::Other {
+            id: id.into(),
+            name: name.map(str::to_owned),
+        };
+        let sent = json!({"gentleAgents": {"messageId": "m", "senderSessionId": "s1",
+            "recipientSessionId": "s2", "state": "accepted", "message": "It is yours",
+            "recipientLabel": "Engram"}});
+        let sent = told(
+            "orchestrator_send_message",
+            json!({"message": "It is yours"}),
+            sent,
+        );
+        let id = Some("m".to_owned());
+        assert_eq!(
+            sent,
+            [Letter {
+                id: id.clone(),
+                ..letter(me(), other("s2", Some("Engram")), Message, "It is yours")
+            }]
+        );
+        let got = json!({"gentleAgents": {"correlationId": "m", "senderSessionId": "s1",
+            "recipientSessionId": "s2", "message": "It is yours"}});
+        assert_eq!(
+            received(
+                "gentle-agents.orchestrator-message",
+                got,
+                "Session message from s1"
+            ),
+            Some(Letter {
+                id,
+                ..letter(other("s1", None), me(), Message, "It is yours")
+            })
+        );
+
+        // The one that only reads another session tells it nothing.
+        let seen = json!({"gentleAgents": {"senderSessionId": "s1", "receipt": {}}});
+        assert!(
+            told(
+                "orchestrator_consult",
+                json!({"recipient_session_id": "s2"}),
+                seen
+            )
+            .is_empty()
+        );
+        assert!(!writes("orchestrator_consult") && !writes("bash"));
+        assert!(told("bash", json!({"command": "ls"}), json!({})).is_empty());
+        assert_eq!(received("job-notice", json!({}), "done"), None);
+        // Nobody got what wasn't sent.
+        let failed = json!({"error": "not running"});
+        let args = json!({"task_id": "a", "message": "Go on"});
+        assert!(told("subagent_send_message", args.clone(), failed).is_empty());
+        let mut none = Launches::default();
+        assert!(
+            none.ended("t", "subagent_send_message", &args, true, &json!({}), "")
+                .is_empty()
+        );
+        assert!(
+            told(
+                "orchestrator_send_message",
+                json!({"message": "Hi"}),
+                json!({"gentleAgents": {"candidates": []}})
+            )
+            .is_empty()
+        );
+    }
+
+    /// A subagent is told its task once it is there, whether the call says
+    /// which one it is or only ends with it.
+    #[test]
+    fn a_launch_goes_to_the_subagent_it_launched() {
+        let list = |ids: &[&str]| -> Vec<(String, String)> {
+            ids.iter()
+                .map(|id| (id.to_string(), id[..1].to_string()))
+                .collect()
+        };
+        let run = |agent: &str, task: &str| json!({"agent": agent, "task": task});
+        let background = |id: &str| json!({"gentleAgents": {"taskId": id, "status": "running"}});
+        let mut launches = Launches::default();
+        launches.started("1", "subagent_run", &run("x", "Look"), &list(&["x1"]));
+        assert!(launches.listed(&list(&["x1"])).is_empty(), "it was there");
+        // Two of the same agent: the call says which.
+        launches.started("2", "subagent_run", &run("x", "Write"), &list(&["x1"]));
+        let started = launches.ended(
+            "2",
+            "subagent_run",
+            &json!({}),
+            false,
+            &background("x3"),
+            "",
+        );
+        assert!(
+            started.is_empty(),
+            "it isn't there yet, and it said nothing"
+        );
+        let task = |id: &str, text: &str| letter(End::Itself, agent(id), Said::Task, text);
+        assert_eq!(
+            launches.listed(&list(&["x1", "x3", "x2"])),
+            [task("x2", "Look"), task("x3", "Write")]
+        );
+        assert!(
+            launches.listed(&list(&["x1", "x3", "x2"])).is_empty(),
+            "once"
+        );
+        // The first one's call waited for its result.
+        let done = json!({"gentleAgents": {"taskId": "x2", "status": "completed"}});
+        let done = launches.ended(
+            "1",
+            "subagent_run",
+            &json!({}),
+            false,
+            &done,
+            "Subagent x (task x2, \"L\") finished.\n\nFound it",
+        );
+        assert_eq!(
+            done,
+            [known(
+                letter(agent("x2"), End::Itself, Said::Result, "Found it"),
+                "x2"
+            )]
+        );
+        // Read again it is the same one.
+        let again = json!({"gentleAgents": {"taskId": "x2", "status": "completed"}});
+        let again = launches.ended(
+            "9",
+            "subagent_result",
+            &json!({}),
+            false,
+            &again,
+            "Found it",
+        );
+        assert_eq!(again, done);
+        // Or for its question.
+        let asks = json!({"gentleAgents": {"taskId": "x2", "status": "waiting", "requestId": "q",
+                "question": "Which?"}});
+        let asks = launches.ended(
+            "1",
+            "subagent_run",
+            &json!({}),
+            false,
+            &asks,
+            "Subagent x is waiting",
+        );
+        assert_eq!(
+            asks,
+            [known(
+                letter(agent("x2"), End::Itself, Said::Question, "Which?"),
+                "q"
+            )]
+        );
+        // One that goes on is a new one of the same agent.
+        let on = json!({"task_id": "x2", "prompt": "Go on"});
+        launches.started("4", "subagent_continue", &on, &list(&["x2"]));
+        assert_eq!(
+            launches.listed(&list(&["x2", "y1", "x4"])),
+            [task("x4", "Go on")]
+        );
+        // One that isn't admitted launches nobody.
+        launches.started("5", "subagent_run", &run("x", "Break"), &list(&["x2"]));
+        let refused = json!({"error": "unknown agent"});
+        assert!(
+            launches
+                .ended("5", "subagent_run", &json!({}), false, &refused, "")
+                .is_empty()
+        );
+        assert!(launches.is_empty() && launches.listed(&list(&["x2", "x9"])).is_empty());
+    }
+
+    fn message(from: u32, to: u32, text: &str) -> Message<u32> {
+        let party = |key| {
+            if key == 0 {
+                Party::You
+            } else {
+                Party::Session(key)
+            }
+        };
+        Message {
+            from: party(from),
+            to: party(to),
+            names: (from.to_string(), to.to_string()),
+            said: Said::Message,
+            text: text.into(),
+        }
+    }
+
+    /// The lights at that time: who gets each one, what it says and how many
+    /// go with it.
+    fn going(traffic: &Traffic<u32>) -> Vec<(String, String, usize)> {
+        let lights = traffic.lights().iter();
+        lights
+            .map(|light| {
+                (
+                    light.message.names.1.clone(),
+                    light.message.text.clone(),
+                    light.count,
+                )
+            })
+            .collect()
+    }
+
+    /// One light at a time on a line and four on the map; what comes meanwhile
+    /// on a line goes together after it.
+    #[test]
+    fn lights_take_turns() {
+        let mut traffic = Traffic::default();
+        let all = |_: &Message<u32>| true;
+        for text in ["one", "two", "three"] {
+            traffic.tell(message(1, 2, text), None, true, 0);
+        }
+        // The way back is the same line.
+        traffic.tell(message(2, 1, "back"), None, true, 0);
+        traffic.step(0, all);
+        assert_eq!(traffic.next(0), Some(640), "the turn of the next one");
+        let line = |to: &str, text: &str, count| (to.to_owned(), text.to_owned(), count);
+        assert_eq!(going(&traffic), [line("2", "one", 1)]);
+        assert_eq!(traffic.latest.as_ref().unwrap().text, "back");
+        let light = traffic.lights()[0].clone();
+        assert_eq!((light.travelled(210), light.shine(419)), (0.5, None));
+        assert_eq!((light.travelled(420), light.shine(420)), (1., Some(1.)));
+        assert_eq!((light.shine(530), light.shine(640)), (Some(0.5), None));
+        traffic.step(639, all);
+        assert_eq!(going(&traffic).len(), 1);
+        traffic.step(640, all);
+        assert_eq!(
+            going(&traffic),
+            [line("2", "three", 2)],
+            "it takes the place of what 2 read"
+        );
+        traffic.step(1280, all);
+        assert_eq!(
+            going(&traffic),
+            [line("2", "three", 2), line("1", "back", 1)]
+        );
+        assert!(traffic.moves(1919) && !traffic.moves(1920));
+        // What it says is read a while, with nothing moving, and goes.
+        assert_eq!(traffic.next(1920), Some(640 + SHOWN - 1920));
+        traffic.step(640 + SHOWN, all);
+        assert_eq!(going(&traffic), [line("1", "back", 1)]);
+        traffic.step(1280 + SHOWN, all);
+        assert_eq!((going(&traffic).len(), traffic.next(9000)), (0, None));
+
+        for to in 1..=6 {
+            traffic.tell(message(0, to, "all"), None, true, 9000);
+        }
+        traffic.step(9000, all);
+        assert_eq!(going(&traffic).len(), 4);
+        traffic.step(9640, all);
+        assert_eq!(going(&traffic).len(), 6);
+    }
+
+    /// A light waits a little for who gets it to be on the map; then it is
+    /// only written. Off the map nothing is lit, and what both ends tell is
+    /// one message.
+    #[test]
+    fn a_light_that_cant_go_is_written() {
+        let mut traffic = Traffic::default();
+        traffic.tell(message(0, 1, "Hi"), None, true, 0);
+        traffic.step(0, |_| false);
+        assert!(going(&traffic).is_empty());
+        assert_eq!(traffic.next(0), Some(WAITS));
+        traffic.step(100, |_| true);
+        assert_eq!(traffic.lights()[0].travelled(100), 0., "it leaves now");
+        traffic.tell(message(0, 2, "Hi"), None, true, 100);
+        traffic.step(100 + WAITS, |message| message.to != Party::Session(2));
+        traffic.step(100 + WAITS, |_| true);
+        assert!(
+            traffic
+                .lights()
+                .iter()
+                .all(|light| light.message.to != Party::Session(2))
+        );
+
+        let id = || Some("m".to_owned());
+        traffic.unseen();
+        traffic.tell(message(1, 2, "Yours"), id(), true, 5000);
+        traffic.tell(message(1, 2, "Yours"), id(), true, 5001);
+        traffic.step(5001, |_| true);
+        assert_eq!(traffic.lights()[0].count, 1);
+        traffic.step(5641, |_| true);
+        assert_eq!(traffic.lights().len(), 1);
+        // The last one of each two sessions, whoever wrote it.
+        traffic.unseen();
+        traffic.tell(message(2, 1, "Thanks"), None, false, 6000);
+        traffic.tell(message(0, 3, "You"), None, false, 6000);
+        let between: Vec<_> = traffic.between.iter().map(|one| &one.text[..]).collect();
+        assert_eq!(between, ["Thanks"]);
+        traffic.step(6000, |_| true);
+        assert!(traffic.lights().is_empty() && traffic.next(6000).is_none());
+        assert_eq!(traffic.latest.unwrap().text, "You");
+    }
+
+    /// Whether a `way` goes over the inside of `card`.
+    fn over(way: &[At], card: &Place) -> bool {
+        way.windows(2).any(|ends| {
+            let (one, other) = (ends[0], ends[1]);
+            assert!(one.0 == other.0 || one.1 == other.1, "{way:?}");
+            one.0.max(other.0) > card.left + 1.
+                && one.0.min(other.0) < card.left + card.width - 1.
+                && one.1.max(other.1) > card.top + 1.
+                && one.1.min(other.1) < card.top + card.height - 1.
+        })
+    }
+
+    /// A light and an arrow go from one card to the other over none of the
+    /// map, whichever they are, and two arrows never go over each other.
+    #[test]
+    fn the_ways_cross_no_card() {
+        let sessions: Vec<_> = (0..14)
+            .map(|key| {
+                let machine = (key >= 9).then_some("box");
+                SessionEntry {
+                    subagents: [0, 2, 5][key as usize % 3],
+                    state: SessionState::Failed,
+                    ..at(key, machine, "app")
+                }
+            })
+            .collect();
+        for width in [300., 500., 900.] {
+            let boxes = Folds::default().boxes(&sessions, "", columns(width), None, &[]);
+            let carries = |entry: &SessionEntry<u32>| Carries {
+                lines: subagent_lines(entry.subagents, false),
+                folds: subagents_fold(entry.subagents),
+                ..Default::default()
+            };
+            let map = lay_out(&boxes, width, carries);
+            let cards = map.items.iter().filter_map(|item| match item.holds {
+                Holds::Card(entry) => Some((item.place, entry, item.hangs)),
+                _ => None,
+            });
+            let cards: Vec<_> = cards.collect();
+            // The cards and what hangs from them.
+            let solid: Vec<Place> = cards
+                .iter()
+                .flat_map(|(card, entry, _)| {
+                    let lines = subagent_lines(entry.subagents, false);
+                    let last = subagents_fold(entry.subagents).then(|| lines - 1);
+                    let hung =
+                        (0..lines).map(move |line| subagent_place(*card, line, last == Some(line)));
+                    std::iter::once(*card).chain(hung)
+                })
+                .collect();
+            let clear = |way: &[At]| solid.iter().all(|card| !over(way, card));
+            let edge = |(x, y): At, card: &Place| {
+                let (right, bottom) = (card.left + card.width, card.top + card.height);
+                let beside = (x - card.left).abs() < 0.1 || (x - right).abs() < 0.1;
+                let above = (y - card.top).abs() < 0.1 || (y - bottom).abs() < 0.1;
+                (beside && (card.top..=bottom).contains(&y))
+                    || (above && (card.left..=right).contains(&x))
+            };
+            for (from, one, _) in &cards {
+                let within = &map.boxes[usize::from(one.machine.is_some())];
+                let way = way_from_you(*within, *from);
+                assert!(
+                    clear(&way) && edge(*way.last().unwrap(), from),
+                    "{width} {way:?}"
+                );
+                for line in 0..subagent_lines(one.subagents, false) {
+                    let folds = subagents_fold(one.subagents) && line == 3;
+                    let way = way_to_subagent(*from, line, folds);
+                    let agent = subagent_place(*from, line, folds);
+                    assert!(
+                        clear(&way) && edge(way[0], from) && edge(*way.last().unwrap(), &agent)
+                    );
+                }
+                for (to, other, _) in cards.iter().filter(|(_, other, _)| other.key != one.key) {
+                    let apart = one.machine != other.machine;
+                    let way = way_between(*from, *to, apart, width, &[]);
+                    assert!(
+                        clear(&way),
+                        "{width}: {} to {}: {way:?}",
+                        one.key,
+                        other.key
+                    );
+                    assert!(edge(way[0], from) && edge(*way.last().unwrap(), to));
+                    assert!(way.iter().all(|(x, _)| (0. ..=width).contains(x)));
+                }
+            }
+            // Three that share their way.
+            let mut ways: Vec<Vec<At>> = Vec::new();
+            for (one, other) in [(0, 1), (0, 4), (3, 1)] {
+                let way = way_between(cards[one].0, cards[other].0, false, width, &ways);
+                assert!(
+                    clear(&way) && ways.iter().all(|before| !over_each_other(before, &way)),
+                    "{width}"
+                );
+                ways.push(way);
+            }
+        }
+    }
+
+    /// An arrow says the start of its message by whole words.
+    #[test]
+    fn an_arrow_says_the_start_in_two_lines() {
+        assert_eq!(
+            two_lines("The memory code is yours", 10),
+            ["The memory", "code is…"]
+        );
+        assert_eq!(two_lines("Passed #2531", 10), ["Passed", "#2531"]);
+        assert_eq!(two_lines("Go on", 10), ["Go on", ""]);
+        assert_eq!(
+            two_lines("waiting_on_forever and", 10),
+            ["waiting_o…", "and"]
+        );
+    }
+
+    /// A light whose ends are out of sight goes from edge to edge.
+    #[test]
+    fn a_way_stops_at_the_edge() {
+        let way = [(10., 0.), (10., 100.), (50., 100.), (50., 200.)];
+        assert_eq!(length(&way), 240.);
+        assert_eq!(
+            stretch(&way, 0.5, 1.),
+            [(30., 100.), (50., 100.), (50., 200.)]
+        );
+        assert_eq!(stretch(&way, 0., 1.), way);
+        assert_eq!(in_sight(&way, 0., 200.), way);
+        assert_eq!(
+            in_sight(&way, 40., 150.),
+            [(10., 40.), (10., 100.), (50., 100.), (50., 150.)]
+        );
+        assert_eq!(in_sight(&way, 120., 150.), [(50., 120.), (50., 150.)]);
+        assert!(in_sight(&way, 300., 400.).is_empty());
+        let back: Vec<_> = way.iter().rev().copied().collect();
+        assert_eq!(in_sight(&back, 40., 90.), [(10., 90.), (10., 40.)]);
+    }
+
+    /// Sessions that write to each other have a card, whatever they do, and a
+    /// card that says it in words has the room.
+    #[test]
+    fn sessions_that_write_to_each_other_show() {
+        let sessions = [
+            session(1, SessionState::Idle),
+            session(2, SessionState::Idle),
+        ];
+        let mut folds = Folds::default();
+        folds.tie([1]);
+        let shown = |folds: &mut Folds<u32>| {
+            let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+            boxes[0]
+                .cards
+                .iter()
+                .flatten()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&mut folds), [1]);
+        folds.tie([]);
+        assert!(shown(&mut folds).is_empty());
+        folds.tie([1, 2]);
+        let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+        let tall = |says| {
+            let carries = |entry: &SessionEntry<u32>| Carries {
+                says: says && entry.key == 1,
+                ..Default::default()
+            };
+            let map = lay_out(&boxes, 900., carries);
+            map.items
+                .iter()
+                .filter(|item| matches!(item.holds, Holds::Card(_)))
+                .map(|item| item.place.height)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tall(true), [CARD_HEAD + CARD_SAYS; 2]);
+        assert_eq!(tall(false), [CARD_HEAD; 2]);
     }
 }

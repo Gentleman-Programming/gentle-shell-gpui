@@ -79,6 +79,11 @@ impl Identity {
         self.session_id = Some(session_id.to_string());
     }
 
+    /// The Pi id of the session the backend shows, as it last named it.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     /// The backend is gone: it answers nothing asked before.
     pub fn backend_gone(&mut self) {
         self.pending.clear();

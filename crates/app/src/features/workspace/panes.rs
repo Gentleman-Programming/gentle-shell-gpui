@@ -335,6 +335,12 @@ impl Workspace {
                 cx.notify();
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
+            SessionEvent::Wrote(letter) => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
+                }
+            }
             SessionEvent::AgentsPanelChanged => cx.notify(),
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);

@@ -7,6 +7,7 @@ mod one_input;
 mod question;
 mod subagents;
 mod to_do;
+mod traffic;
 mod truth;
 
 use std::cell::Cell;
@@ -1139,7 +1140,9 @@ fn two_sessions_wait_for_their_own_words(cx: &mut TestAppContext) {
     assert_eq!(home.sent(ONE, 2)[1..], [json!(["s2", "on the moon"])]);
     assert_eq!(home.sent(TWO, 2)[1..], [json!(["u2", "to mars"])]);
     home.target("command-center-target-0");
-    home.quiet_about("on the moon");
+    // Only the last message has them.
+    assert_eq!(home.message(), "");
+    assert_eq!(home.heard().matches("on the moon").count(), 1);
 }
 
 /// S5: after words of its own, the next session is the one behind the

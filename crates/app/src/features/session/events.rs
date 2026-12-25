@@ -75,8 +75,14 @@ impl SessionView {
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match incoming {
-            Incoming::Event(event) => self.handle_event(&event, window, cx),
-            Incoming::Ui(request) => self.handle_ui(request, window, cx),
+            Incoming::Event(event) => {
+                self.handle_event(&event, window, cx);
+                self.tell_letters(&event, cx);
+            }
+            Incoming::Ui(request) => {
+                self.handle_ui(request, window, cx);
+                self.tell_launched(cx);
+            }
             Incoming::Stderr(line) => {
                 if self.backend.stderr.len() == STDERR_LINES {
                     self.backend.stderr.pop_front();
@@ -86,6 +92,7 @@ impl SessionView {
             Incoming::Exited(code) => {
                 self.backend.status = BackendStatus::Exited(code);
                 self.identity.backend_gone();
+                self.activity.launches.clear();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
@@ -1329,9 +1336,18 @@ impl TurnActivity {
 }
 
 /// The text a shell tool's result carries: the command's output.
-fn tool_output(event: &Value) -> String {
+pub(super) fn tool_output(event: &Value) -> String {
+    let mut out = content_text(&event["result"]["content"]);
+    if let Some(output) = event["result"]["output"].as_str() {
+        out.push_str(output);
+    }
+    out
+}
+
+/// The text a message or a result holds, whole or in parts.
+pub(super) fn content_text(content: &Value) -> String {
     let mut out = String::new();
-    match &event["result"]["content"] {
+    match content {
         serde_json::Value::Array(parts) => {
             for part in parts {
                 if let Some(text) = part["text"].as_str() {
@@ -1342,9 +1358,6 @@ fn tool_output(event: &Value) -> String {
         }
         serde_json::Value::String(text) => out.push_str(text),
         _ => {}
-    }
-    if let Some(output) = event["result"]["output"].as_str() {
-        out.push_str(output);
     }
     out
 }

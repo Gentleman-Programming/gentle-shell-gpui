@@ -108,7 +108,7 @@ impl Home {
         label.as_str().unwrap_or_default().to_owned()
     }
 
-    fn titled(&mut self, n: usize, title: &str) {
+    pub(super) fn titled(&mut self, n: usize, title: &str) {
         let agent = self.agents[n].clone();
         let title = title.to_owned();
         self.cx.update(|_, cx| {

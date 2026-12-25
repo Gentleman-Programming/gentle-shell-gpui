@@ -9,14 +9,17 @@
 //! ask nothing: only sending does.
 
 mod map;
+mod traffic;
 mod view;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gentle_core::command_center::{ForYou, OWN_WORDS, SessionEntry, SessionState, one_line};
+use gentle_core::command_center::{
+    ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Traffic, one_line,
+};
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::text::TextViewState;
@@ -110,6 +113,14 @@ pub struct CommandCenter {
     /// The screen's measured size, px at 100 %.
     size: Rc<Cell<Size<f32>>>,
     map: Map,
+    /// What the sessions, their subagents and the user tell each other, by
+    /// the milliseconds since `began`.
+    traffic: Traffic<SessionKey>,
+    began: Instant,
+    /// Whether the screen shows.
+    shows: bool,
+    /// Draws again when a light changes by itself.
+    lighting: Option<Task<()>>,
     /// The scroll of the only column, when there is no room for two.
     page: ScrollHandle,
     /// Where the map was in that column on the last frame, until the user
@@ -302,6 +313,10 @@ impl CommandCenter {
             drawn: (None, None, None),
             size: Rc::default(),
             map: Map::new(window, cx),
+            traffic: Traffic::default(),
+            began: cx.background_executor().now(),
+            shows: false,
+            lighting: None,
             page: ScrollHandle::new(),
             map_at: Rc::default(),
         }
@@ -433,6 +448,7 @@ impl CommandCenter {
     /// The screen is shown again, from its top: the panel reads what is asked
     /// now, unless the user was answering something else.
     pub fn shown(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.shows = true;
         self.had_keyboard = None;
         self.map.back_to_top(window);
         self.page.set_offset(Point::default());
@@ -563,6 +579,9 @@ impl CommandCenter {
 
     /// The screen isn't shown any more: nothing is read for it.
     pub fn hidden(&mut self, cx: &mut Context<Self>) {
+        self.shows = false;
+        self.lighting = None;
+        self.traffic.unseen();
         self.read_agent(false, cx);
     }
 
@@ -976,9 +995,12 @@ impl CommandCenter {
         self.note = Some(match taken {
             Ok(when) => {
                 self.clear(text, window, cx);
-                if when == Taken::OnceUp {
-                    let key = to.talk.key.clone();
-                    self.follow_message(Some(to.clone()), key, agent, text, cx);
+                let key = to.talk.key.clone();
+                match when {
+                    Taken::OnceUp => {
+                        self.follow_message(Some(to.clone()), key, agent, text, cx);
+                    }
+                    Taken::Now => self.you_said(&key, What::Message, text, cx),
                 }
                 Note {
                     to: Some(to.talk.key.clone()),
@@ -1012,11 +1034,13 @@ impl CommandCenter {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let written_to = to.clone();
+        let (written_to, at, wrote) = (to.clone(), key.clone(), text.to_string());
         let got = cx.observe(agent, move |this, agent, cx| {
             if !agent.read(cx).holds_message() {
                 this.on_the_way.retain(|message| message.agent != agent);
                 this.arrived(written_to.as_ref(), cx);
+                let to = written_to.as_ref().map_or(&at, |to| &to.talk.key);
+                this.you_said(to, What::Message, &wrote, cx);
             }
             cx.notify();
         });
@@ -1255,7 +1279,7 @@ impl CommandCenter {
             .replacen("{}", words, 1);
         self.fading = None;
         self.note = Some(Note::said(said));
-        cx.notify();
+        self.you_said(&talk.key, What::Reply, words, cx);
     }
 
     /// Open the `next` session, or the list, still saying what went.

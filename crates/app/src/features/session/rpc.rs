@@ -1228,6 +1228,8 @@ impl SessionView {
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
         self.extension.asked_before.extend(asked);
         self.extension.live = false;
+        // What was launched before isn't news.
+        self.activity.launches.clear();
         self.apply_state(&snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
-use gentle_core::command_center::{AgentNumbers, ToDo};
+use gentle_core::command_center::{AgentNumbers, Letter, ToDo, writes};
 use gentle_core::questionnaire;
 use gentle_core::text::first_line;
 use gentle_core::tools;
@@ -16,10 +16,11 @@ use pi_rpc::UiMethod;
 use pi_rpc::remote::relay::SessionInfo;
 use serde_json::Value;
 
-use super::SessionView;
+use super::events::{content_text, tool_output};
 use super::state::BackendStatus;
 use super::submit::shell_command;
 use super::view::checkbox_option;
+use super::{SessionEvent, SessionView};
 use crate::shared::language;
 
 /// The windows that show the Command center now.
@@ -348,6 +349,62 @@ impl SessionView {
     /// reused. One being opened isn't it yet ([`Self::conversation`]).
     pub(crate) fn conversation_shown(&self) -> u64 {
         self.identity.shown()
+    }
+
+    /// The Pi id of its session, by which the others write to it.
+    pub(crate) fn pi_id(&self) -> Option<&str> {
+        self.identity.session_id()
+    }
+
+    /// Tell who wrote to whom with this `event` of the agent, if somebody did.
+    pub(super) fn tell_letters(&mut self, event: &Value, cx: &mut Context<Self>) {
+        let part = |key: &str| event[key].as_str().unwrap_or_default();
+        let (call, tool) = (part("toolCallId"), part("toolName"));
+        let letters = match part("type") {
+            "tool_execution_start" if writes(tool) => {
+                let now = self.listed_helpers();
+                let launches = &mut self.activity.launches;
+                launches.started(call, tool, &event["args"], &now);
+                Vec::new()
+            }
+            "tool_execution_end" if writes(tool) => {
+                let args = self.tool_args(call).cloned().unwrap_or_default();
+                let failed = event["isError"] == true;
+                let (details, text) = (&event["result"]["details"], tool_output(event));
+                let launches = &mut self.activity.launches;
+                launches.ended(call, tool, &args, failed, details, &text)
+            }
+            "message_end" if event["message"]["role"] == "custom" => {
+                let message = &event["message"];
+                let kind = message["customType"].as_str().unwrap_or_default();
+                let text = content_text(&message["content"]);
+                let letter = Letter::received(kind, &message["details"], &text);
+                letter.into_iter().collect()
+            }
+            _ => return,
+        };
+        for letter in letters {
+            cx.emit(SessionEvent::Wrote(letter));
+        }
+        self.tell_launched(cx);
+    }
+
+    /// Tell what the helpers that are listed by now were launched for.
+    pub(super) fn tell_launched(&mut self, cx: &mut Context<Self>) {
+        if self.activity.launches.is_empty() {
+            return;
+        }
+        let now = self.listed_helpers();
+        for letter in self.activity.launches.listed(&now) {
+            cx.emit(SessionEvent::Wrote(letter));
+        }
+    }
+
+    /// The id and the agent of each helper.
+    fn listed_helpers(&self) -> Vec<(String, String)> {
+        let helpers = self.helpers().into_iter();
+        let listed = helpers.map(|helper| (helper.id().into(), helper.agent().into()));
+        listed.collect()
     }
 
     /// Whether its agent stopped or couldn't start: it asks nothing more.

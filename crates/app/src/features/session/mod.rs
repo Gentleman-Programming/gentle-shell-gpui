@@ -102,6 +102,9 @@ pub enum SessionEvent {
     /// the tab moves to the front when tabs are ordered by activity.
     /// Streaming output, failed sends and stopped turns don't emit it.
     Activity,
+    /// It wrote to one of its helpers or to another session, or got something
+    /// from them, now: nothing its history has says it.
+    Wrote(gentle_core::command_center::Letter),
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
