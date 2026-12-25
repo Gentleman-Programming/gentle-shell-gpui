@@ -872,6 +872,14 @@ impl SessionView {
         self.reconnecting
     }
 
+    /// The name the agent itself answered with, not one still on its way
+    /// (which [`Self::title`] shows at once): a test waits on it to know the
+    /// agent answered everything asked before.
+    #[cfg(all(test, unix))]
+    pub(crate) fn answered_name(&self) -> Option<&str> {
+        self.session_name.as_deref()
+    }
+
     /// What the tab is called: "<session> · <machine>" for another
     /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {

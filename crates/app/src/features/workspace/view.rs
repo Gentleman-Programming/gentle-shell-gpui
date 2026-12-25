@@ -2083,12 +2083,16 @@ done"#;
                 feed(&self.session, batch, &mut self.cx);
             }
             /// Everything asked so far is answered, and what those answers ask.
+            /// It waits for the agent's own answer to the name, not the title:
+            /// a name given here shows in the title before the agent takes it.
             fn settle(&mut self) {
                 for _ in 0..2 {
                     self.barriers += 1;
                     let name = format!("barrier {}", self.barriers);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while self.session.read_with(&self.cx, |view, _| view.title()) != name {
+                    while self.session.read_with(&self.cx, |view, _| {
+                        view.answered_name() != Some(name.as_str())
+                    }) {
                         assert!(std::time::Instant::now() < deadline, "no answer");
                         // Again each time: a `get_state` answer takes the name away.
                         self.session
