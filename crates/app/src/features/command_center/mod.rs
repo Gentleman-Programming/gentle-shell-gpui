@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gentle_core::command_center::{
-    ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Site, Traffic, one_line,
+    ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Site, Traffic, one_line, own_words,
 };
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
@@ -1049,7 +1049,9 @@ impl CommandCenter {
             .filter(|_| self.standing(cx) == Standing::Current);
         match question.map(|(_, question)| question.kind) {
             Some(QuestionKind::Choose(options)) => {
-                let options = options.iter().filter(|option| *option != OWN_WORDS);
+                let options = options
+                    .iter()
+                    .filter(|it| !OWN_WORDS.contains(&it.as_str()));
                 options.count().min(KEYS)
             }
             Some(QuestionKind::Several(options)) => {
@@ -1607,9 +1609,10 @@ impl CommandCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let list = !matches!(question.kind, QuestionKind::Write { .. });
+        let row = own_words_row(&question);
+        let list = row.is_some();
         let more = self.asks_more(&talk, &question, cx);
-        let words = if list { OWN_WORDS } else { &text };
+        let words = row.unwrap_or(&text);
         let answer = UiAnswer::Value(words.into());
         if !self.deliver(&talk, &question, answer, window, cx) {
             return;
@@ -1751,11 +1754,14 @@ fn asks_for_words(list: &SessionQuestion, asks: &SessionQuestion) -> bool {
 /// Whether `question` is a list that offers to answer in the user's own
 /// words.
 fn takes_own_words(question: &SessionQuestion) -> bool {
+    own_words_row(question).is_some()
+}
+
+/// The option of `question`, a list, that asks for the user's own words.
+fn own_words_row(question: &SessionQuestion) -> Option<&str> {
     match &question.kind {
-        QuestionKind::Choose(options) | QuestionKind::Several(options) => {
-            options.iter().any(|option| option == OWN_WORDS)
-        }
-        _ => false,
+        QuestionKind::Choose(options) | QuestionKind::Several(options) => own_words(options),
+        _ => None,
     }
 }
 

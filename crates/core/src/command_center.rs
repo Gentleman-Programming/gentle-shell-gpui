@@ -10,9 +10,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
 
-/// The option Gentle Shell's questions end with (`CUSTOM_ROW_LABEL` in its
-/// `questionnaire/schema.ts`): chosen, it asks for the user's own words.
-pub const OWN_WORDS: &str = "Type something.";
+/// The options that ask for the user's own words when chosen, each of a tool
+/// of Gentle Shell's: `CUSTOM_ROW_LABEL` of `ask_user_question` and
+/// `CUSTOM_RESPONSE_LABEL` of `ask_user_choice`.
+pub const OWN_WORDS: [&str; 2] = ["Type something.", "Type your answer"];
+
+/// The one of `options` that asks for the user's own words.
+pub fn own_words(options: &[String]) -> Option<&str> {
+    let mut options = options.iter().map(String::as_str);
+    options.find(|option| OWN_WORDS.contains(option))
+}
 
 /// The context panel's width beside the map, in px at 100 %.
 pub const PANEL_WIDTH: f32 = 400.;

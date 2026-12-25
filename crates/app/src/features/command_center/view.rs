@@ -1477,7 +1477,7 @@ impl CommandCenter {
         let area = match &question.kind {
             QuestionKind::Choose(options) if shown => {
                 let options = options.iter().enumerate();
-                let options = options.filter(|(_, option)| *option != OWN_WORDS);
+                let options = options.filter(|(_, option)| !OWN_WORDS.contains(&option.as_str()));
                 area.children(options.enumerate().map(|(at, (ix, option))| {
                     let value = option.clone();
                     let told = told.options.get(ix).filter(|told| told.label == *option);
@@ -1520,7 +1520,7 @@ impl CommandCenter {
                 // What ends the list, as its agent calls it.
                 let ends = options.iter().enumerate();
                 let ends = ends.filter(|(_, option)| {
-                    checkbox_option(option).is_none() && *option != OWN_WORDS
+                    checkbox_option(option).is_none() && !OWN_WORDS.contains(&option.as_str())
                 });
                 let ends = ends.map(|(ix, option)| {
                     let value = option.clone();

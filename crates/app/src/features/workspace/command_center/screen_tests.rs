@@ -472,6 +472,22 @@ fn own_words_go_to_the_question_that_asks_for_them(cx: &mut TestAppContext) {
     home.says("Sent to One: on the moon");
 }
 
+/// `ask_user_choice` ends its list with other words than `ask_user_question`.
+#[gpui::test]
+fn a_single_choice_takes_own_words_too(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.ask(ONE, "s", select(&["Alba", "Brisa", "Type your answer"]));
+    home.click("command-center-row-1");
+    assert!(home.shows("command-center-option-1"));
+    assert!(!home.shows("command-center-option-2"));
+    home.click("command-center-message");
+    home.types("Luna");
+    home.keys("enter");
+    assert_eq!(home.sent(ONE, 1), [json!(["s", "Type your answer"])]);
+    home.ask(ONE, "s2", write("Deploy: Where to?"));
+    assert_eq!(home.sent(ONE, 2)[1..], [json!(["s2", "Luna"])]);
+}
+
 /// L46: the agent's feed has the question on record until it is over. Between
 /// its list and its field there is no dialog: that is no other question, and
 /// the words arrive, once. Something else asked in the terminal is.
