@@ -1813,6 +1813,49 @@ pub fn way_between(from: Place, to: Place, apart: bool, width: f32, others: &[Ve
         .unwrap_or_else(|| way(0.))
 }
 
+/// Where the words of the arrow that goes by `ways[ix]` are, `wide` and
+/// `high`: over its end or under it, in the room between two columns, where no
+/// line goes through them. None when there is no room there, nor beside the
+/// `taken` ones.
+pub fn words_of(
+    ways: &[Vec<At>],
+    ix: usize,
+    (wide, high): (f32, f32),
+    taken: &[Place],
+) -> Option<Place> {
+    let way = &ways[ix];
+    let (&end, &before) = (way.last()?, way.iter().rev().nth(1)?);
+    // It enters by a side of the card.
+    let sign = if end.0 > before.0 { 1. } else { -1. };
+    let words = |top: f32| Place {
+        left: end.0 - sign * COLUMN_GAP / 2. - wide / 2.,
+        top,
+        width: wide,
+        height: high,
+    };
+    let free = |words: &Place| {
+        let beside = |other: &Place| {
+            (other.left - words.left).abs() >= wide || (other.top - words.top).abs() >= high
+        };
+        taken.iter().all(beside) && !ways.iter().any(|way| goes_through(way, words))
+    };
+    // Past the ends of the ways that go beside it.
+    let past = (0..=LANES.len()).map(|lane| 5. + lane as f32 * LANE);
+    past.flat_map(|past| [words(end.1 - high - past), words(end.1 + past)])
+        .find(free)
+}
+
+/// Whether a line of `way`, as wide as it is drawn, goes over `place`.
+fn goes_through(way: &[At], place: &Place) -> bool {
+    way.windows(2).any(|ends| {
+        let (one, other) = (ends[0], ends[1]);
+        one.0.max(other.0) > place.left - 1.
+            && one.0.min(other.0) < place.left + place.width + 1.
+            && one.1.max(other.1) > place.top - 1.
+            && one.1.min(other.1) < place.top + place.height + 1.
+    })
+}
+
 /// Whether two ways go over each other somewhere, instead of only crossing.
 fn over_each_other(one: &[At], other: &[At]) -> bool {
     let near = |one: f32, other: f32| (one - other).abs() < 0.5;
@@ -3373,6 +3416,32 @@ mod tests {
                     );
                     assert!(edge(way[0], from) && edge(*way.last().unwrap(), to));
                     assert!(way.iter().all(|(x, _)| (0. ..=width).contains(x)));
+                }
+            }
+            // No line goes through what an arrow says, its own neither, which
+            // is over no card.
+            let two = |from: Place, to: Place, apart| {
+                let way = way_between(from, to, apart, width, &[]);
+                let back = way_between(to, from, apart, width, std::slice::from_ref(&way));
+                let ways = [way, back];
+                for ix in 0..2 {
+                    let words = words_of(&ways, ix, (52., 26.), &[]).expect("room for them");
+                    assert!(
+                        !ways.iter().any(|way| over(way, &words)),
+                        "{ways:?} {words:?}"
+                    );
+                    let meets = |card: &Place| {
+                        card.left < words.left + words.width
+                            && words.left < card.left + card.width
+                            && card.top < words.top + words.height
+                            && words.top < card.top + card.height
+                    };
+                    assert!(!solid.iter().any(meets), "{words:?}");
+                }
+            };
+            for (from, one, _) in cards.iter().filter(|_| columns(width) > 1) {
+                for (to, other, _) in cards.iter().filter(|(_, other, _)| other.key != one.key) {
+                    two(*from, *to, one.machine != other.machine);
                 }
             }
             // Three that share their way.

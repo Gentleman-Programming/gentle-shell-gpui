@@ -4,13 +4,14 @@
 //! it is linked to, shows under that machine.
 
 use gentle_core::intercom::{Failure, Link, Side};
+use gentle_core::remote_machines::THIS_MACHINE;
 use pi_rpc::remote::intercom::{LinkState, State};
 
 use super::*;
 use crate::features::remote::{Again, AgentsRow, Trouble, Why, Work};
 
-/// The port every server's intercom tries first.
-const PORT: &str = "47473";
+/// The port every server's intercom tries first, until it says which it has.
+const PORT: u16 = 47473;
 
 /// The catalog key of what went wrong, and whether trying again can help.
 fn trouble_text(why: Why) -> (&'static str, bool) {
@@ -30,6 +31,18 @@ fn trouble_text(why: Why) -> (&'static str, bool) {
             Failure::Broken => ("settings.remote.agents.broken", true),
         },
     }
+}
+
+/// The machines removed here whose agents this computer still lets write to
+/// its own, since it couldn't be undone at once.
+pub(super) fn still_allowed(cx: &App) -> Vec<Div> {
+    let said = remote::still_allowed(cx).into_iter().map(|name| {
+        let text = language::text(cx, "settings.remote.agents.still_allowed").replace("{}", &name);
+        div()
+            .debug_selector(|| "remote-agents-still-allowed".into())
+            .child(remote_notice(IconName::TriangleAlert, ui::warning(), text))
+    });
+    said.collect()
 }
 
 fn muted(text: String) -> Div {
@@ -54,8 +67,9 @@ impl SettingsView {
         if let Some(row) = remote::agents_row(fingerprint, cx) {
             rows.push(self.agents_switch(ix, saved, &row, cx));
         }
-        if let Some((state, trouble)) = remote::own_agents(fingerprint, cx) {
-            rows.extend(own_notes(ix, fingerprint, &name, &state, trouble, cx));
+        if let Some((state, trouble, busy)) = remote::own_agents(fingerprint, cx) {
+            let own = (&state, trouble, busy);
+            rows.extend(own_notes(ix, fingerprint, &name, own, cx));
         }
         rows
     }
@@ -99,6 +113,8 @@ impl SettingsView {
                         Some(named("settings.remote.agents.preparing", side))
                     }
                     (Some(Work::Stopping), _) => Some(text("settings.remote.agents.stopping")),
+                    // Said by its intercom's own line.
+                    (Some(Work::Starting), _) => None,
                     (None, Link::OnlyOn(side)) => {
                         Some(named("settings.remote.agents.only_on", side))
                     }
@@ -185,7 +201,9 @@ impl SettingsView {
                 div().debug_selector(|| shown.clone()).child(switch),
             ))
             .children(question)
-            .children(failed.map(|trouble| trouble_note(("switch", ix), key, name, trouble, cx)))
+            .children(
+                failed.map(|trouble| trouble_note(("switch", ix), key, name, (trouble, false), cx)),
+            )
     }
 }
 
@@ -195,21 +213,27 @@ fn trouble_note(
     id: (&'static str, usize),
     fingerprint: &str,
     name: &str,
-    trouble: Trouble,
+    (trouble, busy): (Trouble, bool),
     cx: &App,
 ) -> Div {
-    let name = match trouble.on {
-        Side::Here => language::text(cx, "settings.remote.agents.here"),
-        Side::There => name.to_string(),
+    let (name, on) = match trouble.on {
+        Side::Here => (
+            language::text(cx, "settings.remote.agents.here"),
+            THIS_MACHINE,
+        ),
+        Side::There => (name.to_string(), fingerprint),
     };
+    let port = remote::agents_port(on, cx).unwrap_or(PORT);
     let (key, again) = trouble_text(trouble.why);
     let text = language::text(cx, key)
         .replace("{}", &name)
-        .replace("{port}", PORT);
+        .replace("{port}", &port.to_string());
+    let shown = format!("remote-agents-trouble:{text}");
     let fingerprint = fingerprint.to_string();
     v_flex()
         .pb_2()
         .gap_1()
+        .debug_selector(|| shown)
         .child(error_notice(text))
         .when(again, |note| {
             note.child(
@@ -223,6 +247,7 @@ fn trouble_note(
                     .xsmall()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(language::text(cx, "settings.remote.agents.try_again"))
+                    .disabled(busy)
                     .on_click(move |_, _, cx| remote::try_again(&fingerprint, trouble.again, cx)),
                 ),
             )
@@ -235,8 +260,7 @@ fn own_notes(
     ix: usize,
     fingerprint: &str,
     name: &str,
-    state: &State,
-    trouble: Option<Trouble>,
+    (state, trouble, busy): (&State, Option<Trouble>, bool),
     cx: &App,
 ) -> Vec<Div> {
     let text = |key: &'static str| language::text(cx, key).replace("{}", name);
@@ -259,7 +283,13 @@ fn own_notes(
         again: Again::Start,
     });
     if let Some(trouble) = trouble.or(failed) {
-        notes.push(trouble_note(("own", ix), fingerprint, name, trouble, cx));
+        notes.push(trouble_note(
+            ("own", ix),
+            fingerprint,
+            name,
+            (trouble, busy),
+            cx,
+        ));
     } else if state.by_hand {
         notes.push(muted(text("settings.remote.agents.by_hand")).pb_2());
     }

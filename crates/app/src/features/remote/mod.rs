@@ -44,8 +44,9 @@ mod terminals;
 mod tests;
 
 pub(crate) use agents::{
-    Again, Row as AgentsRow, Trouble, Why, Work, own as own_agents, row as agents_row, try_again,
-    turn_off as turn_agents_off, turn_on as turn_agents_on,
+    Again, Row as AgentsRow, Trouble, Why, Work, own as own_agents, port as agents_port,
+    row as agents_row, still_allowed, try_again, turn_off as turn_agents_off,
+    turn_on as turn_agents_on,
 };
 pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]

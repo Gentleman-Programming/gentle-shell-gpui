@@ -582,6 +582,7 @@
   "settings.remote.agents.something_else": "Another intercom answers on {}. Stop that one, then try again.",
   "settings.remote.agents.by_hand_elsewhere": "The intercom started by hand on {} isn’t on its Tailscale address, so nobody can write to its agents. Stop it, then try again.",
   "settings.remote.agents.broken": "The links saved on {} couldn’t be changed. Try again.",
+  "settings.remote.agents.still_allowed": "{} was removed, but its agents can still write to this computer’s. This computer keeps trying to turn that off.",
   "settings.remote.agents.unreadable": "The links saved on {} couldn’t be read, so they are off. Turn on again the ones you want.",
   "settings.remote.agents.by_hand": "The intercom on {} was started by hand: turning this off leaves it running.",
   "settings.remote.agents.windows": "Windows can’t be written to yet: the agents on {} can write to others, and nobody to them.",

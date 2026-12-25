@@ -1471,6 +1471,7 @@ impl SettingsView {
                     .child(language::text(cx, "settings.remote.machines.hint")),
             )
             .children(list_error.map(error_notice))
+            .children(agents::still_allowed(cx))
             .children(rows)
             .child(stacked(
                 language::text(cx, "settings.remote.machines.add_title"),

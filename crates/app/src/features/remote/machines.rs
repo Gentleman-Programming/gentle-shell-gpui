@@ -211,6 +211,8 @@ pub(super) struct Machines {
     /// was kept for it shows again then.
     pub(super) forgotten: Vec<String>,
     pub(super) agents: HashMap<String, super::agents::Kept>,
+    /// Undo what is still owed of each one's link (`super::agents::settle`).
+    pub(super) settling: HashMap<String, Task<()>>,
     _adding: Task<()>,
 }
 
@@ -257,6 +259,7 @@ impl Machines {
             opens: 0,
             forgotten: Vec::new(),
             agents: HashMap::new(),
+            settling: HashMap::new(),
             _adding: Task::ready(()),
         };
         machines.agents = machines
@@ -317,7 +320,7 @@ impl Machines {
         machines
     }
 
-    fn identity(&mut self) -> Result<Identity, String> {
+    pub(super) fn identity(&mut self) -> Result<Identity, String> {
         if let Some(identity) = &self.identity {
             return Ok(identity.clone());
         }
@@ -3866,8 +3869,9 @@ fn write_removed(dir: &Path, removed: &[String]) -> Result<(), String> {
     write_text(dir, REMOVED_FILE, &json!(removed).to_string())
 }
 
-/// Save what is kept of each machine's agents. Its failure costs only being
-/// asked again, so it isn't said.
+/// Save what is kept of each machine's agents. What a failed save loses is
+/// known only until the app stops: it is asked again, and what is owed is
+/// still undone meanwhile.
 pub(super) fn write_agents(machines: &Machines) {
     if let Some(dir) = machines.dir.as_deref()
         && let Err(error) = write_text(dir, AGENTS_FILE, &super::agents::to_text(&machines.agents))

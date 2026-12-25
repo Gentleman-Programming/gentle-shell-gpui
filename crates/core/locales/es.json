@@ -582,6 +582,7 @@
   "settings.remote.agents.something_else": "En {} responde otro intercom. Detenlo e inténtalo de nuevo.",
   "settings.remote.agents.by_hand_elsewhere": "El intercom iniciado a mano en {} no está en su dirección de Tailscale, así que nadie puede escribir a sus agentes. Detenlo e inténtalo de nuevo.",
   "settings.remote.agents.broken": "No se pudieron cambiar los enlaces guardados en {}. Inténtalo de nuevo.",
+  "settings.remote.agents.still_allowed": "Quitaste {}, pero sus agentes todavía pueden escribir a los de este equipo. Este equipo sigue intentando desactivarlo.",
   "settings.remote.agents.unreadable": "No se pudieron leer los enlaces guardados en {}, así que están desactivados. Activa de nuevo los que quieras.",
   "settings.remote.agents.by_hand": "El intercom de {} se inició a mano: al desactivar esto seguirá en marcha.",
   "settings.remote.agents.windows": "Todavía no se puede escribir a Windows: los agentes de {} pueden escribir a otros, pero nadie a ellos.",

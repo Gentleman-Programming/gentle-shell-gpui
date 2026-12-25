@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gentle_core::command_center::{
     At, End, LETTER_MOST, Letter, Light, Message, Party, Place, Said, Spot, in_sight, length,
-    one_line, stretch, two_lines, way_between, way_from_you, way_to_subagent,
+    one_line, stretch, two_lines, way_between, way_from_you, way_to_subagent, words_of,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -376,7 +376,8 @@ impl CommandCenter {
     fn render_arrows(&self, arrows: &[(&Told, Vec<At>)], cx: &App) -> Vec<AnyElement> {
         let mut drawn = Vec::new();
         let mut labels: Vec<Place> = Vec::new();
-        for (told, way) in arrows {
+        let ways: Vec<Vec<At>> = arrows.iter().map(|(_, way)| way.clone()).collect();
+        for (at, (told, way)) in arrows.iter().enumerate() {
             let color = color(told.said);
             let (Some(&end), Some(&before)) = (way.last(), way.iter().rev().nth(1)) else {
                 continue;
@@ -384,12 +385,6 @@ impl CommandCenter {
             // It enters by a side of the card, from the room between columns.
             let right = end.0 > before.0;
             let sign = if right { 1. } else { -1. };
-            let label = Place {
-                left: end.0 - sign * 27. - LABEL.0 / 2.,
-                top: end.1 - LABEL.1 - 5.,
-                width: LABEL.0,
-                height: LABEL.1,
-            };
             let whole = length(way);
             let way = way.clone();
             drawn.push(painted(move |origin, window| {
@@ -411,11 +406,9 @@ impl CommandCenter {
                     window.paint_path(head, color);
                 }
             }));
-            let free = |other: &Place| {
-                (other.left - label.left).abs() >= LABEL.0
-                    || (other.top - label.top).abs() >= LABEL.1
-            };
-            if labels.iter().all(free) {
+            if let Some(label) = words_of(&ways, at, LABEL, &labels) {
+                // Next to the arrow, over it or under it.
+                let over = label.top < end.1;
                 labels.push(label);
                 let ix = labels.len() - 1;
                 let says = self.says(told, cx);
@@ -426,7 +419,7 @@ impl CommandCenter {
                     .aria_label(says)
                     .flex()
                     .flex_col()
-                    .justify_end()
+                    .when(over, |label| label.justify_end())
                     .overflow_hidden()
                     .text_center()
                     .text_size(rems(10. / 16.))

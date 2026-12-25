@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use super::Scratch;
 use crate::features::remote::{
-    Again, AgentsRow, Trouble, Why, Work, agents_row, own_agents, reconnect, remove_machine,
-    serve_machine, try_again, turn_agents_off, turn_agents_on,
+    Again, AgentsRow, Trouble, Why, Work, add_machine, agents_row, own_agents, reconnect,
+    remove_machine, serve_machine, try_again, turn_agents_off, turn_agents_on,
 };
 
 /// One machine's server: its half, what it was asked and what it refuses.
@@ -459,8 +459,191 @@ fn a_machine_removed_from_the_list_is_unlinked_first(cx: &mut TestAppContext) {
     two.until("unlinked", cx, |_| {
         two.here.borrow().state.links.is_empty() && two.there.borrow().state.links.is_empty()
     });
-    let kept = two.scratch.0.join("remote/machines-agents.json");
-    assert!(!std::fs::read_to_string(kept).unwrap().contains(&two.key));
+    two.until("forgotten", cx, |_| !kept(&two.scratch).contains(&two.key));
+}
+
+/// What the app keeps of the machines' agents.
+fn kept(scratch: &Scratch) -> String {
+    let file = scratch.0.join("remote/machines-agents.json");
+    std::fs::read_to_string(file).unwrap_or_default()
+}
+
+#[gpui::test]
+fn what_a_removed_machine_left_here_is_undone_after_a_restart(cx: &mut TestAppContext) {
+    let two = Two::new("removed-here", cx);
+    two.turn_on(cx);
+    two.settles(Link::On, cx);
+    two.here.borrow().leave(cx);
+    cx.update(|cx| remove_machine(&two.key, cx));
+    two.until("there", cx, |_| two.there.borrow().state.links.is_empty());
+    two.until("told", cx, |_| {
+        !kept(&two.scratch).contains("\"here\":false")
+    });
+    assert_eq!(two.here.borrow().state.links.len(), 1);
+    two.scratch.start(cx);
+    let near = pair().0;
+    cx.update(|cx| serve_machine(Saved::this_machine(), near, &hello(), Vec::new(), cx));
+    // The first time it can't, and it is asked again.
+    two.here.borrow_mut().fails = Some(("stop", "broken"));
+    two.here.borrow_mut().asked.clear();
+    two.here.borrow_mut().connect(&hello(), cx);
+    two.until("asked", cx, |_| {
+        two.here.borrow().asked.contains(&"stop".to_string())
+    });
+    assert!(kept(&two.scratch).contains(&two.key));
+    two.here.borrow_mut().fails = None;
+    two.until("here", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_secs(10));
+        two.here.borrow().state.links.is_empty()
+    });
+    two.until("forgotten", cx, |_| !kept(&two.scratch).contains(&two.key));
+}
+
+#[gpui::test]
+fn a_removed_machine_that_was_away_is_told_once_it_is_back(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("agents-removed-there");
+    scratch.start(cx);
+    let mut here = Server::new(Saved::this_machine(), "100.64.0.1", cx);
+    let mut other = super::machines::Other::new(&scratch, "studio");
+    cx.update(|cx| add_machine(&other.link(), "laptop", cx));
+    let connection = other.admitted(cx);
+    let key = other.host.identity().fingerprint();
+    let (one, two) = ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+    here.set(two, Some(LinkState::On));
+    here.say();
+    let link = wire::Link {
+        address: one,
+        state: LinkState::On,
+    };
+    let there = State {
+        address: Some(two),
+        receives: true,
+        links: vec![link],
+        ..State::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut wait = |what: &str, cx: &mut TestAppContext, done: &mut dyn FnMut() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            cx.executor().advance_clock(Duration::from_secs(10));
+            cx.run_until_parked();
+            here.answer();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        here.state.links.len()
+    };
+    wait("both machines", cx, &mut || {
+        let _ = connection.send(&there.message());
+        let kept = kept(&scratch);
+        kept.contains("100.64.0.1") && kept.contains("100.64.0.2")
+    });
+    other.stop();
+    drop(connection);
+    cx.update(|cx| remove_machine(&key, cx));
+    assert!(kept(&scratch).contains(&key));
+    let mut left = 20;
+    let links = wait("this side", cx, &mut || {
+        left -= 1;
+        left == 0
+    });
+    assert_eq!(links, 0, "this side goes first");
+    assert!(kept(&scratch).contains(&key), "the other one is still owed");
+    other.listen();
+    let connection = other.admitted(cx);
+    let incoming = connection.incoming();
+    let mut stop = None;
+    wait("the stop", cx, &mut || {
+        stop = stop.take().or(incoming.try_recv().ok());
+        stop.is_some()
+    });
+    let stop = stop.unwrap();
+    assert_eq!(Ask::parse(&stop), Ok(Ask::Stop { address: one }));
+    let mut answer = State::default().message();
+    answer["id"] = stop["id"].clone();
+    connection.send(&answer).unwrap();
+    wait("forgotten", cx, &mut || !kept(&scratch).contains(&key));
+}
+
+#[gpui::test]
+fn an_old_pending_stop_does_not_undo_a_machine_added_again(cx: &mut TestAppContext) {
+    let two = Two::new("added-again", cx);
+    two.turn_on(cx);
+    two.settles(Link::On, cx);
+    two.here.borrow().leave(cx);
+    cx.update(|cx| remove_machine(&two.key, cx));
+    two.until("there", cx, |_| two.there.borrow().state.links.is_empty());
+    let near = pair().0;
+    cx.update(|cx| serve_machine(studio(), near, &hello(), Vec::new(), cx));
+    two.there.borrow_mut().connect(&hello(), cx);
+    // What was pending goes first, or it stays off.
+    two.here.borrow_mut().fails = Some(("stop", "broken"));
+    two.here.borrow_mut().connect(&hello(), cx);
+    two.until("said", cx, |cx| two.trouble(cx).is_some());
+    cx.update(|cx| turn_agents_on(&two.key, cx));
+    two.until("refused", cx, |cx| {
+        two.trouble(cx).is_some_and(|it| it.again == Again::TurnOn)
+    });
+    assert!(two.there.borrow().state.links.is_empty());
+    two.here.borrow_mut().fails = None;
+    cx.update(|cx| turn_agents_on(&two.key, cx));
+    two.settles(Link::On, cx);
+    for server in [&two.here, &two.there] {
+        server.borrow_mut().asked.clear();
+    }
+    for _ in 0..30 {
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+        two.here.borrow_mut().answer();
+        two.there.borrow_mut().answer();
+    }
+    for server in [&two.here, &two.there] {
+        assert!(!server.borrow().asked.contains(&"stop".to_string()));
+    }
+    two.settles(Link::On, cx);
+}
+
+/// The link was made with the address a machine had: with another one it is
+/// taken back from both, and never shows as on.
+#[gpui::test]
+fn a_new_address_undoes_the_link_of_the_old_one(cx: &mut TestAppContext) {
+    for (test, moves_here) in [("moved-there", false), ("moved-here", true)] {
+        let two = Two::new(test, cx);
+        two.turn_on(cx);
+        two.settles(Link::On, cx);
+        let moved = if moves_here { &two.here } else { &two.there };
+        moved.borrow_mut().state.address = Some("100.64.0.9".parse().unwrap());
+        moved.borrow().say();
+        two.until("heard", cx, |_| kept(&two.scratch).contains("100.64.0.9"));
+        two.until("undone", cx, |cx| {
+            let on = matches!(two.row(cx), Some(AgentsRow::Known { link: Link::On, .. }));
+            assert!(!on, "{:?}", two.row(cx));
+            two.here.borrow().state.links.is_empty() && two.there.borrow().state.links.is_empty()
+        });
+        two.settles(Link::Off, cx);
+        // It can be turned on again with the new one.
+        cx.update(|cx| turn_agents_on(&two.key, cx));
+        two.settles(Link::On, cx);
+    }
+}
+
+#[gpui::test]
+fn starting_an_intercom_again_is_asked_once_at_a_time(cx: &mut TestAppContext) {
+    let two = Two::new("start-once", cx);
+    two.settles(Link::Off, cx);
+    two.here.borrow_mut().mute = Some("start");
+    for _ in 0..3 {
+        cx.update(|cx| try_again(THIS_MACHINE, Again::Start, cx));
+    }
+    let starts = || {
+        let here = two.here.borrow();
+        here.asked.iter().filter(|step| *step == "start").count()
+    };
+    two.until("asked", cx, |_| starts() > 0);
+    std::thread::sleep(Duration::from_millis(50));
+    two.until("quiet", cx, |_| true);
+    assert_eq!(starts(), 1);
 }
 
 #[gpui::test]
@@ -487,6 +670,6 @@ fn an_old_server_a_device_and_an_intercom_that_stopped_are_told_apart(cx: &mut T
     two.here.borrow_mut().state.failed = None;
     cx.update(|cx| try_again(THIS_MACHINE, Again::Start, cx));
     two.until("runs", cx, |cx| {
-        own(cx) == (two.here.borrow().state.clone(), None)
+        own(cx) == (two.here.borrow().state.clone(), None, false)
     });
 }

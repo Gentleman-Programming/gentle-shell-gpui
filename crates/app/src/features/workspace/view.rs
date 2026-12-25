@@ -3679,8 +3679,9 @@ exec /bin/cat >/dev/null
         let hello = json!({"type": "hello", "version": 1, "exec": true, "intercom": true});
         let (here, here_relay) = relay_pair();
         let (there, there_relay) = relay_pair();
+        let dir = crate::TestDir::new();
         cx.update(|_, cx| {
-            remote::load(None, None, false, cx);
+            remote::load(None, Some(dir.0.join("remote")), false, cx);
             remote::set_this_machine(remote::MachineState::Connecting, cx);
             remote::reconnect(THIS_MACHINE, Some(here), &hello, cx);
             let (placeholder, _peer) = relay_pair();
@@ -3737,6 +3738,30 @@ exec /bin/cat >/dev/null
         until(&mut cx, &mut servers, OFF);
         click(OFF, &mut cx);
         until(&mut cx, &mut servers, ON);
+        // What it says of a port is the one its server has.
+        servers[1].1.port = 50123;
+        servers[1].1.failed = Some("firewall".into());
+        servers[1].0.send(&servers[1].1.message()).unwrap();
+        const BLOCKED: &str = "remote-agents-trouble:A firewall on studio blocks port 50123. \
+                               Allow it, then try again.";
+        until(&mut cx, &mut servers, BLOCKED);
+        // Removed while this computer's server can't undo its side: it is said
+        // there until it can.
+        cx.update(|_, cx| {
+            remote::reconnect(THIS_MACHINE, None, &hello, cx);
+            remote::remove_machine(&studio.fingerprint, cx);
+        });
+        const ALLOWED: &str = "remote-agents-still-allowed";
+        until(&mut cx, &mut servers, ALLOWED);
+        let (here, here_relay) = relay_pair();
+        servers[0].0 = here_relay;
+        cx.update(|_, cx| remote::reconnect(THIS_MACHINE, Some(here), &hello, cx));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cx.debug_bounds(ALLOWED).is_some() {
+            assert!(Instant::now() < deadline, "the notice stays");
+            until(&mut cx, &mut servers, "settings-body");
+        }
+        assert!(servers[0].1.links.is_empty());
     }
 
     #[cfg(unix)]
