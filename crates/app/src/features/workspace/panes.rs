@@ -316,11 +316,13 @@ impl Workspace {
                 if changed {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
-                        let (view, rows) = (view.clone(), self.workspace_rows());
+                        let (view, rows) = (view.clone(), self.workspace_rows(cx));
                         view.update(cx, |view, cx| view.set_workspaces(rows, cx));
                     }
-                    cx.notify();
                 }
+                // Also when no pane's chrome changed: the Command center's
+                // count reads what the session asks.
+                cx.notify();
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
             SessionEvent::AgentsPanelChanged => cx.notify(),
@@ -1215,9 +1217,10 @@ impl Workspace {
             return;
         }
         let Some(focused) = self.focused_pane() else {
+            // No pane to split: a tab of its own.
             if !self.ask_for_workspace(window, cx) {
-                let root = self.root();
-                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                let (kind, target) = what.unwrap_or_else(|| (PaneKind::Agent, self.root()));
+                self.open_tab(kind, target, None, None, window, cx);
             }
             return;
         };

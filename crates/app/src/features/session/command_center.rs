@@ -125,7 +125,6 @@ impl SessionView {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn subagents(&self) -> Vec<SessionSubagent> {
         self.helpers()
             .iter()

@@ -67,9 +67,8 @@ impl Workspace {
         let rails = usize::from(profile.has(ToolPlacement::Left))
             + usize::from(profile.has(ToolPlacement::Right));
         let devices = self.devices.read(cx);
-        // The Command center hides these two: they take no room from it.
-        let at_home = self.home.is_some();
-        let device_request = if !at_home
+        // What the Command center hides takes no room from it.
+        let device_request = if !self.home_hides_devices(cx)
             && devices.visible()
             && devices.preferred_mode() == crate::shared::floating::Mode::Docked
         {
@@ -86,12 +85,16 @@ impl Workspace {
             window,
             rails,
             self.visible_sidebar_geometry(Side::Tabs, window, now),
-            self.visible_sidebar_geometry(Side::Files, window, now),
+            if self.home_hides(self.files_sidebar_motion.requested_at) {
+                (0., 0.)
+            } else {
+                self.visible_sidebar_geometry(Side::Files, window, now)
+            },
             self.sidebar_compact,
             responsive::DockRequests {
                 right_at: self.files_sidebar_motion.requested_at,
                 manual_float_at: self.latest_manual_float(cx),
-                browser: if at_home {
+                browser: if self.home.is_some() {
                     responsive::DockRequest::default()
                 } else {
                     self.browser_dock_request(window * scale, scale, cx)

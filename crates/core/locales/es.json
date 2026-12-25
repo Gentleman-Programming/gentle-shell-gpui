@@ -3388,6 +3388,7 @@
   "profiles.footer.unpublish": "Despublicar del repo",
   "profiles.footer.use_session": "Usar en esta sesión",
   "profiles.footer.use_session_tip": "Cambia el orquestador de esta sesión al perfil (guarda los cambios primero)",
+  "profiles.footer.use_session_needs_tab": "Abre primero una pestaña de agente: el perfil se aplica a su sesión.",
   "profiles.import.could_not_read_prefix": "No pude leer",
   "profiles.import.dropped_prefix": " Dejé afuera las entradas inválidas:",
   "profiles.import.fallbacks_failed_prefix": "No se actualizaron los fallbacks de perfiles:",

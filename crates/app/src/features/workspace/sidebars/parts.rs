@@ -309,7 +309,11 @@ impl Workspace {
                 .layout
                 .leaves()
                 .iter()
-                .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false, false))
+                .map(|pane| {
+                    let needs_you = saved_needs_you(pane, cx);
+                    let title = saved_title(pane, cx);
+                    (None, title, pane.kind, false, needs_you, false)
+                })
                 .collect(),
         };
         items

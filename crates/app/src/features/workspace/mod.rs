@@ -32,7 +32,7 @@ use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
-use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView};
+use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView, resolved_open_paths};
 use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
@@ -50,6 +50,7 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+mod all_sessions;
 mod badge;
 mod browser_pane;
 mod closed;
@@ -90,6 +91,7 @@ use leader::LeaderSelection;
 
 use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
+use all_sessions::SessionKey;
 use layout::*;
 use stages::Stage;
 

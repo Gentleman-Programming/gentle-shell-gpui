@@ -2,6 +2,10 @@
 //! navigators and what leaves it. While it shows [`Workspace::tab`] is none,
 //! so nothing acts on the tab behind it.
 
+use std::time::Instant;
+
+use gentle_core::command_center::SessionState;
+
 use super::view::TITLE_ITEM;
 use super::*;
 use crate::features::command_center;
@@ -30,7 +34,7 @@ impl Workspace {
         self.finish_workspace_rename(true, window, cx);
         self.pane_mode = false;
         self.take_pane_mode_card(cx);
-        self.home = Some(std::time::Instant::now());
+        self.home = Some(Instant::now());
         // One selection: the Command center, not a machine.
         self.selected_machine = None;
         // A web page may own the keyboard.
@@ -39,8 +43,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Something that shows over the tabs was opened from the Command
-    /// center: go back to the tab it was on, where it is seen.
+    /// A page is to be seen, and pages show over the tabs only: go back from
+    /// the Command center to the tab it was on.
     pub(super) fn leave_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.take().is_some() {
             let active = self.space().map_or(0, |space| space.active);
@@ -48,13 +52,28 @@ impl Workspace {
         }
     }
 
-    /// The devices button: hides or shows the panel, which the Command
-    /// center hides without closing it.
-    pub(super) fn toggle_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let behind = self.home.is_some();
-        self.leave_command_center(window, cx);
+    /// Whether the Command center hides a tool last asked for at `asked`:
+    /// those open when it came on screen, not one asked for there. Hiding
+    /// closes nothing: the tool is back with the tabs.
+    pub(super) fn home_hides(&self, asked: Option<Instant>) -> bool {
+        self.home.is_some_and(|since| asked <= Some(since))
+    }
+
+    pub(super) fn home_hides_devices(&self, cx: &App) -> bool {
+        self.home_hides(Some(self.devices.read(cx).requested_at()))
+    }
+
+    /// Whether the right tool is on, and the Command center doesn't hide it.
+    pub(super) fn right_tool_on(&self) -> bool {
+        self.sidebar_visible && !self.home_hides(self.files_sidebar_motion.requested_at)
+    }
+
+    /// The devices button: hides the panel, or shows it, also when only the
+    /// Command center hides it.
+    pub(super) fn toggle_devices(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.home_hides_devices(cx);
         self.devices.update(cx, |panel, cx| {
-            if behind {
+            if hidden {
                 panel.show(cx)
             } else {
                 panel.toggle(cx)
@@ -62,12 +81,12 @@ impl Workspace {
         });
     }
 
-    /// The sessions waiting for the user, in every workspace.
-    pub(super) fn sessions_needing_you(&self) -> usize {
-        self.spaces
+    /// How many sessions wait for the user, wherever they run.
+    pub(super) fn sessions_needing_you(&self, cx: &App) -> usize {
+        self.all_sessions(cx)
             .iter()
-            .map(|space| self.space_activity(space).needs_you)
-            .sum()
+            .filter(|session| session.state == SessionState::NeedsYou)
+            .count()
     }
 
     /// The way back to the Command center, above the workspaces, with how
@@ -77,8 +96,9 @@ impl Workspace {
         entry: Entry,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let shown = self.home.is_some();
-        let needs_you = self.sessions_needing_you();
+        // One selection: a machine chosen while it shows is it.
+        let shown = self.home.is_some() && self.selected_machine.is_none();
+        let needs_you = self.sessions_needing_you(cx);
         let name = language::text(cx, "command_center.name");
         let label = if needs_you > 0 {
             format!("{name} · {}", command_center::needs_you_text(needs_you, cx))
@@ -108,12 +128,20 @@ impl Workspace {
                     .px_2()
                     .gap_1p5()
                     .text_xs(),
+                // Every tile of the rail has a background: the border says
+                // which one is selected, as on the workspaces'.
                 Entry::Tile { width } => d
                     .w(rems(width / 16.))
                     .h(rems(width / 16.))
                     .gap_px()
                     .justify_center()
-                    .text_xs(),
+                    .text_xs()
+                    .border_1()
+                    .border_color(if shown {
+                        ui::petal()
+                    } else {
+                        gpui_kit::transparent_black()
+                    }),
                 // Keep clicks from turning into window drags (see the
                 // workspace chip).
                 Entry::Title { .. } => d
@@ -161,22 +189,28 @@ impl Workspace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::rc::Rc;
 
+    use gentle_core::workspace_commands::TabKind;
+    use gentle_core::workspaces::LastTabClose;
     use gpui_kit::{
         AppContext as _, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, px,
         size,
     };
 
+    use super::super::last_tab::Choice;
     use super::super::view::tests::{isolated, workspace_window};
     use super::super::{
-        CloseTab, NewTab, NextTab, NextWorkspace, Overlay, PaletteAction, PaneKind, Tab, TabLayout,
-        TabState, Workspace,
+        CloseTab, Invisible, NewAgentPane, NewTab, NewTerminalPane, NextTab, NextWorkspace,
+        OpenTerminalAt, Overlay, PaletteAction, PaneFactories, PaneItem, PaneKind, SessionView,
+        SplitRight, Tab, TabLayout, TabState, Workspace,
     };
+    use crate::features::remote::{OpenSession, SessionRef};
     use crate::features::session::InertTestBackend;
+    use crate::features::sessions::SessionsEvent;
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::platform::instance::OpenRequest;
     use crate::shared::pane::PaneTree;
@@ -201,9 +235,24 @@ mod tests {
         }
     }
 
+    /// Change the saved pane of tab `id`, not built yet.
+    pub(in super::super) fn change_saved(
+        ws: &mut Workspace,
+        id: usize,
+        change: impl FnOnce(&mut SavedPane),
+    ) {
+        let mut tabs = ws.spaces.iter_mut().flat_map(|space| &mut space.tabs);
+        let tab = tabs.find(|tab| tab.id == id).unwrap();
+        if let TabState::Unbuilt(saved) = &mut tab.state
+            && let PaneTree::Leaf(pane) = &mut saved.layout
+        {
+            change(pane);
+        }
+    }
+
     /// Workspace A with saved agent tabs 11 and 12, B with 21; none built.
     /// The counter says how many agents started.
-    fn restored(
+    pub(in super::super) fn restored(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, VisualTestContext, Rc<Cell<usize>>) {
         let (workspace, mut cx) = workspace_window(cx);
@@ -226,8 +275,47 @@ mod tests {
         (workspace, cx, started)
     }
 
+    /// `session`'s agent asks the user something.
+    fn asks(session: &Entity<SessionView>, window: &mut Window, cx: &mut Context<Workspace>) {
+        let question = pi_rpc::UiRequest {
+            id: "q".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Confirm {
+                title: "Push?".into(),
+                message: "To main".into(),
+            },
+        };
+        session.update(cx, |session, cx| {
+            session.handle_batch([pi_rpc::Incoming::Ui(question)], window, cx)
+        });
+    }
+
+    /// Terminals that run nothing.
+    fn fake_terminals(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            })
+        });
+    }
+
+    /// The accessibility tree, whole, as text.
+    fn heard(cx: &mut VisualTestContext) -> String {
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        cx.update(|window, _| window.debug_a11y_tree_json())
+            .expect("an accessibility tree")
+    }
+
     /// [`restored`] as a launch without arguments leaves it.
-    fn launched(
+    pub(in super::super) fn launched(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, VisualTestContext, Rc<Cell<usize>>) {
         let (workspace, mut cx, started) = restored(cx);
@@ -237,7 +325,7 @@ mod tests {
         (workspace, cx, started)
     }
 
-    fn act<R>(
+    pub(in super::super) fn act<R>(
         workspace: &Entity<Workspace>,
         cx: &mut VisualTestContext,
         change: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
@@ -251,7 +339,10 @@ mod tests {
         result
     }
 
-    fn at_home(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    pub(in super::super) fn at_home(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> bool {
         let state = workspace.read_with(cx, |ws, _| ws.home.is_some());
         assert_eq!(
             state,
@@ -279,7 +370,7 @@ mod tests {
     }
 
     /// The entry as a screen reader hears it: its name, and whether it is on.
-    fn entry(cx: &mut VisualTestContext) -> (String, bool) {
+    pub(in super::super) fn entry(cx: &mut VisualTestContext) -> (String, bool) {
         let found = nodes("command-center-entry", cx);
         assert_eq!(found.len(), 1, "one entry");
         let aria = &found[0]["aria"];
@@ -375,6 +466,41 @@ mod tests {
             return;
         }
         type Open = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+        fn gsd(
+            ws: &mut Workspace,
+            kind: TabKind,
+            window: &mut Window,
+            cx: &mut Context<Workspace>,
+        ) {
+            let root = dunce::canonicalize(ws.root()).unwrap();
+            let command = gentle_core::workspace_commands::Command::OpenTab { root, kind };
+            ws.workspace_command(command, window, cx).unwrap();
+        }
+        /// A conversation the agent saved in `folder`.
+        fn save_conversation(folder: &std::path::Path) {
+            let project = gentle_core::sessions::ProjectCwds::new(
+                folder,
+                &gentle_core::backend::Backend::Local,
+            );
+            let name = project.dir_names().first().unwrap().clone();
+            let dir = pi_rpc::resolve_homes().agent.join("sessions").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let header = serde_json::json!({
+                "type": "session", "version": 3, "id": "s1",
+                "timestamp": "2026-01-01T00:00:00.000Z", "cwd": folder,
+            });
+            let said = serde_json::json!({
+                "type": "message", "id": "u1", "parentId": null,
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "hi"}],
+                    "timestamp": 1_767_225_601_000_i64},
+            });
+            std::fs::write(
+                dir.join("2026-01-01T00-00-00-000Z_s1.jsonl"),
+                format!("{header}\n{said}\n"),
+            )
+            .unwrap();
+        }
         let request = |folder: Option<PathBuf>, prompt: Option<&str>| OpenRequest {
             folder,
             prompt: prompt.map(str::to_owned),
@@ -451,14 +577,52 @@ mod tests {
                 }),
             ),
             (
+                "a split (⌘D)",
+                Box::new(|ws, window, cx| ws.on_split_right(&SplitRight, window, cx)),
+            ),
+            (
+                "gsd t",
+                Box::new(|ws, window, cx| gsd(ws, TabKind::Terminal, window, cx)),
+            ),
+            (
+                "gsd a",
+                Box::new(|ws, window, cx| gsd(ws, TabKind::Agent, window, cx)),
+            ),
+            (
+                "a closed tab reopened",
+                Box::new(|ws, window, cx| {
+                    ws.close_tab_by_id(12, window, cx);
+                    assert!(ws.home.is_some());
+                    ws.reopen_closed(window, cx);
+                }),
+            ),
+            (
+                "the last session continued",
+                Box::new(|ws, window, cx| ws.continue_last_session(window, cx)),
+            ),
+            (
+                "a session on a machine",
+                Box::new(|ws, window, cx| {
+                    let at = SessionRef {
+                        machine: "SHA256:box".into(),
+                        machine_name: "box".into(),
+                        session: "s1".into(),
+                        title: "far".into(),
+                    };
+                    ws.on_open_remote_session(&OpenSession(at), window, cx)
+                }),
+            ),
+            (
                 "a guarded create",
                 Box::new(|ws, window, cx| {
                     ws.save_workspace_selection(0, false, window, cx).unwrap()
                 }),
             ),
         ];
+        save_conversation(&std::env::temp_dir());
         for (what, open) in routes {
             let (workspace, mut cx, _) = launched(cx);
+            fake_terminals(&mut cx);
             assert!(at_home(&workspace, &mut cx), "{what}");
             act(&workspace, &mut cx, |ws, window, cx| open(ws, window, cx));
             assert!(!at_home(&workspace, &mut cx), "{what} leaves it");
@@ -578,14 +742,16 @@ mod tests {
             });
         }
         let mut ask = |count: usize| {
-            act(&workspace, &mut cx, |ws, _, cx| {
-                for (index, pane) in ws.panes.values_mut().enumerate() {
-                    pane.needs_you = index < count;
+            act(&workspace, &mut cx, |ws, window, cx| {
+                let sessions = ws.sessions().into_iter();
+                let quiet = sessions.filter(|s| s.read(cx).question().is_none());
+                let asked = ws.sessions_needing_you(cx);
+                for session in quiet.take(count - asked).collect::<Vec<_>>() {
+                    asks(&session, window, cx);
                 }
-                cx.notify();
             });
             assert_eq!(
-                workspace.read_with(&cx, |ws, _| ws.sessions_needing_you()),
+                workspace.read_with(&cx, |ws, cx| ws.sessions_needing_you(cx)),
                 count
             );
             entry(&mut cx)
@@ -626,11 +792,10 @@ mod tests {
                         ws.spaces[0].tabs.extend((30..38).map(saved_agent));
                         ws.activate(0, window, cx);
                     });
-                    act(&workspace, &mut cx, |ws, _, cx| {
-                        for pane in ws.panes.values_mut() {
-                            pane.needs_you = true;
+                    act(&workspace, &mut cx, |ws, window, cx| {
+                        for session in ws.sessions() {
+                            asks(&session, window, cx);
                         }
-                        cx.notify();
                     });
                     assert!(!at_home(&workspace, &mut cx), "{what}");
                     let bounds = cx.debug_bounds("command-center-entry").expect(&what);
@@ -754,26 +919,306 @@ mod tests {
         assert!(at_home(&workspace, &mut cx));
     }
 
-    /// The devices panel is hidden there, not closed: its button leaves for
-    /// the tab and shows it.
+    /// L16: the devices panel that was open is hidden there, and what asks for
+    /// it there (its button, `gentle-device open`) shows it there: no tab is
+    /// opened and no agent starts.
     #[gpui::test]
-    fn the_devices_button_shows_the_panel_over_the_tab(cx: &mut TestAppContext) {
-        let (workspace, mut cx, _) = launched(cx);
-        // Room to show the panel, so the button would hide it if it were seen.
+    fn devices_asked_for_show_over_the_command_center(cx: &mut TestAppContext) {
+        let (workspace, mut cx, started) = launched(cx);
+        // Room to dock the panel.
         cx.simulate_resize(size(px(1800.), px(900.)));
-        for _ in 0..2 {
-            act(&workspace, &mut cx, |ws, window, cx| {
-                ws.show_command_center(window, cx);
-                ws.toggle_devices(window, cx);
-            });
-            // Past the end of its slide, in or out, which runs in real time.
+        // Past the end of its slide, in or out, which runs in real time.
+        let settle = |cx: &mut VisualTestContext| {
             std::thread::sleep(std::time::Duration::from_millis(350));
             cx.executor()
                 .advance_clock(std::time::Duration::from_secs(1));
-            cx.run_until_parked();
-            assert!(!at_home(&workspace, &mut cx));
-            assert!(workspace.read_with(&cx, |ws, cx| ws.devices.read(cx).visible()));
+            act(&workspace, cx, |_, _, _| ());
+            cx.debug_bounds("command-center").unwrap().size.width
+        };
+        let alone = settle(&mut cx);
+        act(&workspace, &mut cx, |ws, _, cx| ws.toggle_devices(cx));
+        let beside = settle(&mut cx);
+        assert!(beside < alone, "docked beside it");
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        assert_eq!(settle(&mut cx), alone, "hidden by coming back");
+        // Hidden there, its button shows it; seen, it hides it.
+        act(&workspace, &mut cx, |ws, _, cx| ws.toggle_devices(cx));
+        assert_eq!(settle(&mut cx), beside);
+        act(&workspace, &mut cx, |ws, _, cx| ws.toggle_devices(cx));
+        assert_eq!(settle(&mut cx), alone);
+        // What `gentle-device open` does with a device not listed yet.
+        act(&workspace, &mut cx, |ws, _, cx| {
+            ws.devices.update(cx, |panel, cx| panel.show(cx))
+        });
+        assert_eq!(settle(&mut cx), beside);
+        assert!(at_home(&workspace, &mut cx));
+        assert_eq!(started.get(), 0);
+        assert!(workspace.read_with(&cx, |ws, _| ws.panes.is_empty()));
+    }
+
+    /// L16: the tool docked at the right hides there unless asked for there,
+    /// and is back with the tab; what is saved doesn't change.
+    #[gpui::test]
+    fn the_docked_tool_hides_until_it_is_asked_for(cx: &mut TestAppContext) {
+        use super::super::LayoutTool;
+        let folder = crate::TestDir::new();
+        let (workspace, mut cx, _) = restored(cx);
+        cx.simulate_resize(size(px(1800.), px(900.)));
+        let root = folder.0.clone();
+        act(&workspace, &mut cx, |ws, window, cx| {
+            crate::features::files::init(cx);
+            ws.sidebar =
+                Some(cx.new(|cx| crate::features::files::FileTreeView::new(root, window, cx)));
+            ws.activate(0, window, cx);
+            ws.toggle_sidebar(window, cx);
+        });
+        let docked = |cx: &mut VisualTestContext| cx.debug_bounds("files-sidebar-panel").is_some();
+        let saved =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, cx| ws.snapshot(cx).sidebar);
+        assert!(docked(&mut cx) && saved(&mut cx));
+        let home = |cx: &mut VisualTestContext| {
+            act(&workspace, cx, |ws, window, cx| {
+                ws.show_command_center(window, cx)
+            });
+            assert!(!docked(cx), "not beside the Command center");
+            assert!(saved(cx), "the preference stays");
+        };
+        type Ask = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+        let asks: [(&str, Ask); 4] = [
+            ("⌘B", |ws, window, cx| ws.request_sidebar(window, cx)),
+            ("its rail button", |ws, window, cx| {
+                ws.select_right_tool(LayoutTool::Files, window, cx)
+            }),
+            ("Focus files", |ws, window, cx| {
+                ws.reveal_right_tool(LayoutTool::Files, window, cx)
+            }),
+            ("the rail's toggle", |ws, window, cx| {
+                ws.toggle_rail_panels(window, cx)
+            }),
+        ];
+        for (what, ask) in asks {
+            home(&mut cx);
+            act(&workspace, &mut cx, ask);
+            assert!(docked(&mut cx), "{what}");
+            assert!(saved(&mut cx), "{what}");
+            assert!(at_home(&workspace, &mut cx), "{what}");
         }
+        home(&mut cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.activate(0, window, cx)
+        });
+        assert!(docked(&mut cx), "back with the tab");
+    }
+
+    /// "New terminal" and "Terminal here" open what they say where they say,
+    /// at the Command center and in an empty workspace.
+    #[gpui::test]
+    fn a_new_pane_with_no_pane_shown_is_what_was_asked_for(cx: &mut TestAppContext) {
+        for empty in [false, true] {
+            let there = std::env::temp_dir().join("there");
+            for (what, kind, cwd) in [
+                ("New terminal", PaneKind::Terminal, None),
+                ("Terminal here", PaneKind::Terminal, Some(there)),
+                ("New agent", PaneKind::Agent, None),
+            ] {
+                let (workspace, mut cx, _) = launched(cx);
+                fake_terminals(&mut cx);
+                let tabs = act(&workspace, &mut cx, |ws, window, cx| {
+                    if empty {
+                        ws.spaces[0].tabs.clear();
+                        ws.switch_workspace(0, window, cx);
+                    }
+                    ws.spaces[0].tabs.len()
+                });
+                assert_eq!(at_home(&workspace, &mut cx), !empty);
+                let target = cwd.clone();
+                act(&workspace, &mut cx, |ws, window, cx| match (kind, target) {
+                    (PaneKind::Terminal, Some(cwd)) => {
+                        ws.on_open_terminal_at(&OpenTerminalAt { cwd }, window, cx)
+                    }
+                    (PaneKind::Terminal, None) => {
+                        ws.on_new_terminal_pane(&NewTerminalPane, window, cx)
+                    }
+                    _ => ws.on_new_agent_pane(&NewAgentPane, window, cx),
+                });
+                assert!(!at_home(&workspace, &mut cx));
+                workspace.read_with(&cx, |ws, _| {
+                    assert_eq!(ws.spaces[0].tabs.len(), tabs + 1, "{what}");
+                    let pane = &ws.panes[&ws.focused_pane().unwrap()];
+                    assert_eq!(pane.item.kind, kind, "{what}, empty {empty}");
+                    assert_eq!(pane.cwd, cwd.unwrap_or_else(|| ws.root()), "{what}");
+                });
+            }
+        }
+    }
+
+    /// The Sessions screen opened at the Command center: a conversation a tab
+    /// has shows that tab, built or not and however its file is spelled; one
+    /// no tab has, and a new session, open a tab.
+    #[gpui::test]
+    fn sessions_opens_from_the_command_center(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::command_center::tests::sessions_opens_from_the_command_center",
+        ) {
+            return;
+        }
+        let dir = crate::TestDir::new();
+        let [held, free] = ["held", "free"].map(|name| {
+            let file = dir.0.join(format!("{name}.jsonl"));
+            std::fs::write(&file, "").unwrap();
+            file
+        });
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        let respelled = dir.0.join("sub").join("..").join("held.jsonl");
+        for (what, chosen, built, tabs, shown) in [
+            ("saved", Some(&held), false, 2, Some(11)),
+            ("saved, respelled", Some(&respelled), false, 2, Some(11)),
+            ("built", Some(&held), true, 2, Some(11)),
+            ("in no tab", Some(&free), false, 3, None),
+            ("a new one", None, false, 3, None),
+        ] {
+            let (workspace, mut cx, _) = restored(cx);
+            act(&workspace, &mut cx, |ws, window, cx| {
+                change_saved(ws, 11, |pane| pane.session = Some(held.clone()));
+                if built {
+                    ws.activate(0, window, cx);
+                }
+                ws.show_command_center(window, cx);
+                ws.open_sessions(window, cx);
+            });
+            act(&workspace, &mut cx, |ws, _, cx| {
+                let Some((Overlay::Sessions(view), _)) = &ws.overlay else {
+                    panic!("{what}: no Sessions screen");
+                };
+                view.update(cx, |_, cx| {
+                    cx.emit(match chosen {
+                        Some(path) => SessionsEvent::Open {
+                            path: path.clone(),
+                            cwd: std::env::temp_dir(),
+                        },
+                        None => SessionsEvent::NewSession,
+                    })
+                });
+            });
+            assert!(!at_home(&workspace, &mut cx), "{what}");
+            workspace.read_with(&cx, |ws, _| {
+                assert!(ws.overlay.is_none(), "{what}");
+                assert_eq!(ws.spaces[0].tabs.len(), tabs, "{what}");
+                let tab = ws.tab().unwrap();
+                assert!(tab.is_built(), "{what}");
+                assert!(shown.is_none_or(|shown| tab.id == shown), "{what}");
+            });
+        }
+    }
+
+    /// Naming the tab behind it, from its menu, gives the keyboard back to
+    /// the Command center, not to the hidden pane.
+    #[gpui::test]
+    fn naming_the_tab_behind_it_keeps_the_keyboard_there(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.activate(0, window, cx);
+            ws.show_command_center(window, cx);
+        });
+        for commit in [true, false] {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.start_tab_rename(0, window, cx);
+                assert!(!ws.focus.is_focused(window));
+            });
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.finish_tab_rename(commit, window, cx);
+                assert!(ws.focus.is_focused(window));
+            });
+        }
+    }
+
+    /// L16: `gentle-browser pick` waits for a click on a page, so it shows
+    /// it: the Command center gives way. Reading the pages doesn't.
+    #[gpui::test]
+    fn a_page_to_pick_on_is_seen(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_web("about:blank#pick".into(), None, false, window, cx)
+        });
+        let mut ask = |op: serde_json::Value| {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.browser_request(op, std::sync::mpsc::channel().0, window, cx)
+            });
+            at_home(&workspace, &mut cx)
+        };
+        assert!(ask(serde_json::json!({"op": "tabs"})));
+        assert!(!ask(serde_json::json!({"op": "pick", "tab": "1"})));
+        assert!(workspace.read_with(&cx, |ws, cx| {
+            let (_, panel) = ws.find_stage("1", cx).unwrap();
+            !panel.read(cx).surface().read(cx).is_covered()
+        }));
+    }
+
+    /// One selection: a machine chosen there is it, until the entry is
+    /// clicked, and no workspace is.
+    #[gpui::test]
+    fn one_thing_is_selected_at_the_command_center(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        act(&workspace, &mut cx, |ws, _, cx| {
+            ws.set_sidebar_compact(true, cx)
+        });
+        let workspaces = |cx: &mut VisualTestContext| {
+            let tiles = nodes("compact-workspace", cx);
+            let on = |tile: &&serde_json::Value| tile["aria"]["toggled"] == "True";
+            tiles.iter().filter(on).count()
+        };
+        assert_eq!((entry(&mut cx).1, workspaces(&mut cx)), (true, 0));
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let machine = PaletteAction::SelectMachine("SHA256:box".into());
+            ws.run_palette_action(machine, window, cx)
+        });
+        assert_eq!((entry(&mut cx).1, workspaces(&mut cx)), (false, 0));
+        assert!(at_home(&workspace, &mut cx));
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        assert!(entry(&mut cx).1);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.activate(0, window, cx)
+        });
+        assert_eq!((entry(&mut cx).1, workspaces(&mut cx)), (false, 1));
+    }
+
+    /// Closing the shown workspace with its last tab shows another one, and
+    /// the question says which; at the Command center nothing else shows.
+    #[gpui::test]
+    fn the_last_tabs_question_says_what_happens(cx: &mut TestAppContext) {
+        for home in [false, true] {
+            let (workspace, mut cx, _) = launched(cx);
+            act(&workspace, &mut cx, |ws, window, cx| {
+                cx.set_global(Choice(LastTabClose::Ask));
+                ws.spaces[0].tabs.truncate(1);
+                if !home {
+                    ws.activate(0, window, cx);
+                }
+                ws.close_tab_by_id(11, window, cx);
+            });
+            let said = heard(&mut cx);
+            assert!(said.contains("That was its last tab."), "{said}");
+            assert_eq!(said.contains("Closing it shows"), !home, "{said}");
+        }
+    }
+
+    /// S1: setting up what is missing comes before it.
+    #[gpui::test]
+    fn onboarding_shows_over_the_command_center(cx: &mut TestAppContext) {
+        let (workspace, mut cx, started) = launched(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_onboarding(None, window, cx);
+            assert!(matches!(ws.overlay, Some((Overlay::Onboarding(_), _))));
+        });
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.close_overlay(window, cx)
+        });
+        assert!(at_home(&workspace, &mut cx), "it was behind");
+        assert_eq!(started.get(), 0);
     }
 
     /// S1: its command in the palette, and its action, go back to it.

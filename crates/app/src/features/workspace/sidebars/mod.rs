@@ -2,6 +2,7 @@
 //! in place with its tabs (`accordion`), built from the shared pieces in
 //! `parts`. It acts through the same operations as the horizontal strip.
 
+use super::all_sessions::saved_needs_you;
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
 use super::*;
@@ -316,9 +317,13 @@ impl Workspace {
         }
     }
 
-    /// The workspaces as the sidebar lists them. While a machine is
-    /// selected, or the Command center shows, none shows as current: there
-    /// is one selection.
+    /// Whether workspace `index` is the selection. While a machine is
+    /// selected, or the Command center shows, none is: there is one.
+    pub(super) fn workspace_selected(&self, index: usize) -> bool {
+        index == self.current && self.selected_machine.is_none() && self.home.is_none()
+    }
+
+    /// The workspaces as the sidebar lists them.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
@@ -327,10 +332,8 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                current: index == self.current
-                    && self.selected_machine.is_none()
-                    && self.home.is_none(),
-                activity: self.space_activity(space),
+                current: self.workspace_selected(index),
+                activity: self.space_activity(space, cx),
                 tabs: space
                     .tabs
                     .iter()
@@ -544,15 +547,15 @@ impl Workspace {
     }
 
     /// The tabs of workspace `index`: built ones with their panes' titles and
-    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
+    /// state, unbuilt ones from what was saved (no live pane; idle, unless
+    /// their server lists them waiting for the user). Tabs
     /// following another machine's session list under that machine.
     /// They come in the order they are drawn ([`tab_order`]).
     pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
-        let current =
-            index == self.current && self.selected_machine.is_none() && self.home.is_none();
+        let current = self.workspace_selected(index);
         let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
@@ -574,7 +577,11 @@ impl Workspace {
                             shown,
                             pinned: tab.pinned,
                             running: false,
-                            needs_you: false,
+                            needs_you: saved
+                                .layout
+                                .leaves()
+                                .iter()
+                                .any(|pane| saved_needs_you(pane, cx)),
                             done_unseen: false,
                             failed: false,
                             asleep: self.tab_asleep(tab, cx),

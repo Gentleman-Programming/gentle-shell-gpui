@@ -371,7 +371,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.sidebar_visible
+        let shown = self.right_tool_on()
             && match self.active_right_tool(cx) {
                 LayoutTool::History => {
                     tool == LayoutTool::Git && self.layout_profiles.active == LayoutPreset::Expanded
@@ -481,7 +481,7 @@ impl Workspace {
             self.close_overlay(window, cx);
         }
         match action {
-            PaletteAction::Devices => self.toggle_devices(window, cx),
+            PaletteAction::Devices => self.toggle_devices(cx),
             PaletteAction::Screen(Screen::Tower) if self.shown_tower().is_some() => {
                 if let Some(id) = self.shown_tower() {
                     self.close_pane(id, window, cx);
@@ -494,27 +494,27 @@ impl Workspace {
     }
 
     fn rail_has_open_panel(&self, cx: &App) -> bool {
-        self.sidebar_visible
+        self.right_tool_on()
             || self.overlay.is_some()
-            || self.devices.read(cx).visible()
+            || (self.devices.read(cx).visible() && !self.home_hides_devices(cx))
             || self.agents_window_open(cx)
     }
 
-    fn toggle_rail_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_rail_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.rail_has_open_panel(cx) {
-            self.toggle_sidebar(window, cx);
+            self.request_sidebar(window, cx);
             return;
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
         }
-        if self.devices.read(cx).visible() {
+        if self.devices.read(cx).visible() && !self.home_hides_devices(cx) {
             self.devices.update(cx, |panel, cx| panel.hide(cx));
         }
         if let Some(session) = self.agents_overlay_session(cx) {
             session.update(cx, |session, cx| session.close_agents_panel(cx));
         }
-        if self.sidebar_visible {
+        if self.right_tool_on() {
             self.toggle_sidebar(window, cx);
         }
         cx.notify();
@@ -620,7 +620,7 @@ impl Workspace {
         match tool {
             LayoutTool::Devices => {
                 let devices = self.devices.read(cx);
-                devices.visible() && !devices.responsive_suspended() && self.home.is_none()
+                devices.visible() && !devices.responsive_suspended() && !self.home_hides_devices(cx)
             }
             LayoutTool::Tower => self.shown_tower().is_some(),
             LayoutTool::Docs => matches!(self.overlay, Some((Overlay::Docs(_), _))),

@@ -3388,6 +3388,7 @@
   "profiles.footer.unpublish": "Unpublish from repo",
   "profiles.footer.use_session": "Use in this session",
   "profiles.footer.use_session_tip": "Switch this session's orchestrator to the profile (saves edits first)",
+  "profiles.footer.use_session_needs_tab": "Open an agent tab first: the profile applies to its session.",
   "profiles.import.could_not_read_prefix": "Could not read",
   "profiles.import.dropped_prefix": " Left out invalid entries:",
   "profiles.import.fallbacks_failed_prefix": "The profile fallbacks were not updated:",

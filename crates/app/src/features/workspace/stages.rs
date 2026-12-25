@@ -686,8 +686,10 @@ impl Workspace {
                         if op.drives() {
                             panel.update(cx, |panel, cx| panel.set_driven(true, cx));
                         }
-                        // The user picks on a page they can see.
+                        // The user picks on a page they can see: the Command
+                        // center would hide it.
                         if matches!(op, Op::Pick { .. }) {
+                            self.leave_command_center(window, cx);
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();

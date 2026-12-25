@@ -321,13 +321,10 @@ impl Render for Workspace {
         let geometry = plan.layout;
         let (tabs_width, tabs_gap) = geometry.tabs;
         let (files_width, files_gap) = geometry.files;
-        // The Command center hides what floated over the panes; a tool asked
-        // for since then, with no room to dock, floats over it.
-        let right_overlay = self.sidebar_visible
-            && plan.overlay == Some(responsive::Auxiliary::Right)
-            && self
-                .home
-                .is_none_or(|since| self.files_sidebar_motion.requested_at > Some(since));
+        let right_overlay =
+            self.sidebar_visible && plan.overlay == Some(responsive::Auxiliary::Right);
+        // The Command center hides the web pages, and the tools not asked for
+        // there (the plan leaves them out).
         let at_home = self.home.is_some();
         let maximized = if at_home {
             None
@@ -337,9 +334,9 @@ impl Render for Workspace {
         let browser_pane_zoom = self.browser_pane_zoom();
         let show_other_cards = !at_home && maximized.is_none() && browser_pane_zoom.is_none();
         let active_overlay = plan.overlay.filter(|kind| match kind {
-            responsive::Auxiliary::Right => right_overlay,
+            responsive::Auxiliary::Right => self.sidebar_visible,
             responsive::Auxiliary::Browser => show_other_cards,
-            responsive::Auxiliary::Devices => !at_home,
+            responsive::Auxiliary::Devices => true,
         });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
@@ -373,7 +370,9 @@ impl Render for Workspace {
         let covered = self.covered(agents_session.is_some(), window, cx);
         // Toasts draw over the pages as well; they don't end pane mode or
         // the leader guide, so they only count for the native views.
-        let pages_covered = covered || at_home || !window.notifications(cx).is_empty();
+        let devices_covered = covered || !window.notifications(cx).is_empty();
+        let pages_covered = devices_covered || at_home;
+        let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
         let away = covered || active_overlay.is_some() || !window.is_window_active();
@@ -417,7 +416,8 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = pages_covered
+            let concealed = devices_covered
+                || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
@@ -431,7 +431,7 @@ impl Render for Workspace {
         let (devices_docked, devices_floating, devices_overlay) = {
             let panel = self.devices.read(cx);
             let docked = panel.mode() == crate::shared::floating::Mode::Docked;
-            let visible = !at_home && panel.visible() && !panel.responsive_suspended();
+            let visible = !home_hides_devices && panel.visible() && !panel.responsive_suspended();
             (
                 visible && docked,
                 visible && !docked && !panel.responsive_floating(),
@@ -1240,7 +1240,7 @@ impl Workspace {
             return None;
         }
         let panel = self.devices.read(cx);
-        let open = panel.visible() && !panel.responsive_suspended() && self.home.is_none();
+        let open = panel.visible() && !panel.responsive_suspended() && !self.home_hides_devices(cx);
         Some(
             div()
                 // Clicks here are not title-bar drags.
@@ -1252,9 +1252,7 @@ impl Workspace {
                         .icon(Icon::new(IconName::Smartphone))
                         .when(open, |b| b.text_color(ui::petal()))
                         .tooltip(language::text(cx, "workspace.devices.tooltip"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_devices(window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_devices(cx))),
                 )
                 .into_any_element(),
         )
