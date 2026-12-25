@@ -10,9 +10,10 @@
 //! dropped. Each message is encrypted for its phone as RFC 8291 says
 //! (`aes128gcm`, one record), with `ring`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use base64::Engine as _;
@@ -74,6 +75,12 @@ impl Subscription {
             p256dh,
             auth,
         })
+    }
+
+    /// Whether every message must show a notification: Safari drops the
+    /// subscription of a site that keeps pushing without one.
+    fn must_show(&self) -> bool {
+        origin(&self.endpoint).is_some_and(|origin| origin.ends_with(".push.apple.com"))
     }
 
     fn to_value(&self) -> Value {
@@ -287,9 +294,28 @@ pub enum Change {
     Finished,
 }
 
+impl Change {
+    /// The state a session is in while this is true of it.
+    fn state(&self) -> &'static str {
+        match self {
+            Self::NeedsYou => "waiting",
+            Self::Failed => "error",
+            Self::Finished => "idle",
+        }
+    }
+}
+
 /// The sessions' states in a `machines` list: (machine, session) → (state,
-/// title, machine name).
-pub type States = std::collections::HashMap<(String, String), (String, String, String)>;
+/// title, machine name, generation). The generation counts the changes of the
+/// session's activity: the hub may hand over only the latest of several
+/// states, and `since` also moves with activity that is not a change.
+pub type States = std::collections::HashMap<(String, String), (String, String, String, u64)>;
+
+/// Whether `machine` says nothing of its sessions as they are now: out of
+/// reach, or back and yet to list them (the hub shows its last known ones).
+fn silent(machine: &Value) -> bool {
+    machine["status"] != "connected" || machine["sessionsKnown"] == false
+}
 
 pub fn states(machines: &Value) -> States {
     let mut out = States::new();
@@ -298,12 +324,16 @@ pub fn states(machines: &Value) -> States {
             machine["id"].as_str().unwrap_or_default(),
             machine["name"].as_str().unwrap_or_default(),
         );
-        // A machine out of reach says nothing new of its sessions.
-        if machine["status"] != "connected" {
+        if silent(machine) {
             continue;
         }
         for session in machine["sessions"].as_array().into_iter().flatten() {
-            let state = session["state"].as_str().unwrap_or_default();
+            let state = match session["state"].as_str().unwrap_or_default() {
+                // Idle since its server started again: what ran was
+                // interrupted, not finished. It stays so until it runs.
+                "idle" if session["restored"] == true => "restored",
+                state => state,
+            };
             let title = session["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
@@ -320,7 +350,12 @@ pub fn states(machines: &Value) -> States {
                     id.to_string(),
                     session["id"].as_str().unwrap_or_default().to_string(),
                 ),
-                (state.to_string(), title, name.to_string()),
+                (
+                    state.to_string(),
+                    title,
+                    name.to_string(),
+                    session["generation"].as_u64().unwrap_or_default(),
+                ),
             );
         }
     }
@@ -328,16 +363,16 @@ pub fn states(machines: &Value) -> States {
 }
 
 /// What changed between `before` and `after` that is worth a notification:
-/// a session now waiting for its owner, stopped with an error, or done
-/// working. A session first seen says nothing.
+/// a session now waiting for its owner (or again, on another question), stopped
+/// with an error, or done working. A session first seen says nothing.
 pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change)> {
     let mut out = Vec::new();
-    for (key, (state, ..)) in after {
-        let Some((was, ..)) = before.get(key) else {
+    for (key, (state, .., now)) in after {
+        let Some((was, .., then)) = before.get(key) else {
             continue;
         };
         let change = match (was.as_str(), state.as_str()) {
-            (was, "waiting") if was != "waiting" => Change::NeedsYou,
+            (was, "waiting") if was != "waiting" || now != then => Change::NeedsYou,
             (was, "error") if was != "error" => Change::Failed,
             ("working", "idle") => Change::Finished,
             _ => continue,
@@ -346,6 +381,141 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// How long a session must stay idle before "Finished" is sent, or waiting
+/// for its owner before "Needs you" is. A turn that ends and starts again
+/// within it (a background agent's result waking the agent) never finished,
+/// and a question answered within it needs nobody. The desktop alert holds
+/// "Finished" the same time (`gentle_core::alert_timing::FINISHED_GRACE`; the
+/// server has no core).
+pub const GRACE: Duration = Duration::from_secs(10);
+
+/// "Finished" and "Needs you" changes waiting out [`GRACE`]: which, when each
+/// is due (none while its machine is silent), and the generation of the state
+/// that armed it.
+#[derive(Default)]
+pub struct Held(HashMap<(String, String), (Change, Option<Instant>, u64)>);
+
+impl Held {
+    /// Takes the `found` changes of the `after` states, sampled between
+    /// `began` and `ended`, and returns those to send now, "Finished" last:
+    /// "Failed" at once, a held one once its window ends with the session
+    /// still in its state. One whose session left it is dropped; one of a
+    /// machine in `silent` waits its whole window again once the machine
+    /// lists the session.
+    pub fn settle(
+        &mut self,
+        found: Vec<((String, String), Change)>,
+        after: &States,
+        silent: &HashSet<String>,
+        (began, ended): (Instant, Instant),
+    ) -> Vec<((String, String), Change)> {
+        let mut out = Vec::new();
+        // A window starts once the state was seen, and is over only if it was
+        // before the sample: a deadline that falls during it is judged on the
+        // next wake.
+        let due_at = Some(ended + GRACE);
+        for (key, change) in found {
+            if change == Change::Failed {
+                self.0.remove(&key);
+                out.push((key, change));
+            } else {
+                let generation = after.get(&key).map_or(0, |state| state.3);
+                self.0.insert(key, (change, due_at, generation));
+            }
+        }
+        self.0.retain(|key, (change, due, armed)| {
+            if silent.contains(&key.0) {
+                *due = None;
+                return true;
+            }
+            let Some((state, .., generation)) = after.get(key) else {
+                return false;
+            };
+            if state != change.state() {
+                return false;
+            }
+            // In that state again after more changes than it was armed at: it
+            // worked in between, unseen.
+            if generation != armed || due.is_none() {
+                (*due, *armed) = (due_at, *generation);
+            }
+            let over = due.is_some_and(|due| due <= began);
+            if over {
+                out.push((key.clone(), change.clone()));
+            }
+            !over
+        });
+        out.sort_by(|(a, x), (b, y)| (*x == Change::Finished, a).cmp(&(*y == Change::Finished, b)));
+        out
+    }
+
+    /// When the earliest held change is due.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.0.values().filter_map(|(_, due, _)| *due).min()
+    }
+}
+
+/// What the notifier knows of the sessions between two samples.
+struct Watch {
+    /// As last listed; a silent machine's stay, to compare with when it lists
+    /// them again.
+    known: States,
+    held: Held,
+    /// The sessions said to need their owner and not answered yet, with the
+    /// title and machine name said and the generation that waited.
+    asked: HashMap<(String, String), (String, String, u64)>,
+}
+
+impl Watch {
+    fn new(machines: &Value) -> Self {
+        Self {
+            known: states(machines),
+            held: Held::default(),
+            asked: HashMap::new(),
+        }
+    }
+
+    /// What to send now that `machines` were sampled between the `sampled`
+    /// instants.
+    fn take(
+        &mut self,
+        machines: &Value,
+        sampled: (Instant, Instant),
+    ) -> Vec<((String, String), Change)> {
+        let after = states(machines);
+        let silent: HashSet<String> = machines
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|machine| silent(machine))
+            .map(|machine| machine["id"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let found = changes(&self.known, &after);
+        let out = self.held.settle(found, &after, &silent, sampled);
+        self.known
+            .retain(|(machine, _), _| silent.contains(machine));
+        self.known.extend(after);
+        out
+    }
+
+    /// The [`withdrawal`] of each "Needs you" said whose session no longer
+    /// waits on it, once each. A silent machine's still does, as last known.
+    fn answered(&mut self) -> Vec<Value> {
+        let known = &self.known;
+        let mut out = Vec::new();
+        self.asked.retain(|key, (title, machine_name, asked)| {
+            let waits = known
+                .get(key)
+                .is_some_and(|state| state.0 == Change::NeedsYou.state() && state.3 == *asked);
+            if !waits {
+                out.push(withdrawal(key, (title, machine_name), *asked));
+            }
+            waits
+        });
+        out
+    }
 }
 
 /// The notification for `change` of a session: its title and state only.
@@ -363,12 +533,30 @@ pub fn message(
     json!({
         "title": title,
         "body": format!("{state} · {machine_name}"),
-        "state": match change { Change::NeedsYou => "waiting", Change::Failed => "error", Change::Finished => "idle" },
+        "state": change.state(),
         "machine": machine,
         "session": session,
         // The yes/no question Approve and Deny answer, that one alone.
         "confirm": question.is_some(),
         "question": question,
+    })
+}
+
+/// What takes a session's "Needs you" off the phone (`sw.js`), the one whose
+/// message carried this `asked`; its title and state only. A phone whose
+/// service worker is from before this shows it.
+fn withdrawal(
+    (machine, session): &(String, String),
+    (title, machine_name): (&str, &str),
+    asked: u64,
+) -> Value {
+    json!({
+        "title": title,
+        "body": format!("Answered · {machine_name}"),
+        "state": "answered",
+        "machine": machine,
+        "session": session,
+        "asked": asked,
     })
 }
 
@@ -405,9 +593,20 @@ impl Sender {
 
     /// `message` to every phone; how many took it.
     pub fn send_all(&self, message: &Value, urgent: bool) -> usize {
+        self.send_each(self.store.list(), message, urgent)
+    }
+
+    /// A [`withdrawal`] to every phone that may take one.
+    fn withdraw(&self, message: &Value) {
+        let mut phones = self.store.list();
+        phones.retain(|phone| !phone.must_show());
+        self.send_each(phones, message, false);
+    }
+
+    fn send_each(&self, phones: Vec<Subscription>, message: &Value, urgent: bool) -> usize {
         let payload = message.to_string();
         let mut sent = 0;
-        for subscription in self.store.list() {
+        for subscription in phones {
             match self.send(&subscription, payload.as_bytes(), urgent) {
                 Delivery::Delivered => sent += 1,
                 Delivery::Gone => {
@@ -482,10 +681,23 @@ enum Delivery {
 /// (`notify.rs`), of what needs its owner, until the hub stops.
 pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
     let changes_seen = hub.watch();
-    let mut before = states(&hub.machines());
-    while changes_seen.recv().is_ok() {
-        let after = states(&hub.machines());
-        let found = changes(&before, &after);
+    let mut watch = Watch::new(&hub.machines());
+    loop {
+        // Wake for a change, or when a held one is due.
+        let alive = match watch.held.next_due() {
+            Some(due) => !matches!(
+                changes_seen.recv_timeout(due.saturating_duration_since(Instant::now())),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            None => changes_seen.recv().is_ok(),
+        };
+        if !alive {
+            break;
+        }
+        let began = Instant::now();
+        let machines = hub.machines();
+        let found = watch.take(&machines, (began, Instant::now()));
+        let answered = watch.answered();
         // Read as they are now: the owner may have changed them.
         let channels = crate::notify::Channels::load(&state);
         let targets = channels.targets(!sender.store.list().is_empty());
@@ -496,13 +708,19 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                 .as_ref()
                 .and_then(|_| crate::notify::tailnet_name());
             for (key, change) in found {
-                let (_, title, machine_name) = &after[&key];
+                let (_, title, machine_name, generation) = &watch.known[&key];
                 // Approve and Deny on the notification for a yes/no question.
                 let question = (change == Change::NeedsYou)
                     .then(|| hub.confirm_question(&key.0, &key.1))
                     .flatten();
-                let message = message(&key, (title, machine_name), &change, question.as_deref());
+                let mut message =
+                    message(&key, (title, machine_name), &change, question.as_deref());
                 let urgent = change == Change::NeedsYou;
+                if urgent {
+                    message["asked"] = json!(generation);
+                    let said = (title.clone(), machine_name.clone(), *generation);
+                    watch.asked.insert(key.clone(), said);
+                }
                 crate::notify::fan_out(&targets, |channel| match channel {
                     NotifyChannel::Push => {
                         sender.send_all(&message, urgent);
@@ -518,7 +736,10 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                 });
             }
         }
-        before = after;
+        // Last: nobody waits for these.
+        for message in answered {
+            sender.withdraw(&message);
+        }
     }
 }
 
@@ -542,6 +763,16 @@ mod tests {
         json!([{"id": "mac", "name": "mac", "status": "connected", "sessions": [
             {"id": "s1", "title": "", "cwd": "/Users/me/work/gentle-pi", "state": state},
         ]}])
+    }
+
+    /// Settled at one instant, every machine listing its sessions.
+    fn settle(
+        held: &mut Held,
+        found: Vec<((String, String), Change)>,
+        after: &States,
+        at: Instant,
+    ) -> Vec<((String, String), Change)> {
+        held.settle(found, after, &HashSet::new(), (at, at))
     }
 
     #[test]
@@ -569,7 +800,7 @@ mod tests {
         );
         // Its title is its folder's name when it has none; title and state only.
         let after = at("waiting");
-        let (_, title, name) = &after[&key];
+        let (_, title, name, _) = &after[&key];
         let message = message(&key, (title, name), &Change::NeedsYou, Some("q1"));
         assert_eq!(message["title"], "gentle-pi");
         assert_eq!(message["body"], "Needs you · mac");
@@ -584,6 +815,330 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_session_is_announced_only_if_it_stays_idle_for_the_grace() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let at = |state| states(&machines(state));
+        let t = Instant::now();
+        let step = |held: &mut Held, from, to, secs| {
+            let after = at(to);
+            settle(
+                held,
+                changes(&at(from), &after),
+                &after,
+                t + Duration::from_secs(secs),
+            )
+        };
+        // Back to working within the window: nothing is ever sent.
+        let mut held = Held::default();
+        assert_eq!(step(&mut held, "working", "idle", 0), vec![]);
+        assert_eq!(step(&mut held, "idle", "working", 1), vec![]);
+        assert_eq!(step(&mut held, "working", "working", 11), vec![]);
+        assert_eq!(held.next_due(), None);
+        // Still idle when the window ends: sent once, then never again.
+        let mut held = Held::default();
+        assert_eq!(step(&mut held, "working", "idle", 0), vec![]);
+        assert_eq!(held.next_due(), Some(t + GRACE));
+        assert_eq!(step(&mut held, "idle", "idle", 9), vec![]);
+        assert_eq!(
+            step(&mut held, "idle", "idle", 10),
+            vec![(key.clone(), Change::Finished)]
+        );
+        assert_eq!(step(&mut held, "idle", "idle", 20), vec![]);
+        // An error while held: only that, at once.
+        let mut held = Held::default();
+        assert_eq!(step(&mut held, "working", "idle", 0), vec![]);
+        assert_eq!(
+            step(&mut held, "working", "error", 1),
+            vec![(key, Change::Failed)]
+        );
+        assert_eq!(held.next_due(), None);
+    }
+
+    #[test]
+    fn a_question_is_announced_only_if_it_stays_unanswered_for_the_grace() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let at = |state| states(&machines(state));
+        let t = Instant::now();
+        let step = |held: &mut Held, from, to, secs| {
+            let after = at(to);
+            settle(
+                held,
+                changes(&at(from), &after),
+                &after,
+                t + Duration::from_secs(secs),
+            )
+        };
+        // Answered within the window: nothing is ever sent.
+        let mut held = Held::default();
+        assert_eq!(step(&mut held, "working", "waiting", 0), vec![]);
+        assert_eq!(step(&mut held, "waiting", "working", 9), vec![]);
+        assert_eq!(step(&mut held, "working", "working", 11), vec![]);
+        assert_eq!(held.next_due(), None);
+        // Asked while a "Finished" is held, and still waiting when its own
+        // window ends: that alone, once.
+        assert_eq!(step(&mut held, "working", "idle", 20), vec![]);
+        assert_eq!(step(&mut held, "idle", "waiting", 25), vec![]);
+        assert_eq!(step(&mut held, "waiting", "waiting", 34), vec![]);
+        assert_eq!(
+            step(&mut held, "waiting", "waiting", 35),
+            vec![(key.clone(), Change::NeedsYou)]
+        );
+        assert_eq!(step(&mut held, "waiting", "waiting", 50), vec![]);
+        // Failed while it waits: at once, and only that.
+        assert_eq!(step(&mut held, "working", "waiting", 60), vec![]);
+        assert_eq!(
+            step(&mut held, "waiting", "error", 61),
+            vec![(key, Change::Failed)]
+        );
+        assert_eq!(held.next_due(), None);
+    }
+
+    #[test]
+    fn a_question_said_is_taken_back_once_it_is_answered() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let t = Instant::now();
+        // Waiting for the `generation`th time.
+        let waiting = |generation: u64| {
+            let mut list = machines("waiting");
+            list[0]["sessions"][0]["generation"] = json!(generation);
+            list
+        };
+        let asked = || {
+            let mut watch = Watch::new(&waiting(7));
+            let said = ("gentle-pi".to_string(), "mac".to_string(), 7);
+            watch.asked.insert(key.clone(), said);
+            assert_eq!(watch.answered(), Vec::<Value>::new(), "still waiting");
+            watch
+        };
+        let taken_back = vec![json!({
+            "title": "gentle-pi", "body": "Answered · mac", "state": "answered",
+            "machine": "mac", "session": "s1", "asked": 7,
+        })];
+        let mut closed = machines("idle");
+        closed[0]["sessions"] = json!([]);
+        for list in [machines("working"), machines("idle"), closed, json!([])] {
+            let mut watch = asked();
+            watch.take(&list, (t, t));
+            assert_eq!(watch.answered(), taken_back, "{list}");
+            assert_eq!(watch.answered(), Vec::<Value>::new(), "once: {list}");
+        }
+        // Out of reach: it may still wait.
+        let mut gone = machines("working");
+        gone[0]["status"] = json!("unreachable");
+        let mut watch = asked();
+        watch.take(&gone, (t, t));
+        assert_eq!(watch.answered(), Vec::<Value>::new());
+        watch.take(&machines("working"), (t, t));
+        assert_eq!(watch.answered(), taken_back);
+        // Answered and asked again unseen: the first one goes, the second is
+        // said once it waited its own window.
+        let mut watch = asked();
+        assert_eq!(watch.take(&waiting(7), (t, t)), vec![]);
+        assert_eq!(watch.answered(), Vec::<Value>::new());
+        assert_eq!(watch.take(&waiting(9), (t, t)), vec![]);
+        assert_eq!(watch.answered(), taken_back);
+        let due = t + GRACE;
+        assert_eq!(
+            watch.take(&waiting(9), (due, due)),
+            vec![(key.clone(), Change::NeedsYou)]
+        );
+    }
+
+    #[test]
+    fn a_finished_session_that_worked_unseen_waits_its_grace_again() {
+        let key = ("mac".to_string(), "s1".to_string());
+        // Its state, how many times it changed state, and its `since`.
+        let at = |state, generation: u64, since: u64| {
+            let mut list = machines(state);
+            list[0]["sessions"][0]["generation"] = json!(generation);
+            list[0]["sessions"][0]["since"] = json!(since);
+            states(&list)
+        };
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let mut held = Held::default();
+        let after = at("idle", 2, 100);
+        assert_eq!(
+            settle(&mut held, changes(&at("working", 1, 50), &after), &after, t),
+            vec![]
+        );
+        // Idle-only activity moves `since`, not the generation: the deadline
+        // stands.
+        let after = at("idle", 2, 7_000);
+        assert_eq!(settle(&mut held, vec![], &after, t + secs(6)), vec![]);
+        assert_eq!(held.next_due(), Some(t + GRACE));
+        // The hub handed over idle again, its working interval never seen
+        // (two changes in the same millisecond): the old deadline no longer
+        // counts.
+        let after = at("idle", 4, 7_000);
+        assert_eq!(settle(&mut held, vec![], &after, t + secs(8)), vec![]);
+        assert_eq!(settle(&mut held, vec![], &after, t + secs(10)), vec![]);
+        assert_eq!(held.next_due(), Some(t + secs(8) + GRACE));
+        assert_eq!(
+            settle(&mut held, vec![], &after, t + secs(18)),
+            vec![(key, Change::Finished)]
+        );
+    }
+
+    #[test]
+    fn a_finish_held_while_its_machine_is_silent_waits_until_it_lists_the_session() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let at = |state, status, current: bool| {
+            let mut list = machines(state);
+            list[0]["status"] = json!(status);
+            list[0]["sessionsKnown"] = json!(current);
+            list
+        };
+        let listed = |state| at(state, "connected", true);
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let take =
+            |watch: &mut Watch, list: &Value, s| watch.take(list, (t + secs(s), t + secs(s)));
+        // Lost during the window, and back with the hub still showing the
+        // last known list: nothing is due until the machine lists it.
+        let held = || {
+            let mut watch = Watch::new(&listed("working"));
+            assert_eq!(take(&mut watch, &listed("idle"), 0), vec![]);
+            assert_eq!(
+                take(&mut watch, &at("idle", "unreachable", false), 5),
+                vec![]
+            );
+            assert_eq!(watch.held.next_due(), None);
+            assert_eq!(
+                take(&mut watch, &at("idle", "connected", false), 20),
+                vec![]
+            );
+            assert_eq!(watch.held.next_due(), None);
+            watch
+        };
+        // Still idle: the whole window again, then sent once.
+        let mut watch = held();
+        assert_eq!(take(&mut watch, &listed("idle"), 21), vec![]);
+        assert_eq!(watch.held.next_due(), Some(t + secs(21) + GRACE));
+        assert_eq!(
+            take(&mut watch, &listed("idle"), 31),
+            vec![(key.clone(), Change::Finished)]
+        );
+        // Working again, restored, or gone: it never finished.
+        let mut restored = listed("idle");
+        restored[0]["sessions"][0]["restored"] = json!(true);
+        let mut closed = listed("idle");
+        closed[0]["sessions"] = json!([]);
+        for list in [listed("working"), restored, closed, json!([])] {
+            let mut watch = held();
+            assert_eq!(take(&mut watch, &list, 21), vec![], "{list}");
+            assert_eq!(watch.held.next_due(), None, "{list}");
+        }
+        // What changed while it was silent is said once it lists it.
+        let mut watch = Watch::new(&listed("working"));
+        assert_eq!(
+            take(&mut watch, &at("idle", "unreachable", false), 0),
+            vec![]
+        );
+        assert_eq!(
+            take(&mut watch, &listed("error"), 5),
+            vec![(key.clone(), Change::Failed)]
+        );
+        // A question once it stays unanswered for its whole window.
+        assert_eq!(take(&mut watch, &listed("waiting"), 6), vec![]);
+        assert_eq!(
+            take(&mut watch, &at("waiting", "unreachable", false), 7),
+            vec![]
+        );
+        assert_eq!(take(&mut watch, &listed("waiting"), 20), vec![]);
+        assert_eq!(
+            take(&mut watch, &listed("waiting"), 30),
+            vec![(key, Change::NeedsYou)]
+        );
+    }
+
+    #[test]
+    fn the_window_starts_after_the_sample_and_ends_before_it() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let mut watch = Watch::new(&machines("working"));
+        let idle = machines("idle");
+        // The sample took nine seconds: idle may be only as old as its end.
+        assert_eq!(watch.take(&idle, (t, t + secs(9))), vec![]);
+        assert_eq!(watch.held.next_due(), Some(t + secs(9) + GRACE));
+        // Due during this one: judged on the next.
+        assert_eq!(watch.take(&idle, (t + secs(18), t + secs(20))), vec![]);
+        assert_eq!(
+            watch.take(&idle, (t + secs(20), t + secs(20))),
+            vec![(key, Change::Finished)]
+        );
+    }
+
+    #[test]
+    fn a_session_that_needs_you_is_said_before_one_that_finished() {
+        let list = |first: &str, second: &str| {
+            let mut list = machines(first);
+            let mut other = list[0]["sessions"][0].clone();
+            other["id"] = json!("s2");
+            other["state"] = json!(second);
+            list[0]["sessions"].as_array_mut().unwrap().push(other);
+            list
+        };
+        let t = Instant::now();
+        let mut watch = Watch::new(&list("working", "working"));
+        assert_eq!(watch.take(&list("idle", "waiting"), (t, t)), vec![]);
+        let due = t + GRACE;
+        let key = |id: &str| ("mac".to_string(), id.to_string());
+        assert_eq!(
+            watch.take(&list("idle", "waiting"), (due, due)),
+            vec![(key("s2"), Change::NeedsYou), (key("s1"), Change::Finished)]
+        );
+    }
+
+    #[test]
+    fn a_session_restored_after_a_restart_never_finished() {
+        let key = ("mac".to_string(), "s1".to_string());
+        // Listed as `state`, restored or not (the server clears it when the
+        // session runs again).
+        let at = |state, restored: bool| {
+            let mut list = machines(state);
+            list[0]["sessions"][0]["restored"] = json!(restored);
+            states(&list)
+        };
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let step = |held: &mut Held, before: &States, after: &States, at| {
+            settle(held, changes(before, after), after, t + secs(at))
+        };
+        // Its machine's server restarted while it worked.
+        let mut held = Held::default();
+        let (working, restored) = (at("working", false), at("idle", true));
+        assert_eq!(step(&mut held, &working, &restored, 0), vec![]);
+        assert_eq!(step(&mut held, &restored, &restored, 10), vec![]);
+        // A "Finished" held from before the restart is dropped.
+        let idle = at("idle", false);
+        assert_eq!(step(&mut held, &working, &idle, 20), vec![]);
+        assert_eq!(step(&mut held, &idle, &restored, 25), vec![]);
+        assert_eq!(step(&mut held, &restored, &restored, 30), vec![]);
+        assert_eq!(held.next_due(), None);
+        // Awake again without a run: still nothing. Then it works and ends.
+        assert_eq!(step(&mut held, &restored, &idle, 40), vec![]);
+        assert_eq!(step(&mut held, &idle, &working, 41), vec![]);
+        assert_eq!(step(&mut held, &working, &idle, 42), vec![]);
+        assert_eq!(
+            step(&mut held, &idle, &idle, 52),
+            vec![(key.clone(), Change::Finished)]
+        );
+        // A restored session that failed or waits is still said.
+        assert_eq!(
+            step(&mut held, &restored, &at("error", true), 60),
+            vec![(key.clone(), Change::Failed)]
+        );
+        let waiting = at("waiting", true);
+        assert_eq!(step(&mut held, &restored, &waiting, 70), vec![]);
+        assert_eq!(
+            step(&mut held, &waiting, &waiting, 80),
+            vec![(key, Change::NeedsYou)]
+        );
+    }
+
+    #[test]
     fn a_subscription_is_read_as_the_browser_gives_it() {
         let rng = SystemRandom::new();
         let phone = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
@@ -591,6 +1146,11 @@ mod tests {
         let value = json!({"endpoint": "https://fcm.googleapis.com/fcm/send/abc", "keys": {"p256dh": B64.encode(key.as_ref()), "auth": B64.encode([7u8; 16])}});
         let parsed = Subscription::parse(&value).unwrap();
         assert_eq!(parsed.to_value(), value);
+        // Safari's must show a notification for every message.
+        assert!(!parsed.must_show());
+        let mut safari = value.clone();
+        safari["endpoint"] = json!("https://web.push.apple.com/abc");
+        assert!(Subscription::parse(&safari).unwrap().must_show());
         let mut plain = value.clone();
         plain["endpoint"] = json!("http://example.com/x");
         assert!(Subscription::parse(&plain).is_err());

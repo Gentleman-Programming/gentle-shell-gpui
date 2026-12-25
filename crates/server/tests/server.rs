@@ -6053,6 +6053,192 @@ fn ntfy_is_set_kept_owner_only_and_a_test_says_why_it_did_not_go() {
     );
 }
 
+/// A phone-access host with ntfy pointed at a loopback listener, and one
+/// attached session: what ntfy is told shows as connections to the listener.
+/// Last, how phone access serves.
+fn ntfy_watched_session(
+    name: &str,
+) -> (
+    Scratch,
+    Connection,
+    String,
+    std::net::TcpListener,
+    relay::WebStatus,
+) {
+    let scratch = Scratch::new(name);
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={}", free_port()))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/gentle-x1",
+        listener.local_addr().unwrap().port()
+    );
+    client
+        .send(&relay::set_ntfy(Some(&relay::NtfySetting {
+            url,
+            token: None,
+        })))
+        .unwrap();
+    next(&client, "notify");
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    // The notifier samples on a thread of its own: once it told of a question,
+    // it follows this session. One asked before its first sample is not told,
+    // so ask again.
+    let told = (0..5).any(|_| {
+        let ask = json!({"type": "ask", "tag": "q1"});
+        sent(&client, &session, "ask", ask, "waiting");
+        let told = told_within(&listener, Duration::from_secs(14));
+        let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+        client.send(&answer).unwrap();
+        listed_as(&client, "idle");
+        told
+    });
+    assert!(told, "no notifier");
+    (scratch, client, session, listener, web)
+}
+
+/// Whether ntfy was told something within `wait`.
+fn told_within(listener: &std::net::TcpListener, wait: Duration) -> bool {
+    let end = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < end {
+        if listener.accept().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// "Needs you" goes out only once a question stayed unanswered for the grace,
+/// and once it is answered the phone, not ntfy, is told again.
+#[test]
+fn a_question_is_told_only_after_the_grace_and_taken_back_once_answered() {
+    let (_scratch, client, session, listener, web) = ntfy_watched_session("needs");
+    let ask = |id: &str| {
+        let ask = json!({"type": "ask", "tag": "q1"});
+        sent(&client, &session, id, ask, "waiting");
+    };
+    let answer = || {
+        let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+        client.send(&answer).unwrap();
+        listed_as(&client, "idle");
+    };
+    // Answered within the grace: nobody is told.
+    ask("quick");
+    std::thread::sleep(Duration::from_secs(2));
+    answer();
+    assert!(!told_within(&listener, Duration::from_secs(13)), "told");
+
+    // A phone whose push service is a loopback listener too.
+    let phone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    phone.set_nonblocking(true).unwrap();
+    let port = (web.port, web.prefix.as_str());
+    let key = http(port, "GET", "/api/push", None, None).1["key"].clone();
+    let endpoint = format!("https://127.0.0.1:{}/1", phone.local_addr().unwrap().port());
+    let body = json!({"subscribe": {"endpoint": endpoint, "keys": {
+        "p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}});
+    assert_eq!(http(port, "POST", "/api/push", None, Some(&body)).0, 200);
+    ask("slow");
+    assert!(!told_within(&phone, Duration::from_secs(8)), "told early");
+    assert!(told_within(&phone, Duration::from_secs(6)), "never told");
+    assert!(
+        told_within(&listener, Duration::from_secs(6)),
+        "ntfy never told"
+    );
+    answer();
+    assert!(
+        told_within(&phone, Duration::from_secs(5)),
+        "not taken back"
+    );
+    assert!(
+        !told_within(&listener, Duration::from_secs(3)),
+        "ntfy told twice"
+    );
+}
+
+/// "Finished" goes out only once the session stayed idle for the grace.
+#[test]
+fn finished_is_told_only_after_the_session_stays_idle_for_the_grace() {
+    let (_scratch, client, session, listener, _) = ntfy_watched_session("fing");
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    assert!(
+        !told_within(&listener, Duration::from_secs(8)),
+        "told early"
+    );
+    assert!(told_within(&listener, Duration::from_secs(6)), "never told");
+}
+
+/// A session that works again during the grace never finished.
+#[test]
+fn finished_is_not_told_when_the_session_works_again_within_the_grace() {
+    let (_scratch, client, session, listener, _) = ntfy_watched_session("finw");
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    sent(
+        &client,
+        &session,
+        "again",
+        json!({"type": "run"}),
+        "working",
+    );
+    assert!(!told_within(&listener, Duration::from_secs(13)), "told");
+}
+
+/// The list numbers each session's activity: a new number when what it does
+/// changes, the same one however else the list is sent again.
+#[test]
+fn the_session_list_numbers_a_sessions_activity_and_only_its_changes() {
+    let scratch = Scratch::new("gen");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    let number = |activity: &str| {
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, &session, |entry| entry["state"] == activity)["generation"]
+            .as_u64()
+            .expect("a generation")
+    };
+    let idle = number("idle");
+    assert_eq!(number("idle"), idle);
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    let working = number("working");
+    assert!(working > idle);
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    assert!(number("idle") > working);
+}
+
 fn machine(name: &str, fingerprint: &str) -> Value {
     json!({"name": name, "host": name, "port": 22, "fingerprint": fingerprint})
 }
