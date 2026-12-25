@@ -404,10 +404,16 @@ impl Editable for Board {
             return 0;
         }
         let gone = old.cards.iter().filter(|c| new.card(&c.id).is_none());
-        let touched = new
-            .cards
-            .iter()
-            .filter(|card| old.card(&card.id) != Some(*card));
+        // By what `diff` compares: the agent sets the other fields.
+        let touched = new.cards.iter().filter(|card| {
+            old.card(&card.id).is_none_or(|was| {
+                was.column != card.column
+                    || was.title != card.title
+                    || was.description != card.description
+                    || was.tags != card.tags
+                    || was.assignee != card.assignee
+            })
+        });
         let reordered = new.columns.iter().filter(|column| {
             let stayed = |board: &Self, other: &Self| -> Vec<String> {
                 let mut ids = board.ids(&column.id);
@@ -940,6 +946,16 @@ mod tests {
             .edit(&Change::RemoveCard { card: "c".into() })
             .unwrap();
         assert_eq!(edits.pending(), 3);
+        // A field only the agent sets is no change of the user's.
+        let (mut old, mut new) = (edits.base().clone(), edits.working().clone());
+        old.cards[0].agent_id = Some("sub-1".into());
+        new.cards.retain(|c| c.id != "e");
+        old.cards.retain(|c| c.id != "e");
+        let counted = Board::count(&old, &new);
+        new.cards
+            .iter_mut()
+            .for_each(|c| c.agent_id = Some("sub-2".into()));
+        assert_eq!(Board::count(&old, &new), counted);
         // What goes to the agent is the same list as ever.
         assert_eq!(edits.changes().len(), 4);
     }
