@@ -75,9 +75,104 @@ pub fn opaque(solid: bool, transparency: f32, windows: bool) -> bool {
     solid || (windows && transparency <= 0.)
 }
 
+/// What the system draws behind the window's glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBackdrop {
+    /// Nothing: the window is opaque.
+    Opaque,
+    /// The desktop, sharp, through plain alpha transparency.
+    Clear,
+    /// The desktop blurred by the system (Windows' acrylic).
+    Blurred,
+}
+
+/// The backdrop for a window: on Windows an [`opaque`] window asks for
+/// none; otherwise the desktop shows through, blurred unless the person
+/// turned the desktop blur off to see it sharp.
+pub fn window_backdrop(opaque: bool, windows: bool, desktop_blur: bool) -> WindowBackdrop {
+    if windows && opaque {
+        WindowBackdrop::Opaque
+    } else if desktop_blur {
+        WindowBackdrop::Blurred
+    } else {
+        WindowBackdrop::Clear
+    }
+}
+
+/// Whether the desktop blur switch is offered: Windows (acrylic), macOS
+/// and a Linux window on native Wayland can blur what lies behind the
+/// window; on X11 (XWayland included) the system never blurs, so the
+/// switch would do nothing.
+pub fn desktop_blur_offered(linux: bool, wayland: bool) -> bool {
+    !linux || wayland
+}
+
+/// Whether any of the desktop shows through the window: not with a solid
+/// (or OLED) theme, nor with no transparency. When it doesn't, the desktop
+/// blur switch has nothing to blur.
+pub fn desktop_shows_through(solid: bool, transparency: f32) -> bool {
+    !solid && transparency > 0.
+}
+
+/// Whether the theme's own backdrop hides the desktop: its sky and its
+/// picture fill the window, so the glass shows them instead. A scene alone
+/// draws loose shapes the desktop may show between.
+pub fn backdrop_covers_desktop(sky: bool, picture: bool) -> bool {
+    sky || picture
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_blur_switch_is_offered_where_the_system_can_blur() {
+        assert!(desktop_blur_offered(false, false), "Windows and macOS");
+        assert!(desktop_blur_offered(true, true), "Linux on native Wayland");
+        assert!(
+            !desktop_blur_offered(true, false),
+            "Linux on X11 or XWayland never blurs"
+        );
+    }
+
+    #[test]
+    fn a_theme_sky_or_picture_covers_the_desktop() {
+        assert!(backdrop_covers_desktop(true, false), "a sky");
+        assert!(backdrop_covers_desktop(false, true), "a picture");
+        assert!(backdrop_covers_desktop(true, true));
+        assert!(
+            !backdrop_covers_desktop(false, false),
+            "a scene alone may leave the desktop visible between its shapes"
+        );
+    }
+
+    #[test]
+    fn the_desktop_shows_through_only_some_transparent_glass() {
+        assert!(desktop_shows_through(false, 0.6));
+        assert!(desktop_shows_through(false, 0.01));
+        assert!(!desktop_shows_through(false, 0.), "no transparency");
+        assert!(!desktop_shows_through(false, -1.));
+        assert!(!desktop_shows_through(false, f32::NAN));
+        assert!(!desktop_shows_through(true, 0.6), "a solid or OLED theme");
+    }
+
+    #[test]
+    fn turning_desktop_blur_off_shows_the_desktop_sharp() {
+        use WindowBackdrop::*;
+        assert_eq!(window_backdrop(false, true, true), Blurred, "the default");
+        assert_eq!(window_backdrop(false, true, false), Clear);
+        assert_eq!(
+            window_backdrop(false, false, false),
+            Clear,
+            "macOS and Linux too"
+        );
+        assert_eq!(window_backdrop(false, false, true), Blurred);
+        // An opaque Windows window asks for no backdrop at all.
+        assert_eq!(window_backdrop(true, true, true), Opaque);
+        assert_eq!(window_backdrop(true, true, false), Opaque);
+        // Elsewhere an opaque window keeps the backdrop it always had.
+        assert_eq!(window_backdrop(true, false, true), Blurred);
+    }
 
     #[test]
     fn only_windows_drops_the_blur_at_zero_transparency() {
