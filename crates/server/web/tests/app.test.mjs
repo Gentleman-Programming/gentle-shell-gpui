@@ -8440,7 +8440,8 @@ function centerOf(t, machines, route) {
   const env = page(t, machines, async (path, options) => {
     if (path === 'api/workspaces') return answer({ workspaces: [] });
     if (path.startsWith('api/session-details?')) {
-      const asked = new URL(path, 'https://phone.invalid/').searchParams.get('session');
+      const { searchParams } = new URL(path, 'https://phone.invalid/');
+      const asked = [searchParams.get('session'), searchParams.get('subagent')].filter(Boolean).join('/');
       reads.push(asked);
       return answer(details[asked] ?? {});
     }
@@ -8753,6 +8754,43 @@ test('Command center: a failed read of what a session said is read again when it
   assert.deepEqual([c.reads, lines()], [['a'], 5]);
 });
 
+test('Command center: after a failed read, tasks stay only under the to-do they were read with', async (t) => {
+  const asking = (rev, id) => boxed([asks('a', 1, { id, asked: 1 }, { todo: { ...plan, rev } })]);
+  const c = centerOf(t, [asking(1, 'q1')]);
+  const lines = () => byTag(c.panel(), 'LI').length;
+  c.details.a = { todo: tasks };
+  await c.tap(c.queue()[0]);
+  assert.equal(lines(), 5);
+  // The second to-do is still being read when another question opens, and
+  // that read fails: what is there is the first one's.
+  const fetched = globalThis.fetch;
+  let gone = () => new Promise(() => {});
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? gone() : fetched(path, options));
+  c.feed(asking(2, 'q1'));
+  gone = () => Promise.reject(new TypeError('gone'));
+  c.feed(asking(2, 'q2'));
+  await settled();
+  assert.equal(lines(), 0);
+  // Under the one it was read with, it stays.
+  globalThis.fetch = fetched;
+  c.feed(asking(3, 'q2'));
+  await settled();
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? gone() : fetched(path, options));
+  c.feed(asking(3, 'q3'));
+  await settled();
+  assert.equal(lines(), 5);
+});
+
+test('Command center: nothing is asked of a session that is no longer listed', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  await c.tap(c.row('w'));
+  assert.deepEqual(c.reads, ['w']);
+  c.feed(boxed([doing('z', 'idle')]));
+  await settled();
+  assert.deepEqual(c.reads, ['w']);
+  assert.match(textOf(c.panel()), /isn’t there anymore/);
+});
+
 test('Command center: nothing is said of the to-do of a session that stopped or can’t be known', async (t) => {
   const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
   c.details.w = { todo: tasks };
@@ -8841,7 +8879,10 @@ test('Command center: a row says what the session did last or how it stopped, ho
     [['Talk w', '', '5m'], ['Talk f', '', 'now'], ['Talk i', 'Restored after a restart', 'now'], ['Talk g', 'Build failed', '']]);
   assert.equal(byTag(rows[0], 'SMALL')[0].getAttribute('title'), '/w/w');
   assert.equal(byTag(rows[0], 'TIME')[0].getAttribute('datetime'), new Date(now - 300000).toISOString());
-  assert.deepEqual(rows.map((row) => byTag(row, 'USE')[0].getAttribute('href')), ['#i-spin', '#i-error', '#i-check', '#i-off']);
+  // The app's robot, in the colour of its state.
+  const tiles = rows.map((row) => classed(row, 'state-tile')[0]);
+  assert.deepEqual(tiles.map((tile) => [byTag(tile, 'USE')[0].getAttribute('href'), tile.className]),
+    ['working', 'error', 'open', 'offline'].map((state) => ['#i-bot', `state-tile ${state}`]));
   assert.equal(classed(rows[3], 'spin').length, 0);
 });
 
@@ -8873,6 +8914,105 @@ test('Command center: a machine out of reach says Offline in its filter, and wit
   assert.match(textOf(c.root), /No machines yet/);
   assert.doesNotMatch(textOf(c.root), /Nobody needs you/);
   assert.equal(classed(c.root, 'center-find')[0].hidden, true);
+});
+
+const helper = (id, name, state, extra = {}) => ({ id, name, agent: `gentle-ai-${name.toLowerCase()}`, task: `Task ${id}`, state, ...extra });
+const crew = (shown, extra = {}) => ({ subagents: { shown, more: 0, rev: 1, ...extra } });
+const three = [helper('w1', 'Worker 1', 'running'), helper('w2', 'Worker 2', 'waiting'), helper('v', 'Verify', 'failed')];
+const hanging = (c) => classed(c.root, 'subagent').filter((one) => one.tagName === 'BUTTON');
+
+test('Command center: subagents hang under their session as agents of their own, and the rest are in its panel', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 2 }) })])]);
+  assert.deepEqual(hanging(c).map(textOf), ['Worker 1Task w1working', 'Worker 2Task w2waiting', 'VerifyTask vfailed']);
+  for (const one of [c.row('w'), ...hanging(c)]) assert.equal(byTag(one, 'USE')[0].getAttribute('href'), '#i-bot');
+  assert.equal(classed(c.row('w'), 'subagent').length, 0, 'outside its session’s card');
+  assert.deepEqual(c.reads, []);
+  const all = [...three, helper('d', 'Docs', 'finished'), helper('s', 'Scout', 'stopped')];
+  c.details.w = { todo: tasks, subagents: all };
+  await c.tap('2 more subagents');
+  assert.deepEqual(c.reads, ['w']);
+  const listed = () => classed(c.panel(), 'subagent').map(textOf);
+  assert.equal(listed().length, 5);
+  assert.deepEqual(listed().slice(3), ['DocsTask dfinished', 'ScoutTask sstopped']);
+  // Another change of theirs is read again, though none of the shown changed.
+  c.details.w = { subagents: all.slice(0, 4) };
+  c.feed(boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 1, rev: 2 }) })]));
+  await settled();
+  assert.equal(listed().length, 4);
+});
+
+test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
+  const listed = (extra = {}) => boxed([asks('b9', 1, { id: 'q1' }, { ...crew(three), ...extra })]);
+  const c = centerOf(t, [listed()]);
+  c.details['b9/w1'] = { subagent: { ...three[0], needs: 'answer', question: 'Which wait?', asked: 'Write the tests.', said: '**Halfway** there',
+    cut: true, steps: [{ text: 'Read a.rs', state: 'failed' }, { text: 'Bash cargo test', state: 'running' }] } };
+  await c.tap(hanging(c)[0]);
+  assert.deepEqual(c.reads, ['b9/w1']);
+  const says = textOf(c.panel());
+  for (const part of ['Worker 1', 'Task w1', 'Subagent of Talk b9', 'It asked Talk b9', 'Which wait?', 'Write the tests.', 'Read a.rs', 'Bash cargo test',
+    'Only its latest steps', 'Halfway there', 'It only listens to Talk b9', 'doesn’t answer the question Talk b9 has']) assert.ok(says.includes(part), `${part}: ${says}`);
+  assert.equal(classed(c.panel(), 'choices').length, 0, 'the session’s question can’t be answered here');
+  const text = 'Pay $& {task} $$';
+  await c.write(text);
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/command', { machine: 'm', session: 'b9', command: { type: 'prompt', streamingBehavior: 'steer',
+    message: `About your subagent gentle-ai-worker 1 (Task w1): ${text}` } }]]);
+  assert.match(c.said(), /Sent to Talk b9, about Worker 1/);
+  assert.equal(c.field().value, '');
+  // Each keeps its own words.
+  await c.write('for the first');
+  await c.tap(hanging(c)[1]);
+  assert.equal(c.field().value, '');
+  await c.tap(hanging(c)[0]);
+  assert.equal(c.field().value, 'for the first');
+  await c.tap('See Talk b9');
+  assert.match(textOf(c.panel()), /Which for b9\?/);
+  assert.equal(c.field().value, '');
+});
+
+test('Command center: what isn’t known of a subagent is said so, and one no longer told keeps only that', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  c.details['w/v'] = { subagent: { ...three[2], needs: 'nothing', failure: 'exit code 3' } };
+  await c.tap(hanging(c)[2]);
+  let says = textOf(c.panel());
+  for (const part of ['It stopped because it failed', 'exit code 3', 'Its task isn’t known here', 'What it did isn’t known here']) assert.ok(says.includes(part), `${part}: ${says}`);
+  c.feed(boxed([doing('w', 'working', crew(three.slice(0, 2), { rev: 2 }))]));
+  c.details['w/v'] = {};
+  c.feed(boxed([doing('w', 'working', crew(three.slice(0, 2), { rev: 3 }))]));
+  await settled();
+  says = textOf(c.panel());
+  assert.match(says, /Verify/);
+  assert.match(says, /Talk w no longer lists this subagent/);
+  assert.doesNotMatch(says, /exit code 3|failed/);
+});
+
+test('Command center: a failed read of a subagent says so, and a new word of its session reads it again', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? Promise.reject(new TypeError('gone')) : fetched(path, options));
+  await c.tap(hanging(c)[0]);
+  assert.match(textOf(c.panel()), /couldn’t be read/);
+  assert.doesNotMatch(textOf(c.panel()), /no longer lists/);
+  globalThis.fetch = fetched;
+  c.details['w/w1'] = { subagent: { ...three[0], needs: 'nothing', steps: [] } };
+  c.feed(boxed([doing('w', 'working', { ...crew(three), title: 'Renamed' })]));
+  await settled();
+  assert.match(textOf(c.panel()), /nothing to read of what it did/);
+});
+
+test('Command center: no subagents are told of a session out of reach, gone or on an older server', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three)), doing('o', 'working')])]);
+  assert.equal(hanging(c).length, 3);
+  await c.tap(hanging(c)[0]);
+  const reads = c.reads.length;
+  c.feed(boxed([doing('w', 'unknown', crew(three))], { status: 'unreachable' }));
+  await c.tap('1 sessions from before');
+  assert.equal(hanging(c).length, 0);
+  assert.doesNotMatch(textOf(c.panel()), /working/);
+  c.feed(boxed([doing('o', 'working')]));
+  await settled();
+  assert.equal(c.reads.length, reads);
+  assert.match(textOf(c.panel()), /isn’t there anymore/);
 });
 
 test('the Plan sheet names each task’s state', async (t) => {

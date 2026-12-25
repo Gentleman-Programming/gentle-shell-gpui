@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use crate::local;
 use crate::paths::Paths;
 
+pub mod agents;
 pub mod center;
 pub mod details;
 
@@ -907,12 +908,17 @@ impl Hub {
     }
 
     /// What the Command center shows of `session` on `machine` beyond the
-    /// list: its to-do and what was said about its question. Asked of that
-    /// machine's server without attaching, so nothing wakes; an older one
+    /// list: its to-do, its subagents and what was said about its question, or
+    /// what its `subagent` is about. Asked of that machine's server without attaching, so nothing wakes; an older one
     /// refuses.
-    pub fn session_details(&self, machine: &str, session: &str) -> Result<Value, Failure> {
+    pub fn session_details(
+        &self,
+        machine: &str,
+        session: &str,
+        subagent: Option<&str>,
+    ) -> Result<Value, Failure> {
         let id = self.next("details");
-        let command = json!({"type": "get_session_details"});
+        let command = json!({"type": "get_session_details", "subagent": subagent});
         let reply = self
             .link(machine)?
             .ask(&id, &wire::request(session, &id, command))?;

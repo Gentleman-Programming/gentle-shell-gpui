@@ -771,7 +771,7 @@ impl Session {
     /// What its entry in the list has for the Command center.
     fn extras(&self) -> Map<String, Value> {
         let idle = self.current() == Activity::Idle;
-        let mut extras = self.told.listed(self.at_work(), idle);
+        let mut extras = self.told.listed(self.at_work(), idle, self.awake());
         if let Some(question) = self
             .questions
             .first()
@@ -1605,10 +1605,11 @@ impl Server {
             return;
         };
         let renamed = name.is_some_and(|name| session.rename(&name));
-        if file.is_some() && session.session_file != file {
-            if session.session_file.is_some() {
-                session.told.other_file();
-            }
+        let another = file.is_some() && session.session_file != file;
+        if file.is_some() {
+            session.told.file(another && session.session_file.is_some());
+        }
+        if another {
             session.session_file = file;
             self.intercom.look_again(id);
         } else if !renamed {
@@ -2753,7 +2754,11 @@ impl Server {
                     };
                     Some((request.id.as_str(), title.as_str()))
                 });
-                let data = found.told.details(found.at_work(), question);
+                let (at_work, awake) = (found.at_work(), found.awake());
+                let data = match command["subagent"].as_str() {
+                    Some(id) => found.told.subagent(id, at_work, awake),
+                    None => found.told.details(at_work, awake, question),
+                };
                 let record =
                     json!({"type":"response","command":command["type"],"success":true,"data":data});
                 Ok(Some(wire::response(&session, &id, record)))

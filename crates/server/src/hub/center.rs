@@ -12,7 +12,7 @@ use pi_rpc::remote::relay::Activity;
 use pi_rpc::{UiMethod, UiRequest};
 use serde_json::{Value, json};
 
-use super::{THIS, details};
+use super::{THIS, agents, details};
 
 /// The letters of a question the list carries, its options included: it goes
 /// to every client on each change of any session.
@@ -150,6 +150,7 @@ impl Question {
 pub struct Listed {
     question: Option<Question>,
     todo: Option<Value>,
+    subagents: Option<Value>,
     failed: Option<String>,
 }
 
@@ -162,6 +163,11 @@ impl Listed {
         let at_work = matches!(activity, Activity::Working | Activity::Waiting);
         if let Some(todo) = self.todo.as_ref().filter(|_| at_work) {
             entry["todo"] = todo.clone();
+        }
+        // Asleep, its agent isn't there to have any.
+        let asleep = entry["hibernated"] == true;
+        if let Some(subagents) = self.subagents.as_ref().filter(|_| !asleep) {
+            entry["subagents"] = subagents.clone();
         }
         if let Some(why) = self.failed.as_ref().filter(|_| activity == Activity::Idle) {
             entry["failed"] = json!(why);
@@ -178,6 +184,7 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
             let listed = Listed {
                 question: Question::parse(&entry["question"]),
                 todo: details::checked_summary(&entry["todo"]),
+                subagents: agents::checked_list(&entry["subagents"]),
                 failed: details::checked_failure(&entry["failed"]),
             };
             Some((entry["id"].as_str()?.to_string(), listed))

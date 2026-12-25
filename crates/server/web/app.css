@@ -323,6 +323,34 @@ h1:focus { outline: none }
 .todo-bar i.done { background: var(--petal) }
 .todo-bar i.doing { background: color-mix(in srgb, var(--petal) 50%, var(--surface)) }
 .todo-bar i.blocked { background: var(--warning) }
+/* Each session a card, its subagents small ones hanging from it by a line. */
+.session-page .center-box .session-rows { display: grid; gap: var(--gap); background: none; border: 0; border-radius: 0 }
+.center-box .session-rows > li { min-width: 0 }
+.center-box .session-rows > li + li { border-top: 0 }
+.center-box .card.session-row { background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.center-box .card.session-row[aria-pressed=true] { background: var(--raised) }
+.subagents { display: grid; min-width: 0; margin: 0; padding: 0 0 0 2.4rem; list-style: none }
+.subagents > li { position: relative; min-width: 0; padding-top: var(--gutter) }
+.subagents > li:not(:last-child)::before { content: ''; position: absolute; left: -1.1rem; top: 0; bottom: 0; border-left: 1px solid var(--line) }
+.subagents > li::after { content: ''; position: absolute; left: -1.1rem; top: 0; width: 1.1rem; height: calc(50% + var(--gutter) / 2); border: solid var(--line); border-width: 0 0 1px 1px; border-bottom-left-radius: 7px }
+.subagent { display: flex; align-items: center; gap: var(--gap); width: 100%; min-height: 48px; padding: 6px var(--inset) 6px var(--gap); text-align: left; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--row-radius) }
+.subagent[aria-pressed=true] { background: var(--raised) }
+.subagent .state-tile { align-self: center; width: 1.75rem; height: 1.75rem }
+.subagent-task { color: var(--muted); font-size: var(--tab-size); overflow-wrap: anywhere }
+.subagent .subagent-task { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.state-tile.info, .center-state.info { color: var(--info) }
+.state-tile.ok, .center-state.ok { color: var(--success) }
+.center-plan > .subagents { padding-left: 0 }
+.center-plan > .subagents > li::before, .center-plan > .subagents > li::after { content: none }
+.subagent-part { display: grid; gap: 4px; min-width: 0; font-size: var(--tab-size); overflow-wrap: anywhere }
+.subagent-part h3 { font-size: var(--tab-size) }
+.subagent-part blockquote { margin: 0; padding-left: var(--gap); border-left: 2px solid var(--warning) }
+.subagent-steps { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none }
+.subagent-steps li { display: flex; justify-content: space-between; gap: var(--gap); min-width: 0; color: var(--muted) }
+.subagent-steps li > :first-child { min-width: 0; font-family: var(--mono) }
+.subagent-steps li > :nth-child(2) { flex: none }
+.subagent-steps .running > :last-child { color: var(--petal) }
+.subagent-steps .failed > :last-child { color: var(--error) }
 .center-plan { display: grid; gap: var(--gutter); min-width: 0 }
 .center-plan h3 { display: flex; justify-content: space-between; gap: var(--gap); font-size: var(--tab-size) }
 .ask-about { display: grid; gap: 2px; font-size: var(--tab-size); overflow-wrap: anywhere }

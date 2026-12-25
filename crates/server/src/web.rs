@@ -1126,13 +1126,14 @@ fn answer(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
-/// `GET /api/session-details?machine=<id>&session=<id>`.
+/// `GET /api/session-details?machine=<id>&session=<id>[&subagent=<id>]`.
 fn session_details(hub: &Hub, request: &Request) -> Answer {
     let asked = |name: &str| {
         let missing = || (400, format!("{name} is missing"));
         request.query(name).ok_or_else(missing)
     };
-    hub.session_details(asked("machine")?, asked("session")?)
+    let subagent = request.query("subagent");
+    hub.session_details(asked("machine")?, asked("session")?, subagent)
         .or_else(failed)
 }
 

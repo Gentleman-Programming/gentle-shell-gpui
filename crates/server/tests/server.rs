@@ -122,7 +122,9 @@ while IFS= read -r line; do
       elif [ -f agent-busy ] && IFS= read -r flag < agent-busy && [ -n "$flag" ]; then
         data="{\"$flag\":true,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
       else
-        data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
+        name=conversation
+        if [ -f file-name ]; then name=$(cat file-name); fi
+        data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/$name.jsonl\"}"
       fi ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     # The records in the file `emit` of its folder.
@@ -5632,7 +5634,10 @@ struct Told {
 
 impl Told {
     fn new(name: &str) -> Self {
-        let scratch = Scratch::new(name);
+        Self::with(Scratch::new(name))
+    }
+
+    fn with(scratch: Scratch) -> Self {
         let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
         let (session, _) = open_attached(&scratch, &client);
         let events = Events::open((port, prefix.as_str()), "/api/events");
@@ -5808,6 +5813,278 @@ fn phone_access_forgets_what_a_session_said_only_once_it_changed_conversation() 
     std::fs::remove_file(project.join("switched")).unwrap();
     assert_eq!(switch(&told)["ok"], true);
     told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+}
+
+/// A change of conversation it confirmed before its first file was known says
+/// nothing of a later one: that one leaves the to-do behind.
+#[test]
+fn phone_access_forgets_a_to_do_when_its_file_changes_after_the_first_one_was_unknown() {
+    let scratch = Scratch::new("webfirst");
+    let project = scratch.project().join("project");
+    std::fs::write(project.join("no-file"), "").unwrap();
+    let mut told = Told::with(scratch);
+    let settle = || json!({"type": "agent_settled", "aborted": false});
+    std::fs::write(project.join("file-name"), "first").unwrap();
+    let path = state_dir(&told.scratch).join("sessions.json");
+    // Until its file is read after a run, which nothing else shows.
+    let saved = |file: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains(file)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{file} was never read"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    told.does(json!({"type": "new_session"}));
+    std::fs::remove_file(project.join("no-file")).unwrap();
+    told.emit(&[json!({"type": "agent_start"}), settle()]);
+    saved("first.jsonl");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        todo_result(json!([{"title": "Old", "status": "in_progress"}])),
+    ]);
+    told.listed(|session| session["todo"]["now"] == "Old");
+    std::fs::write(project.join("file-name"), "second").unwrap();
+    told.emit(&[settle()]);
+    told.listed(|session| session["state"] == "idle");
+    saved("second.jsonl");
+    told.emit(&[json!({"type": "agent_start"})]);
+    let session = told.listed(|session| session["state"] == "working");
+    assert_eq!(session.get("todo"), None);
+    assert_eq!(told.details(), json!({}));
+}
+
+/// The widget Gentle Shell tells its subagents with, and the Desktop event
+/// that lists them, restored ones included.
+fn subagents_say(tasks: Value) -> Value {
+    let line = json!({"schema": "gentle-agents.activity/v1", "tasks": tasks}).to_string();
+    json!({"type": "extension_ui_request", "id": "a", "method": "setWidget",
+        "widgetKey": "gentle-agents", "widgetLines": [line]})
+}
+
+fn subagents_update(agents: &[(&str, &str, &str)]) -> Value {
+    let agents: Vec<Value> = agents
+        .iter()
+        .map(|(id, agent, status)| {
+            json!({"id": id, "agent": agent, "status": status, "model": null, "lastStep": status,
+                "usage": {"input": 1, "output": 1, "total": 2, "cost": 0.0}})
+        })
+        .collect();
+    let line = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 1,
+        "event": "agents_update", "data": {"agents": agents}});
+    json!({"type": "extension_ui_request", "id": "u", "method": "setWidget",
+        "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]})
+}
+
+fn subagent(id: &str, agent: &str, status: &str, at: u64, more: Value) -> Value {
+    let mut task = json!({"summary": {"id": id, "agent": agent, "label": format!("Task {id}"),
+        "prompt": "Start of it…", "status": status, "createdAt": at}, "thread": {"items": []}});
+    for (part, fields) in more.as_object().unwrap() {
+        for (name, value) in fields.as_object().unwrap() {
+            task[part][name] = value.clone();
+        }
+    }
+    task
+}
+
+/// Up to three subagents go in the list, the ones that work, ask or failed
+/// first, numbered as launched; each one's own words only when it is asked
+/// for, and nothing of them at work once their session isn't.
+#[test]
+fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked() {
+    let mut told = Told::new("websubs");
+    let long = "x".repeat(5000);
+    let tool = |name: &str, args: Value, running: bool, failed: bool| {
+        json!({"kind": "tool", "name": name, "args": args.to_string(),
+            "running": running, "isError": failed, "output": "secret output"})
+    };
+    let steps: Vec<Value> = (0..9)
+        .map(|n| {
+            tool(
+                "read",
+                json!({"path": format!("src/{n}.rs")}),
+                n == 8,
+                n == 7,
+            )
+        })
+        .chain([
+            json!({"kind": "thinking", "text": "hidden thought"}),
+            json!({"kind": "text", "text": "Halfway there."}),
+            tool(
+                "subagent_parent_message",
+                json!({"message": "Which wait?"}),
+                true,
+                false,
+            ),
+        ])
+        .collect();
+    let worker = "gentle-ai-worker";
+    let tasks = |second: &str| {
+        json!([
+            subagent(
+                "w2",
+                worker,
+                second,
+                20,
+                json!({"thread": {"items": steps}})
+            ),
+            subagent(
+                "f",
+                "gentle-ai-explore",
+                "failed",
+                40,
+                json!({"summary": {"error": long}})
+            ),
+            subagent(
+                "w1",
+                worker,
+                "completed",
+                10,
+                json!({"thread": {"items": [
+                {"kind": "text", "text": "All rewritten."}]}})
+            ),
+            subagent(
+                "v",
+                "verify",
+                "completed",
+                30,
+                json!({"summary": {"label": long}})
+            ),
+        ])
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "r", "toolName": "subagent_run",
+            "args": {"agent": worker, "prompt": "Write the tests, all of them."}}),
+        json!({"type": "tool_execution_end", "toolCallId": "r", "toolName": "subagent_run",
+            "result": {"details": {"gentleAgents": {"taskId": "w2", "agent": worker}}}}),
+        subagents_say(tasks("running")),
+    ]);
+    let listed = told.listed(|session| session["subagents"].is_object());
+    let entry = |id: &str, name: &str, agent: &str, task: &str, state: &str| json!({"id": id, "name": name, "agent": agent, "task": task, "state": state});
+    let first = entry(
+        "w1",
+        "Worker 1",
+        "gentle-ai-worker 1",
+        "Task w1",
+        "finished",
+    );
+    let second = entry("w2", "Worker 2", "gentle-ai-worker 2", "Task w2", "running");
+    let explore = entry("f", "Explore", "gentle-ai-explore", "Task f", "failed");
+    assert_eq!(
+        listed["subagents"],
+        json!({"shown": [first, second, explore], "more": 1, "rev": 1})
+    );
+    let whole = told.details()["subagents"].clone();
+    assert_eq!(whole.as_array().unwrap().len(), 4);
+    assert_eq!(whole[2]["name"], "Verify", "as launched");
+    assert_eq!(whole[2]["task"], format!("{}…", "x".repeat(80)));
+
+    let about = |told: &Told, id: &str| {
+        let path = format!(
+            "/api/session-details?machine=this&session={}&subagent={id}",
+            told.session
+        );
+        http((told.port, told.prefix.as_str()), "GET", &path, None, None).1
+    };
+    let step = |n: u8, state: &str| json!({"text": format!("Read src/{n}.rs"), "state": state});
+    let mut asks = second.clone();
+    asks["needs"] = json!("answer");
+    asks["question"] = json!("Which wait?");
+    asks["asked"] = json!("Write the tests, all of them.");
+    asks["said"] = json!("Halfway there.");
+    asks["cut"] = json!(true);
+    asks["steps"] = json!([
+        step(3, "done"),
+        step(4, "done"),
+        step(5, "done"),
+        step(6, "done"),
+        step(7, "failed"),
+        step(8, "running")
+    ]);
+    assert_eq!(about(&told, "w2"), json!({"subagent": asks}));
+    let mut done = first;
+    done["needs"] = json!("nothing");
+    done["asked"] = json!("Start of it…");
+    done["said"] = json!("All rewritten.");
+    done["steps"] = json!([]);
+    assert_eq!(about(&told, "w1"), json!({"subagent": done}));
+    let failure = about(&told, "f")["subagent"]["failure"].clone();
+    assert_eq!(failure, format!("{}…", "x".repeat(500)));
+    assert_eq!(about(&told, "nobody"), json!({}));
+
+    // At rest: the ones that ended are still what they are, none works.
+    told.does(json!({"type": "settle"}));
+    let idle = told.listed(|session| session["state"] == "idle");
+    let shown = idle["subagents"]["shown"].as_array().unwrap();
+    assert!(shown.iter().all(|one| one["state"] != "running"), "{idle}");
+    assert_eq!(about(&told, "w2"), json!({}));
+    // One goes away once it is told; its number stays with the rest.
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_say(tasks("cancelled")),
+    ]);
+    let listed = told.listed(|session| session["subagents"]["rev"] == 2);
+    assert_eq!(listed["subagents"]["shown"][1]["state"], "stopped");
+    // Another conversation has its own.
+    told.does(json!({"type": "new_session"}));
+    told.emit(&[json!({"type": "agent_start"})]);
+    told.listed(|session| session.get("subagents").is_none());
+    told.emit(&[subagents_say(json!([subagent(
+        "n",
+        worker,
+        "queued",
+        1,
+        json!({})
+    )]))]);
+    let listed = told.listed(|session| session["subagents"].is_object());
+    assert_eq!(listed["subagents"]["shown"][0]["name"], "Worker");
+    assert_eq!(listed["subagents"]["shown"][0]["state"], "waiting");
+    assert_eq!(about(&told, "n")["subagent"]["needs"], "turn");
+}
+
+/// The ones restored with the conversation count too, as on the desktop, and
+/// of one only the list tells, what it did isn't known. Asleep, none is told.
+#[test]
+fn phone_access_numbers_restored_subagents_and_says_none_of_a_session_asleep() {
+    let mut told = Told::new("websubsold");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_update(&[("old", "worker", "completed"), ("new", "worker", "running")]),
+        subagents_say(json!([subagent("new", "worker", "running", 5, json!({}))])),
+    ]);
+    let listed = told.listed(|session| session["subagents"]["shown"][1]["task"] == "Task new");
+    let names: Vec<&Value> = listed["subagents"]["shown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| &one["name"])
+        .collect();
+    assert_eq!(names, ["Worker 1", "Worker 2"]);
+    let path = format!(
+        "/api/session-details?machine=this&session={}&subagent=old",
+        told.session
+    );
+    let (_, old) = http((told.port, told.prefix.as_str()), "GET", &path, None, None);
+    assert_eq!(
+        old,
+        json!({"subagent": {"id": "old", "name": "Worker 1", "agent": "worker 1",
+            "state": "finished", "needs": "nothing"}})
+    );
+    told.emit(&[
+        subagents_update(&[
+            ("old", "worker", "completed"),
+            ("new", "worker", "completed"),
+        ]),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle" && session["subagents"].is_object());
+    quiet();
+    let asleep = hibernated(&told.client, &told.session);
+    assert_eq!(asleep.get("subagents"), None);
+    assert_eq!(told.details(), json!({}));
 }
 
 /// What a sleeping session last planned is nobody's work now, and asking for

@@ -1,5 +1,5 @@
 //! What a session's agent said that the phone's Command center shows beside
-//! its question: its to-do, whether its last turn failed, and what an ask tool
+//! its question: its to-do, its subagents, whether its last turn failed, and what an ask tool
 //! said about the question. Kept from the records its server already sees: a
 //! few bounded words go in the list, the rest only when it is asked for.
 
@@ -7,6 +7,8 @@ use gentle_core::todo_view::{Progress, current};
 use gentle_core::tools::{TodoTask, todo_tasks};
 use pi_rpc::desktop_rpc::{PROMPT_COMMAND, WIDGET_KEY};
 use serde_json::{Map, Value, json};
+
+use super::agents::{self, Agents};
 
 /// The most letters of each text: the task under way and a failure go in the
 /// list, to every client on each change; the rest only for one session.
@@ -39,7 +41,7 @@ fn clip(text: &str, most: usize) -> String {
 }
 
 /// `value`'s text, cut; none when it isn't one or says nothing.
-fn said(value: &Value, most: usize) -> Option<String> {
+pub(super) fn said(value: &Value, most: usize) -> Option<String> {
     let text = value.as_str()?.trim();
     (!text.is_empty()).then(|| clip(text, most))
 }
@@ -52,6 +54,9 @@ pub struct Told {
     /// How many times it was written: the list says it, so whoever reads the
     /// tasks knows they changed when no count did.
     rev: u64,
+    /// Its subagents, and how many times what is said of them changed.
+    agents: Agents,
+    agents_rev: u64,
     /// Why its last turn failed.
     failed: Option<String>,
     /// The ask tool calls under way, by call, with what they were given.
@@ -72,10 +77,16 @@ impl Told {
             *self = Self {
                 moved: true,
                 news: true,
+                // Never the same one twice: these are others.
+                agents_rev: self.agents_rev,
                 ..Self::default()
             };
         } else {
             self.news |= self.hears(record);
+            if self.agents.hears(record) {
+                self.agents_rev += 1;
+                self.news = true;
+            }
         }
     }
 
@@ -176,17 +187,20 @@ impl Told {
         }
     }
 
-    /// Its conversation has another file. Unless it said so itself, its
-    /// to-do was the other's.
-    pub fn other_file(&mut self) {
-        if !std::mem::take(&mut self.moved) {
+    /// The file of its conversation was read: `another` than the one known, or
+    /// that one, or the first. Unless it said so itself, its to-do and its
+    /// subagents were the other's. A change it said is over either way: it
+    /// says nothing of a later one.
+    pub fn file(&mut self, another: bool) {
+        if !std::mem::take(&mut self.moved) && another {
             self.todo = None;
+            self.agents = Agents::default();
         }
     }
 
-    /// What the list says of it: its to-do while it is `running`, and why it
-    /// failed while it is `idle`.
-    pub fn listed(&self, running: bool, idle: bool) -> Map<String, Value> {
+    /// What the list says of it: its to-do while it is `running`, why it
+    /// failed while it is `idle`, and its subagents while it is `awake`.
+    pub fn listed(&self, running: bool, idle: bool, awake: bool) -> Map<String, Value> {
         let mut listed = Map::new();
         if let Some((summary, _)) = self.todo.as_ref().filter(|_| running) {
             listed.insert("todo".into(), summary.clone());
@@ -194,13 +208,21 @@ impl Told {
         if let Some(why) = self.failed.as_ref().filter(|_| idle) {
             listed.insert("failed".into(), json!(why));
         }
+        let agents = self.agents.listed(running, self.agents_rev);
+        if let Some(agents) = agents.filter(|_| awake) {
+            listed.insert("subagents".into(), agents);
+        }
         listed
     }
 
-    /// All of it: its tasks while it is `running`, and what was said about
-    /// the open question, the dialog `id` with that `title`.
-    pub fn details(&self, running: bool, question: Option<(&str, &str)>) -> Value {
+    /// All of it: its tasks while it is `running`, its subagents while it is
+    /// `awake`, and what was said about the open question, the dialog `id`
+    /// with that `title`.
+    pub fn details(&self, running: bool, awake: bool, question: Option<(&str, &str)>) -> Value {
         let mut details = json!({});
+        if awake {
+            details["subagents"] = self.agents.all(running).into();
+        }
         if let Some((_, tasks)) = self.todo.as_ref().filter(|_| running) {
             details["todo"] = tasks.clone();
         }
@@ -211,6 +233,12 @@ impl Told {
             details["question"]["id"] = json!(id);
         }
         checked(&details)
+    }
+
+    /// What its subagent `id` is about, while it is `awake`.
+    pub fn subagent(&self, id: &str, running: bool, awake: bool) -> Value {
+        let about = self.agents.about(id, running).filter(|_| awake);
+        about.map_or_else(|| json!({}), |about| checked(&json!({"subagent": about})))
     }
 
     /// What an ask call said of the question a dialog shows as `title`; none
@@ -311,6 +339,13 @@ pub fn checked(details: &Value) -> Value {
         .collect();
     if !tasks.is_empty() {
         checked["todo"] = tasks.into();
+    }
+    let all = agents::checked_all(&details["subagents"]);
+    if !all.is_empty() {
+        checked["subagents"] = all.into();
+    }
+    if let Some(about) = agents::checked_about(&details["subagent"]) {
+        checked["subagent"] = about;
     }
     let question = &details["question"];
     if let (Some(id), Some(number), Some(of)) = (

@@ -28,7 +28,8 @@ export function useTexts(catalog) {
 }
 function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
-  return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), text);
+  // In one pass: what a value says is never taken for a place or a pattern.
+  return text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,8 +2143,6 @@ export function sectionLinks(texts) {
   ].filter(Boolean);
 }
 
-const STATE_MARKS = { need: 'bell', error: 'error', working: 'spin', offline: 'off', open: 'check' };
-
 function stateMark(group, off) {
   if (off || group === 'offline') return icon('off', 'off', 'Not reachable');
   if (group === 'need') return h('span', { class: 'dot need', role: 'img', 'aria-label': 'Needs you' });
@@ -2176,6 +2175,8 @@ const CENTER_STATES = {
   asleep: ['asleep', 'tag_asleep'],
   unknown: ['offline', 'center_unknown'],
 };
+// The colour of a subagent's state.
+const SUBAGENT_STATES = { running: 'working', waiting: 'info', finished: 'ok', failed: 'error', stopped: '' };
 // Presses closer than this are one series: only its first can answer.
 const SERIES = 500;
 // A to-do past this many tasks has one continuous bar, and opens around the
@@ -2186,7 +2187,8 @@ const centerDrafts = new Map();
 let centerPlace = null; // where the user chose to start sessions: {machine, root}
 
 export function center() {
-  let chosen = null; // {machine, session}, whom the input writes to; null for a new session
+  let chosen = null; // {machine, session, agent?}, whom the input writes to, `agent` a subagent's id; null for a new session
+  let person = null; // the chosen subagent, as last told
   let left = false;
   let sending = false;
   let own = null; // words for the field that the list they answer opens: {to, list, text, sent}
@@ -2196,7 +2198,7 @@ export function center() {
   let before = 0; // where the page was when a session was chosen
   let picker = null;
   const questions = new Map(); // each question's sending and answered state
-let details = null; // {wanted, k, todo, says, failed, data}: what was read of the chosen session beyond the list
+  let details = null; // {wanted, k, of, says, failed, data}: what was read of the chosen one beyond the list, `of` which to-do and subagents
   let wholeTodo = false; // a long to-do shows every task
 
   const sections = sessionMenu('#/');
@@ -2224,7 +2226,7 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, sections.nav);
   screen.replaceChildren(main);
 
-  const keyOf = (target) => (target ? key(target.machine, target.session) : '');
+  const keyOf = (target) => (target ? key(target.machine, target.session) + (target.agent ? `\n${target.agent}` : '') : '');
   const draftKey = () => keyOf(chosen);
   const stateOf = (session) => {
     const said = session?.center?.state || 'unknown';
@@ -2241,7 +2243,8 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
   function questionOf(target) {
     const { session } = findSession(target?.machine, target?.session);
     const req = session?.question;
-    if (!req || stateOf(session) !== 'needs_you') return null;
+    // Nothing written to a subagent, or tapped there, answers its session's.
+    if (!req || target.agent || stateOf(session) !== 'needs_you') return null;
     const k = `${keyOf(target)}\n${req.id}`;
     if (!questions.has(k)) questions.set(k, { busy: false, done: false, error: '' });
     return Object.assign(questions.get(k), { req });
@@ -2253,22 +2256,28 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
   const todoOf = (session) => (['needs_you', 'working'].includes(stateOf(session)) && session.todo) || null;
   const known = (q) => (q && details?.data?.question?.id === q.req.id ? details.data.question : null);
 
+  // Its subagents, while what it says of them still holds.
+  const crewOf = (session) => (!isStale() && !['unknown', 'asleep'].includes(stateOf(session)) && session.subagents) || null;
+
   // `news`: the list came again. A read that failed is tried again once it
-  // says something new of the session, never on a timer.
+  // says something new of the session, never on a timer, and one of a
+  // subagent too, as what it does isn't in the list.
   function readDetails(news) {
     const { machine, session } = findSession(chosen?.machine, chosen?.session);
     const q = questionOf(chosen);
-    const todo = JSON.stringify(session && todoOf(session));
-    if (!online(machine) || !(todo !== 'null' || q)) {
+    const crew = session && crewOf(session);
+    const of = { todo: JSON.stringify((session && todoOf(session)) || null), rev: crew?.rev };
+    if (!session || !online(machine) || !(chosen.agent || q || of.todo !== 'null' || crew?.more > 0)) {
       details = null;
       return;
     }
     const k = draftKey();
-    const wanted = JSON.stringify([k, todo, q?.req.id]);
+    const wanted = JSON.stringify([k, of, q?.req.id]);
     const says = JSON.stringify(session);
     const last = details;
-    if (last?.wanted === wanted && !(news && last.failed && last.says !== says)) return;
-    const reading = { wanted, k, todo, says, failed: false, data: last?.k === k ? last.data : null };
+    if (last?.wanted === wanted && !(news && (last.failed || chosen.agent) && last.says !== says)) return;
+    const before = last?.k === k ? last : null;
+    const reading = { wanted, k, of: before?.of, says, failed: false, data: before?.data ?? null };
     details = reading;
     const got = (data) => {
       if (left || details !== reading) return;
@@ -2276,11 +2285,19 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
       draw();
     };
     // An older server doesn't say: then neither does this. What was read
-    // before stays while it is of the same to-do; a question's names it.
-    request(`api/session-details?machine=${encodeURIComponent(chosen.machine)}&session=${encodeURIComponent(chosen.session)}`)
-      .then(got, () => {
+    // before stays while it is of the same to-do or the same subagents, the
+    // ones it was read with; a question's names it.
+    const agent = chosen.agent ? `&subagent=${encodeURIComponent(chosen.agent)}` : '';
+    request(`api/session-details?machine=${encodeURIComponent(chosen.machine)}&session=${encodeURIComponent(chosen.session)}${agent}`)
+      .then((data) => {
+        reading.of = of;
+        got(data);
+      }, () => {
         reading.failed = true;
-        got(last?.k === k && last.data ? { question: last.data.question, todo: last.todo === todo ? last.data.todo : null } : null);
+        const kept = before?.data;
+        const same = before?.of?.rev === of.rev;
+        got(kept ? { question: kept.question, todo: before.of?.todo === of.todo ? kept.todo : null,
+          subagents: same ? kept.subagents : null, subagent: same ? kept.subagent : null } : null);
       });
   }
 
@@ -2310,11 +2327,12 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
 
   // -- whom the input writes to
 
-  function choose(target, { byItself = false } = {}) {
+  function choose(target, { byItself = false, agent = null } = {}) {
     own = null; // its words are still in its draft
     answered = null;
     if (!chosen) before = scroll.scrollTop;
     chosen = target;
+    person = agent;
     wholeTodo = false;
     input.value = centerDrafts.get(draftKey()) || '';
     if (!byItself) say('');
@@ -2327,6 +2345,12 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
   const toggle = ({ machine, session }) => {
     const target = { machine: machine.id, session: session.id };
     choose(keyOf(target) === draftKey() ? null : target);
+  };
+
+  const toggleAgent = (x, one) => {
+    const target = { machine: x.machine.id, session: x.session.id, agent: one.id };
+    if (keyOf(target) === draftKey()) choose(null);
+    else choose(target, { agent: one });
   };
 
   function place() {
@@ -2365,6 +2389,7 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     if (!chosen) return isStale() || !state.machines ? null : 'start';
     const { machine, session } = findSession(chosen.machine, chosen.session);
     if (!session || !online(machine)) return null;
+    if (chosen.agent) return 'message';
     if (stateOf(session) !== 'needs_you') return 'message';
     const q = questionOf(chosen);
     return q?.req.here && !q.busy && !q.done && (q.req.own || q.req.method === 'input') ? 'answer' : null;
@@ -2391,6 +2416,10 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     const at = place();
     if (what === 'start' && !at) return pickPlace();
     let target = chosen;
+    // Subagents listen only to their session: it is told which one it is about.
+    const about = chosen?.agent ? person : null;
+    const message = about ? ui(about.task ? 'center_subagent_about_task' : 'center_subagent_about', { ...about, text }) : text;
+    const title = about && sessionTitle(findSession(chosen.machine, chosen.session).session);
     sending = true;
     say('');
     draw();
@@ -2403,9 +2432,9 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
         centerDrafts.set(keyOf(target), text);
         went(null, text);
       }
-      await request('api/command', { ...target, command: { type: 'prompt', message: text, streamingBehavior: 'steer' } });
+      await request('api/command', { machine: target.machine, session: target.session, command: { type: 'prompt', message, streamingBehavior: 'steer' } });
       went(target, text);
-      say(ui(what === 'start' ? 'center_started' : 'center_sent'));
+      say(about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui(what === 'start' ? 'center_started' : 'center_sent'));
     } catch (error) {
       if (!chosen && target && !left) choose(target, { byItself: true });
       say(refusal(error), true);
@@ -2491,10 +2520,10 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     const what = purpose();
     const { session } = findSession(chosen?.machine, chosen?.session);
     const at = chosen ? null : place();
-    const name = session ? sessionTitle(session) : ui('center_gone');
-    const waits = session && stateOf(session) === 'needs_you' ? (questionOf(chosen)?.req.here ? 'center_pick_below' : 'center_in_session') : 'center_not_here';
+    const name = !session ? ui('center_gone') : chosen.agent ? `${person.name} · ${sessionTitle(session)}` : sessionTitle(session);
+    const waits = session && !chosen.agent && stateOf(session) === 'needs_you' ? (questionOf(chosen)?.req.here ? 'center_pick_below' : 'center_in_session') : 'center_not_here';
     const hint = { start: 'center_write_new', message: 'center_write_message', answer: 'center_write_answer' }[what] || waits;
-    input.placeholder = ui(hint);
+    input.placeholder = ui(what === 'message' && chosen.agent ? 'center_subagent_write' : hint);
     input.setAttribute('aria-label', chosen ? ui('center_to', { name }) : ui('new_session'));
     submit.textContent = ui(sending || own ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
     submit.disabled = !input.value.trim() || !what || sending || Boolean(own);
@@ -2525,6 +2554,50 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     } }, ui('center_todo_more', { n: tasks.length - lines.length }))];
   }
 
+  const agentState = (state) => h('span', { class: `center-state ${SUBAGENT_STATES[state]}` }, ui(`center_subagent_${state}`));
+
+  // A session's subagents, each an agent of its own; `more` aren't here.
+  const crewList = (x, crew, more = 0) => h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, crew.map((one) => {
+    const k = keyOf({ machine: x.machine.id, session: x.session.id, agent: one.id });
+    return h('li', {}, h('button', { class: 'subagent', type: 'button', 'aria-pressed': String(k === draftKey()), 'data-key': `agent-${k}`, onclick: () => toggleAgent(x, one) },
+      h('span', { class: `state-tile ${SUBAGENT_STATES[one.state]}`, 'aria-hidden': 'true' }, icon('bot')),
+      h('span', { class: 'session-copy' }, h('strong', {}, one.name), one.task && h('span', { class: 'subagent-task' }, one.task)), agentState(one.state)));
+  }), more > 0 && h('li', {}, h('button', { class: 'ghost', type: 'button', 'data-key': `agents-${key(x.machine.id, x.session.id)}`,
+    onclick: () => choose({ machine: x.machine.id, session: x.session.id }) }, ui(more === 1 ? 'center_subagents_more_one' : 'center_subagents_more', { n: more }))));
+
+  // The chosen subagent: what it needs, what it was asked, what it did and
+  // what came of it, and where goes what is written about it.
+  function agentPanel(session, one, about) {
+    const name = sessionTitle(session);
+    const part = (title, ...body) => h('div', { class: 'subagent-part' }, h('h3', {}, title), body);
+    const words = (text) => h('p', { class: 'center-line' }, text);
+    let body;
+    if (about) {
+      const nothing = { running: 'works', waiting: 'works', finished: 'ended', failed: 'broke', stopped: 'cancelled' }[about.state];
+      const needs = { answer: about.question ? 'asks' : 'waits', turn: 'queued', nothing }[about.needs];
+      body = [
+        part(ui('center_subagent_needs'), words(ui(`center_subagent_${needs}`, { name })), about.question && h('blockquote', {}, about.question)),
+        part(ui('center_subagent_asked', { name }), words(about.asked || ui('center_subagent_asked_unknown'))),
+        part(ui('center_subagent_did'), !about.steps ? words(ui('center_subagent_did_unknown')) : !about.steps.length ? words(ui('center_subagent_did_nothing'))
+          : [about.cut && words(ui('center_subagent_latest')), h('ul', { class: 'subagent-steps' }, about.steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text),
+            state !== 'done' && h('span', {}, ui(`center_step_${state}`)))))]),
+        about.failure && part(ui('center_subagent_failure'), h('p', { class: 'center-why' }, about.failure)),
+        about.said && part(ui(about.state === 'finished' ? 'center_subagent_result' : 'center_subagent_said'), h('div', { class: 'md' }, markdown(about.said))),
+      ];
+    } else if (details) {
+      body = words(ui(details.failed ? 'center_subagent_unread' : details.data ? 'center_subagent_unlisted' : 'center_subagent_reading', { name }));
+    }
+    return [
+      h('h2', { tabindex: '-1' }, person.name),
+      person.task && h('p', { class: 'subagent-task' }, person.task),
+      h('p', { class: 'center-facts' }, one ? [agentState(one.state), ' · '] : '', ui('center_subagent_of', { name })),
+      body,
+      words(ui('center_subagent_goes', { name })),
+      stateOf(session) === 'needs_you' && words(ui('center_subagent_not_answer', { name })),
+      h('button', { class: 'btn sec', type: 'button', 'data-key': 'see', onclick: () => choose({ machine: chosen.machine, session: chosen.session }) }, ui('center_subagent_see', { name })),
+    ];
+  }
+
   // The chosen session: what the phone knows of it, its question, and the way
   // into its conversation.
   function drawPanel() {
@@ -2538,9 +2611,15 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     const todo = session && todoOf(session);
     const tasks = todo && details?.data?.todo;
     const about = known(q);
+    const crew = session && crewOf(session);
+    const all = (crew && details?.data?.subagents?.length && details.data.subagents) || crew?.shown;
+    // The list says its state; of one it only counts, what was read does.
+    const read = crew && chosen.agent ? details?.data?.subagent : null;
+    const one = crew?.shown.find(({ id }) => id === chosen.agent) || read;
+    if (one) person = one;
     const href = chosen && sessionHref(chosen.machine, chosen.session);
     show(panel, [chosen, said, session?.title, session?.cwd, project(session), session?.error, machineName(machine), machine?.status, isStale(), age,
-      state.latest.get(draftKey()), q, line, todo, tasks, about, wholeTodo], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : [
+      state.latest.get(draftKey()), q, line, todo, tasks, about, wholeTodo, crew, all, one, read, person, details && [details.failed, Boolean(details.data)]], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : chosen.agent ? agentPanel(session, one, read) : [
       h('h2', { tabindex: '-1' }, sessionTitle(session)),
       h('p', { class: 'center-facts' }, h('span', { class: `center-state ${CENTER_STATES[said][0]}` }, ui(CENTER_STATES[said][1])),
         ` · ${[project(session), machineName(machine), age && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
@@ -2552,6 +2631,7 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
         : h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), ` ${text}`))),
           q && h('p', { class: 'msg' }, ui('center_in_session')))),
       todo && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks)),
+      crew && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')), crewList({ machine, session }, all, all === crew.shown ? crew.more : 0)),
       h('a', { class: 'btn sec', href, 'data-key': 'open' }, ui('center_open')),
     ]));
     if (held && !panel.contains(document.activeElement)) panel.querySelector('h2')?.focus();
@@ -2569,7 +2649,7 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     const facts = [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ');
     return h('button', { class: `card session-row center-${kind}`, type: 'button', 'aria-pressed': String(k === draftKey()),
       'data-key': `${kind}-${k}`, onclick: () => toggle(x) },
-    h('span', { class: `state-tile ${group}`, 'aria-hidden': 'true' }, icon(STATE_MARKS[group] || 'clock', group === 'working' ? 'spin' : '')),
+    h('span', { class: `state-tile ${group}`, 'aria-hidden': 'true' }, icon('bot')),
     h('span', { class: 'session-copy' },
       question ? [h('strong', { class: 'ct' }, title || ui(session.question ? 'ask_allow' : 'center_unsaid')), h('span', {}, sessionTitle(session))]
         : h('strong', { class: 'ct' }, sessionTitle(session)),
@@ -2585,9 +2665,12 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
     const age = ago(session.since);
     return age === 'now' ? ui('time_now') : age;
   };
-  const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionButton(x, options))));
+  const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => {
+    const crew = !options && crewOf(x.session);
+    return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
+  }));
   const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
-    todoOf(session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
+    todoOf(session), crewOf(session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
     const need = needing();
@@ -2661,7 +2744,11 @@ let details = null; // {wanted, k, todo, says, failed, data}: what was read of t
   }
   input.value = centerDrafts.get('') || '';
   draw();
-  const stopTick = every(30000, draw);
+  const stopTick = every(30000, () => {
+    // What a chosen subagent does goes on without the list saying so.
+    if (details && ['running', 'waiting'].includes(details.data?.subagent?.state)) details.wanted = null;
+    draw();
+  });
   return { machines: () => draw(true), leave() { left = true; picker?.close(); stopTick(); } };
 }
 
