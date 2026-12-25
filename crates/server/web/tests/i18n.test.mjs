@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-  useTexts, customLook, pickLanguage, pickLocale, savedLanguage, saveLanguage, serverError, toolResult, profilesOf, ago,
+  useTexts, customLook, pickLanguage, pickLocale, savedLanguage, saveLanguage, serverError, toolResult, transcriptModel, ago,
   LANGUAGE_KEY, SYSTEM_LANGUAGE,
 } from '../app.js';
 
@@ -69,7 +69,7 @@ test('counts take the one or many form, with their placeholders, in both languag
   assert.equal(edit('+1 a\n+2 b\n-3 c'), 'Agregó 2 líneas, quitó 1');
   assert.equal(wrote('a'), 'Escribió 1 línea');
   assert.equal(toolResult({ name: 'bash', status: 'failed', output: '' }).text, 'Falló');
-  assert.equal(profilesOf({ name: 'bee', host: false }).title, 'Perfiles en bee');
+  assert.equal(customLook('gentle-agents.message', { gentleAgents: { agent: 'bee' } }).title, 'Mensaje de bee');
   assert.equal(ago(Date.now() - 120_000), '2 min');
   useTexts(english);
 });
@@ -89,6 +89,12 @@ test('known server-made messages read in the phone\'s language; any other is sho
   assert.equal(serverError('the conversation file is not one this server reads'), 'este servidor no puede leer ese archivo de conversación');
   assert.equal(serverError('that place is not in this conversation'), 'ese punto ya no está en la conversación');
   assert.equal(serverError('could not read the conversation: Permission denied (os error 13)'), 'no se pudo leer la conversación: Permission denied (os error 13)');
+  assert.equal(serverError('the file has no name'), 'el archivo no tiene nombre');
+  assert.equal(serverError("the file's data is not valid base64"), 'los datos del archivo no son base64 válido');
+  assert.equal(serverError('the file is larger than 15 MB'), 'el archivo supera los 15 MB');
+  assert.equal(serverError('could not save the file: No space left on device (os error 28)'), 'no se pudo guardar el archivo: No space left on device (os error 28)');
+  assert.equal(serverError("the server's folder has no UTF-8 path to give the agent"), 'la carpeta del servidor no tiene una ruta UTF-8 que se le pueda dar al agente');
+  assert.equal(serverError("the default profile's routing is refreshed on the computer only"), 'El enrutamiento del perfil predeterminado solo se actualiza en la computadora.');
   assert.equal(serverError('the provider is overloaded'), 'the provider is overloaded');
   assert.equal(serverError(undefined), '');
   useTexts(english);
@@ -112,8 +118,10 @@ test('a value that looks like a replacement pattern is shown as typed', () => {
 
 test('a value that names another placeholder is shown as typed', () => {
   useTexts(english);
-  const { failed } = profilesOf({ name: '{message}', host: false });
-  assert.equal(failed('no answer'), english['phone.ui.profiles_failed_on'].replace('{message}', 'no answer').replace('{machine}', '{message}'));
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  loadSnapshot({ messages: [], state: {} });
+  applyRecord({ type: 'extension_error', event: '{message}', error: 'no answer' });
+  assert.equal(c.items.at(-1).text, english['phone.ui.extension_error'].replace('{message}', 'no answer').replace('{event}', '{message}'));
 });
 
 test('dates and numbers keep the region of a phone that reads in that language', () => {

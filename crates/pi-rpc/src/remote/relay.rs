@@ -240,7 +240,13 @@
 //!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
 //!   and the next cursor, or `null` at the first message. It reads the
 //!   file's current branch, so a later compaction doesn't expire a cursor;
-//!   one from another conversation or branch fails. Other
+//!   one from another conversation or branch fails. A server also answers
+//!   `{"type":"save_file","name":"report.pdf","data":"<base64>"}` itself,
+//!   without its agent: it keeps the file (at most 15 MiB, under a name safe
+//!   on every system) until it forgets the session, and says where,
+//!   `{"path":"…"}`, absolute as its system spells it, for a prompt to name.
+//!   A server from before it passes it to the agent, which refuses it as an
+//!   unknown command. Other
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
