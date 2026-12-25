@@ -348,6 +348,7 @@ h1:focus { outline: none }
 .subagent-steps { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none }
 .subagent-steps li { display: flex; justify-content: space-between; gap: var(--gap); min-width: 0; color: var(--muted) }
 .subagent-steps li > :first-child { min-width: 0; font-family: var(--mono) }
+.subagent-steps .word { display: inline-block; max-width: 100% }
 .subagent-steps li > :nth-child(2) { flex: none }
 .subagent-steps .running > :last-child { color: var(--petal) }
 .subagent-steps .failed > :last-child { color: var(--error) }

@@ -2482,6 +2482,7 @@
   "phone.ui.center_subagent_write": "Write about this subagent…",
   "phone.ui.center_subagent_about": "About your subagent {agent}: {text}",
   "phone.ui.center_subagent_about_task": "About your subagent {agent} ({task}): {text}",
+  "phone.ui.center_subagent_back": "{name} is no longer listed, so your text is now for {session}.",
   "phone.ui.center_subagent_sent": "Sent to {session}, about {name}.",
   "phone.ui.center_step_running": "running",
   "phone.ui.center_step_failed": "failed",

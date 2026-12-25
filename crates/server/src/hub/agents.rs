@@ -72,6 +72,7 @@ impl Agents {
                     return false;
                 };
                 told.tasks.iter_mut().for_each(trim);
+                self.stop_missing(&told);
                 self.live = Some(activity::retain_finished(self.live.take(), Some(told)));
             }
             Some("extension_ui_request") if record["widgetKey"] == WIDGET_KEY => {
@@ -128,6 +129,24 @@ impl Agents {
         let changed = now != self.said;
         self.said = now;
         changed
+    }
+
+    /// The ones at work that the widget no longer has were stopped: it leaves
+    /// out only ended ones, until the extensions are reloaded. That cancels
+    /// them after its last word, and starts with an empty list.
+    fn stop_missing(&mut self, told: &Activity) {
+        let live = self.live.iter_mut().flat_map(|live| &mut live.tasks);
+        for task in live.filter(|task| task.summary.is_active()) {
+            let id = &task.summary.id;
+            if told.tasks.iter().any(|task| task.summary.id == *id) {
+                continue;
+            }
+            let listed = self.listed.iter_mut().flatten();
+            for [_, _, status] in listed.filter(|[of, ..]| of == id) {
+                *status = "cancelled".into();
+            }
+            task.summary.status = "cancelled".into();
+        }
     }
 
     /// All of them, as launched.

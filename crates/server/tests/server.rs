@@ -6045,6 +6045,44 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
     assert_eq!(about(&told, "n")["subagent"]["needs"], "turn");
 }
 
+/// Reloading the extensions cancels the ones at work after its last word of
+/// them, and starts with an empty list: they were stopped, and don't work for
+/// ever. The widget leaves out ended ones too, which are still what they were.
+#[test]
+fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
+    let mut told = Told::new("websubsgone");
+    let both = json!([
+        subagent("w", "worker", "running", 1, json!({})),
+        subagent("d", "docs", "completed", 2, json!({}))
+    ]);
+    let states = |session: &Value| {
+        let shown = session["subagents"]["shown"].as_array().cloned();
+        let shown = shown.unwrap_or_default();
+        shown
+            .iter()
+            .map(|one| one["state"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_update(&[("w", "worker", "running"), ("d", "docs", "completed")]),
+        subagents_say(both),
+    ]);
+    told.listed(|session| states(session) == ["running", "finished"]);
+    // One the event told first isn't in the widget yet: it works.
+    told.emit(&[
+        subagents_update(&[
+            ("w", "worker", "running"),
+            ("d", "docs", "completed"),
+            ("n", "docs", "running"),
+        ]),
+        subagents_say(json!([])),
+        json!({"type": "session_info_changed", "name": "Reloaded"}),
+    ]);
+    let session = told.listed(|session| session["title"] == "Reloaded");
+    assert_eq!(states(&session), ["stopped", "finished", "running"]);
+}
+
 /// The ones restored with the conversation count too, as on the desktop, and
 /// of one only the list tells, what it did isn't known. Asleep, none is told.
 #[test]

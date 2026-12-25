@@ -9015,6 +9015,95 @@ test('Command center: no subagents are told of a session out of reach, gone or o
   assert.match(textOf(c.panel()), /isn’t there anymore/);
 });
 
+test('Command center: a message about a subagent that fails after it was dropped comes back to it, or to its session once it is gone', async (t) => {
+  for (const gone of [false, true]) {
+    const id = gone ? 'dropped2' : 'dropped1';
+    const listed = (crewNow) => boxed([doing(id, 'working', crewNow)]);
+    let fail;
+    const c = centerOf(t, [listed(crew(three))], (path) => (path === 'api/command' ? new Promise((_, no) => { fail = no; }) : undefined));
+    c.details[`${id}/w1`] = { subagent: { ...three[0], needs: 'nothing' } };
+    await c.tap(hanging(c)[0]);
+    await c.write('Stop at 30 s');
+    const sent = c.tap('Send'); // ends once the send does
+    await settled();
+    await c.tap('Close');
+    if (gone) c.feed(listed(crew(three.slice(1), { rev: 2 })));
+    assert.equal(c.field().value, '');
+    fail(new TypeError('gone'));
+    await sent;
+    assert.match(c.said(), /No confirmation came back/);
+    assert.equal(c.field().value, 'Stop at 30 s');
+    const to = textOf(classed(c.root, 'center-to')[0]);
+    if (gone) {
+      assert.equal(to, `Talk ${id}`);
+      assert.match(c.said(), new RegExp(`Worker 1 is no longer listed, so your text is now for Talk ${id}`));
+    } else {
+      assert.equal(to, `Worker 1 · Talk ${id}`);
+      assert.match(textOf(c.panel()), /Subagent of/);
+    }
+  }
+});
+
+test('Command center: the open panel’s subagents agree with the list when their session rests or works again', async (t) => {
+  const done = [helper('d1', 'Docs', 'finished'), helper('d2', 'Scout', 'finished'), helper('d3', 'Verify', 'finished'), helper('d4', 'Judge', 'finished')];
+  const all = [...done, three[0]];
+  const working = boxed([doing('rest', 'working', crew([done[0], done[1], three[0]], { more: 2 }))]);
+  const c = centerOf(t, [working]);
+  c.details.rest = { subagents: all };
+  await c.tap(c.row('rest'));
+  const states = () => classed(c.panel(), 'subagent').map((one) => textOf(classed(one, 'center-state')[0]));
+  assert.deepEqual(states(), ['finished', 'finished', 'finished', 'finished', 'working']);
+  // It rests, and the read of that is on its way, then it fails.
+  const fetched = globalThis.fetch;
+  let fail;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise((_, no) => { fail = no; }) : fetched(path, options));
+  c.feed(boxed([doing('rest', 'idle', crew(done.slice(0, 3), { more: 1 }))]));
+  assert.ok(!states().includes('working'), states().join());
+  fail(new TypeError('gone'));
+  await settled();
+  assert.ok(!states().includes('working'), states().join());
+  globalThis.fetch = fetched;
+  c.feed(working);
+  await settled();
+  assert.equal(states().at(-1), 'working');
+});
+
+test('Command center: a chosen subagent at work is read again every 30 s, until it ends or is dropped, and not by a hidden page', async (t) => {
+  const c = centerOf(t, [boxed([doing('tick', 'working', crew(three))])]);
+  const tick = async () => {
+    globalThis.setInterval.mock.calls.filter(({ arguments: [, ms] }) => ms === 30000).at(-1).arguments[0]();
+    await settled();
+    return c.reads.splice(0).length;
+  };
+  assert.equal(await tick(), 0);
+  c.details['tick/w1'] = { subagent: { ...three[0], needs: 'nothing', steps: [] } };
+  await c.tap(hanging(c)[0]);
+  c.reads.length = 0;
+  assert.equal(await tick(), 1);
+  assert.equal(await tick(), 1);
+  document.visibilityState = 'hidden';
+  assert.equal(await tick(), 0);
+  document.visibilityState = 'visible';
+  c.details['tick/w1'] = { subagent: { ...three[0], state: 'finished', needs: 'nothing', steps: [] } };
+  assert.equal(await tick(), 1);
+  assert.equal(await tick(), 0, 'it ended');
+  c.details['tick/w2'] = { subagent: { ...three[1], needs: 'answer' } };
+  await c.tap(hanging(c)[1]);
+  await c.tap('Close');
+  c.reads.length = 0;
+  assert.equal(await tick(), 0, 'nobody is chosen');
+});
+
+test('Command center: a subagent’s step breaks only between words', async (t) => {
+  const c = centerOf(t, [boxed([doing('steps', 'working', crew(three))])]);
+  c.details['steps/w1'] = { subagent: { ...three[0], needs: 'nothing', steps: [{ text: 'Bash cargo test -- --nocapture', state: 'done' }] } };
+  await c.tap(hanging(c)[0]);
+  const [line] = byTag(classed(c.panel(), 'subagent-steps')[0], 'LI');
+  assert.equal(textOf(line), 'Bash cargo test -- --nocapture');
+  assert.deepEqual(classed(line, 'word').map(textOf), ['Bash', 'cargo', 'test', '--', '--nocapture']);
+  assert.match(sheetCss, /\.subagent-steps \.word \{ display: inline-block; max-width: 100% \}/);
+});
+
 test('the Plan sheet names each task’s state', async (t) => {
   const env = conversationOf(t, { id: 's5', state: 'working', title: 'Plan', cwd: '/w' });
   const list = ['done', 'in_progress', 'blocked', 'pending', 'dropped'].map((status) => ({ title: `Task ${status}`, status }));
