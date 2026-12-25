@@ -6,6 +6,7 @@ mod conversation_only;
 mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
+mod rename;
 mod sleep;
 mod todo_panel_layout;
 mod voice;

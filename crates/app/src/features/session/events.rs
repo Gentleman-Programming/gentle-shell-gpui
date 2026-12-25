@@ -85,7 +85,8 @@ impl SessionView {
             }
             Incoming::Exited(code) => {
                 self.backend.status = BackendStatus::Exited(code);
-                self.identity.backend_gone();
+                // The restart that follows resumes the conversation left.
+                self.drop_pending_switches(true);
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
