@@ -146,6 +146,10 @@ fn entry(letter: &Letter, called: impl Fn(&str) -> Option<String>) -> Value {
         End::Itself => json!({}),
         End::Subagent(id) => json!({"subagent": id, "name": called(id)}),
         End::Other { id, name } => json!({"session": id, "name": name}),
+        End::Linked { machine, session } => {
+            let name = session.as_ref().map(|name| format!("{name} · {machine}"));
+            json!({"linked": true, "name": name.as_ref().unwrap_or(machine)})
+        }
     };
     let said = match letter.said {
         Said::Task => "task",
@@ -166,6 +170,9 @@ pub struct Post {
     count: u64,
     latest: VecDeque<Value>,
     known: VecDeque<String>,
+    /// The messages between linked machines that one end told, by the id the
+    /// other one tells them by: who told it, and whether it wrote it.
+    halves: VecDeque<(String, Value, bool)>,
 }
 
 impl Post {
@@ -213,6 +220,8 @@ impl Post {
                 Some(json!({"you": true}))
             } else if !end["subagent"].is_null() {
                 Some(named(here(Some(&id(&end["subagent"])?))))
+            } else if end["linked"] == true {
+                Some(named(json!({})))
             } else if !end["session"].is_null() {
                 let found = find(&id(&end["session"])?);
                 Some(match found {
@@ -229,33 +238,57 @@ impl Post {
             let (Some(kind), Some(text)) = (kind, said(&letter["text"], LETTER_MOST)) else {
                 continue;
             };
-            let (Some(from), Some(to)) = (party(&letter["from"]), party(&letter["to"])) else {
+            let (Some(mut from), Some(mut to)) = (party(&letter["from"]), party(&letter["to"]))
+            else {
                 continue;
             };
             if let Some(id) = id(&letter["id"]) {
                 // Between two sessions both ends tell it, by the same id; a
                 // subagent's is only of its session.
-                let between =
-                    [&letter["from"], &letter["to"]].map(|end| end["session"].is_string());
-                let id = match between.contains(&true) {
+                let ends = [&letter["from"], &letter["to"]];
+                let wrote = letter["to"]["linked"] == true;
+                let linked = ends.iter().any(|end| end["linked"] == true);
+                let between = linked || ends.iter().any(|end| end["session"].is_string());
+                let id = match between {
                     true => id,
                     false => format!("{machine}\n{session}\n{id}"),
                 };
                 if self.known.contains(&id) {
                     continue;
                 }
+                if linked {
+                    let before = self.halves.iter().position(|(known, ..)| *known == id);
+                    let Some(ix) = before else {
+                        if self.halves.len() == KEPT {
+                            self.halves.pop_front();
+                        }
+                        let own = if wrote { &from } else { &to };
+                        self.halves.push_back((id, own.clone(), wrote));
+                        self.hand(json!({"from": from, "to": to, "said": kind, "text": text}));
+                        continue;
+                    };
+                    if self.halves[ix].2 == wrote {
+                        continue;
+                    }
+                    if let Some((_, other, _)) = self.halves.remove(ix) {
+                        *(if wrote { &mut to } else { &mut from }) = other;
+                    }
+                }
                 if self.known.len() == KEPT {
                     self.known.pop_front();
                 }
                 self.known.push_back(id);
             }
-            if self.latest.len() == KEPT {
-                self.latest.pop_front();
-            }
-            self.latest
-                .push_back(json!({"from": from, "to": to, "said": kind, "text": text}));
-            self.count += 1;
+            self.hand(json!({"from": from, "to": to, "said": kind, "text": text}));
         }
+    }
+
+    fn hand(&mut self, letter: Value) {
+        if self.latest.len() == KEPT {
+            self.latest.pop_front();
+        }
+        self.latest.push_back(letter);
+        self.count += 1;
     }
 }
 
@@ -295,6 +328,56 @@ mod tests {
         post.take("this", "s1", &away, find);
         assert_eq!(post.since(1)[0]["from"], json!({"name": "Api"}));
         assert_eq!(post.since(post.count()), [json!(null); 0]);
+    }
+
+    #[test]
+    fn a_message_between_linked_machines_is_whole_with_both_ends_in_any_order() {
+        let session = Some("Api".to_string());
+        let away = End::Linked {
+            machine: "box".into(),
+            session,
+        };
+        let told = |from: &End, to: &End, id: Option<&str>| {
+            let letter = Letter {
+                id: id.map(str::to_owned),
+                from: from.clone(),
+                to: to.clone(),
+                said: Said::Message,
+                text: "Hi".into(),
+            };
+            json!([entry(&letter, |_| None)])
+        };
+        let (one, two) = (
+            json!({"machine": "this", "session": "s1"}),
+            json!({"machine": "box", "session": "s2"}),
+        );
+        for first in [true, false] {
+            let mut post = Post::default();
+            let wrote = |post: &mut Post| {
+                let sent = told(&End::Itself, &away, Some("m1"));
+                post.take("this", "s1", &sent, |_| None);
+            };
+            if first {
+                wrote(&mut post);
+                // Told again, it is no more than that end.
+                wrote(&mut post);
+                let half = json!({"from": one, "to": {"name": "Api · box"}, "said": "message", "text": "Hi"});
+                assert_eq!(post.since(0), [half]);
+            }
+            let got = told(&away, &End::Itself, Some("m1"));
+            post.take("box", "s2", &got, |_| None);
+            if !first {
+                wrote(&mut post);
+            }
+            wrote(&mut post);
+            let whole = json!({"from": one, "to": two, "said": "message", "text": "Hi"});
+            assert_eq!(post.since(1), [whole], "{first}");
+        }
+        // Without an id nothing says they are the same.
+        let mut post = Post::default();
+        let sent = told(&End::Itself, &away, None);
+        post.take("this", "s1", &sent, |_| None);
+        assert_eq!(post.since(0)[0]["to"], json!({"name": "Api · box"}));
     }
 
     #[test]
