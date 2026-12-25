@@ -80,6 +80,8 @@ mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+
+pub(crate) use all_sessions::SessionKey;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
@@ -91,7 +93,6 @@ use leader::LeaderSelection;
 
 use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
-use all_sessions::SessionKey;
 use layout::*;
 use stages::Stage;
 
@@ -628,6 +629,12 @@ pub struct Workspace {
     /// When the Command center went on screen, while it is there
     /// ([`Self::show_command_center`]). Never saved: every launch shows it.
     home: Option<std::time::Instant>,
+    /// Its screen, made the first time it shows and kept: what is chosen and
+    /// written there outlives leaving it.
+    command_center: Option<(
+        Entity<crate::features::command_center::CommandCenter>,
+        Subscription,
+    )>,
     overlay: Option<(Overlay, Subscription)>,
     floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
@@ -783,11 +790,17 @@ impl Workspace {
     /// A screen's field that took the keyboard can vanish when it closes
     /// (Profiles' model search when its picker closes, its name field):
     /// nothing in the window has focus then, so the screen's own handle takes
-    /// the keyboard back and Esc still reaches CloseOverlay.
+    /// the keyboard back and Esc still reaches CloseOverlay. So can the
+    /// Command center's answer field, when its question goes.
     fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.overlay.is_some() {
                 this.focus.focus(window, cx);
+            } else if this.home.is_some() && this.selected_machine.is_none() {
+                this.focus_active(window, cx);
+                // Focus moved from here draws nothing by itself, and a field
+                // takes text only once it is drawn with it.
+                window.defer(cx, |window, _| window.refresh());
             }
         })
     }
@@ -929,6 +942,7 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             home: None,
+            command_center: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
@@ -1482,6 +1496,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The Command center gives way only to an agent that takes the text.
+        let takes = |space: &Space| space.tabs.iter().any(|tab| self.tab_has_agent(tab));
+        if self.home.is_some() && !self.space().is_some_and(takes) {
+            return false;
+        }
         self.leave_command_center(window, cx);
         self.ensure_agent_built(window, cx);
         let Some(session) = self.active_session() else {

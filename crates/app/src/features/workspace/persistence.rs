@@ -221,6 +221,20 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Whether `tab` holds an agent, built or not.
+    pub(super) fn tab_has_agent(&self, tab: &Tab) -> bool {
+        match &tab.state {
+            TabState::Built { tree, .. } => {
+                let mut panes = tree.leaves().into_iter().map(|id| self.panes.get(&id));
+                panes.any(|pane| pane.is_some_and(|pane| pane.session.is_some()))
+            }
+            TabState::Unbuilt(saved) => {
+                let mut panes = saved.layout.leaves().into_iter();
+                panes.any(|pane| pane.kind == PaneKind::Agent)
+            }
+        }
+    }
+
     /// Build the current workspace's first unbuilt tab holding an agent when
     /// no built tab has one, so [`Self::active_session`] finds it.
     pub(super) fn ensure_agent_built(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,15 +243,8 @@ impl Workspace {
             return;
         }
         let unbuilt = self.space().and_then(|space| {
-            space.tabs.iter().position(|tab| {
-                tab.state.unbuilt().is_some_and(|saved| {
-                    saved
-                        .layout
-                        .leaves()
-                        .iter()
-                        .any(|pane| pane.kind == PaneKind::Agent)
-                })
-            })
+            let mut tabs = space.tabs.iter();
+            tabs.position(|tab| !tab.is_built() && self.tab_has_agent(tab))
         });
         if let Some(index) = unbuilt {
             self.ensure_tab_built(self.current, index, window, cx);

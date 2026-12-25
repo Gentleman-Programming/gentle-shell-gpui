@@ -1176,7 +1176,7 @@ impl Workspace {
     }
 
     /// No workspace yet: the explorer chooses the first one.
-    fn no_workspace(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn no_workspace(&self, cx: &mut Context<Self>) -> Div {
         v_flex()
             .items_center()
             .justify_center()
@@ -1198,11 +1198,7 @@ impl Workspace {
 
     pub(super) fn render_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.home.is_some() {
-            return crate::features::command_center::render(self.sessions_needing_you(cx), cx)
-                .when(self.spaces.is_empty(), |screen| {
-                    screen.child(self.no_workspace(cx))
-                })
-                .into_any_element();
+            return self.render_command_center(cx);
         }
         match self.tab() {
             Some(tab) => match tab.built_tree() {
@@ -1431,6 +1427,7 @@ pub(super) mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -4023,6 +4020,7 @@ exec /bin/cat >/dev/null
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        command_center: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),

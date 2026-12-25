@@ -14,13 +14,32 @@ use crate::features::session::command_center::SubagentState;
 /// How a session of [`Workspace::all_sessions`] opens. Once its tab is
 /// built, a [`Self::Saved`] session is a [`Self::Pane`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum SessionKey {
+pub(crate) enum SessionKey {
     /// It runs in this pane.
     Pane(PaneId),
     /// It is the pane at `leaf` of the tab `tab`, not built yet.
     Saved { tab: usize, leaf: usize },
     /// No tab has it: `session` on the machine whose key is `machine`.
     Detached { machine: String, session: String },
+}
+
+/// A session as it is found, before anything of it is read.
+enum Found<'a> {
+    Built {
+        id: PaneId,
+        agent: Entity<SessionView>,
+        space: &'a Space,
+    },
+    Saved {
+        tab: usize,
+        leaf: usize,
+        pane: SavedPane,
+        space: &'a Space,
+    },
+    Detached {
+        machine: &'a remote::Machine,
+        info: &'a SessionInfo,
+    },
 }
 
 impl Workspace {
@@ -30,17 +49,51 @@ impl Workspace {
     /// one's state is its session's, and any other's what its server listed.
     /// Reading them starts, wakes and asks nothing.
     pub(super) fn all_sessions(&self, cx: &App) -> Vec<SessionEntry<SessionKey>> {
-        let mut entries = Vec::new();
+        let found = self.find_sessions(cx).into_iter();
+        found
+            .filter_map(|session| self.session_entry(session, cx))
+            .collect()
+    }
+
+    /// How many sessions wait for the user, wherever they run. Every redraw
+    /// asks, so it reads only their states.
+    pub(super) fn sessions_needing_you(&self, cx: &App) -> usize {
+        let found = self.find_sessions(cx).into_iter();
+        found
+            .filter(|session| match session {
+                Found::Built { agent, .. } => agent.read(cx).question().is_some(),
+                Found::Saved { pane, .. } => saved_needs_you(pane, cx),
+                Found::Detached { machine, info } => {
+                    listed_state(machine, info).0 == SessionState::NeedsYou
+                }
+            })
+            .count()
+    }
+
+    fn find_sessions<'a>(&'a self, cx: &'a App) -> Vec<Found<'a>> {
+        let mut found = Vec::new();
         // The server sessions already listed, by machine and id.
         let mut held = HashSet::new();
         for space in &self.spaces {
             for tab in &space.tabs {
                 match &tab.state {
-                    TabState::Built { tree, .. } => entries.extend(
-                        tree.leaves()
-                            .into_iter()
-                            .filter_map(|id| self.built_session(id, space, &mut held, cx)),
-                    ),
+                    TabState::Built { tree, .. } => {
+                        for id in tree.leaves() {
+                            let Some(agent) = self.pane_agent(id, cx) else {
+                                continue;
+                            };
+                            let session = agent.read(cx);
+                            let served = session.served().map(|id| (THIS_MACHINE, id));
+                            let at = session.remote_session();
+                            let follows = at.map(|at| (at.machine.as_str(), at.session.as_str()));
+                            if let Some((machine, id)) = served.or(follows)
+                                && !held.insert((machine.to_owned(), id.to_owned()))
+                            {
+                                continue;
+                            }
+                            found.push(Found::Built { id, agent, space });
+                        }
+                    }
                     TabState::Unbuilt(saved) => {
                         for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
                             let served = pane.served.clone();
@@ -49,16 +102,12 @@ impl Workspace {
                             {
                                 continue;
                             }
-                            let (state, asked_at) = saved_state(&pane, cx);
-                            entries.push(SessionEntry {
-                                key: SessionKey::Saved { tab: tab.id, leaf },
-                                title: sidebars::saved_title(&pane, cx).to_string(),
-                                machine: None,
-                                workspace: space.name.clone(),
-                                state,
-                                running_subagents: 0,
-                                subagents: 0,
-                                asked_at,
+                            let tab = tab.id;
+                            found.push(Found::Saved {
+                                tab,
+                                leaf,
+                                pane,
+                                space,
                             });
                         }
                     }
@@ -71,10 +120,36 @@ impl Workspace {
                 continue;
             }
             for info in &machine.sessions {
-                let owner = machine.saved.fingerprint.clone();
-                if !held.insert((owner.clone(), info.id.clone())) {
-                    continue;
+                if held.insert((machine.saved.fingerprint.clone(), info.id.clone())) {
+                    found.push(Found::Detached { machine, info });
                 }
+            }
+        }
+        found
+    }
+
+    fn session_entry(&self, session: Found, cx: &App) -> Option<SessionEntry<SessionKey>> {
+        match session {
+            Found::Built { id, agent, space } => self.built_session(id, &agent, space, cx),
+            Found::Saved {
+                tab,
+                leaf,
+                pane,
+                space,
+            } => {
+                let (state, asked_at) = saved_state(&pane, cx);
+                Some(SessionEntry {
+                    key: SessionKey::Saved { tab, leaf },
+                    title: sidebars::saved_title(&pane, cx).to_string(),
+                    machine: None,
+                    workspace: space.name.clone(),
+                    state,
+                    running_subagents: 0,
+                    subagents: 0,
+                    asked_at,
+                })
+            }
+            Found::Detached { machine, info } => {
                 let here = machine.saved.is_this_machine();
                 let workspace = if here {
                     self.workspace_holding(info.cwd.as_deref())
@@ -83,9 +158,9 @@ impl Workspace {
                     self.machine_session_place(machine, info, cx)
                 };
                 let (state, asked_at) = listed_state(machine, info);
-                entries.push(SessionEntry {
+                Some(SessionEntry {
                     key: SessionKey::Detached {
-                        machine: owner,
+                        machine: machine.saved.fingerprint.clone(),
                         session: info.id.clone(),
                     },
                     title: info.title.clone(),
@@ -95,34 +170,26 @@ impl Workspace {
                     running_subagents: 0,
                     subagents: 0,
                     asked_at,
-                });
+                })
             }
         }
-        entries
     }
 
-    /// The session of pane `id` (a canvas's is the one floating in it),
-    /// unless it runs none or `held` has it.
+    /// The session of pane `id`, whose agent is `agent` (a canvas's is the
+    /// one floating in it).
     fn built_session(
         &self,
         id: PaneId,
+        agent: &Entity<SessionView>,
         space: &Space,
-        held: &mut HashSet<(String, String)>,
         cx: &App,
     ) -> Option<SessionEntry<SessionKey>> {
         let pane = self.panes.get(&id)?;
-        let agent = self.pane_agent(id, cx)?;
         let session = agent.read(cx);
-        let served = session.served().map(|id| (THIS_MACHINE, id));
-        let at = session.remote_session();
-        let follows = at.map(|at| (at.machine.as_str(), at.session.as_str()));
-        if let Some((machine, id)) = served.or(follows)
-            && !held.insert((machine.to_owned(), id.to_owned()))
-        {
-            return None;
-        }
         // Another machine's session lists under that machine, not here.
-        let away = at.filter(|at| at.machine != THIS_MACHINE);
+        let away = session
+            .remote_session()
+            .filter(|at| at.machine != THIS_MACHINE);
         let question = session.question();
         let subagents = session.subagents();
         let running = subagents
@@ -247,11 +314,13 @@ mod tests {
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use pi_rpc::remote::relay::{self, Activity, SessionInfo};
     use pi_rpc::remote::{Connection, Stream, plain};
+    use pi_rpc::{Incoming, UiMethod, UiRequest};
+    use serde_json::{Value, json};
 
     use super::super::command_center::tests::{
-        act, at_home, change_saved, entry, launched, restored,
+        act, at_home, change_saved, entry, heard, launched, nodes, restored,
     };
-    use super::super::{SessionEvent, Workspace, language};
+    use super::super::{SessionEvent, SessionView, Workspace, language};
     use super::SessionKey;
     use crate::features::remote::{self, SavedMachine};
     use crate::features::session::InertTestBackend;
@@ -393,6 +462,173 @@ mod tests {
         });
     }
 
+    /// The Command center's list, as a screen reader hears it.
+    fn rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        act(workspace, cx, |_, _, cx| cx.notify());
+        let mut rows = nodes("command-center-row", cx);
+        rows.sort_by_key(|row| row["element_id"].as_str().unwrap().to_owned());
+        let label = |row: &Value| row["aria"]["label"].as_str().unwrap().to_owned();
+        rows.iter().map(label).collect()
+    }
+
+    /// A tab attached to its session: the questions `waiting` there come
+    /// with the snapshot, and `live` once its agent went on.
+    fn attached(
+        tab: &Entity<SessionView>,
+        waiting: &[&str],
+        live: &[&str],
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) {
+        let ask = |id: &&str| {
+            Incoming::Ui(UiRequest {
+                id: id.to_string(),
+                timeout: None,
+                method: UiMethod::Confirm {
+                    title: "Push?".into(),
+                    message: "To main".into(),
+                },
+            })
+        };
+        let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+            "state": {"isStreaming": true}});
+        let mut records = vec![Incoming::Event(snapshot)];
+        records.extend(waiting.iter().map(ask));
+        if !live.is_empty() {
+            records.push(Incoming::Event(json!({"type": "agent_start"})));
+        }
+        records.extend(live.iter().map(ask));
+        act(workspace, cx, |_, window, cx| {
+            tab.update(cx, |tab, cx| tab.handle_batch(records, window, cx))
+        });
+    }
+
+    fn resolved(
+        tab: &Entity<SessionView>,
+        id: &str,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) {
+        let record = json!({"type": pi_rpc::remote::RESOLVED, "id": id});
+        act(workspace, cx, |_, window, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.handle_batch([Incoming::Event(record)], window, cx)
+            })
+        });
+    }
+
+    /// Two sessions that wait, not open yet: the older one, at 7, and the
+    /// newer one, at 9, on this computer or on another machine. Their keys,
+    /// and what tells the older one's row.
+    fn two_waiting(
+        there: bool,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> (impl Sized + use<>, [SessionKey; 2], fn(&str) -> bool) {
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1000.)));
+        let inside = temp();
+        let older = listed("older", Activity::Waiting, Some(&inside));
+        let newer = SessionInfo {
+            since: Some(9),
+            ..listed("newer", Activity::Waiting, Some(&inside))
+        };
+        let (listed, none) = (vec![newer, older], Vec::new());
+        let (here, away) = if there {
+            (none, listed)
+        } else {
+            (listed, none)
+        };
+        let served = serve(here, away, cx);
+        let keys = if there {
+            ["older", "newer"].map(|session| SessionKey::Detached {
+                machine: served.1.fingerprint.clone(),
+                session: session.into(),
+            })
+        } else {
+            act(workspace, cx, |ws, _, _| {
+                change_saved(ws, 11, |pane| pane.served = Some("older".into()));
+                change_saved(ws, 21, |pane| pane.served = Some("newer".into()));
+            });
+            [11, 21].map(|tab| SessionKey::Saved { tab, leaf: 0 })
+        };
+        // The older one's tab is in A, the newer one's in B.
+        let older: fn(&str) -> bool = if there {
+            |row| row.contains("older")
+        } else {
+            |row| row.ends_with('A')
+        };
+        (served, keys, older)
+    }
+
+    /// The tab of `key`, opened from the Command center.
+    fn opened(
+        key: &SessionKey,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<SessionView> {
+        let tab = act(workspace, cx, |ws, window, cx| {
+            ws.open_by_key(key, window, cx);
+            ws.active_session().unwrap()
+        });
+        act(workspace, cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        tab
+    }
+
+    /// S5: opening the session that waits the longest and going back without
+    /// answering leaves it first. What it asks from then on is as late as it
+    /// comes.
+    #[gpui_kit::test]
+    fn opening_a_session_keeps_since_when_it_waits(cx: &mut TestAppContext) {
+        for there in [false, true] {
+            let (workspace, mut cx, _) = launched(cx);
+            let (_served, keys, older) = two_waiting(there, &workspace, &mut cx);
+            let listed = rows(&workspace, &mut cx);
+            assert!(listed.len() == 2 && older(&listed[0]), "{listed:?}");
+
+            let tab = opened(&keys[0], &workspace, &mut cx);
+            attached(&tab, &["q", "q2"], &[], &workspace, &mut cx);
+            let listed = rows(&workspace, &mut cx);
+            assert!(listed.len() == 2 && older(&listed[0]), "{listed:?}");
+            let asked = |tab: &Entity<SessionView>, cx: &VisualTestContext| {
+                tab.read_with(cx, |tab, _| tab.question().unwrap().asked_at)
+            };
+            assert_eq!(asked(&tab, &cx), 7);
+            resolved(&tab, "q", &workspace, &mut cx);
+            assert!(asked(&tab, &cx) > 9, "the first one's time");
+            let listed = rows(&workspace, &mut cx);
+            assert!(older(&listed[1]), "{listed:?}");
+
+            // Its server still lists what waited before.
+            let tab = opened(&keys[1], &workspace, &mut cx);
+            attached(&tab, &[], &["live"], &workspace, &mut cx);
+            assert!(asked(&tab, &cx) > 9, "a live one's own time");
+        }
+    }
+
+    /// S5: a session put off stays last once its tab is built.
+    #[gpui_kit::test]
+    fn later_stays_when_the_tab_is_built(cx: &mut TestAppContext) {
+        for there in [false, true] {
+            let (workspace, mut cx, _) = launched(cx);
+            let (_served, keys, older) = two_waiting(there, &workspace, &mut cx);
+            rows(&workspace, &mut cx);
+            let first = cx.debug_bounds("command-center-row-1").unwrap().center();
+            cx.simulate_click(first, gpui_kit::Modifiers::none());
+            act(&workspace, &mut cx, |ws, window, cx| {
+                let (view, _) = ws.command_center.as_ref().unwrap();
+                view.update(cx, |view, cx| view.later(window, cx));
+            });
+            let listed = rows(&workspace, &mut cx);
+            assert!(older(&listed[1]), "{listed:?}");
+            let tab = opened(&keys[0], &workspace, &mut cx);
+            attached(&tab, &["q"], &[], &workspace, &mut cx);
+            let listed = rows(&workspace, &mut cx);
+            assert!(listed.len() == 2 && older(&listed[1]), "{listed:?}");
+        }
+    }
+
     /// The count follows what a server lists while the Command center shows.
     /// A machine out of reach says nothing about now.
     #[gpui_kit::test]
@@ -416,6 +652,41 @@ mod tests {
         assert_eq!(entry(&mut cx).0, "Command center · 1 session needs you");
         cx.update(|_, cx| remote::reconnect(machine, None, &plain::hello(), cx));
         until(0, &mut cx);
+    }
+
+    /// S6: a machine that drops out of reach doesn't close the session being
+    /// written to, and its draft can still be reached.
+    #[gpui_kit::test]
+    fn a_session_out_of_reach_is_not_closed(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1000.)));
+        let far = vec![listed("far", Activity::Idle, None)];
+        let (_dir, other_machine, _servers) = serve(Vec::new(), far, &mut cx);
+        act(&workspace, &mut cx, |_, _, cx| cx.notify());
+        let click = |cx: &mut VisualTestContext, part: &'static str| {
+            act(&workspace, cx, |_, _, cx| cx.notify());
+            let at = cx.debug_bounds(part).expect(part).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            act(&workspace, cx, |_, _, cx| cx.notify());
+        };
+        click(&mut cx, "command-center-target");
+        click(&mut cx, "command-center-target-3");
+        cx.simulate_input("for far away");
+        let machine = other_machine.fingerprint.as_str();
+        let state = remote::MachineState::Unreachable("no route".into());
+        cx.update(|_, cx| remote::set_machine_state(machine, state, cx));
+        act(&workspace, &mut cx, |_, _, cx| cx.notify());
+        cx.simulate_keystrokes("enter");
+        act(&workspace, &mut cx, |_, _, cx| cx.notify());
+        let said = heard(&mut cx);
+        assert!(
+            said.contains("Its machine is out of reach. Your message"),
+            "{said}"
+        );
+        assert!(said.contains("for far away"));
+        assert!(!said.contains("This session closed"), "{said}");
+        click(&mut cx, "command-center-target");
+        assert!(heard(&mut cx).contains("· out of reach"));
     }
 
     /// Each key opens its session: the tab that has it, or a tab following
@@ -471,6 +742,80 @@ mod tests {
         session.update(&mut cx, |_, cx| cx.emit(SessionEvent::ChromeChanged));
         cx.run_until_parked();
         assert_eq!(told.get(), 1);
+    }
+
+    /// A message accepted for a sleeping session goes once it is attached,
+    /// also when the connection drops before its snapshot came and comes back
+    /// with the session still asleep, which leaves its hidden tab out.
+    #[gpui_kit::test]
+    fn an_accepted_message_outlives_a_dropped_connection(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let asleep = || SessionInfo {
+            hibernated: true,
+            ..listed("off", Activity::Idle, None)
+        };
+        let (_dir, other_machine, _servers) = serve(Vec::new(), vec![asleep()], &mut cx);
+        let machine = other_machine.fingerprint.clone();
+        let key = SessionKey::Detached {
+            machine: machine.clone(),
+            session: "off".into(),
+        };
+        cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_by_key(&key, window, cx)
+        });
+        let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        // Back, with the session listed asleep: its tab isn't attached.
+        let back = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| remote::reconnect(&machine, None, &plain::hello(), cx));
+            for _ in 0..3 {
+                act(&workspace, cx, |_, _, _| ());
+            }
+            let (app, server) = pair();
+            cx.update(|_, cx| remote::reconnect(&machine, Some(app), &plain::hello(), cx));
+            server.send(&relay::sessions(&[asleep()])).unwrap();
+            server
+        };
+        // What the server was sent of `kind`, once there is any or `wait` ran
+        // out.
+        let sent = |server: &Connection, kind: &str, wait: u64, cx: &mut VisualTestContext| {
+            let incoming = server.incoming();
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            let mut found = Vec::new();
+            loop {
+                act(&workspace, cx, |_, _, _| ());
+                while let Ok(message) = incoming.try_recv() {
+                    if message.to_string().contains(kind) {
+                        found.push(message);
+                    }
+                }
+                if !found.is_empty() || Instant::now() > deadline {
+                    return found;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = back(&mut cx);
+        assert!(sent(&first, "\"attach\"", 300, &mut cx).is_empty(), "woken");
+        assert!(tab.read_with(&cx, |tab, _| tab.reconnecting()));
+        let accepted = cx
+            .update(|window, cx| tab.update(cx, |tab, cx| tab.send_message("wake up", window, cx)));
+        assert!(accepted.is_ok());
+        assert_eq!(sent(&first, "\"attach\"", 10_000, &mut cx).len(), 1);
+        let second = back(&mut cx);
+        assert_eq!(
+            sent(&second, "\"attach\"", 10_000, &mut cx).len(),
+            1,
+            "left out"
+        );
+        let snapshot = relay::snapshot("off", json!([]), json!({"sessionId": "off"}), Vec::new());
+        second.send(&snapshot).unwrap();
+        assert_eq!(sent(&second, "wake up", 10_000, &mut cx).len(), 1);
+        second.send(&snapshot).unwrap();
+        assert!(sent(&second, "wake up", 300, &mut cx).is_empty(), "again");
     }
 
     /// S1: a session its server put to sleep sleeps on while the Command

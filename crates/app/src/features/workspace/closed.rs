@@ -501,6 +501,7 @@ mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),

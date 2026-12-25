@@ -4,11 +4,9 @@
 
 use std::time::Instant;
 
-use gentle_core::command_center::SessionState;
-
 use super::view::TITLE_ITEM;
 use super::*;
-use crate::features::command_center;
+use crate::features::command_center::{self, CommandCenter, CommandCenterEvent};
 
 /// Narrowest window (px at 100 %) whose title bar names the entry; below it
 /// the icon and the count leave the room to the tabs.
@@ -35,12 +33,91 @@ impl Workspace {
         self.pane_mode = false;
         self.take_pane_mode_card(cx);
         self.home = Some(Instant::now());
+        if self.command_center.is_none() {
+            let view = cx.new(CommandCenter::new);
+            let events = cx.subscribe_in(&view, window, Self::on_command_center);
+            self.command_center = Some((view, events));
+        }
+        self.sync_command_center(cx);
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.shown(cx));
+        }
         // One selection: the Command center, not a machine.
         self.selected_machine = None;
         // A web page may own the keyboard.
         crate::features::browser::reclaim_keyboard(window);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    fn on_command_center(
+        &mut self,
+        _: &Entity<CommandCenter>,
+        event: &CommandCenterEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            CommandCenterEvent::NewSession(text) => self.start_with(text, window, cx),
+            CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
+        }
+    }
+
+    /// Send `text` to a new session of the shown workspace, in a tab that
+    /// waits behind the Command center.
+    fn start_with(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let view = view.clone();
+        if self.ask_for_workspace(window, cx) {
+            return;
+        }
+        let pane = self.new_agent_pane(self.root(), None, None, false, window, cx);
+        let Some(agent) = self.pane_agent(pane, cx) else {
+            return;
+        };
+        let taken = agent.update(cx, |agent, cx| agent.send_message(text, window, cx));
+        if let Err(why) = taken {
+            self.drop_pane(pane, cx);
+            view.update(cx, |view, cx| view.not_started(why, cx));
+            return;
+        }
+        self.add_pane_tab(pane, window, cx);
+        self.schedule_save(cx);
+        let workspace = self.space().map_or("", |space| space.name.as_str());
+        view.update(cx, |view, cx| {
+            view.sent_to_new(SessionKey::Pane(pane), workspace, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Tell the screen which sessions there are.
+    fn sync_command_center(&self, cx: &mut Context<Self>) {
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let sessions = self.all_sessions(cx);
+        let agents = sessions.iter().filter_map(|entry| match entry.key {
+            SessionKey::Pane(id) => Some((entry.key.clone(), self.pane_agent(id, cx)?.downgrade())),
+            _ => None,
+        });
+        let agents = agents.collect();
+        let workspace = self.space().map(|space| space.name.clone());
+        view.update(cx, |view, cx| view.sync(sessions, agents, workspace, cx));
+    }
+
+    pub(super) fn render_command_center(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_command_center(cx);
+        let view = self.command_center.as_ref().map(|(view, _)| view.clone());
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .children(view.map(|view| div().flex_1().min_h_0().min_w_0().child(view)))
+            .when(self.spaces.is_empty(), |screen| {
+                screen.child(self.no_workspace(cx).flex_none().pb_4())
+            })
+            .into_any_element()
     }
 
     /// A page is to be seen, and pages show over the tabs only: go back from
@@ -79,14 +156,6 @@ impl Workspace {
                 panel.toggle(cx)
             }
         });
-    }
-
-    /// How many sessions wait for the user, wherever they run.
-    pub(super) fn sessions_needing_you(&self, cx: &App) -> usize {
-        self.all_sessions(cx)
-            .iter()
-            .filter(|session| session.state == SessionState::NeedsYou)
-            .count()
     }
 
     /// The way back to the Command center, above the workspaces, with how
@@ -197,8 +266,8 @@ pub(super) mod tests {
     use gentle_core::workspace_commands::TabKind;
     use gentle_core::workspaces::LastTabClose;
     use gpui_kit::{
-        AppContext as _, Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window, px,
-        size,
+        App, AppContext as _, Context, Entity, Modifiers, TestAppContext, VisualTestContext,
+        Window, px, size,
     };
 
     use super::super::last_tab::Choice;
@@ -307,7 +376,7 @@ pub(super) mod tests {
     }
 
     /// The accessibility tree, whole, as text.
-    fn heard(cx: &mut VisualTestContext) -> String {
+    pub(in super::super) fn heard(cx: &mut VisualTestContext) -> String {
         cx.simulate_accessibility_activation();
         cx.run_until_parked();
         cx.update(|window, _| window.debug_a11y_tree_json())
@@ -353,7 +422,7 @@ pub(super) mod tests {
     }
 
     /// The accessible nodes whose id holds `id`.
-    fn nodes(id: &str, cx: &mut VisualTestContext) -> Vec<serde_json::Value> {
+    pub(in super::super) fn nodes(id: &str, cx: &mut VisualTestContext) -> Vec<serde_json::Value> {
         cx.simulate_accessibility_activation();
         cx.run_until_parked();
         let tree: serde_json::Value = cx
@@ -652,6 +721,12 @@ pub(super) mod tests {
         );
     }
 
+    /// Whether the keyboard is on the Command center's field.
+    fn keyboard_there(ws: &Workspace, window: &Window, cx: &App) -> bool {
+        let screen = ws.command_center.as_ref();
+        screen.is_some_and(|(view, _)| view.read(cx).writing(window, cx))
+    }
+
     /// S1: the keyboard is on the Command center: the hidden pane has no
     /// focus, and the shortcuts that act on a tab or pane don't reach it.
     #[gpui::test]
@@ -679,7 +754,7 @@ pub(super) mod tests {
         cx.update(|window, cx| {
             let ws = workspace.read(cx);
             assert!(!ws.pane_mode, "pane mode ends");
-            assert!(ws.focus.is_focused(window));
+            assert!(keyboard_there(ws, window, cx));
         });
         assert!(!focused(&mut cx));
         act(&workspace, &mut cx, |ws, window, cx| {
@@ -1142,6 +1217,77 @@ pub(super) mod tests {
         }
     }
 
+    /// The files the shown agent tabs 11 and 12, and six more, all have: one
+    /// conversation open in eight tabs.
+    fn one_conversation_in_every_tab(
+        file: &std::path::Path,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let (workspace, mut cx, _) = restored(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.spaces[0].tabs.extend((30..36).map(saved_agent));
+            for tab in [11, 12].into_iter().chain(30..36) {
+                change_saved(ws, tab, |pane| pane.session = Some(file.to_owned()));
+                ws.go_to_tab(tab, window, cx);
+            }
+        });
+        (workspace, cx)
+    }
+
+    /// Two tabs on one conversation: the one in front shows it, else the
+    /// first of the tabs, whichever way it is opened.
+    #[gpui::test]
+    fn a_conversation_in_several_tabs_opens_the_one_in_front(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let file = dir.0.join("held.jsonl");
+        std::fs::write(&file, "").unwrap();
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        let respelled = dir.0.join("sub").join("..").join("held.jsonl");
+        for chosen in [&file, &respelled] {
+            let (workspace, mut cx) = one_conversation_in_every_tab(&file, cx);
+            for (front, shown) in [(Some(33), 33), (Some(12), 12), (None, 11)] {
+                act(&workspace, &mut cx, |ws, window, cx| {
+                    match front {
+                        Some(tab) => ws.go_to_tab(tab, window, cx),
+                        None => ws.show_command_center(window, cx),
+                    }
+                    ws.open_conversation(chosen.clone(), std::env::temp_dir(), window, cx);
+                });
+                let tab = workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id);
+                assert_eq!(tab, shown, "{chosen:?} from {front:?}");
+            }
+        }
+    }
+
+    /// A conversation a tab has under the very path chosen shows at once: no
+    /// file is compared for it.
+    #[gpui::test]
+    fn a_conversation_with_the_same_path_opens_at_once(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let file = dir.0.join("held.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let (workspace, mut cx, _) = launched(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                change_saved(ws, 11, |pane| pane.session = Some(file.clone()));
+                ws.open_conversation(file.clone(), std::env::temp_dir(), window, cx);
+                assert_eq!(ws.tab().map(|tab| tab.id), Some(11));
+            })
+        });
+    }
+
+    /// Text for a composer with no agent to take it changes nothing.
+    #[gpui::test]
+    fn text_no_agent_takes_leaves_the_command_center(cx: &mut TestAppContext) {
+        let (workspace, mut cx, started) = launched(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.spaces[0].tabs.clear();
+            assert!(!ws.insert_into_composer("hi", window, cx));
+        });
+        assert!(at_home(&workspace, &mut cx));
+        assert_eq!(started.get(), 0);
+    }
+
     /// Naming the tab behind it, from its menu, gives the keyboard back to
     /// the Command center, not to the hidden pane.
     #[gpui::test]
@@ -1154,11 +1300,11 @@ pub(super) mod tests {
         for commit in [true, false] {
             act(&workspace, &mut cx, |ws, window, cx| {
                 ws.start_tab_rename(0, window, cx);
-                assert!(!ws.focus.is_focused(window));
+                assert!(!keyboard_there(ws, window, cx));
             });
             act(&workspace, &mut cx, |ws, window, cx| {
                 ws.finish_tab_rename(commit, window, cx);
-                assert!(ws.focus.is_focused(window));
+                assert!(keyboard_there(ws, window, cx));
             });
         }
     }

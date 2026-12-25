@@ -1043,7 +1043,7 @@ impl Workspace {
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
     pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
-        let open = self.keyed_conversations(cx).into_iter();
+        let open = self.keyed_conversations(None, cx).into_iter();
         open.map(|(_, tab)| tab).collect()
     }
 
@@ -1051,6 +1051,7 @@ impl Workspace {
     /// that has it shows, also when it spells the file differently. Else the
     /// agent in that folder switches to it; with none there (another
     /// project's, or the only agent was closed) it opens in a new agent tab.
+    /// Of several tabs that have it, the one in front shows, else the first.
     pub(super) fn open_conversation(
         &mut self,
         path: PathBuf,
@@ -1058,8 +1059,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open = self.open_conversations(cx).into_iter();
-        let mut files: Vec<PathBuf> = open.map(|tab| tab.file).collect();
+        let front = self.focused_pane();
+        let open = self.keyed_conversations(front, cx);
+        if let Some((key, _)) = open.iter().find(|(_, tab)| tab.file == path) {
+            self.open_by_key(key, window, cx);
+            return;
+        }
+        let mut files: Vec<PathBuf> = open.into_iter().map(|(_, tab)| tab.file).collect();
         files.push(path.clone());
         let folder = cwd.clone();
         // Chosen now: the user may show another tab meanwhile.
@@ -1078,7 +1084,7 @@ impl Workspace {
                 // the path it gives.
                 let file = |file: &PathBuf| resolved.get(file).unwrap_or(file).clone();
                 let wanted = file(&path);
-                let mut open = this.keyed_conversations(cx).into_iter();
+                let mut open = this.keyed_conversations(front, cx).into_iter();
                 if let Some((key, _)) = open.find(|(_, tab)| file(&tab.file) == wanted) {
                     this.open_by_key(&key, window, cx);
                     return;
@@ -1096,8 +1102,9 @@ impl Workspace {
         .detach();
     }
 
-    /// [`Self::open_conversations`], each with how its tab opens.
-    fn keyed_conversations(&self, cx: &App) -> Vec<(SessionKey, OpenTab)> {
+    /// [`Self::open_conversations`], each with how its tab opens: pane
+    /// `front`'s first, then in the order of the tabs.
+    fn keyed_conversations(&self, front: Option<PaneId>, cx: &App) -> Vec<(SessionKey, OpenTab)> {
         let mut open: Vec<(SessionKey, OpenTab)> = self
             .panes
             .iter()
@@ -1120,18 +1127,30 @@ impl Workspace {
                 }),
             })
             .collect();
-        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
+        // Where each one's tab is, the ones in none last.
+        let mut place = HashMap::new();
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        for (ix, tab) in tabs.enumerate() {
+            for (leaf, id) in tab.leaves().into_iter().enumerate() {
+                place.insert(SessionKey::Pane(id), (ix, leaf));
+            }
             if let Some(saved) = tab.state.unbuilt() {
-                let leaves = saved.layout.leaves().into_iter().enumerate();
-                open.extend(leaves.filter_map(|(leaf, pane)| {
-                    let (file, session) = (pane.session?, None);
-                    Some((
-                        SessionKey::Saved { tab: tab.id, leaf },
-                        OpenTab { file, session },
-                    ))
-                }));
+                for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
+                    let Some(file) = pane.session else {
+                        continue;
+                    };
+                    let key = SessionKey::Saved { tab: tab.id, leaf };
+                    place.insert(key.clone(), (ix, leaf));
+                    let session = None;
+                    open.push((key, OpenTab { file, session }));
+                }
             }
         }
+        let front = front.map(SessionKey::Pane);
+        open.sort_by_key(|(key, _)| {
+            let place = place.get(key);
+            (Some(key) != front.as_ref(), place.is_none(), place.copied())
+        });
         open
     }
 

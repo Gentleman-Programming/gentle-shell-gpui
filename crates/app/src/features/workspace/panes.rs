@@ -65,6 +65,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(index) = self.add_pane_tab(pane, window, cx) {
+            self.activate(index, window, cx);
+        }
+    }
+
+    /// Adds an already built pane as the last tab of the workspace, without
+    /// showing it: the tab's place.
+    pub(super) fn add_pane_tab(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         // A tab lives in a workspace: with none open yet, the pane's folder
         // becomes the first one, as if chosen in the explorer.
         if self.spaces.is_empty() {
@@ -75,9 +88,7 @@ impl Workspace {
             self.show_folder(folder, window, cx);
         }
         let id = self.alloc_id();
-        let Some(space) = self.space_mut() else {
-            return;
-        };
+        let space = self.space_mut()?;
         space.tabs.push(Tab {
             id,
             pinned: false,
@@ -87,8 +98,7 @@ impl Workspace {
                 focused: pane,
             },
         });
-        let index = space.tabs.len() - 1;
-        self.activate(index, window, cx);
+        Some(space.tabs.len() - 1)
     }
 
     /// Approximate on-screen size of each pane in the current tab.
@@ -1025,6 +1035,16 @@ impl Workspace {
             self.prune_tab_selection(cx);
             return;
         };
+        if let Some((view, _)) = &self.command_center {
+            let tab = self.spaces[space_index].tabs[tab_index].id;
+            view.update(cx, |view, _| {
+                for (leaf, pane) in built.iter().enumerate() {
+                    if let Some(pane) = pane {
+                        view.rekey(&SessionKey::Saved { tab, leaf }, SessionKey::Pane(*pane));
+                    }
+                }
+            });
+        }
         let focused = built
             .get(saved.focused.min(leaves.len().saturating_sub(1)))
             .copied()
@@ -1097,6 +1117,14 @@ impl Workspace {
         }
         if self.pane_mode {
             self.pane_mode_focus.focus(window, cx);
+            return;
+        }
+        // A machine chosen there is drawn in its place.
+        if self.home.is_some()
+            && self.selected_machine.is_none()
+            && let Some((view, _)) = &self.command_center
+        {
+            view.update(cx, |view, cx| view.take_keyboard(window, cx));
             return;
         }
         // Leaving pane mode on a browser card hands it the keyboard.
