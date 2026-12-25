@@ -60,6 +60,8 @@ pub(crate) mod last_tab;
 mod layout;
 mod leader;
 mod menu;
+#[cfg(test)]
+mod menu_pin_tests;
 mod overlays;
 mod panes;
 mod persistence;
@@ -68,6 +70,7 @@ pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
+mod session_menu;
 mod shell_watch;
 mod sidebar_motion;
 pub mod sidebars;

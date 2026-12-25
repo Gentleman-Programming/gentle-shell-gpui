@@ -3,6 +3,7 @@
 //! persisted workspaces; no second tab model is created. The sidebar itself
 //! is drawn in `sidebars/`.
 
+use super::session_menu::{Entry, SessionRow, SessionRowAction};
 use super::*;
 use crate::shared::language;
 
@@ -177,11 +178,17 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_tab_pin(&mut self, space: usize, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_tab_pin(&mut self, space: usize, id: usize, cx: &mut Context<Self>) {
         self.with_reordered_tabs(space, |tabs| toggle_pin(tabs, id), cx);
     }
 
-    fn move_tab_by(&mut self, space: usize, id: usize, direction: isize, cx: &mut Context<Self>) {
+    pub(super) fn move_tab_by(
+        &mut self,
+        space: usize,
+        id: usize,
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
         self.with_reordered_tabs(space, |tabs| move_by(tabs, id, direction), cx);
     }
 
@@ -228,98 +235,33 @@ impl Workspace {
         tab: TabMenu,
         cx: &App,
     ) -> PopupMenu {
-        let TabMenu {
-            space,
-            id,
-            can_rename,
-            pinned,
-            can_up,
-            can_down,
-            compact,
-            on_server,
-        } = tab;
-        let (pin, rename, up, down, leave, close) = (
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak,
-        );
-        let mut menu = menu
-            .item(
-                PopupMenuItem::new(if pinned {
-                    language::text(cx, "workspace.tabs.unpin")
-                } else {
-                    language::text(cx, "workspace.tabs.pin")
-                })
-                .icon(Icon::new(if pinned {
-                    IconName::PinOff
-                } else {
-                    IconName::Pin
-                }))
-                .on_click(move |_, _, cx| {
-                    let _ = pin.update(cx, |this, cx| this.toggle_tab_pin(space, id, cx));
-                }),
+        use SessionRowAction as A;
+        let row = SessionRow::Tab(tab);
+        row.entries().into_iter().fold(menu, |menu, entry| {
+            let Entry::Item(action, enabled) = entry else {
+                return menu.separator();
+            };
+            let (key, icon) = match action {
+                A::Pin if tab.pinned => ("workspace.tabs.unpin", IconName::PinOff),
+                A::Pin => ("workspace.tabs.pin", IconName::Pin),
+                A::Rename => ("workspace.menu.rename", IconName::Pencil),
+                A::MoveUp => ("workspace.tabs.move_up", IconName::ArrowUp),
+                A::MoveDown => ("workspace.tabs.move_down", IconName::ArrowDown),
+                A::LeaveRunning => ("workspace.tabs.leave_running", IconName::Unlink),
+                A::Close => ("workspace.tabs.close", IconName::X),
+            };
+            let weak = weak.clone();
+            menu.item(
+                PopupMenuItem::new(language::text(cx, key))
+                    .icon(Icon::new(icon))
+                    .disabled(!enabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.run_session_action(row, action, window, cx)
+                        });
+                    }),
             )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
-                    .icon(Icon::new(IconName::Pencil))
-                    // Renaming needs a live session, which an unbuilt tab
-                    // doesn't have (and building it just to rename isn't worth it).
-                    .disabled(!can_rename)
-                    .on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |this, cx| {
-                            if let Some(i) = this
-                                .space()
-                                .and_then(|s| s.tabs.iter().position(|t| t.id == id))
-                            {
-                                this.start_tab_rename(i, window, cx);
-                            }
-                        });
-                    }),
-            );
-        if !compact {
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
-                        .icon(Icon::new(IconName::ArrowUp))
-                        .disabled(!can_up)
-                        .on_click(move |_, _, cx| {
-                            let _ = up.update(cx, |this, cx| this.move_tab_by(space, id, -1, cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
-                        .icon(Icon::new(IconName::ArrowDown))
-                        .disabled(!can_down)
-                        .on_click(move |_, _, cx| {
-                            let _ = down.update(cx, |this, cx| this.move_tab_by(space, id, 1, cx));
-                        }),
-                );
-        }
-        menu = menu.separator();
-        if on_server {
-            menu = menu.item(
-                PopupMenuItem::new(language::text(cx, "workspace.tabs.leave_running"))
-                    .icon(Icon::new(IconName::Unlink))
-                    .on_click(move |_, window, cx| {
-                        let _ = leave.update(cx, |this, cx| {
-                            this.leave_tab_running(space, id, window, cx);
-                        });
-                    }),
-            );
-        }
-        menu.item(
-            PopupMenuItem::new(language::text(cx, "workspace.tabs.close"))
-                .icon(Icon::new(IconName::X))
-                .on_click(move |_, window, cx| {
-                    let _ = close.update(cx, |this, cx| {
-                        this.close_tab_by_id(id, window, cx);
-                    });
-                }),
-        )
+        })
     }
 
     /// Right-click on empty space of the tab area: create a workspace or
