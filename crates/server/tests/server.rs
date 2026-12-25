@@ -6219,7 +6219,11 @@ fn phone_access_tells_each_message_once_as_it_goes() {
         ]
     };
     told.emit(&reply("First"));
-    while told.events.next_of("messages")[0]["text"] != "First" {}
+    let first = told.events.next_of("messages");
+    assert_eq!(
+        first[0]["text"], "First",
+        "the result told twice counts once"
+    );
     std::thread::sleep(Duration::from_millis(50));
     told.emit(&reply("Second"));
     let (name, alone) = told.events.next();

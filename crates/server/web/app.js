@@ -2375,7 +2375,7 @@ export function center() {
   const finding = h('section', { class: 'center-find', hidden: true }, h('label', { class: 'session-search' }, magnifier(), search), filters, count);
   const boxes = h('div', {});
   const air = centerAir(rowOf, ({ from, text }) => ui(from.you ? 'center_from_you' : 'center_from', { name: partyName(from), text }));
-  const last = h('button', { class: 'center-last', type: 'button', hidden: true, onpointerdown: () => { held = latest; }, onclick: () => {
+  const last = h('button', { class: 'center-last', type: 'button', hidden: true, onpointerdown: () => { held = latest; }, onpointercancel: () => { held = null; }, onkeydown: () => { held = null; }, onclick: () => {
     const { to: got } = held || latest;
     held = null;
     if (!findSession(got.machine, got.session).session) return;

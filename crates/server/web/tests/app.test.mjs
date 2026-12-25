@@ -9162,6 +9162,16 @@ test('Command center: a message goes by its line, then who gets it says who wrot
   assert.deepEqual(flying(c), { lights: ['air-light reply'], notes: ['From you: Go on'], last: ['You to Renamed: Go on'] });
   await last.click();
   assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Worker 2 · Talk w');
+  // A press that ended elsewhere leaves nothing for the next one, by keyboard
+  // or by finger.
+  for (const ends of ['pointercancel', 'keydown']) {
+    c.view.messages([tells(here('w'), here('w', 'w2'), 'reply', 'Again')]);
+    await last.fire('pointerdown');
+    c.view.messages([tells({ you: true }, here('v'), 'message', 'Go on')]);
+    await last.fire(ends);
+    await last.click();
+    assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Renamed', ends);
+  }
 });
 
 test('Command center: one light goes on each line and four in all, and those behind one go together', (t) => {
