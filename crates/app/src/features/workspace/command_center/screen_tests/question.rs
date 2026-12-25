@@ -12,15 +12,19 @@ impl Home {
         let agent = self.agents[n].clone();
         self.cx
             .update(|_, cx| agent.update(cx, |agent, _| agent.open_feed()));
-        let first = questions[0].clone();
-        let pending = json!({"kind": "questionnaire", "tool": "ask_user_question",
-            "toolCallId": "t", "question": first["question"], "header": first["header"],
-            "options": first["options"], "multi": first["multi"], "custom": true,
-            "questions": questions, "promptKind": null, "terminalOnly": true,
-            "openedAt": "2026-12-25T10:00:00.000Z"});
-        self.feed(n, [Incoming::Ui(feed_event(2, pending))]);
+        self.feed(n, [Incoming::Ui(feed_event(2, pending(questions)))]);
         self.redraw();
     }
+}
+
+/// What the feed says while a session waits on these questions.
+fn pending(questions: Value) -> Value {
+    let first = questions[0].clone();
+    json!({"kind": "questionnaire", "tool": "ask_user_question",
+        "toolCallId": "t", "question": first["question"], "header": first["header"],
+        "options": first["options"], "multi": first["multi"], "custom": true,
+        "questions": questions, "promptKind": null, "terminalOnly": true,
+        "openedAt": "2026-12-25T10:00:00.000Z"})
 }
 
 fn titled(title: &str, options: &[&str]) -> UiMethod {
@@ -110,4 +114,82 @@ fn a_list_that_takes_several_is_shown(cx: &mut TestAppContext) {
     home.says("It takes several options at once");
     assert!(home.cx.debug_bounds("command-center-option-0").is_none());
     assert!(home.sent(ONE, 0).is_empty());
+}
+
+/// S30: what the agent said about the question it asks, over its options and
+/// only what it said. The long texts are cut until the user asks for them, so
+/// the options stay in sight.
+#[gpui::test]
+fn a_question_says_what_the_agent_told_about_it(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.cx.simulate_resize(size(px(1440.), px(900.)));
+    let options = ["Disk", "Memory", "Both of them", "Type something."];
+    home.ask(ONE, "a", titled(&format!("Drafts: {WHERE}"), &options));
+    home.redraw();
+    home.click("command-center-row-1");
+    // A Gentle Shell that says nothing about it.
+    home.questionnaire(ONE, two(WHERE));
+    home.quiet_about("What is happening");
+
+    let long = |start: &str| format!("{start} {}the end", "and on ".repeat(60));
+    let mut asks = two(WHERE);
+    asks[0]["context"] = json!({"happening": "This is of the other one", "done": null,
+        "risk": null, "recommendation": null, "ifUnanswered": null});
+    asks[1]["context"] = json!({"happening": long("Drafts get lost"), "done": null,
+        "risk": long("Old ones"), "recommendation": "Disk", "ifUnanswered": long("I wait")});
+    home.feed(ONE, [Incoming::Ui(feed_event(3, pending(asks)))]);
+    home.redraw();
+    for says in [
+        "What is happening",
+        "Drafts get lost",
+        "What can go wrong",
+        "What it recommends",
+        "If you don’t answer",
+    ] {
+        home.says(says);
+    }
+    for not in ["What was done", "This is of the other one", "the end"] {
+        home.quiet_about(not);
+    }
+    let screen = home.bounds("command-center");
+    for part in ["command-center-option-0", "command-center-option-2"] {
+        let at = home.bounds(part);
+        assert!(
+            at.top() >= screen.top() && at.bottom() <= screen.bottom(),
+            "{part} {at:?}"
+        );
+    }
+    home.cx.simulate_resize(size(px(1440.), px(2000.)));
+    home.redraw();
+    home.click("command-center-about-more");
+    home.redraw();
+    home.says("the end");
+    home.click("command-center-about-more");
+    home.redraw();
+    home.quiet_about("the end");
+    home.click("command-center-option-0");
+    assert_eq!(home.sent(ONE, 1), [json!(["a", "Disk"])]);
+}
+
+/// The same for a choice, whose dialog has the question alone for a title.
+#[gpui::test]
+fn a_choice_says_what_the_agent_told_about_it(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.ask(ONE, "a", titled(WHERE, &["Disk", "Memory"]));
+    home.redraw();
+    home.click("command-center-row-1");
+    let mut choice = pending(json!([{"question": WHERE, "header": null, "multi": false,
+        "custom": true, "options": [], "context": {"happening": "Drafts get lost", "done": null,
+        "risk": null, "recommendation": null, "ifUnanswered": null}}]));
+    choice["kind"] = json!("choice");
+    let agent = home.agents[ONE].clone();
+    home.cx
+        .update(|_, cx| agent.update(cx, |agent, _| agent.open_feed()));
+    home.feed(ONE, [Incoming::Ui(feed_event(2, choice.clone()))]);
+    home.redraw();
+    home.says("Drafts get lost");
+    choice["questions"][0]["question"] = json!("Another one?");
+    home.feed(ONE, [Incoming::Ui(feed_event(3, choice))]);
+    home.redraw();
+    home.quiet_about("Drafts get lost");
 }

@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use gentle_core::command_center::{
-    CARD_HEAD, CARD_SAYS, Carries, Folds, HANG_TURN, Holds, Layout, Place, SPINE, SPINE_IN,
-    SPINE_LINE, SessionEntry, SessionState, Site, Spot, ToDo, columns, keep_in_place, lay_out,
-    next_row, one_line, subagent_line, subagent_lines, subagent_place, subagents_fold,
-    subagents_shown,
+    Before, CARD_HEAD, CARD_SAYS, Carries, Folds, HANG_GAP, HANG_TURN, Holds, Item, Layout, MORE,
+    Place, SPINE, SPINE_IN, SPINE_LINE, SUBAGENT, SUBAGENTS_SHOWN, SessionEntry, SessionState,
+    Site, Spot, ToDo, columns, keep_in_place, lay_out, next_row, one_line, subagent_line,
+    subagent_lines, subagent_place, subagents_fold, subagents_shown,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -26,6 +26,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::motion::Folding;
 use super::traffic::Sight;
 use super::view::{button, quiet, subagent_words, text, waits};
 use super::{CommandCenter, LINE_MOST, Recipient};
@@ -69,7 +70,7 @@ pub(super) struct Map {
     /// Where the pointer was when it left the window, which goes on saying it
     /// is there, or when the screen came back.
     left_at: Option<Point<Pixels>>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
     /// Blank room over the rows, so the one under the pointer can stay there.
     /// It goes when the pointer does, or the wheel turns.
     pub(super) lead: f32,
@@ -78,17 +79,26 @@ pub(super) struct Map {
     room: f32,
     /// What it shows and where, as last laid out.
     drawn: Vec<Drawn>,
+    /// Its boxes, without the `lead`, and how tall it is.
+    boxes: Vec<Place>,
+    tall: f32,
+    /// What is being folded or unfolded.
+    pub(super) folding: Option<Folding>,
     /// The row to scroll to, or that line of its subagents.
     reveal: Option<RowLine>,
 }
 
 /// Something of the map, and a line of its subagents when it is that one.
-type RowLine = (Spot<SessionKey>, Option<usize>);
+pub(super) type RowLine = (Spot<SessionKey>, Option<usize>);
 
 pub(super) struct Drawn {
     spot: Spot<SessionKey>,
     /// Its place in the map, without the `lead`.
     pub(super) place: Place,
+    /// The one it goes to, for the arrows.
+    rests: Place,
+    /// It is still coming out of what was unfolded, and over it.
+    new: bool,
     /// It is a session's card.
     pub(super) card: bool,
     /// How far under it its subagents hang.
@@ -133,7 +143,22 @@ impl Map {
             wheeled: false,
             room: 0.,
             drawn: Vec::new(),
+            boxes: Vec::new(),
+            tall: 0.,
+            folding: None,
             reveal: None,
+        }
+    }
+
+    /// Where everything is as `pressed` folds or unfolds.
+    pub(super) fn before(&self, pressed: Spot<SessionKey>) -> Before<SessionKey> {
+        let items = self.drawn.iter();
+        let items = items.map(|row| (row.spot.clone(), row.place, row.hangs));
+        Before {
+            items: items.collect(),
+            boxes: self.boxes.clone(),
+            height: self.tall,
+            pressed,
         }
     }
 
@@ -145,6 +170,7 @@ impl Map {
         self.scroll.set_offset(Point::default());
         self.lead = 0.;
         self.drawn.clear();
+        self.folding = None;
         self.reveal = None;
     }
 
@@ -197,8 +223,8 @@ impl Map {
             (left..left + width).contains(&x) && (top..bottom).contains(&y)
         };
         let next = self.drawn.partition_point(|row| row.place.top <= y);
-        let over = &self.drawn[..next];
-        let row = over.iter().rev().find(on).or(over.last());
+        let over = self.drawn[..next].iter().rev().filter(|row| !row.new);
+        let row = over.clone().find(on).or(over.clone().next());
         row.map(|row| &row.spot)
     }
 
@@ -513,7 +539,7 @@ impl CommandCenter {
             .flat_map(|within| within.cards.iter().flatten());
         let cards: HashSet<_> = cards.map(|entry| &entry.key).collect();
         let told = self.told_in_words(across, |key| cards.contains(key), cx);
-        let map = lay_out(&boxes, width, |entry| Carries {
+        let mut map = lay_out(&boxes, width, |entry| Carries {
             tasks: self
                 .agent(&entry.key)
                 .is_some_and(|agent| agent.read(cx).to_do().is_some()),
@@ -521,6 +547,12 @@ impl CommandCenter {
             lines: subagent_lines(entry.subagents, folds.every_subagent(&entry.key)),
             folds: subagents_fold(entry.subagents),
         });
+        let rests: Vec<_> = map.items.iter().map(|item| item.place).collect();
+        let now = self.now(cx);
+        let folding = self.map.folding.as_ref();
+        if let Some(folding) = folding {
+            folding.place(&mut map, now);
+        }
         let Layout {
             items,
             boxes,
@@ -535,11 +567,14 @@ impl CommandCenter {
         };
         let drawn: Vec<_> = items
             .iter()
-            .map(|item| {
+            .zip(rests)
+            .map(|(item, rests)| {
                 let (stops, folds) = stops(&item.holds);
                 Drawn {
                     spot: item.spot.clone(),
                     place: item.place,
+                    rests,
+                    new: folding.is_some_and(|folding| !folding.had(&item.spot)),
                     card: matches!(item.holds, Holds::Card(_)),
                     hangs: item.hangs,
                     stops,
@@ -564,6 +599,8 @@ impl CommandCenter {
         let column = column.map(|height| least.min(most(height)));
         let map = &mut self.map;
         map.drawn = drawn;
+        map.boxes.clone_from(&boxes);
+        map.tall = total;
         let place = |spot: &Spot<SessionKey>| {
             let row = map.drawn.iter().find(|row| row.spot == *spot);
             row.map(|row| row.place.top)
@@ -662,7 +699,7 @@ impl CommandCenter {
                 (Holds::Card(entry), _) => {
                     let every = folds.every_subagent(&entry.key);
                     let told = told.get(&entry.key).map(String::as_str);
-                    self.render_card(entry, told, every, on, item.place, cx)
+                    self.render_card(entry, told, every, on, item, cx)
                 }
                 (Holds::Pill(entry), _) => self.render_pill(entry, on, cx),
                 (Holds::Folded { counts, expanded }, Spot::Folded(machine)) => {
@@ -674,7 +711,12 @@ impl CommandCenter {
                 }
                 _ => continue,
             };
-            drawn.push(placed(div(), place(all)).child(body).into_any_element());
+            // What wasn't there comes out of what was pressed.
+            let folding = self.map.folding.as_ref();
+            let new = folding.filter(|folding| !folding.had(&item.spot));
+            let item = placed(div(), place(all)).child(body);
+            let item = item.when_some(new, |item, folding| item.opacity(folding.at(now)));
+            drawn.push(item.into_any_element());
         }
         let none = items.is_empty();
         // Both of all the sessions, whatever the search finds.
@@ -695,7 +737,7 @@ impl CommandCenter {
             width,
             top,
             bottom: top + tall,
-            now: self.now(cx),
+            now,
             calm: cx.reduce_motion(),
         };
         drawn.extend(self.render_traffic(&sight, window, cx));
@@ -1035,7 +1077,8 @@ impl CommandCenter {
             .into_any_element()
     }
 
-    /// A session's card, at `at`, and the ones of its subagents under it.
+    /// A session's card, which is `item`, and the ones of its subagents under
+    /// it, no further than it hangs now.
     /// `told` is the last it told another session, or heard from it.
     fn render_card(
         &self,
@@ -1043,7 +1086,7 @@ impl CommandCenter {
         told: Option<&str>,
         every: bool,
         on: Cursor,
-        at: Place,
+        item: &Item<SessionKey>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = entry.key.clone();
@@ -1120,13 +1163,32 @@ impl CommandCenter {
         let card = Place {
             left: 0.,
             top: 0.,
-            ..at
+            ..item.place
         };
         // What hangs from the session at that line, and the way to it.
+        let unfolds = self.map.folding.as_ref();
+        let unfolds = unfolds.filter(|on| *on.pressed() == Spot::Session(key.clone()));
+        let unfolds = unfolds.map(|folding| folding.at(self.now(cx)));
         let hung = |line: usize, folds: bool, body: AnyElement| {
-            let way = placed(elbow(HANG_TURN), subagent_line(card, line, folds));
+            let (mut way, mut place) = (
+                subagent_line(card, line, folds),
+                subagent_place(card, line, folds),
+            );
+            // Unfolding, there is no room for all of them yet: they wait over
+            // the last line, and are seen as they get to their place.
+            let last = if folds { 0. } else { HANG_GAP + MORE };
+            let room = card.height + item.hangs - last;
+            let under = (place.top + place.height - room).max(0.);
+            let under = unfolds.map_or(0., |_| under);
+            way.top -= under;
+            place.top -= under;
+            let new = unfolds.filter(|_| line >= SUBAGENTS_SHOWN && !folds);
+            let new = new.map(|part| part * (1. - under / SUBAGENT).max(0.));
+            let way = placed(elbow(HANG_TURN), way);
             let way = way.debug_selector(move || format!("command-center-line-agent-{ix}-{line}"));
-            let body = placed(div(), subagent_place(card, line, folds)).child(body);
+            let way = way.when_some(new, |way, part| way.opacity(part));
+            let body = placed(div(), place).child(body);
+            let body = body.when_some(new, |body, part| body.opacity(part));
             [way.into_any_element(), body.into_any_element()]
         };
         let on_line = |line: usize, edge: Hsla, row: Stateful<Div>| {
@@ -1202,8 +1264,7 @@ impl CommandCenter {
                 .child(div().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.pressed() {
-                        this.map.folds.toggle_subagents(&key);
-                        cx.notify();
+                        this.toggle_subagents(&key, cx);
                     }
                 }))
                 .test_support();
@@ -1262,10 +1323,19 @@ impl CommandCenter {
 
     fn toggle_fold(&mut self, machine: &Option<String>, cx: &mut Context<Self>) {
         if self.pressed() {
+            let line = Spot::Folded(machine.clone());
+            self.folds(line.clone(), !self.map.folds.expanded(machine), cx);
             self.map.folds.toggle(machine);
-            self.map.cursor = Some((Spot::Folded(machine.clone()), None));
+            self.map.cursor = Some((line, None));
             cx.notify();
         }
+    }
+
+    fn toggle_subagents(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
+        let unfolds = !self.map.folds.every_subagent(key);
+        self.folds(Spot::Session(key.clone()), unfolds, cx);
+        self.map.folds.toggle_subagents(key);
+        cx.notify();
     }
 
     /// Up and down go to the nearest card, pill or line of the next row, and
@@ -1284,7 +1354,7 @@ impl CommandCenter {
         let (spot, stops) = (drawn.spot.clone(), drawn.stops.clone());
         let folds = line.is_some_and(|line| drawn.folds_at(line));
         let mut rows = self.map.drawn.iter().filter(|row| acts(&row.spot));
-        let places: Vec<Place> = rows.clone().map(|row| row.place).collect();
+        let places: Vec<Place> = rows.clone().map(|row| row.rests).collect();
         let row = |ix: usize| rows.clone().nth(ix);
         let Some(here) = rows.clone().position(|row| row.spot == spot) else {
             return;
@@ -1318,7 +1388,7 @@ impl CommandCenter {
                     Spot::Session(session) if folds => {
                         // Held, the key does nothing to what comes next.
                         if self.pressed() {
-                            self.map.folds.toggle_subagents(session);
+                            self.toggle_subagents(session, cx);
                             self.map.cursor = Some((spot.clone(), None));
                             self.map.reveal = self.map.cursor.clone();
                         }

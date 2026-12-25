@@ -7,8 +7,8 @@ use pi_rpc::remote::SNAPSHOT;
 use super::*;
 
 impl Home {
-    /// Lights travel, as without the reduced motion of these tests.
-    fn moving(&mut self) {
+    /// Things move, as without the reduced motion of these tests.
+    pub(super) fn moving(&mut self) {
         self.cx.update(|_, cx| cx.set_reduce_motion(false));
         self.redraw();
         // Until what came on screen with the change settles.
@@ -16,7 +16,7 @@ impl Home {
         self.frames();
     }
 
-    fn after(&mut self, millis: u64) {
+    pub(super) fn after(&mut self, millis: u64) {
         let executor = self.cx.executor();
         executor.advance_clock(Duration::from_millis(millis));
         self.cx.run_until_parked();
@@ -25,7 +25,7 @@ impl Home {
 
     /// How many frames the window asks for as it is drawn now, once the ones
     /// asked for before came.
-    fn frames(&mut self) -> usize {
+    pub(super) fn frames(&mut self) -> usize {
         let next = |home: &mut Self| home.cx.update(|window, cx| window.simulate_next_frame(cx));
         next(self);
         self.redraw();
@@ -279,8 +279,11 @@ fn a_session_says_what_it_told_one_that_is_not_here(cx: &mut TestAppContext) {
 fn a_quiet_map_asks_for_no_frames(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 40);
     home.moving();
+    let line = home.bounds("command-center-fold-here");
     home.unfold();
+    // Even when the frames of what unfolds don't come.
     home.after(5000);
+    assert_eq!(home.bounds("command-center-fold-here"), line);
     home.frames();
     assert_eq!(home.frames(), 0);
     home.cx.simulate_resize(size(px(1500.), px(600.)));

@@ -294,7 +294,7 @@ impl CommandCenter {
 
     /// The line of its session's card a subagent is on, or the one that counts
     /// it with the rest.
-    fn line_of(&self, key: &SessionKey, id: &str, cx: &App) -> Option<usize> {
+    pub(super) fn line_of(&self, key: &SessionKey, id: &str, cx: &App) -> Option<usize> {
         let row = self.map.row(&Spot::Session(key.clone()))?;
         let last = row.stops.clone().last()?;
         let every = self.map.folds.every_subagent(key);

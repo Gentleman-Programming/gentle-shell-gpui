@@ -9,6 +9,7 @@
 //! ask nothing: only sending does.
 
 mod map;
+mod motion;
 mod traffic;
 mod view;
 
@@ -34,6 +35,7 @@ use crate::features::session::command_center::{
 use crate::features::workspace::SessionKey;
 use crate::shared::language;
 use map::Map;
+use motion::Turn;
 
 pub use view::needs_you_text;
 
@@ -99,6 +101,8 @@ pub struct CommandCenter {
     said: Option<Said>,
     /// Whether all of it shows, not only its first lines.
     all_said: bool,
+    /// Whether all of what the agent told about its question shows.
+    all_about: bool,
     /// The panel shows every task of a long list.
     all_tasks: bool,
     /// The lists of news whose every session shows, not only the first ones.
@@ -121,8 +125,15 @@ pub struct CommandCenter {
     shows: bool,
     /// Draws again when a light changes by itself.
     lighting: Option<Task<()>>,
+    /// The way to what is chosen, while it is drawn.
+    turn: Option<Turn>,
+    /// Where the screen starts on the window, and what is seen of the panel.
+    origin: Rc<Cell<Point<Pixels>>>,
+    panel_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The scroll of the only column, when there is no room for two.
     page: ScrollHandle,
+    /// Where it was when the user left the list for a session.
+    back: Option<Point<Pixels>>,
     /// Where the map was in that column on the last frame, until the user
     /// goes to another session.
     map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -305,6 +316,7 @@ impl CommandCenter {
             reads_agent: None,
             said: None,
             all_said: false,
+            all_about: false,
             all_tasks: false,
             all_news: Vec::new(),
             panel_focus: cx.focus_handle(),
@@ -317,7 +329,11 @@ impl CommandCenter {
             began: cx.background_executor().now(),
             shows: false,
             lighting: None,
+            turn: None,
+            origin: Rc::default(),
+            panel_at: Rc::default(),
             page: ScrollHandle::new(),
+            back: None,
             map_at: Rc::default(),
         }
     }
@@ -450,7 +466,9 @@ impl CommandCenter {
     pub fn shown(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.shows = true;
         self.had_keyboard = None;
+        self.turn = None;
         self.map.back_to_top(window);
+        self.back = None;
         self.page.set_offset(Point::default());
         self.map_at.set(None);
         let written = self.written(cx);
@@ -788,6 +806,10 @@ impl CommandCenter {
     /// again leaves nobody chosen.
     fn choose_or_leave(&mut self, to: Recipient, window: &mut Window, cx: &mut Context<Self>) {
         let again = self.recipient().is_some_and(|now| now.id() == to.id());
+        if again {
+            // The map is where the user is.
+            self.back = None;
+        }
         self.choose_to((!again).then_some(to), window, cx);
     }
 
@@ -795,15 +817,18 @@ impl CommandCenter {
         if let Some(to) = &to {
             self.name(&to.talk, cx);
         }
+        let was = self.recipient();
         self.chosen = to.map(|to| Chosen {
             reading: self.to_read(&to.talk, cx),
             to,
         });
         self.note = None;
         self.all_said = false;
+        self.all_about = false;
         self.all_tasks = false;
         self.reveal_chosen(cx);
         self.read_agent(true, cx);
+        self.turn(was, window, cx);
         if self.chosen.is_some() {
             // The panel is over the map there.
             self.page.set_offset(Point::default());
@@ -829,6 +854,7 @@ impl CommandCenter {
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = reading;
         }
+        self.all_about = false;
         self.note = None;
         if self.answering().is_some() && !window.last_input_was_keyboard() {
             self.focus_message(window, cx);
@@ -1196,10 +1222,12 @@ impl CommandCenter {
             return;
         };
         let reading = self.asks_in(&talk, cx);
+        let was = self.recipient();
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = reading;
             chosen.to.subagent = None;
         }
+        self.turn(was, window, cx);
         self.read_agent(true, cx);
         match self.answering() {
             Some(_) => self.focus_message(window, cx),

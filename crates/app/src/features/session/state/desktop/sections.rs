@@ -200,6 +200,13 @@ impl Sections {
             .filter(|question| question.kind == PendingQuestionKind::Questionnaire)
     }
 
+    /// The `ask_user_choice` question the session waits on, right away as
+    /// [`Self::questionnaire`].
+    pub(in crate::features::session) fn choice(&self) -> Option<&SessionPendingQuestion> {
+        let asked = self.current.as_ref()?.pending_question.as_ref()?.as_ref();
+        asked.filter(|question| question.kind == PendingQuestionKind::Choice)
+    }
+
     /// Whether a question waits that is not shown yet.
     pub(in crate::features::session) fn question_pending(&self) -> bool {
         self.question_seen.is_some()

@@ -3,6 +3,7 @@
 
 mod glance;
 mod map;
+mod motion;
 mod one_input;
 mod question;
 mod subagents;
@@ -925,6 +926,8 @@ fn a_double_click_answers_only_what_was_read(cx: &mut TestAppContext) {
     ] {
         let mut home = Home::new(cx);
         home.all_ask(method);
+        // Nor while what it brought is still coming in.
+        home.moving();
         home.click("command-center-row-1");
         home.double_click(part);
         assert_eq!(home.sent(ONE, 1).len(), 1, "{part}");
@@ -941,6 +944,7 @@ fn a_double_click_answers_only_what_was_read(cx: &mut TestAppContext) {
     ] {
         let mut home = Home::new(cx);
         home.all_ask(options);
+        home.moving();
         home.double_click(row);
         for n in [ONE, TWO, THREE] {
             assert!(home.sent(n, 0).is_empty(), "{row}: answered unread");

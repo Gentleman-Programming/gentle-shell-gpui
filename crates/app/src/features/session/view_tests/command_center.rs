@@ -360,6 +360,33 @@ fn answer_dialog_still_answers_the_front_question(cx: &mut TestAppContext) {
     );
 }
 
+/// An option answers with its own words, whatever is written in the composer:
+/// from outside the tab and in its dialog. The draft stays.
+#[cfg(unix)]
+#[gpui::test]
+fn an_option_never_sends_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    type_in_composer(&view, cx, "a draft");
+    for id in ["a", "b"] {
+        ask(&view, cx, id, select(&["Yes", "No", "Type something."]));
+    }
+    view.update_in(cx, |view, window, cx| {
+        assert!(view.answer_question("a", UiAnswer::Value("Yes".into()), window, cx));
+    });
+    cx.run_until_parked();
+    let option = cx.debug_bounds("dialog-option-1").expect("the dialog");
+    cx.simulate_click(option.center(), gpui_kit::Modifiers::none());
+    backend.settle(&view, cx, |_| true);
+    let sent = answers(&backend);
+    assert_eq!(composer_text(&view, cx), "a draft");
+    backend.stop(&view, cx);
+    assert_eq!(
+        sent,
+        [("a", "Yes"), ("b", "No")].map(|(id, value)| (id.to_string(), value.to_string()))
+    );
+}
+
 #[gpui::test]
 fn the_subagents_say_their_state_and_step(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);

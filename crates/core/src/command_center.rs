@@ -62,16 +62,16 @@ pub const CARD_SAYS: f32 = 22.;
 /// What hangs from it: a card for each subagent and the line that shows the
 /// rest, how far under the one before, and how far in they and the line that
 /// joins them to their session are.
-const SUBAGENT: f32 = 44.;
-const MORE: f32 = 24.;
-const HANG_GAP: f32 = 8.;
+pub const SUBAGENT: f32 = 44.;
+pub const MORE: f32 = 24.;
+pub const HANG_GAP: f32 = 8.;
 const HANG_IN: f32 = 26.;
 const HANG_LINE: f32 = 13.;
 /// How round that line turns to each one.
 pub const HANG_TURN: f32 = 7.;
 
 /// A session shows this many subagents before the rest are a count.
-const SUBAGENTS_SHOWN: usize = 3;
+pub const SUBAGENTS_SHOWN: usize = 3;
 
 /// What a session is doing, in the order a folded line counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -876,6 +876,46 @@ pub fn lay_out<'a, K: Clone>(
     map
 }
 
+/// Where the map had everything when the user folded or unfolded something:
+/// it goes from there to where it goes now.
+#[derive(Debug)]
+pub struct Before<K> {
+    /// Each thing, its place and how far under it what hangs from it went.
+    pub items: Vec<(Spot<K>, Place, f32)>,
+    pub boxes: Vec<Place>,
+    pub height: f32,
+    /// What was pressed: what wasn't there comes out of it.
+    pub pressed: Spot<K>,
+}
+
+impl<K: PartialEq> Before<K> {
+    /// Whether `spot` was on the map.
+    pub fn had(&self, spot: &Spot<K>) -> bool {
+        self.items.iter().any(|(was, ..)| was == spot)
+    }
+
+    /// Puts `map` at that part (0 to 1) of the way to where it goes.
+    pub fn on_the_way(&self, map: &mut Layout<K>, part: f32) {
+        let go = |to: &mut f32, from: f32| *to = from + (*to - from) * part;
+        let at = |spot: &Spot<K>| self.items.iter().find(|(was, ..)| was == spot);
+        let out_of = at(&self.pressed).map(|(_, place, _)| place.top);
+        for item in &mut map.items {
+            if let Some((_, place, hangs)) = at(&item.spot) {
+                go(&mut item.place.left, place.left);
+                go(&mut item.place.top, place.top);
+                go(&mut item.hangs, *hangs);
+            } else if let Some(top) = out_of {
+                go(&mut item.place.top, top);
+            }
+        }
+        for (machine, was) in map.boxes.iter_mut().zip(&self.boxes) {
+            go(&mut machine.top, was.top);
+            go(&mut machine.height, was.height);
+        }
+        go(&mut map.height, self.height);
+    }
+}
+
 /// Of `places`, in reading order, the one under `from` or over it: the
 /// nearest one of the next row that way.
 pub fn next_row(places: &[Place], from: usize, down: bool) -> Option<usize> {
@@ -1436,7 +1476,8 @@ impl<K> Light<K> {
 pub struct Traffic<K> {
     /// What the last message said, also the one no light took.
     pub latest: Option<Message<K>>,
-    /// The last one between each two sessions; one may not be on the map.
+    /// The last one between each two sessions, of the last [`PAIRS`] that
+    /// wrote to each other; one may not be on the map.
     pub between: Vec<Message<K>>,
     known: Vec<String>,
     lights: Vec<Light<K>>,
@@ -1454,6 +1495,9 @@ impl<K> Default for Traffic<K> {
         }
     }
 }
+
+/// How many pairs of sessions that wrote to each other stay tied.
+pub const PAIRS: usize = 6;
 
 impl<K: Clone + PartialEq> Traffic<K> {
     /// A `message` went at `now`, known by `id` when both ends tell it: once
@@ -1473,6 +1517,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             self.between.push(message.clone());
         }
         if !seen {
+            self.forget(now);
             return;
         }
         let goes = self.lights.iter();
@@ -1498,6 +1543,20 @@ impl<K: Clone + PartialEq> Traffic<K> {
                 since: now,
             }),
         }
+        self.forget(now);
+    }
+
+    /// Past [`PAIRS`], the oldest are tied no more, but for the ones whose
+    /// light is still to arrive.
+    fn forget(&mut self, now: u64) {
+        let mut over = self.between.len().saturating_sub(PAIRS);
+        let going = self.lights.iter().filter(|light| light.moves(now));
+        let going: Vec<_> = going.chain(&self.waiting).collect();
+        self.between.retain(|told| {
+            let goes = over > 0 && !going.iter().any(|light| light.message.along(told));
+            over -= usize::from(goes);
+            !goes
+        });
     }
 
     /// The ones whose turn came leave, when the map has who writes and who
@@ -1523,6 +1582,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             }
         }
         self.waiting = waiting;
+        self.forget(now);
     }
 
     /// The lights that go or were just read.
@@ -2906,6 +2966,112 @@ mod tests {
         assert_eq!(going(&traffic).len(), 4);
         traffic.step(9640, all);
         assert_eq!(going(&traffic).len(), 6);
+    }
+
+    /// Only the last few that wrote to each other stay tied: the oldest leaves
+    /// first, but never while its light is on the way.
+    #[test]
+    fn the_oldest_arrow_leaves_first() {
+        let pairs = |traffic: &Traffic<u32>| -> Vec<_> {
+            let texts = traffic.between.iter().map(|told| told.text.clone());
+            texts.collect()
+        };
+        let mut traffic = Traffic::default();
+        for n in 1..=PAIRS as u32 {
+            traffic.tell(message(10 * n, 10 * n + 1, &n.to_string()), None, false, 0);
+        }
+        // Writing again, either way, makes a pair the newest.
+        traffic.tell(message(11, 10, "1 again"), None, false, 0);
+        traffic.tell(message(70, 71, "7"), None, false, 0);
+        assert_eq!(pairs(&traffic), ["3", "4", "5", "6", "1 again", "7"]);
+
+        traffic.tell(message(30, 31, "3 lit"), None, true, 0);
+        traffic.step(0, |_| true);
+        for n in 8..=12 {
+            traffic.tell(message(10 * n, 10 * n + 1, &n.to_string()), None, false, 0);
+        }
+        assert_eq!(pairs(&traffic), ["3 lit", "8", "9", "10", "11", "12"]);
+        traffic.tell(message(130, 131, "13"), None, false, 0);
+        assert_eq!(pairs(&traffic), ["3 lit", "9", "10", "11", "12", "13"]);
+        // Once it is there, it goes in its turn.
+        let there = TRAVEL + ARRIVAL;
+        traffic.tell(message(140, 141, "14"), None, false, there);
+        assert_eq!(pairs(&traffic), ["9", "10", "11", "12", "13", "14"]);
+    }
+
+    /// What is unfolded comes out of its line, and what is under it makes
+    /// room on the same way, from wherever it was.
+    #[test]
+    fn what_unfolds_comes_out_of_its_line() {
+        use SessionState::{Idle, Working};
+        let mut sessions = vec![session(1, Working), session(2, Idle)];
+        let mut other = session(3, Working);
+        other.machine = Some(site("bee"));
+        sessions.push(other);
+        let mut folds = Folds::default();
+        let laid = |folds: &mut Folds<u32>| {
+            let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+            let map = lay_out(&boxes, 900., |_| Carries::default());
+            let items = map.items.iter();
+            let items = items.map(|item| (item.spot.clone(), item.place, item.hangs));
+            (items.collect::<Vec<_>>(), map.boxes, map.height)
+        };
+        let (items, boxes, height) = laid(&mut folds);
+        let line = Spot::Folded(None);
+        let top = |items: &[(Spot<u32>, Place, f32)], spot: &Spot<u32>| {
+            let item = items.iter().find(|(at, ..)| at == spot);
+            item.map(|(_, place, _)| place.top)
+        };
+        let (folded, under) = (top(&items, &line).unwrap(), top(&items, &Spot::Session(3)));
+        assert_eq!(top(&items, &Spot::Session(2)), None);
+        let before = Before {
+            items,
+            boxes,
+            height,
+            pressed: line.clone(),
+        };
+        assert!(before.had(&Spot::Session(3)) && !before.had(&Spot::Session(2)));
+        folds.toggle(&None);
+        let after = laid(&mut folds);
+        let on_the_way = |part: f32, folds: &mut Folds<u32>| {
+            let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+            let mut map = lay_out(&boxes, 900., |_| Carries::default());
+            before.on_the_way(&mut map, part);
+            let at = |spot| {
+                let item = map.items.iter().find(|item| item.spot == spot);
+                item.unwrap().place.top
+            };
+            let tops = [at(line.clone()), at(Spot::Session(2)), at(Spot::Session(3))];
+            (tops, map.boxes[0].height, map.height)
+        };
+        let (tops, first, all) = on_the_way(0., &mut folds);
+        assert_eq!(tops, [folded, folded, under.unwrap()]);
+        assert_eq!((first, all), (before.boxes[0].height, height));
+        let (tops, first, all) = on_the_way(1., &mut folds);
+        let [pill, card] = [2, 3].map(|key| top(&after.0, &Spot::Session(key)).unwrap());
+        assert_eq!(tops, [folded, pill, card]);
+        assert_eq!((first, all), (after.1[0].height, after.2));
+        let (tops, ..) = on_the_way(0.5, &mut folds);
+        assert_eq!(tops[1], (folded + pill) / 2.);
+        assert_eq!(tops[2], (under.unwrap() + card) / 2.);
+    }
+
+    /// More lights than arrows: those stay until they arrive.
+    #[test]
+    fn every_arrow_waits_for_its_light() {
+        let mut traffic = Traffic::default();
+        let count = PAIRS as u32 + 2;
+        for n in 1..=count {
+            traffic.tell(message(10 * n, 10 * n + 1, "Hi"), None, true, 0);
+        }
+        traffic.step(0, |_| true);
+        assert_eq!(traffic.between.len(), count as usize);
+        let mut now = 0;
+        while let Some(next) = traffic.next(now) {
+            now += next;
+            traffic.step(now, |_| true);
+        }
+        assert_eq!(traffic.between.len(), PAIRS);
     }
 
     /// A light waits a little for who gets it to be on the map; then it is

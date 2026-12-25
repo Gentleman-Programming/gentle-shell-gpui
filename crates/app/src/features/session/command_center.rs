@@ -13,6 +13,7 @@ use gentle_core::tools;
 use gentle_core::transcript::{Block, Dirty, Item};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
+use pi_rpc::desktop_rpc::SessionQuestionContext;
 use pi_rpc::remote::relay::SessionInfo;
 use serde_json::Value;
 
@@ -77,6 +78,8 @@ pub(crate) struct QuestionContext {
     pub(crate) options: Vec<QuestionOption>,
     /// It takes several options.
     pub(crate) several: bool,
+    /// What the agent said about it.
+    pub(crate) about: SessionQuestionContext,
 }
 
 #[derive(Debug, PartialEq)]
@@ -314,6 +317,15 @@ impl SessionView {
             }
         });
         let options = options.collect();
+        // A choice's dialog has the question alone for a title, as one with an
+        // empty header.
+        let choice = sections.choice().and_then(|feed| {
+            let asked = feed.questions.first()?;
+            let both = [(None, &asked.question[..]), (None, "")];
+            let same = questionnaire::step(&format!(": {}", question.title), both.into_iter());
+            same.map(|_| asked)
+        });
+        let about = told.or(choice).and_then(|asked| asked.context.clone());
         let asks_several = matches!(question.kind, QuestionKind::OpenSession);
         QuestionContext {
             step: found
@@ -325,6 +337,7 @@ impl SessionView {
                     None => told.is_some_and(|told| told.multi),
                 },
             options,
+            about: about.unwrap_or_default(),
         }
     }
 

@@ -15,6 +15,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
+use pi_rpc::desktop_rpc::SessionQuestionContext;
 
 use super::map::{count_words, number_badge, state_words, tasks_done};
 use super::{
@@ -34,6 +35,10 @@ use crate::shared::{language, ui};
 /// drawn and read out, more than they hold: the rest shows when asked for.
 const SAID_LINES: usize = 12;
 const SAID_MOST: usize = 2000;
+
+/// The letters shown at first of each thing the agent told about its question,
+/// about two lines: with the five of them, the options are still in sight.
+const ABOUT_MOST: usize = 96;
 
 /// The most lines shown of a text that isn't what a session says: why it
 /// failed, or what a subagent was asked. Its tab has it all.
@@ -125,6 +130,7 @@ impl Render for CommandCenter {
         self.take_back(window, cx);
         self.note_keyboard(window, cx);
         self.follow_time(cx);
+        self.follow_motion(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
         let beside = panel_beside(available.width) && !self.sessions.is_empty();
@@ -160,6 +166,7 @@ impl Render for CommandCenter {
         let panel = self.render_panel(cx);
         let latest = self.render_latest(cx);
         if beside {
+            self.map_at.set(None);
             let width = available.width - PANEL_WIDTH - 3. * GAP;
             let map = self.render_map(width, None, window, cx);
             return screen
@@ -186,7 +193,8 @@ impl Render for CommandCenter {
                                 ),
                         ),
                 )
-                .children(latest);
+                .children(latest)
+                .children(self.render_outline(window, cx));
         }
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
@@ -218,6 +226,7 @@ impl Render for CommandCenter {
                     .vertical_scrollbar(&self.page),
             )
             .children(latest.map(|latest| div().flex_none().px_4().py_2().child(latest)))
+            .children(self.render_outline(window, cx))
     }
 }
 
@@ -235,9 +244,11 @@ impl CommandCenter {
     /// the sidebars or the interface size reach the layout.
     fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let size = self.size.clone();
+        let origin = self.origin.clone();
         let view = cx.entity().downgrade();
         canvas(
             move |bounds, window, cx| {
+                origin.set(bounds.origin);
                 let (measured, was) = (at_100(bounds.size, window), size.get());
                 let changed = |a: f32, b: f32| (a - b).abs() >= 0.5;
                 if changed(measured.width, was.width) || changed(measured.height, was.height) {
@@ -590,15 +601,26 @@ impl CommandCenter {
             Some(_) => self.render_context(cx),
             None => self.render_list(cx),
         };
+        let at = self.panel_at.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                let view = window.content_mask().bounds;
+                let seen = bounds.intersects(&view).then(|| bounds.intersect(&view));
+                at.set(seen);
+            },
+            |_, _, _, _| {},
+        );
         v_flex()
             .id("command-center-panel")
             .debug_selector(|| "command-center-panel".into())
             .role(Role::Group)
             .aria_label(language::text(cx, "command_center.context"))
             .track_focus(&self.panel_focus)
+            .relative()
             .w_full()
             .min_w_0()
             .gap_3()
+            .child(measure.absolute().top_0().left_0().size_full())
             .child(body)
     }
 
@@ -662,21 +684,27 @@ impl CommandCenter {
             (0, 1..) => language::text(cx, "command_center.needs_you.none_open"),
             _ => needs_you_text(count, cx),
         };
+        let news = self.render_news(cx).into_iter();
+        let news: Vec<_> = news.map(|list| self.settles(list, cx)).collect();
         v_flex()
             .min_w_0()
             .gap_2()
-            .child(heading("command-center-needs-you", title))
-            .child(v_flex().children(rows))
+            .child(self.enters(0, heading("command-center-needs-you", title), cx))
+            .child(self.settles(v_flex().children(rows), cx))
             .when(unopened > 0, |list| {
                 let say = match unopened {
                     1 => language::text(cx, "command_center.unopened.one"),
                     _ => language::text(cx, "command_center.unopened.many")
                         .replace("{}", &unopened.to_string()),
                 };
-                list.child(quiet("command-center-not-opened", say))
+                list.child(self.enters(1, quiet("command-center-not-opened", say), cx))
             })
-            .children(self.render_news(cx))
-            .child(quiet("command-center-hint", language::text(cx, hint)))
+            .children(news)
+            .child(self.enters(
+                2,
+                quiet("command-center-hint", language::text(cx, hint)),
+                cx,
+            ))
     }
 
     /// The sessions that failed, with why, and the ones that finished and
@@ -818,6 +846,7 @@ impl CommandCenter {
             Some(question) => (question.title.clone(), format!("{title} · {place}")),
             None => (title, place),
         };
+        let position = quiet("command-center-position", position).flex_1();
         let panel = v_flex()
             .min_w_0()
             .gap_3()
@@ -825,7 +854,7 @@ impl CommandCenter {
                 h_flex()
                     .min_w_0()
                     .gap_2()
-                    .child(quiet("command-center-position", position).flex_1())
+                    .child(self.enters(0, position, cx))
                     .child(
                         ui::header_actions().child(
                             button("command-center-see-all", back)
@@ -840,7 +869,8 @@ impl CommandCenter {
                     ),
             )
             .child(
-                v_flex()
+                self.enters(1, v_flex(), cx)
+                    .debug_selector(|| "command-center-head".into())
                     .min_w_0()
                     .gap_1()
                     .child(heading("command-center-title", head))
@@ -867,12 +897,15 @@ impl CommandCenter {
                 .replacen("{}", &at.to_string(), 1)
                 .replacen("{}", &of.to_string(), 1)
         });
-        let panel = panel.children(step.map(|step| quiet("command-center-step", step)));
+        let step = step.map(|step| self.enters(2, quiet("command-center-step", step), cx));
+        let panel = panel.children(step);
+        let about = self.render_about(&told.about, cx);
         let answers = self.render_answers(&talk, reading, told, cx);
         let said = agent.read(cx).last_said().map(str::to_string);
         let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
         let restart = agent.read(cx).restart_label();
-        let actions = h_flex()
+        let actions = self
+            .settles(h_flex(), cx)
             .flex_wrap()
             .gap_2()
             .children(restart.map(|label| {
@@ -898,10 +931,12 @@ impl CommandCenter {
                         })),
                 )
             });
+        let state = self.render_state(&agent, said, cx);
         panel
-            .children(answers)
+            .children(about)
+            .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
-            .child(self.render_state(&agent, said, cx))
+            .child(self.settles(state, cx))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it
@@ -923,6 +958,8 @@ impl CommandCenter {
         };
         let key = to.talk.key.clone();
         let see = button("command-center-see-session", name("command_center.see", cx));
+        let of = name("command_center.subagent.of", cx);
+        let of = quiet("command-center-position", of).flex_1();
         let mut panel =
             v_flex()
                 .min_w_0()
@@ -931,13 +968,7 @@ impl CommandCenter {
                     h_flex()
                         .min_w_0()
                         .gap_2()
-                        .child(
-                            quiet(
-                                "command-center-position",
-                                name("command_center.subagent.of", cx),
-                            )
-                            .flex_1(),
-                        )
+                        .child(self.enters(0, of, cx))
                         .child(ui::header_actions().child(see.xsmall().ghost().on_click(
                             cx.listener(move |this, _, window, cx| {
                                 if this.pressed() {
@@ -947,7 +978,7 @@ impl CommandCenter {
                         ))),
                 )
                 .child(
-                    v_flex()
+                    self.enters(1, v_flex(), cx)
                         .min_w_0()
                         .gap_1()
                         .child(heading("command-center-title", head))
@@ -983,33 +1014,36 @@ impl CommandCenter {
                 (language::text(cx, key), None)
             }
         };
+        let needed = section(
+            "command-center-needs",
+            language::text(cx, "command_center.subagent.needs"),
+        );
         panel = panel.child(
-            section(
-                "command-center-needs",
-                language::text(cx, "command_center.subagent.needs"),
-            )
-            .child(says("command-center-needs-says", needs))
-            .children(question.map(|question| {
-                says("command-center-needs-question", question)
-                    .pl_2()
-                    .border_l_2()
-                    .border_color(ui::warning())
-            })),
+            self.enters(2, needed, cx)
+                .child(says("command-center-needs-says", needs))
+                .children(question.map(|question| {
+                    says("command-center-needs-question", question)
+                        .pl_2()
+                        .border_l_2()
+                        .border_color(ui::warning())
+                })),
         );
         let asked = about.asked.filter(|asked| !asked.is_empty());
         let asked =
             asked.unwrap_or_else(|| language::text(cx, "command_center.subagent.asked_unknown"));
+        let was_asked = section(
+            "command-center-asked",
+            name("command_center.subagent.asked", cx),
+        );
         panel = panel.child(
-            section(
-                "command-center-asked",
-                name("command_center.subagent.asked", cx),
-            )
-            .child(says("command-center-asked-says", asked)),
+            self.enters(3, was_asked, cx)
+                .child(says("command-center-asked-says", asked)),
         );
         let did = section(
             "command-center-did",
             language::text(cx, "command_center.subagent.did"),
         );
+        let did = self.enters(4, did, cx);
         let quiet_did = |key, cx: &App| quiet("command-center-did-says", language::text(cx, key));
         panel = panel.child(match about.did {
             Did::Reading => did.child(quiet_did("command_center.subagent.reading", cx)),
@@ -1042,7 +1076,7 @@ impl CommandCenter {
         if let Some(why) = about.failure {
             let title = language::text(cx, "command_center.subagent.failure");
             panel = panel.child(
-                section("command-center-failure-title", title)
+                self.enters(5, section("command-center-failure-title", title), cx)
                     .child(says("command-center-failure", why.trim().to_string())),
             );
         }
@@ -1052,10 +1086,11 @@ impl CommandCenter {
                 _ => "command_center.last_said",
             };
             let said = self.render_said(to, &said, agent, cx).text_sm();
-            panel = panel
-                .child(section("command-center-said-title", language::text(cx, title)).child(said));
+            let title = language::text(cx, title);
+            let said = section("command-center-said-title", title).child(said);
+            panel = panel.child(self.settles(said, cx));
         }
-        panel.child(self.render_goes(to, cx))
+        panel.child(self.enters(5, self.render_goes(to, cx), cx))
     }
 
     /// Where goes what is written about a subagent, and what it doesn't do.
@@ -1227,6 +1262,58 @@ impl CommandCenter {
                 .when(self.all_tasks && count > TASKS_MOST, |list| {
                     let fewer = language::text(cx, "command_center.map.fewer");
                     list.child(toggle("command-center-to-do-fewer", fewer, cx))
+                }),
+        )
+    }
+
+    /// What the agent told `about` its question: the start of each text, or
+    /// all of them.
+    fn render_about(&self, about: &SessionQuestionContext, cx: &mut Context<Self>) -> Option<Div> {
+        let parts = [
+            ("command_center.about.happening", &about.happening),
+            ("command_center.about.done", &about.done),
+            ("command_center.about.risk", &about.risk),
+            ("command_center.about.recommendation", &about.recommendation),
+            ("command_center.about.if_unanswered", &about.if_unanswered),
+        ];
+        let told = parts.into_iter();
+        let told = told.filter_map(|(title, says)| Some((title, says.as_deref()?.trim())));
+        let told: Vec<_> = told.filter(|(_, says)| !says.is_empty()).collect();
+        if told.is_empty() {
+            return None;
+        }
+        let long = told
+            .iter()
+            .any(|(_, says)| one_line(says, ABOUT_MOST) != *says);
+        let parts = told.into_iter().enumerate().map(|(ix, (title, says))| {
+            let says = match self.all_about {
+                true => says.to_string(),
+                false => one_line(says, ABOUT_MOST),
+            };
+            self.enters(2 + ix, section(title, language::text(cx, title)), cx)
+                .child(text((title, 0_usize), Role::Paragraph, says).text_sm())
+        });
+        let parts: Vec<_> = parts.collect();
+        let label = match self.all_about {
+            true => "command_center.said.less",
+            false => "command_center.about.more",
+        };
+        Some(
+            v_flex()
+                .min_w_0()
+                .gap_2()
+                .children(parts)
+                .when(long, |about| {
+                    let more = button("command-center-about-more", language::text(cx, label));
+                    let more = more.xsmall().ghost();
+                    about.child(self.settles(h_flex(), cx).child(more.on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if this.pressed() {
+                                this.all_about = !this.all_about;
+                                cx.notify();
+                            }
+                        },
+                    ))))
                 }),
         )
     }
