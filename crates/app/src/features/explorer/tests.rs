@@ -819,7 +819,19 @@ fn only_a_letter_colon_and_separator_is_a_drive_root() {
     assert_eq!(root_letter(r"C:\"), Some('C'));
     assert_eq!(root_letter(r"d:\"), Some('D'));
     assert_eq!(root_letter("e:/"), Some('E'));
-    for not_root in [r"\\server\share\", "/", r"C:\Users", "C:", "", r"1:\"] {
+    // The verbatim spelling of a drive's root (Rust's `VerbatimDisk`).
+    assert_eq!(root_letter(r"\\?\D:\"), Some('D'));
+    assert_eq!(root_letter("//?/e:/"), Some('E'));
+    for not_root in [
+        r"\\server\share\",
+        r"\\?\UNC\server\share\",
+        r"\\?\D:\Users",
+        "/",
+        r"C:\Users",
+        "C:",
+        "",
+        r"1:\",
+    ] {
         assert_eq!(root_letter(not_root), None, "{not_root}");
     }
 }

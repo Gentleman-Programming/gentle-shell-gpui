@@ -15,9 +15,14 @@ pub(super) fn roots(mask: u32) -> Vec<PathBuf> {
 }
 
 /// The drive letter, upper case, of `path` when it is a drive's root
-/// (`C:\`, `d:/`): read from the text alone, never by touching the drive.
-/// A share's root (`\\server\share\`) is none.
+/// (`C:\`, `d:/`, or verbatim `\\?\C:\`): read from the text alone, never
+/// by touching the drive. A share's root (`\\server\share\`, verbatim
+/// `\\?\UNC\server\share\`) is none.
 pub(super) fn root_letter(path: &str) -> Option<char> {
+    let path = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+        .unwrap_or(path);
     match path.as_bytes() {
         [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic() => {
             Some(char::from(letter.to_ascii_uppercase()))
