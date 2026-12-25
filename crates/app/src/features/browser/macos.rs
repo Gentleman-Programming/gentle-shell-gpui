@@ -50,6 +50,8 @@ pub(super) struct NativeView {
     host: NonNull<std::ffi::c_void>,
     /// Where it was last placed, and whether it showed.
     placed: Option<(Bounds<Pixels>, bool)>,
+    /// Cut out of the page (page coordinates), see [`Self::set_hole`].
+    hole: Option<super::Hole>,
 }
 
 impl NativeView {
@@ -92,6 +94,7 @@ impl NativeView {
             wanted: Default::default(),
             host: host.0,
             placed: None,
+            hole: None,
         })
     }
 
@@ -150,14 +153,49 @@ impl NativeView {
         if self.placed == Some((bounds, visible)) {
             return;
         }
+        let resized = self
+            .placed
+            .is_none_or(|(placed, _)| placed.size != bounds.size);
         self.wanted.set(None);
         Self::attach(&self.webview, self.host);
         let _ = self.webview.set_bounds(super::logical_rect(bounds));
+        // The mask is as big as the page was: a resized page needs a new one.
+        if resized && self.hole.is_some() && !self.cut_hole() {
+            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip");
+        }
         let _ = self.webview.set_visible(visible);
         if !visible {
             give_keyboard_to(self.host);
         }
         self.placed = Some((bounds, visible));
+    }
+
+    /// Cut `hole` (page coordinates, points) out of the page, or close the
+    /// one cut (`None`); false when it can't be cut. Done with a mask on the
+    /// web view's own layer that covers the page but the hole, so GPUI's
+    /// drawing under the page shows there.
+    pub(super) fn set_hole(&mut self, hole: Option<super::Hole>) -> bool {
+        self.hole = hole;
+        self.cut_hole()
+    }
+
+    fn cut_hole(&self) -> bool {
+        use wry::WebViewExtMacOS as _;
+        // In WebKit's full-screen window no tooltip of the app is over it.
+        if self.in_full_screen() {
+            return true;
+        }
+        let view = self.webview.webview();
+        let Some(layer) = view.layer() else {
+            return self.hole.is_none();
+        };
+        let mask = self.hole.map(|hole| page_mask(&view, hole));
+        // Implicit animations would fade the mask in and out.
+        without_animations(|| {
+            // SAFETY: on the main thread; the layer retains its mask.
+            unsafe { layer.setMask(mask.as_deref()) }
+        });
+        true
     }
 
     pub(super) fn load_url(&self, url: &str) {
@@ -446,6 +484,127 @@ pub(super) fn reclaim_keyboard(window: &Window) {
     }
 }
 
+/// `CGPathRef`, as Core Animation's `path` property takes it.
+#[repr(C)]
+struct CGPath {
+    _opaque: [u8; 0],
+}
+
+// SAFETY: the encoding Core Graphics declares for `struct CGPath`.
+unsafe impl objc2::encode::RefEncode for CGPath {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGPath", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPathCreateMutable() -> *mut CGPath;
+    fn CGPathAddRect(path: *mut CGPath, transform: *const std::ffi::c_void, rect: CGRect);
+    fn CGPathAddRoundedRect(
+        path: *mut CGPath,
+        transform: *const std::ffi::c_void,
+        rect: CGRect,
+        corner_width: f64,
+        corner_height: f64,
+    );
+    fn CGPathRelease(path: *mut CGPath);
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    /// `kCAFillRuleEvenOdd`, an `NSString`.
+    static kCAFillRuleEvenOdd: &'static objc2::runtime::AnyObject;
+}
+
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+/// A mask for `view`'s layer that keeps everything but `hole` (page
+/// coordinates: points from the page's top-left, which may run past it).
+fn page_mask(
+    view: &objc2_app_kit::NSView,
+    hole: super::Hole,
+) -> objc2::rc::Retained<objc2_quartz_core::CALayer> {
+    let page = view.bounds();
+    let b = hole.bounds;
+    let (x, w, h) = (
+        b.origin.x.as_f32() as f64,
+        b.size.width.as_f32() as f64,
+        b.size.height.as_f32() as f64,
+    );
+    // The page's top-left is its origin only in a flipped view.
+    let y = if view.isFlipped() {
+        b.origin.y.as_f32() as f64
+    } else {
+        page.size.height - b.origin.y.as_f32() as f64 - h
+    };
+    let cut = CGRect::new(
+        CGPoint::new(page.origin.x + x, page.origin.y + y),
+        CGSize::new(w, h),
+    );
+    // The layer's own coordinates, whichever way AppKit flips it.
+    shape_mask(
+        view.convertRectToLayer(page),
+        view.convertRectToLayer(cut),
+        hole.radius.as_f32() as f64,
+    )
+}
+
+/// A `CAShapeLayer` over `full` (layer coordinates) that keeps all of it but
+/// `cut`, a rect with corners of `radius`: both filled even-odd, so the
+/// part of `cut` inside `full` is left out.
+fn shape_mask(
+    full: CGRect,
+    cut: CGRect,
+    radius: f64,
+) -> objc2::rc::Retained<objc2_quartz_core::CALayer> {
+    use objc2::{class, msg_send};
+    // In the mask's own coordinates, standardized (a flip may have made
+    // the size negative).
+    let (w, h) = (cut.size.width.abs(), cut.size.height.abs());
+    let cut = CGRect::new(
+        CGPoint::new(
+            cut.origin.x.min(cut.origin.x + cut.size.width) - full.origin.x,
+            cut.origin.y.min(cut.origin.y + cut.size.height) - full.origin.y,
+        ),
+        CGSize::new(w, h),
+    );
+    // Core Graphics refuses a radius past half the rect.
+    let radius = radius.clamp(0., w.min(h) / 2.);
+    // SAFETY: plain Core Graphics and Core Animation calls on the main
+    // thread; the layer retains the path, so ours is released after.
+    unsafe {
+        let mask: objc2::rc::Retained<objc2_quartz_core::CALayer> =
+            msg_send![class!(CAShapeLayer), layer];
+        mask.setFrame(full);
+        let path = CGPathCreateMutable();
+        CGPathAddRect(
+            path,
+            std::ptr::null(),
+            CGRect::new(CGPoint::new(0., 0.), full.size),
+        );
+        CGPathAddRoundedRect(path, std::ptr::null(), cut, radius, radius);
+        let _: () = msg_send![&*mask, setPath: path as *const CGPath];
+        let _: () = msg_send![&*mask, setFillRule: kCAFillRuleEvenOdd];
+        CGPathRelease(path);
+        mask
+    }
+}
+
+/// Run `change` with Core Animation's implicit animations off.
+fn without_animations(change: impl FnOnce()) {
+    use objc2::{class, msg_send};
+    // SAFETY: CATransaction's class methods, on the main thread.
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), begin];
+        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
+    }
+    change();
+    // SAFETY: closes the transaction begun above.
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), commit];
+    }
+}
+
 /// Round the native view's own layer: GPUI's rounding doesn't clip a native
 /// view, which would otherwise show square corners inside the card.
 fn round_corners(webview: &wry::WebView) {
@@ -470,6 +629,43 @@ mod tests {
     use gpui_kit::{Bounds, Pixels, point, px, size};
 
     use super::{after_full_screen, show_after_full_screen};
+
+    /// The mask keeps the page and drops the hole, with the very messages
+    /// Core Animation gets for a real page (their encodings are checked).
+    #[test]
+    fn a_mask_keeps_the_page_but_the_hole() {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGPathContainsPoint(
+                path: *const super::CGPath,
+                transform: *const std::ffi::c_void,
+                point: CGPoint,
+                even_odd: bool,
+            ) -> bool;
+        }
+        let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        let mut mask = None;
+        super::without_animations(|| {
+            mask = Some(super::shape_mask(
+                rect(0., 0., 400., 300.),
+                rect(300., 20., 80., 24.),
+                6.,
+            ));
+        });
+        let mask = mask.unwrap();
+        assert_eq!(mask.frame(), rect(0., 0., 400., 300.));
+        // SAFETY: the shape layer's own path, read on this thread.
+        let path: *const super::CGPath = unsafe { msg_send![&*mask, path] };
+        let kept =
+            |x, y| unsafe { CGPathContainsPoint(path, std::ptr::null(), CGPoint::new(x, y), true) };
+        assert!(kept(10., 10.) && kept(390., 100.) && kept(290., 30.));
+        assert!(!kept(340., 30.), "the hole lets GPUI through");
+        assert!(!kept(300.5, 32.), "out to its straight edges");
+        // Its corners are rounded: the page keeps what is outside them.
+        assert!(kept(300.5, 20.5) && kept(379.5, 43.5));
+        assert!(!kept(302.5, 22.5));
+    }
 
     define_class!(
         /// Stands for a web view: answers `fullscreenState` with what the

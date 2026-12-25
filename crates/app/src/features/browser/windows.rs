@@ -18,7 +18,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF,
+    RGN_ERROR, SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
@@ -45,6 +48,11 @@ pub(super) struct NativeView {
     owner: HWND,
     /// Screen rect (physical px) it was last placed at, and whether it showed.
     placed: Option<(i32, i32, i32, i32, bool)>,
+    /// The window's scale factor at the last placement.
+    scale: f32,
+    /// Cut out of the page (page coordinates, logical px), see
+    /// [`Self::set_hole`].
+    hole: Option<super::Hole>,
 }
 
 /// A window handle for `wry` to build the web view in.
@@ -171,6 +179,8 @@ impl NativeView {
                 popup,
                 owner,
                 placed: None,
+                scale: 1.,
+                hole: None,
             }),
             Err(error) => {
                 unsafe {
@@ -198,6 +208,11 @@ impl NativeView {
         if self.placed == Some(key) {
             return;
         }
+        let resized = self
+            .placed
+            .is_none_or(|(_, _, w, h, _)| (w, h) != (width, height))
+            || self.scale != scale;
+        self.scale = scale;
         let show = if visible {
             SWP_SHOWWINDOW
         } else {
@@ -221,6 +236,64 @@ impl NativeView {
             });
         }
         self.placed = Some(key);
+        // The region is as big as the popup was: a resized one needs a new one.
+        if resized && self.hole.is_some() && !self.cut_hole() {
+            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip");
+        }
+    }
+
+    /// Cut `hole` (page coordinates, logical px) out of the page, or close
+    /// the one cut (`None`); false when it can't be cut. The popup's window
+    /// region becomes its rect minus the hole's rounded rect, so the app's
+    /// window (and the tooltip GPUI draws there) shows through; the region
+    /// also clips the WebView2 child.
+    pub(super) fn set_hole(&mut self, hole: Option<super::Hole>) -> bool {
+        self.hole = hole;
+        self.cut_hole()
+    }
+
+    fn cut_hole(&self) -> bool {
+        let Some(hole) = self.hole else {
+            // SAFETY: a null region gives the popup its whole rect back.
+            return unsafe { SetWindowRgn(self.popup, None, true) } != 0;
+        };
+        // Not placed yet: the first placement cuts it.
+        let Some((_, _, width, height, _)) = self.placed else {
+            return true;
+        };
+        // Region coordinates: device pixels from the popup's top-left.
+        let cut = super::surface::device_hole(hole, self.scale);
+        let diameter = 2 * cut.radius;
+        // SAFETY: plain GDI regions. The popup owns the region once
+        // SetWindowRgn takes it; until then (or when it fails) it is ours.
+        unsafe {
+            let full = CreateRectRgn(0, 0, width, height);
+            // GDI leaves a round rect's right and bottom edges out one pixel
+            // further than a plain rect's: one more makes it the same size.
+            let cut = if diameter > 0 {
+                CreateRoundRectRgn(
+                    cut.left,
+                    cut.top,
+                    cut.right + 1,
+                    cut.bottom + 1,
+                    diameter,
+                    diameter,
+                )
+            } else {
+                CreateRectRgn(cut.left, cut.top, cut.right, cut.bottom)
+            };
+            let made = !full.is_invalid()
+                && !cut.is_invalid()
+                && CombineRgn(Some(full), Some(full), Some(cut), RGN_DIFF) != RGN_ERROR
+                && SetWindowRgn(self.popup, Some(full), true) != 0;
+            if !cut.is_invalid() {
+                let _ = DeleteObject(cut.into());
+            }
+            if !made && !full.is_invalid() {
+                let _ = DeleteObject(full.into());
+            }
+            made
+        }
     }
 
     pub(super) fn load_url(&self, url: &str) {

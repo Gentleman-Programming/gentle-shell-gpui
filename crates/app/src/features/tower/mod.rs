@@ -25,7 +25,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::browser::WebSurface;
+use crate::features::browser::{Hole, WebSurface, page_hole};
 use crate::features::setup::Words;
 use crate::shared::language;
 use crate::shared::ui;
@@ -170,8 +170,9 @@ pub struct TowerView {
     shown: bool,
     /// A screen, dialog or popover of the window is over it.
     covered: bool,
-    /// A tooltip of the window's chrome (a rail's) is drawn over the page.
-    under_tooltip: bool,
+    /// Where a tooltip of the window's chrome (a rail's) is drawn over the
+    /// page, in the page's coordinates: the page is cut open there.
+    hole: Option<Hole>,
     /// Where GPUI last drew the page, in window coordinates. The pane is a
     /// cached view, so a frame that reuses it keeps these bounds.
     page: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -199,7 +200,7 @@ impl TowerView {
             // The workspace shows it once its tab is on screen.
             shown: false,
             covered: false,
-            under_tooltip: false,
+            hole: None,
             page: Rc::default(),
             focus: cx.focus_handle(),
             _start: Task::ready(()),
@@ -218,7 +219,7 @@ impl TowerView {
             server: None,
             shown: false,
             covered: false,
-            under_tooltip: false,
+            hole: None,
             page: Rc::default(),
             focus: cx.focus_handle(),
             _start: Task::ready(()),
@@ -253,10 +254,11 @@ impl TowerView {
                 match started {
                     Ok((server, url)) => {
                         this.server = Some(server);
-                        let (shown, covered) = (this.shown, this.concealed());
+                        let (shown, covered, hole) = (this.shown, this.covered, this.hole);
                         let surface = cx.new(|cx| {
                             let mut surface = WebSurface::new(url, None);
                             surface.set_covered(covered, cx);
+                            surface.set_hole(hole, cx);
                             if !shown {
                                 surface.hide(cx);
                             }
@@ -321,10 +323,9 @@ impl TowerView {
         let was_shown = self.shown;
         self.shown = shown;
         self.covered = covered;
-        let concealed = self.concealed();
         if let State::Ready(surface) = &self.state {
             surface.update(cx, |surface, cx| {
-                surface.set_covered(concealed, cx);
+                surface.set_covered(covered, cx);
                 match (was_shown, shown) {
                     (false, true) => surface.show(cx),
                     (true, false) => surface.hide(cx),
@@ -334,26 +335,22 @@ impl TowerView {
         }
     }
 
-    /// The window's chrome drew `tooltip` this frame (or none): the page
-    /// hides while it overlaps the tooltip, which it would otherwise cover.
-    /// Called every frame, after layout; only changes reach the page.
-    pub fn set_tooltip(&mut self, tooltip: Option<Bounds<Pixels>>, cx: &mut Context<Self>) {
-        let over = self.shown
-            && tooltip
-                .zip(self.page.get())
-                .is_some_and(|(tooltip, page)| tooltip.intersects(&page));
-        if over == self.under_tooltip {
+    /// The window's chrome drew `tooltip` this frame (or none): where it
+    /// overlaps the page, the page is cut open so the tooltip, which it would
+    /// otherwise cover, shows through (see [`WebSurface::set_hole`]). Called
+    /// every frame, after layout; only changes reach the page.
+    pub fn set_tooltip(&mut self, tooltip: Option<ui::TooltipBounds>, cx: &mut Context<Self>) {
+        let hole = tooltip
+            .zip(self.page.get())
+            .filter(|_| self.shown)
+            .and_then(|(tip, page)| page_hole(tip.visible, tip.radius, page));
+        if hole == self.hole {
             return;
         }
-        self.under_tooltip = over;
-        let concealed = self.concealed();
+        self.hole = hole;
         if let State::Ready(surface) = &self.state {
-            surface.update(cx, |surface, cx| surface.set_covered(concealed, cx));
+            surface.update(cx, |surface, cx| surface.set_hole(hole, cx));
         }
-    }
-
-    fn concealed(&self) -> bool {
-        self.covered || self.under_tooltip
     }
 }
 
@@ -473,37 +470,65 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
-    /// A tooltip of the window's chrome hides the page only while it is
-    /// drawn over it, on the tab on screen, and never uncovers a page a
-    /// screen still covers.
+    /// A tooltip whose box is at `x, y, w, h`, corners of 6 px.
+    fn tip(x: f32, y: f32, w: f32, h: f32) -> Option<crate::shared::ui::TooltipBounds> {
+        Some(crate::shared::ui::TooltipBounds {
+            drawn: rect(x - 12., y - 12., w + 24., h + 24.),
+            visible: rect(x, y, w, h),
+            radius: px(6.),
+        })
+    }
+
+    /// A tooltip of the window's chrome cuts a hole in the page where it is
+    /// drawn over it, on the tab on screen; the page itself stays shown, and
+    /// the hole closes once the tooltip is gone.
     #[gpui::test]
-    fn a_chrome_tooltip_hides_the_page_only_where_it_overlaps(cx: &mut TestAppContext) {
+    fn a_chrome_tooltip_cuts_the_page_open_only_where_it_overlaps(cx: &mut TestAppContext) {
         let tower = cx.new(|cx| TowerView::serving("http://127.0.0.1:1/".into(), cx));
         cx.update(|cx| {
             tower.update(cx, |tower, cx| {
                 tower.page.set(Some(rect(0., 40., 800., 500.)));
                 tower.set_shown(true, false, cx);
-                let covered = |tower: &TowerView, cx: &gpui_kit::App| {
-                    tower.surface().unwrap().read(cx).is_covered()
+                let page = |tower: &TowerView, cx: &gpui_kit::App| {
+                    let surface = tower.surface().unwrap().read(cx);
+                    (surface.is_covered(), surface.hole())
                 };
-                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
-                assert!(covered(tower, cx), "a tooltip over the page hides it");
-                tower.set_tooltip(Some(rect(810., 60., 80., 22.)), cx);
-                assert!(!covered(tower, cx), "a tooltip clear of the page leaves it");
-                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
+                tower.set_tooltip(tip(760., 60., 80., 22.), cx);
+                assert_eq!(
+                    page(tower, cx),
+                    (
+                        false,
+                        Some(crate::features::browser::Hole {
+                            bounds: rect(760., 20., 80., 22.),
+                            radius: px(6.),
+                        })
+                    ),
+                    "a tooltip over the page cuts it open there and leaves it shown"
+                );
+                tower.set_tooltip(tip(810., 60., 80., 22.), cx);
+                assert_eq!(
+                    page(tower, cx),
+                    (false, None),
+                    "a tooltip clear of the page"
+                );
+                tower.set_tooltip(tip(760., 60., 80., 22.), cx);
                 tower.set_tooltip(None, cx);
-                assert!(!covered(tower, cx), "a dismissed tooltip reveals it");
+                assert_eq!(
+                    page(tower, cx),
+                    (false, None),
+                    "a dismissed tooltip closes it"
+                );
 
                 tower.set_shown(true, true, cx);
-                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
+                tower.set_tooltip(tip(760., 60., 80., 22.), cx);
                 tower.set_tooltip(None, cx);
-                assert!(covered(tower, cx), "a screen over the page still covers it");
+                assert!(page(tower, cx).0, "a screen over the page still covers it");
                 tower.set_shown(true, false, cx);
-                assert!(!covered(tower, cx));
+                assert_eq!(page(tower, cx), (false, None));
 
                 tower.set_shown(false, false, cx);
-                tower.set_tooltip(Some(rect(760., 60., 80., 22.)), cx);
-                assert!(!tower.under_tooltip, "a hidden tab ignores tooltips");
+                tower.set_tooltip(tip(760., 60., 80., 22.), cx);
+                assert_eq!(page(tower, cx).1, None, "a hidden tab ignores tooltips");
             });
         });
     }

@@ -40,7 +40,8 @@ pub mod automation;
 pub mod cli;
 pub mod external;
 mod surface;
-pub use surface::WebSurface;
+pub(crate) use surface::page_hole;
+pub use surface::{Hole, WebSurface};
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -1066,6 +1067,15 @@ impl BrowserPanel {
         self.cover(cx);
     }
 
+    /// A tooltip of the window's chrome (a rail's) is drawn over `hole` of
+    /// the page (page coordinates, see [`page_hole`]), or none is:
+    /// the page is cut open there instead of hiding (see
+    /// [`WebSurface::set_hole`]).
+    pub(crate) fn set_page_hole(&mut self, hole: Option<Hole>, cx: &mut Context<Self>) {
+        self.surface
+            .update(cx, |surface, cx| surface.set_hole(hole, cx));
+    }
+
     /// The page's native view hides under a screen and under the profile
     /// chooser (it would draw over both).
     fn cover(&mut self, cx: &mut Context<Self>) {
@@ -1251,7 +1261,8 @@ impl BrowserPanel {
             .tooltip(move |window, cx| {
                 let tip = ui::tooltip(label.clone()).build(window, cx);
                 let geometry = geometry.clone();
-                ui::measured_tooltip(tip, move |bounds| geometry.tooltip.set(Some(bounds)), cx)
+                // The whole drawn element, margin included, as before.
+                ui::measured_tooltip(tip, move |tip| geometry.tooltip.set(Some(tip.drawn)), cx)
             })
     }
 

@@ -10,14 +10,15 @@ struct ShortcutDrag(LayoutTool);
 
 /// A shortcut's tooltip that records where it is drawn in `drawn`
 /// ([`Workspace::rail_tooltip`]): it opens over the panes, and a native page
-/// there (Tower, a browser card) would otherwise cover it.
+/// there (Tower, a browser card), which would otherwise cover it, is cut
+/// open where it is drawn.
 fn measured_rail_tooltip(
     tip: AnyView,
-    drawn: &Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    drawn: &Rc<std::cell::Cell<Option<ui::TooltipBounds>>>,
     cx: &mut App,
 ) -> AnyView {
     let drawn = drawn.clone();
-    ui::measured_tooltip(tip, move |bounds| drawn.set(Some(bounds)), cx)
+    ui::measured_tooltip(tip, move |tip| drawn.set(Some(tip)), cx)
 }
 
 impl Workspace {

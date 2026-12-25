@@ -680,8 +680,8 @@ pub struct Workspace {
     browser_dock_room: Rc<stages::BrowserDockRoom>,
     /// Where a rail (or title-bar) shortcut drew its tooltip this frame:
     /// reset before each frame is laid out, set while one is drawn. Native
-    /// pages under it hide, or they would cover it.
-    rail_tooltip: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// pages under it are cut open there, or they would cover it.
+    rail_tooltip: Rc<std::cell::Cell<Option<ui::TooltipBounds>>>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,

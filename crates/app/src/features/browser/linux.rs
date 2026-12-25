@@ -163,6 +163,9 @@ pub(super) struct NativeView {
     _context: Option<wry::WebContext>,
     /// Where it was last placed, and whether it showed.
     placed: Option<(Bounds<Pixels>, u32, bool)>,
+    /// Cut out of the page (page coordinates, logical px), see
+    /// [`Self::set_hole`].
+    hole: Option<super::Hole>,
 }
 
 impl NativeView {
@@ -208,6 +211,7 @@ impl NativeView {
             _flush_display: FlushDisplay(display),
             _context: context,
             placed: None,
+            hole: None,
         })
     }
 
@@ -216,10 +220,67 @@ impl NativeView {
         if self.placed == Some((bounds, scale.to_bits(), visible)) {
             return;
         }
+        let resized = self
+            .placed
+            .is_none_or(|(placed, s, _)| placed.size != bounds.size || s != scale.to_bits());
         // Showing the GTK root can trigger a fresh allocation; size it afterwards.
         let _ = self.webview.set_visible(visible);
         let _ = self.webview.set_bounds(x11_rect(bounds, scale));
         self.placed = Some((bounds, scale.to_bits(), visible));
+        // The shape is as big as the page was: a resized one needs a new one.
+        if resized && self.hole.is_some() && !self.cut_hole() {
+            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip");
+        }
+    }
+
+    /// Cut `hole` (page coordinates, logical px) out of the page, or close
+    /// the one cut (`None`); false when it can't be cut. The X window wry
+    /// put the page in (a child of the app's) is shaped to its rect minus
+    /// the hole (X Shape extension, through GDK): the app's window, and the
+    /// tooltip GPUI draws there, show through, and WebKit's windows under it
+    /// are clipped too. X shapes are rectangles, so the hole's rounded
+    /// corners are stepped a row at a time ([`super::surface::rounded_bands`]).
+    pub(super) fn set_hole(&mut self, hole: Option<super::Hole>) -> bool {
+        self.hole = hole;
+        self.cut_hole()
+    }
+
+    fn cut_hole(&self) -> bool {
+        use gtk::prelude::WidgetExt as _;
+        use wry::WebViewExtUnix as _;
+        // The page's GTK window, whose GDK window is wry's X container.
+        let Some(container) = self.webview.webview().toplevel().and_then(|w| w.window()) else {
+            return self.hole.is_none();
+        };
+        let Some(hole) = self.hole else {
+            container.shape_combine_region(None, 0, 0);
+            return true;
+        };
+        // Not placed yet: the first placement cuts it.
+        let Some((page, scale, _)) = self.placed else {
+            return true;
+        };
+        let scale = f32::from_bits(scale);
+        // GDK counts in its own units: device pixels over its scale (wry's
+        // `set_bounds` converts the same way).
+        let gdk = self.webview.webview().scale_factor().max(1);
+        // The window's own size, as `place` gave it.
+        let full: wry::dpi::PhysicalSize<i32> = x11_rect(page, scale).size.to_physical(1.);
+        let region = gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(
+            0,
+            0,
+            ceil_div(full.width, gdk),
+            ceil_div(full.height, gdk),
+        ));
+        let cut = super::surface::device_hole(hole, scale / gdk as f32);
+        for (x, y, width, height) in super::surface::rounded_bands(cut) {
+            let band = gtk::cairo::RectangleInt::new(x, y, width, height);
+            if region.subtract_rectangle(&band).is_err() {
+                return false;
+            }
+        }
+        container.shape_combine_region(Some(&region), 0, 0);
+        true
     }
 
     pub(super) fn load_url(&self, url: &str) {
@@ -285,6 +346,11 @@ fn start_rect() -> wry::Rect {
         position: wry::dpi::PhysicalPosition::new(0, 0).into(),
         size: wry::dpi::PhysicalSize::new(1u32, 1u32).into(),
     }
+}
+
+/// `n / d` rounded up, for `d > 0`.
+fn ceil_div(n: i32, d: i32) -> i32 {
+    -(-n).div_euclid(d)
 }
 
 fn x11_rect(bounds: Bounds<Pixels>, scale: f32) -> wry::Rect {
