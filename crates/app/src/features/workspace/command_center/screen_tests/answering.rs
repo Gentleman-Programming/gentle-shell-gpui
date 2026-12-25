@@ -188,6 +188,11 @@ fn what_was_written_for_a_question_that_went_is_a_message(cx: &mut TestAppContex
     home.types("Rosa");
     home.redraw();
     home.says("no longer waiting");
+    home.click("command-center-send");
+    home.redraw();
+    // Nothing to answer: the button is off.
+    home.quiet_about("That question is gone or changed");
+    assert_eq!(home.message(), "Rosa");
     home.click("command-center-send-instead");
     assert_eq!(home.sent(ONE, 2), [json!(["w", "x"]), json!("Rosa")]);
     assert_eq!(home.message(), "");

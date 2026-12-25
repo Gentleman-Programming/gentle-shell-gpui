@@ -4541,7 +4541,7 @@
   "keymap.action.gentle::ActivateTab9": "Activate tab 9",
   "keymap.action.gentle::ActualSize": "Actual size",
   "keymap.action.gentle::BrowseTabs": "Browse tabs",
-  "keymap.action.gentle::ShowCommandCenter": "Show the Command center, or go back",
+  "keymap.action.gentle::ShowCommandCenter": "Show command center",
   "keymap.action.gentle::CloseOverlay": "Close overlay",
   "keymap.action.gentle::ClosePane": "Close pane",
   "keymap.action.gentle::CloseTab": "Close tab",

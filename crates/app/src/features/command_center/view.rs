@@ -391,6 +391,8 @@ impl CommandCenter {
             Some(_) => "command_center.answer",
             None => "command_center.send",
         };
+        // The panel offers to send the words as a message instead.
+        let gone = self.answering().is_some() && matches!(self.standing(cx), Standing::Gone);
         v_flex()
             .debug_selector(|| "command-center-talk".into())
             .flex_none()
@@ -431,6 +433,7 @@ impl CommandCenter {
                             )
                             .child(
                                 main_button("command-center-send", language::text(cx, send))
+                                    .disabled(gone)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.send(window, cx)),
                                     ),
