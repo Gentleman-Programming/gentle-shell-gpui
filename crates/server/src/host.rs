@@ -296,6 +296,99 @@ fn notify_write_probe(dir: &Path) -> Option<Arc<NotifyWriteProbe>> {
         .cloned()
 }
 
+/// The phone access settings `serve` starts with: the saved switch and
+/// proxy, replaced by what `options` give. The proxy options replace the
+/// saved settings once saved; until then it doesn't serve, and a `web`
+/// message with them saves them again. The switch given counts once
+/// saved; saved settings that can't be used stay as they are, to be
+/// fixed, and so does the switch.
+fn start_web_settings(
+    paths: &Paths,
+    options: &Options,
+) -> (tailnet::Switch, WebProxy, Option<String>) {
+    let web_file = paths.dir.join("web.json");
+    let (saved_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    let mut web_switch = saved_switch;
+    // The identity the saved settings name, for the options that replace
+    // them: the phones enrolled for another owner hear no more.
+    let saved_identity = saved_proxy
+        .as_ref()
+        .ok()
+        .map(|saved| (saved.identity_header.clone(), saved.owner.clone()));
+    let (mut web_proxy, mut web_invalid) = match saved_proxy {
+        Ok(proxy) => (proxy, None),
+        Err(why) => (WebProxy::default(), Some(why)),
+    };
+    if options.web.is_some() || options.proxy.is_some() {
+        if let Some(port) = options.web {
+            web_switch = tailnet::Switch {
+                enabled: true,
+                port,
+            };
+        }
+        match &options.proxy {
+            // The proxy options replace the saved settings once saved; until
+            // then it doesn't serve, and a `web` message with them saves
+            // them again.
+            Some(proxy) => {
+                // The owner changed with these options: the phones
+                // enrolled for the old one are not the new owner's. Their
+                // subscriptions are cleared for good before the change is
+                // accepted, so a restart can never load them again; a
+                // clearing that can't be persisted refuses the change and
+                // the saved settings stay.
+                let owner_changed = match &saved_identity {
+                    Some((header, owner)) => {
+                        *header != proxy.identity_header || *owner != proxy.owner
+                    }
+                    // Settings that can't be used are replaced.
+                    None => true,
+                };
+                let revocation = if owner_changed {
+                    web::clear_subscriptions(&paths.dir)
+                } else {
+                    Ok(())
+                };
+                match revocation {
+                    Err(error) => {
+                        web_invalid = Some(format!(
+                            "could not clear the push subscriptions of the previous owner: {error:#}"
+                        ));
+                    }
+                    Ok(()) => match web::write_settings(&web_file, web_switch, proxy) {
+                        Ok(()) => {
+                            web_proxy = proxy.clone();
+                            web_invalid = None;
+                        }
+                        Err(error) => {
+                            web_invalid = Some(format!(
+                                "could not save the phone access settings: {error:#}"
+                            ));
+                        }
+                    },
+                }
+            }
+            // The switch given counts once saved; saved settings that can't
+            // be used stay as they are, to be fixed, and so does the switch.
+            None => {
+                let saved = web_invalid.is_none()
+                    && web::write_settings(&web_file, web_switch, &web_proxy)
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "could not save the phone access switch, so it stays as \
+                                 saved: {error:#}"
+                            );
+                        })
+                        .is_ok();
+                if !saved {
+                    web_switch = saved_switch;
+                }
+            }
+        }
+    }
+    (web_switch, web_proxy, web_invalid)
+}
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
@@ -328,71 +421,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         None => None,
     };
     // With --web it serves the phone while host; else as last switched.
-    let web_file = paths.dir.join("web.json");
-    let (saved_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
-    let mut web_switch = saved_switch;
-    // The identity the saved settings name, for the options that replace
-    // them: the phones enrolled for another owner hear no more.
-    let saved_identity = saved_proxy
-        .as_ref()
-        .ok()
-        .map(|saved| (saved.identity_header.clone(), saved.owner.clone()));
-    let (mut web_proxy, mut web_invalid) = match saved_proxy {
-        Ok(proxy) => (proxy, None),
-        Err(why) => (WebProxy::default(), Some(why)),
-    };
-    if options.web.is_some() || options.proxy.is_some() {
-        if let Some(port) = options.web {
-            web_switch = tailnet::Switch {
-                enabled: true,
-                port,
-            };
-        }
-        match &options.proxy {
-            // The proxy options replace the saved settings once saved; until
-            // then it doesn't serve, and a `web` message with them saves
-            // them again.
-            Some(proxy) => match web::write_settings(&web_file, web_switch, proxy) {
-                Ok(()) => {
-                    // The owner changed with these options: the phones
-                    // enrolled for the old one are not the new owner's.
-                    let owner_changed = match &saved_identity {
-                        Some((header, owner)) => {
-                            *header != proxy.identity_header || *owner != proxy.owner
-                        }
-                        // Settings that can't be used are replaced.
-                        None => true,
-                    };
-                    if owner_changed {
-                        web::clear_subscriptions(&paths.dir);
-                    }
-                    web_proxy = proxy.clone();
-                    web_invalid = None;
-                }
-                Err(error) => {
-                    web_invalid = Some(format!(
-                        "could not save the phone access settings: {error:#}"
-                    ));
-                }
-            },
-            // The switch given counts once saved; saved settings that can't
-            // be used stay as they are, to be fixed, and so does the switch.
-            None => {
-                let saved = web_invalid.is_none()
-                    && web::write_settings(&web_file, web_switch, &web_proxy)
-                        .inspect_err(|error| {
-                            eprintln!(
-                                "could not save the phone access switch, so it stays as \
-                                 saved: {error:#}"
-                            );
-                        })
-                        .is_ok();
-                if !saved {
-                    web_switch = saved_switch;
-                }
-            }
-        }
-    }
+    let (web_switch, web_proxy, web_invalid) = start_web_settings(paths, options);
     if let Some(why) = &web_invalid {
         eprintln!("{why}");
     }
@@ -2019,9 +2048,10 @@ impl Server {
     /// as it is set, while this machine is the host. Its hub runs only while
     /// it serves; failing to (its port taken), it is tried again every
     /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
-    /// same prefix. A change is applied only once saved: one that can't be
-    /// leaves everything as it was, says why (`error`), and is tried again
-    /// when asked again. While the saved proxy settings can't be used, only
+    /// same prefix. A change is applied only once saved — and, when the
+    /// owner changes, only once the old owner's subscriptions are revoked
+    /// for good: one that can't be leaves everything as it was, says why
+    /// (`error`), and is tried again when asked again. While the saved proxy settings can't be used, only
     /// new ones are taken; until then it doesn't serve and says why. Every
     /// local client is told how it stands.
     fn apply_web(
@@ -2053,6 +2083,25 @@ impl Server {
             let proxy = proxy.unwrap_or_else(|| web.proxy.clone());
             if (switch, &proxy) != (web.switch, &web.proxy) || web.invalid.is_some() {
                 let file = self.paths.dir.join("web.json");
+                // The saved owner changed: the phones enrolled for the old
+                // one are not the new owner's. Their subscriptions are
+                // cleared for good before the change is accepted, so a
+                // restart can never load them again; a clearing that can't
+                // be persisted refuses the change, leaving everything as
+                // it was.
+                if (web.proxy.identity_header != proxy.identity_header
+                    || web.proxy.owner != proxy.owner)
+                    && let Err(error) = web::clear_subscriptions(&self.paths.dir)
+                {
+                    let why = format!(
+                        "could not clear the push subscriptions of the previous owner: {error:#}"
+                    );
+                    eprintln!("{why}");
+                    web.error = Some(why);
+                    drop(web);
+                    self.tell_local(&self.hosting_message());
+                    return;
+                }
                 if let Err(error) = web::write_settings(&file, switch, &proxy) {
                     let why = format!("could not save the phone access settings: {error:#}");
                     eprintln!("{why}");
@@ -2060,14 +2109,6 @@ impl Server {
                     drop(web);
                     self.tell_local(&self.hosting_message());
                     return;
-                }
-                // The saved owner changed: the phones enrolled for the old
-                // one are not the new owner's, and hear no more of its
-                // sessions; dropped before it serves with the new settings.
-                if web.proxy.identity_header != proxy.identity_header
-                    || web.proxy.owner != proxy.owner
-                {
-                    web::clear_subscriptions(&self.paths.dir);
                 }
                 web.switch = switch;
                 web.proxy = proxy;
@@ -6267,6 +6308,167 @@ mod tests {
         );
         assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clearing of the old owner's subscriptions that can't be
+    /// persisted refuses the owner change (the `web` message path): the
+    /// previous settings stay and nothing is saved; once the clearing can
+    /// be persisted, the retry takes the change and a store loaded from
+    /// the folder afterwards — a restart — has none of the old owner's.
+    #[test]
+    fn an_owner_change_whose_clearing_cannot_be_persisted_is_refused() {
+        #[cfg(unix)]
+        let server = test_server("web-owner-refuse", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-owner-refuse");
+        let dir = server.paths.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("web-push.json");
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&file).unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // clearing cannot be persisted.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let proxy = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("me@example.com".into()),
+            ..WebProxy::default()
+        };
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        let web = server.web.lock().unwrap();
+        assert!(
+            web.error
+                .as_deref()
+                .is_some_and(|why| why.contains("could not clear the push subscriptions")),
+            "the refused change says why: {:?}",
+            web.error
+        );
+        assert_eq!(
+            web.proxy,
+            WebProxy::default(),
+            "the refused change leaves the settings as they were"
+        );
+        drop(web);
+        assert!(
+            !dir.join("web.json").exists(),
+            "the refused change saves no settings"
+        );
+        // Once the file can be written again, the retry clears the old
+        // subscriptions and takes the change.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &kept).unwrap();
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        assert_eq!(
+            server.web.lock().unwrap().proxy,
+            proxy,
+            "the retry takes the change"
+        );
+        assert_eq!(
+            web::read_settings(&dir.join("web.json"), web::DEFAULT_PORT),
+            (
+                tailnet::Switch {
+                    enabled: true,
+                    port: 8080
+                },
+                Ok(proxy)
+            )
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "a store loaded after the retry — a restart — has none of the old owner's"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The `run` path refuses an owner change whose clearing of the old
+    /// subscriptions can't be persisted: the saved settings stay and are
+    /// not replaced; once the clearing can be persisted, the retry takes
+    /// the change and a store loaded from the folder afterwards — a
+    /// restart — has none of the old owner's.
+    #[test]
+    fn run_options_refuse_an_owner_change_whose_clearing_cannot_be_persisted() {
+        let dir = std::env::temp_dir().join(format!("gss-web-run-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+        let old = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("old@example.com".into()),
+            ..WebProxy::default()
+        };
+        let switch = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        web::write_settings(&dir.join("web.json"), switch, &old).unwrap();
+        let file = dir.join("web-push.json");
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&file).unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // clearing cannot be persisted.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let new = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("new@example.com".into()),
+            ..WebProxy::default()
+        };
+        let options = Options::parse(
+            &[
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let (kept_switch, kept_proxy, invalid) = start_web_settings(&paths, &options);
+        assert!(
+            invalid
+                .as_deref()
+                .is_some_and(|why| why.contains("could not clear the push subscriptions")),
+            "the refused change says why: {invalid:?}"
+        );
+        assert_eq!(kept_proxy, old, "the saved settings stay");
+        assert_eq!(kept_switch, switch);
+        assert_eq!(
+            web::read_settings(&dir.join("web.json"), web::DEFAULT_PORT).1,
+            Ok(old),
+            "the refused change saves no settings"
+        );
+        // Once the file can be written again, the retry clears the old
+        // subscriptions and takes the change.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &kept).unwrap();
+        let (switch, proxy, invalid) = start_web_settings(&paths, &options);
+        assert_eq!(invalid, None);
+        assert_eq!(proxy, new);
+        assert_eq!(
+            switch,
+            tailnet::Switch {
+                enabled: true,
+                port: 8080
+            }
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "a store loaded after the retry — a restart — has none of the old owner's"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Once the server starts stopping it no longer saves phone access

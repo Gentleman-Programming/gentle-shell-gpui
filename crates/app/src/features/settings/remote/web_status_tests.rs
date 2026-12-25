@@ -8,6 +8,7 @@ use gpui_kit::{
     Context, IntoElement, ParentElement as _, Render, TestAppContext, VisualTestContext, Window,
     div,
 };
+use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::WebStatus;
 
 /// The server's report of a phone access change it couldn't save, worded
@@ -22,6 +23,11 @@ const REFUSED_ES: &str = "El acceso desde el teléfono está apagado: could not 
 const STILL_EN: &str = "Could not save the new settings. Phone access is still running with the previous configuration: could not save the phone access settings: the folder is read-only";
 const STILL_ES: &str = "No se pudieron guardar los nuevos ajustes. El acceso desde el teléfono sigue funcionando con la configuración anterior: could not save the phone access settings: the folder is read-only";
 const SERVING_EN: &str = "Local Phone access server is ready. To connect your phone, configure Tailscale Serve and check the link.";
+/// What the serving status says while the server serves behind the
+/// owner's own proxy, per language: no tailscale serve wording, since
+/// the owner's proxy is what reaches the phone.
+const SERVING_PROXY_EN: &str = "Phone access server is ready behind your own proxy. To connect your phone, point your proxy at the address below.";
+const SERVING_PROXY_ES: &str = "El servidor de acceso desde el teléfono está listo detrás de tu propio proxy. Para conectar el teléfono, apunta tu proxy a la dirección de abajo.";
 
 fn status(on: bool, error: Option<&str>) -> WebStatus {
     WebStatus {
@@ -148,5 +154,60 @@ fn phone_access_on_without_an_error_shows_serving(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds(serving).is_some(),
         "the serving status must stay"
+    );
+}
+
+/// The switch's hint names the active mode: the owner's own proxy while
+/// the server serves with an identity header, the tailscale serve
+/// wording otherwise — and while the server has said nothing yet.
+#[test]
+fn the_switch_hint_names_the_active_mode() {
+    let proxied = WebStatus {
+        proxy: WebProxy {
+            identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
+            ..Default::default()
+        },
+        ..status(true, None)
+    };
+    assert_eq!(
+        super::web_switch_hint_key(Some(&proxied)),
+        "settings.remote.web.switch_hint_proxy"
+    );
+    assert_eq!(
+        super::web_switch_hint_key(Some(&status(true, None))),
+        "settings.remote.web.switch_hint"
+    );
+    assert_eq!(
+        super::web_switch_hint_key(None),
+        "settings.remote.web.switch_hint"
+    );
+}
+
+/// While the server serves behind the owner's own proxy (an identity
+/// header set), the serving status names that mode instead of the
+/// tailscale serve wording, in both languages.
+#[gpui::test]
+fn serving_behind_the_own_proxy_does_not_say_tailscale(cx: &mut TestAppContext) {
+    let (row, cx) = open(
+        cx,
+        WebStatus {
+            proxy: WebProxy {
+                identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
+                ..Default::default()
+            },
+            ..status(true, None)
+        },
+    );
+    assert!(cx.debug_bounds("remote-error-notice").is_none());
+    let serving = detail(SERVING_PROXY_EN);
+    assert!(
+        cx.debug_bounds(serving).is_some(),
+        "behind the owner's own proxy the status must not say tailscale serve, in English"
+    );
+    shown_in(&row, "es", cx);
+    let serving = detail(SERVING_PROXY_ES);
+    assert!(
+        cx.debug_bounds(serving).is_some(),
+        "behind the owner's own proxy the status must not say tailscale serve, in Spanish"
     );
 }
