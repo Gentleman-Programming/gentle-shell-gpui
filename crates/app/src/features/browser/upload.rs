@@ -24,6 +24,9 @@ use super::automation::{EVAL, SCRIPT, as_text, call, evaluate, next_id, started}
 /// huge script.
 const PART: u64 = 4 << 20;
 
+/// Bytes read to tell a file's type.
+const HEAD: u64 = 4 << 10;
+
 /// A file ready to send: what the input checks of it, and its content.
 struct Prepared {
     name: String,
@@ -31,11 +34,13 @@ struct Prepared {
     content: Box<dyn std::io::Read + Send>,
 }
 
-fn mime_of(name: &str) -> Option<String> {
-    let (kind, _) = gtk::gio::content_type_guess(Some(name), &[]);
+/// The type of the file `name` that starts with `head`: an extension alone can
+/// belong to several types (`.png` is also an animated PNG).
+fn mime_of(name: &str, head: &[u8]) -> Option<String> {
+    let (kind, _) = gtk::gio::content_type_guess(Some(name), head);
     gtk::gio::content_type_get_mime_type(&kind)
         .map(|mime| mime.to_string())
-        // What GIO makes of an unknown extension without the content.
+        // What GIO makes of an empty file whose extension doesn't tell.
         .filter(|mime| mime != "application/x-zerosize")
 }
 
@@ -45,7 +50,7 @@ fn prepare(files: Vec<UploadFile>) -> Result<Vec<Prepared>, Value> {
     files
         .into_iter()
         .map(|file| {
-            let (name, content): (_, Box<dyn std::io::Read + Send>) = match file {
+            let (name, mut content): (_, Box<dyn std::io::Read + Send>) = match file {
                 UploadFile::Path(path) => {
                     let bad = |why: &str| error("bad_file", format!("{path}: {why}"));
                     if !Path::new(&path).is_absolute() {
@@ -75,10 +80,16 @@ fn prepare(files: Vec<UploadFile>) -> Result<Vec<Prepared>, Value> {
                     (name, Box::new(std::io::Cursor::new(bytes)))
                 }
             };
+            let mut head = Vec::new();
+            content
+                .by_ref()
+                .take(HEAD)
+                .read_to_end(&mut head)
+                .map_err(|e| error("bad_file", format!("{name}: {e}")))?;
             Ok(Prepared {
-                mime: mime_of(&name),
+                mime: mime_of(&name, &head),
                 name,
-                content,
+                content: Box::new(std::io::Cursor::new(head).chain(content)),
             })
         })
         .collect()
@@ -207,7 +218,8 @@ async fn give(
 #[cfg(test)]
 mod tests {
     // Named: `super::*` would bring GPUI's `test` macro over the standard one.
-    use super::{UploadFile, prepare};
+    use super::{STANDARD, UploadFile, prepare};
+    use base64::Engine as _;
     use std::io::Read as _;
 
     #[test]
@@ -222,13 +234,45 @@ mod tests {
         assert_eq!(content, b"hi");
         assert_eq!(files[0].name, "a.csv");
         assert_eq!(files[0].mime.as_deref(), Some("text/csv"));
-        assert_eq!(super::mime_of("a.unknown-kind"), None);
+        assert_eq!(super::mime_of("a.unknown-kind", b""), None);
         let bad = UploadFile::Content {
             name: "a".into(),
             base64: "%%".into(),
         };
         let answer = prepare(vec![bad]).err().unwrap();
         assert_eq!(answer["error"]["kind"], "bad_content");
+    }
+
+    /// `.png` alone could also be an animated PNG, and `.json` or `.html`
+    /// share their extension with other types: GIO has to see the content.
+    #[test]
+    fn a_shared_extension_gets_its_type_from_the_content() {
+        let png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap();
+        // Longer than what is read for the type, to see that nothing is lost.
+        let json = format!("{{\"a\": \"{}\"}}", "b".repeat(10_000)).into_bytes();
+        for (name, sent, mime) in [
+            ("a.png", png, "image/png"),
+            ("a.json", json, "application/json"),
+        ] {
+            let path = std::env::temp_dir().join(format!("upload-{}-{name}", std::process::id()));
+            std::fs::write(&path, &sent).unwrap();
+            let files = prepare(vec![
+                UploadFile::Path(path.to_str().unwrap().into()),
+                UploadFile::Content {
+                    name: name.into(),
+                    base64: STANDARD.encode(&sent),
+                },
+            ]);
+            std::fs::remove_file(&path).unwrap();
+            for mut file in files.unwrap_or_else(|answer| panic!("{answer}")) {
+                assert_eq!(file.mime.as_deref(), Some(mime), "{}", file.name);
+                let mut content = Vec::new();
+                file.content.read_to_end(&mut content).unwrap();
+                assert!(content == sent, "{} changed", file.name);
+            }
+        }
     }
 
     #[test]
