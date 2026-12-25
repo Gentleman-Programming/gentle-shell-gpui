@@ -82,7 +82,7 @@ pub(super) fn preview(text: &str) -> SharedString {
 impl SessionView {
     /// Glide to transcript item `ix` (one of your messages).
     fn glide_to_item(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.start_glide(Target::Row(ix + 1), cx);
+        self.start_glide(Target::Row(self.list.item_row(ix)), cx);
     }
 
     fn start_glide(&mut self, target: Target, cx: &mut Context<Self>) {
@@ -356,8 +356,10 @@ impl SessionView {
         // The message you are reading: the last one that starts above the
         // pane's upper third (by its position among the marks).
         let reading = offset + viewport / 3.;
-        let read =
-            marks.partition_point(|(ix, _)| tops.get(ix + 1).is_some_and(|top| *top <= reading));
+        let read = marks.partition_point(|(ix, _)| {
+            let top = tops.get(self.list.item_row(*ix));
+            top.is_some_and(|top| *top <= reading)
+        });
         let current = read.checked_sub(1).or((!marks.is_empty()).then_some(0));
         // The drawn mark standing for message `mark`.
         let drawn = |mark: usize| {

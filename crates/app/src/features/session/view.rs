@@ -60,7 +60,7 @@ pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::{PathLookup, ToolPath};
 pub(super) use transcript_list::TranscriptList;
-use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};
+use transcript_list::{GroupRow, HeaderKey, HistoryAnchor, Prepared, Row, Tail};
 
 /// How long a finished answer's petal line takes to draw back and fade.
 const ANSWER_FADE: Duration = Duration::from_millis(500);
@@ -184,6 +184,17 @@ fn has_mermaid(text: &str) -> bool {
     text.contains("```mermaid") || text.contains("~~~mermaid")
 }
 
+/// A piece of an answer's text as its column shows it: fading in with
+/// `alpha` when it just ended, a step away from a thought before it.
+fn answer_text(view: impl IntoElement, alpha: f32, after_thought: bool) -> Div {
+    div()
+        .opacity(alpha)
+        .when(after_thought, |d| d.pt(rems(8. / 16.)))
+        .text_size(rems(14. / 16.))
+        .text_color(ui::fg())
+        .child(view)
+}
+
 /// What the renderer needs to know from the app, read once per sync.
 pub(super) struct DiagramEnv {
     dark: bool,
@@ -243,9 +254,13 @@ impl SessionView {
     /// Capture at projection time, not request time: the reader may still
     /// be scrolling while a page is in flight. Row zero is the header.
     pub(super) fn history_capture_anchor(&mut self) {
-        let mut top = self.list.state().logical_scroll_top();
-        top.item_ix = top.item_ix.max(1);
-        self.list.history_anchor = Some(top);
+        let top = self.list.state().logical_scroll_top();
+        let (item, part) = self.list.item_at(top.item_ix.max(1));
+        self.list.history_anchor = Some(HistoryAnchor {
+            item,
+            part,
+            offset: top.offset_in_item,
+        });
     }
 
     pub(super) fn history_restore_anchor(&mut self, row_delta: isize, cx: &mut Context<Self>) {
@@ -271,14 +286,23 @@ impl SessionView {
             .into_iter()
             .filter_map(|(ix, block, part)| retained(ix).map(|ix| (ix, block, part)))
             .collect();
-        if let Some(mut top) = self.list.history_anchor.take() {
-            if let Some(ix) = retained(top.item_ix - 1) {
-                top.item_ix = ix + 1;
+        if let Some(anchor) = self.list.history_anchor.take() {
+            let (item_ix, offset_in_item) = if let Some(ix) = retained(anchor.item) {
+                // A page can bring more of the answer, cut elsewhere.
+                let last = self.list.parts(ix).len().saturating_sub(1);
+                (
+                    self.list.item_row(ix) + anchor.part.min(last),
+                    anchor.offset,
+                )
+            } else if row_delta < 0 {
+                (0, px(0.))
             } else {
-                top.item_ix = if row_delta < 0 { 0 } else { count };
-                top.offset_in_item = px(0.);
-            }
-            self.list.state().scroll_to(top);
+                (self.list.item_row(count) - 1, px(0.))
+            };
+            self.list.state().scroll_to(ListOffset {
+                item_ix,
+                offset_in_item,
+            });
         }
         cx.notify();
     }
@@ -297,6 +321,7 @@ impl SessionView {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
                 self.markdown.clear();
+                self.slices.clear();
                 self.expanded_code.clear();
                 self.list.forget_items();
                 // Keyed by item index: they would time or fade other items.
@@ -310,9 +335,14 @@ impl SessionView {
             }
             let from = dirty.from.min(self.transcript.items.len());
             self.segment_plans.get_mut().retain(|&(ix, _), _| ix < from);
+            self.slices.retain(|&(ix, _, _), _| ix < from);
             self.sync_markdown(from, cx);
             self.track_live(from);
             self.list.prepare(&self.transcript.items, from);
+            // An answer that just ended in several rows drops the state of
+            // its whole text.
+            self.markdown
+                .retain(|&(ix, block), _| ix < from || !self.list.is_cut(ix, block));
             self.sync_tool_paths(from, dirty.reset, cx);
             // Items from `from` on were re-weighed as ordinary text: a
             // confirmed skill row stays weighed collapsed (same `original`
@@ -429,6 +459,7 @@ impl SessionView {
                 for (block_ix, block) in blocks.iter().enumerate() {
                     if let Block::Text(text) = block
                         && !self.markdown.contains_key(&(ix, block_ix))
+                        && !self.list.is_cut(ix, block_ix)
                     {
                         let shown = shown_markdown(&self.diagrams, &env, text, &mut jobs);
                         ensure_markdown_block(
@@ -495,12 +526,6 @@ impl SessionView {
         segment_key: (usize, usize),
         cx: &Context<Self>,
     ) -> ContextMenu<Stateful<Div>> {
-        let diagrams = self.diagrams.clone();
-        let blocks = if has_mermaid(text) {
-            gentle_core::markdown::mermaid_blocks(text).len()
-        } else {
-            0
-        };
         // Mermaid's displayed text can differ from its source. Keep the whole
         // native view in that case rather than applying source offsets to it.
         let plan = if has_mermaid(text) {
@@ -519,6 +544,27 @@ impl SessionView {
             }
             entry.1.clone()
         };
+        self.planned_view(state, text, plan, (segment_key.0, segment_key.1, 0), id, cx)
+    }
+
+    /// [`Self::markdown_view`] with its `plan` made. `text` starts `offset`
+    /// bytes into the block it belongs to: an answer's code cards keep their
+    /// names and folds whether or not it is cut into rows.
+    fn planned_view(
+        &self,
+        state: &Entity<TextViewState>,
+        text: &str,
+        plan: gentle_core::markdown::MarkdownPlan,
+        (item, block_ix, offset): (usize, usize, usize),
+        id: impl Into<ElementId>,
+        cx: &Context<Self>,
+    ) -> ContextMenu<Stateful<Div>> {
+        let diagrams = self.diagrams.clone();
+        let blocks = if has_mermaid(text) {
+            gentle_core::markdown::mermaid_blocks(text).len()
+        } else {
+            0
+        };
         // A remote answer names the host's paths, never this computer's.
         let local_paths = |view: TextView| {
             view.plugin(paths::AnswerPaths {
@@ -535,7 +581,8 @@ impl SessionView {
             {
                 for segment in segments {
                     let code = segment.kind == gentle_core::markdown::SegmentKind::Code;
-                    let key = (segment_key.0, segment_key.1, segment.range.start);
+                    let at = offset + segment.range.start;
+                    let key = (item, block_ix, at);
                     let block = if code {
                         use gpui_kit::base::text::editor_host::{BlockNode, parse_markdown};
                         parse_markdown(&text[segment.range.clone()], Arc::default())
@@ -563,7 +610,7 @@ impl SessionView {
                     let view = TextView::markdown(
                         SharedString::from(format!(
                             "answer-segment-{}-{}-{}-{}",
-                            segment_key.0, segment_key.1, segment.range.start, open
+                            item, block_ix, at, open
                         )),
                         source,
                     )
@@ -581,7 +628,7 @@ impl SessionView {
                                 div()
                                     .id(SharedString::from(format!(
                                         "answer-code-card-{}-{}-{}",
-                                        segment_key.0, segment_key.1, segment.range.start
+                                        item, block_ix, at
                                     )))
                                     .w_full()
                                     .min_w_0()
@@ -745,7 +792,10 @@ impl SessionView {
         let id = id.into();
         column
             .id(id.clone())
-            .debug_selector(|| format!("answer-{}-{}", segment_key.0, segment_key.1))
+            .debug_selector(move || match offset {
+                0 => format!("answer-{item}-{block_ix}"),
+                _ => format!("answer-{item}-{block_ix}-{offset}"),
+            })
             .children(crate::features::files::mermaid_banner(blocks, id, cx))
             .context_menu(move |menu, window, cx| {
                 let text = gpui_kit::base::TextSelection::selected_text(window, cx);
@@ -1428,6 +1478,90 @@ impl SessionView {
 
     // ── Transcript ─────────────────────────────────────────────────────────
 
+    /// Row `part` of answer `ix`, which is cut into several: what
+    /// [`Self::render_item`] draws of it in one, only this piece.
+    fn render_part(&mut self, ix: usize, part: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_markdown(ix, cx);
+        let parts = self.list.parts(ix);
+        let last = part + 1 == parts.len();
+        let (Some(row), Some(Item::Assistant { blocks, error, .. })) =
+            (parts.get(part), self.transcript.items.get(ix))
+        else {
+            return div().into_any_element();
+        };
+        let key = (ix, row.block, row.slice.range.start);
+        let slice = match blocks.get(row.block) {
+            Some(Block::Text(text)) => &text[row.slice.range.clone()],
+            _ => return div().into_any_element(),
+        };
+        self.slices.entry(key).or_insert_with(|| {
+            (
+                cx.new(|cx| TextViewState::markdown(slice, cx)),
+                gentle_core::markdown::segment_source(slice),
+            )
+        });
+        let settle = self.answer_settle(ix, false);
+        let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
+        let show_thinking = self.list.thinking();
+        let mut after_thought = false;
+        let mut column = v_flex().w_full().gap_3();
+        for block_ix in row.blocks.clone() {
+            let view = match &blocks[block_ix] {
+                Block::Text(_) if block_ix == row.block => {
+                    let (state, plan) = &self.slices[&key];
+                    let id = SharedString::from(format!("answer-slice-{ix}-{block_ix}-{}", key.2));
+                    self.planned_view(state, slice, plan.clone(), key, id, cx)
+                }
+                Block::Text(text) => {
+                    let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) else {
+                        continue;
+                    };
+                    let id = ("mermaid-install", ix * 64 + block_ix);
+                    self.markdown_view(state, text, id, (ix, block_ix), cx)
+                }
+                Block::Thinking(text) if show_thinking && !text.trim().is_empty() => {
+                    after_thought = true;
+                    column = column.child(self.render_thinking(ix, block_ix, text, false, cx));
+                    continue;
+                }
+                _ => continue,
+            };
+            let after_thought = std::mem::take(&mut after_thought);
+            column = column.child(answer_text(view, text_alpha, after_thought));
+        }
+        if last {
+            column = self.end_answer(column, ix, error.as_deref(), true, cx);
+        }
+        column.into_any_element()
+    }
+
+    /// What closes answer `ix` under its text: why it failed, and the
+    /// answer's actions once it has any text.
+    fn end_answer(
+        &self,
+        mut column: Div,
+        ix: usize,
+        error: Option<&str>,
+        has_text: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if let Some(error) = error {
+            column = column.child(
+                self.expired_login_card(ix, error, cx)
+                    .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
+            );
+        }
+        if let Some(hint) = self.balance_hint(ix, cx) {
+            column = column.child(hint);
+        }
+        if has_text {
+            column = column
+                .group("assistant")
+                .child(self.render_answer_actions(ix, cx));
+        }
+        column
+    }
+
     fn render_item(
         &self,
         ix: usize,
@@ -1499,22 +1633,15 @@ impl SessionView {
                         Block::Text(_) if *streaming => {}
                         Block::Text(text) => {
                             if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
-                                column = column.child(
-                                    div()
-                                        .opacity(text_alpha)
-                                        .when(std::mem::take(&mut after_thought), |d| {
-                                            d.pt(rems(8. / 16.))
-                                        })
-                                        .text_size(rems(14. / 16.))
-                                        .text_color(ui::fg())
-                                        .child(self.markdown_view(
-                                            state,
-                                            text,
-                                            ("mermaid-install", ix * 64 + block_ix),
-                                            (ix, block_ix),
-                                            cx,
-                                        )),
+                                let view = self.markdown_view(
+                                    state,
+                                    text,
+                                    ("mermaid-install", ix * 64 + block_ix),
+                                    (ix, block_ix),
+                                    cx,
                                 );
+                                let after_thought = std::mem::take(&mut after_thought);
+                                column = column.child(answer_text(view, text_alpha, after_thought));
                             }
                         }
                         Block::Thinking(text) if show_thinking && !text.trim().is_empty() => {
@@ -1538,20 +1665,7 @@ impl SessionView {
                         since,
                     ));
                 }
-                if let Some(error) = error {
-                    column = column.child(
-                        self.expired_login_card(ix, error, cx)
-                            .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
-                    );
-                }
-                if let Some(hint) = self.balance_hint(ix, cx) {
-                    column = column.child(hint);
-                }
-                if !*streaming && has_text {
-                    column = column
-                        .group("assistant")
-                        .child(self.render_answer_actions(ix, cx));
-                }
+                let column = self.end_answer(column, ix, error.as_deref(), has_text, cx);
                 match self.petal_line(settle, narrow) {
                     Some(line) => div()
                         .relative()
@@ -2751,6 +2865,7 @@ impl SessionView {
                 self.list
                     .appear(("item", i), now, div().w_full().child(element))
             }
+            Row::Part { item, part } => self.render_part(item, part, cx),
             Row::Tail(Tail::PendingBubble(base)) => {
                 let Some(pending) = &self.live.pending else {
                     return div().into_any_element();
@@ -2833,6 +2948,15 @@ impl SessionView {
             }
             _ => false,
         };
+        // An answer's rows read as one text: between them, the space between
+        // its paragraphs, or none inside one.
+        let slice_gap = match row {
+            Row::Part { item, part } if part > 0 => {
+                let continues = self.list.parts(item)[part].slice.continues;
+                Some(rems(if continues { 0. } else { 1. }))
+            }
+            _ => None,
+        };
         h_flex()
             .w_full()
             .justify_center()
@@ -2848,7 +2972,7 @@ impl SessionView {
                     )
                     .map(|d| if narrow { d.px_3() } else { d.px_6() })
                     // The column's top padding before each row.
-                    .when(!tight, |d| d.pt(rems(24. / 16.)))
+                    .when(!tight, |d| d.pt(slice_gap.unwrap_or(rems(24. / 16.))))
                     .when(card_gap, |d| d.pt(rems(8. / 16.)))
                     .child(content),
             )
