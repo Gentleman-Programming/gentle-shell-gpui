@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use gentle_core::transcript::Item;
@@ -48,6 +49,7 @@ fn events(view: &Entity<SessionView>, cx: &mut VisualTestContext, events: &[Valu
 
 impl SessionView {
     /// Its question came `minutes` ago.
+    #[cfg(unix)]
     pub(crate) fn asked_earlier(&mut self, minutes: u64) {
         let dialog = self.extension.dialogs.front_mut().expect("a question");
         dialog.asked_at = crate::features::session::agents::now_ms() - minutes * 60_000;

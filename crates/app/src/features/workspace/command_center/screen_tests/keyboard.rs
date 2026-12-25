@@ -17,7 +17,7 @@ impl Home {
     /// The cards a search for `text` leaves.
     fn finds(&mut self, text: &str) -> Vec<String> {
         self.click("command-center-find");
-        self.keys("cmd-a backspace");
+        self.keys("secondary-a backspace");
         self.types(text);
         self.redraw();
         self.labels("command-center-card")
@@ -35,7 +35,7 @@ fn numbers_choose_a_session_and_an_option(cx: &mut TestAppContext) {
     home.types("on 2");
     assert_eq!(home.message(), "on 2");
     home.says("2 sessions need you");
-    home.keys("cmd-a backspace 2");
+    home.keys("secondary-a backspace 2");
     home.says("2 of 2 for you");
     assert_eq!(home.message(), "");
     home.keys("2");

@@ -6207,7 +6207,10 @@ mod tests {
     /// run a program here: anyone else is refused, and nothing changes.
     #[test]
     fn linking_agents_is_for_whoever_may_run_a_program_here() {
+        #[cfg(unix)]
         let server = test_server("intercom-via", None);
+        #[cfg(not(unix))]
+        let server = test_server("intercom-via");
         let (client, hello, task) = join(&server, Via::Tailnet { owner: false });
         assert_eq!(hello["intercom"], true, "{hello}");
         for ask in [

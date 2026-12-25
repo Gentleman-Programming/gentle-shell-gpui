@@ -361,7 +361,7 @@ fn a_message_that_is_not_taken_stays(cx: &mut TestAppContext) {
     home.says("couldn't start");
 
     home.target("command-center-target-0");
-    home.keys("cmd-a backspace");
+    home.keys("secondary-a backspace");
     home.types("!");
     home.keys("enter");
     home.says("There is nothing to run");

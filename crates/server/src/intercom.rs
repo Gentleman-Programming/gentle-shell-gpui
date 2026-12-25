@@ -1005,6 +1005,9 @@ fn stop_left(server: &Arc<Server>) {
     let kept = || server.intercom.inner.lock().unwrap();
     let left = kept().process.clone();
     let Some(left) = left else { return };
+    // Nothing starts one on Windows.
+    #[cfg(not(unix))]
+    let _ = left;
     #[cfg(unix)]
     if process(left.pid).as_ref() == Some(&left) {
         eprintln!("intercom: stopping the one left running");

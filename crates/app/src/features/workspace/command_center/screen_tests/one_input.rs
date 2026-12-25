@@ -67,7 +67,7 @@ fn the_keyboard_goes_where_it_is_wanted(cx: &mut TestAppContext) {
     home.click("command-center-card-1");
     home.types("typed");
     assert_eq!(home.message(), "typed");
-    home.keys("cmd-a backspace tab tab tab tab left enter");
+    home.keys("secondary-a backspace tab tab tab tab left enter");
     home.redraw();
     assert_eq!(home.talks_to(), "One");
     assert!(home.active().starts_with("1. One"), "{}", home.active());
