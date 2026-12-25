@@ -43,8 +43,8 @@ pub(super) struct Stage {
     dock_slot: u64,
     // Cards are window-wide, but their temporary zoom must not cover a new tab.
     maximized_in: Option<(usize, Option<usize>)>,
-    panel: Entity<BrowserPanel>,
-    shown: bool,
+    pub(super) panel: Entity<BrowserPanel>,
+    pub(super) shown: bool,
     /// The agent pane that opened it, named in the tray.
     origin: Option<PaneId>,
     /// What the tray last drew for it: title and address. The page's own

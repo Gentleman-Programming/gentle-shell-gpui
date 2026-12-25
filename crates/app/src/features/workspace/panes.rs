@@ -268,10 +268,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Another machine's agent: its files, pages and devices are there.
+        // Another machine's agent: its files, local servers and devices are
+        // there. A web page is the same from here.
         if session.read(cx).is_remote() {
             match event {
-                SessionEvent::OpenFile { .. } | SessionEvent::OpenWeb(_) => {
+                SessionEvent::OpenFile { .. } => {
+                    self.refuse_for_remote(Some(session), window, cx);
+                    return;
+                }
+                SessionEvent::OpenWeb(url) if gentle_core::web::loopback_url(url).is_some() => {
                     self.refuse_for_remote(Some(session), window, cx);
                     return;
                 }

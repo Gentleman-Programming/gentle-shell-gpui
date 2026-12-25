@@ -4468,7 +4468,7 @@ exec /bin/cat >/dev/null
                         path: ws.root().join("fixture.rs"),
                         line: None,
                     },
-                    SessionEvent::OpenWeb("https://example.invalid".into()),
+                    SessionEvent::OpenWeb("http://localhost:3000".into()),
                     SessionEvent::OpenMemory(Default::default()),
                     SessionEvent::OpenScreen(Screen::Changes),
                     SessionEvent::OpenScreen(Screen::Tower),
@@ -4494,6 +4494,71 @@ exec /bin/cat >/dev/null
                 assert_eq!(ws.panes.len(), count);
             });
         });
+    }
+
+    #[gpui::test]
+    fn a_web_link_opens_in_a_remote_tab_as_in_a_local_one(cx: &mut TestAppContext) {
+        use crate::features::session::SessionEvent;
+        use gpui_kit::component::WindowExt as _;
+
+        const PAGE: &str = "https://example.invalid/pull/1";
+        for remote in [false, true] {
+            let (workspace, mut cx) = if remote {
+                with_remote_tab(cx)
+            } else {
+                let (workspace, cx, ..) = agent_window(cx);
+                (workspace, cx)
+            };
+            let (session, pane) = workspace.read_with(&cx, |ws, cx| {
+                let session = ws.active_session().unwrap();
+                assert_eq!(session.read(cx).is_remote(), remote);
+                (session, ws.focused_pane())
+            });
+            let before = cx.update(|window, cx| window.notifications(cx).len());
+            cx.update(|_, cx| {
+                session.update(cx, |_, cx| cx.emit(SessionEvent::OpenWeb(PAGE.into())))
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    before,
+                    "remote: {remote}, no notice"
+                );
+                let ws = workspace.read(cx);
+                assert_eq!(ws.stages.len(), 1, "remote: {remote}, one card");
+                assert!(ws.stages[0].shown, "remote: {remote}, shown at once");
+                assert_eq!(ws.stages[0].panel.read(cx).url(), PAGE);
+                assert_eq!(ws.focused_pane(), pane);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_link_to_the_machine_itself_opens_nothing_in_a_remote_tab(cx: &mut TestAppContext) {
+        use crate::features::session::SessionEvent;
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        let session = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        for url in [
+            "http://localhost:3000",
+            "http://127.0.0.1:5173/app",
+            "https://[::1]:8443/",
+        ] {
+            let before = cx.update(|window, cx| window.notifications(cx).len());
+            cx.update(|_, cx| {
+                session.update(cx, |_, cx| cx.emit(SessionEvent::OpenWeb(url.into())))
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(window.notifications(cx).len(), before + 1, "{url}");
+                let ws = workspace.read(cx);
+                assert!(ws.stages.is_empty(), "{url}");
+                assert_eq!(ws.panes.len(), panes, "{url}");
+            });
+        }
     }
 
     #[gpui::test]
