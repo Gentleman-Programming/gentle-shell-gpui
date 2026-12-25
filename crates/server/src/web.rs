@@ -1341,20 +1341,27 @@ fn open(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
-/// `GET /api/events`: the machines now, then again on every change.
+/// `GET /api/events`: the machines now, then again on every change, and each
+/// message told from now on, once, after the machines it is of.
 fn events(mut stream: TcpStream, hub: &Hub, stop: &AtomicBool) {
     let changes = hub.watch();
     if open_stream(&mut stream).is_err() {
         return;
     }
     let mut sent = Value::Null;
+    let mut told = hub.told();
     loop {
+        let (now, letters) = hub.told_since(told);
+        told = now;
         let machines = hub.machines();
         if machines != sent {
             if event(&mut stream, "machines", &machines).is_err() {
                 return;
             }
             sent = machines;
+        }
+        if !letters.is_empty() && event(&mut stream, "messages", &letters.into()).is_err() {
+            return;
         }
         match changes.recv_timeout(KEEP_ALIVE) {
             Ok(()) => {}

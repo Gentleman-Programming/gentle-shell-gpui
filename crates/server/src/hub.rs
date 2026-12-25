@@ -40,6 +40,7 @@ use crate::paths::Paths;
 pub mod agents;
 pub mod center;
 pub mod details;
+pub mod letters;
 
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
@@ -165,6 +166,22 @@ impl Seen {
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
         self.sessions_known = true;
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
+    }
+
+    /// Whether it says what `other` does, but for when each session last did
+    /// something.
+    fn same_but_since(&self, other: &Self) -> bool {
+        let same = |(one, other): (&SessionInfo, &SessionInfo)| {
+            let since = other.since;
+            SessionInfo {
+                since,
+                ..one.clone()
+            } == *other
+        };
+        self.sessions_known == other.sessions_known
+            && self.center == other.center
+            && self.sessions.len() == other.sessions.len()
+            && self.sessions.iter().zip(&other.sessions).all(same)
     }
 
     /// Its connection is gone, or reaching it failed: what it said last
@@ -385,6 +402,8 @@ pub struct Hub {
     watchers: Mutex<Vec<mpsc::SyncSender<()>>>,
     /// The phone's attachments, so a command reuses one already open.
     viewers: Mutex<Vec<Weak<Viewer>>>,
+    /// What the sessions, their subagents and the user told each other.
+    post: Mutex<letters::Post>,
     counter: AtomicU64,
 }
 
@@ -398,6 +417,7 @@ impl Hub {
             links: Mutex::default(),
             watchers: Mutex::default(),
             viewers: Mutex::default(),
+            post: Mutex::default(),
             counter: AtomicU64::new(0),
         });
         hub.spawn(THIS.into(), String::new(), Target::This);
@@ -476,6 +496,46 @@ impl Hub {
         let (sender, receiver) = mpsc::sync_channel(1);
         self.watchers.lock().unwrap().push(sender);
         receiver
+    }
+
+    /// How many messages were told until now ([`Self::told_since`]).
+    pub fn told(&self) -> u64 {
+        self.post.lock().unwrap().count()
+    }
+
+    /// The messages told since [`Self::told`] was `since`, and how many it is
+    /// now.
+    pub fn told_since(&self, since: u64) -> (u64, Vec<Value>) {
+        let post = self.post.lock().unwrap();
+        (post.count(), post.since(since))
+    }
+
+    /// Take the messages a `sessions` of `machine` carries.
+    fn take_letters(&self, machine: &str, message: &Value) {
+        let sessions = message["sessions"].as_array().into_iter().flatten();
+        let mut telling = sessions
+            .filter(|entry| entry["messages"].is_array() && entry["closed"] != true)
+            .peekable();
+        if telling.peek().is_none() {
+            return;
+        }
+        let links = self.links.lock().unwrap().clone();
+        let find = |id: &str| {
+            links.iter().find_map(|link| {
+                let seen = link.seen.lock().unwrap();
+                let mut sessions = seen.sessions.iter();
+                let found = sessions.find(|session| {
+                    let file = session.session_file.as_deref();
+                    file.is_some_and(|file| letters::is_of(file, id))
+                })?;
+                Some((link.id.clone(), found.id.clone()))
+            })
+        };
+        let mut post = self.post.lock().unwrap();
+        for entry in telling {
+            let session = entry["id"].as_str().unwrap_or_default();
+            post.take(machine, session, &entry["messages"], find);
+        }
     }
 
     fn changed(&self) {
@@ -1354,10 +1414,20 @@ fn notify(hub: &Weak<Hub>) {
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "sessions" {
         let mut seen = link.seen.lock().unwrap();
-        seen.listed(wire::parse_sessions(message));
-        seen.center = center::listed(message);
+        let mut now = seen.clone();
+        now.listed(wire::parse_sessions(message));
+        now.center = center::listed(message);
+        // A list that only brings a message isn't sent to the phones again.
+        let sessions = message["sessions"].as_array().into_iter().flatten();
+        let mut brings = sessions.filter(|entry| entry["messages"].is_array());
+        if brings.next().is_none() || !now.same_but_since(&seen) {
+            *seen = now;
+        }
         drop(seen);
-        notify(hub);
+        if let Some(hub) = hub.upgrade() {
+            hub.take_letters(&link.id, message);
+            hub.changed();
+        }
         return;
     }
     if let Some(id) = message["id"].as_str()

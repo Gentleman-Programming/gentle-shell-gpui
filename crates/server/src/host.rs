@@ -56,6 +56,7 @@ use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
 use crate::hub::center::Question;
 use crate::hub::details::Told;
+use crate::hub::letters;
 use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
@@ -1357,14 +1358,23 @@ impl State {
 
     /// [`Self::refresh`], then send the list when it changed.
     fn touched(&mut self, id: &str) {
-        if self.refresh(id) {
+        let told = self.session(id).is_some_and(|s| s.told.has_letters());
+        if self.refresh(id) || told {
             self.announce();
         }
     }
 
-    /// Send every client the session list, after it changed.
-    fn announce(&self) {
-        let sessions = self.sessions();
+    /// Send every client the session list, after it changed, with what was
+    /// told since the last one, which goes to the clients there now alone: no
+    /// list asked for says it.
+    fn announce(&mut self) {
+        let mut sessions = self.sessions();
+        for (ix, session) in self.sessions.iter_mut().enumerate() {
+            let letters = session.told.letters();
+            if !letters.is_empty() {
+                sessions["sessions"][ix]["messages"] = letters.into();
+            }
+        }
         for client in &self.clients {
             let _ = client.connection.send(&sessions);
         }
@@ -3372,6 +3382,7 @@ impl Server {
         let found = state.session(session).ok_or(NO_SESSION)?;
         found.sync_work();
         found.told.asked(&command);
+        let wrote = letters::written(&command);
         let process = found.process.as_ref().ok_or("that session hibernated")?;
         // The state lock keeps the response from being handled before its
         // id is known.
@@ -3382,6 +3393,9 @@ impl Server {
                 .work
                 .relay(process, command)
                 .map_err(|err| format!("{err:#}"))?;
+            if let Some(text) = wrote {
+                found.told.wrote(&ours, text);
+            }
             found.note_activity();
             ours
         };

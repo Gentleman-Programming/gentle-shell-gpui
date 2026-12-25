@@ -7296,7 +7296,7 @@ test('motion: everything animated is switched off for reduced motion, and no dec
   assert.ok(block, 'a reduced-motion block');
   assert.match(block[1], /\*, \*::before, \*::after \{ animation: none !important; transition: none !important \}/);
   // Every keyframe in use is one of the quiet ones: no sweep, shimmer or aurora.
-  assert.deepEqual([...sheetCss.matchAll(/@keyframes (\w+)/g)].map((m) => m[1]).sort(), ['appear', 'breathe', 'fade', 'glow', 'pop', 'rise', 'spin']);
+  assert.deepEqual([...sheetCss.matchAll(/@keyframes (\w+)/g)].map((m) => m[1]).sort(), ['appear', 'breathe', 'fade', 'glow', 'pop', 'rise', 'shine', 'spin', 'travel']);
   // The sheet comes in with a short entrance; the glow is on working and waiting cards only.
   assert.match(rule('.sheet'), /animation: rise \.26s/);
   assert.match(rule('.card.working::after'), /animation: glow/);
@@ -8455,7 +8455,7 @@ function centerOf(t, machines, route) {
   const [main] = byTag(env.root, 'MAIN');
   let at = 0;
   const down = (after = 1000) => { at += after; return main.fire('pointerdown', { timeStamp: at }); };
-  return { ...env, posts, reads, details, down,
+  return { ...env, view, posts, reads, details, down,
     feed(...list) { app.state.machines = list; view.machines(); },
     async tap(name, after) {
       const button = typeof name === 'string' ? buttonNamed(env.root, name) : name;
@@ -9015,8 +9015,8 @@ test('Command center: no subagents are told of a session out of reach, gone or o
   assert.match(textOf(c.panel()), /isn’t there anymore/);
 });
 
-test('Command center: a message about a subagent that fails after it was dropped comes back to it, or to its session once it is gone', async (t) => {
-  for (const gone of [false, true]) {
+for (const gone of [false, true]) {
+  test(`Command center: a message about a subagent that fails after it was dropped comes back to ${gone ? 'its session, as it is gone' : 'it'}`, async (t) => {
     const id = gone ? 'dropped2' : 'dropped1';
     const listed = (crewNow) => boxed([doing(id, 'working', crewNow)]);
     let fail;
@@ -9041,8 +9041,8 @@ test('Command center: a message about a subagent that fails after it was dropped
       assert.equal(to, `Worker 1 · Talk ${id}`);
       assert.match(textOf(c.panel()), /Subagent of/);
     }
-  }
-});
+  });
+}
 
 test('Command center: the open panel’s subagents agree with the list when their session rests or works again', async (t) => {
   const done = [helper('d1', 'Docs', 'finished'), helper('d2', 'Scout', 'finished'), helper('d3', 'Verify', 'finished'), helper('d4', 'Judge', 'finished')];
@@ -9092,6 +9092,150 @@ test('Command center: a chosen subagent at work is read again every 30 s, until 
   await c.tap('Close');
   c.reads.length = 0;
   assert.equal(await tick(), 0, 'nobody is chosen');
+});
+
+test('Command center: a chosen subagent the list only counts keeps what was read of it while it is read again', async (t) => {
+  const listed = (state, rev) => boxed([doing('count', state, crew(three, { more: 1, rev }))]);
+  const c = centerOf(t, [listed('working', 1)]);
+  const all = [...three, helper('d', 'Docs', 'finished'), helper('w4', 'Worker 4', 'running')];
+  c.details.count = { subagents: all };
+  const pick = async (n) => {
+    await c.tap(c.row('count'));
+    await c.tap(classed(c.panel(), 'subagent')[n]);
+  };
+  const fetched = globalThis.fetch;
+  const hang = () => { globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise(() => {}) : fetched(path, options)); };
+  c.details['count/d'] = { subagent: { ...all[3], needs: 'nothing', said: 'The guide is ready' } };
+  await pick(3);
+  assert.match(textOf(c.panel()), /The guide is ready/);
+  hang();
+  c.feed(listed('working', 2));
+  assert.match(textOf(c.panel()), /The guide is ready/, 'until the new read comes');
+  // At work, it says nothing once its session rests.
+  globalThis.fetch = fetched;
+  await c.tap('Close');
+  c.details['count/w4'] = { subagent: { ...all[4], needs: 'nothing', said: 'Half way' } };
+  await pick(4);
+  assert.match(textOf(c.panel()), /Half way/);
+  hang();
+  c.feed(listed('idle', 3));
+  assert.doesNotMatch(textOf(c.panel()), /Half way/);
+});
+
+// Where the rows of the boxes are: 60 px each, one under the other, in a page
+// of 700.
+function laidOut(t) {
+  t.mock.method(Dom.prototype, 'getBoundingClientRect', function rect() {
+    if (hasClass(this, 'scroll')) return { top: 0, bottom: 700, left: 0, right: 390 };
+    let top = this;
+    while (top.parent) top = top.parent;
+    const rows = classed(top, 'center-box').flatMap((box) => all(box).filter((n) => n.tagName === 'BUTTON'));
+    const at = rows.indexOf(this);
+    return at < 0 ? { top: 0, bottom: 0, left: 0, right: 0 } : { top: 100 + at * 60, bottom: 160 + at * 60, left: hasClass(this, 'subagent') ? 40 : 10, right: 380 };
+  });
+}
+const here = (session, agent) => ({ machine: 'm', session, ...(agent && { agent, name: agent }) });
+const tells = (from, to, said, text) => ({ from, to, said, text });
+const flying = (c) => ({ lights: classed(c.root, 'air-light').map((n) => n.className), notes: classed(c.root, 'air-note').map(textOf), last: classed(c.root, 'center-last').filter((n) => !n.hidden).map(textOf) });
+
+test('Command center: a message goes by its line, then who gets it says who wrote and what, and a tap on the last one chooses them', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three)), doing('v', 'working')])]);
+  assert.deepEqual(flying(c), { lights: [], notes: [], last: [] });
+  c.view.messages([tells(here('w', 'w1'), here('w'), 'result', 'All green')]);
+  assert.deepEqual(flying(c), { lights: ['air-light result homeward'], notes: [], last: ['Worker 1 to Talk w: All green'] });
+  t.mock.timers.tick(420);
+  assert.deepEqual(flying(c), { lights: [], notes: ['From Worker 1: All green'], last: ['Worker 1 to Talk w: All green'] });
+  // The rows drawn again keep it, and it goes by itself; the last one stays.
+  c.feed(boxed([doing('w', 'working', crew(three)), doing('v', 'working', { title: 'Renamed' })]));
+  assert.equal(flying(c).notes.length, 1);
+  t.mock.timers.tick(2280);
+  assert.deepEqual([flying(c).notes.length, flying(c).last.length], [0, 1]);
+  await c.tap(classed(c.root, 'center-last')[0]);
+  assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Talk w');
+  // To a subagent; the tap chooses whom it was to when it began.
+  c.view.messages([tells(here('w'), here('w', 'w2'), 'reply', 'Use the short one')]);
+  const [last] = classed(c.root, 'center-last');
+  await last.fire('pointerdown');
+  c.view.messages([tells({ you: true }, here('v'), 'message', 'Go on')]);
+  assert.deepEqual(flying(c), { lights: ['air-light reply'], notes: ['From you: Go on'], last: ['You to Renamed: Go on'] });
+  await last.click();
+  assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Worker 2 · Talk w');
+});
+
+test('Command center: one light goes on each line and four in all, and those behind one go together', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  const c = centerOf(t, [boxed([doing('a', 'working', crew(three)), doing('b', 'working', crew(three))])]);
+  const lights = () => flying(c).lights.length;
+  c.view.messages(['one', 'two', 'three'].map((text) => tells(here('a'), here('a', 'w1'), 'message', text)));
+  assert.equal(lights(), 1);
+  t.mock.timers.tick(420);
+  assert.deepEqual(flying(c).notes, ['From Talk a: one']);
+  assert.equal(lights(), 0, 'its line waits until who gets it shone');
+  t.mock.timers.tick(220);
+  assert.equal(lights(), 1);
+  t.mock.timers.tick(420);
+  assert.deepEqual(flying(c).notes, ['From Talk a: three'], 'the last one is read');
+  t.mock.timers.tick(220);
+  assert.equal(lights(), 0);
+  c.view.messages(['a', 'b'].flatMap((id) => three.map((one) => tells(here(id), here(id, one.id), 'task', 'Go'))));
+  assert.equal(lights(), 4);
+  t.mock.timers.tick(420);
+  t.mock.timers.tick(220);
+  assert.equal(lights(), 2);
+});
+
+test('Command center: with reduced motion a message is said the same and nothing travels', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  globalThis.matchMedia = (query) => ({ matches: query.includes('reduce') });
+  t.after(() => { delete globalThis.matchMedia; });
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  c.view.messages([tells(here('w', 'w1'), here('w'), 'question', 'Which port?')]);
+  assert.deepEqual(flying(c), { lights: [], notes: ['From Worker 1: Which port?'], last: ['Worker 1 to Talk w: Which port?'] });
+});
+
+test('Command center: a hidden page shows no message, and none from before once it is back', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  const one = [tells(here('w'), here('w', 'w1'), 'task', 'Go')];
+  c.view.messages(one);
+  assert.equal(flying(c).lights.length, 1);
+  const none = { lights: [], notes: [], last: [] };
+  const turn = (to) => {
+    document.visibilityState = to;
+    return document.fire('visibilitychange');
+  };
+  await turn('hidden');
+  assert.deepEqual(flying(c), none);
+  c.view.messages(one);
+  assert.deepEqual(flying(c), none);
+  await turn('visible');
+  c.view.messages(one); // what waited in the stream
+  t.mock.timers.tick(999);
+  assert.deepEqual(flying(c), none);
+  t.mock.timers.tick(1);
+  c.view.messages(one);
+  assert.equal(flying(c).lights.length, 1);
+});
+
+test('Command center: two sessions that wrote to each other say so on the line of their facts, the latest pairs only', (t) => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const c = centerOf(t, [boxed(ids.map((id) => doing(id, 'working')))]);
+  const says = (id) => classed(c.row(id), 'center-wrote').map(textOf);
+  c.view.messages([tells(here('a'), here('b'), 'message', 'Hi')]);
+  assert.deepEqual([says('a'), says('b'), says('c')], [['Wrote to Talk b · proj-a'], ['Talk a wrote to it · proj-b'], []]);
+  c.view.messages([tells(here('b'), here('a'), 'message', 'Hi you')]);
+  assert.deepEqual(says('a'), ['Talk b wrote to it · proj-a']);
+  c.view.messages(['c', 'd', 'e'].map((id) => tells(here(id), here('f'), 'message', 'Hi')));
+  c.view.messages([tells({ name: 'Elsewhere' }, here('f'), 'message', 'Hi')]);
+  assert.deepEqual([says('a'), says('c')], [[], ['Wrote to Talk f · proj-c']]);
+  assert.deepEqual(says('f'), ['Elsewhere wrote to it · proj-f']);
+  // Nothing of it takes a tap.
+  assert.match(rule('.center-air'), /pointer-events: none/);
 });
 
 test('Command center: a subagent’s step breaks only between words', async (t) => {

@@ -133,7 +133,8 @@ impl Agents {
 
     /// The ones at work that the widget no longer has were stopped: it leaves
     /// out only ended ones, until the extensions are reloaded. That cancels
-    /// them after its last word, and starts with an empty list.
+    /// them after its last word, and starts with an empty list. How one ended
+    /// that the event told already stays.
     fn stop_missing(&mut self, told: &Activity) {
         let live = self.live.iter_mut().flat_map(|live| &mut live.tasks);
         for task in live.filter(|task| task.summary.is_active()) {
@@ -141,12 +142,29 @@ impl Agents {
             if told.tasks.iter().any(|task| task.summary.id == *id) {
                 continue;
             }
-            let listed = self.listed.iter_mut().flatten();
-            for [_, _, status] in listed.filter(|[of, ..]| of == id) {
-                *status = "cancelled".into();
-            }
-            task.summary.status = "cancelled".into();
+            let mut listed = self.listed.iter_mut().flatten();
+            let ended = listed.find(|[of, ..]| of == id).map(|[_, _, status]| {
+                if is_active_status(status) {
+                    *status = "cancelled".into();
+                }
+                status.clone()
+            });
+            task.summary.status = ended.unwrap_or_else(|| "cancelled".into());
         }
+    }
+
+    /// The id and the agent of each one.
+    pub fn there(&self) -> Vec<(String, String)> {
+        let helpers = self.helpers().into_iter();
+        helpers
+            .map(|one| (one.id.into(), one.agent.into()))
+            .collect()
+    }
+
+    /// What the one `id` is called.
+    pub fn called(&self, id: &str) -> Option<String> {
+        let one = self.helpers().into_iter().find(|one| one.id == id)?;
+        Some(one_line(&self.numbers.name(id, one.agent), NAME_LETTERS))
     }
 
     /// All of them, as launched.

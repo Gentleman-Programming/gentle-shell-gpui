@@ -9,6 +9,7 @@ use pi_rpc::desktop_rpc::{PROMPT_COMMAND, WIDGET_KEY};
 use serde_json::{Map, Value, json};
 
 use super::agents::{self, Agents};
+use super::letters::Letters;
 
 /// The most letters of each text: the task under way and a failure go in the
 /// list, to every client on each change; the rest only for one session.
@@ -57,6 +58,8 @@ pub struct Told {
     /// Its subagents, and how many times what is said of them changed.
     agents: Agents,
     agents_rev: u64,
+    /// What it, its subagents and the user told each other since the last list.
+    letters: Letters,
     /// Why its last turn failed.
     failed: Option<String>,
     /// The ask tool calls under way, by call, with what they were given.
@@ -87,7 +90,26 @@ impl Told {
                 self.agents_rev += 1;
                 self.news = true;
             }
+            let agents = &self.agents;
+            self.news |= self
+                .letters
+                .hears(record, || agents.there(), |id| agents.called(id));
         }
+    }
+
+    /// The user's `text` went to its agent, which answers it with `id`.
+    pub fn wrote(&mut self, id: &str, text: String) {
+        self.letters.wrote(id, text);
+    }
+
+    /// The messages the next list tells, once.
+    pub fn letters(&mut self) -> Vec<Value> {
+        self.letters.take()
+    }
+
+    /// Whether there is one to tell.
+    pub fn has_letters(&self) -> bool {
+        self.letters.any()
     }
 
     /// Whether something the list says may have changed since the last time.

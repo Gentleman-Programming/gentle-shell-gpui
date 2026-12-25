@@ -208,6 +208,22 @@
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
 //!   and `closed` while one closed with `undo` waits to stop.
+//!   For the phone's Command center it adds, all of it bounded and optional,
+//!   and read by `gentle-shell-server` (`hub/center.rs`), not here:
+//!   `question` (`id`, `method`, `title`, `message`, `options`, when it was
+//!   `asked`, and `cut` when it is longer than this says), the one it waits
+//!   on; `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
+//!   way as `now`, and `rev`, which changes each time it is written), while it
+//!   works or waits; `failed`, why its last turn failed, while it is idle;
+//!   `subagents` (up to three `shown`, each with `id`, `name`, `agent`,
+//!   `state` and `task`, how many `more` there are, and `rev`), while its
+//!   agent is awake; and `messages`, what it, its subagents, the user and
+//!   other sessions told each other since the last list (`from` and `to`,
+//!   each `{}` for the session itself, `{"you":true}`,
+//!   `{"subagent":"…","name":"…"}` or `{"session":"<Pi id>","name":"…"}`;
+//!   `said`: `task`, `message`, `reply`, `question`, `result` or `failure`;
+//!   `text`; and `id` when both ends know it). Each message goes in one list,
+//!   to the clients there then, and never in the answer to `list`.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:

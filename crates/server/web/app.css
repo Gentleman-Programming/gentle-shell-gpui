@@ -236,7 +236,7 @@ h1:focus { outline: none }
 .session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
 .session-menu .tab-icon > svg { width: 1.25rem; height: 1.25rem; stroke-width: 2 }
 .session-menu .tab-icon .ct { position: absolute; top: -2px; left: calc(100% - 4px) }
-.session-scroll { padding: 3px calc(var(--inset) + 3px) var(--section) }
+.session-scroll { position: relative; padding: 3px calc(var(--inset) + 3px) var(--section) }
 .workspace-detail > .navbar { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; padding-inline: var(--gap); text-align: center }
 @media (min-width: 42rem) {
   .session-page .topbar, .workspace-detail > .navbar { order: -2 }
@@ -361,6 +361,27 @@ h1:focus { outline: none }
 .ask-options b { color: var(--fg) }
 .described { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere }
 .described small { color: var(--muted); font-size: var(--tab-size) }
+/* What they tell each other, over the rows: nothing in it takes a tap or room. */
+.center-air { position: absolute; top: 0; left: 0; width: 0; height: 0; pointer-events: none }
+.center-air > * { position: absolute; top: 0; left: 0; --said: var(--petal) }
+.air-dot { --said: var(--petal) }
+.center-air .reply, .air-dot.reply { --said: var(--info) }
+.center-air .question, .air-dot.question { --said: var(--warning) }
+.center-air .result, .air-dot.result { --said: var(--success) }
+.center-air .failure, .air-dot.failure { --said: var(--error) }
+.air-light { width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: var(--said); box-shadow: 0 0 10px 3px color-mix(in srgb, var(--said) 60%, transparent); animation: travel .42s linear both }
+.air-light.homeward { animation-direction: reverse }
+@keyframes travel { from { transform: translate(var(--x0), var(--y0)) } 70% { transform: translate(var(--x0), var(--y1)) } to { transform: translate(var(--x1), var(--y1)) } }
+.air-shine { border: 1px solid var(--said); border-radius: var(--row-radius); background: color-mix(in srgb, var(--said) 14%, transparent); opacity: .6; animation: shine .66s ease-out }
+@keyframes shine { from { opacity: 1 } }
+.air-note { overflow: hidden; background: color-mix(in srgb, var(--said) 9%, var(--surface)); color: var(--fg); font-size: var(--tab-size); line-height: 1.35; overflow-wrap: anywhere; animation: fade .18s ease-out }
+.air-note > span { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden }
+/* One line, so who wrote to whom moves no row. */
+.center-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.center-wrote b { color: var(--petal); font-weight: 650 }
+.center-last:not([hidden]) { flex: none; display: flex; align-items: center; gap: var(--gap); width: 100%; min-height: 44px; padding: 0 var(--inset); border: 0; border-top: 1px solid var(--edge); background: var(--panel); text-align: left; font-size: var(--tab-size) }
+.center-last > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.air-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--said) }
 .center-find { margin-top: var(--section) }
 .center-find .session-summary { margin-top: var(--gutter) }
 .center-fold { width: 100%; justify-content: space-between; font-size: var(--tab-size) }

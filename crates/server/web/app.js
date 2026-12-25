@@ -268,6 +268,10 @@ function openEvents() {
         showBanner();
         view?.machines?.(list);
       },
+      // What was just told, once: nothing repeats it.
+      messages(list) {
+        if (Array.isArray(list)) view?.messages?.(list);
+      },
     },
     (up) => {
       const changed = state.linked !== up;
@@ -2182,9 +2186,156 @@ const SERIES = 500;
 // A to-do past this many tasks has one continuous bar, and opens around the
 // task under way.
 const TODO_PARTS = 12;
+// A message's light, as in the app: how long it goes, how long who gets it
+// shines and how long what it says stays from when it leaves; how many go at
+// once, and how long one waits for its turn.
+const TRAVEL = 420;
+const ARRIVAL = 220;
+const SHOWN = 2700;
+const AT_ONCE = 4;
+const WAITS = 2000;
+// How long after the page comes back what arrives may be from before.
+const BACK = 1000;
+// The latest pairs of sessions whose rows say who wrote to whom.
+const PAIRS = 4;
 // What is written to each session, and to a new one (''), until the page closes.
 const centerDrafts = new Map();
 let centerPlace = null; // where the user chose to start sessions: {machine, root}
+
+// What goes between the sessions, their subagents and you, over the rows and
+// out of a finger's way: a light by the line that joins a session and its
+// subagent, then on who gets it a shine and a note with who it is from and what
+// it says. `row(party, seen)` finds a party's row, `seen` only when it is on
+// screen, and `says(message)` is the note.
+function centerAir(row, says) {
+  const el = h('div', { class: 'center-air', 'aria-hidden': 'true' });
+  const id = ({ machine, session, agent }) => [machine, session, agent].join('\n');
+  const notes = new Map(); // who gets it -> {message, on, note, words, timer}
+  let lights = []; // {line, message, light, timer}: one keeps its line until who gets it shone
+  let waiting = []; // {line, message, timer}
+  const calm = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+
+  // The session and the subagent whose line `message` goes by, both on screen.
+  function ends({ from, to }) {
+    const child = to.agent ? to : from;
+    const parent = child === to ? from : to;
+    if (!child.agent || !parent.session || parent.agent) return null;
+    const [card, one] = [row(parent, true), row(child, true)];
+    return card && one ? { card, one, line: id(child), back: child === from } : null;
+  }
+
+  // `node` over the box `at`.
+  function over(node, at) {
+    const origin = el.getBoundingClientRect();
+    node.style.transform = `translate(${at.left - origin.left}px, ${at.top - origin.top}px)`;
+    node.style.width = `${at.right - at.left}px`;
+    node.style.height = `${at.bottom - at.top}px`;
+  }
+
+  function put({ message, on, note, words }) {
+    const to = row(message.to);
+    if (!to) return false;
+    const box = to.getBoundingClientRect();
+    over(on, box);
+    // Under its name, which stays; over all but its icon without room for two
+    // lines, as one hardly says more than whom it is from.
+    const copy = to.querySelector('.session-copy')?.getBoundingClientRect() ?? box;
+    const name = to.querySelector('strong')?.getBoundingClientRect().bottom ?? box.top;
+    const at = box.bottom - name < 40 ? { left: copy.left, right: box.right - 8, top: box.top + 6, bottom: box.bottom - 6 }
+      : { left: copy.left, right: copy.right, top: name, bottom: box.bottom - 3 };
+    over(note, at);
+    words.style.webkitLineClamp = String(Math.max(1, Math.floor((at.bottom - at.top) / 18)));
+    return true;
+  }
+
+  function forget(k) {
+    const { on, note, timer } = notes.get(k);
+    clearTimeout(timer);
+    on.remove();
+    note.remove();
+    notes.delete(k);
+  }
+
+  function arrive(message, stays = SHOWN) {
+    const k = id(message.to);
+    if (notes.has(k)) forget(k); // the last one is read
+    if (!row(message.to, true)) return;
+    const words = h('span', {}, says(message));
+    const said = { message, words, on: h('div', { class: `air-shine ${message.said}` }), note: h('div', { class: `air-note ${message.said}` }, words) };
+    put(said);
+    el.append(said.on, said.note);
+    said.timer = setTimeout(() => forget(k), stays);
+    notes.set(k, said);
+  }
+
+  function leave({ line, message }) {
+    const way = ends(message);
+    if (!way) return arrive(message);
+    const origin = el.getBoundingClientRect();
+    const [card, one] = [way.card.getBoundingClientRect(), way.one.getBoundingClientRect()];
+    // By the line of `.subagents`: down from its session, then to the subagent.
+    const stem = one.left - rem() * 1.1;
+    const style = `--x0: ${stem - origin.left}px; --y0: ${card.bottom - origin.top}px; --x1: ${one.left - origin.left}px; --y1: ${(one.top + one.bottom) / 2 - origin.top}px`;
+    const light = h('i', { class: `air-light ${message.said}${way.back ? ' homeward' : ''}`, style });
+    el.append(light);
+    const going = { line, message, light };
+    going.timer = setTimeout(() => {
+      light.remove();
+      arrive(message, SHOWN - TRAVEL);
+      going.timer = setTimeout(() => {
+        lights = lights.filter((other) => other !== going);
+        step();
+      }, ARRIVAL);
+    }, TRAVEL);
+    lights.push(going);
+  }
+
+  // The ones whose turn came leave: one on a line, four in all.
+  function step() {
+    const still = [];
+    for (const one of waiting) {
+      if (lights.length < AT_ONCE && ![...lights, ...still].some(({ line }) => line === one.line)) {
+        clearTimeout(one.timer);
+        leave(one);
+      } else still.push(one);
+    }
+    waiting = still;
+  }
+
+  return { el,
+    tell(message) {
+      const way = calm() ? null : ends(message);
+      if (!way) {
+        arrive(message);
+        return;
+      }
+      // What waits on a line gives its turn to what comes after, the same way.
+      const last = waiting.findLast(({ line }) => line === way.line);
+      const one = last && id(last.message.to) === id(message.to) ? last : { line: way.line };
+      clearTimeout(one.timer);
+      one.message = message;
+      one.timer = setTimeout(() => {
+        waiting = waiting.filter((other) => other !== one);
+        arrive(one.message);
+      }, WAITS);
+      if (one !== last) waiting.push(one);
+      step();
+    },
+    // The rows were drawn again: over where they are now.
+    follow() {
+      for (const [k, said] of notes) if (!put(said)) forget(k);
+    },
+    clear() {
+      for (const { timer, light } of [...lights, ...waiting]) {
+        clearTimeout(timer);
+        light?.remove();
+      }
+      lights = [];
+      waiting = [];
+      for (const k of [...notes.keys()]) forget(k);
+    } };
+}
+const rem = () => Number.parseFloat(globalThis.getComputedStyle?.(document.documentElement).fontSize) || 16;
 
 export function center() {
   let chosen = null; // {machine, session, agent?}, whom the input writes to, `agent` a subagent's id; null for a new session
@@ -2200,6 +2351,10 @@ export function center() {
   const questions = new Map(); // each question's sending and answered state
   let details = null; // {wanted, k, of, says, failed, data}: what was read of the chosen one beyond the list, `of` which to-do and subagents
   let wholeTodo = false; // a long to-do shows every task
+  let latest = null; // the last message told
+  let held = null; // the one written when a press on it began
+  let wrote = []; // the last message of each two sessions, the latest pairs
+  let quiet = 0; // until when what arrives may be from before the page came back
 
   const sections = sessionMenu('#/');
   const to = h('div', { class: 'center-to' });
@@ -2219,11 +2374,20 @@ export function center() {
   const count = h('p', { class: 'session-summary', role: 'status' });
   const finding = h('section', { class: 'center-find', hidden: true }, h('label', { class: 'session-search' }, magnifier(), search), filters, count);
   const boxes = h('div', {});
+  const air = centerAir(rowOf, ({ from, text }) => ui(from.you ? 'center_from_you' : 'center_from', { name: partyName(from), text }));
+  const last = h('button', { class: 'center-last', type: 'button', hidden: true, onpointerdown: () => { held = latest; }, onclick: () => {
+    const { to: got } = held || latest;
+    held = null;
+    if (!findSession(got.machine, got.session).session) return;
+    const target = { machine: got.machine, session: got.session };
+    if (got.agent) choose({ ...target, agent: got.agent }, { agent: agentOf(got) || { id: got.agent, name: partyName(got), agent: partyName(got) } });
+    else choose(target);
+  } });
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
-    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, failed, finding, boxes);
+    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, failed, finding, boxes, air.el);
   const main = h('main', { class: 'session-page' },
-    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, sections.nav);
+    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, last, sections.nav);
   screen.replaceChildren(main);
 
   const keyOf = (target) => (target ? key(target.machine, target.session) + (target.agent ? `\n${target.agent}` : '') : '');
@@ -2323,6 +2487,73 @@ export function center() {
     const at = chosen || began.series ? null : place();
     if (at) say(ui('center_place_changed', { folder: basename(at.root), machine: machineName(at.machine) }), true);
     return false;
+  }
+
+  // -- what they tell each other, as it happens
+
+  const agentOf = ({ machine, session, agent }) => findSession(machine, session).session?.subagents?.shown.find(({ id }) => id === agent);
+  // What one is called now, or was then; another session may not be here.
+  function partyName(party) {
+    if (party.you) return ui('center_you');
+    const { session } = findSession(party.machine, party.session);
+    return party.agent ? agentOf(party)?.name || party.name || ui('center_a_subagent') : session ? sessionTitle(session) : party.name || ui('center_another_session');
+  }
+
+  // The row of `party`, or what counts it with the rest: in its box first.
+  function rowOf(party, seen = false) {
+    if (!party.session) return null;
+    const k = key(party.machine, party.session);
+    const keys = party.agent ? [`agent-${k}\n${party.agent}`, `agents-${k}`] : [`row-${k}`, `ask-${k}`, `failed-${k}`];
+    const all = [boxes, forYou, failed].flatMap((region) => ['.session-row', '.subagent', '.ghost'].flatMap((kind) => [...region.querySelectorAll(kind)]));
+    const view = scroll.getBoundingClientRect();
+    const here = (el) => {
+      const { top, bottom } = el.getBoundingClientRect();
+      return top >= view.top && bottom <= view.bottom && bottom > top;
+    };
+    const found = keys.flatMap((name) => all.filter((el) => el.getAttribute('data-key') === name));
+    return found.find(here) ?? (seen ? null : found[0]) ?? null;
+  }
+
+  // Whom a session last wrote to, or who wrote to it.
+  function wroteOf(machine, session) {
+    const is = (party) => party.machine === machine.id && party.session === session.id;
+    const found = wrote.findLast(({ from, to: got }) => is(from) || is(got));
+    if (!found) return '';
+    return is(found.from) ? ui('center_wrote_to', { name: partyName(found.to) }) : ui('center_wrote_here', { name: partyName(found.from) });
+  }
+
+  function heard(messages) {
+    if (document.visibilityState !== 'visible' || Date.now() < quiet) return;
+    for (const message of messages) {
+      const { from, to: got } = message;
+      latest = message;
+      if (!from.you && !from.agent && !got.agent) {
+        const pair = ({ from: one, to: other }) => [one, other].map((party) => (party.session ? key(party.machine, party.session) : party.name)).sort().join('\n\n');
+        wrote = [...wrote.filter((before) => pair(before) !== pair(message)), message].slice(-PAIRS);
+      }
+    }
+    draw();
+    for (const message of messages) air.tell(message);
+  }
+
+  // Nothing goes on a page nobody sees, and nothing old waits for its return.
+  function seen() {
+    if (document.visibilityState === 'visible') {
+      quiet = Date.now() + BACK;
+      return;
+    }
+    air.clear();
+    latest = null;
+    wrote = [];
+    draw();
+  }
+
+  function drawLast() {
+    last.hidden = !latest;
+    if (!latest) return;
+    const { from, to: got, text } = latest;
+    show(last, [latest, partyName(from), partyName(got)], () => [h('i', { class: `air-dot ${latest.said}`, 'aria-hidden': 'true' }),
+      h('span', {}, ui('center_told', { from: partyName(from), to: partyName(got), text }))]);
   }
 
   // -- whom the input writes to
@@ -2640,7 +2871,10 @@ export function center() {
     // The list says its state; of one it only counts, what was read does.
     const told = crew && chosen.agent ? details?.data?.subagent : null;
     const entry = crew?.shown.find(({ id }) => id === chosen.agent);
-    const read = told && (same || entry?.state === told.state) ? told : null;
+    // One it only counts keeps what was read until it is read again, unless it
+    // was at work and its session no longer is.
+    const counted = crew?.more > 0 && (['needs_you', 'working'].includes(said) || !['running', 'waiting'].includes(told?.state));
+    const read = told && (same || (entry ? entry.state === told.state : counted)) ? told : null;
     const one = entry || read;
     if (one) person = one;
     const href = chosen && sessionHref(chosen.machine, chosen.session);
@@ -2673,6 +2907,8 @@ export function center() {
     // What it did last, or how it stopped, unless its reason is said above.
     const line = kind === 'row' && !todo && stateOf(session) !== 'failed' && actionLine(machine, session);
     const facts = [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ');
+    // On the line of the facts, so no row grows for it.
+    const words = kind === 'row' && wroteOf(machine, session);
     return h('button', { class: `card session-row center-${kind}`, type: 'button', 'aria-pressed': String(k === draftKey()),
       'data-key': `${kind}-${k}`, onclick: () => toggle(x) },
     h('span', { class: `state-tile ${group}`, 'aria-hidden': 'true' }, icon('bot')),
@@ -2680,7 +2916,7 @@ export function center() {
       question ? [h('strong', { class: 'ct' }, title || ui(session.question ? 'ask_allow' : 'center_unsaid')), h('span', {}, sessionTitle(session))]
         : h('strong', { class: 'ct' }, sessionTitle(session)),
       why && h('span', { class: 'center-why' }, reason(session)),
-      h('small', { title: session.cwd }, facts, kind !== 'ask' && sinceText(x) && [facts && ' · ', h('time', { datetime: new Date(session.since).toISOString() }, sinceText(x))]),
+      h('small', { title: session.cwd, class: words ? 'center-wrote' : '' }, words && [h('b', {}, words), ' · '], facts, kind !== 'ask' && sinceText(x) && [facts && ' · ', h('time', { datetime: new Date(session.since).toISOString() }, sinceText(x))]),
       line && h('span', { class: 'ca' }, line),
       todo && h('span', { class: 'center-todo' }, todoBar(todo), h('span', {}, todo.now), h('span', {}, todoCount(todo)))),
     question ? asked && h('span', { class: 'time' }, ago(asked)) : h('span', { class: `center-state ${group}` }, ui(word)));
@@ -2696,7 +2932,7 @@ export function center() {
     return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
   }));
   const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
-    todoOf(session), crewOf(session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
+    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
     const need = needing();
@@ -2767,7 +3003,10 @@ export function center() {
     drawForYou();
     drawFailed();
     drawBoxes();
+    drawLast();
+    air.follow();
   }
+  document.addEventListener('visibilitychange', seen);
   input.value = centerDrafts.get('') || '';
   draw();
   const stopTick = every(30000, () => {
@@ -2775,7 +3014,13 @@ export function center() {
     if (document.visibilityState === 'visible' && details && ['running', 'waiting'].includes(details.data?.subagent?.state)) details.wanted = null;
     draw();
   });
-  return { machines: () => draw(true), leave() { left = true; picker?.close(); stopTick(); } };
+  return { machines: () => draw(true), messages: heard, leave() {
+    left = true;
+    picker?.close();
+    stopTick();
+    air.clear();
+    document.removeEventListener('visibilitychange', seen);
+  } };
 }
 
 // What the agent said so that a question can be answered away from its

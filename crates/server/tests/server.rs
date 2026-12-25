@@ -6083,6 +6083,167 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
     assert_eq!(states(&session), ["stopped", "finished", "running"]);
 }
 
+/// The end one told with the event stays when the widget drops it at work:
+/// it was done, whatever the widget said last, and what it got is kept.
+#[test]
+fn phone_access_keeps_how_a_subagent_ended_when_its_widget_drops_it() {
+    let mut told = Told::new("websubsended");
+    let said = json!({"thread": {"items": [{"kind": "text", "text": "All green"}]}});
+    let all = |state: [&'static str; 2]| {
+        subagents_update(&[("f", "worker", state[0]), ("x", "docs", state[1])])
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        all(["running"; 2]),
+        subagents_say(json!([
+            subagent("f", "worker", "running", 1, said.clone()),
+            subagent("x", "docs", "running", 2, said)
+        ])),
+        all(["completed", "failed"]),
+        subagents_say(json!([])),
+        json!({"type": "session_info_changed", "name": "Reloaded"}),
+    ]);
+    let session = told.listed(|session| session["title"] == "Reloaded");
+    let shown = &session["subagents"]["shown"];
+    let mut states = [&shown[0], &shown[1]].map(|one| format!("{} {}", one["id"], one["state"]));
+    states.sort();
+    assert_eq!(states, [r#""f" "finished""#, r#""x" "failed""#]);
+    let path = format!(
+        "/api/session-details?machine=this&session={}&subagent=f",
+        told.session
+    );
+    let (_, one) = http((told.port, told.prefix.as_str()), "GET", &path, None, None);
+    assert_eq!(one["subagent"]["state"], "finished");
+    assert_eq!(one["subagent"]["said"], "All green");
+}
+
+/// Each message a session, its subagents and the user really send each other
+/// is told once, when it goes, to the phones there then: never in the list,
+/// nor to one that comes later.
+#[test]
+fn phone_access_tells_each_message_once_as_it_goes() {
+    let mut told = Told::new("webletters");
+    let (session, sid) = (told.session.clone(), told.session.as_str());
+    let tool = |kind: &str, call: &str, name: &str, more: Value| {
+        let mut event = json!({"type": format!("tool_execution_{kind}"), "toolCallId": call,
+            "toolName": name});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        event
+    };
+    let got = |text: &str, about: Value| {
+        json!({"type": "message_end", "message": {"role": "custom",
+            "customType": "gentle-agents.result", "content": text,
+            "details": {"gentleAgents": about}}})
+    };
+    let done = got(
+        "Subagent (t_1) worker finished.\n\nAll green",
+        json!({"taskId": "t_1", "status": "completed"}),
+    );
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        tool(
+            "start",
+            "c1",
+            "subagent_run",
+            json!({"args": {"agent": "worker", "task": "x".repeat(900)}}),
+        ),
+        subagents_update(&[("t_1", "worker", "running")]),
+        tool(
+            "start",
+            "c2",
+            "subagent_send_message",
+            json!({"args": {"task_id": "t_1", "message": "Only the API"}}),
+        ),
+        tool(
+            "end",
+            "c2",
+            "subagent_send_message",
+            json!({"isError": false, "result": {"content": [], "details": {}}}),
+        ),
+        tool(
+            "start",
+            "c3",
+            "subagent_send_message",
+            json!({"args": {"task_id": "t_1", "message": "Refused"}}),
+        ),
+        tool(
+            "end",
+            "c3",
+            "subagent_send_message",
+            json!({"isError": true, "result": {"content": [], "details": {}}}),
+        ),
+        done.clone(),
+        done,
+    ]);
+    let me = json!({"machine": "this", "session": sid});
+    let worker = json!({"machine": "this", "session": sid, "agent": "t_1", "name": "Worker"});
+    let mut heard = Vec::new();
+    while heard.len() < 3 {
+        let (name, data) = told.events.next();
+        assert!(
+            name == "messages" || !data.to_string().contains("\"messages\""),
+            "{data}"
+        );
+        if name == "messages" {
+            heard.extend(data.as_array().unwrap().clone());
+        }
+    }
+    let task = format!("{}…", "x".repeat(160));
+    assert_eq!(
+        heard,
+        [
+            json!({"from": me, "to": worker, "said": "task", "text": task}),
+            json!({"from": me, "to": worker, "said": "message", "text": "Only the API"}),
+            json!({"from": worker, "to": me, "said": "result", "text": "All green"}),
+        ]
+    );
+
+    // One that changes nothing else goes alone, without the machines again.
+    let reply = |text: &str| {
+        [
+            tool(
+                "start",
+                "c4",
+                "subagent_reply",
+                json!({"args": {"task_id": "t_1", "message": text}}),
+            ),
+            tool(
+                "end",
+                "c4",
+                "subagent_reply",
+                json!({"isError": false, "result": {"content": [], "details": {}}}),
+            ),
+        ]
+    };
+    told.emit(&reply("First"));
+    while told.events.next_of("messages")[0]["text"] != "First" {}
+    std::thread::sleep(Duration::from_millis(50));
+    told.emit(&reply("Second"));
+    let (name, alone) = told.events.next();
+    assert_eq!(
+        (name.as_str(), &alone[0]["said"]),
+        ("messages", &json!("reply"))
+    );
+    assert_eq!(alone[0]["text"], "Second");
+
+    // What the user writes, once its agent took it. One who comes later hears
+    // only what goes from then on.
+    told.does(json!({"type": "prompt", "message": "Go on"}));
+    let yours = |text: &str| {
+        json!([{"from": {"you": true}, "to": {"machine": "this", "session": session},
+            "said": "message", "text": text}])
+    };
+    assert_eq!(told.events.next_of("messages"), yours("Go on"));
+    let mut late = Events::open((told.port, told.prefix.as_str()), "/api/events");
+    late.next_of("machines");
+    told.does(json!({"type": "prompt", "message": "And then"}));
+    assert_eq!(late.next_of("messages"), yours("And then"));
+    assert_eq!(told.events.next_of("messages"), yours("And then"));
+}
+
 /// The ones restored with the conversation count too, as on the desktop, and
 /// of one only the list tells, what it did isn't known. Asleep, none is told.
 #[test]
