@@ -310,6 +310,8 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod native;
+#[cfg(any(test, target_os = "linux"))]
+mod x11_shape;
 
 /// How often GTK's loop is pumped while a native view exists (Linux): about
 /// a display frame while the app is in front, and only enough to keep pages

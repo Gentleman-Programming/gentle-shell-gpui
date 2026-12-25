@@ -99,6 +99,15 @@ pub struct WebSurface {
     pub(super) pane_leader: super::PaneLeaderSlot,
 }
 
+/// True when the native view cut (or closed) the hole; otherwise says why,
+/// and the page hides instead while the hole lasts.
+fn made_or_said(cut: Result<(), String>) -> bool {
+    cut.inspect_err(|error| {
+        eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip: {error}")
+    })
+    .is_ok()
+}
+
 /// The size a page out of sight is laid out at (an agent's parked page).
 const PARKED: (f32, f32) = (1280., 800.);
 
@@ -354,6 +363,10 @@ impl WebSurface {
         self.hole = hole;
         let made = self.cut_hole();
         let refused = hole.is_some() && !made;
+        if native::HOLE_NEEDS_FRAME && self.view.is_some() {
+            // GPUI draws again what the hole now shows (Linux).
+            cx.notify();
+        }
         if refused && let Some(view) = &mut self.view {
             view.conceal();
         }
@@ -373,7 +386,7 @@ impl WebSurface {
             return !self.holes.1;
         }
         match &mut self.view {
-            Some(view) => view.set_hole(self.hole),
+            Some(view) => made_or_said(view.set_hole(self.hole)),
             None => true,
         }
     }
@@ -509,7 +522,8 @@ impl WebSurface {
                             }
                             // Placing it cuts the hole a tooltip over the page
                             // needs, if any (a refusal hides the page).
-                            if surface.hole.is_some() && !view.set_hole(surface.hole) {
+                            if surface.hole.is_some() && !made_or_said(view.set_hole(surface.hole))
+                            {
                                 surface.hole_refused = true;
                             }
                             // A parked page gets its size right away; a shown

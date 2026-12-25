@@ -14,6 +14,9 @@ use raw_window_handle::{
 /// AppKit runs the web view's loop itself.
 pub(super) const NEEDS_PUMP: bool = false;
 
+/// The mask takes effect with GPUI's own drawing: no extra frame needed.
+pub(super) const HOLE_NEEDS_FRAME: bool = false;
+
 pub(super) fn pump() {}
 
 pub(super) fn page_focused() -> bool {
@@ -160,8 +163,11 @@ impl NativeView {
         Self::attach(&self.webview, self.host);
         let _ = self.webview.set_bounds(super::logical_rect(bounds));
         // The mask is as big as the page was: a resized page needs a new one.
-        if resized && self.hole.is_some() && !self.cut_hole() {
-            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip");
+        if resized
+            && self.hole.is_some()
+            && let Err(error) = self.cut_hole()
+        {
+            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip: {error}");
         }
         let _ = self.webview.set_visible(visible);
         if !visible {
@@ -171,23 +177,26 @@ impl NativeView {
     }
 
     /// Cut `hole` (page coordinates, points) out of the page, or close the
-    /// one cut (`None`); false when it can't be cut. Done with a mask on the
+    /// one cut (`None`); says why when it can't be cut. Done with a mask on the
     /// web view's own layer that covers the page but the hole, so GPUI's
     /// drawing under the page shows there.
-    pub(super) fn set_hole(&mut self, hole: Option<super::Hole>) -> bool {
+    pub(super) fn set_hole(&mut self, hole: Option<super::Hole>) -> Result<(), String> {
         self.hole = hole;
         self.cut_hole()
     }
 
-    fn cut_hole(&self) -> bool {
+    fn cut_hole(&self) -> Result<(), String> {
         use wry::WebViewExtMacOS as _;
         // In WebKit's full-screen window no tooltip of the app is over it.
         if self.in_full_screen() {
-            return true;
+            return Ok(());
         }
         let view = self.webview.webview();
         let Some(layer) = view.layer() else {
-            return self.hole.is_none();
+            return match self.hole {
+                Some(_) => Err("the web view has no layer".into()),
+                None => Ok(()),
+            };
         };
         let mask = self.hole.map(|hole| page_mask(&view, hole));
         // Implicit animations would fade the mask in and out.
@@ -195,7 +204,7 @@ impl NativeView {
             // SAFETY: on the main thread; the layer retains its mask.
             unsafe { layer.setMask(mask.as_deref()) }
         });
-        true
+        Ok(())
     }
 
     pub(super) fn load_url(&self, url: &str) {
