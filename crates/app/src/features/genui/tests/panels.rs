@@ -750,6 +750,19 @@ fn kanban_dropping_a_card_leaves_its_details_closed(cx: &mut TestAppContext) {
     assert!(!details(cx), "the drop kept them open");
     double_click(cx, "genui-card-b");
     assert!(cx.debug_bounds("genui-card-save").is_some(), "the editor");
+
+    // An edit under way stays in sight when its card is dragged.
+    cx.simulate_input("Sign up");
+    let (card, doing) = (
+        bounds(cx, "genui-card-b").center(),
+        into(cx, "genui-column-doing"),
+    );
+    drag(cx, card, doing);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("genui-card-save").is_some(),
+        "the edit is hidden, and Enter would save it"
+    );
 }
 
 #[gpui::test]

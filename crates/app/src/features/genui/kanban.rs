@@ -661,8 +661,9 @@ impl PanelView {
             self.glides.shift(&drag.card, held, to);
         }
         if let Some(s) = state(self) {
+            // An edit of it under way stays in sight.
+            s.details = s.editor.as_ref().is_some_and(|e| e.card == drag.card);
             s.selected = Some(drag.card);
-            s.details = false;
         }
         self.dispatch_started(cx);
     }
