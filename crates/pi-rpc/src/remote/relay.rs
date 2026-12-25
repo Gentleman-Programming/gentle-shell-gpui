@@ -488,6 +488,11 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    /// Linking its agents with another machine's ([`super::intercom`]).
+    Intercom {
+        id: String,
+        ask: super::intercom::Ask,
+    },
     IdleTimeout {
         id: String,
         seconds: Option<u64>,
@@ -1938,6 +1943,10 @@ impl DeviceMessage {
         let kind = message["type"].as_str().ok_or("a message needs a type")?;
         Ok(match kind {
             "list" => Self::List,
+            "intercom" => Self::Intercom {
+                id: id(message, "id")?,
+                ask: super::intercom::Ask::parse(message)?,
+            },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
                 seconds: message

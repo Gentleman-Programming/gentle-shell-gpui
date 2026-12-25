@@ -6889,7 +6889,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
         "engram": true, "files": true, "login": true, "theme": true,
-        "terminalSessions": true, "os": std::env::consts::OS});
+        "terminalSessions": true, "intercom": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
     assert!(plain::runs_login(&hello));

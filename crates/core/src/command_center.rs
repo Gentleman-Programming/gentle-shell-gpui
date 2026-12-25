@@ -402,7 +402,7 @@ pub struct MachineBox<'a, K> {
 /// `text` as a search compares it: in lower case and with no accents, whether
 /// they are part of a letter or a mark after it. Covers the Latin, Greek and
 /// Cyrillic letters.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     const LETTERS: &[(char, &str)] = &[
         ('a', "àáâãäåāăąǎạảấầẩẫậắằẳẵặ"),
         ('c', "çćĉċč"),

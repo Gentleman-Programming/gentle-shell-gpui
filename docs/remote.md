@@ -506,6 +506,37 @@ sequenceDiagram
 - **The sign-in page opens here.** A sign-in page or device code opens in this computer's browser; a provider whose sign-in returns to a local address on that machine can't reach it from here, so paste the code or the address the browser ended on into the screen, as the helper asks.
 - **Older servers.** The server's `hello` says `"login": true`; with one that doesn't, or a machine that isn't connected, the screen says so by the machine's name and offers a terminal there, to run `gentle-shell` and then `/login`. It never shows this computer's providers for that tab.
 
+## Agents of two machines writing to each other (`intercom`)
+
+Two machines the app already reaches need no other pairing: it asks each
+server for its half, over the connections it has. The server owns it, not the
+app, because its sessions live there with or without an app. It is off until
+the app turns it on.
+
+```mermaid
+sequenceDiagram
+  participant A as Server of A
+  participant App
+  participant B as Server of B
+  App->>A: intercom start
+  App->>B: intercom start
+  App->>B: invite (A's address and name)
+  B-->>App: token, fingerprint
+  App->>A: accept (B's address, port, name, token, fingerprint)
+  App->>A: invite (B's address and name)
+  A-->>App: token, fingerprint
+  App->>B: accept (A's address, port, name, token, fingerprint)
+  App->>A: finish
+  App->>B: finish
+```
+
+- **Messages.** `{"type":"intercom","id":"i1","do":"start"}`, to a server whose `hello` says `"intercom": true`; an older one doesn't, and has to be updated. `do` is `state`, `start`, `invite` (`address`, `name`), `accept` (`address`, `port`, `name`, `token`, `fingerprint`), `finish` (`address`) or `stop` (`address`), and an address is always an IP. The answer is how its links stand (`address`, `port`, `name`, `tailnet`, `receives`, `byHand`, `links` with `address` and `on`, `problem`, `unreadable`, `oldSessions`), and every client that may ask gets the same without an `id` on each change. A failed step answers `failed` with `old_shell`, `no_tailnet`, `port_taken`, `not_running`, `firewall`, `unreachable`, `something_else` or `broken`, and `detail`.
+- **On both or on neither.** Each side is on once it answered `finish`. A link not finished is undone when the client that began it leaves, or when the server starts again. Turning it off is `stop` on both; one that can't be reached is told when it is back, and this side is closed meanwhile.
+- **What the server runs.** Gentle Shell's own `gentle-shell intercom` commands (its `docs/intercom-peers.md`). One `intercom serve` for all its machines, on its tailnet address and port 47473 and no other interface; without a tailnet it refuses (`no_tailnet`). If it ends by itself it is started again up to four times, then `problem` says so. One a person started for the same home is used and never stopped. It stops when no link needs it, and with the server.
+- **Its sessions.** While a link is on, every session whose agent runs is made reachable with `session_intercom`, under an alias made from its title: new ones, woken ones, and all of them after a restart. The alias follows the title. One a person turned on with `/gentle:intercom` keeps its own alias and stays on afterwards. An asleep session isn't reachable until it wakes, and one whose agent is too old counts in `oldSessions`.
+- **What is kept.** `<server state>/intercom.json` (owner only): the port and, for each machine, its address, its name there and whether it is on. One that can't be read means off: the server takes back the links switches made (their names end in `.app`) and says `unreadable`.
+- **Windows** has no `intercom serve`: it can write to the other machine and can't be written to (`"receives": false`).
+
 ## Where to find it in the app
 
 | Place | What it shows |

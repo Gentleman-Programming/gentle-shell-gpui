@@ -845,6 +845,7 @@ This machine's server as a host other devices reach, also while the app is close
 | `browse` | `{"type":"browse","id":"b1","path":"~"}` | `folder` with the device's `id` |
 | `theme` | `{"type":"theme","id":"t1"}` (a server whose `hello` says `"theme": true`, `relay::supports_theme`; one from before answers `error` "unknown message type") | `theme` with the device's `id` |
 | `exec` | `{"type":"exec","id":"e1","cwd":"/home/me/app","argv":["git","status","--short"],"env":{"GIT_PAGER":"cat"},"timeoutMs":30000}` (`env` and `timeoutMs` optional; a server whose `hello` says `"exec": true`, from the machine's owner only) | `exec_result` or `exec_error` with the device's `id` (Running a program below) |
+| `intercom` | `{"type":"intercom","id":"i1","do":"state"}` (`start`, `invite`, `accept`, `finish`, `stop`: [remote.md](remote.md#agents-of-two-machines-writing-to-each-other-intercom)); a server whose `hello` says `"intercom": true`, from the machine's owner only. The server owns `<server state>/intercom.json`; the links themselves are Gentle Shell's, changed only through `gentle-shell intercom` | `intercom` with the device's `id`: how its links stand, or `failed` and `detail` |
 | `engram` | `{"type":"engram","id":"m1","read":{"kind":"recent","project":"shop","limit":61}}` (a server whose `hello` says `"engram": true`, from the machine's owner only) | `engram_result`, or `error` with the device's `id` (Reading its Engram below) |
 
 | Host sends | Example | When |

@@ -164,6 +164,7 @@ const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
 const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
 const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
+const NOT_OWNER_INTERCOM: &str = "only this machine's owner may let its agents write to others";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
 
@@ -312,6 +313,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         #[cfg(unix)]
         terminals,
         logins: Arc::default(),
+        intercom: crate::intercom::Intercom::load(&paths.dir),
         web: Mutex::new(Web {
             switch: web_switch,
             local: options.web_local,
@@ -328,6 +330,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     if let Err(error) = server.ensure_idle_worker(&mut server.state.lock().unwrap()) {
         eprintln!("could not start the idle session sweep: {error}");
     }
+    crate::intercom::resume(&server);
     server.apply_hosting(None);
     // Its own endpoint listens: the hub reaches this machine there.
     server.apply_web(None, None);
@@ -435,6 +438,9 @@ pub fn hello(terminals: bool) -> Value {
     hello["files"] = json!(true);
     // It signs in to providers here for the same clients (plain::runs_login).
     hello["login"] = json!(true);
+    // It links its agents with another machine's for the same clients
+    // (pi_rpc::remote::intercom::supports).
+    hello["intercom"] = json!(true);
     // It says what its desktop app wears (wire::supports_theme).
     hello["theme"] = json!(true);
     if terminals {
@@ -477,7 +483,7 @@ fn listen_on_tailnet(port: u16, allow_identified: bool) -> Result<Bound> {
     Ok((tailscale, policy, listeners, reached))
 }
 
-struct Server {
+pub(crate) struct Server {
     /// Where it listens, to wake the accept loop when it stops.
     paths: Paths,
     state: Mutex<State>,
@@ -503,6 +509,8 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    /// Its agents and other machines' writing to each other.
+    pub(crate) intercom: crate::intercom::Intercom,
     // Drop last: detached client workers and other fields may still write.
     _ownership: Option<Arc<std::fs::File>>,
 }
@@ -1354,8 +1362,35 @@ impl State {
 }
 
 impl Server {
-    fn next(&self) -> u64 {
+    pub(crate) fn next(&self) -> u64 {
         self.counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Its state folder.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.paths.dir
+    }
+
+    pub(crate) fn has_client(&self, number: u64) -> bool {
+        self.state.lock().unwrap().client(number).is_some()
+    }
+
+    /// The sessions whose agent runs.
+    pub(crate) fn hosted(&self) -> Vec<crate::intercom::Hosted> {
+        let state = self.state.lock().unwrap();
+        state
+            .sessions
+            .iter()
+            .filter(|session| session.ended.is_none() && !session.closing)
+            .filter_map(|session| {
+                Some(crate::intercom::Hosted {
+                    id: session.id.clone(),
+                    generation: session.generation,
+                    title: session.title.clone(),
+                    process: session.process.clone()?,
+                })
+            })
+            .collect()
     }
 
     /// Where the sessions to bring back after a restart are saved.
@@ -1518,7 +1553,7 @@ impl Server {
     }
 
     /// [`Self::remember_file_later`], waiting for the answer here.
-    fn remember_file(&self, id: &str) {
+    fn remember_file(self: &Arc<Self>, id: &str) {
         let Some(AgentState { file, name, .. }) = self.read_agent_state(id) else {
             return;
         };
@@ -1529,6 +1564,7 @@ impl Server {
         let renamed = name.is_some_and(|name| session.rename(&name));
         if file.is_some() && session.session_file != file {
             session.session_file = file;
+            self.intercom.look_again(id);
         } else if !renamed {
             return;
         }
@@ -1536,6 +1572,7 @@ impl Server {
         if renamed {
             state.announce();
         }
+        crate::intercom::settle(self);
     }
 
     /// Whether `file` is the conversation file known of session `id`.
@@ -1566,7 +1603,7 @@ impl Server {
         }
     }
 
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         self.state.lock().unwrap().stopping
     }
 
@@ -1810,6 +1847,7 @@ impl Server {
             .unwrap()
             .clients
             .retain(|client| client.number != number);
+        crate::intercom::left(&self, number);
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -2015,6 +2053,11 @@ impl Server {
         self.tell(message, |via| via == Via::Local);
     }
 
+    /// Send `message` to every client that may run a program here.
+    pub(crate) fn tell_programs(&self, message: &Value) {
+        self.tell(message, Via::runs_programs);
+    }
+
     /// Send `message` to every client that came in a way `to` takes.
     fn tell(&self, message: &Value, to: impl Fn(Via) -> bool) {
         for client in &self.state.lock().unwrap().clients {
@@ -2055,7 +2098,7 @@ impl Server {
     /// before `serve` returns, so the process outlives it: `stop` (the
     /// command) wakes that loop again each time it checks whether the server
     /// is gone.
-    fn stop(&self) {
+    fn stop(self: &Arc<Self>) {
         #[cfg(unix)]
         if let Some(terminals) = &self.terminals {
             terminals.stop();
@@ -2063,6 +2106,7 @@ impl Server {
         // Before the local endpoint closes and `stop` (the command) returns,
         // so a server started next can listen on the same port.
         self.pairing.lock().unwrap().close();
+        self.intercom.close();
         let serving = {
             let mut web = self.web.lock().unwrap();
             web.retry = None;
@@ -2966,6 +3010,19 @@ impl Server {
                 } else {
                     Ok(Some(wire::exec_error(&id, NOT_OWNER_EXEC)))
                 }
+            }
+            // It lets another machine's agents wake this one's: the owner's
+            // to choose, as running a program here is.
+            DeviceMessage::Intercom { id, ask } => {
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_INTERCOM.into());
+                }
+                let server = self.clone();
+                self.answer_apart(number, "intercom-ask", move |_| {
+                    crate::intercom::answer(&server, number, &id, ask)
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not do it: {error}")))
             }
             // This machine's memory is its owner's, as running a program
             // here is; read on a thread of its own, as an exec runs.
@@ -4001,8 +4058,9 @@ impl Server {
         std::thread::Builder::new()
             .name(format!("session-{id}"))
             .spawn(move || server.follow(&session, generation, &incoming))
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        crate::intercom::settle(self);
+        Ok(())
     }
 
     /// Stop session `id`'s agent and start it again in `cwd`, by `launch`
@@ -4275,6 +4333,7 @@ impl Server {
                         if retitled {
                             state.persist(&self.saved_path());
                             state.announce();
+                            crate::intercom::settle(self);
                         }
                         state.touched(id);
                     }
@@ -5262,6 +5321,7 @@ mod tests {
             #[cfg(unix)]
             terminals,
             logins: Arc::default(),
+            intercom: crate::intercom::Intercom::load(&paths.dir),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 local: false,
@@ -6027,6 +6087,37 @@ mod tests {
             json!({"type":"error", "id":"m1",
                 "message":"only this machine's owner may read its memory"})
         );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    /// Letting another machine's agents wake this one's is for whoever may
+    /// run a program here: anyone else is refused, and nothing changes.
+    #[test]
+    fn linking_agents_is_for_whoever_may_run_a_program_here() {
+        let server = test_server("intercom-via", None);
+        let (client, hello, task) = join(&server, Via::Tailnet { owner: false });
+        assert_eq!(hello["intercom"], true, "{hello}");
+        for ask in [
+            json!({"do": "state"}),
+            json!({"do": "start"}),
+            json!({"do": "invite", "address": "100.64.0.2", "name": "mini"}),
+            json!({"do": "accept", "address": "100.64.0.2", "port": 1, "name": "mini",
+                "token": "gss_x", "fingerprint": "x"}),
+            json!({"do": "finish", "address": "100.64.0.2"}),
+            json!({"do": "stop", "address": "100.64.0.2"}),
+        ] {
+            let mut message = ask;
+            message["type"] = json!("intercom");
+            message["id"] = json!("i1");
+            client.send(&message).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"i1",
+                    "message":"only this machine's owner may let its agents write to others"})
+            );
+        }
+        assert!(!server.dir().join("intercom.json").exists());
         drop(client);
         task.join().unwrap();
     }
