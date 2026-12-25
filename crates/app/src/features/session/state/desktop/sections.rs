@@ -156,6 +156,14 @@ impl Sections {
         })
     }
 
+    /// Whether the feed lists any saved profile.
+    pub(in crate::features::session) fn has_profiles(&self) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|sections| sections.profiles.as_ref()?.as_ref())
+            .is_some_and(|profiles| !profiles.items.is_empty())
+    }
+
     /// The question the session waits on, once it has waited
     /// [`QUESTION_GRACE`] at `now`.
     pub(in crate::features::session) fn pending_question(
@@ -497,6 +505,7 @@ mod tests {
         let (mut desktop, send) = probe(MAIN);
         desktop.ui(&snapshot(send.request.request_id(), 1, Some(session())));
         assert_eq!(desktop.sections().profile_routes().count(), 0);
+        assert!(!desktop.sections().has_profiles());
         let item = |name: &str, orchestrator: &str, worker: &str| {
             json!({
                 "name": name, "tier": null, "mode": "organic",
@@ -523,6 +532,7 @@ mod tests {
         // No profile routes this session: nothing beyond its own model.
         desktop.ui(&event(3, profiles(Value::Null)));
         assert_eq!(desktop.sections().profile_routes().count(), 0);
+        assert!(desktop.sections().has_profiles(), "there are some to pick");
     }
 
     #[test]

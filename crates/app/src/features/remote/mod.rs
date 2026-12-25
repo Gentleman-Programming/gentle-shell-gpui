@@ -361,6 +361,24 @@ pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
 }
 
+/// Whether the machine whose key is `fingerprint` last listed session
+/// `session` as stopped, failing; like [`asleep`], also while it is out of
+/// reach.
+pub fn failed(fingerprint: &str, session: &str, cx: &App) -> bool {
+    get(cx)
+        .and_then(|remote| {
+            let mut machines = remote.machines().iter();
+            machines.find(|machine| machine.saved.fingerprint == fingerprint)
+        })
+        .is_some_and(|machine| {
+            machine.sessions.iter().any(|listed| {
+                listed.id == session
+                    && listed.activity == Some(wire::Activity::Error)
+                    && !listed.hibernated
+            })
+        })
+}
+
 /// Where this machine listens for other machines; `None` while it doesn't.
 pub fn listening(cx: &App) -> Option<SocketAddr> {
     get(cx)?.listening()
