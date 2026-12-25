@@ -182,3 +182,20 @@ fn cuts_fall_on_character_boundaries_and_keep_windows_line_ends() {
             .all(|s| source[s.range.clone()].starts_with("Párrafo"))
     );
 }
+
+/// Its underline can be far below what is parsed at a time: until then it
+/// looks like a paragraph.
+#[test]
+fn a_huge_underlined_heading_is_never_cut() {
+    let title = "words of one title line\n".repeat(1000);
+    for underline in ["===", "  ---  "] {
+        let source = format!("{title}{underline}\n\n{}", paragraphs(500));
+        let slices = slice_source(&source);
+        assert_rebuilds(&source, &slices);
+        for slice in &slices {
+            assert!(slice.range.start == 0 || slice.range.start >= title.len());
+        }
+    }
+    // The same lines with no underline are a paragraph, and are cut.
+    assert!(slice_source(&title).len() > 3);
+}

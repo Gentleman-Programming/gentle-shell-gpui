@@ -35,6 +35,7 @@ mod dialogs;
 mod editor_keys;
 mod effort;
 mod history_picker;
+mod kept_rows;
 mod links;
 mod live;
 mod model_picker;
@@ -55,6 +56,7 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+use kept_rows::ConversationRows;
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -1480,7 +1482,13 @@ impl SessionView {
 
     /// Row `part` of answer `ix`, which is cut into several: what
     /// [`Self::render_item`] draws of it in one, only this piece.
-    fn render_part(&mut self, ix: usize, part: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_part(
+        &mut self,
+        ix: usize,
+        part: usize,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.ensure_markdown(ix, cx);
         let parts = self.list.parts(ix);
         let last = part + 1 == parts.len();
@@ -1532,7 +1540,13 @@ impl SessionView {
         if last {
             column = self.end_answer(column, ix, error.as_deref(), true, cx);
         }
-        column.into_any_element()
+        let span = self.list.part_span(ix, part);
+        div()
+            .relative()
+            .w_full()
+            .children(self.petal_line(settle, span, narrow))
+            .child(column)
+            .into_any_element()
     }
 
     /// What closes answer `ix` under its text: why it failed, and the
@@ -1666,7 +1680,7 @@ impl SessionView {
                     ));
                 }
                 let column = self.end_answer(column, ix, error.as_deref(), has_text, cx);
-                match self.petal_line(settle, narrow) {
+                match self.petal_line(settle, 0.0..1., narrow) {
                     Some(line) => div()
                         .relative()
                         .w_full()
@@ -1801,15 +1815,22 @@ impl SessionView {
     /// The thin rose line at an answer's left, in the row's margin (so the
     /// text doesn't move). It spans the answer, so it grows down with the
     /// text while the agent writes; once the answer is done it draws back
-    /// up and fades out, and finished answers have none.
-    fn petal_line(&self, settle: Option<f32>, narrow: bool) -> Option<Div> {
+    /// up and fades out, and finished answers have none. An answer in
+    /// several rows draws it in each, over the row's `span` of the answer
+    /// (0 to 1).
+    fn petal_line(&self, settle: Option<f32>, span: Range<f32>, narrow: bool) -> Option<Div> {
         let settle = settle.filter(|k| *k < 1.)?;
         let k = ease_out_quint()(settle);
+        let reach = (1. - k - span.start) / (span.end - span.start);
+        if reach <= 0. {
+            return None;
+        }
         Some(
             div()
                 .absolute()
                 .top(px(2.))
-                .h(relative(1. - k))
+                .h(relative(reach.min(1.)))
+                .debug_selector(|| "petal-line".into())
                 .left(rems((if narrow { -8. } else { -14. }) / 16.))
                 .w(px(2.))
                 .rounded_full()
@@ -2865,7 +2886,7 @@ impl SessionView {
                 self.list
                     .appear(("item", i), now, div().w_full().child(element))
             }
-            Row::Part { item, part } => self.render_part(item, part, cx),
+            Row::Part { item, part } => self.render_part(item, part, narrow, cx),
             Row::Tail(Tail::PendingBubble(base)) => {
                 let Some(pending) = &self.live.pending else {
                     return div().into_any_element();
@@ -2957,9 +2978,22 @@ impl SessionView {
             }
             _ => None,
         };
+        let view = cx.weak_entity();
         h_flex()
+            .relative()
             .w_full()
             .justify_center()
+            // Where the row is drawn, which the list doesn't tell.
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let _ = view.update(cx, |view, _| view.list.kept.drawn.push((ix, bounds)));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 v_flex()
                     .w_full()
@@ -3149,7 +3183,7 @@ impl Render for SessionView {
                             div()
                                 .size_full()
                                 .when(self.todo_rail_left(cx), |d| d.pl(px(RAIL_GUTTER)))
-                                .child(
+                                .child(ConversationRows::new(
                                     list(
                                         self.list.state(),
                                         cx.processor(|this, ix, window, cx| {
@@ -3157,7 +3191,8 @@ impl Render for SessionView {
                                         }),
                                     )
                                     .size_full(),
-                                ),
+                                    cx.entity(),
+                                )),
                         )
                         .children(self.render_rail(&scroll, cx))
                         // Outside the list: showing progress must not move its rows.

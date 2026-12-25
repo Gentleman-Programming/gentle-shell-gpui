@@ -65,7 +65,7 @@ pub fn slice_source(source: &str) -> Vec<Slice> {
     loop {
         let start = open.range.start;
         let end = start + lines_worth(&source[start..], window);
-        let Some(cuts) = window_cuts(&source[start..end], end == source.len()) else {
+        let Some(cuts) = window_cuts(&source[start..end], &source[end..]) else {
             return Vec::new();
         };
         for (at, continues) in cuts {
@@ -101,9 +101,9 @@ pub fn slice_source(source: &str) -> Vec<Slice> {
 
 /// Where `text` can be cut, in order, and whether each cut is inside a
 /// paragraph. `text` starts at a cut and ends with a line, not always with
-/// a block: unless it is the `last` of the source, its last block may go on
-/// after it. `None` when the source can't be cut anywhere.
-fn window_cuts(text: &str, last: bool) -> Option<Vec<(usize, bool)>> {
+/// a block: its last one may go on in the `rest` of the source. `None` when
+/// the source can't be cut anywhere.
+fn window_cuts(text: &str, rest: &str) -> Option<Vec<(usize, bool)>> {
     let root = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?;
     let blocks = root.children()?;
     let mut cuts = Vec::new();
@@ -121,12 +121,23 @@ fn window_cuts(text: &str, last: bool) -> Option<Vec<(usize, bool)>> {
         if let Node::Paragraph(paragraph) = block
             && cost(&text[start..end]) >= SLICE_MIN
         {
-            let complete = last || ix + 1 < blocks.len();
-            let breaks = line_breaks(text, &paragraph.children, complete);
-            cuts.extend(breaks.into_iter().map(|at| (at, true)));
+            let complete = rest.is_empty() || ix + 1 < blocks.len();
+            if complete || !underlined(rest) {
+                let breaks = line_breaks(text, &paragraph.children, complete);
+                cuts.extend(breaks.into_iter().map(|at| (at, true)));
+            }
         }
     }
     Some(cuts)
+}
+
+/// Whether the paragraph `rest` goes on with may turn out to be a heading:
+/// a line of only `=` or `-` before it ends.
+fn underlined(rest: &str) -> bool {
+    rest.lines()
+        .map(str::trim)
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
 }
 
 /// Whether `node` ties its document's blocks together: what it defines is

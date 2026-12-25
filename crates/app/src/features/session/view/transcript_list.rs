@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
+use super::kept_rows::Kept;
 use super::rail::preview;
 use super::{BubbleText, CardSpec, follows_step, has_mermaid, line_count};
 use crate::features::session::attachments;
@@ -223,6 +224,8 @@ pub(in crate::features::session) struct TranscriptList {
     prepared: HashMap<usize, Prepared>,
     /// The answers in several rows, by transcript index.
     parts: HashMap<usize, Vec<Part>>,
+    /// The rows a selection holds on to.
+    pub(super) kept: Kept,
     /// When each animated row first rendered: it animates in only then, not
     /// each time it scrolls back into view.
     born: HashMap<(&'static str, usize), Instant>,
@@ -333,6 +336,7 @@ impl TranscriptList {
             header: None,
             prepared: HashMap::new(),
             parts: HashMap::new(),
+            kept: Kept::default(),
             born: HashMap::new(),
             heights: HashMap::new(),
             weights: Vec::new(),
@@ -377,6 +381,7 @@ impl TranscriptList {
     pub(super) fn forget_items(&mut self) {
         self.prepared.clear();
         self.parts.clear();
+        self.forget_kept();
         self.born.clear();
         self.heights.clear();
         self.weights.clear();
@@ -677,6 +682,17 @@ impl TranscriptList {
     /// The rows answer `ix` is cut into; empty for an item in one row.
     pub(in crate::features::session) fn parts(&self, ix: usize) -> &[Part] {
         self.parts.get(&ix).map_or(&[], Vec::as_slice)
+    }
+
+    /// The stretch of answer `ix` that row `part` draws, from 0 to 1.
+    pub(super) fn part_span(&self, ix: usize, part: usize) -> Range<f32> {
+        let len = |parts: &[Part]| -> f32 {
+            let lens = parts.iter().map(|part| part.slice.range.len());
+            lens.sum::<usize>() as f32
+        };
+        let parts = self.parts(ix);
+        let total = len(parts).max(1.);
+        len(&parts[..part]) / total..len(&parts[..part + 1]) / total
     }
 
     /// Whether text block `block` of item `ix` draws in slices.

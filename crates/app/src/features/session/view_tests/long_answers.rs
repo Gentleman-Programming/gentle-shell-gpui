@@ -1,9 +1,12 @@
 //! Answers too long for one row of the conversation: cut into several, only
 //! the ones near the screen are laid out, and it still reads as one answer.
 
+use std::time::{Duration, Instant};
+
 use gentle_core::transcript::{Block, Item};
 use gpui_kit::{
-    Entity, ListOffset, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px,
+    Entity, ListOffset, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext,
+    point, px,
 };
 use serde_json::json;
 
@@ -278,4 +281,131 @@ fn the_place_stays_in_an_answer_that_lost_rows(cx: &mut TestAppContext) {
         let top = view.list.state().logical_scroll_top().item_ix;
         assert_eq!(view.list.item_at(top), (10, 0));
     });
+}
+
+/// Presses at `from`, moves to `to`, and lets go there.
+fn select(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn selected(cx: &mut VisualTestContext) -> String {
+    cx.update(gpui_kit::base::TextSelection::selected_text)
+}
+
+/// Reading on in the answer keeps what is selected in it, above or below,
+/// in its text and in its code cards.
+#[gpui::test]
+fn a_selection_in_a_cut_answer_outlives_scrolling(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    let text = format!("Intro line.\n\n```sh\nls -la\n```\n\n{}", paragraphs(1000));
+    show(&view, vec![answer(vec![Block::Text(text)])], cx);
+    let last = view.read_with(cx, |view, _| view.list.parts(0).len());
+    for home in [1, 4] {
+        scroll_to(&view, home, 0., cx);
+        let start = view.read_with(cx, |view, _| view.list.parts(0)[home - 1].slice.range.start);
+        let name: &'static str = match start {
+            0 => "answer-0-0",
+            _ => format!("answer-0-0-{start}").leak(),
+        };
+        let text = cx.debug_bounds(name).expect("on screen");
+        let from = point(text.left() + px(1.), text.top() + px(8.));
+        select(from, point(text.right() - px(60.), from.y + px(170.)), cx);
+        let before = selected(cx);
+        assert!(before.lines().count() > 2, "row {home}: {before:?}");
+        for row in [2, 5, last, 3, 1, home] {
+            scroll_to(&view, row, 0., cx);
+            assert_eq!(selected(cx), before, "from row {home}, at row {row}");
+        }
+    }
+}
+
+/// A selection extended far away copies everything between its ends, also
+/// the slices that never were on screen.
+#[gpui::test]
+fn a_selection_over_many_slices_copies_all_of_them(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    show(&view, vec![answer(vec![Block::Text(paragraphs(1000))])], cx);
+    scroll_to(&view, 1, 0., cx);
+    let first = cx.debug_bounds("answer-0-0").expect("the first slice");
+    let from = point(first.left() + px(1.), first.top() + px(8.));
+    select(from, point(from.x + px(200.), from.y + px(40.)), cx);
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let end = point(first.right() - px(1.), first.top() + px(8.));
+    let shift = Modifiers::shift();
+    cx.simulate_mouse_down(end, MouseButton::Left, shift);
+    cx.simulate_mouse_up(end, MouseButton::Left, shift);
+    cx.run_until_parked();
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let text = selected(cx);
+    let numbers: Vec<usize> = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("Paragraph ")?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert!(numbers.len() > 900, "{} paragraphs", numbers.len());
+    assert!(numbers.iter().enumerate().all(|(ix, n)| ix == *n), "a hole");
+}
+
+/// Only the rows a selection was made over stay: scrolling on with it adds
+/// none, and without it none is left.
+#[gpui::test]
+fn rows_stay_drawn_only_for_a_selection(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    show(&view, vec![answer(vec![Block::Text(paragraphs(1000))])], cx);
+    scroll_to(&view, 1, 0., cx);
+    let first = cx.debug_bounds("answer-0-0").expect("the first slice");
+    let from = point(first.left() + px(1.), first.top() + px(8.));
+    select(from, point(from.x + px(200.), from.y + px(40.)), cx);
+    let kept = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.list.kept_rows())
+    };
+    let rows = kept(&view, cx).expect("the selected rows");
+    assert!(rows.len() <= 2, "{rows:?}");
+    for row in 2..10 {
+        scroll_to(&view, row, 0., cx);
+        assert_eq!(kept(&view, cx), Some(rows.clone()));
+    }
+    cx.update(gpui_kit::base::TextSelection::clear);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(kept(&view, cx), None);
+}
+
+/// The line beside an answer that just ended runs along all its rows.
+#[gpui::test]
+fn the_line_of_an_ended_answer_spans_its_rows(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    show(&view, vec![answer(vec![Block::Text(paragraphs(1000))])], cx);
+    let last = view.read_with(cx, |view, _| view.list.parts(0).len());
+    assert!(!drawn(cx, "petal-line"), "nothing to fade");
+    // Ended "later": it stays at its first frame.
+    let ended = Instant::now() + Duration::from_secs(3600);
+    view.update(cx, |view, _| view.live.answer_done.insert(0, ended));
+    for row in [1, last / 2, last] {
+        scroll_to(&view, row, 0., cx);
+        assert!(drawn(cx, "petal-line"), "row {row}");
+    }
 }
