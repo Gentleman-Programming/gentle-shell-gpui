@@ -1,5 +1,5 @@
-//! What the Command center tells at a glance: what goes on is never folded,
-//! what failed and finished has its place, since when a question waits, and
+//! What the Command center tells at a glance: what goes on has its card, what
+//! failed and finished has its place, since when a question waits, and
 //! nothing says twice, moves or covers what is being read.
 
 use gpui_kit::component::WindowExt as _;
@@ -8,11 +8,6 @@ use gpui_kit::component::notification::Notification;
 use super::*;
 
 impl Home {
-    fn cards(&mut self) -> Vec<String> {
-        let cards = self.heard_of("command-center-card").into_iter();
-        cards.map(|(label, _)| label).collect()
-    }
-
     fn resized(&mut self, width: f32, height: f32, scale: f32) {
         self.cx.simulate_resize(size(px(width), px(height)));
         self.cx
@@ -42,18 +37,17 @@ impl Home {
     }
 }
 
-/// S13: what works, failed or finished unseen keeps its card, however many
-/// others there are; only the quiet ones fold.
+/// S24: what works, failed or finished unseen has its card while there is room,
+/// however many quiet ones there are.
 #[gpui::test]
-fn what_goes_on_is_never_folded(cx: &mut TestAppContext) {
+fn what_goes_on_has_its_card(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 40);
     home.turn(TWO, "stop");
-    home.feed(ONE, [event(json!({"type": "agent_start"}))]);
-    home.redraw();
-    let cards = home.cards();
-    assert_eq!(cards, ["One, working", "Three, idle", "Two, finished"]);
-    let fold = home.heard_of("command-center-fold");
-    assert_eq!(fold[0].0, "Show 40 not opened yet");
+    home.works(ONE);
+    let cards = home.labels("command-center-card");
+    assert_eq!(cards, ["One, working, A", "Two, finished, A"]);
+    let fold = home.labels("command-center-fold");
+    assert_eq!(fold, ["Show 1 idle, 40 not opened yet"]);
 }
 
 /// S14: under the ones that need the user go the ones that failed, with why,
@@ -130,10 +124,12 @@ fn a_question_says_how_long_it_waits(cx: &mut TestAppContext) {
             agent.update(cx, |agent, _| agent.asked_earlier(minutes));
         });
     };
+    // The minutes are the real clock's: little of it goes by after each one.
+    home.wait(55);
     ago(&mut home, 12);
-    home.wait(61);
+    home.wait(6);
     assert_eq!(home.rows(), ["1. Push?, One · A, 12 min"]);
-    home.says("1. One, needs you · 12 min, Push?");
+    home.says("1. One, needs you · 12 min, A");
     ago(&mut home, 60);
     home.wait(61);
     assert_eq!(home.rows(), ["1. Push?, One · A, 1 h"]);
@@ -229,17 +225,15 @@ fn eight_options_leave_the_rest_in_sight(cx: &mut TestAppContext) {
     }
 }
 
-/// S17: what a session said has no Markdown marks on its card, and is drawn
-/// as Markdown in the panel, whose rest shows when asked for.
+/// S17: what a session said is drawn as Markdown in the panel, whose rest
+/// shows when asked for.
 #[gpui::test]
 fn what_it_said_is_read_as_markdown(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
-    home.feed(THREE, [event(json!({"type": "agent_start"}))]);
     let said = "## Done\n\n**All** of `x_y.rs`, see [the guide](https://example.com/a_b).\n\n\
                 - one\n- 2 * 3\n\n```sh\ncargo test\n```\n";
     home.said(THREE, said);
     let plain = "Done All of x_y.rs, see the guide. one 2 * 3 cargo test";
-    assert!(home.cards().contains(&format!("Three, working, {plain}")));
     home.target("command-center-target-2");
     home.redraw();
     assert_eq!(home.heard_of("command-center-said")[0].0, plain);

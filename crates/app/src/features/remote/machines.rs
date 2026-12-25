@@ -741,6 +741,11 @@ impl Machine {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
     }
 
+    /// The system its server runs on, as its last `hello` said.
+    pub fn os(&self) -> Option<&str> {
+        self.os.as_deref()
+    }
+
     /// Whether its folders compare without case: its own file system, as
     /// its `hello` said which system its server runs on.
     pub fn ignore_case(&self) -> bool {

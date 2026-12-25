@@ -304,7 +304,7 @@ fn a_session_with_a_message_on_its_way_says_it_starts(cx: &mut TestAppContext) {
         home.redraw();
         let cards = home.heard_of("command-center-card").into_iter();
         cards
-            .filter(|(card, _)| card.ends_with(", starting"))
+            .filter(|(card, _)| card.contains(", starting, "))
             .count()
     };
     assert_eq!(starting(&mut home), 1);

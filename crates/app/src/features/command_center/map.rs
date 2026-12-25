@@ -1,19 +1,21 @@
-//! The map: every session under its workspace and machine, each with its
-//! subagents, joined by lines. In a big group the quiet ones, idle or not
-//! opened yet, fold in a line per workspace
-//! (`gentle_core::command_center::Folds`). Choosing a card is choosing its
-//! session ([`CommandCenter::choose`]); the map itself sends nothing.
+//! The map: a box per machine, joined to the message field by a line, with
+//! its open sessions as cards side by side and their subagents inside. The
+//! quiet ones, idle or not opened yet, and the ones that don't fit fold in a
+//! line per machine that opens in pills. Choosing a card or a pill is choosing
+//! its session ([`CommandCenter::choose`]); the map itself sends nothing.
 //!
-//! The height of a row is known without drawing it, so only the ones in sight
-//! are drawn, and a row that something moves can be kept in its place.
+//! Which ones show and where is [`Folds::boxes`] and [`lay_out`] in
+//! `gentle_core::command_center`. It is known without drawing it, so only
+//! what is in sight is drawn, and what something moves can be kept in its
+//! place.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 
 use gentle_core::command_center::{
-    CARD_GAP, CARD_HEAD, CARD_TEXT, FOLDED_ROW, Folds, GroupId, Holds, MACHINE_ROW, Row, SUBAGENT,
-    SUBAGENTS_BESIDE, SessionEntry, SessionState, Site, Spot, WORKSPACE_ROW, card_height,
-    keep_in_place, one_line, rows_in, session_height, subagent_lines, subagents_shown,
-    without_marks,
+    CARD_HEAD, Folds, Holds, Layout, Place, SPINE, SUBAGENT, SessionEntry, SessionState, Site,
+    Spot, columns, keep_in_place, lay_out, next_row, subagent_lines, subagent_place,
+    subagents_shown,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,20 +25,25 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::CommandCenter;
-use super::view::{LINE_MOST, button, cut, quiet, subagent_words, text, waits};
-use crate::features::session::SessionView;
+use super::view::{button, quiet, subagent_words, text, waits};
 use crate::features::session::command_center::SubagentState;
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
 
-/// Where the lines go down from a machine and from a workspace, and where the
-/// workspaces and the cards start, px at 100 %.
-const MACHINE_LINE: f32 = 8.;
-const WORKSPACE_LEFT: f32 = 22.;
-const WORKSPACE_LINE: f32 = 30.;
-const CARD_LEFT: f32 = 46.;
-/// Between a card and the subagents beside it, with their line halfway.
-const BRANCH: f32 = 28.;
+/// The line from the message field to the boxes: where it goes down, how
+/// round it turns and how far under a box's top, px at 100 %.
+const SPINE_LINE: f32 = 8.;
+const SPINE_TURN: f32 = 8.;
+const SPINE_IN: f32 = 22.;
+/// Between the dots behind the boxes, px at 100 %.
+const DOTS: f32 = 20.;
+/// From this width on a card says the state of each subagent; under it, only
+/// of the ones that stopped short.
+const SAYS_STATES: f32 = 260.;
+/// The part at most of a folded line for its dots, one a session, and what
+/// each one takes, px at 100 %.
+const FOLDED_DOTS: f32 = 0.4;
+const FOLDED_DOT: f32 = 10.5;
 /// The room on the right for the scrollbar.
 const RIGHT: f32 = 14.;
 
@@ -53,8 +60,8 @@ pub(super) struct Map {
     _searched: Subscription,
     pub(super) focus: FocusHandle,
     folds: Folds<SessionKey>,
-    /// The row the arrows are on, and which line of its subagents: they go
-    /// through them while the card shows them all.
+    /// What the arrows are on, and which line of its subagents: the one that
+    /// folds them, and all of them while the card shows them all.
     cursor: Option<RowLine>,
     /// The subagent on that line when it was last drawn, by its id: none on
     /// the line that folds them.
@@ -71,20 +78,21 @@ pub(super) struct Map {
     wheeled: bool,
     /// The height of it all.
     room: f32,
-    /// The rows as last drawn.
+    /// What it shows and where, as last laid out.
     drawn: Vec<Drawn>,
     /// The row to scroll to, or that line of its subagents.
     reveal: Option<RowLine>,
 }
 
-/// A row, and a line of its subagents when it is that one.
+/// Something of the map, and a line of its subagents when it is that one.
 type RowLine = (Spot<SessionKey>, Option<usize>);
 
 struct Drawn {
     spot: Spot<SessionKey>,
-    top: f32,
-    /// How many lines of subagents the arrows go through in it.
-    lines: usize,
+    /// Its place in the map, without the `lead`.
+    place: Place,
+    /// The lines of its subagents the arrows go through.
+    stops: Range<usize>,
 }
 
 impl Map {
@@ -140,7 +148,16 @@ impl Map {
         self.reveal = Some((Spot::Session(key.clone()), None));
     }
 
-    /// The row under the pointer.
+    /// Where a session's card, or a line of its subagents, is in the map.
+    /// What is painted over it all, such as what travels between two of them,
+    /// goes by this, under the `lead`.
+    fn place_of(&self, (spot, line): &RowLine) -> Option<Place> {
+        let row = self.drawn.iter().find(|row| row.spot == *spot)?;
+        Some(line.map_or(row.place, |line| subagent_place(row.place, line)))
+    }
+
+    /// What is under the pointer: the thing it is on, else the last one over
+    /// it.
     fn pointed(&self, window: &Window) -> Option<&Spot<SessionKey>> {
         let view = self.scroll.bounds();
         let pointer = window.mouse_position();
@@ -149,19 +166,32 @@ impl Map {
         }
         let height = self.room - view.size.height / unit(window);
         let scrolled = (-self.scroll.offset().y / unit(window)).min(height).max(0.);
-        let at = (pointer.y - view.top()) / unit(window) + scrolled - self.lead;
-        let next = self.drawn.partition_point(|row| row.top <= at);
-        self.drawn.get(next.checked_sub(1)?).map(|row| &row.spot)
+        let y = (pointer.y - view.top()) / unit(window) + scrolled - self.lead;
+        let x = (pointer.x - view.left()) / unit(window);
+        let on = |row: &&Drawn| {
+            let Place {
+                left,
+                top,
+                width,
+                height,
+            } = row.place;
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        };
+        let next = self.drawn.partition_point(|row| row.place.top <= y);
+        let over = &self.drawn[..next];
+        let row = over.iter().rev().find(on).or(over.last());
+        row.map(|row| &row.spot)
     }
 
-    /// The row the arrows start from, and the line in it: where they were,
-    /// else the chosen session, else the first one that does something.
+    /// What the arrows start from, and the line in it: where they were, else
+    /// the chosen session, else the first one that does something.
     fn at_cursor(&self, chosen: Option<&SessionKey>) -> Option<(usize, Option<usize>)> {
         let at = |spot: &Spot<SessionKey>| self.drawn.iter().position(|row| row.spot == *spot);
         let cursor = self.cursor.as_ref().and_then(|(spot, line)| {
             let ix = at(spot)?;
-            let last = self.drawn[ix].lines.checked_sub(1);
-            Some((ix, last.and_then(|last| line.map(|line| line.min(last)))))
+            let stops = &self.drawn[ix].stops;
+            let line = line.filter(|_| !stops.is_empty());
+            Some((ix, line.map(|line| line.clamp(stops.start, stops.end - 1))))
         });
         let row = || {
             let chosen = chosen.and_then(|key| at(&Spot::Session(key.clone())));
@@ -181,7 +211,7 @@ struct Cursor {
     seen: bool,
 }
 
-/// Whether a row does something: the ones the arrows stop at.
+/// Whether it does something: what the arrows stop at.
 fn acts(row: &Spot<SessionKey>) -> bool {
     matches!(row, Spot::Session(_) | Spot::Folded(_))
 }
@@ -235,6 +265,16 @@ fn sessions_text(count: usize, cx: &App) -> String {
     }
 }
 
+/// What a machine's system is called, by its name in Rust.
+fn system(os: &str) -> Option<&'static str> {
+    match os {
+        "macos" => Some("macOS"),
+        "linux" => Some("Linux"),
+        "windows" => Some("Windows"),
+        _ => None,
+    }
+}
+
 /// A dot before what is in this state; it breathes while it `works`.
 fn dot(color: Hsla, works: bool, cx: &App) -> Div {
     let dot = div()
@@ -249,37 +289,76 @@ fn dot(color: Hsla, works: bool, cx: &App) -> Div {
     }
 }
 
-/// The lines that say who belongs to whom, from their place in a row, px at
-/// 100 %.
-fn down(x: f32, from: f32, to: f32) -> Div {
-    line()
-        .left(rems(x / 16.))
-        .top(rems(from / 16.))
-        .w(px(1.))
-        .h(rems((to - from) / 16.))
-}
-
-fn across(from: f32, to: f32, y: f32) -> Div {
-    line()
-        .left(rems(from / 16.))
-        .top(rems(y / 16.))
-        .w(rems((to - from) / 16.))
-        .h(px(1.))
-}
-
-fn line() -> Div {
-    div().absolute().bg(ui::border_strong())
-}
-
-/// How many lines of text the card of `agent`'s session has. Two, for its
-/// question may take one and what it last said fills the other; a question
-/// with nothing said before takes one, and neither changes with the text.
-fn card_lines(agent: &SessionView) -> usize {
-    match (agent.question().is_some(), agent.last_said().is_some()) {
-        (_, true) => 2,
-        (true, false) => 1,
-        (false, false) => 0,
+/// The dot of a folded session: hollow when nothing goes on in it.
+fn state_dot(state: SessionState, cx: &App) -> Div {
+    use SessionState::{Asleep, Idle, Unopened};
+    let (_, color) = state_words(state, 0, cx);
+    match state {
+        Idle | Unopened | Asleep => dot(transparent_black(), false, cx)
+            .border_1()
+            .border_color(color),
+        _ => dot(color, works(state), cx),
     }
+}
+
+/// The question's number in the list, as its card has it.
+pub(super) fn number_badge(number: usize) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(rems(20. / 16.))
+        .min_w(rems(20. / 16.))
+        .px(rems(5. / 16.))
+        .rounded_full()
+        .bg(ui::warning())
+        .text_color(ui::popover_bg())
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .child(number.to_string())
+}
+
+/// A line that goes down and turns right at its end, to what hangs from it.
+fn elbow(turn: f32) -> Div {
+    div()
+        .absolute()
+        .border_l_1()
+        .border_b_1()
+        .border_color(ui::muted().opacity(0.6))
+        .rounded_bl(rems(turn / 16.))
+}
+
+fn placed(element: Div, place: Place) -> Div {
+    element
+        .absolute()
+        .left(rems(place.left / 16.))
+        .top(rems(place.top / 16.))
+        .w(rems(place.width / 16.))
+        .h(rems(place.height / 16.))
+}
+
+/// The dots behind the boxes, which go with them.
+fn dots(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let gap = DOTS * unit(window);
+            let color = ui::border_strong();
+            let mut y = scroll.offset().y % gap + gap;
+            while y < bounds.size.height {
+                let mut x = gap;
+                while x < bounds.size.width {
+                    let at = Bounds::new(bounds.origin + point(x, y), size(px(1.), px(1.)));
+                    window.paint_quad(fill(at, color));
+                    x += gap;
+                }
+                y += gap;
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 impl CommandCenter {
@@ -293,7 +372,8 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) -> Div {
         let unit = unit(window);
-        let beside = width >= SUBAGENTS_BESIDE;
+        let width = width - RIGHT;
+        let across = columns(width);
         let query = self.map.search.read(cx).value().to_string();
         let chosen = self.target().map(|talk| talk.key);
         let focused = self.map.focus.is_focused(window);
@@ -310,7 +390,7 @@ impl CommandCenter {
         let scrolled = offset.min(self.map.room - view).max(0.);
         let on_screen = |top: f32| top + self.map.lead - scrolled;
         let pointed = self.map.pointed(window).cloned();
-        let mut held: Vec<SessionKey> = chosen.iter().cloned().collect();
+        let mut held: Vec<SessionKey> = Vec::new();
         if let Some(Spot::Session(key)) = &pointed {
             held.push(key.clone());
         }
@@ -330,8 +410,8 @@ impl CommandCenter {
             focused || remembered.is_some_and(|(spot, _)| *spot == drawn[*ix].spot)
         });
         let at = |spot: &Spot<SessionKey>| drawn.iter().position(|row| row.spot == *spot);
-        let first = drawn.partition_point(|row| on_screen(row.top) < 0.);
-        let in_sight = |ix: &usize| (0. ..view).contains(&on_screen(drawn[*ix].top));
+        let first = drawn.partition_point(|row| on_screen(row.place.top) < 0.);
+        let in_sight = |ix: &usize| (0. ..view).contains(&on_screen(drawn[*ix].place.top));
         let chosen_at = chosen.clone().and_then(|key| at(&Spot::Session(key)));
         let cursor = cursor.map(|(ix, _)| ix);
         let mut stay: Vec<usize> = cursor.into_iter().chain(chosen_at).collect();
@@ -339,7 +419,7 @@ impl CommandCenter {
         stay.splice(0..0, pointed.as_ref().and_then(at));
         let stay_of = |rows: &[usize]| -> Vec<(Spot<SessionKey>, f32)> {
             let rows = rows.iter().map(|ix| &drawn[*ix]);
-            rows.map(|row| (row.spot.clone(), on_screen(row.top)))
+            rows.map(|row| (row.spot.clone(), on_screen(row.place.top)))
                 .collect()
         };
         let stay = stay_of(&stay);
@@ -348,41 +428,34 @@ impl CommandCenter {
         let others = stay_of(&next.collect::<Vec<_>>());
 
         let mut folds = std::mem::take(&mut self.map.folds);
-        let rows = folds.rows(&self.sessions, &query, &held);
-        let (mut tops, mut heights, mut total) = (Vec::new(), Vec::new(), 0.);
-        // Where the first of its subagents is, from its own top.
-        let mut first_lines = Vec::new();
-        let mut drawn = Vec::new();
-        for row in &rows {
-            let (mut first_line, mut stops) = (0., 0);
-            let height = match (&row.holds, &row.spot) {
-                (Holds::Session(entry), _) => {
-                    let every = folds.every_subagent(&entry.key);
-                    let lines = subagent_lines(entry.subagents, every);
-                    if lines > entry.subagents {
-                        stops = lines;
-                    }
-                    let agent = self.agent(&entry.key);
-                    let text = agent.map_or(0, |agent| card_lines(agent.read(cx)));
-                    if !beside {
-                        first_line = card_height(text);
-                    }
-                    session_height(text, lines, beside)
+        let boxes = folds.boxes(&self.sessions, &query, across, chosen.as_ref(), &held);
+        let map = lay_out(&boxes, width, |entry| {
+            subagent_lines(entry.subagents, folds.every_subagent(&entry.key))
+        });
+        let Layout {
+            items,
+            boxes,
+            height: total,
+        } = map;
+        let stops = |holds: &Holds<SessionKey>| match holds {
+            Holds::Card(entry) => {
+                let every = folds.every_subagent(&entry.key);
+                match subagent_lines(entry.subagents, every) {
+                    lines if every && lines > entry.subagents => 0..lines,
+                    lines if lines < entry.subagents => lines - 1..lines,
+                    _ => 0..0,
                 }
-                (Holds::Folded { .. }, _) => FOLDED_ROW,
-                (Holds::Parent { .. }, Spot::Machine(_)) => MACHINE_ROW,
-                (Holds::Parent { .. }, _) => WORKSPACE_ROW,
-            };
-            drawn.push(Drawn {
-                spot: row.spot.clone(),
-                top: total,
-                lines: stops,
-            });
-            tops.push(total);
-            heights.push(height);
-            first_lines.push(first_line);
-            total += height;
-        }
+            }
+            _ => 0..0,
+        };
+        let drawn: Vec<_> = items
+            .iter()
+            .map(|item| Drawn {
+                spot: item.spot.clone(),
+                place: item.place,
+                stops: stops(&item.holds),
+            })
+            .collect();
         if let Some((ix, line)) = was {
             let was = (self.map.drawn[ix].spot.clone(), line);
             if let Some((to, on_agent)) = self.follow_cursor(ix, line, &drawn, cx) {
@@ -393,18 +466,22 @@ impl CommandCenter {
                 self.map.on_agent = on_agent;
             }
         }
-        // In a column the rows get the room they take, up to a part of the
+        // In a column the boxes get the room they take, up to a part of the
         // screen.
-        let least = if rows.is_empty() { TOOLS } else { total };
+        let least = if items.is_empty() { TOOLS } else { total };
         let most = |height: f32| (height * COLUMN_HEIGHT).max(COLUMN_MIN_HEIGHT) - TOOLS;
         let column = column.map(|height| least.min(most(height)));
         let map = &mut self.map;
-        let place = |spot: &Spot<SessionKey>| rows.iter().position(|row| row.spot == *spot);
+        map.drawn = drawn;
+        let place = |spot: &Spot<SessionKey>| {
+            let row = map.drawn.iter().find(|row| row.spot == *spot);
+            row.map(|row| row.place.top)
+        };
         let mut top = scrolled;
         if view > 0. {
             let find = |rows: &[(Spot<SessionKey>, f32)]| {
                 let mut rows = rows.iter();
-                rows.find_map(|(spot, at)| Some(keep_in_place(*at, tops[place(spot)?])))
+                rows.find_map(|(spot, at)| Some(keep_in_place(*at, place(spot)?)))
             };
             let wheeled = std::mem::take(&mut map.wheeled);
             let under = pointed.as_ref().and_then(place).filter(|_| !wheeled);
@@ -415,16 +492,9 @@ impl CommandCenter {
                 None => (0., 0.),
             };
             let reveal = map.reveal.take();
-            let reveal = reveal.and_then(|(spot, line)| Some((place(&spot)?, line)));
-            if let Some((ix, line)) = reveal {
-                let from = map.lead + tops[ix];
-                let (from, to) = match line {
-                    Some(line) => {
-                        let from = from + first_lines[ix] + line as f32 * SUBAGENT;
-                        (from, from + SUBAGENT)
-                    }
-                    None => (from, from + heights[ix]),
-                };
+            if let Some(shows) = reveal.and_then(|row| map.place_of(&row)) {
+                let from = map.lead + shows.top;
+                let to = from + shows.height;
                 top = top.max(to - view).min(from);
                 // The only column has to show that part of the map too.
                 if let Some(map_at) = self.map_at.get().filter(|_| column.is_some() && keys) {
@@ -443,47 +513,77 @@ impl CommandCenter {
         // Room under the rows too, for the one that stays.
         let room = (map.lead + total).max(top + column.unwrap_or(view));
         map.room = room;
-        map.drawn = drawn;
         let cursor = map.at_cursor(chosen.as_ref()).filter(|_| focused);
         // The height it had on the last frame isn't this one's yet.
         let tall = self.size.get().height.max(view);
-        let from = top - self.map.lead;
-        let sight = rows_in(&tops, from - CARD_TEXT, from + tall);
-        let drawn: Vec<_> = sight
-            .map(|ix| {
-                let row = &rows[ix];
-                let here = cursor.filter(|(row, _)| *row == ix);
-                let on = Cursor {
-                    here: here.is_some(),
-                    line: here.and_then(|(_, line)| line),
-                    seen: keys && here.is_some(),
+        let lead = self.map.lead;
+        let sight = |place: &Place| {
+            let top_at = place.top + lead;
+            top_at < top + tall && top_at + place.height > top
+        };
+        let place = |place: Place| Place {
+            top: place.top + lead,
+            ..place
+        };
+        let mut drawn: Vec<AnyElement> = Vec::new();
+        let mut above = 0.;
+        for (ix, machine) in boxes.into_iter().enumerate() {
+            // Down from the field, or from the box over this one.
+            let turn = machine.top + lead + SPINE_IN;
+            if across > 1 {
+                let line = Place {
+                    left: SPINE_LINE,
+                    top: above,
+                    width: machine.left - SPINE_LINE,
+                    height: turn - above,
                 };
-                let body = match (&row.holds, &row.spot) {
-                    (Holds::Session(entry), _) => {
-                        let every = folds.every_subagent(&entry.key);
-                        self.render_session(entry, every, on, beside, cx)
-                    }
-                    (Holds::Folded { counts, expanded }, Spot::Folded(group)) => {
-                        let counts = counts.iter();
-                        let counts = counts.map(|(state, count)| count_words(*count, *state, cx));
-                        let name = self.group_name(group);
-                        render_fold(group, name, counts.collect(), *expanded, on, cx)
-                    }
-                    (Holds::Parent { site, sessions }, spot) => {
-                        let machine = matches!(spot, Spot::Machine(_));
-                        render_parent(ix, *site, machine, *sessions, cx)
-                    }
-                    _ => div(),
-                };
-                body.absolute()
-                    .left_0()
-                    .right_0()
-                    .top(rems((self.map.lead + tops[ix]) / 16.))
-                    .h(rems(heights[ix] / 16.))
-                    .children(lines(row, heights[ix]))
-            })
-            .collect();
-        let none = rows.is_empty();
+                let line = placed(elbow(SPINE_TURN), line);
+                let line = line.debug_selector(move || format!("command-center-spine-{ix}"));
+                drawn.push(line.into_any_element());
+            }
+            above = turn - SPINE_TURN;
+            if sight(&machine) {
+                let machine = placed(div(), place(machine))
+                    .debug_selector(move || format!("command-center-box-{ix}"))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(ui::border())
+                    .bg(ui::panel());
+                drawn.push(machine.into_any_element());
+            }
+        }
+        for (ix, item) in items.iter().enumerate() {
+            if !sight(&item.place) {
+                continue;
+            }
+            let here = cursor.filter(|(row, _)| *row == ix);
+            let on = Cursor {
+                here: here.is_some(),
+                line: here.and_then(|(_, line)| line),
+                seen: keys && here.is_some(),
+            };
+            let body = match (&item.holds, &item.spot) {
+                (Holds::Card(entry), _) => {
+                    let every = folds.every_subagent(&entry.key);
+                    self.render_card(entry, every, on, item.place.width, cx)
+                }
+                (Holds::Pill(entry), _) => self.render_pill(entry, on, cx),
+                (Holds::Folded { counts, expanded }, Spot::Folded(machine)) => {
+                    let dots = item.place.width * FOLDED_DOTS / FOLDED_DOT;
+                    self.render_fold(machine, counts, *expanded, dots as usize, on, cx)
+                }
+                (Holds::Machine { site, sessions }, _) => {
+                    render_machine(ix, *site, *sessions, cx).into_any_element()
+                }
+                _ => continue,
+            };
+            drawn.push(
+                placed(div(), place(item.place))
+                    .child(body)
+                    .into_any_element(),
+            );
+        }
+        let none = items.is_empty();
         // Both of all the sessions, whatever the search finds.
         let mut summary = sessions_text(self.sessions.len(), cx);
         let machines = self.sessions.iter().map(|session| &session.machine);
@@ -493,7 +593,7 @@ impl CommandCenter {
             let on = language::text(cx, "command_center.map.machines");
             summary = format!("{summary} · {}", on.replace("{}", &machines.to_string()));
         }
-        drop(rows);
+        drop(items);
         self.map.folds = folds;
 
         let area = div()
@@ -541,6 +641,7 @@ impl CommandCenter {
             );
         v_flex()
             .debug_selector(|| "command-center-map".into())
+            .relative()
             .min_w_0()
             .min_h_0()
             .gap_2()
@@ -548,7 +649,25 @@ impl CommandCenter {
                 Some(rows) => map.flex_none().w_full().h(rems((TOOLS + rows) / 16.)),
                 None => map.flex_1(),
             })
-            .child(self.render_find(summary, cx))
+            .when(across > 1 && !none, |map| {
+                // The line's way from the message field to the boxes. In a
+                // column the panel is between them.
+                let over = if column.is_some() { 0. } else { 16. };
+                map.child(
+                    div()
+                        .absolute()
+                        .left(rems(SPINE_LINE / 16.))
+                        .top(rems(-over / 16.))
+                        .h(rems((TOOLS + over) / 16.))
+                        .border_l_1()
+                        .border_color(ui::muted().opacity(0.6)),
+                )
+            })
+            .child(
+                self.render_find(summary, cx)
+                    .when(across > 1, |find| find.pl(rems(SPINE / 16.)))
+                    .pr(rems(RIGHT / 16.)),
+            )
             .child(if none {
                 self.render_nothing_found(&query, cx).into_any_element()
             } else {
@@ -556,6 +675,7 @@ impl CommandCenter {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .child(dots(self.map.scroll.clone()))
                     .child(area)
                     .vertical_scrollbar(&self.map.scroll)
                     .into_any_element()
@@ -581,13 +701,17 @@ impl CommandCenter {
                 };
                 let agents = self.agent(key).map(|agent| agent.read(cx).subagents());
                 let agents = agents.unwrap_or_default();
-                let folds = line + 1 == old.lines;
-                let line = rows[at].lines.checked_sub(1).map(|last| {
+                let folds = line + 1 == old.stops.end;
+                let stops = &rows[at].stops;
+                let line = (!stops.is_empty()).then(|| {
                     let on = self.map.on_agent.as_ref().filter(|_| !folds);
                     let now = on.and_then(|on| agents.iter().position(|agent| agent.id == *on));
+                    let last = stops.end - 1;
                     match folds {
                         true => last,
-                        false => now.unwrap_or(line.min(last.saturating_sub(1))),
+                        false => now
+                            .unwrap_or(line.min(last.saturating_sub(1)))
+                            .max(stops.start),
                     }
                 });
                 let on = line.and_then(|line| agents.into_iter().nth(line));
@@ -606,16 +730,14 @@ impl CommandCenter {
         }
     }
 
-    /// What the machine and the workspace of `group` are called.
-    fn group_name(&self, group: &GroupId) -> String {
-        let of = |site: &Option<Site>| site.as_ref().map(|site| site.id.clone());
-        let mut entries = self.sessions.iter();
-        let entry =
-            entries.find(|entry| entry.workspace.id == group.1 && of(&entry.machine) == group.0);
-        entry.map_or_else(String::new, |entry| match &entry.machine {
-            Some(machine) => format!("{}-{}", machine.name, entry.workspace.name),
-            None => entry.workspace.name.clone(),
-        })
+    /// What the machine `id` is called.
+    fn machine_name(&self, id: &Option<String>) -> Option<String> {
+        let mut machines = self
+            .sessions
+            .iter()
+            .filter_map(|entry| entry.machine.as_ref());
+        let machine = machines.find(|machine| Some(&machine.id) == id.as_ref());
+        machine.map(|machine| machine.name.clone())
     }
 
     /// The search over the rows, with how many sessions there are.
@@ -674,86 +796,66 @@ impl CommandCenter {
             )
     }
 
-    /// A session's card with its subagents.
-    fn render_session(
+    /// What a screen reader hears of a session, and its number in the list.
+    fn session_words(
         &self,
         entry: &SessionEntry<SessionKey>,
-        every: bool,
-        on: Cursor,
-        beside: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let key = entry.key.clone();
-        let ix = self.sessions.iter().position(|other| other.key == key);
-        let ix = ix.unwrap_or_default();
-        let selected = self.chosen.as_ref().is_some_and(|c| c.talk.key == key);
-        let number = self.for_you.number(&key).map(|number| number.to_string());
+        cx: &App,
+    ) -> (String, String, Hsla, Option<usize>) {
+        let number = self.for_you.number(&entry.key);
         let (mut state, color) = state_words(entry.state, entry.running_subagents, cx);
         if let Some(waits) = waits(entry, cx) {
             state = format!("{state} · {waits}");
         }
-        let agent = self.agent(&key);
-        let (mut asks, mut said, mut text_lines) = (None, None, 0);
-        if let Some(agent) = &agent {
-            let agent = agent.read(cx);
-            text_lines = card_lines(agent);
-            asks = agent
-                .question()
-                .map(|asks| one_line(&asks.title, LINE_MOST));
-            said = agent
-                .last_said()
-                .map(|said| one_line(&without_marks(&cut(said)), LINE_MOST));
-        }
-        // What it said only fills the line its question leaves.
-        let asks_lines = if said.is_some() { 2 } else { 1 };
-        let said_lines = if asks.is_some() { 1 } else { 2 };
-        let tasks = agent.as_ref().and_then(|agent| {
-            let brief = agent.read(cx).todo_brief(cx)?;
-            let tasks = language::text(cx, "command_center.map.tasks");
-            Some(tasks.replace("{}", &brief.progress.label()))
-        });
-        let mut heard = match &number {
-            Some(number) => format!("{number}. {}, {state}", entry.title),
-            None => format!("{}, {state}", entry.title),
+        let heard = format!("{}, {state}, {}", entry.title, entry.workspace.name);
+        let heard = match number {
+            Some(number) => format!("{number}. {heard}"),
+            None => heard,
         };
-        for more in tasks.iter().chain(&asks).chain(&said) {
-            heard = format!("{heard}, {more}");
-        }
-        let on_card = on.here && on.line.is_none();
-        let words = |text: String, lines: usize| {
-            div()
-                .flex_none()
-                .text_xs()
-                .line_height(rems(1.))
-                .text_color(ui::muted())
-                // A clamp to one line cuts with no "…".
-                .map(|words| match lines {
-                    1 => words.truncate(),
-                    _ => words.line_clamp(lines).text_ellipsis(),
-                })
-                .child(text)
-        };
-        let card = v_flex()
-            .id(SharedString::from(format!("command-center-card-{key:?}")))
-            .debug_selector(move || format!("command-center-card-{ix}"))
+        (heard, state, color, number)
+    }
+
+    /// What a card and a pill share: how they look chosen or with the arrows
+    /// on them, and what a click does.
+    fn render_choice(
+        &self,
+        kind: &'static str,
+        entry: &SessionEntry<SessionKey>,
+        heard: String,
+        on: Cursor,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let key = entry.key.clone();
+        let ix = self.sessions.iter().position(|other| other.key == key);
+        let ix = ix.unwrap_or_default();
+        let selected = self.chosen.as_ref().is_some_and(|c| c.talk.key == key);
+        let on_it = on.here && on.line.is_none();
+        div()
+            .id(SharedString::from(format!("{kind}-{key:?}")))
+            .debug_selector(move || format!("{kind}-{ix}"))
             .role(Role::TreeItem)
-            .aria_level(3)
+            .aria_level(2)
             .aria_label(heard)
             .aria_selected(selected)
-            .when(on_card, |card| card.aria_active_descendant())
-            .relative()
-            .flex_none()
-            .h(rems(card_height(text_lines) / 16.))
-            .min_w_0()
+            .when(on_it, |choice| choice.aria_active_descendant())
+            .size_full()
             .overflow_hidden()
-            .px_3()
-            .pt(rems(8. / 16.))
-            .rounded_lg()
             .border_1()
-            .border_color(if on.seen && on_card {
+            .border_color(if selected || (on.seen && on_it) {
                 ui::petal()
+            } else if entry.state == SessionState::NeedsYou {
+                ui::warning()
             } else {
                 ui::border()
+            })
+            .when(selected, |choice| {
+                choice.shadow(vec![BoxShadow {
+                    color: ui::petal(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: false,
+                }])
             })
             .bg(if selected {
                 ui::raised()
@@ -761,55 +863,86 @@ impl CommandCenter {
                 ui::surface()
             })
             .cursor_pointer()
-            .hover(|card| card.bg(ui::surface_hover()))
-            .when(selected, |card| card.child(ui::accent_bar()))
+            .hover(|choice| choice.bg(ui::surface_hover()))
+            .on_click(cx.listener(move |this, _, window, cx| this.choose_card(&key, window, cx)))
+    }
+
+    /// A session that is folded, once its machine's line is open.
+    fn render_pill(
+        &self,
+        entry: &SessionEntry<SessionKey>,
+        on: Cursor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (heard, ..) = self.session_words(entry, cx);
+        self.render_choice("command-center-pill", entry, heard, on, cx)
+            .flex()
+            .items_center()
+            .gap(rems(6. / 16.))
+            .px(rems(10. / 16.))
+            .rounded_full()
+            .text_xs()
+            .child(state_dot(entry.state, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ui::fg())
+                    .child(entry.title.clone()),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// A session's card, `width` wide, with its subagents hanging in it.
+    fn render_card(
+        &self,
+        entry: &SessionEntry<SessionKey>,
+        every: bool,
+        on: Cursor,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = entry.key.clone();
+        let ix = self.sessions.iter().position(|other| other.key == key);
+        let ix = ix.unwrap_or_default();
+        let (heard, state, color, number) = self.session_words(entry, cx);
+        let words = || div().truncate().text_xs().line_height(rems(1.));
+        let head = v_flex()
+            .flex_none()
+            .h(rems((CARD_HEAD - 1.) / 16.))
+            .min_w_0()
+            .px(rems(10. / 16.))
+            .pt(rems(7. / 16.))
             .child(
                 h_flex()
-                    .flex_none()
                     .h(rems(20. / 16.))
                     .min_w_0()
                     .gap_2()
-                    .children(number.map(|number| ui::kbd(number).flex_none()))
-                    .child(dot(color, works(entry.state), cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::fg())
                             .child(entry.title.clone()),
                     )
-                    .children(tasks.map(|tasks| {
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(tasks)
-                    }))
-                    .child(div().flex_none().text_xs().text_color(color).child(state)),
+                    .children(number.map(number_badge)),
             )
-            .when(text_lines > 0, |card| {
-                card.child(
-                    v_flex()
-                        .flex_none()
-                        .mt(rems(2. / 16.))
-                        .h(rems(text_lines as f32))
-                        .overflow_hidden()
-                        .children(asks.map(|asks| words(asks, asks_lines)))
-                        .children(said.map(|said| words(said, said_lines))),
-                )
-            })
-            .on_click(cx.listener({
-                let key = key.clone();
-                move |this, _, window, cx| this.choose_card(&key, window, cx)
-            }))
-            .test_support();
+            .child(
+                words()
+                    .text_color(ui::muted())
+                    .child(entry.workspace.name.clone()),
+            )
+            .child(words().mt(rems(2. / 16.)).text_color(color).child(state));
 
+        let agent = self.agent(&key);
         let subagents = agent.map(|agent| agent.read(cx).subagents());
         let subagents = subagents.unwrap_or_default();
-        // As many as the row has room for.
+        // As many as the card has room for.
         let running: Vec<bool> = subagents
             .iter()
             .map(|subagent| subagent.state == SubagentState::Running)
@@ -823,9 +956,29 @@ impl CommandCenter {
             let here = on.line == Some(line);
             let seen = here && on.seen;
             row.when(here, |row| row.aria_active_descendant())
+                .relative()
+                .flex_none()
                 .h(rems(SUBAGENT / 16.))
+                .min_w_0()
+                .mx(rems(6. / 16.))
+                .pl(rems(20. / 16.))
+                .pr(rems(4. / 16.))
                 .rounded_md()
                 .when(seen, |row| row.border_1().border_color(ui::petal()))
+                // From the session down to it: all of them are its own.
+                .child(
+                    elbow(4.)
+                        .debug_selector(move || format!("command-center-line-agent-{ix}-{line}"))
+                        .left(rems(6. / 16.))
+                        .top_0()
+                        .w(rems(9. / 16.))
+                        .h(rems(SUBAGENT / 2. / 16.)),
+                )
+        };
+        // Its dot says the rest where the text needs the room.
+        let says_state = |state| {
+            use SubagentState::{Finished, Running};
+            width >= SAYS_STATES || !matches!(state, Running | Finished)
         };
         for (line, at) in shown.into_iter().enumerate() {
             let subagent = &subagents[at];
@@ -846,9 +999,8 @@ impl CommandCenter {
                 on_line(line, h_flex().id(SharedString::from(id)))
                     .debug_selector(move || format!("command-center-agent-{ix}-{line}"))
                     .role(Role::TreeItem)
-                    .aria_level(4)
+                    .aria_level(3)
                     .aria_label(words.heard)
-                    .min_w_0()
                     .gap_2()
                     .text_xs()
                     .child(dot(words.color, running[at], cx))
@@ -860,7 +1012,10 @@ impl CommandCenter {
                             .text_color(ui::fg())
                             .child(StyledText::new(says).with_highlights(more)),
                     )
-                    .child(div().flex_none().text_color(words.color).child(words.state))
+                    .when(says_state(subagent.state), |row| {
+                        let state = div().flex_none().text_color(words.color);
+                        row.child(state.child(words.state))
+                    })
                     .into_any_element(),
             );
         }
@@ -894,61 +1049,14 @@ impl CommandCenter {
                     .into_any_element(),
             );
         }
-        let count = rows.len();
-        let center = |line: usize| (line as f32 + 0.5) * SUBAGENT;
-        // Their line, from the card to each one.
-        let trunk = match beside {
-            true => BRANCH / 2.,
-            false => BRANCH / 2. - 2.,
-        };
-        let joins = (0..count).map(move |line| {
-            across(trunk, BRANCH, center(line))
-                .debug_selector(move || format!("command-center-line-agent-{ix}-{line}"))
-        });
-        let (from, to) = match beside {
-            true => {
-                let out = CARD_HEAD / 2.;
-                (center(0).min(out), center(count.max(1) - 1).max(out))
-            }
-            false => (0., center(count.max(1) - 1)),
-        };
-        let branch = (count > 0).then(|| {
-            div()
-                .relative()
-                .min_w_0()
-                .when(beside, |branch| {
-                    branch.flex_1().child(
-                        across(0., trunk, CARD_HEAD / 2.)
-                            .debug_selector(move || format!("command-center-line-stub-{ix}")),
-                    )
-                })
-                .pl(rems(BRANCH / 16.))
-                .child(
-                    down(trunk, from, to)
-                        .debug_selector(move || format!("command-center-line-agents-{ix}")),
-                )
-                .children(joins)
-                .children(rows)
-        });
-        div()
-            .child(
-                across(WORKSPACE_LINE, CARD_LEFT, CARD_HEAD / 2.)
-                    .debug_selector(move || format!("command-center-line-card-{ix}")),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(rems(CARD_LEFT / 16.))
-                    .right(rems(RIGHT / 16.))
-                    .top_0()
-                    .flex()
-                    .map(|row| match beside {
-                        // The same share for every card, so they line up.
-                        true => row.items_start().child(card.w(relative(0.56))),
-                        false => row.flex_col().child(card.w_full()),
-                    })
-                    .children(branch),
-            )
+        self.render_choice("command-center-card", entry, heard, on, cx)
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .child(head)
+            .children(rows)
+            .test_support()
+            .into_any_element()
     }
 
     /// Choose the session of a card, by a click or a key: once for each.
@@ -961,17 +1069,19 @@ impl CommandCenter {
         }
     }
 
-    fn toggle_fold(&mut self, group: &GroupId, cx: &mut Context<Self>) {
+    fn toggle_fold(&mut self, machine: &Option<String>, cx: &mut Context<Self>) {
         if self.pressed() {
-            self.map.folds.toggle(group);
-            self.map.cursor = Some((Spot::Folded(group.clone()), None));
+            self.map.folds.toggle(machine);
+            self.map.cursor = Some((Spot::Folded(machine.clone()), None));
             cx.notify();
         }
     }
 
-    /// The arrows go through the rows, and through the subagents of a card
-    /// that shows them all. Enter and Space choose a session or unfold a line;
-    /// right and left show and hide what is under them.
+    /// Up and down go to the nearest card, pill or line of the next row, and
+    /// through the subagents of a card that has more than it shows; right and
+    /// left, to the one beside it, on to the next row at the end of one. Enter
+    /// and Space choose a session or unfold a line, which right and left do
+    /// too.
     fn on_map_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
@@ -980,66 +1090,56 @@ impl CommandCenter {
         let Some((at, line)) = self.map.at_cursor(chosen.as_ref()) else {
             return;
         };
-        let Drawn { spot, lines, .. } = &self.map.drawn[at];
-        let (spot, lines) = (spot.clone(), *lines);
-        // The first card or folded line from there on; or the last one up to
-        // there, with the last of its lines.
-        let rows = || self.map.drawn.iter().enumerate();
-        let on = |from: usize| {
-            let mut found = rows().filter(|(ix, row)| *ix >= from && acts(&row.spot));
-            found.next().map(|(_, row)| (row.spot.clone(), None))
+        let Drawn { spot, stops, .. } = &self.map.drawn[at];
+        let (spot, stops) = (spot.clone(), stops.clone());
+        let mut rows = self.map.drawn.iter().filter(|row| acts(&row.spot));
+        let places: Vec<Place> = rows.clone().map(|row| row.place).collect();
+        let row = |ix: usize| rows.clone().nth(ix);
+        let Some(here) = rows.clone().position(|row| row.spot == spot) else {
+            return;
         };
-        let back = |to: usize| {
-            let mut found = rows().filter(|(ix, row)| *ix < to && acts(&row.spot));
-            let (_, row) = found.next_back()?;
-            Some((row.spot.clone(), row.lines.checked_sub(1)))
-        };
+        let on = |row: &Drawn| (row.spot.clone(), None);
         let inside = |line: usize| Some((spot.clone(), Some(line)));
-        let to = match event.keystroke.key.as_str() {
-            "down" => match line.map_or(0, |line| line + 1) {
-                next if next < lines => inside(next),
-                _ => on(at + 1),
+        let key = event.keystroke.key.as_str();
+        let to = match key {
+            "down" => match line.map_or(stops.start, |line| line + 1) {
+                next if stops.contains(&next) => inside(next),
+                _ => next_row(&places, here, true).and_then(row).map(on),
             },
             "up" => match line {
-                Some(0) => Some((spot.clone(), None)),
-                Some(line) => inside(line - 1),
-                None => back(at),
+                Some(line) if line > stops.start => inside(line - 1),
+                Some(_) => Some((spot.clone(), None)),
+                // Into the last line of the one over it.
+                None => next_row(&places, here, false).and_then(row).map(|row| {
+                    let last = row.stops.clone().last();
+                    (row.spot.clone(), last)
+                }),
             },
-            "home" => on(0),
-            "end" => back(self.map.drawn.len()),
-            key @ ("enter" | "space" | "right" | "left") => {
-                // The last line folds them again.
-                let goes = matches!(key, "enter" | "space");
-                let last = line.is_some_and(|line| line + 1 == lines);
-                let folds = key == "left" || (goes && last);
+            "home" => rows.next().map(on),
+            "end" => rows.next_back().map(on),
+            "right" | "left" if matches!(spot, Spot::Session(_)) => match key {
+                "right" => row(here + 1).map(on),
+                _ => here.checked_sub(1).and_then(row).map(on),
+            },
+            "enter" | "space" | "right" | "left" => {
                 match &spot {
-                    Spot::Session(session) if goes && !folds => {
-                        self.choose_card(session, window, cx)
-                    }
-                    Spot::Session(session) => {
+                    // The last line shows the rest of them, or folds them.
+                    Spot::Session(session) if line.is_some_and(|line| line + 1 == stops.end) => {
                         // Held, the key does nothing to what comes next.
-                        let acts = !goes || self.pressed();
-                        let mut entries = self.sessions.iter();
-                        let entry = entries.find(|entry| entry.key == *session);
-                        let more = entry.is_some_and(|entry| {
-                            subagent_lines(entry.subagents, false) < entry.subagents
-                        });
-                        if acts
-                            && (folds || more)
-                            && self.map.folds.every_subagent(session) == folds
-                        {
+                        if self.pressed() {
                             self.map.folds.toggle_subagents(session);
                             self.map.cursor = Some((spot.clone(), None));
                             self.map.reveal = self.map.cursor.clone();
                         }
                     }
-                    Spot::Folded(group) => {
-                        let shows = self.map.folds.expanded(group);
-                        if goes || shows != (key == "right") {
-                            self.toggle_fold(group, cx);
+                    Spot::Session(session) => self.choose_card(session, window, cx),
+                    Spot::Folded(machine) => {
+                        let goes = matches!(key, "enter" | "space");
+                        if goes || self.map.folds.expanded(machine) != (key == "right") {
+                            self.toggle_fold(machine, cx);
                         }
                     }
-                    Spot::Machine(_) | Spot::Workspace(_) => {}
+                    Spot::Machine(_) => {}
                 }
                 None
             }
@@ -1053,150 +1153,104 @@ impl CommandCenter {
         cx.stop_propagation();
         cx.notify();
     }
-}
 
-/// The lines of a `row` that go on to the ones under it, and to it from the
-/// one it belongs to.
-fn lines(row: &Row<SessionKey>, height: f32) -> Vec<Div> {
-    let mut lines = Vec::new();
-    let mut ends = |x: f32, goes_on: bool, at: f32| {
-        lines.push(down(x, 0., if goes_on { height } else { at }));
-    };
-    match (&row.spot, &row.holds) {
-        (Spot::Machine(_), _) => lines.push(down(MACHINE_LINE, 24., height)),
-        (Spot::Workspace(_), _) => {
-            let middle = WORKSPACE_ROW / 2.;
-            ends(MACHINE_LINE, row.machine_goes_on, middle);
-            lines.push(across(MACHINE_LINE, WORKSPACE_LEFT, middle));
-            lines.push(down(WORKSPACE_LINE, middle + 8., height));
-        }
-        (_, holds) => {
-            let middle = match holds {
-                Holds::Folded { .. } => (FOLDED_ROW - CARD_GAP) / 2.,
-                _ => CARD_HEAD / 2.,
-            };
-            if row.machine_goes_on {
-                ends(MACHINE_LINE, true, 0.);
-            }
-            ends(WORKSPACE_LINE, row.group_goes_on, middle);
-        }
+    /// The line of what a machine folds: up to `dots` dots, one for each, how
+    /// many are in each state, and what a click does.
+    fn render_fold(
+        &self,
+        machine: &Option<String>,
+        counts: &BTreeMap<SessionState, usize>,
+        expanded: bool,
+        dots: usize,
+        on: Cursor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let go = match expanded {
+            true => language::text(cx, "command_center.map.fold"),
+            false => language::text(cx, "command_center.map.show"),
+        };
+        let words = counts
+            .iter()
+            .map(|(state, count)| count_words(*count, *state, cx).0);
+        let words = words.collect::<Vec<_>>().join(", ");
+        let dots = counts
+            .iter()
+            .flat_map(|(state, count)| std::iter::repeat_n(*state, *count))
+            .take(dots)
+            .map(|state| state_dot(state, cx))
+            .collect::<Vec<_>>();
+        let id = SharedString::from(format!("command-center-fold-{machine:?}"));
+        let name = self.machine_name(machine).unwrap_or("here".into());
+        let machine = machine.clone();
+        h_flex()
+            .id(id)
+            .debug_selector(move || format!("command-center-fold-{name}"))
+            .role(Role::TreeItem)
+            .aria_level(2)
+            .aria_label(format!("{go} {words}"))
+            .aria_expanded(expanded)
+            .when(on.here, |fold| fold.aria_active_descendant())
+            .h_full()
+            .max_w_full()
+            .w(auto())
+            .px(rems(4. / 16.))
+            .gap(rems(10. / 16.))
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(if on.seen {
+                ui::petal()
+            } else {
+                transparent_black()
+            })
+            .text_xs()
+            .text_color(ui::muted())
+            .cursor_pointer()
+            .hover(|fold| fold.bg(ui::surface_hover()))
+            .child(h_flex().flex_none().gap(rems(3.5 / 16.)).children(dots))
+            .child(div().min_w_0().truncate().child(words))
+            .child(div().flex_none().underline().text_color(ui::fg()).child(go))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&machine, cx)))
+            .test_support()
+            .into_any_element()
     }
-    lines
 }
 
-/// A `machine` (none is this computer) or a workspace, with how many sessions
-/// it has.
-fn render_parent(ix: usize, site: Option<&Site>, machine: bool, sessions: usize, cx: &App) -> Div {
-    let (name, icon, left, level) = match site {
-        Some(site) if machine => (site.name.clone(), IconName::Server, 0., 1),
-        Some(site) => (site.name.clone(), IconName::Folder, WORKSPACE_LEFT, 2),
+/// The head of a box: its machine (none is this computer), its system and how
+/// many sessions it has.
+fn render_machine(ix: usize, site: Option<&Site>, sessions: usize, cx: &App) -> impl IntoElement {
+    let (name, os) = match site {
+        Some(site) => (site.name.clone(), site.os.as_deref()),
         None => {
             let here = language::text(cx, "command_center.map.this_computer");
-            (here, IconName::Monitor, 0., 1)
+            (here, Some(std::env::consts::OS))
         }
     };
-    let count = sessions_text(sessions, cx);
-    let height = if level == 1 { 24. } else { WORKSPACE_ROW };
-    div().child(
-        h_flex()
-            .id(("command-center-map-parent", ix))
-            .role(Role::TreeItem)
-            .aria_level(level)
-            .aria_label(format!("{name}, {count}"))
-            .absolute()
-            .left(rems(left / 16.))
-            .right(rems(RIGHT / 16.))
-            .top_0()
-            .h(rems(height / 16.))
-            .gap_2()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .size(rems(1.))
-                    .justify_center()
-                    .child(Icon::new(icon).xsmall().text_color(ui::muted())),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .when(level == 1, |name| name.font_weight(FontWeight::SEMIBOLD))
-                    .text_color(ui::fg())
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(count),
-            ),
-    )
-}
-
-/// The line of what a group, called `name`, folds: how many are in each state.
-fn render_fold(
-    group: &GroupId,
-    name: String,
-    counts: Vec<(String, Hsla)>,
-    expanded: bool,
-    on: Cursor,
-    cx: &mut Context<CommandCenter>,
-) -> Div {
-    let (icon, go) = match expanded {
-        true => (IconName::ChevronDown, "command_center.map.fold"),
-        false => (IconName::ChevronRight, "command_center.map.show"),
-    };
-    let go = language::text(cx, go);
-    let words: Vec<_> = counts.iter().map(|(words, _)| words.as_str()).collect();
-    let heard = format!("{go} {}", words.join(" · "));
-    let id = SharedString::from(format!("command-center-fold-{group:?}"));
-    let group = group.clone();
-    div()
-        .child(across(
-            WORKSPACE_LINE,
-            CARD_LEFT,
-            (FOLDED_ROW - CARD_GAP) / 2.,
-        ))
+    let mut about = sessions_text(sessions, cx);
+    if let Some(os) = os.and_then(system) {
+        about = format!("{os}, {about}");
+    }
+    h_flex()
+        .id(("command-center-machine", ix))
+        .role(Role::TreeItem)
+        .aria_level(1)
+        .aria_label(format!("{name}, {about}"))
+        .size_full()
+        .gap(rems(10. / 16.))
         .child(
-            h_flex()
-                .id(id)
-                .debug_selector(move || format!("command-center-fold-{name}"))
-                .role(Role::TreeItem)
-                .aria_level(3)
-                .aria_label(heard)
-                .aria_expanded(expanded)
-                .when(on.here, |fold| fold.aria_active_descendant())
-                .absolute()
-                .left(rems(CARD_LEFT / 16.))
-                .top_0()
-                .max_w(relative(0.8))
-                .h(rems((FOLDED_ROW - CARD_GAP) / 16.))
-                .px_2()
-                .gap_2()
-                .overflow_hidden()
-                .rounded_md()
-                .border_1()
-                .border_color(if on.seen {
-                    ui::petal()
-                } else {
-                    transparent_black()
-                })
+            div()
+                .min_w_0()
+                .truncate()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::fg())
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_none()
                 .text_xs()
                 .text_color(ui::muted())
-                .cursor_pointer()
-                .hover(|fold| fold.bg(ui::surface_hover()))
-                .child(Icon::new(icon).xsmall().text_color(ui::muted()))
-                .children(counts.into_iter().map(|(words, color)| {
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(dot(color, false, cx))
-                        .child(words)
-                }))
-                .child(div().flex_none().text_color(ui::fg()).child(go))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&group, cx)))
-                .test_support(),
+                .child(about),
         )
 }

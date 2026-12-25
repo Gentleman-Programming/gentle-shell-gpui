@@ -215,9 +215,9 @@ fn a_tab_not_opened_yet_says_so(cx: &mut TestAppContext) {
     home.quiet_about("No session needs you");
     home.says("3 sessions aren't open yet");
     home.says("3 not opened yet");
-    home.click("command-center-fold-A");
+    home.click("command-center-fold-here");
     home.says("Quiet 0, not opened yet");
-    home.click("command-center-card-2");
+    home.click("command-center-pill-2");
     home.says("\"not opened yet\"");
     assert_eq!(home.started.get(), 0);
 }
@@ -253,6 +253,7 @@ fn coming_back_shows_the_top(cx: &mut TestAppContext) {
         for _ in 0..3 {
             home.redraw();
         }
+        home.works(THREE);
         home.click("command-center-card-59");
         home.click("command-center-message");
         home.types("a draft");
@@ -261,7 +262,7 @@ fn coming_back_shows_the_top(cx: &mut TestAppContext) {
             home.types("goes on");
         }
         home.redraw();
-        home.click("command-center-fold-A");
+        home.click("command-center-fold-here");
         home.redraw();
         for _ in 0..4 {
             home.wheel("command-center-map-rows", -4000.);
@@ -285,11 +286,14 @@ fn coming_back_shows_the_top(cx: &mut TestAppContext) {
         let screen = home.bounds("command-center");
         let talk = home.bounds("command-center-talk");
         assert!(talk.top() >= screen.top(), "{what}: {talk:?} in {screen:?}");
-        let (rows, card) = (
+        let (rows, machine) = (
             home.bounds("command-center-map-rows"),
-            home.bounds("command-center-card-0"),
+            home.bounds("command-center-box-0"),
         );
-        assert!(card.top() >= rows.top(), "{what}: {card:?} in {rows:?}");
+        assert!(
+            machine.top() >= rows.top(),
+            "{what}: {machine:?} in {rows:?}"
+        );
         assert!(home.message().starts_with("a draft"), "{what}");
         assert_eq!(home.talks_to(), "Three", "{what}");
     }

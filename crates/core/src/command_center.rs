@@ -1,14 +1,10 @@
 //! The Command center's model: every open session and its state, the ordered
-//! list of the ones that need the user, and the map's groups with what folds
-//! in them.
+//! list of the ones that need the user, and the map: a box per machine with
+//! its open sessions as cards, what it folds, and where each thing goes.
 
 use crate::tab_attention::{RowStatus, TabStatus, row_status};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
-use std::ops::Range;
-
-/// A group with this many sessions or fewer folds none of them.
-const SMALL_GROUP: usize = 3;
 
 /// The option Gentle Shell's questions end with (`CUSTOM_ROW_LABEL` in its
 /// `questionnaire/schema.ts`): chosen, it asks for the user's own words.
@@ -17,7 +13,7 @@ pub const OWN_WORDS: &str = "Type something.";
 /// The context panel's width beside the map, in px at 100 %.
 pub const PANEL_WIDTH: f32 = 400.;
 
-/// The least width that leaves the map a card and its subagents.
+/// The least width that leaves the map a box with its cards.
 const MAP_MIN_WIDTH: f32 = 480.;
 
 /// Whether the context panel fits beside the map in a screen `width` px wide
@@ -26,21 +22,33 @@ pub fn panel_beside(width: f32) -> bool {
     width >= PANEL_WIDTH + MAP_MIN_WIDTH
 }
 
-/// A session's subagents stand beside its card from this map width on, px at
-/// 100 %; else under it.
-pub const SUBAGENTS_BESIDE: f32 = 560.;
+/// The cards side by side in a box at most, and how many rows of them it may
+/// take before the sessions that need nobody fold.
+const COLUMNS_MOST: usize = 3;
+const ROWS_MOST: usize = 2;
 
-/// The heights of the map's rows, px at 100 %. A row's is known without
-/// drawing it, so only the ones in sight are.
-pub const MACHINE_ROW: f32 = 32.;
-pub const WORKSPACE_ROW: f32 = 28.;
-pub const FOLDED_ROW: f32 = 32.;
-/// A session's card: its name and state, and under them two lines of what it
-/// says.
-pub const CARD_HEAD: f32 = 38.;
-pub const CARD_TEXT: f32 = 40.;
-const CARD_LINE: f32 = 16.;
-pub const CARD_GAP: f32 = 8.;
+/// The map's measures, px at 100 %. Where everything goes is known without
+/// drawing it, so only what is in sight is.
+///
+/// A card is as wide as this at least; between two there is room for what one
+/// session tells the other.
+const CARD_MIN_WIDTH: f32 = 184.;
+const COLUMN_GAP: f32 = 54.;
+const ROW_GAP: f32 = 16.;
+/// The room on the left for the line that joins the message with each box.
+pub const SPINE: f32 = 27.;
+const BOX_GAP: f32 = 27.;
+const BOX_PAD: f32 = 12.;
+/// A box's top, with its machine's name.
+pub const BOX_HEAD: f32 = 44.;
+const FOLD_GAP: f32 = 8.;
+const FOLD_LINE: f32 = 24.;
+const PILL: f32 = 28.;
+const PILL_GAP: f32 = 6.;
+const PILL_MIN_WIDTH: f32 = 170.;
+/// A card's name, project and state, over its subagents.
+pub const CARD_HEAD: f32 = 66.;
+const CARD_FOOT: f32 = 8.;
 pub const SUBAGENT: f32 = 22.;
 
 /// A session shows this many subagents before the rest are a count.
@@ -99,6 +107,8 @@ pub struct Site {
     /// Where it is, for when its name isn't enough: an address, or the folder
     /// it is in. Empty when there is nothing to say.
     pub at: String,
+    /// A machine's system as Rust names it (`"linux"`), when known.
+    pub os: Option<String>,
 }
 
 impl Site {
@@ -114,6 +124,7 @@ impl Site {
             id,
             name,
             at: at.to_string(),
+            os: None,
         }
     }
 }
@@ -142,7 +153,9 @@ pub struct SessionEntry<K> {
 
 /// How many sessions there are in each state that has any. One whose
 /// subagents work, works.
-pub fn totals<K>(sessions: &[SessionEntry<K>]) -> BTreeMap<SessionState, usize> {
+pub fn totals<'a, K: 'a>(
+    sessions: impl IntoIterator<Item = &'a SessionEntry<K>>,
+) -> BTreeMap<SessionState, usize> {
     let mut totals = BTreeMap::new();
     for session in sessions {
         let state = match session.state {
@@ -324,81 +337,20 @@ impl<K: Clone + PartialEq> ForYou<K> {
     }
 }
 
-/// A workspace's sessions on one machine, in the order the app has them.
+/// A machine and its sessions, as the map shows them.
 #[derive(Debug, PartialEq, Eq)]
-struct Group<'a, K> {
-    pub machine: Option<&'a Site>,
-    pub workspace: &'a Site,
-    /// The sessions that show their own card.
-    pub open: Vec<&'a SessionEntry<K>>,
-    /// The sessions behind the group's folded line.
-    pub folded: Vec<&'a SessionEntry<K>>,
-}
-
-impl<K> Group<'_, K> {
-    fn id(&self) -> GroupId {
-        let machine = self.machine.map(|machine| machine.id.clone());
-        (machine, self.workspace.id.clone())
-    }
-
-    /// How many folded sessions there are in each state that has any.
-    pub fn folded_counts(&self) -> BTreeMap<SessionState, usize> {
-        let mut counts = BTreeMap::new();
-        for session in &self.folded {
-            *counts.entry(session.state).or_default() += 1;
-        }
-        counts
-    }
-}
-
-/// The map's groups: this computer first, then the machines by name, each
-/// with its workspaces in the order given. A `query` keeps only the sessions
-/// whose title has it, whatever its case and accents ([`plain`]), all of them
-/// open; a blank one changes nothing. Of a
-/// group that folds, `keep` says which ones are open (or not) whatever they
-/// do.
-fn groups<'a, K>(
-    sessions: &'a [SessionEntry<K>],
-    query: &str,
-    keep: impl Fn(&SessionEntry<K>) -> Option<bool>,
-) -> Vec<Group<'a, K>> {
-    let query = plain(query.trim());
-    let id = |machine: Option<&'a Site>| machine.map(|machine| machine.id.as_str());
-    let mut groups: Vec<Group<'a, K>> = Vec::new();
-    for session in sessions {
-        if !query.is_empty() && !plain(&session.title).contains(&query) {
-            continue;
-        }
-        let (machine, workspace) = (session.machine.as_ref(), &session.workspace);
-        match groups
-            .iter_mut()
-            .find(|group| group.workspace.id == workspace.id && id(group.machine) == id(machine))
-        {
-            Some(group) => group.open.push(session),
-            None => groups.push(Group {
-                machine,
-                workspace,
-                open: vec![session],
-                folded: Vec::new(),
-            }),
-        }
-    }
-    if query.is_empty() {
-        for group in &mut groups {
-            if group.open.len() > SMALL_GROUP {
-                (group.open, group.folded) = std::mem::take(&mut group.open)
-                    .into_iter()
-                    .partition(|session| keep(session).unwrap_or(!quiet(session.state)));
-            }
-        }
-    }
-    // By name as people read it; the id keeps apart two machines that have
-    // the same one.
-    groups.sort_by_cached_key(|group| {
-        let machine = group.machine;
-        machine.map(|machine| (machine.name.to_lowercase(), &machine.id))
-    });
-    groups
+pub struct MachineBox<'a, K> {
+    /// The machine; `None` is this computer.
+    pub site: Option<&'a Site>,
+    /// How many sessions it has, or how many of them a search finds.
+    pub sessions: usize,
+    /// The cards, row after row. A blank keeps the others in their place.
+    pub cards: Vec<Option<&'a SessionEntry<K>>>,
+    /// How many sessions its line folds in each state, and whether they show
+    /// under it now, as `pills`.
+    pub folded: BTreeMap<SessionState, usize>,
+    pub expanded: bool,
+    pub pills: Vec<Option<&'a SessionEntry<K>>>,
 }
 
 /// `text` as a search compares it: in lower case and with no accents, whether
@@ -500,55 +452,38 @@ pub fn without_marks(text: &str) -> String {
     plain
 }
 
-/// The ids of a group's machine and workspace.
-pub type GroupId = (Option<String>, String);
-
-/// What a row of the map is about, to find it again once something changed.
+/// Something of the map, to find it again once something changed. A machine
+/// goes by its id; `None` is this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Spot<K> {
     Machine(Option<String>),
-    Workspace(GroupId),
     Session(K),
-    /// The line of what a group folds.
-    Folded(GroupId),
+    /// The line of what a machine folds.
+    Folded(Option<String>),
 }
 
-/// A row of the map, under the one it belongs to.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Row<'a, K> {
-    pub spot: Spot<K>,
-    pub holds: Holds<'a, K>,
-    /// Whether its machine has another workspace further down.
-    pub machine_goes_on: bool,
-    /// Whether its workspace has another row further down.
-    pub group_goes_on: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Holds<'a, K> {
-    /// A machine or a workspace (`None` is this computer), with how many
-    /// sessions there are in it.
-    Parent {
-        site: Option<&'a Site>,
-        sessions: usize,
-    },
-    Session(&'a SessionEntry<K>),
-    /// How many sessions the line folds in each state, and whether they show
-    /// under it now.
-    Folded {
-        counts: BTreeMap<SessionState, usize>,
-        expanded: bool,
-    },
-}
-
-/// What the user unfolded in the map, and what it last showed.
+/// What the user unfolded in the map, and where it last showed each session.
 #[derive(Debug)]
 pub struct Folds<K> {
-    expanded: HashSet<GroupId>,
+    expanded: HashSet<Option<String>>,
     every_subagent: HashSet<K>,
-    /// The sessions that had a card, and whether it was over the group's
-    /// line.
-    shown: HashMap<K, bool>,
+    slots: HashMap<Option<String>, Slots<K>>,
+}
+
+/// The sessions of a machine in the order they show.
+#[derive(Debug)]
+struct Slots<K> {
+    cards: Vec<Option<K>>,
+    pills: Vec<Option<K>>,
+}
+
+impl<K> Default for Slots<K> {
+    fn default() -> Self {
+        Self {
+            cards: Vec::new(),
+            pills: Vec::new(),
+        }
+    }
 }
 
 impl<K> Default for Folds<K> {
@@ -556,16 +491,16 @@ impl<K> Default for Folds<K> {
         Self {
             expanded: HashSet::new(),
             every_subagent: HashSet::new(),
-            shown: HashMap::new(),
+            slots: HashMap::new(),
         }
     }
 }
 
 impl<K: Clone + Eq + Hash> Folds<K> {
-    /// Unfold or fold what `group` folds.
-    pub fn toggle(&mut self, group: &GroupId) {
-        if !self.expanded.remove(group) {
-            self.expanded.insert(group.clone());
+    /// Unfold or fold what `machine` folds.
+    pub fn toggle(&mut self, machine: &Option<String>) {
+        if !self.expanded.remove(machine) {
+            self.expanded.insert(machine.clone());
         }
     }
 
@@ -576,89 +511,329 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         }
     }
 
-    /// Whether the user unfolded what `group` folds.
-    pub fn expanded(&self, group: &GroupId) -> bool {
-        self.expanded.contains(group)
+    /// Whether the user unfolded what `machine` folds.
+    pub fn expanded(&self, machine: &Option<String>) -> bool {
+        self.expanded.contains(machine)
     }
 
     pub fn every_subagent(&self, key: &K) -> bool {
         self.every_subagent.contains(key)
     }
 
-    /// The rows of the map of `sessions`, or of the ones a `query` finds. The
-    /// `held` ones stay where they last were, over their group's line or
-    /// under it, whatever they do; one that wasn't in sight gets there.
-    pub fn rows<'a>(
+    /// The boxes of the map, with `columns` cards side by side: this computer
+    /// first, then the machines by name. The sessions that need the user,
+    /// failed or are `chosen` have a card; the ones at work or finished
+    /// unseen too, while they fit in two rows, the ones there already first;
+    /// the quiet ones fold. A `held` one stays where it is, card or pill,
+    /// whatever it does, and so do the others of its box: the place one
+    /// leaves goes to the next one that comes, or closes once none is held.
+    ///
+    /// A `query` shows the sessions whose title has it as cards, and nothing
+    /// else; it leaves the map as it was. A blank one is none.
+    pub fn boxes<'a>(
         &mut self,
         sessions: &'a [SessionEntry<K>],
         query: &str,
+        columns: usize,
+        chosen: Option<&K>,
         held: &[K],
-    ) -> Vec<Row<'a, K>> {
-        let groups = groups(sessions, query, |session| {
-            held.contains(&session.key).then(|| {
-                let under = self.shown.get(&session.key) == Some(&false);
-                let machine = session.machine.as_ref().map(|machine| machine.id.clone());
-                !(under && self.expanded(&(machine, session.workspace.id.clone())))
-            })
+    ) -> Vec<MachineBox<'a, K>> {
+        let query = plain(query.trim());
+        let mut machines: Vec<(Option<&Site>, Vec<&SessionEntry<K>>)> = Vec::new();
+        for session in sessions {
+            if !query.is_empty() && !plain(&session.title).contains(&query) {
+                continue;
+            }
+            let site = session.machine.as_ref();
+            let id = site.map(|site| &site.id);
+            match machines
+                .iter_mut()
+                .find(|(other, _)| other.map(|site| &site.id) == id)
+            {
+                Some((_, sessions)) => sessions.push(session),
+                None => machines.push((site, vec![session])),
+            }
+        }
+        // By name as people read it; the id keeps apart two machines that
+        // have the same one.
+        machines
+            .sort_by_cached_key(|(site, _)| site.map(|site| (site.name.to_lowercase(), &site.id)));
+        let boxes = machines.into_iter().map(|(site, sessions)| {
+            if query.is_empty() {
+                return self.machine_box(site, sessions, columns, chosen, held);
+            }
+            MachineBox {
+                site,
+                sessions: sessions.len(),
+                cards: sessions.into_iter().map(Some).collect(),
+                folded: BTreeMap::new(),
+                expanded: false,
+                pills: Vec::new(),
+            }
         });
-        let mut rows = Vec::new();
-        let mut shown = HashMap::new();
-        for (ix, group) in groups.iter().enumerate() {
-            let id = group.id();
-            let of_machine = |other: &&Group<K>| {
-                other.machine.map(|machine| &machine.id) == group.machine.map(|m| &m.id)
-            };
-            let machine_goes_on = groups.get(ix + 1).is_some_and(|next| of_machine(&next));
-            let count = |group: &Group<K>| group.open.len() + group.folded.len();
-            if ix == 0 || !of_machine(&&groups[ix - 1]) {
-                rows.push(Row {
-                    spot: Spot::Machine(id.0.clone()),
-                    holds: Holds::Parent {
-                        site: group.machine,
-                        sessions: groups.iter().filter(of_machine).map(count).sum(),
-                    },
-                    machine_goes_on: true,
-                    group_goes_on: false,
-                });
-            }
-            let mut row = |spot, holds| {
-                rows.push(Row {
-                    spot,
-                    holds,
-                    machine_goes_on,
-                    group_goes_on: true,
-                })
-            };
-            row(
-                Spot::Workspace(id.clone()),
-                Holds::Parent {
-                    site: Some(group.workspace),
-                    sessions: count(group),
-                },
-            );
-            for session in &group.open {
-                shown.insert(session.key.clone(), true);
-                row(Spot::Session(session.key.clone()), Holds::Session(session));
-            }
-            if !group.folded.is_empty() {
-                let expanded = self.expanded(&id);
-                let counts = group.folded_counts();
-                row(Spot::Folded(id), Holds::Folded { counts, expanded });
-                for session in group.folded.iter().filter(|_| expanded) {
-                    shown.insert(session.key.clone(), false);
-                    row(Spot::Session(session.key.clone()), Holds::Session(session));
-                }
-            }
-            if let Some(last) = rows.last_mut() {
-                last.group_goes_on = false;
-            }
-        }
-        // A search only looks: what was open before it is after it.
-        if query.trim().is_empty() {
-            self.shown = shown;
-        }
-        rows
+        boxes.collect()
     }
+
+    fn machine_box<'a>(
+        &mut self,
+        site: Option<&'a Site>,
+        sessions: Vec<&'a SessionEntry<K>>,
+        columns: usize,
+        chosen: Option<&K>,
+        held: &[K],
+    ) -> MachineBox<'a, K> {
+        let id = site.map(|site| site.id.clone());
+        let expanded = self.expanded.contains(&id);
+        let slots = self.slots.entry(id).or_default();
+        let count = sessions.len();
+        let slot = |slots: &[Option<K>], key: &K| {
+            let mut slots = slots.iter();
+            slots.position(|slot| slot.as_ref() == Some(key))
+        };
+        let (mut cards, mut alone, mut folded) = (Vec::new(), Vec::new(), Vec::new());
+        for (ix, session) in sessions.into_iter().enumerate() {
+            let key = &session.key;
+            let stays = |slots: &[Option<K>]| held.contains(key) && slot(slots, key).is_some();
+            if stays(&slots.pills) {
+                folded.push(session);
+            } else if chosen == Some(key)
+                || matches!(session.state, SessionState::NeedsYou | SessionState::Failed)
+                || stays(&slots.cards)
+            {
+                cards.push((ix, session));
+            } else if quiet(session.state) {
+                folded.push(session);
+            } else {
+                alone.push((ix, session));
+            }
+        }
+        alone.sort_by_cached_key(|(_, session)| {
+            let place = slot(&slots.cards, &session.key);
+            place.unwrap_or(usize::MAX)
+        });
+        let room = (ROWS_MOST * columns).saturating_sub(cards.len());
+        let past = alone.split_off(room.min(alone.len()));
+        folded.extend(past.into_iter().map(|(_, session)| session));
+        folded.sort_by_key(|session| session.state);
+        cards.extend(alone);
+        // The new ones come in the order the app has them.
+        cards.sort_by_key(|(ix, _)| *ix);
+        let cards = cards.into_iter().map(|(_, session)| session).collect();
+        let counts = totals(folded.iter().copied());
+        // Folded, they lose their places.
+        if !expanded {
+            folded.clear();
+        }
+        MachineBox {
+            site,
+            sessions: count,
+            cards: settle(&mut slots.cards, cards, held),
+            folded: counts,
+            expanded,
+            pills: settle(&mut slots.pills, folded, held),
+        }
+    }
+}
+
+/// Gives each of `sessions` its place: the one it had in `slots`; else the
+/// first one free, or the end. A place nobody takes closes, unless one of
+/// them is `held`.
+fn settle<'a, K: Clone + Eq + Hash>(
+    slots: &mut Vec<Option<K>>,
+    sessions: Vec<&'a SessionEntry<K>>,
+    held: &[K],
+) -> Vec<Option<&'a SessionEntry<K>>> {
+    let mut places: HashMap<&K, usize> = HashMap::new();
+    for (place, key) in slots.iter().enumerate() {
+        places.extend(key.as_ref().map(|key| (key, place)));
+    }
+    let mut settled = vec![None; slots.len()];
+    let mut new = Vec::new();
+    for session in sessions {
+        match places.get(&session.key) {
+            Some(place) => settled[*place] = Some(session),
+            None => new.push(session),
+        }
+    }
+    let mut new = new.into_iter();
+    for free in settled.iter_mut().filter(|slot| slot.is_none()) {
+        *free = new.next();
+    }
+    settled.extend(new.map(Some));
+    let is_held = |slot: &Option<&SessionEntry<K>>| slot.is_some_and(|s| held.contains(&s.key));
+    if settled.iter().any(is_held) {
+        let last = settled.iter().rposition(Option::is_some);
+        settled.truncate(last.map_or(0, |last| last + 1));
+    } else {
+        settled.retain(Option::is_some);
+    }
+    let keys = settled.iter();
+    *slots = keys
+        .map(|slot| slot.map(|session| session.key.clone()))
+        .collect();
+    settled
+}
+
+/// Where something goes, px at 100 %.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Something the map shows, and where.
+#[derive(Debug, PartialEq)]
+pub struct Item<'a, K> {
+    pub spot: Spot<K>,
+    pub holds: Holds<'a, K>,
+    pub place: Place,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Holds<'a, K> {
+    /// A box's head: its machine (`None` is this computer) and how many
+    /// sessions there are in it.
+    Machine {
+        site: Option<&'a Site>,
+        sessions: usize,
+    },
+    Card(&'a SessionEntry<K>),
+    Folded {
+        counts: BTreeMap<SessionState, usize>,
+        expanded: bool,
+    },
+    Pill(&'a SessionEntry<K>),
+}
+
+/// The map as laid out: what it shows, from top to bottom and from left to
+/// right, the boxes behind it and how tall it all is.
+#[derive(Debug, PartialEq)]
+pub struct Layout<'a, K> {
+    pub items: Vec<Item<'a, K>>,
+    pub boxes: Vec<Place>,
+    pub height: f32,
+}
+
+/// How many cards go side by side in a map this wide.
+pub fn columns(width: f32) -> usize {
+    let room = width - SPINE - 2. * BOX_PAD;
+    across(room, CARD_MIN_WIDTH, COLUMN_GAP).min(COLUMNS_MOST)
+}
+
+/// How many things at least `least` wide go side by side, `gap` apart.
+fn across(room: f32, least: f32, gap: f32) -> usize {
+    (((room + gap) / (least + gap)) as usize).max(1)
+}
+
+/// Puts the `boxes` in a map `width` wide, one under the other. Each card
+/// is as tall as the `lines` of subagents of the tallest one in its row.
+pub fn lay_out<'a, K: Clone>(
+    boxes: &[MachineBox<'a, K>],
+    width: f32,
+    lines: impl Fn(&SessionEntry<K>) -> usize,
+) -> Layout<'a, K> {
+    let columns = columns(width);
+    let left = if columns > 1 { SPINE } else { 0. };
+    let (inside, room) = (left + BOX_PAD, width - left - 2. * BOX_PAD);
+    // The `ix`th of `count` things side by side.
+    let cell = |ix: usize, count: usize, gap: f32, top: f32, height: f32| {
+        let width = (room - (count - 1) as f32 * gap) / count as f32;
+        Place {
+            left: inside + ix as f32 * (width + gap),
+            top,
+            width,
+            height,
+        }
+    };
+    let mut map = Layout {
+        items: Vec::new(),
+        boxes: Vec::new(),
+        height: 0.,
+    };
+    let mut top = 0.;
+    for machine in boxes {
+        let id = machine.site.map(|site| site.id.clone());
+        let from = top;
+        map.items.push(Item {
+            spot: Spot::Machine(id.clone()),
+            holds: Holds::Machine {
+                site: machine.site,
+                sessions: machine.sessions,
+            },
+            place: cell(0, 1, 0., top, BOX_HEAD),
+        });
+        top += BOX_HEAD;
+        for (row, cards) in machine.cards.chunks(columns).enumerate() {
+            if row > 0 {
+                top += ROW_GAP;
+            }
+            let heights = cards.iter().flatten().map(|card| card_height(lines(card)));
+            let height = heights.fold(0., f32::max);
+            for (ix, card) in cards.iter().enumerate() {
+                map.items.extend(card.map(|session| Item {
+                    spot: Spot::Session(session.key.clone()),
+                    holds: Holds::Card(session),
+                    place: cell(ix, columns, COLUMN_GAP, top, height),
+                }));
+            }
+            top += height;
+        }
+        if !machine.folded.is_empty() {
+            if !machine.cards.is_empty() {
+                top += FOLD_GAP;
+            }
+            map.items.push(Item {
+                spot: Spot::Folded(id),
+                holds: Holds::Folded {
+                    counts: machine.folded.clone(),
+                    expanded: machine.expanded,
+                },
+                place: cell(0, 1, 0., top, FOLD_LINE),
+            });
+            top += FOLD_LINE;
+        }
+        let pills_across = across(room, PILL_MIN_WIDTH, PILL_GAP);
+        for pills in machine.pills.chunks(pills_across) {
+            top += PILL_GAP;
+            for (ix, pill) in pills.iter().enumerate() {
+                map.items.extend(pill.map(|session| Item {
+                    spot: Spot::Session(session.key.clone()),
+                    holds: Holds::Pill(session),
+                    place: cell(ix, pills_across, PILL_GAP, top, PILL),
+                }));
+            }
+            top += PILL;
+        }
+        top += BOX_PAD;
+        map.boxes.push(Place {
+            left,
+            top: from,
+            width: width - left,
+            height: top - from,
+        });
+        map.height = top;
+        top += BOX_GAP;
+    }
+    map
+}
+
+/// Of `places`, in reading order, the one under `from` or over it: the
+/// nearest one of the next row that way.
+pub fn next_row(places: &[Place], from: usize, down: bool) -> Option<usize> {
+    let at = places[from];
+    let rows = places.iter().enumerate();
+    let rows = rows.filter(|(_, place)| match down {
+        true => place.top > at.top,
+        false => place.top < at.top,
+    });
+    let tops = rows.clone().map(|(_, place)| place.top);
+    let row = tops.reduce(if down { f32::min } else { f32::max })?;
+    let far = |place: &Place| (place.left - at.left).abs();
+    rows.filter(|(_, place)| place.top == row)
+        .min_by(|(_, one), (_, other)| far(one).total_cmp(&far(other)))
+        .map(|(ix, _)| ix)
 }
 
 /// Which of a session's subagents show, by which ones are `running`: all of
@@ -686,38 +861,21 @@ pub fn subagent_lines(count: usize, every: bool) -> usize {
     }
 }
 
-/// The height of a session's card, by how many lines of text it has under its
-/// name: none, one or two.
-pub fn card_height(text: usize) -> f32 {
-    CARD_HEAD
-        + match text {
-            0 => 0.,
-            1 => CARD_TEXT - CARD_LINE,
-            _ => CARD_TEXT,
-        }
+/// The height of a session's card with that many `lines` of subagents.
+fn card_height(lines: usize) -> f32 {
+    CARD_HEAD + lines as f32 * SUBAGENT + CARD_FOOT
 }
 
-/// The height of a session's row: its card with its lines of `text`
-/// ([`card_height`]), and the `lines` of its subagents, `beside` it or under
-/// it.
-pub fn session_height(text: usize, lines: usize, beside: bool) -> f32 {
-    let card = card_height(text);
-    let subagents = lines as f32 * SUBAGENT;
-    CARD_GAP
-        + if beside {
-            card.max(subagents)
-        } else {
-            card + subagents
-        }
+/// Where a line of its subagents goes in the card at `card`.
+pub fn subagent_place(card: Place, line: usize) -> Place {
+    Place {
+        top: card.top + CARD_HEAD + line as f32 * SUBAGENT,
+        height: SUBAGENT,
+        ..card
+    }
 }
 
-/// The rows, by their `tops`, that show between `from` and `to`.
-pub fn rows_in(tops: &[f32], from: f32, to: f32) -> Range<usize> {
-    let first = tops.partition_point(|top| *top <= from);
-    first.saturating_sub(1)..tops.partition_point(|top| *top < to)
-}
-
-/// How to keep a row `at` its place on screen once its top is at `top` of
+/// How to keep something `at` its place on screen once its top is at `top` of
 /// the map: the blank room over the map, needed when there is nothing to
 /// scroll back to, and how far to scroll.
 pub fn keep_in_place(at: f32, top: f32) -> (f32, f32) {
@@ -734,6 +892,7 @@ mod tests {
             id: name.into(),
             name: name.into(),
             at: String::new(),
+            os: None,
         }
     }
 
@@ -777,42 +936,46 @@ mod tests {
         list.keys().copied().collect()
     }
 
-    fn keys(sessions: &[&SessionEntry<u32>]) -> Vec<u32> {
-        sessions.iter().map(|session| session.key).collect()
+    /// The boxes of a map with three cards side by side: each machine, its
+    /// cards (`_` for a blank), how many it folds and, unfolded, its pills.
+    fn drawn(
+        folds: &mut Folds<u32>,
+        sessions: &[SessionEntry<u32>],
+        chosen: Option<u32>,
+        held: &[u32],
+    ) -> Vec<String> {
+        let boxes = folds.boxes(sessions, "", 3, chosen.as_ref(), held);
+        boxes.iter().map(said).collect()
     }
 
-    /// The rows of a map, as `machine`, `machine/workspace`, `key` and
-    /// `N folded` (`N unfolded` while they show).
-    fn drawn(folds: &mut Folds<u32>, sessions: &[SessionEntry<u32>], held: &[u32]) -> Vec<String> {
-        let rows = folds.rows(sessions, "", held);
-        let name = |machine: &Option<String>| machine.clone().unwrap_or("here".into());
-        rows.iter()
-            .map(|row| match (&row.spot, &row.holds) {
-                (Spot::Machine(machine), _) => name(machine),
-                (Spot::Workspace((machine, workspace)), _) => {
-                    format!("{}/{workspace}", name(machine))
-                }
-                (Spot::Session(key), _) => key.to_string(),
-                (Spot::Folded(_), Holds::Folded { counts, expanded }) => {
-                    let count: usize = counts.values().sum();
-                    let word = if *expanded { "unfolded" } else { "folded" };
-                    format!("{count} {word}")
-                }
-                (Spot::Folded(_), _) => unreachable!(),
-            })
-            .collect()
+    fn said(machine: &MachineBox<u32>) -> String {
+        let keys = |slots: &[Option<&SessionEntry<u32>>]| -> String {
+            let key = |slot: &Option<&SessionEntry<u32>>| match slot {
+                Some(session) => format!(" {}", session.key),
+                None => " _".into(),
+            };
+            slots.iter().map(key).collect()
+        };
+        let name = machine.site.map_or("here", |site| site.name.as_str());
+        let mut said = format!("{name}:{}", keys(&machine.cards));
+        let folded: usize = machine.folded.values().sum();
+        if folded > 0 {
+            said = format!("{said} +{folded}");
+        }
+        if machine.expanded {
+            said = format!("{said}:{}", keys(&machine.pills));
+        }
+        said
     }
 
-    fn groups<'a>(sessions: &'a [SessionEntry<u32>], query: &str) -> Vec<Group<'a, u32>> {
-        super::groups(sessions, query, |_| None)
+    /// Those sessions in this state, on this computer.
+    fn all<const N: usize>(state: SessionState) -> [SessionEntry<u32>; N] {
+        std::array::from_fn(|ix| session(ix as u32 + 1, state))
     }
 
-    /// Each group's open and folded sessions.
-    fn folds(sessions: &[SessionEntry<u32>], query: &str) -> Vec<(Vec<u32>, Vec<u32>)> {
-        groups(sessions, query)
-            .iter()
-            .map(|group| (keys(&group.open), keys(&group.folded)))
-            .collect()
+    fn found(sessions: &[SessionEntry<u32>], query: &str) -> Vec<String> {
+        let boxes = Folds::default().boxes(sessions, query, 3, None, &[]);
+        boxes.iter().map(said).collect()
     }
 
     #[test]
@@ -852,6 +1015,7 @@ mod tests {
             id: at.into(),
             name: name.into(),
             at: at.into(),
+            os: None,
         };
         let folder = |path: &str| Site::folder(path.into(), "api".into(), path);
         let on = |machine: &Site, workspace: Site| SessionEntry {
@@ -888,39 +1052,25 @@ mod tests {
                 ("studio", "Other folders"),
             ]
         );
-        // Each one is its own group, and folds by itself.
-        let groups = groups(&sessions, "");
-        assert_eq!(groups.len(), 6);
-        assert_eq!(groups[2].open.len(), 2);
     }
 
     #[test]
-    fn groups_with_one_name_fold_apart() {
-        let api = |id: &str| Site {
+    fn machines_with_one_name_have_their_own_box() {
+        let box_at = |id: &str| Site {
             id: id.into(),
-            ..site("api")
+            ..site("box")
         };
-        let sessions: Vec<_> = (0..8)
+        let sessions: Vec<_> = (1..=4)
             .map(|key| SessionEntry {
-                workspace: api(if key < 4 { "one" } else { "two" }),
+                machine: Some(box_at(if key < 3 { "one" } else { "two" })),
                 ..session(key, SessionState::Idle)
             })
             .collect();
         let mut folds = Folds::default();
-        folds.toggle(&(None, "two".into()));
+        folds.toggle(&Some("two".into()));
         assert_eq!(
-            drawn(&mut folds, &sessions, &[]),
-            [
-                "here",
-                "here/one",
-                "4 folded",
-                "here/two",
-                "4 unfolded",
-                "4",
-                "5",
-                "6",
-                "7"
-            ]
+            drawn(&mut folds, &sessions, None, &[]),
+            ["box: +2", "box: +2: 3 4"]
         );
     }
 
@@ -1063,77 +1213,136 @@ mod tests {
     }
 
     #[test]
-    fn groups_go_by_machine_and_keep_the_apps_order_inside() {
-        let sessions = [
-            at(1, Some("studio"), "web"),
-            at(2, None, "web"),
-            at(3, None, "app"),
-            at(4, Some("Laptop"), "app"),
-            at(5, None, "web"),
-            at(6, Some("studio"), "app"),
-            at(7, Some("Tower"), "app"),
-        ];
-        let group = |machine: Option<&str>, workspace: &str, open: &[usize]| {
-            let first = &sessions[open[0]];
-            assert_eq!(first.machine, machine.map(site));
-            assert_eq!(first.workspace, site(workspace));
-            Group {
-                machine: first.machine.as_ref(),
-                workspace: &first.workspace,
-                open: open.iter().map(|&ix| &sessions[ix]).collect(),
-                folded: Vec::new(),
-            }
+    fn a_box_per_machine_this_computer_first() {
+        let on = |key, machine: Option<&str>| SessionEntry {
+            state: SessionState::NeedsYou,
+            ..at(key, machine, "app")
         };
+        let sessions = [
+            on(1, Some("studio")),
+            on(2, None),
+            on(3, Some("Laptop")),
+            on(4, Some("Tower")),
+            on(5, None),
+            on(6, Some("studio")),
+        ];
+        let mut folds = Folds::default();
         assert_eq!(
-            groups(&sessions, ""),
-            [
-                group(None, "web", &[1, 4]),
-                group(None, "app", &[2]),
-                group(Some("Laptop"), "app", &[3]),
-                group(Some("studio"), "web", &[0]),
-                group(Some("studio"), "app", &[5]),
-                group(Some("Tower"), "app", &[6]),
-            ]
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 2 5", "Laptop: 3", "studio: 1 6", "Tower: 4"]
+        );
+        let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+        assert_eq!(
+            (boxes[2].site, boxes[2].sessions),
+            (Some(&site("studio")), 2)
+        );
+        assert!(
+            folds.boxes(&[], "", 3, None, &[]).is_empty(),
+            "no empty map"
         );
     }
 
     #[test]
-    fn a_big_group_folds_the_sessions_with_nothing_urgent() {
+    fn quiet_sessions_always_fold_and_the_others_have_a_card() {
         use SessionState::*;
-        let sessions = [
-            session(1, Idle),
-            session(2, NeedsYou),
-            session(3, Working),
-            session(4, Failed),
-            SessionEntry {
-                running_subagents: 1,
-                subagents: 2,
-                ..session(5, Working)
-            },
-            // Its subagents already finished.
-            SessionEntry {
-                subagents: 2,
-                ..session(6, Idle)
-            },
-            session(7, DoneUnseen),
-            session(8, Asleep),
+        let states = [
+            Idle, NeedsYou, Working, Failed, Unopened, DoneUnseen, Asleep,
         ];
-        assert_eq!(folds(&sessions, ""), [(vec![2, 3, 4, 5, 7], vec![1, 6, 8])]);
-        assert_eq!(
-            groups(&sessions, "")[0].folded_counts(),
-            BTreeMap::from([(Idle, 2), (Asleep, 1)])
-        );
+        let sessions: Vec<_> = (1..)
+            .zip(states)
+            .map(|(key, state)| session(key, state))
+            .collect();
+        let boxes = Folds::default()
+            .boxes(&sessions, "", 3, None, &[])
+            .iter()
+            .map(|machine| (said(machine), machine.folded.clone()))
+            .collect::<Vec<_>>();
+        let folded = BTreeMap::from([(Idle, 1), (Unopened, 1), (Asleep, 1)]);
+        assert_eq!(boxes, [("here: 2 3 4 6 +3".into(), folded)]);
         assert_eq!(
             totals(&sessions),
-            BTreeMap::from([
-                (NeedsYou, 1),
-                (Failed, 1),
-                (Working, 2),
-                (DoneUnseen, 1),
-                (Idle, 2),
-                (Asleep, 1)
-            ])
+            BTreeMap::from(states.map(|state| (state, 1)))
         );
+        // Also when they are all it has, unless one is chosen.
+        let idle = all::<2>(Idle);
+        let mut folds = Folds::default();
+        assert_eq!(drawn(&mut folds, &idle, None, &[]), ["here: +2"]);
+        assert_eq!(drawn(&mut folds, &idle, Some(2), &[]), ["here: 2 +1"]);
+    }
+
+    #[test]
+    fn past_two_rows_the_ones_that_need_nobody_fold_the_newest_first() {
+        use SessionState::*;
+        let mut sessions = all::<8>(Working);
+        let mut folds = Folds::default();
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 1 2 3 4 5 6 +2"]
+        );
+        let two = folds.boxes(&sessions, "", 2, None, &[]);
+        assert_eq!(said(&two[0]), "here: 1 2 3 4 +4", "fewer side by side");
+        // One that comes back in finds the room taken; the ones there stay.
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 1 2 3 4 5 6 +2"]
+        );
+        sessions[0].state = Idle;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 7 2 3 4 5 6 +2"]
+        );
+        sessions[0].state = Working;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 7 2 3 4 5 6 +2"]
+        );
+        // One that needs the user takes the place of the newest, and only that.
+        sessions[7].state = NeedsYou;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 7 2 3 4 5 8 +2"]
+        );
+        // They never fold, however many there are.
+        assert_eq!(found(&all::<9>(Failed), ""), ["here: 1 2 3 4 5 6 7 8 9"]);
+    }
+
+    #[test]
+    fn a_card_keeps_its_place_whatever_the_others_do() {
+        use SessionState::*;
+        let mut sessions = all::<5>(Working);
+        sessions[1].state = Idle;
+        let mut folds = Folds::default();
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 1 3 4 5 +1"]
+        );
+        for state in [NeedsYou, Failed, DoneUnseen, Working] {
+            sessions[2].state = state;
+            assert_eq!(
+                drawn(&mut folds, &sessions, None, &[]),
+                ["here: 1 3 4 5 +1"]
+            );
+        }
+        // A new one goes last.
+        sessions[1].state = NeedsYou;
+        assert_eq!(drawn(&mut folds, &sessions, None, &[]), ["here: 1 3 4 5 2"]);
+        // One leaves: the others close the gap, but not under the pointer.
+        sessions[0].state = Idle;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[4]),
+            ["here: _ 3 4 5 2 +1"]
+        );
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 3 4 5 2 +1"]
+        );
+        // The held one stays itself, quiet or not.
+        sessions[3].state = Idle;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[4]),
+            ["here: 3 4 5 2 +1"]
+        );
+        assert_eq!(drawn(&mut folds, &sessions, None, &[]), ["here: 3 5 2 +2"]);
     }
 
     #[test]
@@ -1168,100 +1377,141 @@ mod tests {
     }
 
     #[test]
-    fn a_group_of_three_folds_nothing_and_one_of_four_does() {
-        let sessions = [1, 2, 3, 4].map(|key| session(key, SessionState::Idle));
-        assert_eq!(folds(&sessions[..3], ""), [(vec![1, 2, 3], vec![])]);
-        assert_eq!(folds(&sessions, ""), [(vec![], vec![1, 2, 3, 4])]);
-    }
-
-    fn app() -> GroupId {
-        (None, "app".into())
+    fn what_folds_opens_in_pills_and_stays_so() {
+        use SessionState::*;
+        let mut sessions = all::<5>(Idle);
+        sessions[2].state = Failed;
+        sessions[3].state = Unopened;
+        let mut folds = Folds::default();
+        folds.toggle(&None);
+        // By what they do when it opens; then each one keeps its place.
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 3 +4: 1 2 5 4"]
+        );
+        sessions[0].state = Unopened;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 3 +4: 1 2 5 4"]
+        );
+        // The one under the pointer stays a pill, chosen or not, and in place.
+        sessions[1].state = Working;
+        assert_eq!(
+            drawn(&mut folds, &sessions, Some(5), &[5]),
+            ["here: 3 2 +3: 1 _ 5 4"]
+        );
+        assert_eq!(
+            drawn(&mut folds, &sessions, Some(5), &[]),
+            ["here: 3 2 5 +2: 1 4"]
+        );
+        // A search only looks: after it all is as it was.
+        folds.boxes(&sessions, "session 4", 3, None, &[]);
+        assert_eq!(
+            drawn(&mut folds, &sessions, Some(5), &[]),
+            ["here: 3 2 5 +2: 1 4"]
+        );
+        folds.toggle(&None);
+        assert_eq!(drawn(&mut folds, &sessions, None, &[]), ["here: 3 2 +3"]);
     }
 
     #[test]
-    fn the_map_goes_from_machines_to_workspaces_to_sessions() {
-        let sessions = [
-            at(1, Some("box"), "web"),
-            at(2, None, "app"),
-            at(3, None, "web"),
-            at(4, None, "app"),
-        ];
+    fn as_many_cards_side_by_side_as_fit() {
+        let three = SPINE + 2. * BOX_PAD + 3. * CARD_MIN_WIDTH + 2. * COLUMN_GAP;
+        assert_eq!(columns(three), 3);
+        assert_eq!(columns(three - 1.), 2);
+        assert_eq!(columns(three - CARD_MIN_WIDTH - COLUMN_GAP - 1.), 1);
+        assert_eq!((columns(0.), columns(9000.)), (1, 3));
+    }
+
+    #[test]
+    fn a_map_has_a_place_for_each_thing() {
+        let mut sessions = all::<9>(SessionState::NeedsYou);
+        for session in &mut sessions[5..] {
+            session.state = SessionState::Idle;
+        }
+        sessions[1].subagents = 2;
+        sessions[8].machine = Some(site("box"));
         let mut folds = Folds::default();
+        folds.toggle(&None);
+        let width = 800.;
+        let boxes = folds.boxes(&sessions, "", columns(width), None, &[]);
+        let map = lay_out(&boxes, width, |session| session.subagents);
+        let spots: Vec<_> = map.items.iter().map(|item| item.spot.clone()).collect();
+        let session = Spot::Session;
         assert_eq!(
-            drawn(&mut folds, &sessions, &[]),
+            spots,
             [
-                "here", "here/app", "2", "4", "here/web", "3", "box", "box/web", "1"
+                Spot::Machine(None),
+                session(1),
+                session(2),
+                session(3),
+                session(4),
+                session(5),
+                Spot::Folded(None),
+                session(6),
+                session(7),
+                session(8),
+                Spot::Machine(Some("box".into())),
+                Spot::Folded(Some("box".into())),
             ]
         );
-        // Each line goes on only to what hangs from the same parent.
-        let rows = folds.rows(&sessions, "", &[]);
-        let goes_on = |ix: usize| (rows[ix].machine_goes_on, rows[ix].group_goes_on);
-        assert_eq!(goes_on(0), (true, false), "here, to its workspaces");
-        assert_eq!(goes_on(1), (true, true), "here/app");
-        assert_eq!(goes_on(2), (true, true), "2, to 4");
-        assert_eq!(goes_on(3), (true, false), "4, the last one of here/app");
-        assert_eq!(goes_on(4), (false, true), "here/web, the last one of here");
-        assert_eq!(goes_on(5), (false, false), "3");
-        let app = site("app");
-        let holds = |site, sessions| Holds::Parent { site, sessions };
-        assert_eq!(rows[0].holds, holds(None, 3));
-        assert_eq!(rows[1].holds, holds(Some(&app), 2));
-        assert!(folds.rows(&[], "", &[]).is_empty(), "no empty map");
+        let at: Vec<_> = map.items.iter().map(|item| item.place).collect();
+        // Three across, as tall as the tallest one of their row.
+        assert_eq!((at[1].top, at[1].height), (BOX_HEAD, card_height(2)));
+        assert_eq!((at[3].top, at[3].height), (at[1].top, at[1].height));
+        assert_eq!(at[2].left - at[1].left, at[1].width + COLUMN_GAP);
+        let right = at[3].left + at[3].width;
+        assert!((right - (width - BOX_PAD)).abs() < 0.01, "{right}");
+        assert_eq!(at[4].left, at[1].left);
+        assert_eq!(at[4].top, at[1].top + at[1].height + ROW_GAP);
+        assert_eq!(at[4].height, card_height(0));
+        // Nothing over anything else, and all of it inside its box.
+        for (ix, one) in at.iter().enumerate() {
+            let inside = |of: &Place| {
+                one.left >= of.left
+                    && one.top >= of.top
+                    && one.left + one.width <= of.left + of.width + 0.01
+                    && one.top + one.height <= of.top + of.height
+            };
+            assert_eq!(map.boxes.iter().filter(|of| inside(of)).count(), 1, "{ix}");
+            for other in &at[ix + 1..] {
+                let apart = one.left + one.width <= other.left || one.top + one.height <= other.top;
+                assert!(
+                    apart || other.left + other.width <= one.left,
+                    "{ix}: {one:?} {other:?}"
+                );
+            }
+        }
+        assert_eq!(map.boxes[0].left, SPINE);
+        assert_eq!(map.boxes[1].top, map.boxes[0].height + BOX_GAP);
+        assert_eq!(map.height, map.boxes[1].top + map.boxes[1].height);
+        // With one card across there is no line to leave room for.
+        let narrow = lay_out(&boxes, 300., |_| 0);
+        assert_eq!((narrow.boxes[0].left, narrow.boxes[0].width), (0., 300.));
+        let line = subagent_place(at[2], 1);
+        assert_eq!(line.top + SUBAGENT + CARD_FOOT, at[2].top + at[2].height);
     }
 
     #[test]
-    fn what_folds_unfolds_under_its_line_and_stays_so() {
-        let mut sessions = [1, 2, 3, 4, 5].map(|key| session(key, SessionState::Idle));
-        sessions[2].state = SessionState::Failed;
-        let mut folds = Folds::default();
-        let folded = ["here", "here/app", "3", "4 folded"];
-        assert_eq!(drawn(&mut folds, &sessions, &[]), folded);
-        folds.toggle(&app());
-        let unfolded = ["here", "here/app", "3", "4 unfolded", "1", "2", "4", "5"];
-        assert_eq!(drawn(&mut folds, &sessions, &[]), unfolded);
-        // Also after a search, and with none to fold for a while.
-        assert_eq!(folds.rows(&sessions, "session 4", &[]).len(), 3);
-        drawn(&mut folds, &sessions[..2], &[]);
-        assert_eq!(drawn(&mut folds, &sessions, &[]), unfolded);
-        folds.toggle(&app());
-        assert_eq!(drawn(&mut folds, &sessions, &[]), folded);
-    }
-
-    #[test]
-    fn the_chosen_one_and_the_one_under_the_pointer_neither_fold_nor_unfold() {
-        let mut sessions = [1, 2, 3, 4, 5].map(|key| session(key, SessionState::Idle));
-        sessions[0].state = SessionState::NeedsYou;
-        sessions[1].state = SessionState::NeedsYou;
-        let mut folds = Folds::default();
-        let before = ["here", "here/app", "1", "2", "3 folded"];
-        assert_eq!(drawn(&mut folds, &sessions, &[]), before);
-        // Answered, they fold, except the ones held.
-        sessions[0].state = SessionState::Idle;
-        sessions[1].state = SessionState::Idle;
-        assert_eq!(drawn(&mut folds, &sessions, &[1, 2]), before);
-        assert_eq!(
-            drawn(&mut folds, &sessions, &[2]),
-            ["here", "here/app", "2", "4 folded"]
-        );
-        // Unfolded, a held one that needs the user stays under the line.
-        folds.toggle(&app());
-        let unfolded = ["here", "here/app", "2", "4 unfolded", "1", "3", "4", "5"];
-        assert_eq!(drawn(&mut folds, &sessions, &[2]), unfolded);
-        sessions[3].state = SessionState::NeedsYou;
-        assert_eq!(drawn(&mut folds, &sessions, &[2, 4]), unfolded);
-        // A search shows it over no line, and leaves it where it was.
-        folds.rows(&sessions, "session 4", &[2, 4]);
-        assert_eq!(drawn(&mut folds, &sessions, &[2, 4]), unfolded);
-        assert_eq!(
-            drawn(&mut folds, &sessions, &[2]),
-            ["here", "here/app", "2", "4", "3 unfolded", "1", "3", "5"]
-        );
-        // Folding the group, or choosing it from elsewhere, leaves it in sight.
-        folds.toggle(&app());
-        assert_eq!(
-            drawn(&mut folds, &sessions, &[5]),
-            ["here", "here/app", "4", "5", "3 folded"]
-        );
+    fn down_and_up_go_to_the_nearest_one_of_the_next_row() {
+        let place = |left, top| Place {
+            left,
+            top,
+            ..Place::default()
+        };
+        let places = [
+            place(0., 0.),
+            place(200., 0.),
+            place(400., 0.),
+            place(0., 90.),
+            place(200., 90.),
+            place(0., 200.),
+        ];
+        let go = |from, down| next_row(&places, from, down);
+        assert_eq!((go(1, true), go(2, true)), (Some(4), Some(4)));
+        assert_eq!((go(4, true), go(5, true)), (Some(5), None));
+        assert_eq!((go(5, false), go(4, false)), (Some(3), Some(1)));
+        assert_eq!(go(0, false), None);
     }
 
     #[test]
@@ -1286,30 +1536,6 @@ mod tests {
     }
 
     #[test]
-    fn a_card_is_as_tall_as_what_it_shows() {
-        let [bare, line, says] = [0, 1, 2].map(|text| session_height(text, 0, true));
-        assert_eq!(says - bare, CARD_TEXT);
-        assert_eq!(says - line, CARD_LINE);
-        // Beside it, the subagents take room only past its own height.
-        assert_eq!(session_height(2, 1, true), says);
-        assert_eq!(session_height(2, 9, true), 9. * SUBAGENT + CARD_GAP);
-        assert_eq!(session_height(2, 2, false), says + 2. * SUBAGENT);
-    }
-
-    #[test]
-    fn only_the_rows_in_sight_are_drawn() {
-        let tops = [0., 30., 60., 160., 260.];
-        assert_eq!(rows_in(&tops, 0., 100.), 0..3);
-        assert_eq!(
-            rows_in(&tops, 100., 200.),
-            2..4,
-            "the one cut at the top too"
-        );
-        assert_eq!(rows_in(&tops, 900., 990.), 4..5);
-        assert_eq!(rows_in(&[], 0., 100.), 0..0);
-    }
-
-    #[test]
     fn a_row_stays_where_it_was_on_screen() {
         // A card opened above it: scroll past the new card.
         assert_eq!(keep_in_place(120., 200.), (0., 80.));
@@ -1327,15 +1553,12 @@ mod tests {
             session.title = format!("Fix the Ícono {}", session.key);
         }
         sessions.push(at(7, None, "web"));
-        // More matches than a small group has, and none of them folded.
         for query in ["  íCONO ", "icono", "I\u{301}cono"] {
-            assert_eq!(folds(&sessions, query), [(vec![1, 2, 3, 4], vec![])]);
+            assert_eq!(found(&sessions, query), ["here: 1 2 3 4"]);
         }
-        assert_eq!(folds(&sessions, "nothing"), []);
+        assert!(found(&sessions, "nothing").is_empty());
         // Only the title counts, not the workspace.
-        assert_eq!(folds(&sessions, "web"), []);
-        let unfiltered = [(vec![], vec![1, 2, 3, 4, 5, 6]), (vec![7], vec![])];
-        assert_eq!(folds(&sessions, ""), unfiltered);
-        assert_eq!(folds(&sessions, "  "), unfiltered);
+        assert!(found(&sessions, "web").is_empty());
+        assert_eq!(found(&sessions, "  "), ["here: +7"]);
     }
 }

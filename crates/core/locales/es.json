@@ -2855,7 +2855,7 @@
   "command_center.find": "Busca una sesión",
   "command_center.find.none": "Ninguna sesión se llama «{}»",
   "command_center.find.clear": "Ver todas las sesiones",
-  "command_center.map": "Sesiones por máquina y espacio de trabajo",
+  "command_center.map": "Sesiones por máquina",
   "command_center.map.this_computer": "Esta computadora",
   "command_center.map.session": "1 sesión",
   "command_center.map.sessions": "{} sesiones",

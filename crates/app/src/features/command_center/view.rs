@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
-use super::map::{count_words, state_words};
+use super::map::{count_words, number_badge, state_words};
 use super::{
     Chosen, CommandCenter, CommandCenterEvent, Note, Place, Standing, Talk, asks_for_words,
 };
@@ -46,7 +46,7 @@ const PANEL_RIGHT: f32 = 14.;
 const LINE: f32 = 24.;
 
 /// The most letters drawn and read out of a text that takes one line or two.
-pub(super) const LINE_MOST: usize = 400;
+const LINE_MOST: usize = 400;
 
 /// The field's width at most while it is alone, px at 100 %. Over the panel
 /// it is as wide as what is under it.
@@ -540,7 +540,7 @@ impl CommandCenter {
             Some(
                 choice(("command-center-row", ix), label)
                     .debug_selector(move || format!("command-center-row-{number}"))
-                    .child(ui::kbd(number.to_string()).flex_none())
+                    .child(number_badge(number))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1086,7 +1086,7 @@ fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
 }
 
 /// At most [`SAID_MOST`] letters of `text`.
-pub(super) fn cut(text: &str) -> String {
+fn cut(text: &str) -> String {
     match text.char_indices().nth(SAID_MOST) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),

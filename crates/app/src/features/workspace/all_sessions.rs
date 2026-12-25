@@ -223,6 +223,7 @@ impl Workspace {
                         id: at.machine.clone(),
                         name: at.machine_name.clone(),
                         at: String::new(),
+                        os: None,
                     },
                     machine_site,
                 )
@@ -333,6 +334,7 @@ fn machine_site(machine: &remote::Machine) -> Site {
         id: machine.saved.fingerprint.clone(),
         name: machine.saved.name.clone(),
         at: machine.saved.address(),
+        os: machine.os().map(str::to_string),
     }
 }
 
@@ -343,6 +345,7 @@ fn other_folders(cx: &App) -> Site {
         id: "other".into(),
         name: language::text(cx, "workspace.sidebar.other_folders"),
         at: String::new(),
+        os: None,
     }
 }
 
@@ -765,31 +768,34 @@ mod tests {
             cx.simulate_click(at, gpui_kit::Modifiers::none());
             act(&workspace, cx, |_, _, cx| cx.notify());
         };
-        let parents = heard_of("command-center-map-parent", &mut cx);
-        assert_eq!(
-            parents,
-            [
-                "A, 3 sessions",
-                "B, 1 session",
-                "Other folders, 5 sessions",
-                "This computer, 4 sessions",
-                "box, 5 sessions",
-            ]
-        );
+        let machines = heard_of("command-center-machine", &mut cx);
+        let system = match std::env::consts::OS {
+            "macos" => "macOS",
+            _ => "Linux",
+        };
+        let here = format!("This computer, {system}, 4 sessions");
+        assert_eq!(machines, [here.as_str(), "box, 5 sessions"]);
         let cards = heard_of("command-center-card", &mut cx);
+        assert_eq!(cards.len(), 2, "{cards:?}");
         assert!(cards[0].starts_with("1. far, needs you · "), "{cards:?}");
-        assert!(cards.contains(&"loose, working".into()), "{cards:?}");
-        assert!(!cards.iter().any(|card| card.contains("off")), "{cards:?}");
+        assert!(cards[0].ends_with(", Other folders"), "{cards:?}");
+        assert_eq!(cards[1], "loose, working, A");
         assert_eq!(
             heard_of("command-center-fold", &mut cx),
-            ["Show 3 idle · 1 asleep"]
+            ["Show 3 idle, 1 asleep", "Show 3 not opened yet"]
         );
-        click("command-center-fold-box-Other folders", &mut cx);
-        let cards = heard_of("command-center-card", &mut cx);
-        assert!(cards.contains(&"off, asleep".into()), "{cards:?}");
+        click("command-center-fold-box", &mut cx);
+        let pills = heard_of("command-center-pill", &mut cx);
+        assert!(
+            pills.contains(&"off, asleep, Other folders".into()),
+            "{pills:?}"
+        );
         click("command-center-find", &mut cx);
         cx.simulate_input("off");
-        assert_eq!(heard_of("command-center-card", &mut cx), ["off, asleep"]);
+        assert_eq!(
+            heard_of("command-center-card", &mut cx),
+            ["off, asleep, Other folders"]
+        );
         // How many there are is of all of them, not of the ones found.
         assert!(heard(&mut cx).contains("9 sessions · 2 machines"));
         click("command-center-card-5", &mut cx);
@@ -801,20 +807,27 @@ mod tests {
         }
     }
 
-    /// The map's machines and workspaces, as a screen reader hears them.
-    fn parents(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    /// What the map says of its machines and of its sessions, all of them
+    /// unfolded, as a screen reader hears it.
+    fn mapped(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
         act(workspace, cx, |_, _, cx| cx.notify());
         let label = |row: &Value| row["aria"]["label"].as_str().unwrap().to_owned();
-        let mut heard: Vec<_> = nodes("command-center-map-parent", cx)
-            .iter()
-            .map(label)
-            .collect();
-        heard.sort();
-        heard
+        for fold in ["command-center-fold-here", "command-center-fold-box"] {
+            let folded = nodes("command-center-fold", cx);
+            if let Some(at) = cx.debug_bounds(fold)
+                && folded.iter().any(|fold| label(fold).starts_with("Show"))
+            {
+                cx.simulate_click(at.center(), gpui_kit::Modifiers::none());
+                act(workspace, cx, |_, _, cx| cx.notify());
+            }
+        }
+        let kinds = ["machine", "card", "pill"].map(|kind| format!("command-center-{kind}"));
+        let mut heard: Vec<_> = kinds.iter().flat_map(|kind| nodes(kind, cx)).collect();
+        heard.drain(..).map(|row| label(&row)).collect()
     }
 
     /// S3, L34: two machines with one name are two machines, and every place
-    /// that names one says which.
+    /// that names one says which. A box says its system when its server did.
     #[gpui_kit::test]
     fn two_machines_with_one_name_are_told_apart(cx: &mut TestAppContext) {
         let (workspace, mut cx, _) = launched(cx);
@@ -827,16 +840,19 @@ mod tests {
         let (ours, _theirs) = pair();
         cx.update(|_, cx| {
             let there = vec![listed("second", Activity::Idle, Some("/srv/app"))];
-            remote::serve_machine(second, ours, &plain::hello(), there, cx)
+            let mut hello = plain::hello();
+            hello["os"] = json!("windows");
+            remote::serve_machine(second, ours, &hello, there, cx)
         });
-        let heard = parents(&workspace, &mut cx);
+        let heard = mapped(&workspace, &mut cx);
         for machine in [
             "box (me@box), 1 session",
-            "box (me@elsewhere), 1 session",
-            "app, 1 session",
+            "box (me@elsewhere), Windows, 1 session",
         ] {
             assert!(heard.contains(&machine.to_string()), "{heard:?}");
         }
+        let first = heard.iter().find(|row| row.starts_with("1. first, "));
+        assert!(first.unwrap().ends_with(", app"), "{heard:?}");
         let listed = rows(&workspace, &mut cx);
         assert!(listed[0].starts_with("1. first, box (me@box) · app, "));
         let click = |cx: &mut VisualTestContext, part: &'static str| {
@@ -854,32 +870,21 @@ mod tests {
         heard(cx).contains(words)
     }
 
-    /// S3, L34: two folders with one name on a machine are two workspaces,
-    /// and each folds on its own.
+    /// L34: two folders with one name on a machine are two projects, and each
+    /// session says which one is its own.
     #[gpui_kit::test]
     fn two_folders_with_one_name_are_told_apart(cx: &mut TestAppContext) {
         let (workspace, mut cx, _) = launched(cx);
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(1500.), gpui_kit::px(1400.)));
-        let sessions = ["a", "b"].into_iter().flat_map(|client| {
-            (0..4).map(move |n| {
-                let folder = format!("/srv/client-{client}/api");
-                listed(&format!("{client}{n}"), Activity::Idle, Some(&folder))
-            })
+        let sessions = ["a", "b"].map(|client| {
+            let folder = format!("/srv/client-{client}/api");
+            listed(client, Activity::Idle, Some(&folder))
         });
-        let (_dir, _machine, _servers) = serve(Vec::new(), sessions.collect(), &mut cx);
-        let heard = parents(&workspace, &mut cx);
-        for folder in ["api (client-a), 4 sessions", "api (client-b), 4 sessions"] {
-            assert!(heard.contains(&folder.to_string()), "{heard:?}");
+        let (_dir, _machine, _servers) = serve(Vec::new(), sessions.into(), &mut cx);
+        let heard = mapped(&workspace, &mut cx);
+        for session in ["a, idle, api (client-a)", "b, idle, api (client-b)"] {
+            assert!(heard.contains(&session.to_string()), "{heard:?}");
         }
-        let fold = cx.debug_bounds("command-center-fold-box-api (client-a)");
-        cx.simulate_click(fold.unwrap().center(), gpui_kit::Modifiers::none());
-        act(&workspace, &mut cx, |_, _, cx| cx.notify());
-        let cards = nodes("command-center-card", &mut cx);
-        let of = |client: &str| {
-            let label = |card: &&Value| card["aria"]["label"].as_str().unwrap().starts_with(client);
-            cards.iter().filter(label).count()
-        };
-        assert_eq!((of("a"), of("b")), (4, 0), "only the one unfolded");
     }
 
     /// L34: two workspaces of this computer with one name are two too, also
@@ -894,10 +899,13 @@ mod tests {
                 space.root = folder.into();
             }
         });
-        let heard = parents(&workspace, &mut cx);
-        for space in ["api (one), 2 sessions", "api (two), 1 session"] {
-            assert!(heard.contains(&space.to_string()), "{heard:?}");
-        }
+        let ours = |heard: &[String], project: &str| {
+            let project = format!(", {project}");
+            heard.iter().filter(|row| row.ends_with(&project)).count()
+        };
+        let heard = mapped(&workspace, &mut cx);
+        assert_eq!(ours(&heard, "api (one)"), 2, "{heard:?}");
+        assert_eq!(ours(&heard, "api (two)"), 1, "{heard:?}");
         assert!(heard_in(&mut cx, "New session in api (one)"));
 
         // Also while it has no session, as the map says the other one.
@@ -906,8 +914,8 @@ mod tests {
             ws.current = 1;
             cx.notify();
         });
-        let heard = parents(&workspace, &mut cx);
-        assert!(heard.contains(&"api (one), 2 sessions".into()), "{heard:?}");
+        let heard = mapped(&workspace, &mut cx);
+        assert_eq!(ours(&heard, "api (one)"), 2, "{heard:?}");
         assert!(heard_in(&mut cx, "New session in api (two)"));
     }
 

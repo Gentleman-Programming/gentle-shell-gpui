@@ -47,10 +47,10 @@ fn events(view: &Entity<SessionView>, cx: &mut VisualTestContext, events: &[Valu
 }
 
 impl SessionView {
-    /// Its question came `minutes` before it did.
+    /// Its question came `minutes` ago.
     pub(crate) fn asked_earlier(&mut self, minutes: u64) {
         let dialog = self.extension.dialogs.front_mut().expect("a question");
-        dialog.asked_at -= minutes * 60_000;
+        dialog.asked_at = crate::features::session::agents::now_ms() - minutes * 60_000;
     }
 
     /// Give the tab a session feed that asks nothing yet.
