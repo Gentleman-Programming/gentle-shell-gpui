@@ -1,6 +1,8 @@
 //! The Command center used as a person does: by its fields, its buttons and
 //! the keyboard. What reached an agent is what its backend read.
 
+mod map;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -24,6 +26,8 @@ struct Home {
     agents: Vec<Entity<SessionView>>,
     dir: crate::TestDir,
     started: Rc<Cell<usize>>,
+    /// How many marks [`Self::sent`] wrote.
+    marks: usize,
 }
 
 /// Tab 11's agent, tab 12's and tab 21's, which is in workspace B.
@@ -69,6 +73,7 @@ impl Home {
             agents: agents.into(),
             dir: crate::TestDir::new(),
             started,
+            marks: 0,
         };
         for (n, name) in ["One", "Two", "Three"].into_iter().enumerate() {
             home.back(n);
@@ -190,15 +195,21 @@ impl Home {
     }
 
     /// What `n`'s backend was sent that a person decided: messages and
-    /// answers, once `count` came and a moment passed for more.
+    /// answers, once `count` came. All of it: a mark sent after them, the
+    /// same way, has arrived too.
     #[track_caller]
     fn sent(&mut self, n: usize, count: usize) -> Vec<Value> {
+        let log = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
         let read = |path: PathBuf| -> Vec<Value> {
-            let log = std::fs::read_to_string(path).unwrap_or_default();
+            let log = log(path);
             let lines = log
                 .lines()
                 .filter_map(|line| serde_json::from_str(line).ok());
             lines
+                .filter(|line: &Value| {
+                    let id = line["id"].as_str().unwrap_or_default();
+                    !id.starts_with("mark-")
+                })
                 .filter(|line: &Value| {
                     ["prompt", "steer", "extension_ui_response"]
                         .contains(&line["type"].as_str().unwrap_or_default())
@@ -217,7 +228,15 @@ impl Home {
             self.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        self.cx.run_until_parked();
+        self.marks += 1;
+        let mark = format!("mark-{}-", self.marks);
+        let marked = self.agents[n].read_with(&self.cx, |agent, _| agent.mark(&mark));
+        assert!(marked, "no backend reads what {n} is sent");
+        while !log(self.log(n)).contains(&mark) {
+            assert!(Instant::now() < deadline, "the mark never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         read(self.log(n))
     }
 
@@ -629,7 +648,9 @@ fn the_context_of_a_session(cx: &mut TestAppContext) {
     home.says("The installer is ready");
     home.says("1/2");
     home.says("● Ship");
-    home.says("explore · Map auth, working, reading auth.ts");
+    home.says("Map auth, working, reading auth.ts · explore");
+    // Its own turn is over, its subagent's isn't.
+    home.says("1 subagent working");
     assert_eq!(home.started.get(), 0);
     for n in [ONE, TWO, THREE] {
         assert!(home.sent(n, 0).is_empty());
@@ -647,7 +668,7 @@ fn what_is_being_read_stays(cx: &mut TestAppContext) {
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.types(" thought");
     home.says("half a thought");
-    home.quiet_about("Push? It");
+    home.quiet_about("It goes to main");
     assert!(
         !home.shows("command-center-option-0"),
         "it doesn't change alone"
@@ -718,7 +739,11 @@ fn the_field_and_the_answers_stay_in_reach(cx: &mut TestAppContext) {
             );
             assert!(bounds.size.width > px(20. * scale), "{what}: {part}");
         }
-        assert_eq!(home.shows("command-center-map"), beside, "{what}");
+        let (map, panel) = (
+            home.cx.debug_bounds("command-center-map").unwrap(),
+            home.cx.debug_bounds("command-center-panel").unwrap(),
+        );
+        assert_eq!(map.right() <= panel.left(), beside, "{what}");
         home.says("Deploy: Where to?");
     }
 }
@@ -730,14 +755,22 @@ fn the_keyboard_reaches_everything(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.ask(TWO, "t", select(&["Up", "Down"]));
-    home.keys("tab tab tab enter");
+    // Past the field: who it goes to, Send, the search, the map, the list.
+    home.keys("tab tab tab tab tab enter");
     home.says("1 of 2 for you");
     // From the panel: the way back to the list, then the first option.
     home.keys("tab tab enter");
     assert_eq!(home.sent(ONE, 1), [json!(["o", "Here"])]);
-    // The keyboard is on the next one's panel: a digit still chooses.
+    // The keyboard is on the next one's panel: from the list again, a digit
+    // still chooses.
+    home.keys("tab enter");
+    home.says("1 session needs you");
+    assert!(!home.shows("command-center-option-0"));
     home.keys("1");
     home.says("1 of 1 for you");
+    assert!(home.shows("command-center-option-0"));
+    let written = home.message();
+    assert_eq!(written, "", "the digit went to the message");
 }
 
 /// What the reviews of the screen found: presses that act twice, moves that
@@ -764,6 +797,45 @@ impl Home {
             self.cx.run_until_parked();
             act(&self.workspace, &mut self.cx, |_, _, _| ());
         }
+    }
+
+    /// A press from assistive technology: what GPUI makes of its Click
+    /// action, with no other event before or after it.
+    fn activate(&mut self, selector: &'static str) {
+        let position = self.cx.debug_bounds(selector).expect(selector).center();
+        let (button, modifiers) = (gpui_kit::MouseButton::Left, Modifiers::none());
+        self.cx.update(|window, cx| {
+            let down = gpui_kit::MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            let up = gpui_kit::MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(gpui_kit::PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(gpui_kit::PlatformInput::MouseUp(up), cx);
+        });
+        self.cx.run_until_parked();
+        act(&self.workspace, &mut self.cx, |_, _, _| ());
+    }
+
+    /// What the message field has written.
+    fn message(&mut self) -> String {
+        let label = "What are you going to do today?";
+        let tree: Value = serde_json::from_str(&self.heard()).unwrap();
+        let mut nodes = tree["nodes"].as_object().unwrap().values();
+        let field = nodes.find(|node| {
+            let role = node["aria"]["role"].as_str().unwrap_or_default();
+            node["aria"]["label"] == label && role.contains("Input")
+        });
+        let field = field.unwrap_or_else(|| panic!("no message field in {tree}"));
+        field["aria"]["value"].as_str().unwrap_or_default().into()
     }
 
     /// Everybody asks `method`.
@@ -1370,6 +1442,109 @@ fn each_refusal_says_why(cx: &mut TestAppContext) {
     home.click("command-center-yes");
     home.says("Its agent couldn't take the answer");
     home.says("It goes to main");
+}
+
+/// A press from assistive technology answers, sends and discards once, like
+/// any other.
+#[gpui::test]
+fn assistive_technology_presses_once(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.all_ask(|| select(&["Yes, go", "No"]));
+    home.activate("command-center-row-1");
+    home.activate("command-center-option-1");
+    assert_eq!(home.sent(ONE, 1), [json!(["q", "No"])]);
+    assert!(home.sent(TWO, 0).is_empty() && home.sent(THREE, 0).is_empty());
+    home.activate("command-center-option-0");
+    assert_eq!(home.sent(TWO, 1), [json!(["q", "Yes, go"])]);
+    assert!(home.sent(THREE, 0).is_empty());
+
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.activate("command-center-send");
+    assert_eq!(home.sent(ONE, 2)[1..], [json!("go on")]);
+    home.ask(ONE, "w", write("Name it"));
+    home.activate("command-center-see-question");
+    home.click("command-center-answer-field");
+    home.types("Rosa");
+    home.activate("command-center-answer");
+    assert_eq!(home.sent(ONE, 3)[2..], [json!(["w", "Rosa"])]);
+}
+
+/// An empty field that follows its tab to a conversation already written to
+/// doesn't hide what is written there.
+#[gpui::test]
+fn an_empty_draft_hides_no_written_one(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.attached(ONE, "one", "One", false);
+    home.target("command-center-target-0");
+    home.types("a");
+    home.attached(ONE, "other", "Something else", false);
+    home.target("command-center-target-0");
+    home.types("for the other");
+    home.target("command-center-target-draft-0");
+    assert_eq!(home.message(), "a");
+    home.keys("backspace");
+    act(&home.workspace, &mut home.cx, |_, _, cx| cx.notify());
+    home.quiet_about("another conversation");
+    assert_eq!(home.message(), "for the other");
+    home.click("command-center-message");
+    home.keys("enter");
+    assert_eq!(home.sent(ONE, 1), [json!("for the other")]);
+}
+
+/// Nor does the empty field of the session it goes on to.
+#[gpui::test]
+fn a_written_draft_takes_the_place_of_an_empty_one(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.target("command-center-target-1");
+    home.target("command-center-target-0");
+    home.types("for one");
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        let keys: Vec<_> = ws.all_sessions(cx).0.into_iter().map(|e| e.key).collect();
+        let (view, _) = ws.command_center.as_ref().unwrap();
+        view.update(cx, |view, cx| view.rekey(&keys[0], keys[1].clone(), cx));
+    });
+    assert_eq!(home.talks_to(), "Two");
+    assert_eq!(home.message(), "for one");
+}
+
+/// Own words that couldn't be passed on while another session is read say
+/// whose they were.
+#[gpui::test]
+fn words_that_fail_say_whose_they_were(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.passing(ONE, true);
+    home.target("command-center-target-1");
+    let agent = home.agents[ONE].clone();
+    let spec = pi_rpc::LaunchSpec {
+        program: "/usr/bin/true".into(),
+        args: Vec::new(),
+        cwd: home.dir.0.clone(),
+        env: Vec::new(),
+        launcher: "/usr/bin/true".into(),
+        bundled: None,
+    };
+    let question = UiRequest {
+        id: "s2".into(),
+        timeout: None,
+        method: write("Deploy: Where to?"),
+    };
+    // Its backend is gone, and the tab doesn't know yet.
+    home.cx.update(|window, cx| {
+        agent.update(cx, |agent, cx| {
+            agent.start_stand_in(&spec, window, cx);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while agent.mark("mark-0-") {
+                assert!(Instant::now() < deadline, "it still reads");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            agent.handle_batch([Incoming::Ui(question)], window, cx);
+        })
+    });
+    act(&home.workspace, &mut home.cx, |_, _, cx| cx.notify());
+    home.says("One: Its agent couldn't take the answer");
+    home.target("command-center-target-0");
+    home.says("on the moon");
 }
 
 /// The field and what is under it share both edges, and a one line answer
