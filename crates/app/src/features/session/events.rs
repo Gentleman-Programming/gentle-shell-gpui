@@ -30,7 +30,7 @@ impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
     /// repaint at once (tests feed batches this way).
     #[cfg(test)]
-    pub(super) fn handle_batch(
+    pub(crate) fn handle_batch(
         &mut self,
         batch: impl IntoIterator<Item = Incoming>,
         window: &mut Window,
@@ -85,6 +85,7 @@ impl SessionView {
             }
             Incoming::Exited(code) => {
                 self.backend.status = BackendStatus::Exited(code);
+                self.identity.backend_gone();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
@@ -269,6 +270,7 @@ impl SessionView {
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
+                self.identity.finished();
                 cx.emit(SessionEvent::Activity);
                 let active = window.is_window_active();
                 crate::features::alerts::fire(
@@ -387,17 +389,29 @@ impl SessionView {
                     }
                 }
             }
-            UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {
-                Some(text) => {
-                    if key == "gentle:mode" {
-                        self.mode = gentle_core::gentle_state::PermissionMode::from_status(&text);
+            UiMethod::SetStatus { key, text } => {
+                let text = text.filter(|t| !t.trim().is_empty());
+                // The permission mode decides things, so it is read exactly
+                // as sent: cleaning never turns another text into a mode.
+                if key == "gentle:mode"
+                    && let Some(text) = &text
+                {
+                    self.mode = gentle_core::gentle_state::PermissionMode::from_status(text);
+                }
+                // TUI-oriented agents color their status: what is shown is
+                // plain text, and one with nothing but styling is none.
+                match text
+                    .map(|t| gentle_core::text::plain(&t))
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    Some(text) => {
+                        self.extension.statuses.insert(key, text);
                     }
-                    self.extension.statuses.insert(key, text);
+                    None => {
+                        self.extension.statuses.remove(&key);
+                    }
                 }
-                None => {
-                    self.extension.statuses.remove(&key);
-                }
-            },
+            }
             UiMethod::SetWidget { key, lines, .. } => {
                 let lines = lines.filter(|l| !l.is_empty());
                 if key == gentle_core::genui::OUTCOME_WIDGET {

@@ -512,10 +512,13 @@ impl Workspace {
         start_agent(machine, &root, window, cx);
     }
 
-    /// Follow Remote access for machines removed from the list, to forget
-    /// their workspaces.
-    pub(in super::super) fn follow_machine_removals(cx: &mut Context<Self>) -> Subscription {
-        cx.observe_global::<remote::Remote>(|this, cx| this.forget_removed_machine_spaces(cx))
+    /// Follow Remote access: machines removed from the list, to forget their
+    /// workspaces, and the agents the servers list as failed.
+    pub(in super::super) fn follow_machines(cx: &mut Context<Self>) -> Subscription {
+        cx.observe_global::<remote::Remote>(|this, cx| {
+            this.forget_removed_machine_spaces(cx);
+            this.sync_marks(cx);
+        })
     }
 
     /// Forget the workspaces and pins of the machines forgotten from the
@@ -2455,7 +2458,7 @@ mod tests {
         std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
         // As `Workspace::new` does; the test's workspace is built without it.
         let _removals =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
@@ -3267,7 +3270,7 @@ mod tests {
 
         // As `Workspace::new` does; the test's workspace is built without it.
         let _follow =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         cx.update(|_, cx| remote::set_terminal_list(&saved.fingerprint, Vec::new(), cx));
         draw(&mut cx);
         assert_eq!(
@@ -3414,7 +3417,7 @@ mod tests {
             served_with(cx, "terminals-moved", Vec::new(), true);
         // As `Workspace::new` does; the test's workspace is built without it.
         let _follow =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         let machine = saved.fingerprint.clone();
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
@@ -3717,7 +3720,7 @@ mod tests {
             served_offering(cx, "closed-pin", sessions, &["closeUndo"]);
         // As `Workspace::new` does; the test's workspace is built without it.
         let _follow =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         let machine = saved.fingerprint.clone();
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
