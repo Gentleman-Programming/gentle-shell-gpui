@@ -31,6 +31,12 @@ impl Identity {
             .map_or(self.shown, |switch| self.counts_as(switch))
     }
 
+    /// The conversation the backend shows, which a switch it is yet to answer
+    /// doesn't change.
+    pub fn shown(&self) -> u64 {
+        self.shown
+    }
+
     /// A switch was sent to the backend. `same`: to the conversation already
     /// shown (resumed at launch, on a restart).
     pub fn ask(&mut self, same: bool) -> u64 {

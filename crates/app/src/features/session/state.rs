@@ -372,7 +372,9 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
-    pub(super) arrived: Instant,
+    /// In Unix milliseconds, as a server says when a question came: an
+    /// `Instant` stops while the computer sleeps.
+    pub(super) asked_at: u64,
 }
 
 /// What extensions put on screen through UI requests.
@@ -380,6 +382,12 @@ pub(super) struct Dialog {
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
+    /// When the ones a reconnection took away came, by id: it asks again
+    /// those still open.
+    pub(super) asked_before: HashMap<String, u64>,
+    /// Something came after what the tab attached to: a question from here
+    /// on is a new one. Until then it was already waiting there.
+    pub(super) live: bool,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).

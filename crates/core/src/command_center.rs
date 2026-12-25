@@ -8,6 +8,22 @@ use std::collections::BTreeMap;
 /// A group with this many sessions or fewer folds none of them.
 const SMALL_GROUP: usize = 3;
 
+/// The option Gentle Shell's questions end with (`CUSTOM_ROW_LABEL` in its
+/// `questionnaire/schema.ts`): chosen, it asks for the user's own words.
+pub const OWN_WORDS: &str = "Type something.";
+
+/// The context panel's width beside the map, in px at 100 %.
+pub const PANEL_WIDTH: f32 = 400.;
+
+/// The least width that leaves the map a card and its subagents.
+const MAP_MIN_WIDTH: f32 = 480.;
+
+/// Whether the context panel fits beside the map in a screen `width` px wide
+/// at 100 %; else they share one column.
+pub fn panel_beside(width: f32) -> bool {
+    width >= PANEL_WIDTH + MAP_MIN_WIDTH
+}
+
 /// What a session is doing, in the order a folded line counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionState {
@@ -60,83 +76,103 @@ pub struct SessionEntry<K> {
 #[derive(Clone, Debug)]
 pub struct ForYou<K> {
     waiting: Vec<Waiting<K>>,
+    /// The questions put off, in the order they were. One that arrived at a
+    /// known time stays while its session is away, for it may come back.
+    put_off: Vec<Waiting<K>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Waiting<K> {
     key: K,
     asked_at: Option<u64>,
-    /// The user chose "Later" for this question.
-    put_off: bool,
 }
 
 impl<K> Default for ForYou<K> {
     fn default() -> Self {
         Self {
             waiting: Vec::new(),
+            put_off: Vec::new(),
         }
     }
 }
 
-impl<K: Copy + PartialEq> ForYou<K> {
+impl<K: Clone + PartialEq> ForYou<K> {
     /// Follows the open sessions: oldest question first, then the ones with
     /// an unknown arrival in the order given, then the ones put off. A new
     /// question takes a session out of the put off ones.
     pub fn update(&mut self, sessions: &[SessionEntry<K>]) {
-        let (mut put_off, mut waiting) = (Vec::new(), Vec::new());
-        for session in sessions {
-            if session.state != SessionState::NeedsYou {
-                continue;
-            }
-            let place = self.waiting.iter().position(|old| {
-                old.put_off && old.key == session.key && old.asked_at == session.asked_at
+        let asking = sessions
+            .iter()
+            .filter(|session| session.state == SessionState::NeedsYou);
+        let mut waiting: Vec<_> = asking
+            .map(|session| Waiting {
+                key: session.key.clone(),
+                asked_at: session.asked_at,
+            })
+            .collect();
+        self.put_off
+            .retain(|old| match waiting.iter().find(|new| new.key == old.key) {
+                Some(new) => new == old,
+                None => old.asked_at.is_some(),
             });
-            match place {
-                Some(place) => put_off.push((place, self.waiting[place])),
-                None => waiting.push(Waiting {
-                    key: session.key,
-                    asked_at: session.asked_at,
-                    put_off: false,
-                }),
-            }
-        }
-        waiting.sort_by_key(|new| (new.asked_at.is_none(), new.asked_at));
-        put_off.sort_by_key(|&(place, _)| place);
-        waiting.extend(put_off.into_iter().map(|(_, old)| old));
+        waiting.sort_by_key(|new| {
+            let later = self.put_off.iter().position(|old| old == new);
+            (later, new.asked_at.is_none(), new.asked_at)
+        });
         self.waiting = waiting;
     }
 
     /// Moves a session to the end until it asks something new.
-    pub fn later(&mut self, key: K) {
+    pub fn later(&mut self, key: &K) {
         if let Some(place) = self.place(key) {
-            let mut waiting = self.waiting.remove(place);
-            waiting.put_off = true;
+            let waiting = self.waiting.remove(place);
+            self.put_off.retain(|old| old.key != *key);
+            self.put_off.push(waiting.clone());
             self.waiting.push(waiting);
         }
     }
 
+    /// The session `from` goes by `to` now.
+    pub fn rekey(&mut self, from: &K, to: &K) {
+        for waiting in self.waiting.iter_mut().chain(&mut self.put_off) {
+            if waiting.key == *from {
+                waiting.key = to.clone();
+            }
+        }
+    }
+
+    /// The sessions put off, also while they are away.
+    pub fn put_off(&self) -> impl Iterator<Item = &K> {
+        self.put_off.iter().map(|waiting| &waiting.key)
+    }
+
     /// The sessions in order.
-    pub fn keys(&self) -> impl Iterator<Item = K> {
-        self.waiting.iter().map(|waiting| waiting.key)
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.waiting.iter().map(|waiting| &waiting.key)
     }
 
     /// A session's number, from 1; `None` when it doesn't need the user.
-    pub fn number(&self, key: K) -> Option<usize> {
+    pub fn number(&self, key: &K) -> Option<usize> {
         self.place(key).map(|place| place + 1)
     }
 
     /// The session to open after answering `key`: the one behind it, or the
     /// first one from the end of the list or when `key` already left it.
-    pub fn next_after(&self, key: K) -> Option<K> {
-        let behind = self.number(key).unwrap_or(0);
-        self.keys()
-            .skip(behind)
-            .chain(self.keys())
-            .find(|&next| next != key)
+    pub fn next_after(&self, key: &K) -> Option<&K> {
+        self.after(key).next()
     }
 
-    fn place(&self, key: K) -> Option<usize> {
-        self.waiting.iter().position(|waiting| waiting.key == key)
+    /// The other sessions from the one behind `key` on, round to the ones
+    /// ahead of it.
+    pub fn after<'a, 'k>(&'a self, key: &'k K) -> impl Iterator<Item = &'a K> + use<'a, 'k, K> {
+        let place = self.number(key).unwrap_or(0);
+        let ahead = self.keys().take(place);
+        let others = self.keys().skip(place).chain(ahead);
+        others.filter(move |&other| other != key)
+    }
+
+    fn place(&self, key: &K) -> Option<usize> {
+        self.waiting.iter().position(|waiting| waiting.key == *key)
     }
 }
 
@@ -245,7 +281,7 @@ mod tests {
     }
 
     fn order(list: &ForYou<u32>) -> Vec<u32> {
-        list.keys().collect()
+        list.keys().copied().collect()
     }
 
     fn keys(sessions: &[&SessionEntry<u32>]) -> Vec<u32> {
@@ -291,7 +327,7 @@ mod tests {
             session(3, SessionState::Idle),
         ]);
         assert_eq!(
-            [1, 2, 3].map(|key| list.number(key)),
+            [1, 2, 3].map(|key| list.number(&key)),
             [Some(2), Some(1), None]
         );
     }
@@ -300,15 +336,15 @@ mod tests {
     fn later_moves_a_session_to_the_end_and_it_stays_there() {
         let sessions = [asking(1, Some(10)), asking(2, Some(20)), asking(3, None)];
         let mut list = for_you(&sessions);
-        list.later(1);
+        list.later(&1);
         assert_eq!(order(&list), [2, 3, 1]);
         list.update(&sessions);
         assert_eq!(order(&list), [2, 3, 1]);
         // Put off after it, another one goes behind; again, the first does.
-        list.later(2);
+        list.later(&2);
         list.update(&sessions);
         assert_eq!(order(&list), [3, 1, 2]);
-        list.later(1);
+        list.later(&1);
         list.update(&sessions);
         assert_eq!(order(&list), [3, 2, 1]);
         // A question that arrives afterwards goes ahead of them.
@@ -325,7 +361,7 @@ mod tests {
             asking(2, Some(20)),
             asking(3, Some(40)),
         ]);
-        list.later(1);
+        list.later(&1);
         list.update(&[
             asking(1, Some(30)),
             asking(2, Some(20)),
@@ -338,8 +374,8 @@ mod tests {
     fn a_session_that_needs_nothing_leaves_the_list_and_forgets_later() {
         let sessions = [asking(1, None), asking(2, None), asking(3, None)];
         let mut list = for_you(&sessions);
-        list.later(1);
-        list.later(2);
+        list.later(&1);
+        list.later(&2);
         // One works again and the other was closed.
         list.update(&[session(1, SessionState::Working), asking(3, None)]);
         assert_eq!(order(&list), [3]);
@@ -347,17 +383,41 @@ mod tests {
         assert_eq!(order(&list), [1, 2, 3]);
     }
 
+    /// A reconnection takes a question away and brings the same one back.
+    #[test]
+    fn later_outlives_a_question_that_goes_and_comes_back() {
+        let sessions = [
+            asking(1, Some(10)),
+            asking(2, Some(20)),
+            asking(3, Some(30)),
+        ];
+        let mut list = for_you(&sessions);
+        list.later(&1);
+        list.later(&2);
+        for away in [&sessions[1..], &[session(1, SessionState::Idle)][..], &[]] {
+            list.update(away);
+            list.update(&sessions);
+            assert_eq!(order(&list), [3, 1, 2]);
+        }
+    }
+
     #[test]
     fn answering_one_leads_to_the_one_behind_it() {
         let list = for_you(&[asking(1, Some(1)), asking(2, Some(2)), asking(3, Some(3))]);
-        assert_eq!(list.next_after(1), Some(2));
-        assert_eq!(list.next_after(2), Some(3));
+        assert_eq!(list.next_after(&1), Some(&2));
+        assert_eq!(list.next_after(&2), Some(&3));
         // From the end, and from one that already left, to the first.
-        assert_eq!(list.next_after(3), Some(1));
-        assert_eq!(list.next_after(9), Some(1));
+        assert_eq!(list.next_after(&3), Some(&1));
+        assert_eq!(list.next_after(&9), Some(&1));
         // The only one leads nowhere.
-        assert_eq!(for_you(&[asking(1, None)]).next_after(1), None);
-        assert_eq!(for_you(&[]).next_after(1), None);
+        assert_eq!(for_you(&[asking(1, None)]).next_after(&1), None);
+        assert_eq!(for_you(&[]).next_after(&1), None);
+    }
+
+    #[test]
+    fn the_panel_stands_beside_the_map_only_with_room_for_both() {
+        assert!(!panel_beside(879.));
+        assert!(panel_beside(880.));
     }
 
     #[test]

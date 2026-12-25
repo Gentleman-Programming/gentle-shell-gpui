@@ -17,6 +17,7 @@ use super::SessionView;
 use super::state::BackendStatus;
 use gentle_core::backend::Backend;
 use gentle_core::hibernation::Sleep;
+use gentle_core::remote_machines::Tone;
 
 impl SessionView {
     /// The server session this tab follows, when it follows one: the machine
@@ -59,6 +60,17 @@ impl SessionView {
             && self.served_session().is_some_and(|(machine, session)| {
                 crate::features::remote::failed(machine, session, cx)
             })
+    }
+
+    /// Since when the session waits for the user, in Unix milliseconds, as
+    /// its server last listed it; `None` when it doesn't.
+    pub(super) fn listed_waiting_since(&self, cx: &App) -> Option<u64> {
+        let (machine, session) = self.served_session().filter(|_| !self.runs_its_own())?;
+        let mut machines = crate::features::remote::get(cx)?.machines().iter();
+        let machine = machines.find(|found| found.saved.fingerprint == machine)?;
+        let info = machine.sessions.iter().find(|info| info.id == session)?;
+        let waits = machine.status(info)?.tone == Tone::Waiting;
+        info.since.filter(|_| waits)
     }
 
     /// Whether the tab's own agent process stopped, failing, or couldn't
@@ -108,12 +120,13 @@ impl SessionView {
         if !asleep || !on_screen {
             self.wake_asked = false;
         }
-        if !on_screen {
+        // A message the person sent it goes with the snapshot of an attach,
+        // shown or not.
+        if self.reconnecting && (on_screen || self.backend.pending_prompt.is_some()) {
+            self.attach_deferred(cx);
             return;
         }
-
-        if self.reconnecting {
-            self.attach_deferred(cx);
+        if !on_screen {
             return;
         }
 

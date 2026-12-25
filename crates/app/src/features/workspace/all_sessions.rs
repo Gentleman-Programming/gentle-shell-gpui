@@ -2,8 +2,6 @@
 //! orders and maps, and how each one opens.
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
-use std::time::Instant;
 
 use gentle_core::command_center::{SessionEntry, SessionState, session_state};
 use gentle_core::remote_machines::{THIS_MACHINE, Tone};
@@ -155,7 +153,7 @@ impl Workspace {
             ),
             running_subagents: running,
             subagents: subagents.len(),
-            asked_at: question.map(|question| unix_ms(question.arrived)),
+            asked_at: question.map(|question| question.asked_at),
         })
     }
 
@@ -234,21 +232,6 @@ fn listed_state(machine: &remote::Machine, info: &SessionInfo) -> (SessionState,
     };
     let asks = state == SessionState::NeedsYou;
     (state, info.since.filter(|_| asks))
-}
-
-/// `at` in Unix milliseconds, as the servers say when a question came. The
-/// same instant is always the same number: the clocks are compared once.
-fn unix_ms(at: Instant) -> u64 {
-    static START: OnceLock<(Instant, u64)> = OnceLock::new();
-    let (start, ms) = *START.get_or_init(|| {
-        (
-            Instant::now(),
-            crate::features::usage::now_ms().max(0) as u64,
-        )
-    });
-    let after = at.saturating_duration_since(start).as_millis() as u64;
-    let before = start.saturating_duration_since(at).as_millis() as u64;
-    (ms + after).saturating_sub(before)
 }
 
 #[cfg(all(test, unix))]

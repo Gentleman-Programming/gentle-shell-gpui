@@ -1220,7 +1220,10 @@ impl SessionView {
             }
             self.reset_conversation();
         }
-        self.extension.dialogs.clear();
+        let asked = self.extension.dialogs.drain(..);
+        let asked = asked.map(|dialog| (dialog.id, dialog.asked_at));
+        self.extension.asked_before.extend(asked);
+        self.extension.live = false;
         self.apply_state(&snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;

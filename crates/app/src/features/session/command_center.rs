@@ -14,19 +14,17 @@ use super::submit::shell_command;
 use super::view::checkbox_option;
 
 /// What a session asks the user now.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionQuestion {
     /// Names it in [`SessionView::answer_question`].
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) kind: QuestionKind,
-    /// When this tab received it.
-    pub(crate) arrived: Instant,
+    /// When this tab received it, in Unix milliseconds.
+    pub(crate) asked_at: u64,
 }
 
 /// How a question is answered.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum QuestionKind {
     /// One of these, as [`pi_rpc::UiAnswer::Value`] and word for word.
@@ -41,7 +39,6 @@ pub(crate) enum QuestionKind {
 }
 
 /// One of a session's subagents.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionSubagent {
     pub(crate) id: String,
@@ -62,6 +59,29 @@ pub(crate) enum SubagentState {
     Finished,
     Failed,
     /// Cancelled before it finished.
+    Stopped,
+}
+
+/// When a session that took a message sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Now,
+    /// Once its agent is up, or its machine sent its conversation.
+    OnceUp,
+}
+
+/// Why a session didn't take a message: nothing was sent or kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotTaken {
+    /// It says nothing: blank, or a `!` with no command.
+    Empty,
+    /// It opens another conversation, or a queued message is being edited.
+    Busy,
+    /// An earlier one still waits for its agent.
+    OneWaits,
+    /// Its machine is out of reach.
+    Away,
+    /// Its agent stopped or couldn't start.
     Stopped,
 }
 
@@ -88,7 +108,7 @@ impl SessionView {
                 id: question.opened_at.clone(),
                 title: question.question.clone(),
                 kind: QuestionKind::OpenSession,
-                arrived: sections.question_since()?,
+                asked_at: sections.question_since()?,
             });
         };
         let (title, kind) = match &dialog.method {
@@ -121,8 +141,22 @@ impl SessionView {
             id: dialog.id.clone(),
             title: title.clone(),
             kind,
-            arrived: dialog.arrived,
+            asked_at: dialog.asked_at,
         })
+    }
+
+    /// The conversation its backend shows, by an id of this tab that is never
+    /// reused. One being opened isn't it yet ([`Self::conversation`]).
+    pub(crate) fn conversation_shown(&self) -> u64 {
+        self.identity.shown()
+    }
+
+    /// Whether its agent stopped or couldn't start: it asks nothing more.
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(
+            self.backend.status,
+            BackendStatus::Failed(_) | BackendStatus::Exited(_) | BackendStatus::FolderMissing
+        )
     }
 
     pub(crate) fn subagents(&self) -> Vec<SessionSubagent> {
@@ -140,7 +174,6 @@ impl SessionView {
 
     /// The last text the assistant wrote, also while it is still writing it.
     /// Reading it looks at one message ([`Self::sync_last_said`] finds it).
-    #[allow(dead_code)]
     pub(crate) fn last_said(&self) -> Option<&str> {
         let transcript = self.history.live().unwrap_or(&self.transcript);
         said(transcript.items.get(self.said_at?)?)
@@ -175,27 +208,27 @@ impl SessionView {
     /// Send `text` as typing it in the composer would (a steer while a turn
     /// runs, a `!command`, a native command), leaving the composer as it is.
     /// A session not up yet starts, or attaches again, and gets it then.
-    /// False when the session can't take it: nothing was sent or kept.
-    #[allow(dead_code)]
+    /// An error says why it can't take it: nothing was sent or kept.
     pub(crate) fn send_message(
         &mut self,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Result<Taken, NotTaken> {
         let text = text.trim();
         let no_command = |command| shell_command(command).is_none();
-        if text.is_empty()
-            || text.strip_prefix('!').is_some_and(no_command)
-            || self.fork_pending
-            || self.edit_waiting()
-            // One waits for the start already.
-            || self.backend.pending_prompt.is_some()
-        {
-            return false;
+        if text.is_empty() || text.strip_prefix('!').is_some_and(no_command) {
+            return Err(NotTaken::Empty);
+        }
+        let switching = self.conversation() != self.conversation_shown();
+        if switching || self.fork_pending || self.edit_waiting() {
+            return Err(NotTaken::Busy);
+        }
+        if self.backend.pending_prompt.is_some() {
+            return Err(NotTaken::OneWaits);
         }
         if self.reconnecting && !self.attach_deferred(cx) {
-            return false;
+            return Err(NotTaken::Away);
         }
         let waits = self.reconnecting
             || match self.backend.status {
@@ -209,11 +242,11 @@ impl SessionView {
                 }
                 BackendStatus::Failed(_)
                 | BackendStatus::Exited(_)
-                | BackendStatus::FolderMissing => return false,
+                | BackendStatus::FolderMissing => return Err(NotTaken::Stopped),
             };
         if !waits {
             self.run_text(text.to_string(), cx);
-            return true;
+            return Ok(Taken::Now);
         }
         self.backend.pending_prompt = Some(text.to_string());
         self.ensure_started(window, cx);
@@ -222,9 +255,9 @@ impl SessionView {
             BackendStatus::Failed(_) | BackendStatus::FolderMissing
         ) {
             self.backend.pending_prompt = None;
-            return false;
+            return Err(NotTaken::Stopped);
         }
-        true
+        Ok(Taken::OnceUp)
     }
 }
 

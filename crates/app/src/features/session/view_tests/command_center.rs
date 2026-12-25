@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{Backend, composer_text, read_commands, type_in_composer};
 use super::{SessionView, response, seed, tab, widget};
 use crate::features::session::SessionEvent;
-use crate::features::session::command_center::{QuestionKind, SubagentState};
+use crate::features::session::command_center::{NotTaken, QuestionKind, SubagentState, Taken};
 use crate::features::session::state::desktop::sections::QUESTION_GRACE;
 use crate::features::session::state::{BackendStatus, Preload};
 
@@ -120,8 +120,8 @@ fn the_question_says_how_it_is_answered(cx: &mut TestAppContext) {
             assert_eq!(question.id, n.to_string());
             assert_eq!(question.title, title);
             assert_eq!(question.kind, kind);
-            assert!(before.is_none_or(|before| before <= question.arrived));
-            before = Some(question.arrived);
+            assert!(before.is_none_or(|before| before <= question.asked_at));
+            before = Some(question.asked_at);
             view.answer_dialog(UiAnswer::Cancelled, window, cx);
         });
     }
@@ -427,15 +427,15 @@ fn a_message_goes_as_the_composer_sends_it(cx: &mut TestAppContext) {
     let send = |cx: &mut VisualTestContext, text: &str| {
         view.update_in(cx, |view, window, cx| view.send_message(text, window, cx))
     };
-    assert!(!send(cx, "  \n"), "nothing to send");
-    assert!(send(cx, "go on"));
+    assert_eq!(send(cx, "  \n"), Err(NotTaken::Empty));
+    assert_eq!(send(cx, "go on"), Ok(Taken::Now));
     backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
     view.update(cx, |view, _| view.transcript.running = true);
-    assert!(send(cx, "faster"));
-    assert!(send(cx, "!ls"));
+    assert_eq!(send(cx, "faster"), Ok(Taken::Now));
+    assert_eq!(send(cx, "!ls"), Ok(Taken::Now));
     // Another conversation is opening: it would land in the wrong one.
     view.update(cx, |view, _| view.fork_pending = true);
-    assert!(!send(cx, "lost?"));
+    assert_eq!(send(cx, "lost?"), Err(NotTaken::Busy));
     let sent: Vec<Value> = {
         // `Backend::settle` reads up to its first marker: wait on the log.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -466,9 +466,11 @@ fn a_message_goes_as_the_composer_sends_it(cx: &mut TestAppContext) {
 fn a_message_waits_for_the_start_or_is_refused(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update_in(cx, |view, window, cx| {
-        assert!(view.send_message("first", window, cx));
+        let first = view.send_message("first", window, cx);
+        assert_eq!(first, Ok(Taken::OnceUp));
         assert_eq!(view.backend.pending_prompt.as_deref(), Some("first"));
-        assert!(!view.send_message("second", window, cx));
+        let second = view.send_message("second", window, cx);
+        assert_eq!(second, Err(NotTaken::OneWaits));
         assert_eq!(view.backend.pending_prompt.take().as_deref(), Some("first"));
 
         for status in [
@@ -477,14 +479,16 @@ fn a_message_waits_for_the_start_or_is_refused(cx: &mut TestAppContext) {
             BackendStatus::FolderMissing,
         ] {
             view.backend.status = status;
-            assert!(!view.send_message("hello", window, cx));
+            let sent = view.send_message("hello", window, cx);
+            assert_eq!(sent, Err(NotTaken::Stopped));
             assert_eq!(view.backend.pending_prompt, None);
         }
 
         // Not started: its start says at once that the folder is gone.
         view.backend.started = false;
         view.cwd = std::env::temp_dir().join("gs-command-center-no-such-folder");
-        assert!(!view.send_message("hello", window, cx));
+        let sent = view.send_message("hello", window, cx);
+        assert_eq!(sent, Err(NotTaken::Stopped));
         assert!(view.backend.started);
         assert_eq!(view.backend.pending_prompt, None);
     });
@@ -557,7 +561,8 @@ fn a_shell_message_without_a_command_is_refused(cx: &mut TestAppContext) {
     let refused = |cx: &mut VisualTestContext| {
         view.update_in(cx, |view, window, cx| {
             for text in ["!", "!!", " ! "] {
-                assert!(!view.send_message(text, window, cx), "{text:?}");
+                let sent = view.send_message(text, window, cx);
+                assert_eq!(sent, Err(NotTaken::Empty), "{text:?}");
             }
             assert_eq!(view.backend.pending_prompt, None);
         });
@@ -577,12 +582,14 @@ fn a_message_is_refused_while_a_queued_one_is_edited(cx: &mut TestAppContext) {
     let backend = Backend::start(&view, cx);
     view.update_in(cx, |view, window, cx| {
         view.activity.editing = view.link().map(|link| link.downgrade());
-        assert!(!view.send_message("hello", window, cx));
+        let sent = view.send_message("hello", window, cx);
+        assert_eq!(sent, Err(NotTaken::Busy));
     });
     backend.stop(&view, cx);
 }
 
-/// A connection still owing its first snapshot could lose what it is sent.
+/// A connection still owing its first snapshot could lose what it is sent: the
+/// message goes with that snapshot, once.
 #[cfg(unix)]
 #[gpui::test]
 fn a_message_waits_for_the_workspaces_first_snapshot(cx: &mut TestAppContext) {
@@ -590,14 +597,24 @@ fn a_message_waits_for_the_workspaces_first_snapshot(cx: &mut TestAppContext) {
     let backend = Backend::start(&view, cx);
     view.update_in(cx, |view, window, cx| {
         view.awaiting_workspace_snapshot = true;
-        assert!(view.send_message("hello", window, cx));
+        let sent = view.send_message("hello", window, cx);
+        assert_eq!(sent, Ok(Taken::OnceUp));
         assert_eq!(view.backend.pending_prompt.as_deref(), Some("hello"));
     });
-    backend.settle(&view, cx, |_| true);
-    let sent = read_commands(&backend);
+    let prompts = |cx: &mut VisualTestContext| {
+        backend.settle(&view, cx, |_| true);
+        let sent = read_commands(&backend).into_iter();
+        let prompts = sent.filter(|command| command["type"] == "prompt");
+        let said: Vec<Value> = prompts.map(|command| command["message"].clone()).collect();
+        said
+    };
+    assert!(prompts(cx).is_empty(), "before its snapshot");
+    let snapshot = json!({
+        "type": pi_rpc::remote::SNAPSHOT, "messages": [], "state": {"sessionId": "s"},
+    });
+    for _ in 0..2 {
+        events(&view, cx, std::slice::from_ref(&snapshot));
+        assert_eq!(prompts(cx), ["hello"]);
+    }
     backend.stop(&view, cx);
-    assert!(
-        sent.iter().all(|command| command["type"] != "prompt"),
-        "{sent:?}"
-    );
 }

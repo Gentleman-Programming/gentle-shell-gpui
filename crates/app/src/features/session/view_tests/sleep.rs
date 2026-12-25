@@ -14,6 +14,7 @@ use pi_rpc::remote::{Connection, RemoteSession, Stream};
 use serde_json::{Value, json};
 
 use super::super::SessionView;
+use super::super::command_center::{NotTaken, Taken};
 use super::super::state::{BackendStatus, Link};
 use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
@@ -744,9 +745,10 @@ fn a_session_read_from_outside_stays_asleep_until_a_message(cx: &mut TestAppCont
     assert!(played.sent.is_empty(), "reading asked {:?}", played.sent);
 
     // Any message its server delivers wakes it.
-    assert!(view.update_in(cx, |view, window, cx| {
+    let taken = view.update_in(cx, |view, window, cx| {
         view.send_message("good morning", window, cx)
-    }));
+    });
+    assert_eq!(taken, Ok(Taken::Now));
     played.settle(&view, cx);
     let sent = played.sent_of("request");
     assert_eq!(sent[0]["command"]["type"], "prompt");
@@ -755,9 +757,10 @@ fn a_session_read_from_outside_stays_asleep_until_a_message(cx: &mut TestAppCont
     // Its connection lost, there is nobody to take one.
     played.session.lost();
     played.settle(&view, cx);
-    assert!(!view.update_in(cx, |view, window, cx| {
+    let taken = view.update_in(cx, |view, window, cx| {
         view.send_message("anyone?", window, cx)
-    }));
+    });
+    assert_eq!(taken, Err(NotTaken::Away));
 }
 
 /// A machine whose server lists the session asleep, the other end of its
@@ -827,9 +830,10 @@ fn a_message_starts_or_attaches_the_tab_it_is_for(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!view.read_with(cx, |view, _| view.backend.started));
     let (incoming, mut heard) = (host.incoming(), Vec::new());
-    assert!(view.update_in(cx, |view, window, cx| {
+    let taken = view.update_in(cx, |view, window, cx| {
         view.send_message("start", window, cx)
-    }));
+    });
+    assert_eq!(taken, Ok(Taken::OnceUp));
     assert_eq!(prompted(&incoming, &mut heard, cx), "start");
 
     let (again, host) = pair();
@@ -850,7 +854,10 @@ fn a_message_starts_or_attaches_the_tab_it_is_for(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(heard.iter().all(|message| message["type"] != "attach"));
     // The list may still be on its way: the attach waits for it.
-    while !view.update_in(cx, |view, window, cx| view.send_message("wake", window, cx)) {
+    while view
+        .update_in(cx, |view, window, cx| view.send_message("wake", window, cx))
+        .is_err()
+    {
         assert!(Instant::now() < deadline, "never taken");
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
@@ -868,11 +875,11 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
     for text in ["first", "again"] {
         let mut heard = Vec::new();
         hears(&incoming, &mut heard, "attach", cx);
-        assert!(view.update_in(cx, |view, window, cx| {
+        view.update_in(cx, |view, window, cx| {
             let sent = view.send_message(text, window, cx);
+            assert_eq!(sent, Ok(Taken::OnceUp));
             assert_eq!(view.backend.pending_prompt.as_deref(), Some(text));
-            sent
-        }));
+        });
         attachment(&view, cx).deliver(&wire::snapshot(
             SESSION,
             json!([{"role": "user", "content": "hello"}]),

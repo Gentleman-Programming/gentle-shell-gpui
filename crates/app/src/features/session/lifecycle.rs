@@ -481,6 +481,7 @@ impl SessionView {
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
+        self.extension.asked_before.clear();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;
@@ -958,6 +959,7 @@ impl SessionView {
         self.runs_on
             .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
+        self.run_pending_actions(cx);
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });

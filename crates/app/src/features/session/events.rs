@@ -89,6 +89,7 @@ impl SessionView {
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
+                self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
@@ -145,6 +146,7 @@ impl SessionView {
             }
             effects
         };
+        self.extension.live |= event["type"] != pi_rpc::remote::SNAPSHOT;
         match event["type"].as_str() {
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
@@ -327,10 +329,17 @@ impl SessionView {
                 window.is_window_active(),
                 cx,
             );
+            // Its server says since when the first one waits, not the others.
+            let waiting = !std::mem::replace(&mut self.extension.live, true);
+            let asked_before = self.extension.asked_before.remove(&request.id);
+            let asked_before = asked_before.or_else(|| {
+                let listed = waiting.then(|| self.listed_waiting_since(cx));
+                listed.flatten()
+            });
             self.extension.dialogs.push_back(Dialog {
                 id: request.id,
                 method: request.method,
-                arrived: Instant::now(),
+                asked_at: asked_before.unwrap_or_else(super::agents::now_ms),
             });
             if first {
                 if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
@@ -776,7 +785,6 @@ impl SessionView {
     /// Answer the question `id` ([`Self::question`]) if it is still the one in
     /// front and `answer` fits it. Otherwise, or when the backend can't take
     /// the answer, nothing changes and it returns false.
-    #[allow(dead_code)]
     pub(crate) fn answer_question(
         &mut self,
         id: &str,
