@@ -164,6 +164,7 @@ impl SessionView {
                 token_breakdown: language::text(cx, "session.details.token_breakdown"),
                 message_breakdown: language::text(cx, "session.details.message_breakdown"),
                 names,
+                group_separator: language::text(cx, "session.details.digit_group_separator"),
             };
             let mut rows = vec![
                 (texts.conversation.clone(), self.title()),
@@ -519,10 +520,15 @@ impl SessionView {
     /// The text grew (you typed): blow a small kiss from the caret. At most
     /// one every `KISS_GAP` and `KISSES_MAX` alive, so it stays a sprinkle.
     /// None when Configuration turned them off, or with reduced motion.
-    pub(in crate::features::session) fn blow_kiss(&mut self, cx: &mut Context<Self>) {
-        let len = self.composer.read(cx).value().len();
-        let typed = len > self.composer_len;
-        self.composer_len = len;
+    /// `edited_len` is the length the edit left, before the app rewrote its
+    /// tokens; the length recorded for next time is the one it has now.
+    pub(in crate::features::session) fn blow_kiss(
+        &mut self,
+        edited_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = edited_len > self.composer_len;
+        self.composer_len = self.composer.read(cx).value().len();
         if !typed || !crate::shared::kisses::typing(cx).plays(cx.reduce_motion()) {
             return;
         }
@@ -727,17 +733,27 @@ impl SessionView {
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
         // The mic toggle beside send, only on a Shell with the voice domain.
         let voice = self.render_voice_button(cx);
-        // The model, effort and plan chips every style keeps together.
+        // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
             .gap_1p5()
             .items_center()
+            // The profile gives its room up before the others: its name
+            // first, then to its icon, and a tiny pane leaves it out (the
+            // Profiles screen still opens from the menus).
+            .when(!collapse, |this| {
+                this.children(
+                    self.render_profile_picker(narrow, cx)
+                        .map(|chip| div().min_w_0().flex_shrink(1000.).child(chip)),
+                )
+            })
             .child(
                 div()
                     .min_w_0()
                     .flex_shrink(1.)
                     .overflow_hidden()
+                    .debug_selector(|| "model-chip".into())
                     .child(self.render_model_picker(narrow, cx)),
             )
             .when(
