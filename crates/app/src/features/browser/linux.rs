@@ -10,6 +10,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_ulong;
 
 use gentle_core::browser::Profile;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use x11rb::protocol::xproto::{ConnectionExt as _, Window as XWindow};
@@ -155,6 +156,102 @@ impl Drop for FlushDisplay {
     }
 }
 
+/// Name the page as Safari on a Mac on the sites that turn WebKitGTK's own
+/// user agent away ([`gentle_core::browser::safari_user_agent`]), and as
+/// itself on every other.
+fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
+    use webkit2gtk::{
+        LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt as _, PolicyDecisionType,
+        SettingsExt as _, URIRequestExt as _, WebResourceExt as _, WebViewExt as _,
+        glib::object::{Cast as _, ObjectExt as _},
+    };
+    use wry::WebViewExtUnix as _;
+    let page = webview.webview();
+    let Some(own) = page.settings().and_then(|settings| settings.user_agent()) else {
+        return;
+    };
+    let safari = move |url: &str| gentle_core::browser::safari_user_agent(url, &own);
+    let name = |page: &webkit2gtk::WebView, agent: Option<&str>| {
+        if let Some(settings) = page.settings() {
+            settings.set_user_agent(agent);
+        }
+    };
+    if let Some(agent) = safari(url) {
+        name(&page, Some(&agent));
+    }
+    // A load of Outlook was asked for and hasn't started: what fails until
+    // then is the load it replaces.
+    let asked = Rc::new(Cell::new(false));
+    // Before the request leaves, redirects included. Frames ask here too, and
+    // nothing tells them apart yet: the signals below take the name back.
+    page.connect_decide_policy({
+        let (safari, asked) = (safari.clone(), asked.clone());
+        move |page, decision, kind| {
+            if kind == PolicyDecisionType::NavigationAction
+                && let Some(mut action) = decision
+                    .downcast_ref::<NavigationPolicyDecision>()
+                    .and_then(|decision| decision.navigation_action())
+                && let Some(agent) = action
+                    .request()
+                    .and_then(|request| request.uri())
+                    .and_then(|url| safari(&url))
+            {
+                name(page, Some(&agent));
+                // A redirect's load is already under way.
+                asked.set(!action.is_redirect());
+            }
+            false
+        }
+    });
+    // The name the page showing goes by.
+    let settle = {
+        let safari = safari.clone();
+        move |page: &webkit2gtk::WebView| {
+            if page.uri().is_none_or(|url| safari(&url).is_none()) {
+                name(page, None);
+            }
+        }
+    };
+    page.connect_load_changed({
+        let (settle, asked) = (settle.clone(), asked.clone());
+        move |page, event| match event {
+            LoadEvent::Started => asked.set(false),
+            // Only now is the address the new page's when a page opened it itself.
+            LoadEvent::Committed => settle(page),
+            _ => {}
+        }
+    });
+    // The page never got there and the one before stays. Any address: a
+    // redirect may have left Outlook by then.
+    page.connect_load_failed({
+        let settle = settle.clone();
+        move |page, _, _, _| {
+            if !asked.get() {
+                settle(page);
+            }
+            false
+        }
+    });
+    // A frame's request, redirects included, left with the name; the page
+    // around it keeps its own. (`sent-request` would say it all, but its
+    // binding aborts without a redirect.)
+    page.connect_resource_load_started(move |page, resource, _| {
+        if page.main_resource().as_ref() == Some(resource) {
+            return;
+        }
+        let (page, safari, settle) = (page.downgrade(), safari.clone(), settle.clone());
+        let sent = move |resource: &webkit2gtk::WebResource| {
+            if let Some(page) = page.upgrade()
+                && resource.uri().is_some_and(|url| safari(&url).is_some())
+            {
+                settle(&page);
+            }
+        };
+        sent(resource);
+        resource.connect_uri_notify(sent);
+    });
+}
+
 pub(super) struct NativeView {
     webview: wry::WebView,
     // Wry queues destruction on GTK's display; flush after the view drops.
@@ -203,6 +300,7 @@ impl NativeView {
         .map_err(|error| {
             format!("The browser could not start: {error}. It needs WebKitGTK 4.1.")
         })?;
+        name_as_safari_where_needed(&webview, url);
         Ok(Self {
             webview,
             _flush_display: FlushDisplay(display),
