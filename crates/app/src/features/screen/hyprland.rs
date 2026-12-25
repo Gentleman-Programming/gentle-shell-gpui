@@ -523,11 +523,34 @@ pub fn wtype_key_args(chord: &Chord) -> Vec<String> {
     list
 }
 
+/// How long `wtype` may take for `list`: the general limit plus, with a
+/// `-d` wait between keys, that wait for every key it sends (each text
+/// character and each `-k`), so a long text typed per key isn't cut off.
+pub fn wtype_limit(list: &[String]) -> Duration {
+    let mut delay = 0u64;
+    let mut keys = 0u64;
+    let mut items = list.iter();
+    while let Some(item) = items.next() {
+        match item.as_str() {
+            "-d" => delay = items.next().and_then(|ms| ms.parse().ok()).unwrap_or(0),
+            "-k" => {
+                items.next();
+                keys += 1;
+            }
+            "-M" | "-m" => {
+                items.next();
+            }
+            text => keys += text.chars().count() as u64,
+        }
+    }
+    LIMIT + Duration::from_millis(delay.saturating_mul(keys))
+}
+
 fn wtype(run: Run, list: &[String]) -> Result<(), String> {
     if list.is_empty() {
         return Ok(());
     }
-    let r = run("wtype", list, LIMIT).map_err(|e| match e.kind() {
+    let r = run("wtype", list, wtype_limit(list)).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => WTYPE_MISSING.to_string(),
         _ => format!("wtype couldn't run: {e}"),
     })?;
@@ -1050,6 +1073,42 @@ mod tests {
             type_text(&run, &gone, "x", false).unwrap_err(),
             "no such window (see `gentle-screen windows`)"
         );
+    }
+
+    #[test]
+    fn wtype_gets_the_time_its_typing_delay_needs() {
+        let text = "x".repeat(1000);
+        assert_eq!(wtype_limit(&wtype_text_args(&text, false)), LIMIT);
+        let slow = wtype_limit(&wtype_text_args(&text, true));
+        assert!(slow >= LIMIT + Duration::from_millis(15 * 1000), "{slow:?}");
+        // Keys sent as `-k` count too (newlines, tabs, leading dashes).
+        let keys = wtype_limit(&wtype_text_args("--a\nb\tc", true));
+        assert!(keys >= LIMIT + Duration::from_millis(15 * 7), "{keys:?}");
+
+        let given = RefCell::new(Vec::new());
+        let run = |program: &str, list: &[String], limit: Duration| {
+            if program == "wtype" {
+                given.borrow_mut().push(limit);
+                return Ok(Ran {
+                    ok: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                });
+            }
+            hyprland(&RefCell::new(Vec::new()), "{}")(program, list, limit)
+        };
+        let foot = Window {
+            id: FOOT,
+            pid: 4242,
+            app: "foot".into(),
+            title: String::new(),
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+        };
+        assert!(type_text(&run, &foot, &text, true).unwrap());
+        assert_eq!(given.borrow().as_slice(), [slow]);
     }
 
     #[test]
