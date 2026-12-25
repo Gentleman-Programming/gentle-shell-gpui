@@ -2747,6 +2747,7 @@
   "explorer.goes_to": "↵ va a {}",
   "explorer.empty_folder": "Carpeta vacía",
   "explorer.no_matches": "Sin coincidencias",
+  "explorer.this_pc": "Este equipo",
   "palette.activity.needs_you": "te necesita",
   "palette.activity.needs_you_other": "te necesitan",
   "palette.activity.working": "trabajando",
