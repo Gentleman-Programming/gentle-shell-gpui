@@ -80,6 +80,13 @@ pub enum Op {
         #[serde(default)]
         timeout: Option<f64>,
     },
+    /// Give `files` to the file chooser a click on `target` opens (the input
+    /// or the button that opens it). No window shows.
+    Upload {
+        tab: String,
+        target: String,
+        files: Vec<UploadFile>,
+    },
     /// A PNG of what the page shows; the answer names the file.
     Screenshot {
         tab: String,
@@ -135,6 +142,7 @@ impl Op {
             | Op::Snapshot { tab, .. }
             | Op::Act { tab, .. }
             | Op::Wait { tab, .. }
+            | Op::Upload { tab, .. }
             | Op::Screenshot { tab }
             | Op::Pick { tab }
             | Op::Close { tab }
@@ -152,6 +160,23 @@ impl Op {
                 | Op::Screenshot { .. }
                 | Op::Release { .. }
         )
+    }
+
+    /// Make an upload's relative paths absolute from `base`, the folder the
+    /// command ran in (the app runs in another one). A path that isn't UTF-8
+    /// is refused: close to it, it could name another file.
+    pub fn resolve_paths(&mut self, base: &std::path::Path) -> Result<(), String> {
+        if let Op::Upload { files, .. } = self {
+            for file in files {
+                if let UploadFile::Path(path) = file {
+                    let full = base.join(&*path).into_os_string();
+                    *path = full
+                        .into_string()
+                        .map_err(|full| format!("{full:?}: the path isn't UTF-8"))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// How long the app may take to answer, in seconds.
@@ -199,6 +224,19 @@ pub fn run_script(id: &str, name: &str, args: &Value) -> String {
     )
 }
 
+/// [`run_script`] for file content, meant for `site` only (its origin, or its
+/// address when it has none). The page may have gone elsewhere since: then
+/// nothing on it sees `args`, whatever it did to the page script, and the
+/// operation fails with the upload's token missing.
+pub fn site_script(site: &str, id: &str, name: &str, args: &Value) -> String {
+    format!(
+        "(location.origin === \"null\" ? location.href : location.origin) === {} ? {} : {}",
+        Value::from(site),
+        run_script(id, name, args),
+        run_script(id, name, &json!([]))
+    )
+}
+
 /// The script that starts the agent's own JavaScript: an expression, or
 /// statements that `return` the answer. It is written into the app's script
 /// rather than handed to `eval`, which a page's CSP may forbid.
@@ -224,6 +262,128 @@ pub fn take_script(id: &str) -> String {
         "window.__gentleBrowser ? window.__gentleBrowser.take({}) : \"__gone__\"",
         Value::from(id)
     )
+}
+
+// ── Uploads ─────────────────────────────────────────────────────────────────
+
+/// One file of an upload: a path on the app's machine, or, for an agent on
+/// another one, its name and base64 content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UploadFile {
+    Path(String),
+    Content { name: String, base64: String },
+}
+
+/// Most bytes of file content one upload may carry as base64. Files given by
+/// path aren't limited.
+pub const UPLOAD_LIMIT: usize = 32 << 20;
+
+/// A name sent with content: one file's, never a way out of its folder.
+pub fn valid_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && !name.contains("..") && !name.contains(['/', '\\', '\0'])
+}
+
+/// What an upload's arguments alone can be refused for, as the answer's
+/// `(kind, message)`: no files, a bad name, too much content.
+pub fn check_upload(files: &[UploadFile]) -> Result<(), (&'static str, String)> {
+    if files.is_empty() {
+        return Err(("bad_op", "upload needs at least one file".into()));
+    }
+    let mut bytes = 0;
+    for file in files {
+        let UploadFile::Content { name, base64 } = file else {
+            continue;
+        };
+        if !valid_file_name(name) {
+            return Err(("bad_name", format!("not a file name: {name:?}")));
+        }
+        let digits = base64
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+            .count();
+        bytes += digits * 3 / 4;
+    }
+    if bytes > UPLOAD_LIMIT {
+        return Err((
+            "too_large",
+            format!(
+                "content is limited to {} MiB per upload; give a path instead",
+                UPLOAD_LIMIT >> 20
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an input's `accept` attribute allows a file called `name` whose
+/// MIME type is `mime`. Nothing usable in it allows every file.
+pub fn accepts(accept: &str, name: &str, mime: Option<&str>) -> bool {
+    let name = name.to_lowercase();
+    let mime = mime.map(str::to_lowercase);
+    let mut restricted = false;
+    for token in accept.split(',').map(|t| t.trim().to_lowercase()) {
+        let allowed = if token == "*/*" {
+            true
+        } else if token.starts_with('.') {
+            name.ends_with(&token)
+        } else if let Some(family) = token.strip_suffix('*').filter(|f| f.ends_with('/')) {
+            mime.as_deref().is_some_and(|m| m.starts_with(family))
+        } else if token.contains('/') {
+            mime.as_deref() == Some(token.as_str())
+        } else {
+            continue;
+        };
+        if allowed {
+            return true;
+        }
+        restricted = true;
+    }
+    !restricted
+}
+
+/// Whether a chooser with `multiple` and `accept` may take `files`
+/// (`(name, MIME type)`).
+pub fn check_chooser(
+    files: &[(String, Option<String>)],
+    multiple: bool,
+    accept: &str,
+) -> Result<(), (&'static str, String)> {
+    if files.len() > 1 && !multiple {
+        return Err(("not_multiple", "the input takes one file".into()));
+    }
+    match files
+        .iter()
+        .find(|(name, mime)| !accepts(accept, name, mime.as_deref()))
+    {
+        Some((name, _)) => Err((
+            "not_accepted",
+            format!("the input accepts {accept:?}, not {name:?}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Who answers a page's own file choosers: the web view's window on a page
+/// the user drives; on one an agent drives they are cancelled, since nobody
+/// may be there to answer.
+#[derive(Debug, Default)]
+pub struct ChooserGate {
+    pub driven: bool,
+    blocked: u64,
+}
+
+impl ChooserGate {
+    /// The page asks for a chooser: whether to cancel it.
+    pub fn cancels(&mut self) -> bool {
+        self.blocked += u64::from(self.driven);
+        self.driven
+    }
+
+    /// How many were cancelled.
+    pub fn blocked(&self) -> u64 {
+        self.blocked
+    }
 }
 
 // ── Targets ─────────────────────────────────────────────────────────────────
@@ -504,11 +664,20 @@ gentle-browser: drive a page in the Gentle Shell app's browser
   gentle-browser scroll <tab> [<target>] [--dy PX]
   gentle-browser wait <tab> <target> [--gone] [--timeout S]
   gentle-browser eval <tab> <js>          screenshot <tab>      pick <tab>
-  gentle-browser --json '<op>'            any op as JSON
+  gentle-browser upload <tab> <target> <file>...   the file input, or what opens it (Linux)
+  gentle-browser --json '<op>'            any op as JSON (--json - reads it from stdin)
+  upload as JSON also takes content: {\"op\":\"upload\",\"tab\":…,\"target\":…,\"files\":[{\"name\":…,\"base64\":…}]}
+  (32 MiB per upload; paths aren't limited)
 
 Targets: a snapshot ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS.
 Profiles: agent (default for agents), shared, private, repo:<path>, session:<id>, or a name.
 Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+
+/// The whole command is `--json -`: its operation comes on stdin. Inside a
+/// longer command nothing waits for stdin: [`parse_args`] judges those words.
+pub fn reads_stdin(args: &[String]) -> bool {
+    args == ["--json", "-"]
+}
 
 /// The op in `gentle-browser`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -599,6 +768,17 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             target: rest(2).ok_or_else(usage)?,
             gone: has("--gone"),
             timeout: number("--timeout")?,
+        }),
+        "upload" => Ok(Op::Upload {
+            tab: tab()?,
+            target: word(2)?.to_string(),
+            files: words
+                .get(3..)
+                .filter(|files| !files.is_empty())
+                .ok_or_else(usage)?
+                .iter()
+                .map(|file| UploadFile::Path(file.to_string()))
+                .collect(),
         }),
         "click" => act(Action::Click, Some(rest(2).ok_or_else(usage)?), None),
         "hover" => act(Action::Hover, Some(rest(2).ok_or_else(usage)?), None),
@@ -863,5 +1043,157 @@ mod tests {
         // `returnValue` is not `return`.
         let property = eval_script("g1", "event.returnValue");
         assert!(property.contains("return (event.returnValue\n);"));
+    }
+
+    #[test]
+    fn upload_reads_from_the_command_line_and_as_json() {
+        let op = parse_args(&args("upload t #file a.txt /tmp/b.csv")).unwrap();
+        assert_eq!(
+            op,
+            Op::Upload {
+                tab: "t".into(),
+                target: "#file".into(),
+                files: vec![
+                    UploadFile::Path("a.txt".into()),
+                    UploadFile::Path("/tmp/b.csv".into())
+                ],
+            }
+        );
+        assert!(op.drives());
+        assert_eq!(op.tab(), Some("t"));
+        assert!(parse_args(&args("upload t #file")).is_err());
+        let mut op: Op = serde_json::from_str(
+            r#"{"op":"upload","tab":"t","target":"e3","files":["a.txt",{"name":"b.bin","base64":"aGk="}]}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let odd = std::ffi::OsStr::from_bytes(b"/caf\xe9");
+            assert!(op.clone().resolve_paths(odd.as_ref()).is_err());
+        }
+        op.resolve_paths(std::path::Path::new("/work")).unwrap();
+        let Op::Upload { files, .. } = op else {
+            panic!("not an upload")
+        };
+        // Joined with the system's own separator.
+        let joined = std::path::Path::new("/work").join("a.txt");
+        assert_eq!(
+            files,
+            [
+                UploadFile::Path(joined.to_str().unwrap().into()),
+                UploadFile::Content {
+                    name: "b.bin".into(),
+                    base64: "aGk=".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_ops_still_parse() {
+        for op in [
+            json!({"op": "tabs"}),
+            json!({"op": "open", "url": "http://x.dev"}),
+            json!({"op": "act", "tab": "t", "action": "click", "target": "#a"}),
+            json!({"op": "release", "tab": "t"}),
+        ] {
+            assert!(serde_json::from_value::<Op>(op.clone()).is_ok(), "{op}");
+        }
+    }
+
+    #[test]
+    fn accept_reads_extensions_and_mime_types() {
+        let csv = Some("text/csv");
+        assert!(accepts("", "a.exe", None));
+        assert!(accepts("*/*", "a.exe", None));
+        assert!(accepts(".csv, .XLSX", "Report.xlsx", None));
+        assert!(!accepts(".csv,.xlsx", "a.txt", Some("text/plain")));
+        assert!(!accepts(".csv", "csv", None));
+        assert!(accepts("image/*,.pdf", "p.PNG", Some("image/png")));
+        assert!(accepts("image/*,.pdf", "d.pdf", None));
+        assert!(accepts("Text/CSV", "a.csv", csv));
+        assert!(!accepts("image/*", "a.csv", csv));
+        assert!(!accepts("image/*", "a", None));
+    }
+
+    #[test]
+    fn a_chooser_takes_only_files_it_allows() {
+        let files = [
+            ("a.csv".to_string(), Some("text/csv".to_string())),
+            ("b.txt".to_string(), Some("text/plain".to_string())),
+        ];
+        assert_eq!(check_chooser(&files, true, ".csv,.txt"), Ok(()));
+        assert_eq!(check_chooser(&files[..1], false, ".csv"), Ok(()));
+        assert_eq!(
+            check_chooser(&files, false, "").unwrap_err().0,
+            "not_multiple"
+        );
+        assert_eq!(
+            check_chooser(&files, true, ".csv").unwrap_err().0,
+            "not_accepted"
+        );
+    }
+
+    #[test]
+    fn uploaded_names_and_content_are_bounded() {
+        for name in ["", ".", "..", "a/b", "..\\x", "a..b", "a\0"] {
+            assert!(!valid_file_name(name), "{name:?}");
+        }
+        assert!(valid_file_name("Q3 report (final).xlsx"));
+        let content = |name: &str, base64: String| UploadFile::Content {
+            name: name.into(),
+            base64,
+        };
+        let limit = UPLOAD_LIMIT / 3 * 4;
+        assert_eq!(check_upload(&[content("a", "a".repeat(limit))]), Ok(()));
+        // Line breaks, as `base64` writes them, don't count.
+        let wrapped = format!("{}\n", "a".repeat(limit));
+        assert_eq!(check_upload(&[content("a", wrapped)]), Ok(()));
+        let kind = |files: &[UploadFile]| check_upload(files).unwrap_err().0;
+        assert_eq!(kind(&[]), "bad_op");
+        assert_eq!(kind(&[content("../a", "aGk=".into())]), "bad_name");
+        assert_eq!(kind(&[content("a", "a".repeat(limit + 8))]), "too_large");
+        // The limit is for the whole upload.
+        let half = content("a", "a".repeat(limit / 2 + 4));
+        assert_eq!(kind(&[half.clone(), half]), "too_large");
+    }
+
+    #[test]
+    fn only_the_whole_command_reads_stdin() {
+        assert!(reads_stdin(&args("--json -")));
+        for line in [
+            "click t Report --json -",
+            "upload t #f --json -",
+            "--json {}",
+            "-",
+        ] {
+            assert!(!reads_stdin(&args(line)), "{line}");
+        }
+    }
+
+    #[test]
+    fn file_content_is_only_in_the_branch_for_its_site() {
+        let script = site_script("https://a.example", "g1", "uploadPart", &json!(["secret"]));
+        let (site, other) = script.rsplit_once(" : ").unwrap();
+        assert!(site.contains(r#"=== "https://a.example" ? "#));
+        assert!(site.ends_with(r#"run("g1", "uploadPart", ["secret"])"#));
+        assert_eq!(
+            other,
+            r#"window.__gentleBrowser.run("g1", "uploadPart", [])"#
+        );
+    }
+
+    #[test]
+    fn choosers_are_cancelled_only_while_an_agent_drives() {
+        let mut gate = ChooserGate::default();
+        assert!(!gate.cancels(), "the user's page keeps its own window");
+        assert_eq!(gate.blocked(), 0);
+        gate.driven = true;
+        assert!(gate.cancels());
+        assert_eq!(gate.blocked(), 1);
+        gate.driven = false;
+        assert!(!gate.cancels(), "handed back");
+        assert_eq!(gate.blocked(), 1);
     }
 }

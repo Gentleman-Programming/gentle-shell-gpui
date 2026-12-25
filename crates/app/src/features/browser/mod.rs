@@ -40,6 +40,8 @@ pub mod automation;
 pub mod cli;
 pub mod external;
 mod surface;
+#[cfg(target_os = "linux")]
+mod upload;
 pub use surface::WebSurface;
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
@@ -947,6 +949,17 @@ impl BrowserPanel {
 
     /// An agent starts or stops driving the page.
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
+        // An upload is putting its files in the page this very moment: the page
+        // is the user's once that is over (seconds at most, on a hung page).
+        #[cfg(target_os = "linux")]
+        if !driven && let Some(given) = self.surface.read(cx).giving() {
+            cx.spawn(async move |this, cx| {
+                let _ = given.recv().await;
+                let _ = this.update(cx, |this, cx| this.set_driven(false, cx));
+            })
+            .detach();
+            return;
+        }
         if self.driven != driven {
             self.driven = driven;
             // An agent takes the page: what the user was typing doesn't apply.

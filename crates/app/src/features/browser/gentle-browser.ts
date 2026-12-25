@@ -16,16 +16,19 @@ const APP = __GENTLE_APP__;
 const ACTIONS = ["click", "fill", "type", "press", "select", "check", "uncheck", "hover", "focus", "scroll"];
 const OPS = [
 	"open", "tabs", "goto", "back", "forward", "reload", "state", "eval", "snapshot",
-	...ACTIONS, "wait", "screenshot", "pick", "close", "release",
+	...ACTIONS, "upload", "wait", "screenshot", "pick", "close", "release",
 ];
 
 type Json = Record<string, unknown>;
 
 /** Runs one operation in the app; its `{ok}` or `{error}` answer. */
-async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, signal?: AbortSignal, cwd?: string): Promise<Json> {
 	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(app, ["--browser", "--json", JSON.stringify(op)], { signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+	// An upload's content can pass the 128 KiB Linux allows one argument, so it goes on stdin.
+	const upload = op.op === "upload";
+	const args = ["--browser", "--json", upload ? "-" : JSON.stringify(op)];
+	const child = execFile(app, args, { signal, cwd, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
@@ -34,6 +37,11 @@ async function run(op: Json, signal?: AbortSignal): Promise<Json> {
 		}
 		reject(launchError(app, error, stderr, "gentle-browser"));
 	});
+	if (upload) {
+		// A failed start is reported by the callback above.
+		child.stdin?.on("error", () => {});
+		child.stdin?.end(JSON.stringify(op));
+	}
 	return promise;
 }
 
@@ -48,6 +56,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
 			"goto {tab, url}; back / forward / reload / state {tab}; eval {tab, js} (an expression, or statements with return; awaited); " +
+			"upload {tab, target, files?, contents?} gives files to the file input target, or to the button that opens it, without any window: " +
+			"files are paths on the app's machine, contents are {name, base64} for files it doesn't have (32 MiB per upload); Linux only. " +
+			"A click that asks for a file answers fileChooser: blocked: use upload instead. " +
 			"screenshot {tab} shows you the page; pick {tab} waits for the user to click an element; release {tab} hands it back; close {tab}. " +
 			"Targets: a ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS. Take a snapshot after the page changes; refs go stale. " +
 			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it.",
@@ -61,6 +72,8 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			target: Type.Optional(Type.String()),
 			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys (not snapshot: use textOnly)" })),
 			textOnly: Type.Optional(Type.Boolean({ description: "snapshot: the page's text instead of the outline" })),
+			files: Type.Optional(Type.Array(Type.String(), { description: "upload: file paths" })),
+			contents: Type.Optional(Type.Array(Type.Object({ name: Type.String(), base64: Type.String() }), { description: "upload: files sent as content" })),
 			js: Type.Optional(Type.String()),
 			dy: Type.Optional(Type.Number()),
 			gone: Type.Optional(Type.Boolean()),
@@ -68,16 +81,19 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			root: Type.Optional(Type.String({ description: "snapshot: only under this target" })),
 			nodes: Type.Optional(Type.Number({ description: "snapshot: most elements to list" })),
 		}),
-		async execute(_id, p, signal) {
+		async execute(_id, p, signal, _onUpdate, ctx) {
 			const op: Json = ACTIONS.includes(p.op)
 				? { op: "act", action: p.op, tab: p.tab, target: p.target, text: p.text, dy: p.dy }
 				: p.op === "open"
 					? { op: "open", url: p.url, name: p.name, profile: p.profile, show: !p.hidden }
 					: p.op === "snapshot"
 						? { op: "snapshot", tab: p.tab, root: p.root, nodes: p.nodes, text: p.textOnly === true }
-						: { ...p, op: p.op };
+						: p.op === "upload"
+							? { op: "upload", tab: p.tab, target: p.target, files: [...(p.files ?? []), ...(p.contents ?? [])] }
+							: { ...p, op: p.op };
 			delete op.hidden;
-			const answer = await run(op, signal);
+			// Relative paths are the agent's folder's.
+			const answer = await run(op, signal, p.op === "upload" ? ctx.cwd : undefined);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {

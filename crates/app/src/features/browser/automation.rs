@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 
 use super::WebSurface;
 
-const SCRIPT: &str = include_str!("automation.js");
+pub(super) const SCRIPT: &str = include_str!("automation.js");
 /// How often a running operation is asked for its answer.
 const POLL: Duration = Duration::from_millis(100);
 /// How long one script may take to answer at all.
-const EVAL: Duration = Duration::from_secs(5);
+pub(super) const EVAL: Duration = Duration::from_secs(5);
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -68,7 +68,15 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
             }
             let target = target.map(|t| Target::parse(&t).to_json());
             let action = serde_json::to_value(action).unwrap_or(Value::Null);
-            act(&surface, json!([action, target, text, dy]), deadline, cx).await
+            let blocked = surface.read_with(cx, |s, _| s.blocked_choosers());
+            let mut done = act(&surface, json!([action, target, text, dy]), deadline, cx).await;
+            if surface.read_with(cx, |s, _| s.blocked_choosers()) > blocked
+                && let Ok(done) = &mut done
+            {
+                done["ok"]["fileChooser"] = json!("blocked");
+                done["ok"]["hint"] = json!("use upload");
+            }
+            done
         }
         Op::Wait {
             target,
@@ -81,6 +89,12 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
             call(&surface, "wait", args, deadline, cx).await
         }
         Op::Pick { .. } => call(&surface, "pick", json!([]), deadline, cx).await,
+        #[cfg(target_os = "linux")]
+        Op::Upload { target, files, .. } => {
+            super::upload::upload(&surface, target, files, deadline, cx).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        Op::Upload { .. } => Err(error("unsupported", "upload works only on Linux for now")),
         Op::Screenshot { .. } => screenshot(&surface, cx).await,
         Op::Open { .. } | Op::Tabs | Op::Close { .. } | Op::Release { .. } => {
             Err(error("bad_op", "the window answers this one"))
@@ -89,7 +103,7 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
     result.unwrap_or_else(|answer| answer)
 }
 
-fn next_id() -> String {
+pub(super) fn next_id() -> String {
     format!("g{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 /// A page an agent just opened: wait until it loaded; its state.
@@ -129,7 +143,7 @@ async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> R
 }
 
 /// Run `script` in the page; its value, as JSON text.
-async fn evaluate(
+pub(super) async fn evaluate(
     surface: &Entity<WebSurface>,
     script: &str,
     cx: &mut AsyncWindowContext,
@@ -153,7 +167,7 @@ async fn evaluate(
 }
 
 /// The page script's string answer: the JSON value is a string.
-fn as_text(raw: &str) -> String {
+pub(super) fn as_text(raw: &str) -> String {
     serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -206,7 +220,7 @@ async fn answer(
 
 /// Start `script` (operation `id`) and wait for its answer; the page
 /// leaving meanwhile is an error.
-async fn started(
+pub(super) async fn started(
     surface: &Entity<WebSurface>,
     id: &str,
     script: &str,
@@ -219,7 +233,7 @@ async fn started(
         .ok_or_else(|| error("navigated", "the page navigated away before answering"))
 }
 
-async fn call(
+pub(super) async fn call(
     surface: &Entity<WebSurface>,
     name: &str,
     args: Value,
