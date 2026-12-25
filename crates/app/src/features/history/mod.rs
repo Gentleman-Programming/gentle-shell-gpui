@@ -109,6 +109,12 @@ pub struct HistoryView {
     /// What to start with, picked once the first read finds the repository's
     /// top level; `None` from then on, or once the user chose.
     remembered: Option<Choices>,
+    /// Whether `scope` is the owning workspace's persisted scope (#1430):
+    /// it wins over a remembered scope for the same repository (two
+    /// workspaces at one root keep separate scopes), while the remembered
+    /// graph mode still applies. Without an owning workspace the
+    /// remembered scope is the fallback (#1248).
+    workspace_scope: bool,
     docked: bool,
     integrated_git: bool,
     expanded_merges: HashSet<String>,
@@ -185,18 +191,68 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(Folder::here(cwd), false, Choices::new(), window, cx)
+        Self::with_mode(
+            Folder::here(cwd),
+            false,
+            Scope::Head,
+            false,
+            Choices::new(),
+            window,
+            cx,
+        )
+    }
+
+    /// Docked in the sidebar, opening at `scope`: the workspace's
+    /// remembered Git history scope (#1246), instead of HEAD's.
+    #[cfg(test)]
+    pub(crate) fn new_docked_scoped(
+        cwd: Folder,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_mode(cwd, true, scope, true, Choices::new(), window, cx)
     }
 
     /// Docked in the sidebar; `cwd` may be on another machine. It starts with
     /// what `remembered` has for its repository.
+    #[cfg(test)]
     pub(crate) fn new_docked(
         cwd: Folder,
         remembered: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_mode(cwd, true, remembered, window, cx)
+        Self::with_mode(cwd, true, Scope::Head, false, remembered, window, cx)
+    }
+
+    /// Docked in the sidebar with both keepers (#1246 from #1430 and
+    /// #1248): `workspace_scope` is the owning workspace's persisted
+    /// scope when one owns this folder, and then it wins over
+    /// `remembered`'s scope for the repository while its graph mode
+    /// still applies; `None` (no owner) leaves the scope to `remembered`.
+    pub(crate) fn new_docked_remembered(
+        cwd: Folder,
+        workspace_scope: Option<Scope>,
+        remembered: Choices,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scoped = workspace_scope.is_some();
+        Self::with_mode(
+            cwd,
+            true,
+            workspace_scope.unwrap_or(Scope::Head),
+            scoped,
+            remembered,
+            window,
+            cx,
+        )
+    }
+
+    /// The scope this pane currently shows.
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
     }
 
     /// Keep this view's scope and graph mode in `choices`. Before a read there
@@ -226,6 +282,8 @@ impl HistoryView {
     fn with_mode(
         cwd: Folder,
         docked: bool,
+        scope: Scope,
+        workspace_scope: bool,
         remembered: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -252,9 +310,10 @@ impl HistoryView {
         ];
         let mut this = Self {
             toplevel: cwd.clone(),
-            scope: Scope::Head,
+            scope,
             mode: GraphMode::Full,
             remembered: Some(remembered),
+            workspace_scope,
             docked,
             integrated_git: false,
             expanded_merges: HashSet::new(),
@@ -348,6 +407,7 @@ impl HistoryView {
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
         let mode = self.mode;
+        let workspace_scope = self.workspace_scope;
         let remembered = self.remembered.clone();
         let limit = self.limit;
         self.loading = true;
@@ -357,11 +417,24 @@ impl HistoryView {
                 .background_executor()
                 .spawn(async move {
                     let toplevel = git::toplevel(&cwd)?;
-                    let (scope, mode) = remembered
+                    let entry = remembered
                         .into_iter()
                         .flatten()
-                        .find(|(repository, ..)| *repository == toplevel)
-                        .map_or((scope, mode), |(_, scope, mode)| (scope, mode));
+                        .find(|(repository, ..)| *repository == toplevel);
+                    let (scope, mode) = match entry {
+                        // A workspace's own persisted scope wins over the
+                        // remembered one for this repository; the
+                        // remembered graph mode applies either way.
+                        Some((_, remembered_scope, remembered_mode)) => (
+                            if workspace_scope {
+                                scope
+                            } else {
+                                remembered_scope
+                            },
+                            remembered_mode,
+                        ),
+                        None => (scope, mode),
+                    };
                     let first_parent = mode == GraphMode::FirstParent;
                     git::history_mode(&toplevel, &scope, limit, first_parent)
                         .map(|h| (toplevel, mode, h))
@@ -586,6 +659,10 @@ impl HistoryView {
             for (_, scope, remembered_mode) in remembered {
                 *scope = scope_in(scope);
                 *remembered_mode = mode;
+            }
+            if self.workspace_scope {
+                let scope = scope_in(&self.scope);
+                self.scope = scope;
             }
             self.mode = mode;
             self.reload(cx);
@@ -861,7 +938,12 @@ mod tests {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
                 gpui_kit::AppContext::new(cx, |cx| {
-                    HistoryView::new_docked(there, Default::default(), window, cx)
+                    HistoryView::new_docked_scoped(
+                        there,
+                        crate::features::git::Scope::Head,
+                        window,
+                        cx,
+                    )
                 })
             })
         });
