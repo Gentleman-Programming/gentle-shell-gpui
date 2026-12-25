@@ -28,6 +28,9 @@
 //!   the file for the agent ([`crate::uploads`]).
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
+//! - `GET /api/session-details?machine=<id>&session=<id>`: the to-do of a
+//!   session at work and what was said about its open question, `{todo?,question?}`
+//!   ([`crate::hub::details`]), or `{error}`; it wakes no agent.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
 //!   `app`, whether the host has the desktop app whose theme it is.
@@ -859,6 +862,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         }
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
+        ("GET", "/api/session-details") => session_details(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
         ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
         ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
@@ -900,6 +904,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
+        | (_, "/api/session-details")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
@@ -1119,6 +1124,16 @@ fn answer(hub: &Hub, request: &Request) -> Answer {
         Ok(()) => Ok(json!({"ok": true})),
         Err(failure) => failed(failure),
     }
+}
+
+/// `GET /api/session-details?machine=<id>&session=<id>`.
+fn session_details(hub: &Hub, request: &Request) -> Answer {
+    let asked = |name: &str| {
+        let missing = || (400, format!("{name} is missing"));
+        request.query(name).ok_or_else(missing)
+    };
+    hub.session_details(asked("machine")?, asked("session")?)
+        .or_else(failed)
 }
 
 /// The hub's notification sender, started with it the first time.

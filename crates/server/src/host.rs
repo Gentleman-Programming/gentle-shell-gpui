@@ -48,13 +48,14 @@ use anyhow::{Context as _, Result, bail};
 use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
-use serde_json::{Value, json};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
+use serde_json::{Map, Value, json};
 
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
 use crate::hub::center::Question;
+use crate::hub::details::{self, Told};
 use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
@@ -680,8 +681,10 @@ struct Session {
     /// The dialogs the agent waits on, oldest first, each with when it
     /// arrived (Unix ms).
     questions: Vec<(UiRequest, u64)>,
-    /// The id of the one the list last said.
-    asks: Option<String>,
+    /// Its to-do, its failed turn and what was said about its questions.
+    told: Told,
+    /// What the list last said of these ([`Session::extras`]).
+    extras: Map<String, Value>,
     /// A run is going: from `agent_start` to `agent_settled`.
     running: bool,
     /// Subagents and background jobs it started that still run (`agent:` or
@@ -757,6 +760,26 @@ impl Session {
         } else {
             Activity::Idle
         }
+    }
+
+    /// Whether a turn or work it left in the background is under way, or
+    /// waits for an answer: what it last said of its work still holds.
+    fn at_work(&self) -> bool {
+        matches!(self.current(), Activity::Working | Activity::Waiting)
+    }
+
+    /// What its entry in the list has for the Command center.
+    fn extras(&self) -> Map<String, Value> {
+        let idle = self.current() == Activity::Idle;
+        let mut extras = self.told.listed(self.at_work(), idle);
+        if let Some(question) = self
+            .questions
+            .first()
+            .and_then(|(q, at)| Question::of(q, *at))
+        {
+            extras.insert("question".into(), question.to_json());
+        }
+        extras
     }
 
     /// Whether an agent of it runs now.
@@ -1305,23 +1328,22 @@ impl State {
             .collect();
         let mut message = wire::sessions(&list);
         for (ix, session) in self.sessions.iter().enumerate() {
-            let asked = session.questions.first();
-            if let Some(question) = asked.and_then(|(asked, at)| Question::of(asked, *at)) {
-                message["sessions"][ix]["question"] = question.to_json();
+            for (name, value) in session.extras() {
+                message["sessions"][ix][name] = value;
             }
         }
         message
     }
 
-    /// Bring session `id`'s listed activity and question up to date; whether
+    /// Bring session `id`'s listed activity and extras up to date; whether
     /// either changed, so the list must be sent again.
     fn refresh(&mut self, id: &str) -> bool {
         let Some(session) = self.session(id) else {
             return false;
         };
-        let asks = session.questions.first().map(|(asked, _)| asked.id.clone());
-        let same = asks == session.asks;
-        session.asks = asks;
+        let extras = session.extras();
+        let same = extras == session.extras;
+        session.extras = extras;
         let now = session.current();
         if now == session.activity {
             return !same;
@@ -1530,7 +1552,8 @@ impl Server {
             launch: entry.launch.clone(),
             bot_id: entry.bot_id.clone(),
             questions: Vec::new(),
-            asks: None,
+            told: Told::default(),
+            extras: Map::new(),
             running: false,
             background: Default::default(),
             cancels: Default::default(),
@@ -1581,6 +1604,9 @@ impl Server {
         };
         let renamed = name.is_some_and(|name| session.rename(&name));
         if file.is_some() && session.session_file != file {
+            if session.session_file.is_some() {
+                session.told.forget_todo();
+            }
             session.session_file = file;
             self.intercom.look_again(id);
         } else if !renamed {
@@ -1591,6 +1617,16 @@ impl Server {
             state.announce();
         }
         crate::intercom::settle(self);
+    }
+
+    /// Session `id` goes to another conversation: what its agent said of the
+    /// one it leaves no longer holds.
+    fn forget_told(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(session) = state.session(id) {
+            session.told = Told::default();
+            state.touched(id);
+        }
     }
 
     /// Whether `file` is the conversation file known of session `id`.
@@ -2705,6 +2741,30 @@ impl Server {
             DeviceMessage::Detach { session } => {
                 self.detach(number, &session).map_err(Refusal::from)
             }
+            // What its agent said that the Command center shows: known here,
+            // so it needs no attachment, and neither asks nor wakes it.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "get_session_details" => {
+                let mut state = self.state.lock().unwrap();
+                let found = state.session(&session).ok_or(NO_SESSION)?;
+                let question = found.questions.first().and_then(|(request, _)| {
+                    let title = match &request.method {
+                        UiMethod::Select { title, .. }
+                        | UiMethod::Confirm { title, .. }
+                        | UiMethod::Input { title, .. }
+                        | UiMethod::Editor { title, .. } => title,
+                        _ => return None,
+                    };
+                    Some((request.id.as_str(), title.as_str()))
+                });
+                let data = found.told.details(found.at_work(), question);
+                let record =
+                    json!({"type":"response","command":command["type"],"success":true,"data":data});
+                Ok(Some(wire::response(&session, &id, record)))
+            }
             // What was said before the messages a snapshot carried: read
             // from the session's file, without its agent.
             DeviceMessage::Request {
@@ -2845,10 +2905,14 @@ impl Server {
                             | "get_fork_messages"
                     )
                 );
-                self.request(number, &session, id, pure_read, |tag| {
+                let leaves = details::leaves_conversation(&command);
+                let sent = self.request(number, &session, id, pure_read, |tag| {
                     wire::tagged_command(command, tag)
-                })
-                .map_err(Refusal::from)
+                });
+                if leaves && sent.is_ok() {
+                    self.forget_told(&session);
+                }
+                sent.map_err(Refusal::from)
             }
             // Tagged with the attachment, so its answer reaches only it.
             DeviceMessage::Desktop {
@@ -2856,11 +2920,17 @@ impl Server {
                 id,
                 payload,
                 pure_read,
-            } => self
-                .request(number, &session, id, pure_read, |tag| {
+            } => {
+                let method = serde_json::from_str::<Value>(&payload);
+                let leaves = method.is_ok_and(|asked| asked["method"] == "switch_session");
+                let sent = self.request(number, &session, id, pure_read, |tag| {
                     wire::desktop_command(&payload, tag)
-                })
-                .map_err(Refusal::from),
+                });
+                if leaves && sent.is_ok() {
+                    self.forget_told(&session);
+                }
+                sent.map_err(Refusal::from)
+            }
             DeviceMessage::Answer {
                 session,
                 id,
@@ -4036,7 +4106,8 @@ impl Server {
                 launch: start.launch,
                 bot_id: start.bot_id,
                 questions: Vec::new(),
-                asks: None,
+                told: Told::default(),
+                extras: Map::new(),
                 running: false,
                 background: Default::default(),
                 cancels: Default::default(),
@@ -4218,6 +4289,7 @@ impl Server {
         session.running = false;
         session.background.clear();
         session.cancels.clear();
+        session.told = Told::default();
         session.restored = false;
         session.stderr_tail = StderrTail::new();
         session.exit_code = None;
@@ -4292,6 +4364,7 @@ impl Server {
                     let mut retitled = false;
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
+                        let told = session.told.note(&event);
                         match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
@@ -4347,6 +4420,7 @@ impl Server {
                                     retitled = true;
                                 }
                             }
+                            _ if told => {}
                             _ => continue,
                         }
                         if retitled {
@@ -4407,6 +4481,7 @@ impl Server {
                 session.background.clear();
                 session.cancels.clear();
                 session.questions.clear();
+                session.told = Told::default();
                 state.refresh(id);
             }
         }

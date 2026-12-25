@@ -125,6 +125,8 @@ while IFS= read -r line; do
         data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
       fi ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
+    # The records in the file `emit` of its folder.
+    *'"type":"emit"'*) cat emit ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"latestart"'*) sleep 1; printf '{"type":"agent_start"}\n' ;;
@@ -5602,6 +5604,239 @@ fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() 
     assert_eq!(asking(None)["sessions"][0]["state"], "idle");
 }
 
+/// A session on the phone whose agent says what `emit` is given.
+struct Told {
+    scratch: Scratch,
+    client: Connection,
+    port: u16,
+    prefix: String,
+    session: String,
+    events: Events,
+}
+
+impl Told {
+    fn new(name: &str) -> Self {
+        let scratch = Scratch::new(name);
+        let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+        let (session, _) = open_attached(&scratch, &client);
+        let events = Events::open((port, prefix.as_str()), "/api/events");
+        Self {
+            scratch,
+            client,
+            port,
+            prefix,
+            session,
+            events,
+        }
+    }
+
+    fn does(&self, command: Value) {
+        self.client
+            .send(&relay::request(&self.session, "d", command))
+            .unwrap();
+        next(&self.client, "response");
+    }
+
+    fn emit(&self, records: &[Value]) {
+        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(self.scratch.project().join("project/emit"), lines).unwrap();
+        self.does(json!({"type": "emit"}));
+    }
+
+    /// The session in the first list that `is` so.
+    fn listed(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let session = self.events.next_of("machines")[0]["sessions"][0].clone();
+            if session["id"] == self.session.as_str() && is(&session) {
+                return session;
+            }
+        }
+    }
+
+    fn details(&self) -> Value {
+        let path = format!("/api/session-details?machine=this&session={}", self.session);
+        let (status, details) = http((self.port, self.prefix.as_str()), "GET", &path, None, None);
+        assert_eq!(status, 200, "{details}");
+        details
+    }
+}
+
+fn todo_result(tasks: Value) -> Value {
+    json!({"type": "tool_execution_end", "toolCallId": "t", "toolName": "todo", "isError": false,
+        "result": {"content": [], "details": {"gentleTodo": {"tasks": tasks}}}})
+}
+
+/// The list says how far a running session's to-do is and the task it does
+/// now, cut; all of it comes only when asked, and never once it stopped.
+#[test]
+fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_asked() {
+    let mut told = Told::new("webtodo");
+    let long = "x".repeat(1000);
+    let tasks = json!([
+        {"id": 1, "title": "Find it", "status": "done"},
+        {"id": 2, "title": long, "status": "in_progress", "note": "cutting the network"},
+        {"id": 3, "title": "Agree", "status": "blocked", "note": "waits for Remote"},
+        {"id": 4, "title": "Not now", "status": "dropped"},
+        {"id": 5, "title": "Guide", "status": "pending"},
+    ]);
+    // Before any run nobody works on it.
+    told.emit(&[todo_result(tasks.clone())]);
+    assert_eq!(told.details(), json!({}));
+    told.emit(&[json!({"type": "agent_start"})]);
+    let listed = told.listed(|session| session["state"] == "working");
+    let now = format!("{}…", "x".repeat(100));
+    assert_eq!(
+        listed["todo"],
+        json!({"done": 1, "doing": 1, "blocked": 1, "total": 4, "rev": 1, "now": now})
+    );
+    let title = format!("{}…", "x".repeat(300));
+    assert_eq!(
+        told.details(),
+        json!({"todo": [
+            {"title": "Find it", "status": "done"},
+            {"title": title, "status": "in_progress", "note": "cutting the network"},
+            {"title": "Agree", "status": "blocked", "note": "waits for Remote"},
+            {"title": "Guide", "status": "pending"},
+        ]})
+    );
+    // Live.
+    told.emit(&[todo_result(json!([{"title": "Find it", "status": "done"}]))]);
+    let done = json!({"done": 1, "doing": 0, "blocked": 0, "total": 1, "rev": 2});
+    told.listed(|session| session["todo"] == done);
+    told.does(json!({"type": "settle"}));
+    let idle = told.listed(|session| session["state"] == "idle");
+    assert_eq!(idle.get("todo"), None);
+    assert_eq!(told.details(), json!({}));
+    // Another conversation has its own.
+    told.does(json!({"type": "new_session"}));
+    told.does(json!({"type": "run"}));
+    let new = told.listed(|session| session["state"] == "working");
+    assert_eq!(new.get("todo"), None);
+}
+
+/// What a sleeping session last planned is nobody's work now, and asking for
+/// it starts no agent.
+#[test]
+fn phone_access_asks_for_details_without_waking_a_session() {
+    let mut told = Told::new("webdetails");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        todo_result(json!([{"title": "Find it", "status": "in_progress"}])),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle");
+    quiet();
+    let asleep = hibernated(&told.client, &told.session);
+    assert_eq!(asleep.get("todo"), None);
+    let started = agent_pids(&told.scratch).len();
+    assert_eq!(told.details(), json!({}));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(agent_pids(&told.scratch).len(), started);
+    let nobody = "/api/session-details?machine=this&session=nobody";
+    assert_eq!(
+        http((told.port, told.prefix.as_str()), "GET", nobody, None, None),
+        (200, json!({"error": "there is no such session"}))
+    );
+}
+
+/// A turn that ended in an error failed, with why, cut, until one ends well;
+/// one the user stopped didn't, even while it was to be tried again.
+#[test]
+fn phone_access_says_a_turn_failed_until_one_ends_well() {
+    let mut told = Told::new("webfailed");
+    let turn = |stop: &str, error: &str, aborted: bool| {
+        [
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+                "stopReason": stop, "errorMessage": error}}),
+            json!({"type": "agent_settled", "aborted": aborted}),
+        ]
+    };
+    let long = "9".repeat(1000);
+    told.emit(&turn("error", &long, false));
+    let failed = told.listed(|session| session["failed"].is_string());
+    assert_eq!(failed["failed"], format!("{}…", "9".repeat(200)));
+    assert_eq!(failed["center"]["state"], "failed");
+    assert_eq!(
+        failed["state"], "idle",
+        "the Inbox and notifications as ever"
+    );
+    told.emit(&turn("stop", "", false));
+    let good = told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+    assert_eq!(good["center"]["state"], "idle");
+    for (stop, aborted) in [("aborted", true), ("error", true)] {
+        told.emit(&turn("error", "529 overloaded", false));
+        told.listed(|session| session["failed"] == "529 overloaded");
+        told.emit(&turn(stop, "529 overloaded", aborted));
+        told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+    }
+}
+
+/// What the agent said about the question a dialog shows comes when asked,
+/// matched by its title, and never the answer tokens; not in the list.
+#[test]
+fn phone_access_gives_an_open_questions_context_when_asked() {
+    let mut told = Told::new("webcontext");
+    let asks = |call: &str, tool: &str, args: Value| {
+        json!({"type": "tool_execution_start",
+        "toolCallId": call, "toolName": tool, "args": args})
+    };
+    let dialog = |id: &str, title: &str| {
+        json!({"type": "extension_ui_request", "id": id,
+        "method": "select", "title": title, "options": ["QR", "SSH"]})
+    };
+    let questions = json!({"questions": [
+        {"question": "Which step?", "header": "Docs", "options": [
+            {"label": "QR", "description": "Fast"}, {"label": "SSH", "description": "d".repeat(1000)}],
+         "context": {"happening": "Two versions", "risk": "r".repeat(1000), "done": " ", "other": "no"}},
+        {"question": "Which system?", "header": "Test", "options": [{"label": "Mac", "description": "m"}]},
+    ]});
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        asks("c1", "ask_user_question", questions),
+        dialog("q1", "Docs: Which step?"),
+    ]);
+    let listed = told.listed(|session| session["question"]["id"] == "q1");
+    assert!(!listed.to_string().contains("Two versions"), "{listed}");
+    assert_eq!(
+        told.details(),
+        json!({"question": {"id": "q1", "number": 1, "of": 2,
+            "descriptions": {"QR": "Fast", "SSH": format!("{}…", "d".repeat(300))},
+            "context": {"happening": "Two versions", "risk": format!("{}…", "r".repeat(500))}}})
+    );
+    let done = |call: &str| {
+        json!({"type": "tool_execution_end", "toolCallId": call,
+        "result": {"content": [], "details": {}}})
+    };
+    let choice = json!({"question": "Same?", "options": [{"label": "QR", "description": "Fast", "value": "token-1"}]});
+    let answer = |told: &Told, id: &str| {
+        let body = json!({"machine": "this", "session": told.session, "id": id, "value": "QR"});
+        let port = (told.port, told.prefix.as_str());
+        assert_eq!(
+            http(port, "POST", "/api/answer", None, Some(&body)),
+            (200, json!({"ok": true}))
+        );
+    };
+    answer(&told, "q1");
+    told.emit(&[
+        done("c1"),
+        asks("c2", "ask_user_choice", choice.clone()),
+        dialog("q2", "Same?"),
+    ]);
+    told.listed(|session| session["question"]["id"] == "q2");
+    assert_eq!(
+        told.details(),
+        json!({"question": {"id": "q2", "number": 1, "of": 1, "descriptions": {"QR": "Fast"}}})
+    );
+    // Two with that title: neither is surely this one. Nor is an ended call's.
+    told.emit(&[asks("c3", "ask_user_choice", choice)]);
+    assert_eq!(told.details(), json!({}));
+    answer(&told, "q2");
+    told.emit(&[done("c2"), done("c3"), dialog("q3", "Same?")]);
+    told.listed(|session| session["question"]["id"] == "q3");
+    assert_eq!(told.details(), json!({}));
+}
+
 /// The new agent can't start: the phone is told why, not that it restarted.
 /// Whoever followed the session gets the `detached` it always got.
 #[test]
@@ -10718,6 +10953,44 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     loop {
         let machines = events.next_of("machines");
         if machines[1]["status"] == "connected" && machines[1]["sessions"][0]["restored"] == true {
+            break;
+        }
+    }
+
+    // Again, while it asks: the Command center then claims nothing of it.
+    let body = json!({"machine": "ssh://me@box", "session": session, "command": {"type": "ask", "tag": "q1"}});
+    assert_eq!(http(port, "POST", "/api/command", None, Some(&body)).0, 200);
+    loop {
+        let machines = events.next_of("machines");
+        let asks = &machines[1]["sessions"][0];
+        if asks["question"].is_object() {
+            assert_eq!(asks["center"]["state"], "needs_you");
+            break;
+        }
+    }
+    assert!(other.command("stop").output().unwrap().status.success());
+    let gone = loop {
+        let machines = events.next_of("machines");
+        if machines[1]["status"] == "unreachable" {
+            break machines[1].clone();
+        }
+    };
+    let lost = &gone["sessions"][0];
+    assert_eq!(
+        (&lost["question"], &lost["center"]),
+        (
+            &Value::Null,
+            &json!({"state": "unknown", "project": "project"})
+        )
+    );
+    assert_eq!(gone["center"]["cards"], json!([]));
+    assert_eq!(
+        gone["center"]["folded"],
+        json!([{"state": "unknown", "sessions": [session]}])
+    );
+    loop {
+        let machines = events.next_of("machines");
+        if machines[1]["status"] == "connected" && machines[1]["sessionsKnown"] == true {
             break;
         }
     }

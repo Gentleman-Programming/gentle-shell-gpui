@@ -2260,7 +2260,7 @@ function actionLine(machine, session) {
 // The inbox group whose colour and mark a state wears, and its word.
 const CENTER_STATES = {
   needs_you: ['need', 'tag_need'],
-  failed: ['error', 'tag_error'],
+  failed: ['error', 'center_failed'],
   working: ['working', 'tag_working'],
   idle: ['open', 'center_idle'],
   asleep: ['asleep', 'tag_asleep'],
@@ -2268,6 +2268,9 @@ const CENTER_STATES = {
 };
 // Presses closer than this are one series: only its first can answer.
 const SERIES = 500;
+// A to-do past this many tasks has one continuous bar, and opens around the
+// task under way.
+const TODO_PARTS = 12;
 // What is written to each session, and to a new one (''), until the page closes.
 const centerDrafts = new Map();
 let centerPlace = null; // where the user chose to start sessions: {machine, root}
@@ -2284,6 +2287,8 @@ export function center() {
   let picker = null;
   const questions = new Map(); // each question's sending and answered state
   const unfolded = new Set();
+  let details = null; // {wanted, k, data}: what was read of the chosen session beyond the list
+  let wholeTodo = false; // a long to-do shows every task
 
   const sections = sessionMenu('#/center');
   const to = h('div', { class: 'center-to' });
@@ -2296,10 +2301,11 @@ export function center() {
   const note = h('p', { class: 'center-note', id: 'center-note', role: 'status' });
   const panel = h('section', { class: 'center-panel', hidden: true });
   const forYou = h('section', { class: 'center-you' });
+  const failed = h('section', { class: 'center-you' });
   const boxes = h('div', {});
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
-    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, boxes);
+    h('div', { class: 'box center-box-input' }, input, h('div', { class: 'ft' }, to, submit)), note, panel, forYou, failed, boxes);
   const main = h('main', { class: 'session-page' },
     h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, sections.nav);
   screen.replaceChildren(main);
@@ -2326,9 +2332,43 @@ export function center() {
     return Object.assign(questions.get(k), { req });
   }
 
-  // -- a press answers only what was on screen when it began
+  // -- what the list leaves out, read for the chosen session alone
 
-  const shown = () => `${draftKey()}\n${questionOf(chosen)?.req.id ?? ''}`;
+  // Its to-do, while what it says of its work still holds.
+  const todoOf = (session) => (['needs_you', 'working'].includes(stateOf(session)) && session.todo) || null;
+  const known = (q) => (q && details?.data?.question?.id === q.req.id ? details.data.question : null);
+
+  function readDetails() {
+    const { machine, session } = findSession(chosen?.machine, chosen?.session);
+    const q = questionOf(chosen);
+    const todo = session && todoOf(session);
+    if (!online(machine) || !(todo || q)) {
+      details = null;
+      return;
+    }
+    const k = draftKey();
+    const wanted = JSON.stringify([k, todo, q?.req.id]);
+    if (details?.wanted === wanted) return;
+    const reading = { wanted, k, data: details?.k === k ? details.data : null };
+    details = reading;
+    const got = (data) => {
+      if (left || details !== reading) return;
+      reading.data = data;
+      draw();
+    };
+    // An older server doesn't say: then neither does this.
+    request(`api/session-details?machine=${encodeURIComponent(chosen.machine)}&session=${encodeURIComponent(chosen.session)}`)
+      .then(got, () => got(null));
+  }
+
+  // -- a press does only what was on screen when it began: it answers that
+  // question, laid out as it was, or starts a session in that place
+
+  const shown = () => {
+    const q = questionOf(chosen);
+    const at = chosen ? null : place();
+    return [draftKey(), q?.req.id, Boolean(known(q)), at?.machine.id, at?.root].join('\n');
+  };
   main.addEventListener('pointerdown', (event) => {
     press = { on: shown(), series: event.timeStamp - pressedAt < SERIES };
     pressedAt = event.timeStamp;
@@ -2339,7 +2379,10 @@ export function center() {
   function fresh() {
     const began = press;
     press = null;
-    return !began || (!began.series && began.on === shown());
+    if (!began || (!began.series && began.on === shown())) return true;
+    const at = chosen || began.series ? null : place();
+    if (at) say(ui('center_place_changed', { folder: basename(at.root), machine: machineName(at.machine) }), true);
+    return false;
   }
 
   // -- whom the input writes to
@@ -2349,6 +2392,7 @@ export function center() {
     answered = null;
     if (!chosen) before = scroll.scrollTop;
     chosen = target;
+    wholeTodo = false;
     input.value = centerDrafts.get(draftKey()) || '';
     if (!byItself) say('');
     draw();
@@ -2504,6 +2548,7 @@ export function center() {
     if (q || input.value.trim()) return;
     const [next] = needing();
     chosen = next ? { machine: next.machine.id, session: next.session.id } : null;
+    wholeTodo = false;
     input.value = centerDrafts.get(draftKey()) || '';
     say(ui('center_answered'));
   }
@@ -2537,6 +2582,25 @@ export function center() {
         icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))));
   }
 
+  const reason = (session) => session.failed || (session.error ? firstLine(session.error, 200) : '');
+
+  function todoBar({ done, doing, blocked, total }) {
+    const parts = total > TODO_PARTS ? [h('i', { class: 'done', style: `flex: 0 0 ${(100 * done) / total}%` })]
+      : Array.from({ length: total }, (_, n) => h('i', { class: n < done ? 'done' : n < done + doing ? 'doing' : n < done + doing + blocked ? 'blocked' : '' }));
+    return h('span', { class: 'todo-bar', 'aria-hidden': 'true' }, parts);
+  }
+  const todoCount = ({ done, total }) => ui('center_todo_count', { done, total });
+
+  function todoList(tasks) {
+    const now = Math.max(0, tasks.findIndex(({ status }) => status !== 'done'));
+    const from = wholeTodo || tasks.length <= TODO_PARTS ? 0 : Math.min(Math.max(0, now - 3), tasks.length - TODO_PARTS);
+    const lines = wholeTodo ? tasks : tasks.slice(from, from + TODO_PARTS);
+    return [planList(lines), lines.length < tasks.length && h('button', { class: 'ghost', type: 'button', 'data-key': 'todo-more', onclick: () => {
+      wholeTodo = true;
+      draw();
+    } }, ui('center_todo_more', { n: tasks.length - lines.length }))];
+  }
+
   // The chosen session: what the phone knows of it, its question, and the way
   // into its conversation.
   function drawPanel() {
@@ -2546,19 +2610,24 @@ export function center() {
     const said = session && stateOf(session);
     const q = questionOf(chosen);
     const age = session?.question?.asked ? ago(session.question.asked) : null;
-    const line = session && actionLine(machine, session);
+    const line = session && (said === 'failed' ? reason(session) : actionLine(machine, session));
+    const todo = session && todoOf(session);
+    const tasks = todo && details?.data?.todo;
+    const about = known(q);
     const href = chosen && sessionHref(chosen.machine, chosen.session);
     show(panel, [chosen, said, session?.title, session?.cwd, project(session), session?.error, machineName(machine), machine?.status, isStale(), age,
-      state.latest.get(draftKey()), q], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : [
+      state.latest.get(draftKey()), q, line, todo, tasks, about, wholeTodo], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : [
       h('h2', { tabindex: '-1' }, sessionTitle(session)),
       h('p', { class: 'center-facts' }, h('span', { class: `center-state ${CENTER_STATES[said][0]}` }, ui(CENTER_STATES[said][1])),
         ` · ${[project(session), machineName(machine), age && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
       session.cwd && pathView(session.cwd),
       line && h('p', { class: 'center-line' }, line),
       said === 'needs_you' && (q?.req.here
-        ? [askCard(q, { machine, session, field: false, answer: (payload) => fresh() && !q.busy && !q.done && finish(chosen, q, payload) }),
+        ? [askCard(q, { machine, session, field: false, about, answer: (payload) => fresh() && !q.busy && !q.done && finish(chosen, q, payload) }),
           (q.req.own || q.req.method === 'input') && h('p', { class: 'session-summary' }, ui('center_or_write'))]
-        : h('div', { class: 'ask' }, h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), q && h('p', { class: 'msg' }, ui('center_in_session')))),
+        : h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), ` ${text}`))),
+          q && h('p', { class: 'msg' }, ui('center_in_session')))),
+      todo && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks)),
       h('a', { class: 'btn sec', href, 'data-key': 'open', onclick: (event) => {
         if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
@@ -2569,22 +2638,26 @@ export function center() {
     if (held && !panel.contains(document.activeElement)) panel.querySelector('h2')?.focus();
   }
 
-  function sessionButton(x, { question = false } = {}) {
+  function sessionButton(x, { question = false, why = false } = {}) {
     const { machine, session } = x;
     const [group, word] = CENTER_STATES[stateOf(session)];
     const { asked, title } = session.question || {};
     const k = key(machine.id, session.id);
-    return h('button', { class: `card session-row ${question ? 'center-ask' : 'center-row'}`, type: 'button', 'aria-pressed': String(k === draftKey()),
-      'data-key': `${question ? 'ask' : 'row'}-${k}`, onclick: () => toggle(x) },
+    const kind = question ? 'ask' : why ? 'failed' : 'row';
+    const todo = kind === 'row' && todoOf(session);
+    return h('button', { class: `card session-row center-${kind}`, type: 'button', 'aria-pressed': String(k === draftKey()),
+      'data-key': `${kind}-${k}`, onclick: () => toggle(x) },
     h('span', { class: `inbox-state ${group}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[group] || 'clock', group === 'working' ? 'spin' : '')),
     h('span', { class: 'session-copy' },
       question ? [h('strong', { class: 'ct' }, title || ui(session.question ? 'ask_allow' : 'center_unsaid')), h('span', {}, sessionTitle(session))]
         : h('strong', { class: 'ct' }, sessionTitle(session)),
-      h('small', {}, [project(session), question && machineName(machine)].filter(Boolean).join(' · '))),
+      why && h('span', { class: 'center-why' }, reason(session)),
+      h('small', {}, [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ')),
+      todo && h('span', { class: 'center-todo' }, todoBar(todo), h('span', {}, todo.now), h('span', {}, todoCount(todo)))),
     question ? asked && h('span', { class: 'time' }, ago(asked)) : h('span', { class: `center-state ${group}` }, ui(word)));
   }
   const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionButton(x, options))));
-  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session)];
+  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), todoOf(session)];
 
   function drawForYou() {
     const need = needing();
@@ -2593,6 +2666,12 @@ export function center() {
       draftKey(), known, !state.machines], () => (!state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
       : need.length ? [h('h2', { class: 'shead need' }, h('i', { class: 'session-dot', 'aria-hidden': 'true' }), ui('center_for_you', { n: need.length })), rows(need, { question: true })]
         : h('p', { class: 'session-empty' }, ui(known ? 'center_nobody' : 'center_nobody_known'))));
+  }
+
+  function drawFailed() {
+    const items = everyone().filter(({ session }) => stateOf(session) === 'failed');
+    show(failed, [items.map((x) => [rowSays(x), machineName(x.machine), reason(x.session)]), draftKey()], () => (items.length
+      ? [h('h2', { class: 'shead error' }, h('i', { class: 'session-dot', 'aria-hidden': 'true' }), ui('center_failed_n', { n: items.length })), rows(items, { why: true })] : []));
   }
 
   function drawBoxes() {
@@ -2619,10 +2698,12 @@ export function center() {
   function draw() {
     passWords();
     moveOn();
+    readDetails();
     sections.updateBadge();
     drawInput();
     drawPanel();
     drawForYou();
+    drawFailed();
     drawBoxes();
   }
   input.value = centerDrafts.get('') || '';
@@ -2631,9 +2712,26 @@ export function center() {
   return { machines: draw, leave() { left = true; picker?.close(); stopTick(); } };
 }
 
+// What the agent said so that a question can be answered away from its
+// conversation: only the parts that came.
+function aboutQuestion(about) {
+  const parts = ['happening', 'done', 'risk', 'recommendation', 'ifUnanswered'].filter((part) => about?.context?.[part]);
+  return parts.length ? h('dl', { class: 'ask-about' }, parts.map((part) => [h('dt', {}, ui(`about_${part}`)), h('dd', {}, about.context[part])])) : null;
+}
+
+// A to-do's tasks, each with its state in a mark and a word.
+function planList(tasks) {
+  const mark = { done: '✓', in_progress: '◐', blocked: '!', dropped: '–', pending: '' };
+  return h('ol', { class: 'plan' }, tasks.map((x) => h('li', { class: x.status },
+    h('span', { class: 'ck' }, mark[x.status] || ''),
+    h('span', { class: 'pt' }, x.title, x.note ? h('span', { class: 'pn' }, x.note) : null),
+    h('span', { class: 'ps' }, ui(`plan_${x.status}`)))));
+}
+
 // A question the agent waits on: `answer` gets what is chosen. With `field`
 // false the words are written elsewhere, beside what says whose question it is.
-function askCard(q, { machine, session, answer, field: written = true }) {
+// `about` is what the agent said of it, when it came (api/session-details).
+function askCard(q, { machine, session, answer, field: written = true, about = null }) {
   const r = q.req;
   const id = `ask-${r.id}`;
   const disabled = q.busy || q.done;
@@ -2650,7 +2748,8 @@ function askCard(q, { machine, session, answer, field: written = true }) {
       r.message ? h('p', { class: 'msg' }, r.message) : null,
       h('div', { class: 'choices' }, (r.options || []).filter((option) => option !== r.own).map((option, i) => {
         const label = typeof option === 'string' ? option : option?.label ?? String(option);
-        return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) }, label, icon('chev', 'go'));
+        return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) },
+        about?.descriptions?.[label] ? h('span', { class: 'described' }, label, h('small', {}, about.descriptions[label])) : label, icon('chev', 'go'));
       })),
       h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('ask_dismiss')),
     ];
@@ -2674,8 +2773,9 @@ function askCard(q, { machine, session, answer, field: written = true }) {
       h('button', { class: 'btn primary', type: 'submit', disabled, 'data-key': `${id}-ok` }, ui('ask_send'))));
   }
   return h('article', { class: 'ask', 'aria-labelledby': `${id}-q` },
-    h('p', { class: 'qh' }, icon('error', 'm'), [ui('question'), ...(written ? [basename(session?.cwd), machine?.name] : [])].filter(Boolean).join(' · ')),
+    h('p', { class: 'qh' }, icon('error', 'm'), [about?.of > 1 ? ui('center_question_of', about) : ui('question'), ...(written ? [basename(session?.cwd), machine?.name] : [])].filter(Boolean).join(' · ')),
     h('h2', { class: 'q', id: `${id}-q` }, r.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
+    aboutQuestion(about),
     body,
     h('p', { class: 'outcome', role: 'status' }, q.busy ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
     h('p', { class: 'err', role: 'alert' }, q.error));
@@ -4617,11 +4717,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
   }
 
   function showTodo() {
-    const mark = { done: '✓', in_progress: '◐', blocked: '!', dropped: '–', pending: '' };
-    openSheet('Plan', h('ol', { class: 'plan' }, (c.todo || []).map((x) => h('li', { class: x.status },
-      h('span', { class: 'ck' }, mark[x.status] || ''),
-      h('span', { class: 'pt' }, x.title, x.note ? h('span', { class: 'pn' }, x.note) : null),
-      h('span', { class: 'ps' }, x.status.replace('_', ' '))))));
+    openSheet('Plan', planList(c.todo || []));
   }
 
   // -- the composer bar

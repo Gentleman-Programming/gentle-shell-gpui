@@ -8547,8 +8547,15 @@ const boxed = (sessions, extra = {}) => studio(sessions, { sessionsKnown: true, 
 
 function centerOf(t, machines, route) {
   const posts = [];
+  const reads = []; // the sessions whose details were asked for
+  const details = {};
   const env = page(t, machines, async (path, options) => {
     if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path.startsWith('api/session-details?')) {
+      const asked = new URL(path, 'https://phone.invalid/').searchParams.get('session');
+      reads.push(asked);
+      return answer(details[asked] ?? {});
+    }
     const body = JSON.parse(options.body);
     posts.push([path, body]);
     return (await route?.(path, body)) ?? answer({ ok: true, success: true, session: 'fresh' });
@@ -8559,7 +8566,7 @@ function centerOf(t, machines, route) {
   const [main] = byTag(env.root, 'MAIN');
   let at = 0;
   const down = (after = 1000) => { at += after; return main.fire('pointerdown', { timeStamp: at }); };
-  return { ...env, posts, down,
+  return { ...env, posts, reads, details, down,
     feed(...list) { app.state.machines = list; view.machines(); },
     async tap(name, after) {
       const button = typeof name === 'string' ? buttonNamed(env.root, name) : name;
@@ -8735,10 +8742,179 @@ test('Command center: a box per machine in the host’s order, quiet ones folded
   const boxes = classed(c.root, 'center-box');
   assert.deepEqual(boxes.map((box) => textOf(byTag(box, 'H2')[0])), ['studio', 'far Not reachable']);
   assert.match(textOf(c.root), /Nobody needs you on the machines that answer/);
-  assert.deepEqual(classed(boxes[0], 'center-row').map((row) => textOf(classed(row, 'center-state')[0])), ['Working', 'Error']);
+  assert.deepEqual(classed(boxes[0], 'center-row').map((row) => textOf(classed(row, 'center-state')[0])), ['Working', 'Failed']);
   assert.doesNotMatch(textOf(boxes[1]), /Working/, 'nothing is claimed of it');
   const fold = buttonNamed(boxes[0], '2 idle · 1 asleep');
   assert.equal(fold.getAttribute('aria-expanded'), 'false');
   await c.tap(fold);
   assert.equal(classed(classed(c.root, 'center-box')[0], 'center-row').length, 5);
+});
+
+test('Command center: Send starts a session only where it said when the press began', async (t) => {
+  const at = (id, since) => boxed([doing('w', 'working', { since: 5 }), ...(id ? [doing(id, 'idle', { since })] : [])]);
+  const c = centerOf(t, [at()]);
+  const place = () => textOf(classed(c.root, 'center-pick')[0]);
+  await c.write('build it');
+  const presses = [() => c.down(), () => byTag(c.root, 'MAIN')[0].fire('keydown', { key: 'Enter', timeStamp: 1 })];
+  for (const [n, press] of presses.entries()) {
+    await press();
+    c.feed(at(`new${n}`, 50 + n));
+    await buttonNamed(c.root, 'Send').click();
+    await settled();
+    assert.deepEqual(c.posts, [], 'it began on another folder');
+    assert.equal(c.field().value, 'build it');
+    assert.match(place(), new RegExp(`new${n} · studio`));
+    assert.match(c.said(), new RegExp(`Nothing was sent.*new${n}.*studio`));
+  }
+  await c.tap('Send');
+  assert.deepEqual(c.posts[0], ['api/open', { machine: 'm', cwd: '/w/new1' }]);
+});
+
+const plan = { done: 2, doing: 1, blocked: 1, total: 5, rev: 1, now: 'Check it on Windows' };
+const tasks = [
+  { title: 'Find it', status: 'done' }, { title: 'Rewrite', status: 'done' },
+  { title: 'Check it on Windows', status: 'in_progress', note: 'cutting the network' },
+  { title: 'Agree', status: 'blocked', note: 'waits for Remote' }, { title: 'Guide', status: 'pending' },
+];
+
+test('Command center: a running session shows its to-do in its row, and all of it once chosen, live', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  const row = () => classed(c.row('w'), 'center-todo')[0];
+  assert.equal(textOf(row()), 'Check it on Windows2 of 5');
+  const parts = (el) => classed(el, 'todo-bar')[0].childNodes.map((part) => part.className);
+  assert.deepEqual(parts(row()), ['done', 'done', 'doing', 'blocked', '']);
+  assert.deepEqual(c.reads, [], 'only the chosen one is asked for');
+  c.details.w = { todo: tasks };
+  await c.tap(c.row('w'));
+  const lines = () => byTag(classed(c.panel(), 'plan')[0], 'LI').map((line) => [line.className, textOf(line)]);
+  assert.deepEqual(lines(), [
+    ['done', '✓Find itDone'], ['done', '✓RewriteDone'],
+    ['in_progress', '◐Check it on Windowscutting the networkDoing'],
+    ['blocked', '!Agreewaits for RemoteBlocked'], ['pending', 'GuidePending'],
+  ]);
+  c.feed(boxed([doing('w', 'working', { todo: plan, title: 'Renamed' })]));
+  await settled();
+  assert.deepEqual(c.reads, ['w'], 'the same to-do is not read again');
+  c.details.w = { todo: tasks.slice(0, 1) };
+  c.feed(boxed([doing('w', 'working', { todo: { ...plan, rev: 2 } })]));
+  await settled();
+  assert.equal(lines().length, 1);
+  // Past 12 one bar, and the list opens around the task under way.
+  c.details.w = { todo: Array.from({ length: 30 }, (_, n) => ({ title: `Task ${n}`, status: n < 15 ? 'done' : n > 15 ? 'pending' : 'in_progress' })) };
+  c.feed(boxed([doing('w', 'working', { todo: { done: 15, doing: 1, blocked: 0, total: 30, rev: 3, now: 'Task 15' } })]));
+  await settled();
+  assert.equal(parts(row()).length, 1);
+  assert.equal(lines().length, 12);
+  assert.ok(lines().some(([, text]) => text.includes('Task 15')));
+  await c.tap('18 more');
+  assert.equal(lines().length, 30);
+});
+
+test('Command center: nothing is said of the to-do of a session that stopped or can’t be known', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  c.details.w = { todo: tasks };
+  await c.tap(c.row('w'));
+  const none = (why) => {
+    assert.equal(classed(c.root, 'todo-bar').length, 0, why);
+    assert.equal(classed(c.root, 'plan').length, 0, why);
+  };
+  assert.equal(classed(c.panel(), 'plan').length, 1);
+  app.state.linked = false;
+  c.feed(boxed([doing('w', 'working', { todo: plan })]));
+  none('the list stopped');
+  app.state.linked = true;
+  c.feed(boxed([doing('w', 'unknown', { todo: plan })], { status: 'unreachable' }));
+  none('out of reach');
+  c.feed(boxed([doing('w', 'idle', { todo: plan })]));
+  none('it stopped');
+});
+
+test('Command center: failed sessions come after who needs you, with why, until they are well', async (t) => {
+  const failed = [doing('f', 'failed', { failed: '529 overloaded' }), doing('d', 'failed', { state: 'error', error: 'exit code 3\nmore' })];
+  const c = centerOf(t, [boxed([...failed, asks('a', 1, { id: 'q1' })])]);
+  const all = textOf(c.root);
+  assert.ok(all.indexOf('1 for you') < all.indexOf('2 failed') && all.indexOf('2 failed') < all.indexOf('Needs you'), all);
+  const rows = () => classed(c.root, 'center-failed');
+  assert.deepEqual(rows().map(textOf), ['Talk f529 overloadedproj-f · studioFailed', 'Talk dexit code 3proj-d · studioFailed']);
+  await c.tap(rows()[0]);
+  assert.match(textOf(c.panel()), /Failed.*529 overloaded/);
+  c.feed(boxed([doing('f', 'idle'), doing('d', 'working')]));
+  assert.equal(rows().length, 0);
+  assert.doesNotMatch(textOf(c.root), /failed|529/i);
+});
+
+test('Command center: an open question shows what was said about it, only what came, and a press begun before it answers nothing', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
+  let give;
+  c.details.a = {};
+  const fetched = globalThis.fetch;
+  globalThis.fetch = async (path, options) => (path.startsWith('api/session-details?') ? new Promise((done) => { give = (data) => done(answer(data)); }) : fetched(path, options));
+  await c.tap(c.queue()[0]);
+  await c.down();
+  give({ question: { id: 'q1', number: 1, of: 2, descriptions: { Red: 'Warm' }, context: { happening: 'Two versions', ifUnanswered: 'It waits' } } });
+  await settled();
+  await byTag(c.panel(), 'BUTTON').find((b) => b.textContent.startsWith('Red')).click();
+  await settled();
+  assert.deepEqual(c.posts, [], 'the options moved under the press');
+  assert.match(textOf(c.panel()), /Question 1 of 2/);
+  assert.deepEqual(byTag(c.panel(), 'DT').map(textOf), ['What is happening', 'If you don’t answer']);
+  assert.deepEqual(byTag(c.panel(), 'DD').map(textOf), ['Two versions', 'It waits']);
+  await c.tap(byTag(c.panel(), 'BUTTON').find((b) => textOf(b) === 'RedWarm'));
+  assert.deepEqual(answersOf(c.posts), [{ machine: 'm', session: 'a', id: 'q1', value: 'Red' }]);
+  // Said of the question before: not of this one.
+  c.feed(boxed([asks('a', 1, { id: 'q2' })]));
+  give({ question: { id: 'q1', number: 1, of: 2, context: { risk: 'Old' } } });
+  await settled();
+  assert.equal(byTag(c.panel(), 'DT').length, 0);
+  assert.doesNotMatch(textOf(c.panel()), /1 of 2/);
+});
+
+test('Command center: back from a session opened there leads there, with what was written', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-back');
+  sources[0].fire('machines', [boxed([doing('w', 'working')])]);
+  go('#/center');
+  const field = () => byTag(root, 'TEXTAREA')[0];
+  await classed(root, 'center-row')[0].click();
+  field().value = 'half a thought';
+  await field().fire('input');
+  await follow(byTag(classed(root, 'center-panel')[0], 'A').find((a) => textOf(a) === 'Open session'));
+  assert.equal(location.hash, '#/s/m/w');
+  const back = ofClass(root, 'back')[0];
+  assert.equal(back.getAttribute('aria-label'), 'Back to the Command center');
+  await follow(back);
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
+  await classed(root, 'center-row')[0].click();
+  assert.equal(field().value, 'half a thought');
+});
+
+// Last: the folder chosen here is kept until the page closes, for any test after.
+test('Command center: a session starts in the folder chosen, and with no place for it the text waits', async (t) => {
+  const near = boxed([], { id: 'near', name: 'near' });
+  const far = (extra) => boxed([doing('x', 'idle'), doing('y', 'idle')], { id: 'far', name: 'far', host: false, ...extra });
+  const c = centerOf(t, [near]);
+  const picked = () => textOf(classed(c.root, 'center-pick')[0]);
+  const folders = () => byTag(c.appEl, 'BUTTON').filter((b) => hasClass(b, 'opt'));
+  await c.write('build it');
+  assert.equal(picked(), 'Choose a workspace');
+  await c.tap('Send');
+  assert.equal(byTag(c.appEl, 'H2')[0]?.textContent, 'Start the session in', 'the chooser opens');
+  assert.equal(folders().length, 0);
+  await buttonNamed(c.appEl, 'Close').click();
+  assert.deepEqual(c.posts, []);
+  assert.equal(c.field().value, 'build it');
+
+  c.feed(near, far());
+  await c.tap(classed(c.root, 'center-pick')[0]);
+  await folders().find((b) => textOf(b).startsWith('y')).click();
+  assert.match(picked(), /y · far/);
+  c.feed(near, far({ status: 'unreachable' }));
+  assert.equal(picked(), 'Choose a workspace', 'its machine went: no other takes its place unsaid');
+  await c.tap('Send');
+  await buttonNamed(c.appEl, 'Close').click();
+  assert.deepEqual(c.posts, []);
+  assert.equal(c.field().value, 'build it');
+  c.feed(near, far());
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/open', { machine: 'far', cwd: '/w/y' }],
+    ['api/command', { machine: 'far', session: 'fresh', command: { type: 'prompt', message: 'build it', streamingBehavior: 'steer' } }]]);
 });

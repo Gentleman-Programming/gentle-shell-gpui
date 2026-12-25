@@ -38,6 +38,7 @@ use crate::local;
 use crate::paths::Paths;
 
 pub mod center;
+pub mod details;
 
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
@@ -136,8 +137,8 @@ struct Seen {
     sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
-    /// The question each one waits on, by its id, when its server says it.
-    questions: HashMap<String, center::Question>,
+    /// What its server says of each one for the Command center, by its id.
+    center: HashMap<String, center::Listed>,
 }
 
 impl Seen {
@@ -148,7 +149,7 @@ impl Seen {
             os: None,
             sessions_known: false,
             sessions: Vec::new(),
-            questions: HashMap::new(),
+            center: HashMap::new(),
         }
     }
 
@@ -182,7 +183,8 @@ impl Seen {
             .sessions
             .iter()
             .map(|session| {
-                let state = match session.activity.unwrap_or(Activity::Idle) {
+                let activity = session.activity.unwrap_or(Activity::Idle);
+                let state = match activity {
                     // Out of reach, nobody can say it still runs.
                     Activity::Working if !reached => Activity::Idle,
                     state => state,
@@ -200,9 +202,9 @@ impl Seen {
                     entry["hibernated"] = json!(true);
                 }
                 if self.sessions_known
-                    && let Some(question) = self.questions.get(&session.id)
+                    && let Some(listed) = self.center.get(&session.id)
                 {
-                    entry["question"] = question.for_phone();
+                    listed.add_to(&mut entry, activity);
                 }
                 entry
             })
@@ -904,6 +906,22 @@ impl Hub {
         }
     }
 
+    /// What the Command center shows of `session` on `machine` beyond the
+    /// list: its to-do and what was said about its question. Asked of that
+    /// machine's server without attaching, so nothing wakes; an older one
+    /// refuses.
+    pub fn session_details(&self, machine: &str, session: &str) -> Result<Value, Failure> {
+        let id = self.next("details");
+        let command = json!({"type": "get_session_details"});
+        let reply = self
+            .link(machine)?
+            .ask(&id, &wire::request(session, &id, command))?;
+        match reply["type"].as_str() {
+            Some("response") => Ok(details::checked(&reply["record"]["data"])),
+            _ => Err(refusal(&reply)),
+        }
+    }
+
     /// Ask Gentle Shell's extension in `session` on `machine` one Desktop
     /// request, `method` with `params`: its answer (`ok`, `data`, `error`).
     /// The relay sends it as the session's `/gentle:desktop` prompt and the
@@ -1331,7 +1349,7 @@ fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "sessions" {
         let mut seen = link.seen.lock().unwrap();
         seen.listed(wire::parse_sessions(message));
-        seen.questions = center::questions(message);
+        seen.center = center::listed(message);
         drop(seen);
         notify(hub);
         return;

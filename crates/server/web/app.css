@@ -322,6 +322,24 @@ h1:focus { outline: none }
 .center-state.need { color: var(--warning) }
 .center-state.error { color: var(--error) }
 .center-state.working { color: var(--petal) }
+.center-why { color: var(--error); font-size: var(--tab-size) }
+.center-todo { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px var(--gap); margin-top: 4px; font-size: var(--tab-size) }
+.center-todo > :last-child, .center-plan h3 span { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums }
+.todo-bar { grid-column: 1 / -1; display: flex; gap: 3px; height: 4px; border-radius: 2px; background: none }
+.todo-bar:has(> i:only-child) { background: var(--edge) }
+.todo-bar i { flex: 1; border-radius: 2px; background: var(--edge) }
+.todo-bar i.done { background: var(--petal) }
+.todo-bar i.doing { background: color-mix(in srgb, var(--petal) 50%, var(--surface)) }
+.todo-bar i.blocked { background: var(--warning) }
+.center-plan { display: grid; gap: var(--gutter); min-width: 0 }
+.center-plan h3 { display: flex; justify-content: space-between; gap: var(--gap); font-size: var(--tab-size) }
+.ask-about { display: grid; gap: 2px; font-size: var(--tab-size); overflow-wrap: anywhere }
+.ask-about dt { color: var(--muted); font-weight: 650 }
+.ask-about dd { margin: 0 0 var(--gutter) }
+.ask-options { display: grid; gap: var(--gutter); font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
+.ask-options b { color: var(--fg) }
+.described { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere }
+.described small { color: var(--muted); font-size: var(--tab-size) }
 .center-fold { width: 100%; justify-content: space-between; font-size: var(--tab-size) }
 .center-fold[aria-expanded=true] .tw { transform: rotate(90deg) }
 /* The phone uses Gentleman-Cute. Use the existing roles; the desktop derives

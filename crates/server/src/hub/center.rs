@@ -12,7 +12,7 @@ use pi_rpc::remote::relay::Activity;
 use pi_rpc::{UiMethod, UiRequest};
 use serde_json::{Value, json};
 
-use super::THIS;
+use super::{THIS, details};
 
 /// The letters of a question the list carries, its options included: it goes
 /// to every client on each change of any session.
@@ -145,14 +145,42 @@ impl Question {
     }
 }
 
-/// The questions of a `sessions` message, by session. A server from before
-/// them says none.
-pub fn questions(message: &Value) -> HashMap<String, Question> {
+/// What a machine's list says of a session for the Command center.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    question: Option<Question>,
+    todo: Option<Value>,
+    failed: Option<String>,
+}
+
+impl Listed {
+    /// Adds it to the phone's `entry` of a session doing `activity`.
+    pub fn add_to(&self, entry: &mut Value, activity: Activity) {
+        if let Some(question) = &self.question {
+            entry["question"] = question.for_phone();
+        }
+        let at_work = matches!(activity, Activity::Working | Activity::Waiting);
+        if let Some(todo) = self.todo.as_ref().filter(|_| at_work) {
+            entry["todo"] = todo.clone();
+        }
+        if let Some(why) = self.failed.as_ref().filter(|_| activity == Activity::Idle) {
+            entry["failed"] = json!(why);
+        }
+    }
+}
+
+/// What a `sessions` message says for the Command center, by session, checked
+/// and cut. A server from before it says nothing.
+pub fn listed(message: &Value) -> HashMap<String, Listed> {
     let sessions = message["sessions"].as_array().into_iter().flatten();
     sessions
         .filter_map(|entry| {
-            let question = Question::parse(&entry["question"])?;
-            Some((entry["id"].as_str()?.to_string(), question))
+            let listed = Listed {
+                question: Question::parse(&entry["question"]),
+                todo: details::checked_summary(&entry["todo"]),
+                failed: details::checked_failure(&entry["failed"]),
+            };
+            Some((entry["id"].as_str()?.to_string(), listed))
         })
         .collect()
 }
@@ -208,7 +236,7 @@ pub fn arrange(machines: &mut [Value]) {
                     session_state(
                         is(Activity::Waiting),
                         is(Activity::Working),
-                        is(Activity::Error),
+                        is(Activity::Error) || session["failed"].is_string(),
                         false,
                         session["hibernated"] == true,
                         0,
