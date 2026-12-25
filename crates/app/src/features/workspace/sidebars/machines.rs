@@ -3469,7 +3469,7 @@ mod tests {
 
     use super::super::super::remote_close;
     use super::super::super::render::tests::drawn_workspace;
-    use super::super::super::{Space, Tab, TabState};
+    use super::super::super::{ClosePane, Space, Tab, TabState};
     use super::{Placement, SavedMachine, SessionRef, remote};
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
@@ -4034,6 +4034,202 @@ mod tests {
             let_go(&received),
             serde_json::json!({"type": "detach", "session": "far"})
         );
+    }
+
+    /// A paired machine's agent in the middle of a turn, so closing its tab
+    /// asks "Close anyway?" after the remote question.
+    fn busy_paired_session(
+        cx: &mut TestAppContext,
+        scratch: &Scratch,
+    ) -> (
+        gpui::Entity<super::super::super::Workspace>,
+        gpui_kit::VisualTestContext,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, scratch, &hello);
+        cx.update(|window, cx| {
+            cx.bind_keys([gpui_kit::KeyBinding::new("cmd-w", ClosePane, None)]);
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+            })
+        });
+        (workspace, cx, received)
+    }
+
+    fn set_running(ws: &mut super::super::super::Workspace, running: bool) {
+        let pane = ws.focused_pane().unwrap();
+        ws.panes.get_mut(&pane).unwrap().running = running;
+    }
+
+    /// Close the active tab, answer the remote question with "End it" when it
+    /// is asked, and leave the "Close anyway?" warning open.
+    fn end_up_to_the_warning(
+        workspace: &gpui::Entity<super::super::super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        let asks = cx.update(|_, cx| remote_close::choice(cx)) == RemoteTabClose::Ask;
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // The busy check reads the pane, so the turn starts in the
+                // same update as the close it guards.
+                set_running(ws, !asks);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        if asks {
+            cx.update(|window, cx| {
+                window.close_dialog(cx);
+                workspace.update(cx, |ws, cx| {
+                    set_running(ws, true);
+                    let id = ws.spaces[0].tabs[0].id;
+                    ws.answer_remote_tab_close(0, id, RemoteTabClose::End, false, window, cx);
+                })
+            });
+        }
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    /// Cancel the warning, let the turn finish and close the pane with ⌘W.
+    fn cancel_then_close_pane(
+        workspace: &gpui::Entity<super::super::super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.update(|_, cx| workspace.update(cx, |ws, _| set_running(ws, false)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "⌘W closed the pane"
+        );
+    }
+
+    /// Cancelling the warning cancels "End it" too: closing the pane later
+    /// leaves the agent running on its machine.
+    #[gpui_kit::test]
+    fn cancelling_the_warning_after_end_it_sends_no_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-end-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, received) = busy_paired_session(cx, &scratch);
+        end_up_to_the_warning(&workspace, &mut cx);
+        cancel_then_close_pane(&workspace, &mut cx);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+    }
+
+    /// "End it", then "Close anyway": exactly one close.
+    #[gpui_kit::test]
+    fn accepting_the_warning_after_end_it_sends_one_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-end-accept-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, received) = busy_paired_session(cx, &scratch);
+        end_up_to_the_warning(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far"})
+        );
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+        let machine = cx.update(|_, cx| {
+            remote::get(cx).unwrap().machines()[0]
+                .saved
+                .fingerprint
+                .clone()
+        });
+        let mark = mark(&machine, &mut cx);
+        assert_eq!(let_go(&received), mark);
+    }
+
+    /// A remembered "End it" whose warning is cancelled arms nothing.
+    #[gpui_kit::test]
+    fn cancelling_the_warning_of_a_remembered_end_sends_no_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-remember-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, received) = busy_paired_session(cx, &scratch);
+        cx.update(|_, cx| cx.set_global(remote_close::Choice(RemoteTabClose::End)));
+        end_up_to_the_warning(&workspace, &mut cx);
+        cancel_then_close_pane(&workspace, &mut cx);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+    }
+
+    /// "Leave it running" holds when the machine comes back offering the undo
+    /// window while the warning is open: it isn't asked about again by then.
+    #[gpui_kit::test]
+    fn leaving_survives_a_reconnect_that_offers_undo_during_the_warning(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-leave-reconnect-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@old").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, _before) = recorded();
+        let sessions = vec![SessionInfo::named("far", "far")];
+        let hello = pi_rpc::remote::plain::hello();
+        cx.update(|_, cx| remote::serve_machine(saved, connection, &hello, sessions, cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&pane).unwrap().item.unsaved = Some(std::rc::Rc::new(|_| true));
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        cx.update(|window, cx| window.close_dialog(cx));
+        answer_close(&workspace, &mut cx, RemoteTabClose::Leave, false);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        let (connection, received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        cx.update(|_, cx| remote::reconnect(&fingerprint, Some(connection), &hello, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "the warning was accepted"
+        );
+        // Nothing lets go of the session before the mark: it was not ended.
+        let mark = mark(&fingerprint, &mut cx);
+        assert_eq!(let_go(&received), mark);
     }
 
     /// Cancel (also Escape) keeps the tab and sends nothing.

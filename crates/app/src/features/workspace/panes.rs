@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shared::language;
+use gentle_core::remote_tab_close::RemoteTabClose;
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
@@ -1936,27 +1937,29 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        if self.ask_remote_close(space, index, window, cx) {
+        let Some(answer) = self.ask_remote_close(space, index, window, cx) else {
             return;
-        }
-        let leaves = self.spaces[space].tabs[index].leaves();
-        let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        };
+        self.close_tab_after_checks(space, index, answer, window, cx);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
-    /// ask "Close anyway?" when there are any, else close it now.
+    /// ask "Close anyway?" when there are any, else close it now. `answer`,
+    /// what to do with another machine's agent, applies only as it closes.
     pub(super) fn close_tab_after_checks(
         &mut self,
         space: usize,
         index: usize,
-        unsaved: Vec<SharedString>,
-        busy: Vec<SharedString>,
+        answer: RemoteTabClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let leaves = self.spaces[space].tabs[index].leaves();
+        let unsaved = self.unsaved_titles(leaves.clone(), cx);
+        let busy = self.busy_titles(leaves, cx);
+        let asking = self.panes_needing_answer(space, index, cx);
         if unsaved.is_empty() && busy.is_empty() {
+            self.settle_remote_close(space, index, &asking, answer, cx);
             self.request_tab_close(space, index, window, cx);
             return;
         }
@@ -1975,6 +1978,7 @@ impl Workspace {
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
             if let Some(index) = index {
+                this.settle_remote_close(space, index, &asking, answer, cx);
                 this.request_tab_close(space, index, window, cx);
             }
         };
