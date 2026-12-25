@@ -3,6 +3,7 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
@@ -262,6 +263,45 @@ fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
             status
         );
         assert_eq!(warnings(cx), count, "{status}");
+    }
+}
+
+/// #1364: a status written for a terminal is kept as plain text, and one that
+/// is only styling clears the key like an empty one.
+#[gpui::test]
+fn an_extension_status_loses_its_terminal_styling(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let mut status = |key: &str, text: &str| {
+        let request = UiRequest {
+            id: "ui-1".into(),
+            timeout: None,
+            method: UiMethod::SetStatus {
+                key: key.into(),
+                text: Some(text.into()),
+            },
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Ui(request)], window, cx);
+            (view.extension.statuses.get(key).cloned(), view.mode)
+        })
+    };
+    assert_eq!(
+        status("usage", "\x1b[2mclaude\x1b[22;39m 3%").0.as_deref(),
+        Some("claude 3%")
+    );
+    assert_eq!(status("usage", "\x1b[0m").0, None);
+
+    // The permission mode is read from the text as sent, never the cleaned one.
+    use gentle_core::gentle_state::PermissionMode;
+    let (_, mode) = status("gentle:mode", "Permissions: NORMAL");
+    assert_eq!(mode, Some(PermissionMode::Normal));
+    for styled in [
+        "\x1b[31mPermissions: SUPER-YOLO\x1b[0m",
+        "Permissions: NOR\0MAL",
+        "\x1b[0m",
+    ] {
+        assert_eq!(status("gentle:mode", styled).1, None, "{styled:?}");
+        status("gentle:mode", "Permissions: NORMAL");
     }
 }
 
@@ -7583,16 +7623,17 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
     assert_eq!(conversation(cx), 0, "resuming the one shown");
 
     view.update_in(cx, |view, window, cx| view.new_session(window, cx));
-    assert_eq!(conversation(cx), 1, "counted when asked");
+    // The resume asked took an id too, unused.
+    assert_eq!(conversation(cx), 2, "counted when asked");
     backend.settle(&view, cx, get_states(2));
-    assert_eq!(conversation(cx), 1);
+    assert_eq!(conversation(cx), 2);
 
     view.update(cx, |view, cx| {
         view.session_file = Some(shown.clone());
         view.open_session(other.clone(), cx);
     });
     backend.settle(&view, cx, get_states(3));
-    assert_eq!(conversation(cx), 2);
+    assert_eq!(conversation(cx), 3);
     backend.stop(&view, cx);
 }
 
@@ -8957,6 +8998,34 @@ fn a_snapshot_of_the_conversation_shown_keeps_the_view(cx: &mut TestAppContext) 
         ));
     });
     assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// A snapshot or a state naming another session replaces the conversation, as
+/// a switch asked here does; one of the same session (compacted) doesn't.
+#[gpui::test]
+fn a_snapshot_of_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let mut after = |session: &str, text: &str| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT,
+            "messages": [{"role": "user", "content": text}, {"role": "user", "content": text}],
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Event(event)], window, cx);
+            view.conversation()
+        })
+    };
+    assert_eq!(after("a", "hello"), 0, "attached");
+    assert_eq!(after("a", "summary"), 0, "compacted");
+    assert_eq!(after("b", "hello"), 1, "another session");
+    let mut read = |state: Value| {
+        view.update(cx, |view, _| {
+            view.apply_state(&state);
+            view.conversation()
+        })
+    };
+    let saved = json!({"sessionId": "b", "sessionFile": "b.jsonl"});
+    assert_eq!(read(saved), 1, "its first message created its file");
+    assert_eq!(read(json!({"sessionId": "c"})), 2, "read on waking");
 }
 
 /// A snapshot that doesn't continue the conversation shown (the host

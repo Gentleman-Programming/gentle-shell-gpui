@@ -1639,6 +1639,8 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    done_unseen: false,
+                    seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
                 },

@@ -59,6 +59,7 @@ mod tailnet;
 #[cfg(unix)]
 mod terminal;
 mod theme;
+mod uploads;
 mod web;
 
 use std::process::ExitCode;
