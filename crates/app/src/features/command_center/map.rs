@@ -16,11 +16,11 @@ use std::ops::Range;
 use gentle_core::command_center::{
     Before, CARD_HEAD, CARD_SAYS, Carries, Folds, HANG_GAP, HANG_TURN, Holds, Item, Layout, MORE,
     Place, SPINE, SPINE_IN, SPINE_LINE, SUBAGENT, SUBAGENTS_SHOWN, SessionEntry, SessionState,
-    Site, Spot, ToDo, columns, keep_in_place, lay_out, next_row, one_line, subagent_line,
+    Site, Spot, ToDo, columns, finds, keep_in_place, lay_out, next_row, one_line, subagent_line,
     subagent_lines, subagent_place, subagents_fold, subagents_shown,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,7 +29,7 @@ use gpui_kit::*;
 use super::motion::Folding;
 use super::traffic::Sight;
 use super::view::{button, quiet, subagent_words, text, waits};
-use super::{CommandCenter, LINE_MOST, Recipient};
+use super::{CommandCenter, KEYS, LINE_MOST, Recipient};
 use crate::features::session::command_center::{SessionSubagent, SubagentState};
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
@@ -121,12 +121,16 @@ impl Map {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "command_center.find"))
         });
-        let searched = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                // Other rows: from the top.
-                this.map.drawn.clear();
-                this.map.scroll.set_offset(Point::default());
-                cx.notify();
+        let searched = cx.subscribe_in(&search, window, |this, _, event, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    // Other rows: from the top.
+                    this.map.drawn.clear();
+                    this.map.scroll.set_offset(Point::default());
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.choose_found(window, cx),
+                _ => {}
             }
         });
         Self {
@@ -479,6 +483,9 @@ impl CommandCenter {
         let width = width - RIGHT;
         let across = columns(width);
         let query = self.map.search.read(cx).value().to_string();
+        if !query.trim().is_empty() {
+            self.tell_about(cx);
+        }
         let chosen = self.target().map(|talk| talk.key);
         let focused = self.map.focus.is_focused(window);
         let keys = focused && window.last_input_was_keyboard();
@@ -810,7 +817,7 @@ impl CommandCenter {
                 )
             })
             .child(
-                self.render_find(summary, cx)
+                self.render_find(summary, window, cx)
                     .when(across > 1, |find| find.pl(rems(SPINE / 16.)))
                     .pr(rems(RIGHT / 16.)),
             )
@@ -873,8 +880,57 @@ impl CommandCenter {
         }
     }
 
+    /// What each session is about, for the search to find it.
+    fn tell_about(&mut self, cx: &App) {
+        let mut sessions = std::mem::take(&mut self.sessions);
+        for entry in &mut sessions {
+            let Some(agent) = self.agent(&entry.key) else {
+                continue;
+            };
+            let agent = agent.read(cx);
+            let asks = agent.question().map(|question| question.title);
+            let agents = agent.subagents().into_iter();
+            let agents = agents.flat_map(|agent| [Some(agent.name), agent.label]);
+            entry.about = asks.into_iter().chain(agents.flatten()).collect();
+        }
+        self.sessions = sessions;
+    }
+
+    /// Whether the search finds the `subagent` itself.
+    fn found(&self, subagent: &SessionSubagent, cx: &App) -> bool {
+        let query = self.map.search.read(cx).value();
+        let said = [Some(&subagent.name), subagent.label.as_ref()];
+        !query.trim().is_empty() && said.into_iter().flatten().any(|said| finds(&query, said))
+    }
+
+    /// Choose the first one the search finds: a session, or the subagent it
+    /// is found by.
+    fn choose_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.map.search.read(cx).value();
+        let mut rows = self.map.drawn.iter().filter(|row| row.card);
+        let Some(Spot::Session(key)) = rows.next().map(|row| row.spot.clone()) else {
+            return;
+        };
+        if query.trim().is_empty() || !self.pressed() {
+            return;
+        }
+        let every = self.map.folds.every_subagent(&key);
+        let mut agents = self.subagents_on(&key, every, cx).into_iter();
+        let asks = self.asks(&key, cx).map(|question| question.title);
+        let alone = self.entry(&key).map(|entry| SessionEntry {
+            about: asks.into_iter().collect(),
+            ..entry.clone()
+        });
+        let itself = alone.is_some_and(|entry| entry.found_by(&query));
+        let to = Recipient {
+            talk: self.talk(&key, cx),
+            subagent: agents.find(|agent| !itself && self.found(agent, cx)),
+        };
+        self.choose_to(Some(to), window, cx);
+    }
+
     /// The subagents that hang from the card of `key`: `every` one, or the
-    /// ones that matter first.
+    /// ones that matter first. In a search, the ones it finds are those.
     pub(super) fn subagents_on(
         &self,
         key: &SessionKey,
@@ -884,7 +940,11 @@ impl CommandCenter {
         let agent = self.agent(key);
         let agents = agent.map(|agent| agent.read(cx).subagents());
         let mut agents: Vec<_> = agents.into_iter().flatten().map(Some).collect();
-        let matter: Vec<_> = agents.iter().flatten().map(matters).collect();
+        let found: Vec<_> = agents.iter().flatten().map(|a| self.found(a, cx)).collect();
+        let matter = match found.contains(&true) {
+            true => found,
+            false => agents.iter().flatten().map(matters).collect(),
+        };
         let shown = subagents_shown(&matter, every).into_iter();
         shown.filter_map(|at| agents[at].take()).collect()
     }
@@ -921,7 +981,8 @@ impl CommandCenter {
     }
 
     /// The search over the rows, with how many sessions there are.
-    fn render_find(&self, summary: String, cx: &App) -> Div {
+    fn render_find(&self, summary: String, window: &Window, cx: &mut Context<Self>) -> Div {
+        let writes = self.map.search.read(cx).focus_handle(cx).is_focused(window);
         h_flex()
             .flex_none()
             .h(rems(36. / 16.))
@@ -935,6 +996,17 @@ impl CommandCenter {
             .child(
                 ui::field()
                     .debug_selector(|| "command-center-find".into())
+                    .when(writes, |field| field.border_color(ui::petal()))
+                    // Down goes on to the first row.
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        let first = this.map.drawn.iter().find(|row| acts(&row.spot));
+                        if let Some(first) = first.map(|row| (row.spot.clone(), None)) {
+                            this.map.cursor = Some(first);
+                            this.map.focus.focus(window, cx);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
                     .flex_1()
                     .max_w(rems(240. / 16.))
                     .min_w(rems(120. / 16.))
@@ -965,15 +1037,18 @@ impl CommandCenter {
                     "command-center-find-clear",
                     language::text(cx, "command_center.find.clear"),
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.map.search.update(cx, |search, cx| {
-                        search.set_value("", window, cx);
-                        search.focus(window, cx);
-                    });
-                    this.map.drawn.clear();
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
             )
+    }
+
+    /// Show every session again, with the keyboard still in the search.
+    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.map.search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
+        self.map.drawn.clear();
+        cx.notify();
     }
 
     /// What a screen reader hears of a session, and its number in the list.
@@ -988,6 +1063,8 @@ impl CommandCenter {
             state = format!("{state} · {waits}");
         }
         let heard = format!("{}, {state}, {}", entry.title, entry.workspace.name);
+        // Past nine no key opens it.
+        let number = number.filter(|number| *number <= KEYS);
         let heard = match number {
             Some(number) => format!("{number}. {heard}"),
             None => heard,

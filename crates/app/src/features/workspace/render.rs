@@ -587,7 +587,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_compact_sidebar)))
             .on_action(cx.listener(Self::on_browse_tabs))
             .on_action(cx.listener(Self::behind_screen(
-                |this, _: &ShowCommandCenter, window, cx| this.show_command_center(window, cx),
+                |this, _: &ShowCommandCenter, window, cx| this.toggle_command_center(window, cx),
             )))
             .on_action(cx.listener(Self::on_open_providers))
             .on_action(cx.listener(Self::on_open_sessions))

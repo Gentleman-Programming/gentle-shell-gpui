@@ -156,6 +156,7 @@ impl Workspace {
                     subagents: 0,
                     asked_at,
                     since: asked_at,
+                    about: Vec::new(),
                 })
             }
             Found::Detached { machine, info } => {
@@ -182,6 +183,7 @@ impl Workspace {
                     subagents: 0,
                     asked_at,
                     since: asked_at,
+                    about: Vec::new(),
                 })
             }
         }
@@ -251,6 +253,7 @@ impl Workspace {
             subagents: subagents.len(),
             asked_at: question.as_ref().map(|question| question.asked_at),
             since: question.and_then(|question| question.since),
+            about: Vec::new(),
         })
     }
 
@@ -324,7 +327,7 @@ fn session_ref(machine: &str, session: &str, cx: &App) -> Option<remote::Session
 }
 
 /// A workspace of this computer.
-fn space_site(space: &Space) -> Site {
+pub(super) fn space_site(space: &Space) -> Site {
     let root = space.root.to_string_lossy();
     Site::folder(format!("space:{}", space.id), space.name.clone(), &root)
 }

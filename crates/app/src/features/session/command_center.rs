@@ -20,7 +20,7 @@ use serde_json::Value;
 use super::events::{content_text, tool_output};
 use super::state::BackendStatus;
 use super::submit::shell_command;
-use super::view::checkbox_option;
+pub(crate) use super::view::{checkbox_box, checkbox_option};
 use super::{SessionEvent, SessionView};
 use crate::shared::language;
 
@@ -60,12 +60,15 @@ pub(crate) struct SessionQuestion {
 pub(crate) enum QuestionKind {
     /// One of these, as [`pi_rpc::UiAnswer::Value`] and word for word.
     Choose(Vec<String>),
+    /// The same with several choices ([`checkbox_option`]): each one marked
+    /// asks the same list again, until one that is no choice ends it.
+    Several(Vec<String>),
     /// Yes or no, as [`pi_rpc::UiAnswer::Confirmed`].
     Confirm { message: String },
     /// A line of text, as [`pi_rpc::UiAnswer::Value`].
     Write { placeholder: Option<String> },
-    /// Only its own view takes the answer: a long text to edit, a list with
-    /// several choices, or a question for the terminal.
+    /// Only its own view takes the answer: a long text to edit, or a question
+    /// for the terminal.
     OpenSession,
 }
 
@@ -222,9 +225,8 @@ impl SessionView {
         };
         let (title, kind) = match &dialog.method {
             UiMethod::Select { title, options } => {
-                // Each choice of a multi-select asks the same list again.
                 let kind = if options.iter().any(|o| checkbox_option(o).is_some()) {
-                    QuestionKind::OpenSession
+                    QuestionKind::Several(options.clone())
                 } else {
                     QuestionKind::Choose(options.clone())
                 };
@@ -282,7 +284,7 @@ impl SessionView {
         let dialog = dialog.filter(|dialog| dialog.id == question.id);
         let rows: Vec<(bool, &str)> = match dialog.map(|dialog| &dialog.method) {
             Some(UiMethod::Select { options, .. }) => match question.kind {
-                QuestionKind::OpenSession => {
+                QuestionKind::Several(_) => {
                     options.iter().filter_map(|o| checkbox_option(o)).collect()
                 }
                 _ => options.iter().map(|option| (false, &option[..])).collect(),
@@ -326,19 +328,23 @@ impl SessionView {
             same.map(|_| asked)
         });
         let about = told.or(choice).and_then(|asked| asked.context.clone());
-        let asks_several = matches!(question.kind, QuestionKind::OpenSession);
         QuestionContext {
             step: found
                 .map(|(feed, at)| (at + 1, feed.questions.len()))
                 .filter(|(_, total)| *total > 1),
-            several: asks_several
-                && match dialog {
-                    Some(dialog) => matches!(dialog.method, UiMethod::Select { .. }),
-                    None => told.is_some_and(|told| told.multi),
-                },
+            several: dialog.is_none() && told.is_some_and(|told| told.multi),
             options,
             about: about.unwrap_or_default(),
         }
+    }
+
+    /// Whether its session is on record as waiting on a questionnaire, also
+    /// between two of its questions.
+    ///
+    /// It is the id [`Self::question`] gives it while no dialog of its shows.
+    pub(crate) fn on_a_questionnaire(&self) -> Option<String> {
+        let feed = self.desktop.sections().questionnaire()?;
+        Some(feed.opened_at.clone())
     }
 
     /// The arguments of the tool call `id` of the conversation on screen.

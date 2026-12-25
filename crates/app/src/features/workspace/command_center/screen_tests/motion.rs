@@ -125,7 +125,7 @@ fn a_press_answers_what_it_began_on_as_it_moves(cx: &mut TestAppContext) {
         click_count: 1,
         first_mouse: false,
     });
-    home.keys("2");
+    home.keys("escape 2");
     home.after(50);
     assert!(home.shows(OUTLINE));
     home.cx.simulate_event(gpui_kit::MouseUpEvent {

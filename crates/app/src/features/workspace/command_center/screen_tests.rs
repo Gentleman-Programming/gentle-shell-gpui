@@ -1,7 +1,9 @@
 //! The Command center used as a person does: by its fields, its buttons and
 //! the keyboard. What reached an agent is what its backend read.
 
+mod answering;
 mod glance;
+mod keyboard;
 mod map;
 mod motion;
 mod one_input;
@@ -406,7 +408,7 @@ fn the_list_is_numbered_and_later_goes_last(cx: &mut TestAppContext) {
     );
     assert!(listed[1].starts_with("2. Deploy: Where to?"), "{listed:?}");
 
-    home.types("1");
+    home.types("a 1");
     assert!(home.shows("command-center-row-1"), "writing: a 1 is text");
     home.keys("tab");
     home.keys("1");
@@ -579,13 +581,13 @@ fn a_click_on_a_question_that_just_changed_sends_nothing(cx: &mut TestAppContext
 #[gpui::test]
 fn what_cannot_be_answered_here_offers_to_open(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
-    home.ask(
-        ONE,
-        "m",
-        select(&["[ ] Here", "[x] There", "Done", "Type something."]),
-    );
+    let long = UiMethod::Editor {
+        title: "Edit the plan".into(),
+        prefill: None,
+    };
+    home.ask(ONE, "m", long);
     home.click("command-center-row-1");
-    home.says("Answer it in its own tab");
+    home.says("Only its own tab can take this answer");
     assert!(!home.shows("command-center-option-0"));
     home.click("command-center-open");
     act(&home.workspace, &mut home.cx, |_, _, _| ());
@@ -995,7 +997,7 @@ fn a_press_answers_the_question_it_began_on(cx: &mut TestAppContext) {
         click_count: 1,
         first_mouse: false,
     });
-    home.keys("2");
+    home.keys("escape 2");
     home.says("2 of 3 for you");
     home.cx.simulate_event(gpui_kit::MouseUpEvent {
         button,

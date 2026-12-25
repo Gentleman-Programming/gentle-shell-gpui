@@ -292,10 +292,10 @@ fn a_session_is_found_by_its_name(cx: &mut TestAppContext) {
     assert!(home.shows("command-center-row-1"), "still the list");
     home.redraw();
     assert!(home.heard_of("command-center-card").is_empty());
-    home.says("No session is called “quiet 31”");
+    home.says("Nothing matches “quiet 31”");
     home.click("command-center-find-clear");
     home.redraw();
-    home.quiet_about("No session is called");
+    home.quiet_about("Nothing matches");
     let cards = home.labels("command-center-card");
     assert_eq!(cards, ["1. One, needs you, A"]);
     assert_eq!(home.message(), "for the message");

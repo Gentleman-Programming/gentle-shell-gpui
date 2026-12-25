@@ -441,7 +441,7 @@ impl Workspace {
                         this.show_folder(folder.clone(), window, cx);
                         if let Some(message) = message {
                             this.show_command_center(window, cx);
-                            this.start_with(&message, window, cx);
+                            this.start_with(&message, this.current, window, cx);
                             return;
                         }
                         // "Open Gentle Shell in this folder": a workspace that
@@ -453,7 +453,7 @@ impl Workspace {
                     ExplorerEvent::OpenTerminal(folder) => {
                         this.show_folder(folder.clone(), window, cx);
                         if let Some(message) = message {
-                            this.start_with(&message, window, cx);
+                            this.start_with(&message, this.current, window, cx);
                         }
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }

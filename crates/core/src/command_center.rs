@@ -168,6 +168,26 @@ pub struct SessionEntry<K> {
     /// Since when it waits for an answer, in Unix milliseconds, only when
     /// that is known.
     pub since: Option<u64>,
+    /// What else a search finds it by, while there is one: what it asks and
+    /// what its subagents are about.
+    pub about: Vec<String>,
+}
+
+impl<K> SessionEntry<K> {
+    /// Whether a search for `query` finds it by itself: by its name, where it
+    /// is or what it is [about](Self::about).
+    pub fn found_by(&self, query: &str) -> bool {
+        let machine = self.machine.as_ref().map(|machine| &machine.name);
+        let about = self.about.iter().chain(machine);
+        let mut said = about.chain([&self.title, &self.workspace.name]);
+        said.any(|said| finds(query, said))
+    }
+}
+
+/// Whether `text` has what a search for `query` looks for, whatever its case
+/// and accents.
+pub fn finds(query: &str, text: &str) -> bool {
+    plain(text).contains(&plain(query.trim()))
 }
 
 /// How many sessions there are in each state that has any. One whose
@@ -305,6 +325,13 @@ impl<K: Clone + PartialEq> ForYou<K> {
             self.put_off.push(waiting.clone());
             self.waiting.push(waiting);
         }
+    }
+
+    /// Undoes [`Self::later`]: `key` has again its place among the
+    /// `sessions`.
+    pub fn undo_later(&mut self, key: &K, sessions: &[SessionEntry<K>]) {
+        self.put_off.retain(|old| old.key != *key);
+        self.update(sessions);
     }
 
     /// The session `from` goes by `to` now.
@@ -555,8 +582,8 @@ impl<K: Clone + Eq + Hash> Folds<K> {
     /// whatever it does, and so do the others of its box: the place one
     /// leaves goes to the next one that comes, or closes once none is held.
     ///
-    /// A `query` shows the sessions whose title has it as cards, and nothing
-    /// else; it leaves the map as it was. A blank one is none.
+    /// A `query` shows the sessions it finds as cards, and nothing else; it
+    /// leaves the map as it was. A blank one is none.
     pub fn boxes<'a>(
         &mut self,
         sessions: &'a [SessionEntry<K>],
@@ -565,10 +592,10 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         chosen: Option<&K>,
         held: &[K],
     ) -> Vec<MachineBox<'a, K>> {
-        let query = plain(query.trim());
+        let query = query.trim();
         let mut machines: Vec<(Option<&Site>, Vec<&SessionEntry<K>>)> = Vec::new();
         for session in sessions {
-            if !query.is_empty() && !plain(&session.title).contains(&query) {
+            if !query.is_empty() && !session.found_by(query) {
                 continue;
             }
             let site = session.machine.as_ref();
@@ -1842,6 +1869,7 @@ mod tests {
             subagents: 0,
             asked_at: None,
             since: None,
+            about: Vec::new(),
         }
     }
 
@@ -2061,6 +2089,8 @@ mod tests {
         more.push(asking(4, Some(40)));
         list.update(&more);
         assert_eq!(order(&list), [4, 3, 2, 1]);
+        list.undo_later(&1, &more);
+        assert_eq!(order(&list), [1, 4, 3, 2]);
     }
 
     #[test]
@@ -2624,7 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_finds_folded_sessions_by_title() {
+    fn a_search_finds_folded_sessions_by_what_they_are_about() {
         let mut sessions: Vec<_> = (1..=6)
             .map(|key| session(key, SessionState::Idle))
             .collect();
@@ -2636,8 +2666,10 @@ mod tests {
             assert_eq!(found(&sessions, query), ["here: 1 2 3 4"]);
         }
         assert!(found(&sessions, "nothing").is_empty());
-        // Only the title counts, not the workspace.
-        assert!(found(&sessions, "web").is_empty());
+        assert_eq!(found(&sessions, "web"), ["here: 7"]);
+        sessions[4].about = vec!["Where do we deploy?".into(), "Explore 1".into()];
+        assert_eq!(found(&sessions, "deploy"), ["here: 5"]);
+        assert_eq!(found(&sessions, "explore"), ["here: 5"]);
         assert_eq!(found(&sessions, "  "), ["here: +7"]);
     }
 

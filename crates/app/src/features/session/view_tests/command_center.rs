@@ -164,7 +164,7 @@ fn the_question_says_how_it_is_answered(cx: &mut TestAppContext) {
         (
             select(&["[ ] Rust", "[x] Go", "Done"]),
             "Pick one",
-            QuestionKind::OpenSession,
+            QuestionKind::Several(vec!["[ ] Rust".into(), "[x] Go".into(), "Done".into()]),
         ),
     ];
     for (n, (method, ..)) in kinds.iter().enumerate() {

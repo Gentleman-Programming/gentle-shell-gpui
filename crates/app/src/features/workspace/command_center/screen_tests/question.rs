@@ -8,7 +8,7 @@ const WHAT: &str = "What do we keep?";
 
 impl Home {
     /// `n`'s feed: its session waits on these questions, asked in one go.
-    fn questionnaire(&mut self, n: usize, questions: Value) {
+    pub(super) fn questionnaire(&mut self, n: usize, questions: Value) {
         let agent = self.agents[n].clone();
         self.cx
             .update(|_, cx| agent.update(cx, |agent, _| agent.open_feed()));
@@ -27,7 +27,7 @@ fn pending(questions: Value) -> Value {
         "openedAt": "2026-12-25T10:00:00.000Z"})
 }
 
-fn titled(title: &str, options: &[&str]) -> UiMethod {
+pub(super) fn titled(title: &str, options: &[&str]) -> UiMethod {
     UiMethod::Select {
         title: title.into(),
         options: options.iter().map(|option| (*option).into()).collect(),
@@ -97,8 +97,8 @@ fn a_question_that_matches_no_single_one_says_nothing_more(cx: &mut TestAppConte
     home.quiet_about(" of 2");
 }
 
-/// A list that takes several is shown, with what is marked, and answered in
-/// its own tab: each mark there is another round of the same question.
+/// A list that takes several is shown with what is marked and what each option
+/// means. One that waits in the terminal is answered in its own tab.
 #[gpui::test]
 fn a_list_that_takes_several_is_shown(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
@@ -110,10 +110,17 @@ fn a_list_that_takes_several_is_shown(cx: &mut TestAppContext) {
     home.says("Question 1 of 2");
     home.says("Text, What was written, chosen");
     home.says("Files, not chosen");
-    home.quiet_about("Done");
-    home.says("It takes several options at once");
-    assert!(home.cx.debug_bounds("command-center-option-0").is_none());
+    home.quiet_about("in its own tab");
     assert!(home.sent(ONE, 0).is_empty());
+
+    home.questionnaire(TWO, two(WHERE));
+    past_the_grace(&mut home.cx);
+    home.redraw();
+    home.click("command-center-card-1");
+    home.redraw();
+    home.says("Files, not chosen");
+    home.says("It takes several options at once");
+    assert!(!home.shows("command-center-option-0"));
 }
 
 /// S30: what the agent said about the question it asks, over its options and
@@ -169,6 +176,71 @@ fn a_question_says_what_the_agent_told_about_it(cx: &mut TestAppContext) {
     home.quiet_about("the end");
     home.click("command-center-option-0");
     assert_eq!(home.sent(ONE, 1), [json!(["a", "Disk"])]);
+}
+
+/// With all it can say about it, every option and what is under them comes in
+/// sight as the keyboard gets there, whatever the window and the interface
+/// size. The next question is read from its top.
+#[gpui::test]
+fn the_keyboard_brings_every_option_in_sight(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    let labels = ["One way", "Two ways", "Three ways", "Four ways"];
+    let options = [&labels[..], &["Type something."]].concat();
+    home.ask(ONE, "a", titled(&format!("Drafts: {WHERE}"), &options));
+    home.ask(TWO, "t", titled("Another?", &["Up"]));
+    let long = "what there is to know about it, ".repeat(9);
+    let means = labels.map(|label| json!({"label": label, "description": &long[..90]}));
+    let asks = json!([{"question": WHERE, "header": "Drafts", "multi": false, "custom": true,
+        "options": means, "context": {"happening": long, "done": long, "risk": long,
+        "recommendation": long, "ifUnanswered": long}}]);
+    home.questionnaire(ONE, asks);
+    for (width, height, scale) in [
+        (1440., 900., 1.),
+        (1440., 900., 1.5),
+        (800., 600., 1.),
+        (560., 600., 1.5),
+    ] {
+        let what = format!("{width}x{height} at {scale}");
+        home.cx.simulate_resize(size(px(width), px(height)));
+        home.cx
+            .update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale));
+        let settle = |home: &mut Home| (0..4).for_each(|_| home.redraw());
+        let seen = |home: &mut Home, part: &'static str| {
+            let (screen, at) = (home.bounds("command-center"), home.bounds(part));
+            assert!(
+                at.top() >= screen.top() && at.bottom() <= screen.bottom(),
+                "{what}: {part} {at:?} in {screen:?}"
+            );
+        };
+        home.keys("escape");
+        settle(&mut home);
+        home.keys("1");
+        settle(&mut home);
+        seen(&mut home, "command-center-title");
+        home.keys("4");
+        settle(&mut home);
+        seen(&mut home, "command-center-option-3");
+        home.keys("1");
+        settle(&mut home);
+        seen(&mut home, "command-center-option-0");
+        home.keys("4 tab tab");
+        settle(&mut home);
+        seen(&mut home, "command-center-later");
+        // Any letter goes on in the field.
+        home.types("x");
+        settle(&mut home);
+        seen(&mut home, "command-center-message");
+        home.keys("backspace");
+    }
+    home.keys("escape 1 4 enter");
+    (0..4).for_each(|_| home.redraw());
+    assert_eq!(home.sent(ONE, 1), [json!(["a", "Four ways"])]);
+    assert_eq!(home.talks_to(), "Two");
+    let (screen, title) = (
+        home.bounds("command-center"),
+        home.bounds("command-center-title"),
+    );
+    assert!(title.top() >= screen.top(), "{title:?} in {screen:?}");
 }
 
 /// The same for a choice, whose dialog has the question alone for a title.

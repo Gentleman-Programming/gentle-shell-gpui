@@ -27,6 +27,12 @@ impl Workspace {
     /// Show the Command center in the place of the shown tab, which stays as
     /// it is behind it.
     pub(super) fn show_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab that was never shown is none the user came from.
+        let from = self.home.is_none().then(|| {
+            let tab = self.tab().filter(|tab| tab.is_built())?;
+            let keyboard = window.focused(cx);
+            Some((tab.id, keyboard.map(|keyboard| keyboard.downgrade())))
+        });
         self.close_popups(window, cx);
         self.clear_tab_selection(cx);
         self.finish_workspace_rename(true, window, cx);
@@ -40,7 +46,12 @@ impl Workspace {
         }
         self.sync_command_center(cx);
         if let Some((view, _)) = &self.command_center {
-            view.update(cx, |view, cx| view.shown(window, cx));
+            view.update(cx, |view, cx| {
+                if let Some(from) = from {
+                    view.came_from = from;
+                }
+                view.shown(window, cx)
+            });
         }
         // One selection: the Command center, not a machine.
         self.selected_machine = None;
@@ -48,6 +59,24 @@ impl Workspace {
         crate::features::browser::reclaim_keyboard(window);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Show the Command center, or go back from it to the tab the user came
+    /// from, with the keyboard where it was. With that one closed, it stays.
+    pub(super) fn toggle_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.is_none() || self.selected_machine.is_some() {
+            self.show_command_center(window, cx);
+            return;
+        }
+        let view = self.command_center.as_ref().map(|(view, _)| view);
+        let Some((tab, keyboard)) = view.and_then(|view| view.read(cx).came_from.clone()) else {
+            return;
+        };
+        self.go_to_tab(tab, window, cx);
+        let keyboard = keyboard.and_then(|keyboard| keyboard.upgrade());
+        if let Some(keyboard) = keyboard.filter(|_| self.home.is_none()) {
+            keyboard.focus(window, cx);
+        }
     }
 
     fn on_command_center(
@@ -58,7 +87,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            CommandCenterEvent::NewSession(text) => self.start_with(text, window, cx),
+            CommandCenterEvent::NewSession(text, space) => {
+                let sites = self.spaces.iter().map(all_sessions::space_site);
+                let place = |id: &String| sites.clone().position(|site| site.id == *id);
+                let space = space.as_ref().and_then(place).unwrap_or(self.current);
+                self.start_with(text, space, window, cx)
+            }
             CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
             CommandCenterEvent::OpenBehind(key, text) => {
                 self.open_behind(key, window, cx);
@@ -84,10 +118,16 @@ impl Workspace {
         }
     }
 
-    /// Send `text` to a new session of the shown workspace, in a tab that
+    /// Send `text` to a new session of the workspace `space`, in a tab that
     /// waits behind the Command center. With no workspace it waits for the
     /// folder the explorer asks for.
-    pub(super) fn start_with(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_with(
+        &mut self,
+        text: &str,
+        space: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((view, _)) = &self.command_center else {
             return;
         };
@@ -101,7 +141,8 @@ impl Workspace {
             });
             return;
         }
-        let pane = self.new_agent_pane(self.root(), None, None, false, window, cx);
+        let root = self.spaces[space].root.clone();
+        let pane = self.new_agent_pane(root, None, None, false, window, cx);
         let Some(agent) = self.pane_agent(pane, cx) else {
             return;
         };
@@ -111,7 +152,7 @@ impl Workspace {
             view.update(cx, |view, cx| view.not_started(why, cx));
             return;
         }
-        self.add_pane_tab(pane, window, cx);
+        self.push_tab_in(space, pane);
         self.schedule_save(cx);
         view.update(cx, |view, cx| {
             view.sent_to_new(SessionKey::Pane(pane), &agent, text, window, cx)
@@ -130,9 +171,9 @@ impl Workspace {
             _ => None,
         });
         let agents = agents.collect();
-        let workspace = spaces.into_iter().nth(self.current);
-        let workspace = workspace.map(|space| space.name);
-        view.update(cx, |view, cx| view.sync(sessions, agents, workspace, cx));
+        view.update(cx, |view, cx| {
+            view.sync(sessions, agents, spaces, self.current, cx)
+        });
     }
 
     pub(super) fn render_command_center(&self, cx: &mut Context<Self>) -> AnyElement {

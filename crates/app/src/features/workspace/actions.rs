@@ -310,6 +310,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.home.is_some()
+            && self.selected_machine.is_none()
+            && let Some((view, _)) = &self.command_center
+        {
+            view.update(cx, |view, cx| view.focus_message(window, cx));
+            return;
+        }
         // For other pane kinds this focuses the active pane.
         self.focus_active(window, cx);
         // An agent hands the keyboard to a waiting question; this asks for

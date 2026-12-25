@@ -13,13 +13,13 @@ mod motion;
 mod traffic;
 mod view;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gentle_core::command_center::{
-    ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Traffic, one_line,
+    ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Site, Traffic, one_line,
 };
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
@@ -30,7 +30,7 @@ use pi_rpc::UiAnswer;
 use crate::features::remote::{self, MachineState};
 use crate::features::session::SessionView;
 use crate::features::session::command_center::{
-    NotTaken, QuestionKind, SessionQuestion, SessionSubagent, Taken,
+    NotTaken, QuestionKind, SessionQuestion, SessionSubagent, Taken, checkbox_option,
 };
 use crate::features::workspace::SessionKey;
 use crate::shared::language;
@@ -38,6 +38,9 @@ use map::Map;
 use motion::Turn;
 
 pub use view::needs_you_text;
+
+/// The number keys, from 1: past them nothing has a number.
+const KEYS: usize = 9;
 
 /// The most letters drawn and read out of a text that takes one line or two.
 const LINE_MOST: usize = 400;
@@ -50,9 +53,10 @@ const COUNTS_EVERY: Duration = Duration::from_secs(60);
 
 /// What it asks of the window.
 pub enum CommandCenterEvent {
-    /// Send this to a new session of the shown workspace, which answers with
+    /// Send this to a new session of that workspace, by its [`Site`]'s id, or
+    /// of the shown one. The window answers with
     /// [`CommandCenter::sent_to_new`] or [`CommandCenter::not_started`].
-    NewSession(String),
+    NewSession(String, Option<String>),
     /// Show a session in its tab.
     Open(SessionKey),
     /// Give a session with no tab open its own, behind this screen, and this
@@ -66,9 +70,11 @@ pub struct CommandCenter {
     /// The agents of those whose tab is built. Weak: a closed tab's agent
     /// must stop.
     agents: HashMap<SessionKey, WeakEntity<SessionView>>,
-    /// The workspace a new session opens in; none while there is no
-    /// workspace.
-    workspace: Option<String>,
+    /// The open workspaces, and the one shown.
+    workspaces: Vec<Site>,
+    workspace: usize,
+    /// The one a new session goes to, by its id, when it isn't the one shown.
+    new_in: Option<String>,
     for_you: ForYou<SessionKey>,
     /// The session being read, which is also the one talked to; none is a
     /// new session, with the list in the panel.
@@ -108,6 +114,14 @@ pub struct CommandCenter {
     /// The lists of news whose every session shows, not only the first ones.
     all_news: Vec<SessionState>,
     panel_focus: FocusHandle,
+    /// The options of a question that have a number.
+    option_focus: [FocusHandle; KEYS],
+    /// The parts of the panel that hold its buttons ([`Part`]).
+    part_focus: [FocusHandle; 3],
+    /// What has the keyboard, once it was brought in sight.
+    in_sight: Rc<RefCell<Option<FocusHandle>>>,
+    /// The scroll of the panel, when it is beside the map.
+    panel_scroll: ScrollHandle,
     /// The field that had the keyboard when it last was here, or the panel.
     had_keyboard: Option<FocusHandle>,
     /// The key or the click under way, until something is sent with it.
@@ -137,6 +151,9 @@ pub struct CommandCenter {
     /// Where the map was in that column on the last frame, until the user
     /// goes to another session.
     map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The tab the user came from, by its id, and what had the keyboard there:
+    /// the window goes back to them.
+    pub came_from: Option<(usize, Option<WeakFocusHandle>)>,
 }
 
 /// A conversation to write to: the one the session `key` showed when it was
@@ -192,6 +209,25 @@ struct Chosen {
     /// The question being read: another one takes its place only when the
     /// user asks for it.
     reading: Option<SessionQuestion>,
+    /// That one was answered here, and it isn't the last its session asks in
+    /// one go: the next one takes its place.
+    answered: Option<Answered>,
+}
+
+struct Answered {
+    /// Its session's run was seen going on, or that questionnaire on record:
+    /// once that is over there is no next one.
+    ran: bool,
+    listed: Option<String>,
+}
+
+/// The parts of the panel that hold buttons, over and under its options.
+#[derive(Clone, Copy)]
+enum Part {
+    About,
+    /// What ends a list of several.
+    Ends,
+    Actions,
 }
 
 struct Said {
@@ -216,6 +252,8 @@ struct OwnWords {
     /// The list, already answered.
     list: SessionQuestion,
     text: String,
+    /// Its session asks more after it.
+    more: bool,
     /// Its run was seen going on: once it ends, that question won't come.
     ran: bool,
     /// The sessions behind it when the list was answered: the next one to
@@ -244,6 +282,8 @@ struct Note {
     open: Option<SessionKey>,
     /// The session whose question the message didn't answer, if it has one.
     to: Option<SessionKey>,
+    /// The session left for later, to take that back.
+    later: Option<SessionKey>,
 }
 
 impl Note {
@@ -253,15 +293,14 @@ impl Note {
             refused: false,
             open: None,
             to: None,
+            later: None,
         }
     }
 
     fn refused(text: String) -> Self {
         Self {
-            text,
             refused: true,
-            open: None,
-            to: None,
+            ..Self::said(text)
         }
     }
 }
@@ -273,6 +312,8 @@ enum Standing {
     Current,
     /// The words written for it are on their way.
     Passing,
+    /// It was answered, and the next one of the same go comes.
+    Answered,
     /// What is being read waits for no answer any more.
     Gone,
     /// It asks something the user hasn't gone to yet.
@@ -299,7 +340,9 @@ impl CommandCenter {
         Self {
             sessions: Vec::new(),
             agents: HashMap::new(),
-            workspace: None,
+            workspaces: Vec::new(),
+            workspace: 0,
+            new_in: None,
             for_you: ForYou::default(),
             chosen: None,
             message,
@@ -320,6 +363,11 @@ impl CommandCenter {
             all_tasks: false,
             all_news: Vec::new(),
             panel_focus: cx.focus_handle(),
+            option_focus: std::array::from_fn(|_| cx.focus_handle()),
+            part_focus: std::array::from_fn(|_| cx.focus_handle()),
+            in_sight: Rc::default(),
+            panel_scroll: ScrollHandle::new(),
+            came_from: None,
             had_keyboard: None,
             press: None,
             drawn: (None, None, None),
@@ -339,17 +387,21 @@ impl CommandCenter {
     }
 
     /// Take the open `sessions`, the `agents` of those with a built tab, and
-    /// the `workspace` a new one opens in. The choice and the text stay.
+    /// the `workspaces` with the shown one. The choice and the text stay.
     pub fn sync(
         &mut self,
         sessions: Vec<SessionEntry<SessionKey>>,
         agents: HashMap<SessionKey, WeakEntity<SessionView>>,
-        workspace: Option<String>,
+        workspaces: Vec<Site>,
+        shown: usize,
         cx: &mut Context<Self>,
     ) {
         self.sessions = sessions;
         self.agents = agents;
-        self.workspace = workspace;
+        self.workspaces = workspaces;
+        self.workspace = shown;
+        let there = |id: &mut String| self.workspaces.iter().all(|site| site.id != *id);
+        self.new_in.take_if(there);
         self.follow_opened(cx);
         let put_off = self.for_you.put_off().map(|key| self.talk(key, cx));
         let closed: Vec<_> = put_off
@@ -397,10 +449,28 @@ impl CommandCenter {
         talks
     }
 
+    /// The workspace a new session goes to; none while there is none.
+    fn new_in(&self) -> Option<&Site> {
+        let chosen = self.new_in.as_ref();
+        let mut workspaces = self.workspaces.iter();
+        let chosen = chosen.and_then(|id| workspaces.find(|site| site.id == *id));
+        chosen.or(self.workspaces.get(self.workspace))
+    }
+
+    /// What a session is called, with where it is when another one is called
+    /// the same.
+    fn called(&self, entry: &SessionEntry<SessionKey>) -> String {
+        let mut others = self.sessions.iter().filter(|other| other.key != entry.key);
+        match others.any(|other| other.title == entry.title) {
+            true => format!("{} · {}", entry.title, view::place(entry)),
+            false => entry.title.clone(),
+        }
+    }
+
     /// Keep the name `talk` goes by, while it is there to have one.
     fn name(&mut self, talk: &Talk, cx: &App) {
         if self.place(talk, cx) == Place::Here
-            && let Some(title) = self.entry(&talk.key).map(|entry| entry.title.clone())
+            && let Some(title) = self.entry(&talk.key).map(|entry| self.called(entry))
         {
             self.titles.insert(talk.clone(), title);
         }
@@ -457,6 +527,7 @@ impl CommandCenter {
         self.move_talk(&from, &to);
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = None;
+            chosen.answered = None;
             chosen.to.subagent = None;
         }
     }
@@ -477,6 +548,7 @@ impl CommandCenter {
             if let Some(chosen) = &mut self.chosen
                 && !(written && chosen.reading.is_some())
             {
+                chosen.answered = None;
                 chosen.reading = asks;
             }
         }
@@ -499,6 +571,11 @@ impl CommandCenter {
         let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
         for of in chosen.chain(returned).filter(|of| of.talk == *from) {
             of.talk = to.clone();
+        }
+        if let Some(note) = &mut self.note
+            && note.later.as_ref() == Some(&from.key)
+        {
+            note.later = Some(to.key.clone());
         }
         if let Some(title) = self.titles.remove(from) {
             self.titles.insert(to.clone(), title);
@@ -544,7 +621,7 @@ impl CommandCenter {
     }
 
     /// The keyboard goes to the message being written.
-    fn focus_message(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_message(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.message.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -627,7 +704,8 @@ impl CommandCenter {
     /// Whether `note` only says that something was sent, and it got there.
     fn passes(&self, note: &Note) -> bool {
         let to = note.to.as_ref().or(note.open.as_ref());
-        !note.refused && !self.on_the_way.iter().any(|way| Some(&way.key) == to)
+        let undone = note.later.is_some();
+        !note.refused && !undone && !self.on_the_way.iter().any(|way| Some(&way.key) == to)
     }
 
     /// What time changes on screen: what was sent isn't news for long, and the
@@ -731,6 +809,7 @@ impl CommandCenter {
         let asks = self.asks_in(talk, cx);
         match (&chosen.reading, asks) {
             (Some(reading), _) if self.passing(talk, &reading.id) => Standing::Passing,
+            (Some(_), _) if chosen.answered.is_some() => Standing::Answered,
             (Some(reading), Some(asks)) if reading.id == asks.id => Standing::Current,
             (Some(_), _) => Standing::Gone,
             (None, Some(_)) => Standing::New,
@@ -747,7 +826,7 @@ impl CommandCenter {
     // ── Pressing ────────────────────────────────────────────────────────────
 
     fn on_screen(&self) -> OnScreen {
-        let Some(Chosen { to, reading }) = &self.chosen else {
+        let Some(Chosen { to, reading, .. }) = &self.chosen else {
             return (None, None, None);
         };
         let (talk, subagent) = to.id();
@@ -820,8 +899,11 @@ impl CommandCenter {
         let was = self.recipient();
         self.chosen = to.map(|to| Chosen {
             reading: self.to_read(&to.talk, cx),
+            answered: None,
             to,
         });
+        self.new_in = None;
+        self.panel_scroll.set_offset(Point::default());
         self.note = None;
         self.all_said = false;
         self.all_about = false;
@@ -844,6 +926,12 @@ impl CommandCenter {
         cx.notify();
     }
 
+    /// Start a new session in the workspace `id` with what is written.
+    fn choose_new_in(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_to(None, window, cx);
+        self.new_in = Some(id);
+    }
+
     /// Leave the question being read for what the session asks now. What is
     /// written stays, for the user to say whether it answers it.
     fn read_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -852,6 +940,7 @@ impl CommandCenter {
         };
         let reading = self.asks_in(&talk, cx);
         if let Some(chosen) = &mut self.chosen {
+            chosen.answered = None;
             chosen.reading = reading;
         }
         self.all_about = false;
@@ -864,11 +953,33 @@ impl CommandCenter {
         cx.notify();
     }
 
+    /// Leave the chosen session for the end of the list, which says so and
+    /// takes it back.
     pub(crate) fn later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(talk) = self.target() {
-            self.for_you.later(&talk.key);
-        }
+        let Some(talk) = self.target() else {
+            return;
+        };
+        self.for_you.later(&talk.key);
         self.choose(None, window, cx);
+        let said = language::text(cx, "command_center.put_off").replace("{}", &self.title(&talk));
+        self.note = Some(Note {
+            later: Some(talk.key),
+            ..Note::said(said)
+        });
+    }
+
+    /// The session `key` isn't left for later any more: it has its place, and
+    /// it is open again.
+    fn undo_later(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pressed() {
+            return;
+        }
+        self.note = None;
+        if self.entry(key).is_some() {
+            self.for_you.undo_later(key, &self.sessions);
+            self.choose(Some(key.clone()), window, cx);
+        }
+        cx.notify();
     }
 
     /// Whether the keyboard is on one of its fields.
@@ -877,29 +988,49 @@ impl CommandCenter {
         self.message_focused(window, cx) || search.is_focused(window)
     }
 
-    /// Esc leaves the chosen one. Off the fields, 1 to 9 open that session of
-    /// the list, and any other letter starts a message.
+    /// Esc empties the search, or leaves the chosen one. With nothing written,
+    /// 1 to 9 open that session of the list; off the fields they go to that
+    /// option of the question, and any other letter starts a message.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = &keystroke.modifiers;
-        let searching = self.writing(window, cx) && !self.message_focused(window, cx);
-        if keystroke.key == "escape" && !modifiers.modified() && !searching {
-            if self.chosen.is_some() {
+        if keystroke.key == "escape" && !modifiers.modified() {
+            let search = self.map.search.read(cx);
+            if search.focus_handle(cx).is_focused(window) && !search.value().is_empty() {
+                cx.stop_propagation();
+                self.clear_search(window, cx);
+            } else if self.chosen.is_some() || self.new_in.is_some() {
                 cx.stop_propagation();
                 self.choose(None, window, cx);
             }
             return;
         }
         let command = modifiers.control || modifiers.platform || modifiers.function;
-        if self.writing(window, cx) || command {
+        // The empty field of the list is where the user is when they come.
+        let listed = self.chosen.is_none() && self.message_focused(window, cx);
+        let empty = listed && self.message.read(cx).value().is_empty();
+        if (self.writing(window, cx) && !empty) || command {
             return;
         }
-        if let Ok(number) = keystroke.key.parse::<usize>() {
-            let at = number.checked_sub(1);
-            if let Some(key) = at.and_then(|at| self.for_you.keys().nth(at)).cloned() {
+        let number = keystroke.key.parse::<usize>().ok();
+        if let Some(at) = number.and_then(|number| number.checked_sub(1)) {
+            let listed = self.for_you.keys().nth(at).cloned();
+            if self.chosen.is_some() {
+                if at < self.numbered(cx) {
+                    cx.stop_propagation();
+                    self.option_focus[at].focus(window, cx);
+                    cx.notify();
+                    return;
+                }
+            } else if let Some(key) = listed {
                 cx.stop_propagation();
                 self.choose(Some(key), window, cx);
+                // Its options take numbers too.
+                self.panel_focus.focus(window, cx);
+                return;
             }
+        }
+        if empty {
             return;
         }
         let typed = keystroke.key_char.clone();
@@ -911,18 +1042,35 @@ impl CommandCenter {
         }
     }
 
+    /// How many options of the question being read have a number.
+    fn numbered(&self, cx: &App) -> usize {
+        let question = self
+            .read()
+            .filter(|_| self.standing(cx) == Standing::Current);
+        match question.map(|(_, question)| question.kind) {
+            Some(QuestionKind::Choose(options)) => {
+                let options = options.iter().filter(|option| *option != OWN_WORDS);
+                options.count().min(KEYS)
+            }
+            Some(QuestionKind::Several(options)) => {
+                let options = options.iter().filter_map(|option| checkbox_option(option));
+                options.count().min(KEYS)
+            }
+            _ => 0,
+        }
+    }
+
     // ── Talking ─────────────────────────────────────────────────────────────
 
     /// The question that what is written answers: the one being read, when it
     /// takes the user's own words.
     fn answering(&self) -> Option<(Talk, SessionQuestion)> {
         let (talk, question) = self.read()?;
-        let takes = match &question.kind {
-            QuestionKind::Write { .. } => true,
-            QuestionKind::Choose(options) => takes_own_words(options),
-            _ => false,
-        };
-        (takes && !self.passing(&talk, &question.id)).then_some((talk, question))
+        let takes =
+            takes_own_words(&question) || matches!(question.kind, QuestionKind::Write { .. });
+        let answered = self.chosen.as_ref()?.answered.is_some();
+        let waits = !answered && !self.passing(&talk, &question.id);
+        (takes && waits).then_some((talk, question))
     }
 
     /// What the empty field says: who gets it, and whether it answers.
@@ -956,13 +1104,15 @@ impl CommandCenter {
             return;
         }
         self.note = None;
+        // Also with the button, to go on writing.
+        self.focus_message(window, cx);
         cx.notify();
         if let Some((talk, question)) = self.answering() {
             self.answer_written(talk, question, text, window, cx);
             return;
         }
         let Some(Recipient { talk, .. }) = self.recipient() else {
-            cx.emit(CommandCenterEvent::NewSession(text));
+            cx.emit(CommandCenterEvent::NewSession(text, self.new_in.clone()));
             return;
         };
         let why = match self.place(&talk, cx) {
@@ -978,6 +1128,26 @@ impl CommandCenter {
             Place::Closed => "command_center.closed",
         };
         self.note = Some(Note::refused(language::text(cx, why)));
+    }
+
+    /// Send what was written for a question that went as a message.
+    fn send_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.message.read(cx).value().trim().to_string();
+        if !self.may_act() || text.is_empty() {
+            return;
+        }
+        let here = self
+            .target()
+            .filter(|talk| self.place(talk, cx) == Place::Here);
+        let Some(agent) = here.and_then(|talk| self.agent(&talk.key)) else {
+            return;
+        };
+        if let Some(chosen) = &mut self.chosen {
+            chosen.reading = None;
+        }
+        self.focus_message(window, cx);
+        self.give(&agent, &text, window, cx);
+        cx.notify();
     }
 
     /// The session talked to has its tab now: send it `text`.
@@ -1196,8 +1366,9 @@ impl CommandCenter {
     ) {
         self.follow_message(None, key.clone(), agent, text, cx);
         self.clear(text, window, cx);
-        let workspace = self.workspace.as_deref().unwrap_or_default();
-        let said = language::text(cx, "command_center.sent_new").replace("{}", workspace);
+        let workspace = self.new_in().map(|site| site.name.clone());
+        let said = language::text(cx, "command_center.sent_new")
+            .replace("{}", &workspace.unwrap_or_default());
         self.fading = None;
         self.note = Some(Note {
             open: Some(key),
@@ -1225,6 +1396,7 @@ impl CommandCenter {
         let was = self.recipient();
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = reading;
+            chosen.answered = None;
             chosen.to.subagent = None;
         }
         self.turn(was, window, cx);
@@ -1248,8 +1420,8 @@ impl CommandCenter {
     }
 
     /// Answer the question being read with one of its options, said as
-    /// `words`, and go on to the next session. When it is no longer the one
-    /// asked, nothing is sent.
+    /// `words`, and go on to the next session once this one asks no more in
+    /// the same go. When it is no longer the one asked, nothing is sent.
     fn answer(
         &mut self,
         answer: UiAnswer,
@@ -1260,11 +1432,109 @@ impl CommandCenter {
         let Some((talk, question)) = self.read().filter(|_| self.may_act()) else {
             return;
         };
-        if self.deliver(&talk, &question, answer, window, cx) {
+        // One of several is marked: the same list comes again.
+        let several = matches!(question.kind, QuestionKind::Several(_));
+        let marks = matches!(&answer, UiAnswer::Value(row) if checkbox_option(row).is_some());
+        let marks = several && marks;
+        let more = marks || self.asks_more(&talk, &question, cx);
+        if !self.deliver(&talk, &question, answer, window, cx) {
+            return;
+        }
+        if !marks {
             self.went(&talk, words, cx);
+        }
+        if more {
+            self.wait_for_more(&talk, &question, cx);
+            // Marking, the keyboard stays on the list.
+            if !marks && !self.message_focused(window, cx) {
+                self.panel_focus.focus(window, cx);
+            }
+            return;
+        }
+        let next = self.for_you.next_after(&talk.key).cloned();
+        self.go_to_next(next, window, cx);
+    }
+
+    /// Whether the session of `talk` asks something else after `question` in
+    /// the same go.
+    fn asks_more(&self, talk: &Talk, question: &SessionQuestion, cx: &App) -> bool {
+        let agent = self.agent(&talk.key);
+        let step = agent.and_then(|agent| agent.read(cx).question_context(question).step);
+        step.is_some_and(|(at, of)| at < of)
+    }
+
+    /// `question` of `talk`, which is being read, was answered: the next one
+    /// takes its place when it comes.
+    fn wait_for_more(&mut self, talk: &Talk, question: &SessionQuestion, cx: &App) {
+        let Some(agent) = self.agent(&talk.key) else {
+            return;
+        };
+        let agent = agent.read(cx);
+        if let Some(chosen) = &mut self.chosen {
+            chosen.reading = Some(question.clone());
+            chosen.answered = Some(Answered {
+                ran: agent.is_running(),
+                listed: agent.on_a_questionnaire(),
+            });
+        }
+    }
+
+    /// The next question of the same go is here, or won't come: then the next
+    /// session opens, unless the user is on something else.
+    fn follow_answered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(talk) = self.target().filter(|_| {
+            let chosen = self.chosen.as_ref();
+            chosen.is_some_and(|chosen| chosen.answered.is_some())
+        }) else {
+            return;
+        };
+        let asks = self.asks_in(&talk, cx);
+        let here = self.place(&talk, cx) == Place::Here;
+        let agent = self.agent(&talk.key).filter(|_| here);
+        let up = agent.filter(|agent| !agent.read(cx).stopped());
+        let (running, listed) = up.map_or((false, None), |agent| {
+            let agent = agent.read(cx);
+            (agent.is_running(), agent.on_a_questionnaire())
+        });
+        let Some(chosen) = &mut self.chosen else {
+            return;
+        };
+        let over = !here
+            || chosen.answered.as_mut().is_some_and(|answered| {
+                let gone = answered.listed.is_some() && listed.is_none();
+                let over = (answered.ran && !running) || gone;
+                answered.ran |= running;
+                answered.listed = answered.listed.take().or(listed);
+                over
+            });
+        // Between two of its dialogs the questionnaire itself is what waits:
+        // that is no next question.
+        let answered = chosen.answered.as_ref();
+        let same = answered.and_then(|answered| answered.listed.clone());
+        let asks = asks.filter(|asks| Some(&asks.id) != same.as_ref());
+        if asks.is_none() && !over {
+            return;
+        }
+        let ends = asks.is_none();
+        let title = chosen.reading.take().map(|question| question.title);
+        if asks.as_ref().map(|asks| &asks.title) != title.as_ref() {
+            self.all_about = false;
+            self.panel_scroll.set_offset(Point::default());
+        }
+        chosen.answered = None;
+        chosen.reading = asks;
+        if ends && self.waits_here(window, cx) {
             let next = self.for_you.next_after(&talk.key).cloned();
             self.go_to_next(next, window, cx);
         }
+    }
+
+    /// Whether the keyboard waits where answers are given, with nothing
+    /// written since.
+    fn waits_here(&self, window: &Window, cx: &App) -> bool {
+        let there =
+            self.message_focused(window, cx) || self.panel_focus.contains_focused(window, cx);
+        there && !self.written(cx)
     }
 
     /// Give `answer` to `question` of `talk`; when it isn't taken, the note
@@ -1318,7 +1588,11 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) {
         let went = self.note.take();
+        let last = next.is_none();
         self.choose(next, window, cx);
+        if last {
+            self.focus_message(window, cx);
+        }
         self.note = went;
     }
 
@@ -1333,7 +1607,8 @@ impl CommandCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let list = matches!(question.kind, QuestionKind::Choose(_));
+        let list = !matches!(question.kind, QuestionKind::Write { .. });
+        let more = self.asks_more(&talk, &question, cx);
         let words = if list { OWN_WORDS } else { &text };
         let answer = UiAnswer::Value(words.into());
         if !self.deliver(&talk, &question, answer, window, cx) {
@@ -1342,6 +1617,10 @@ impl CommandCenter {
         self.clear(&text, window, cx);
         if !list {
             self.went(&talk, &text, cx);
+            if more {
+                self.wait_for_more(&talk, &question, cx);
+                return;
+            }
             let next = self.for_you.next_after(&talk.key).cloned();
             self.go_to_next(next, window, cx);
             return;
@@ -1359,6 +1638,7 @@ impl CommandCenter {
             talk: talk.clone(),
             list: question,
             text,
+            more,
         });
         self.pass_own_words(&talk, window, cx);
     }
@@ -1425,13 +1705,14 @@ impl CommandCenter {
     /// else by now.
     fn words_went(&mut self, words: OwnWords, window: &mut Window, cx: &mut Context<Self>) {
         let reading = self.reads(&words.talk, &words.list);
-        let there =
-            self.message_focused(window, cx) || self.panel_focus.contains_focused(window, cx);
+        let there = self.waits_here(window, cx);
         self.went(&words.talk, &words.text, cx);
         if !reading {
             return;
         }
-        if there && !self.written(cx) {
+        if words.more {
+            self.wait_for_more(&words.talk, &words.list, cx);
+        } else if there {
             let mut behind = words.behind.iter();
             let next = behind.find(|key| self.for_you.number(key).is_some());
             let next = next.or_else(|| self.for_you.next_after(&words.talk.key));
@@ -1462,14 +1743,20 @@ impl CommandCenter {
 /// Whether `asks` is what choosing [`OWN_WORDS`] of `list` asks: the same
 /// again, as a line to write.
 fn asks_for_words(list: &SessionQuestion, asks: &SessionQuestion) -> bool {
-    matches!(&list.kind, QuestionKind::Choose(options) if takes_own_words(options))
+    takes_own_words(list)
         && asks.title == list.title
         && matches!(asks.kind, QuestionKind::Write { .. })
 }
 
-/// Whether a list of `options` offers to answer in the user's own words.
-fn takes_own_words(options: &[String]) -> bool {
-    options.iter().any(|option| option == OWN_WORDS)
+/// Whether `question` is a list that offers to answer in the user's own
+/// words.
+fn takes_own_words(question: &SessionQuestion) -> bool {
+    match &question.kind {
+        QuestionKind::Choose(options) | QuestionKind::Several(options) => {
+            options.iter().any(|option| option == OWN_WORDS)
+        }
+        _ => false,
+    }
 }
 
 /// Why a session didn't take a message.

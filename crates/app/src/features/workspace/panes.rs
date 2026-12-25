@@ -87,8 +87,13 @@ impl Workspace {
                 .map_or_else(|| self.root(), |p| self.pane_cwd(p, cx));
             self.show_folder(folder, window, cx);
         }
+        (!self.spaces.is_empty()).then(|| self.push_tab_in(self.current, pane))
+    }
+
+    /// The same at the end of the workspace `space`, whichever is shown.
+    pub(super) fn push_tab_in(&mut self, space: usize, pane: PaneId) -> usize {
         let id = self.alloc_id();
-        let space = self.space_mut()?;
+        let space = &mut self.spaces[space];
         space.tabs.push(Tab {
             id,
             pinned: false,
@@ -98,7 +103,7 @@ impl Workspace {
                 focused: pane,
             },
         });
-        Some(space.tabs.len() - 1)
+        space.tabs.len() - 1
     }
 
     /// Approximate on-screen size of each pane in the current tab.
