@@ -200,6 +200,8 @@ pub(super) struct ModelInfo {
     pub(super) name: String,
     pub(super) context_window: u64,
     pub(super) reasoning: bool,
+    /// The efforts it takes (`reasoning` and `thinkingLevelMap`).
+    pub(super) thinking_levels: Vec<&'static str>,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
     /// `$input/$output` per million tokens; `None` without a price.
@@ -218,6 +220,7 @@ impl ModelInfo {
             name: value["name"].as_str().unwrap_or(id).to_string(),
             context_window: value["contextWindow"].as_u64().unwrap_or(0),
             reasoning: value["reasoning"].as_bool().unwrap_or(false),
+            thinking_levels: gentle_core::profiles::thinking_levels(value),
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
@@ -1305,6 +1308,19 @@ pub(in crate::features::session) mod desktop {
         /// The profile this session is bound to, as far as the channel saw.
         pub(in crate::features::session) fn session_profile(&self) -> Option<&str> {
             self.config.session_profile()
+        }
+
+        /// The profile the composer shows. `None` when Gentle Shell can't
+        /// tell it here, or there are no profiles to choose from.
+        pub(in crate::features::session) fn routed_profile(
+            &self,
+        ) -> Option<config::RoutedProfile<'_>> {
+            if self.config_support() == ConfigSupport::Unavailable {
+                return None;
+            }
+            self.config.routed_profile().filter(|routed| {
+                *routed != config::RoutedProfile::Unset || self.sections.has_profiles()
+            })
         }
 
         /// Record a binding made or cleared outside `apply_profile`.
@@ -4128,6 +4144,16 @@ pub(in crate::features::session) mod desktop {
             }
         }
 
+        /// The profile a session routes with.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(in crate::features::session) enum RoutedProfile<'a> {
+            /// Chosen for this session.
+            Chosen(&'a str),
+            /// It comes from the repository or the default.
+            Inherited(&'a str),
+            Unset,
+        }
+
         /// One queued request.
         #[derive(Debug)]
         enum Op {
@@ -4226,6 +4252,22 @@ pub(in crate::features::session) mod desktop {
                     return self.binding.as_ref()?.explicit_profile();
                 }
                 self.session_profile.as_deref()
+            }
+
+            /// The profile this session routes with and whether it was chosen
+            /// for it; `None` while Gentle Shell hasn't said. Without
+            /// `get_profile_binding` only a binding this channel saw is
+            /// known: an inherited profile isn't told.
+            pub(in crate::features::session) fn routed_profile(&self) -> Option<RoutedProfile<'_>> {
+                if !self.offers(DesktopMethod::GetProfileBinding) {
+                    return self.session_profile.as_deref().map(RoutedProfile::Chosen);
+                }
+                let binding = self.binding.as_ref()?;
+                Some(match (binding.explicit_profile(), &binding.profile) {
+                    (Some(profile), _) => RoutedProfile::Chosen(profile),
+                    (None, Some(profile)) => RoutedProfile::Inherited(profile),
+                    (None, None) => RoutedProfile::Unset,
+                })
             }
 
             /// Whether the peer clears the binding itself
@@ -8470,6 +8512,48 @@ mod tests {
             "data": {"profile": "fast", "mode": "session", "source": "desktop"},
         }))));
         assert_eq!(desktop.session_profile(), Some("fast"));
+    }
+
+    /// What the composer's chip says: the session's own profile, one it
+    /// inherits, and nothing while Gentle Shell can't tell or there is no
+    /// profile.
+    #[test]
+    fn the_routed_profile_says_when_it_is_inherited_and_never_guesses() {
+        use super::desktop::config::RoutedProfile;
+        let mut desktop = binding_ready();
+        assert_eq!(desktop.routed_profile(), None, "not read yet");
+        answer_config(
+            &mut desktop,
+            DesktopMethod::GetProfileBinding,
+            json!({"kind": "explicit", "profile": "fast", "origin": "session"}),
+        );
+        assert_eq!(
+            desktop.routed_profile(),
+            Some(RoutedProfile::Chosen("fast"))
+        );
+        for (seq, kind) in [(2, "inherited"), (3, "follow"), (4, "live")] {
+            let _ = desktop.config_apply(&binding_event(
+                seq,
+                json!({"kind": kind, "profile": "team", "origin": "repo", "source": "external"}),
+            ));
+            assert_eq!(
+                desktop.routed_profile(),
+                Some(RoutedProfile::Inherited("team")),
+                "{kind}"
+            );
+        }
+        // No profile, and none reported to choose from.
+        let _ = desktop.config_apply(&binding_event(
+            5,
+            json!({"kind": "inherited", "profile": null, "origin": null, "source": "external"}),
+        ));
+        assert_eq!(desktop.routed_profile(), None);
+
+        // An older Shell tells only what it applied here.
+        let mut older = apply_ready();
+        assert_eq!(older.routed_profile(), None);
+        older.set_session_profile(Some("deep".into()));
+        assert_eq!(older.routed_profile(), Some(RoutedProfile::Chosen("deep")));
     }
 
     /// A Gentle Shell 5.0.0 tab: the binding read, clear and event.
