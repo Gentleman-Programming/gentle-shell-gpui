@@ -7,7 +7,9 @@
 //! Wayland keeps the canvas in the browser Gentle Shell opened.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::c_ulong;
+use std::path::{Path, PathBuf};
 
 use gentle_core::browser::Profile;
 use std::sync::LazyLock;
@@ -42,6 +44,49 @@ thread_local! {
     /// The window that last had the keyboard and whether it was the app's: the
     /// keyboard rarely moves between pump ticks.
     static LAST_FOCUS: Cell<Option<(XWindow, bool)>> = const { Cell::new(None) };
+    /// Each profile's WebKit context, from its first page until the app quits:
+    /// a context holds its own cookies, so the cards of a profile share one,
+    /// and a sign-in outlives the card it was made in.
+    static CONTEXTS: RefCell<HashMap<Profile, wry::WebContext>> = RefCell::new(HashMap::new());
+}
+
+/// Where a profile keeps its website data; nothing for Private. Shared uses
+/// the app's own folder: WebKitGTK's default, where its storage already was.
+fn website_data(app: Option<PathBuf>, profile: &Profile) -> Option<PathBuf> {
+    match profile {
+        Profile::Private => None,
+        Profile::Shared => app,
+        _ => super::profile_dir(profile),
+    }
+}
+
+/// The folder a profile's context opens with. Without one wry takes WebKit's
+/// default store, which is Shared's: so Shared can go on without saving
+/// sign-ins, and any other profile would end up in Shared's data.
+fn context_folder(profile: &Profile, dir: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let error = match dir.as_deref().map(keep_cookies_private) {
+        Some(Ok(())) => return Ok(dir),
+        Some(Err(error)) => format!("its sign-ins can't be kept private: {error}"),
+        None => "it has no folder".to_string(),
+    };
+    if profile.is_shared() {
+        eprintln!("gentle-shell-gpui: Shared won't save sign-ins: {error}");
+        return Ok(None);
+    }
+    Err(format!("The browser could not open this profile: {error}."))
+}
+
+/// Sign-ins are the user's alone: WebKit would create the file readable by
+/// everyone, and keeps the mode of one that exists.
+fn keep_cookies_private(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    std::fs::create_dir_all(dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("cookies"))?
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 /// How deep under an app window the keyboard is looked for: a web view's own
@@ -159,8 +204,6 @@ pub(super) struct NativeView {
     webview: wry::WebView,
     // Wry queues destruction on GTK's display; flush after the view drops.
     _flush_display: FlushDisplay,
-    /// The profile's WebKit context (its data folder); kept while the view lives.
-    _context: Option<wry::WebContext>,
     /// Where it was last placed, and whether it showed.
     placed: Option<(Bounds<Pixels>, u32, bool)>,
 }
@@ -178,35 +221,44 @@ impl NativeView {
         GTK.clone()?;
         let display = gtk::gdk::Display::default()
             .ok_or_else(|| "The browser could not find a GTK display.".to_string())?;
-        // Each profile is a WebKit context with a data folder of its own;
-        // Private keeps nothing; Shared is the default every page used before.
-        let mut context = (!profile.is_shared() && !profile.is_private())
-            .then(|| super::profile_dir(profile).map(|dir| wry::WebContext::new(Some(dir))))
-            .flatten();
-        let builder = match context.as_mut() {
-            Some(context) => wry::WebViewBuilder::new_with_web_context(context),
-            None => wry::WebViewBuilder::new(),
+        let build = |builder: wry::WebViewBuilder<'_>| {
+            let builder = builder
+                .with_incognito(profile.is_private())
+                .with_url(url)
+                // Runs before the page's own scripts (a device panel names its device).
+                .with_initialization_script(script.unwrap_or_default())
+                .with_background_color(background)
+                .with_bounds(start_rect())
+                .with_visible(false);
+            let builder = super::relay(builder, relays);
+            match sandbox {
+                Some(sandbox) => super::isolate(builder, sandbox),
+                None => builder,
+            }
+            .build_as_child(&host)
+        };
+        // A sandbox and Private keep nothing, so they take no profile's context.
+        let webview = if sandbox.is_some() || profile.is_private() {
+            build(wry::WebViewBuilder::new())
+        } else {
+            CONTEXTS.with_borrow_mut(|contexts| {
+                let context = match contexts.entry(profile.clone()) {
+                    Entry::Occupied(context) => context.into_mut(),
+                    Entry::Vacant(place) => {
+                        let dir = website_data(crate::shared::data_dir::app(), profile);
+                        let dir = context_folder(profile, dir)?;
+                        place.insert(wry::WebContext::new(dir))
+                    }
+                };
+                Ok::<_, String>(build(wry::WebViewBuilder::new_with_web_context(context)))
+            })?
         }
-        .with_incognito(profile.is_private())
-        .with_url(url)
-        // Runs before the page's own scripts (a device panel names its device).
-        .with_initialization_script(script.unwrap_or_default())
-        .with_background_color(background)
-        .with_bounds(start_rect())
-        .with_visible(false);
-        let builder = super::relay(builder, relays);
-        let webview = match sandbox {
-            Some(sandbox) => super::isolate(builder, sandbox),
-            None => builder,
-        }
-        .build_as_child(&host)
         .map_err(|error| {
             format!("The browser could not start: {error}. It needs WebKitGTK 4.1.")
         })?;
         Ok(Self {
             webview,
             _flush_display: FlushDisplay(display),
-            _context: context,
             placed: None,
         })
     }
@@ -341,6 +393,55 @@ fn surface_png(surface: gtk::cairo::Surface) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use gpui_kit::{point, px, size};
+
+    #[test]
+    fn shared_keeps_its_website_data_and_private_keeps_none() {
+        let app = PathBuf::from("/data/gentle-shell-gpui");
+        assert_eq!(
+            website_data(Some(app.clone()), &Profile::Shared),
+            Some(app.clone())
+        );
+        assert_eq!(website_data(Some(app), &Profile::Private), None);
+    }
+
+    #[test]
+    fn a_cookies_file_is_only_the_users_and_keeps_what_it_holds() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |file: &Path| file.metadata().unwrap().permissions().mode() & 0o777;
+        let home = std::env::temp_dir().join(format!("gs-cookies-{}", std::process::id()));
+        let dir = home.join("browser-profiles/agent");
+        let file = dir.join("cookies");
+        keep_cookies_private(&dir).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        // One an earlier version wrote.
+        std::fs::write(&file, "a sign-in").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        keep_cookies_private(&dir).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a sign-in");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn only_shared_opens_without_its_folder() {
+        let home = std::env::temp_dir().join(format!("gs-folder-{}", std::process::id()));
+        let good = home.join("agent");
+        // A file where the folder should be: nothing can be kept in it.
+        std::fs::create_dir_all(&home).unwrap();
+        let bad = home.join("not-a-folder");
+        std::fs::write(&bad, "").unwrap();
+        for profile in [Profile::Shared, Profile::Agent] {
+            assert_eq!(
+                context_folder(&profile, Some(good.clone())),
+                Ok(Some(good.clone()))
+            );
+        }
+        for dir in [Some(bad), None] {
+            assert_eq!(context_folder(&Profile::Shared, dir.clone()), Ok(None));
+            assert!(context_folder(&Profile::Agent, dir).is_err());
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn start_survives_a_screen_without_physical_size() {
