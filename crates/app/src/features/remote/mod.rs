@@ -201,6 +201,12 @@ pub fn here_only(machine: &str, cx: &App) -> String {
     crate::shared::language::text(cx, "remote.here_only").replace("{}", machine)
 }
 
+/// Why a loopback link of a remote tab didn't open: nothing on this computer
+/// answers there, which a tunnel to `machine` would.
+pub fn needs_tunnel(machine: &str, cx: &App) -> String {
+    crate::shared::language::text(cx, "remote.needs_tunnel").replace("{}", machine)
+}
+
 /// A loopback port for a test host, free when chosen. It comes from
 /// 20000-29999, which no system hands out for port 0 (the ephemeral ranges
 /// start at 32768 or 49152), so tests that bind port 0 in parallel can't
