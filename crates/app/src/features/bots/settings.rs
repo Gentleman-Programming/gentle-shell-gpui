@@ -217,6 +217,10 @@ impl Render for BotSheet {
                 )
         });
         let title = spec.map_or_else(|| self.bot.clone(), |spec| spec.name);
+        // Nothing dismisses it from outside: the sheet stays open while its
+        // owner looks at another window or the bot's folder (#1002). Its own
+        // Esc and Close, the bot's deletion, the other sheet opening, and the
+        // workspace's Esc ladder (wherever the keyboard is) close it.
         let sheet = ui::island(cx)
             .debug_selector(|| "bot-sheet".into())
             .occlude()
@@ -234,7 +238,6 @@ impl Render for BotSheet {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(BotSheetEvent::Close)))
             .child(
                 div()
                     .min_w_0()
@@ -256,6 +259,13 @@ impl Render for BotSheet {
                 h_flex()
                     .pt_2()
                     .gap_2()
+                    // The labels are as wide as their actions are essential:
+                    // the row gives way instead of clipping Save, the actions
+                    // moving to a line of their own, at its end, when they no
+                    // longer fit beside Close and Delete
+                    // (docs/design-system.md#header-and-row-priorities).
+                    .flex_wrap()
+                    .justify_end()
                     .child(
                         div()
                             .flex_none()

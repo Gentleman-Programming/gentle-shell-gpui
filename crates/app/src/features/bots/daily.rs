@@ -350,7 +350,11 @@ impl BotSheet {
                         .child(
                             ui::field()
                                 .flex_none()
-                                .w(rems(72. / 16.))
+                                // 5.5rem for "23:59" at 0.875rem: the field's
+                                // 0.75rem padding each side and the input's
+                                // 0.5rem each side (plus its 1 px borders)
+                                // leave it room here and at 150% (#1002).
+                                .w(rems(88. / 16.))
                                 .debug_selector(|| "bot-daily-time".into())
                                 .child(Input::new(&schedule.time).appearance(false).small()),
                         )
@@ -395,7 +399,12 @@ impl BotSheet {
                 .debug_selector(|| "bot-daily-save".into())
                 .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
         );
-        Some((section, h_flex().gap_2().children(turn_off).child(save)))
+        // Never narrower than its buttons: the sheet's action row moves it
+        // to a line of its own when the labels leave no room beside it.
+        Some((
+            section,
+            h_flex().flex_none().gap_2().children(turn_off).child(save),
+        ))
     }
 }
 
