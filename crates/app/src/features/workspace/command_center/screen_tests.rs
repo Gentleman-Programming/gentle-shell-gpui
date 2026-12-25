@@ -6,6 +6,7 @@ mod map;
 mod one_input;
 mod question;
 mod subagents;
+mod to_do;
 mod truth;
 
 use std::cell::Cell;
@@ -660,9 +661,9 @@ fn the_context_of_a_session(cx: &mut TestAppContext) {
     });
     home.target("command-center-target-0");
     home.says("The installer is ready");
-    home.says("1/2");
-    home.says("● Ship");
-    home.says("explore, Map auth, working, reading auth.ts");
+    home.says("1 of 2");
+    home.says("Ship, doing now");
+    home.says("Explore, Map auth, working, reading auth.ts");
     // Its own turn is over, its subagent's isn't.
     home.says("1 subagent working");
     assert_eq!(home.started.get(), 0);

@@ -195,9 +195,9 @@ fn a_box_has_its_sessions_side_by_side(cx: &mut TestAppContext) {
     assert_eq!(
         home.labels("command-center-map-agent"),
         [
-            "explore 1, Map auth, working, reading a.ts",
-            "explore 2, Old one, finished, reading b.ts",
-            "explore 3, Broken, failed, reading c.ts",
+            "Explore 1, Map auth, working, reading a.ts",
+            "Explore 2, Old one, finished, reading b.ts",
+            "Explore 3, Broken, failed, reading c.ts",
         ]
     );
     for width in [1500., 440.] {
@@ -230,7 +230,8 @@ fn a_box_has_its_sessions_side_by_side(cx: &mut TestAppContext) {
             "command-center-line-agent-2-2",
         ] {
             let part = home.bounds(part);
-            assert!(three.contains(&part.origin) && three.contains(&part.bottom_right()));
+            assert!(machine.contains(&part.origin) && machine.contains(&part.bottom_right()));
+            assert!(part.top() >= three.bottom() - px(1.), "under its session");
         }
     }
     assert!(!home.shows("command-center-line-agent-0-0"), "it has none");
@@ -359,14 +360,14 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
     };
     on(&mut home, "right", "2. Two");
     on(&mut home, "right", "3. Three");
-    // Its subagents over a few are a count, inside its card.
+    // Its subagents over a few are a count, under its card.
     let count = |home: &mut Home| home.heard_of("command-center-map-agent").len();
     assert_eq!(count(&mut home), 3);
-    on(&mut home, "down", "explore 1, Look");
+    on(&mut home, "down", "Explore 1, Look");
     on(&mut home, "down down down", "4 more subagents");
     on(&mut home, "enter", "3. Three");
     assert_eq!(count(&mut home), 7);
-    on(&mut home, "down", "explore 1, Look");
+    on(&mut home, "down", "Explore 1, Look");
     on(&mut home, "up", "3. Three");
     home.click("command-center-agents-more-42");
     home.redraw();
@@ -787,7 +788,7 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         assert_eq!(home.talks_to(), "New session in A");
         home.keys("down down enter");
         home.redraw();
-        assert_eq!(home.talks_to(), "Three ↳ explore 2");
+        assert_eq!(home.talks_to(), "Three ↳ Explore 2");
     }
 }
 
@@ -916,7 +917,7 @@ fn a_subagent_is_never_called_by_its_state(cx: &mut TestAppContext) {
     home.redraw();
     let agents = home.heard_of("command-center-map-agent");
     let agents: Vec<_> = agents.iter().map(|(label, _)| label.as_str()).collect();
-    assert_eq!(agents, ["explore, finished", "worker, Map auth, working"]);
+    assert_eq!(agents, ["Explore, finished", "Worker, Map auth, working"]);
 }
 
 /// Choosing a session elsewhere brings its card in sight.

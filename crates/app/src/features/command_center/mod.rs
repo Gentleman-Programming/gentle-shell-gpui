@@ -96,6 +96,8 @@ pub struct CommandCenter {
     said: Option<Said>,
     /// Whether all of it shows, not only its first lines.
     all_said: bool,
+    /// The panel shows every task of a long list.
+    all_tasks: bool,
     /// The lists of news whose every session shows, not only the first ones.
     all_news: Vec<SessionState>,
     panel_focus: FocusHandle,
@@ -292,6 +294,7 @@ impl CommandCenter {
             reads_agent: None,
             said: None,
             all_said: false,
+            all_tasks: false,
             all_news: Vec::new(),
             panel_focus: cx.focus_handle(),
             had_keyboard: None,
@@ -722,12 +725,6 @@ impl CommandCenter {
         });
     }
 
-    /// Assistive technology presses what it names, with no mouse nor key.
-    fn pressed_by_assistive(&mut self) {
-        let on = self.drawn.clone();
-        self.press = Some(Press { on, key: None });
-    }
-
     fn on_key_press(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         let key = Some(event.keystroke.key.clone());
         if !event.is_held {
@@ -785,6 +782,7 @@ impl CommandCenter {
         });
         self.note = None;
         self.all_said = false;
+        self.all_tasks = false;
         self.reveal_chosen(cx);
         self.read_agent(true, cx);
         if self.chosen.is_some() {
@@ -968,7 +966,7 @@ impl CommandCenter {
                 None => ("command_center.about", String::new()),
             };
             language::text(cx, says)
-                .replacen("{name}", &subagent.name, 1)
+                .replacen("{name}", &subagent.real_name, 1)
                 .replacen("{task}", &task, 1)
                 .replacen("{text}", text, 1)
         });

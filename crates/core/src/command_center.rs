@@ -3,8 +3,10 @@
 //! its open sessions as cards, what it folds, and where each thing goes.
 
 use crate::tab_attention::{RowStatus, TabStatus, row_status};
+use crate::tools::TodoTask;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
+use std::ops::Range;
 
 /// The option Gentle Shell's questions end with (`CUSTOM_ROW_LABEL` in its
 /// `questionnaire/schema.ts`): chosen, it asks for the user's own words.
@@ -46,13 +48,23 @@ const FOLD_LINE: f32 = 24.;
 const PILL: f32 = 28.;
 const PILL_GAP: f32 = 6.;
 const PILL_MIN_WIDTH: f32 = 170.;
-/// A card's name, project and state, over its subagents.
-pub const CARD_HEAD: f32 = 66.;
-const CARD_FOOT: f32 = 8.;
-pub const SUBAGENT: f32 = 22.;
+/// A session's card: its name over its project and state, and what its tasks
+/// add under them.
+pub const CARD_HEAD: f32 = 52.;
+pub const CARD_TASKS: f32 = 32.;
+/// What hangs from it: a card for each subagent and the line that shows the
+/// rest, how far under the one before, and how far in they and the line that
+/// joins them to their session are.
+const SUBAGENT: f32 = 44.;
+const MORE: f32 = 24.;
+const HANG_GAP: f32 = 8.;
+const HANG_IN: f32 = 26.;
+const HANG_LINE: f32 = 13.;
+/// How round that line turns to each one.
+pub const HANG_TURN: f32 = 7.;
 
 /// A session shows this many subagents before the rest are a count.
-const SUBAGENTS_SHOWN: usize = 4;
+const SUBAGENTS_SHOWN: usize = 3;
 
 /// What a session is doing, in the order a folded line counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -689,6 +701,19 @@ pub struct Item<'a, K> {
     pub spot: Spot<K>,
     pub holds: Holds<'a, K>,
     pub place: Place,
+    /// How far under `place` what hangs from it goes.
+    pub hangs: f32,
+}
+
+/// What a session's card has besides its name and its state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Carries {
+    /// It has a list of tasks.
+    pub tasks: bool,
+    /// The [`subagent_lines`] that hang from it, and whether the last one
+    /// [`subagents_fold`].
+    pub lines: usize,
+    pub folds: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -727,12 +752,13 @@ fn across(room: f32, least: f32, gap: f32) -> usize {
     (((room + gap) / (least + gap)) as usize).max(1)
 }
 
-/// Puts the `boxes` in a map `width` wide, one under the other. Each card
-/// is as tall as the `lines` of subagents of the tallest one in its row.
+/// Puts the `boxes` in a map `width` wide, one under the other. The cards of
+/// a row are as tall as the tallest one, so what hangs from them, by what each
+/// one `carries`, starts at the same height.
 pub fn lay_out<'a, K: Clone>(
     boxes: &[MachineBox<'a, K>],
     width: f32,
-    lines: impl Fn(&SessionEntry<K>) -> usize,
+    carries: impl Fn(&SessionEntry<K>) -> Carries,
 ) -> Layout<'a, K> {
     let columns = columns(width);
     let left = if columns > 1 { SPINE } else { 0. };
@@ -763,22 +789,31 @@ pub fn lay_out<'a, K: Clone>(
                 sessions: machine.sessions,
             },
             place: cell(0, 1, 0., top, BOX_HEAD),
+            hangs: 0.,
         });
         top += BOX_HEAD;
         for (row, cards) in machine.cards.chunks(columns).enumerate() {
             if row > 0 {
                 top += ROW_GAP;
             }
-            let heights = cards.iter().flatten().map(|card| card_height(lines(card)));
-            let height = heights.fold(0., f32::max);
-            for (ix, card) in cards.iter().enumerate() {
-                map.items.extend(card.map(|session| Item {
+            let sessions = cards.iter().enumerate();
+            let sessions =
+                sessions.filter_map(|(ix, card)| Some((ix, (*card)?, carries((*card)?))));
+            let sessions: Vec<_> = sessions.collect();
+            let tasks = sessions.iter().any(|(.., carries)| carries.tasks);
+            let height = CARD_HEAD + if tasks { CARD_TASKS } else { 0. };
+            let mut under: f32 = 0.;
+            for (ix, session, carries) in sessions {
+                let hangs = hanging(carries);
+                under = under.max(hangs);
+                map.items.push(Item {
                     spot: Spot::Session(session.key.clone()),
                     holds: Holds::Card(session),
                     place: cell(ix, columns, COLUMN_GAP, top, height),
-                }));
+                    hangs,
+                });
             }
-            top += height;
+            top += height + under;
         }
         if !machine.folded.is_empty() {
             if !machine.cards.is_empty() {
@@ -791,6 +826,7 @@ pub fn lay_out<'a, K: Clone>(
                     expanded: machine.expanded,
                 },
                 place: cell(0, 1, 0., top, FOLD_LINE),
+                hangs: 0.,
             });
             top += FOLD_LINE;
         }
@@ -802,6 +838,7 @@ pub fn lay_out<'a, K: Clone>(
                     spot: Spot::Session(session.key.clone()),
                     holds: Holds::Pill(session),
                     place: cell(ix, pills_across, PILL_GAP, top, PILL),
+                    hangs: 0.,
                 }));
             }
             top += PILL;
@@ -836,18 +873,16 @@ pub fn next_row(places: &[Place], from: usize, down: bool) -> Option<usize> {
         .map(|(ix, _)| ix)
 }
 
-/// Which of a session's subagents show, by which ones are `running`: all of
-/// them when they are few or the user wants `every` one, else the running
-/// ones first, in their own order.
-pub fn subagents_shown(running: &[bool], every: bool) -> Vec<usize> {
-    let all = 0..running.len();
-    if every || running.len() <= SUBAGENTS_SHOWN {
-        return all.collect();
+/// Which of a session's subagents show, by which ones `matter` first (they
+/// work, ask or failed): all of them when they are few or the user wants
+/// `every` one, else a few, in their own order.
+pub fn subagents_shown(matter: &[bool], every: bool) -> Vec<usize> {
+    let mut shown: Vec<usize> = (0..matter.len()).collect();
+    if !every {
+        shown.sort_by_key(|&ix| !matter[ix]);
+        shown.truncate(SUBAGENTS_SHOWN);
+        shown.sort_unstable();
     }
-    let mut shown: Vec<usize> = all.collect();
-    shown.sort_by_key(|&ix| !running[ix]);
-    shown.truncate(SUBAGENTS_SHOWN - 1);
-    shown.sort_unstable();
     shown
 }
 
@@ -857,17 +892,36 @@ pub fn subagent_lines(count: usize, every: bool) -> usize {
     match count {
         ..=SUBAGENTS_SHOWN => count,
         _ if every => count + 1,
-        _ => SUBAGENTS_SHOWN,
+        _ => SUBAGENTS_SHOWN + 1,
     }
 }
 
-/// What tells apart a session's subagents that run the same agent: a number,
-/// in the order they were launched. It never changes and is never used again,
-/// whichever of them go.
+/// Whether the last of those lines shows the rest or hides them again.
+pub fn subagents_fold(count: usize) -> bool {
+    count > SUBAGENTS_SHOWN
+}
+
+/// What a session's subagents are called: the agent they run, and a number
+/// that tells apart the ones that run the same, in the order they were
+/// launched. It never changes and is never used again, whichever of them go.
 #[derive(Debug, Default)]
 pub struct AgentNumbers {
-    /// The ids of the ones heard of, by the agent they run.
-    launched: HashMap<String, Vec<String>>,
+    /// The ones heard of, by id: their place among all, and their number.
+    launched: HashMap<String, (usize, usize)>,
+    /// How many ran each agent.
+    agents: HashMap<String, usize>,
+}
+
+/// What Gentle Shell's own agents have before their job.
+const OWN_AGENT: &str = "gentle-ai-";
+
+/// What people call an `agent`: `Worker` for `gentle-ai-worker`.
+fn agent_name(agent: &str) -> String {
+    let job = agent.strip_prefix(OWN_AGENT);
+    let name = job.filter(|job| !job.is_empty()).unwrap_or(agent);
+    let mut letters = name.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
 }
 
 impl AgentNumbers {
@@ -877,35 +931,126 @@ impl AgentNumbers {
         let mut listed: Vec<_> = listed.into_iter().collect();
         listed.sort_by_key(|(.., launched)| launched.unwrap_or(u64::MAX));
         for (id, agent, _) in listed {
-            let launched = self.launched.entry(agent.to_string()).or_default();
-            if !launched.iter().any(|known| known == id) {
-                launched.push(id.to_string());
+            let place = self.launched.len();
+            if !self.launched.contains_key(id) {
+                let count = self.agents.entry(agent.to_string()).or_default();
+                *count += 1;
+                self.launched.insert(id.to_string(), (place, *count));
             }
         }
     }
 
-    /// What the subagent `id`, which runs `agent`, is called: with its number
-    /// once there was more than one.
+    /// The place of the subagent `id` among all of them, as launched.
+    pub fn place(&self, id: &str) -> usize {
+        self.launched
+            .get(id)
+            .map_or(usize::MAX, |(place, _)| *place)
+    }
+
+    /// What people read of the subagent `id`, which runs `agent`: `Worker 2`.
+    /// An agent of the user's that would read as another one says which it is:
+    /// `Worker 2 (worker)`.
     pub fn name(&self, id: &str, agent: &str) -> String {
-        let launched = self.launched.get(agent).filter(|ids| ids.len() > 1);
-        match launched.and_then(|ids| ids.iter().position(|known| known == id)) {
-            Some(at) => format!("{agent} {}", at + 1),
-            None => agent.to_string(),
+        let name = agent_name(agent);
+        let mut others = self.agents.keys().filter(|other| *other != agent);
+        let alike = !agent.starts_with(OWN_AGENT) && others.any(|other| agent_name(other) == name);
+        let name = self.numbered(id, agent, name);
+        if alike {
+            format!("{name} ({agent})")
+        } else {
+            name
+        }
+    }
+
+    /// The `agent` as its session knows it: `gentle-ai-worker 2`.
+    pub fn real_name(&self, id: &str, agent: &str) -> String {
+        self.numbered(id, agent, agent.to_string())
+    }
+
+    /// `name` with the number of `id`, once more than one ran `agent`.
+    fn numbered(&self, id: &str, agent: &str, name: String) -> String {
+        match self.launched.get(id) {
+            Some((_, number)) if self.agents.get(agent).is_some_and(|count| *count > 1) => {
+                format!("{name} {number}")
+            }
+            _ => name,
         }
     }
 }
 
-/// The height of a session's card with that many `lines` of subagents.
-fn card_height(lines: usize) -> f32 {
-    CARD_HEAD + lines as f32 * SUBAGENT + CARD_FOOT
+/// The room what hangs from a card takes under it.
+fn hanging(carries: Carries) -> f32 {
+    let last = carries.lines.checked_sub(1);
+    last.map_or(0., |last| {
+        let last = subagent_place(Place::default(), last, carries.folds);
+        last.top + last.height
+    })
 }
 
-/// Where a line of its subagents goes in the card at `card`.
-pub fn subagent_place(card: Place, line: usize) -> Place {
+/// Where a line of its subagents goes under the card at `card`: a card of its
+/// own, or the line that `folds` them.
+pub fn subagent_place(card: Place, line: usize, folds: bool) -> Place {
     Place {
-        top: card.top + CARD_HEAD + line as f32 * SUBAGENT,
-        height: SUBAGENT,
-        ..card
+        left: card.left + HANG_IN,
+        top: card.top + card.height + HANG_GAP + line as f32 * (SUBAGENT + HANG_GAP),
+        width: card.width - HANG_IN,
+        height: if folds { MORE } else { SUBAGENT },
+    }
+}
+
+/// The way from the card at `card` to that line of its subagents: down the
+/// left and then right to its middle, turning by [`HANG_TURN`]. It starts
+/// where the one before turned, so all of them are one line with branches.
+pub fn subagent_line(card: Place, line: usize, folds: bool) -> Place {
+    let middle = |line, folds| {
+        let place = subagent_place(card, line, folds);
+        place.top + place.height / 2.
+    };
+    let before = line.checked_sub(1);
+    let top = before.map_or(card.top + card.height, |line| {
+        middle(line, false) - HANG_TURN
+    });
+    Place {
+        left: card.left + HANG_LINE,
+        top,
+        width: HANG_IN - HANG_LINE,
+        height: middle(line, folds) - top,
+    }
+}
+
+/// A session's to-do, as its card and its panel tell it. The dropped tasks
+/// aren't part of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ToDo<'a> {
+    pub tasks: Vec<&'a TodoTask>,
+    pub done: usize,
+    /// The one under way.
+    pub now: Option<usize>,
+}
+
+impl<'a> ToDo<'a> {
+    /// None when there is nothing to tell.
+    pub fn of(tasks: &'a [TodoTask]) -> Option<Self> {
+        let tasks: Vec<_> = tasks
+            .iter()
+            .filter(|task| task.status != "dropped")
+            .collect();
+        (!tasks.is_empty()).then(|| Self {
+            done: tasks.iter().filter(|task| task.status == "done").count(),
+            now: tasks.iter().position(|task| task.status == "in_progress"),
+            tasks,
+        })
+    }
+
+    /// The ones a list of `most` shows: around the one under way, else the
+    /// first one left to do.
+    pub fn around(&self, most: usize) -> Range<usize> {
+        let count = self.tasks.len();
+        let left = || self.tasks.iter().position(|task| task.status != "done");
+        let present = self.now.or_else(left).unwrap_or(count);
+        // With the two before it.
+        let from = present.saturating_sub(2).min(count.saturating_sub(most));
+        from..count.min(from + most)
     }
 }
 
@@ -1464,12 +1609,17 @@ mod tests {
             session.state = SessionState::Idle;
         }
         sessions[1].subagents = 2;
+        sessions[3].subagents = 4;
         sessions[8].machine = Some(site("box"));
         let mut folds = Folds::default();
         folds.toggle(&None);
         let width = 800.;
         let boxes = folds.boxes(&sessions, "", columns(width), None, &[]);
-        let map = lay_out(&boxes, width, |session| session.subagents);
+        let map = lay_out(&boxes, width, |session| Carries {
+            tasks: session.key == 3,
+            lines: session.subagents,
+            folds: session.key == 4,
+        });
         let spots: Vec<_> = map.items.iter().map(|item| item.spot.clone()).collect();
         let session = Spot::Session;
         assert_eq!(
@@ -1491,15 +1641,45 @@ mod tests {
         );
         let at: Vec<_> = map.items.iter().map(|item| item.place).collect();
         // Three across, as tall as the tallest one of their row.
-        assert_eq!((at[1].top, at[1].height), (BOX_HEAD, card_height(2)));
+        let tall = CARD_HEAD + CARD_TASKS;
+        assert_eq!((at[1].top, at[1].height), (BOX_HEAD, tall));
         assert_eq!((at[3].top, at[3].height), (at[1].top, at[1].height));
         assert_eq!(at[2].left - at[1].left, at[1].width + COLUMN_GAP);
         let right = at[3].left + at[3].width;
         assert!((right - (width - BOX_PAD)).abs() < 0.01, "{right}");
         assert_eq!(at[4].left, at[1].left);
-        assert_eq!(at[4].top, at[1].top + at[1].height + ROW_GAP);
-        assert_eq!(at[4].height, card_height(0));
-        // Nothing over anything else, and all of it inside its box.
+        // Under what hangs from the row over it.
+        let two = 2. * (HANG_GAP + SUBAGENT);
+        assert_eq!((map.items[1].hangs, map.items[2].hangs), (0., two));
+        assert_eq!(at[4].top, at[1].top + tall + two + ROW_GAP);
+        assert_eq!(at[4].height, CARD_HEAD);
+        let four = 3. * (HANG_GAP + SUBAGENT) + HANG_GAP + MORE;
+        assert_eq!(map.items[4].hangs, four);
+        // Nothing over anything else, and all of it inside its box: the cards,
+        // the ones of their subagents, and the lines to them.
+        let mut at = at;
+        let hung = [(at[2], 0, false), (at[2], 1, false)];
+        let folds = [(at[4], 2, false), (at[4], 3, true)];
+        let lines = hung.iter().chain(&folds);
+        let lines: Vec<_> = lines
+            .map(|&(card, line, folds)| {
+                let (to, way) = (
+                    subagent_place(card, line, folds),
+                    subagent_line(card, line, folds),
+                );
+                assert_eq!(way.left + way.width, to.left, "it gets there");
+                assert_eq!(way.top + way.height, to.top + to.height / 2.);
+                (to, way)
+            })
+            .collect();
+        assert_eq!(lines[0].1.top, at[2].top + at[2].height, "from its session");
+        assert_eq!(
+            lines[1].1.top,
+            lines[0].1.top + lines[0].1.height - HANG_TURN,
+            "and from there, on from the last turn"
+        );
+        at.extend(lines.iter().map(|(to, _)| *to));
+        at.extend([lines[0].1, lines[3].1]);
         for (ix, one) in at.iter().enumerate() {
             let inside = |of: &Place| {
                 one.left >= of.left
@@ -1509,9 +1689,11 @@ mod tests {
             };
             assert_eq!(map.boxes.iter().filter(|of| inside(of)).count(), 1, "{ix}");
             for other in &at[ix + 1..] {
-                let apart = one.left + one.width <= other.left || one.top + one.height <= other.top;
+                let clear = |one: &Place, other: &Place| {
+                    one.left + one.width <= other.left || one.top + one.height <= other.top
+                };
                 assert!(
-                    apart || other.left + other.width <= one.left,
+                    clear(one, other) || clear(other, one),
                     "{ix}: {one:?} {other:?}"
                 );
             }
@@ -1520,10 +1702,8 @@ mod tests {
         assert_eq!(map.boxes[1].top, map.boxes[0].height + BOX_GAP);
         assert_eq!(map.height, map.boxes[1].top + map.boxes[1].height);
         // With one card across there is no line to leave room for.
-        let narrow = lay_out(&boxes, 300., |_| 0);
+        let narrow = lay_out(&boxes, 300., |_| Carries::default());
         assert_eq!((narrow.boxes[0].left, narrow.boxes[0].width), (0., 300.));
-        let line = subagent_place(at[2], 1);
-        assert_eq!(line.top + SUBAGENT + CARD_FOOT, at[2].top + at[2].height);
     }
 
     #[test]
@@ -1549,12 +1729,13 @@ mod tests {
     }
 
     #[test]
-    fn many_subagents_shrink_to_the_running_ones_and_a_count() {
-        assert_eq!(subagents_shown(&[false; 4], false), [0, 1, 2, 3]);
-        assert_eq!(subagent_lines(4, false), 4);
-        // In their own order, the ones at work first to stay.
+    fn many_subagents_shrink_to_the_ones_that_matter_and_a_count() {
+        assert_eq!(subagents_shown(&[false; 3], false), [0, 1, 2]);
+        assert_eq!((subagent_lines(3, false), subagents_fold(3)), (3, false));
+        assert_eq!((subagent_lines(4, false), subagents_fold(4)), (4, true));
+        // In their own order, the ones that matter first to stay.
         let running = [false, false, false, true, false, true];
-        assert_eq!(subagents_shown(&running, false), [0, 3, 5]);
+        assert_eq!(subagents_shown(&running, false), [0, 3, 5], "of six");
         assert_eq!(subagents_shown(&[true; 9], false), [0, 1, 2]);
         assert_eq!(subagent_lines(6, false), 4, "three and the count");
         assert_eq!(subagents_shown(&running, true), [0, 1, 2, 3, 4, 5]);
@@ -1573,7 +1754,7 @@ mod tests {
     fn subagents_of_the_same_agent_are_numbered_as_they_were_launched() {
         let mut numbers = AgentNumbers::default();
         numbers.see([("a", "worker", Some(10)), ("v", "verify", Some(11))]);
-        assert_eq!(numbers.name("a", "worker"), "worker", "one alone has none");
+        assert_eq!(numbers.name("a", "worker"), "Worker", "one alone has none");
         // Listed the newest first, as its session does.
         numbers.see([
             ("d", "worker", Some(40)),
@@ -1582,18 +1763,99 @@ mod tests {
             ("v", "verify", Some(11)),
         ]);
         let names = |numbers: &AgentNumbers| ["a", "b", "d"].map(|id| numbers.name(id, "worker"));
-        assert_eq!(names(&numbers), ["worker 1", "worker 2", "worker 3"]);
-        assert_eq!(numbers.name("v", "verify"), "verify");
+        assert_eq!(names(&numbers), ["Worker 1", "Worker 2", "Worker 3"]);
+        assert_eq!(numbers.name("v", "verify"), "Verify");
+        assert_eq!(
+            ["a", "v", "b", "d"].map(|id| numbers.place(id)),
+            [0, 1, 2, 3]
+        );
         // The first two are gone, and an older one is heard of late: no number
         // changes or is used again.
         numbers.see([("d", "worker", Some(40)), ("late", "worker", Some(5))]);
-        assert_eq!(names(&numbers), ["worker 1", "worker 2", "worker 3"]);
-        assert_eq!(numbers.name("late", "worker"), "worker 4");
+        assert_eq!(names(&numbers), ["Worker 1", "Worker 2", "Worker 3"]);
+        assert_eq!(numbers.name("late", "worker"), "Worker 4");
+        assert_eq!((numbers.place("d"), numbers.place("late")), (3, 4));
         // With no time known, in the order they were heard of.
         numbers.see([("x", "verify", None), ("y", "verify", None)]);
         let verify = ["v", "x", "y"].map(|id| numbers.name(id, "verify"));
-        assert_eq!(verify, ["verify 1", "verify 2", "verify 3"]);
-        assert_eq!(numbers.name("unheard", "verify"), "verify");
+        assert_eq!(verify, ["Verify 1", "Verify 2", "Verify 3"]);
+        assert_eq!(numbers.name("unheard", "verify"), "Verify");
+    }
+
+    #[test]
+    fn a_subagent_is_called_as_people_do_and_no_other_agent_reads_the_same() {
+        let mut numbers = AgentNumbers::default();
+        numbers.see([
+            ("a", "gentle-ai-worker", Some(1)),
+            ("b", "gentle-ai-worker", Some(2)),
+            ("c", "docs-writer", Some(3)),
+            ("d", "gentle-ai-", Some(4)),
+            ("e", "élan", Some(5)),
+        ]);
+        for (id, agent, name) in [
+            ("a", "gentle-ai-worker", "Worker 1"),
+            ("b", "gentle-ai-worker", "Worker 2"),
+            ("c", "docs-writer", "Docs-writer"),
+            ("d", "gentle-ai-", "Gentle-ai-"),
+            ("e", "élan", "Élan"),
+        ] {
+            assert_eq!(numbers.name(id, agent), name);
+        }
+        assert_eq!(
+            numbers.real_name("b", "gentle-ai-worker"),
+            "gentle-ai-worker 2"
+        );
+        assert_eq!(numbers.real_name("c", "docs-writer"), "docs-writer");
+        // The user's own worker says which one it is; Gentle Shell's stay.
+        numbers.see([
+            ("f", "worker", None),
+            ("g", "worker", None),
+            ("h", "Worker", None),
+        ]);
+        assert_eq!(numbers.name("a", "gentle-ai-worker"), "Worker 1");
+        assert_eq!(numbers.name("f", "worker"), "Worker 1 (worker)");
+        assert_eq!(numbers.name("g", "worker"), "Worker 2 (worker)");
+        assert_eq!(numbers.name("h", "Worker"), "Worker (Worker)");
+    }
+
+    #[test]
+    fn a_to_do_counts_what_is_not_dropped_and_opens_around_the_present() {
+        let list = |states: &[&str]| -> Vec<TodoTask> {
+            let states = states.iter().enumerate();
+            let task = |(ix, status): (usize, &&str)| TodoTask {
+                title: format!("Task {ix}"),
+                status: status.to_string(),
+                note: None,
+            };
+            states.map(task).collect()
+        };
+        assert_eq!(ToDo::of(&[]), None);
+        assert_eq!(ToDo::of(&list(&["dropped"])), None);
+        let tasks = list(&[
+            "done",
+            "dropped",
+            "done",
+            "in_progress",
+            "blocked",
+            "pending",
+        ]);
+        let to_do = ToDo::of(&tasks).unwrap();
+        assert_eq!((to_do.done, to_do.tasks.len(), to_do.now), (2, 5, Some(2)));
+        assert_eq!(to_do.tasks[2].title, "Task 3");
+        assert_eq!(to_do.around(5), 0..5, "it fits");
+
+        // Two before the present one, and the room it doesn't take at an end.
+        let around = |now: usize, state: &str| {
+            let mut states = vec!["done"; now];
+            states.push(state);
+            states.resize(20, "pending");
+            ToDo::of(&list(&states)).unwrap().around(7)
+        };
+        assert_eq!(around(9, "in_progress"), 7..14);
+        assert_eq!(around(0, "in_progress"), 0..7);
+        assert_eq!(around(19, "in_progress"), 13..20);
+        assert_eq!(around(9, "blocked"), 7..14, "the first one left to do");
+        assert_eq!(ToDo::of(&list(&["done"; 20])).unwrap().around(7), 13..20);
     }
 
     #[test]

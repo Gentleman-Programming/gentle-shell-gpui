@@ -306,8 +306,8 @@ fn the_words_are_the_same_everywhere(cx: &mut TestAppContext) {
     });
     home.ask(ONE, "o", confirm());
     home.click("command-center-row-1");
-    home.says("1/2 tasks");
-    home.quiet_about("Todos");
+    home.says("1 of 2");
+    home.quiet_about("1/2");
     home.quiet_about("See all 1");
     home.ask(TWO, "t", confirm());
     home.redraw();

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
-use gentle_core::command_center::AgentNumbers;
+use gentle_core::command_center::{AgentNumbers, ToDo};
 use gentle_core::questionnaire;
 use gentle_core::text::first_line;
 use gentle_core::tools;
@@ -91,9 +91,10 @@ pub(crate) struct QuestionOption {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionSubagent {
     pub(crate) id: String,
-    /// The agent it runs (`explore`), with its number when its session
-    /// launched more of them ([`AgentNumbers`]).
+    /// What people call it (`Explore 2`, [`AgentNumbers::name`]).
     pub(crate) name: String,
+    /// The same as its session knows it (`gentle-ai-explore 2`).
+    pub(crate) real_name: String,
     /// What it was started for, when that is known: its label, else the start
     /// of its task.
     pub(crate) label: Option<String>,
@@ -410,6 +411,12 @@ impl SessionView {
         }
     }
 
+    /// Its list of tasks, as its tab has it.
+    pub(crate) fn to_do(&self) -> Option<ToDo<'_>> {
+        ToDo::of(&self.todo.tasks)
+    }
+
+    /// Its subagents, in the order they were launched.
     pub(crate) fn subagents(&self) -> Vec<SessionSubagent> {
         let helpers = self.helpers();
         let mut numbers = self.agents_panel.numbers.borrow_mut();
@@ -421,11 +428,15 @@ impl SessionView {
         let listed = listed.map(|helper| (helper.id(), helper.agent(), helper.launched_at()));
         numbers.1.see(listed);
         let start = |task: &str| first_line(task.trim(), TASK_START);
+        // As launched, which nothing they do changes.
+        let mut helpers = helpers;
+        helpers.sort_by_key(|helper| numbers.1.place(helper.id()));
         helpers
             .iter()
             .map(|helper| SessionSubagent {
                 id: helper.id().to_string(),
                 name: numbers.1.name(helper.id(), helper.agent()),
+                real_name: numbers.1.real_name(helper.id(), helper.agent()),
                 label: helper
                     .label()
                     .filter(|label| !label.trim().is_empty())

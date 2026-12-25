@@ -1,6 +1,6 @@
 //! The map: a box per machine, joined to the message field by a line, with
-//! its open sessions as cards side by side and their subagents inside. The
-//! quiet ones, idle or not opened yet, and the ones that don't fit fold in a
+//! its open sessions as cards side by side and the smaller cards of their
+//! subagents hanging from each one. The quiet ones, idle or not opened yet, and the ones that don't fit fold in a
 //! line per machine that opens in pills. Choosing a card, a pill or a subagent
 //! is choosing who gets what is written ([`CommandCenter::choose_or_leave`]);
 //! the map itself sends nothing.
@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use gentle_core::command_center::{
-    CARD_HEAD, Folds, Holds, Layout, Place, SPINE, SUBAGENT, SessionEntry, SessionState, Site,
-    Spot, columns, keep_in_place, lay_out, next_row, subagent_lines, subagent_place,
-    subagents_shown,
+    CARD_HEAD, Carries, Folds, HANG_TURN, Holds, Layout, Place, SPINE, SessionEntry, SessionState,
+    Site, Spot, ToDo, columns, keep_in_place, lay_out, next_row, one_line, subagent_line,
+    subagent_lines, subagent_place, subagents_fold, subagents_shown,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -26,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::view::{button, quiet, subagent_words, text, waits};
-use super::{CommandCenter, Recipient};
+use super::{CommandCenter, LINE_MOST, Recipient};
 use crate::features::session::command_center::{SessionSubagent, SubagentState};
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
@@ -38,9 +38,8 @@ const SPINE_TURN: f32 = 8.;
 const SPINE_IN: f32 = 22.;
 /// Between the dots behind the boxes, px at 100 %.
 const DOTS: f32 = 20.;
-/// From this width on a card says the state of each subagent; under it, only
-/// of the ones that stopped short.
-const SAYS_STATES: f32 = 260.;
+/// The segments at most of a bar of tasks; past them it is one, continuous.
+const SEGMENTS: usize = 12;
 /// The part at most of a folded line for its dots, one a session, and what
 /// each one takes, px at 100 %.
 const FOLDED_DOTS: f32 = 0.4;
@@ -91,6 +90,8 @@ struct Drawn {
     spot: Spot<SessionKey>,
     /// Its place in the map, without the `lead`.
     place: Place,
+    /// How far under it its subagents hang.
+    hangs: f32,
     /// The lines of its subagents the arrows go through.
     stops: Range<usize>,
     /// Whether the last of them shows the rest, or folds them.
@@ -158,12 +159,14 @@ impl Map {
         self.reveal = Some((Spot::Session(key.clone()), line));
     }
 
-    /// Where a session's card, or a line of its subagents, is in the map.
+    /// Where a session's card, or the one of a subagent, is in the map.
     /// What is painted over it all, such as what travels between two of them,
     /// goes by this, under the `lead`.
     fn place_of(&self, (spot, line): &RowLine) -> Option<Place> {
         let row = self.drawn.iter().find(|row| row.spot == *spot)?;
-        Some(line.map_or(row.place, |line| subagent_place(row.place, line)))
+        Some(line.map_or(row.place, |line| {
+            subagent_place(row.place, line, row.folds_at(line))
+        }))
     }
 
     /// What is under the pointer: the thing it is on, else the last one over
@@ -185,7 +188,8 @@ impl Map {
                 width,
                 height,
             } = row.place;
-            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+            let bottom = top + height + row.hangs;
+            (left..left + width).contains(&x) && (top..bottom).contains(&y)
         };
         let next = self.drawn.partition_point(|row| row.place.top <= y);
         let over = &self.drawn[..next];
@@ -283,6 +287,65 @@ fn system(os: &str) -> Option<&'static str> {
         "windows" => Some("Windows"),
         _ => None,
     }
+}
+
+/// Whether a subagent shows before the others: it works, asks or failed.
+fn matters(subagent: &SessionSubagent) -> bool {
+    use SubagentState::{Failed, Running, Waiting};
+    matches!(subagent.state, Running | Waiting | Failed)
+}
+
+/// The app's robot, an agent's, in the `color` of what it does; `size` in px
+/// at 100 %.
+fn robot(size: f32, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(rems(size / 16.))
+        .rounded(rems(size * 0.3 / 16.))
+        .bg(color.opacity(0.16))
+        .child(
+            Icon::new(IconName::Bot)
+                .size(rems(size * 0.6 / 16.))
+                .text_color(color),
+        )
+}
+
+/// How far a list of tasks got: a segment for each, or one line past a few.
+fn task_bar(to_do: &ToDo) -> Div {
+    let part = |color: Hsla| div().h_full().bg(color);
+    let (done, now) = (ui::petal(), ui::petal().opacity(0.45));
+    let left = ui::fg().opacity(0.12);
+    let bar = h_flex().flex_none().w_full().h(rems(4. / 16.));
+    let count = to_do.tasks.len();
+    if count > SEGMENTS {
+        let long = |tasks: usize| relative(tasks as f32 / count as f32);
+        let under_way = usize::from(to_do.now.is_some());
+        return bar
+            .rounded_full()
+            .overflow_hidden()
+            .bg(left)
+            .child(part(done).w(long(to_do.done)))
+            .child(part(now).w(long(under_way)));
+    }
+    let tasks = to_do.tasks.iter().enumerate();
+    bar.gap(rems(3. / 16.)).children(tasks.map(|(ix, task)| {
+        let color = match task.status.as_str() {
+            "done" => done,
+            _ if to_do.now == Some(ix) => now,
+            _ => left,
+        };
+        part(color).flex_1().rounded_full()
+    }))
+}
+
+/// "2 of 5".
+pub(super) fn tasks_done(to_do: &ToDo, cx: &App) -> String {
+    language::text(cx, "command_center.tasks.done")
+        .replacen("{}", &to_do.done.to_string(), 1)
+        .replacen("{}", &to_do.tasks.len().to_string(), 1)
 }
 
 /// A dot before what is in this state; it breathes while it `works`.
@@ -439,8 +502,12 @@ impl CommandCenter {
 
         let mut folds = std::mem::take(&mut self.map.folds);
         let boxes = folds.boxes(&self.sessions, &query, across, chosen.as_ref(), &held);
-        let map = lay_out(&boxes, width, |entry| {
-            subagent_lines(entry.subagents, folds.every_subagent(&entry.key))
+        let map = lay_out(&boxes, width, |entry| Carries {
+            tasks: self
+                .agent(&entry.key)
+                .is_some_and(|agent| agent.read(cx).to_do().is_some()),
+            lines: subagent_lines(entry.subagents, folds.every_subagent(&entry.key)),
+            folds: subagents_fold(entry.subagents),
         });
         let Layout {
             items,
@@ -450,7 +517,7 @@ impl CommandCenter {
         let stops = |holds: &Holds<SessionKey>| match holds {
             Holds::Card(entry) => {
                 let lines = subagent_lines(entry.subagents, folds.every_subagent(&entry.key));
-                (0..lines, lines > 0 && lines != entry.subagents)
+                (0..lines, subagents_fold(entry.subagents))
             }
             _ => (0..0, false),
         };
@@ -461,6 +528,7 @@ impl CommandCenter {
                 Drawn {
                     spot: item.spot.clone(),
                     place: item.place,
+                    hangs: item.hangs,
                     stops,
                     folds,
                 }
@@ -563,7 +631,12 @@ impl CommandCenter {
             }
         }
         for (ix, item) in items.iter().enumerate() {
-            if !sight(&item.place) {
+            // The session's card and what hangs from it, as one.
+            let all = Place {
+                height: item.place.height + item.hangs,
+                ..item.place
+            };
+            if !sight(&all) {
                 continue;
             }
             let here = cursor.filter(|(row, _)| *row == ix);
@@ -575,7 +648,7 @@ impl CommandCenter {
             let body = match (&item.holds, &item.spot) {
                 (Holds::Card(entry), _) => {
                     let every = folds.every_subagent(&entry.key);
-                    self.render_card(entry, every, on, item.place.width, cx)
+                    self.render_card(entry, every, on, item.place, cx)
                 }
                 (Holds::Pill(entry), _) => self.render_pill(entry, on, cx),
                 (Holds::Folded { counts, expanded }, Spot::Folded(machine)) => {
@@ -587,11 +660,7 @@ impl CommandCenter {
                 }
                 _ => continue,
             };
-            drawn.push(
-                placed(div(), place(item.place))
-                    .child(body)
-                    .into_any_element(),
-            );
+            drawn.push(placed(div(), place(all)).child(body).into_any_element());
         }
         let none = items.is_empty();
         // Both of all the sessions, whatever the search finds.
@@ -737,17 +806,14 @@ impl CommandCenter {
         }
     }
 
-    /// The subagents the card of `key` has a line for: `every` one, or the
-    /// first ones.
+    /// The subagents that hang from the card of `key`: `every` one, or the
+    /// ones that matter first.
     fn subagents_on(&self, key: &SessionKey, every: bool, cx: &App) -> Vec<SessionSubagent> {
         let agent = self.agent(key);
         let agents = agent.map(|agent| agent.read(cx).subagents());
         let mut agents: Vec<_> = agents.into_iter().flatten().map(Some).collect();
-        let running = agents.iter().flatten();
-        let running: Vec<_> = running
-            .map(|agent| agent.state == SubagentState::Running)
-            .collect();
-        let shown = subagents_shown(&running, every).into_iter();
+        let matter: Vec<_> = agents.iter().flatten().map(matters).collect();
+        let shown = subagents_shown(&matter, every).into_iter();
         shown.filter_map(|at| agents[at].take()).collect()
     }
 
@@ -897,7 +963,8 @@ impl CommandCenter {
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(1.),
-                    inset: false,
+                    // Outside, it would show through the card too.
+                    inset: true,
                 }])
             })
             .bg(if selected {
@@ -907,16 +974,6 @@ impl CommandCenter {
             })
             .cursor_pointer()
             .hover(|choice| choice.bg(ui::surface_hover()))
-            // Its middle may be a subagent: that is where it would be clicked.
-            .on_a11y_action(AccessibleAction::Click, {
-                let (this, key) = (cx.weak_entity(), key.clone());
-                move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.pressed_by_assistive();
-                        this.choose_card(&key, window, cx)
-                    });
-                }
-            })
             .on_click(cx.listener(move |this, _, window, cx| this.choose_card(&key, window, cx)))
     }
 
@@ -948,182 +1005,180 @@ impl CommandCenter {
             .into_any_element()
     }
 
-    /// A session's card, `width` wide, with its subagents hanging in it.
+    /// A session's card, at `at`, and the ones of its subagents under it.
     fn render_card(
         &self,
         entry: &SessionEntry<SessionKey>,
         every: bool,
         on: Cursor,
-        width: f32,
+        at: Place,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = entry.key.clone();
         let ix = self.sessions.iter().position(|other| other.key == key);
         let ix = ix.unwrap_or_default();
-        let (heard, state, color, number) = self.session_words(entry, cx);
-        let words = || div().truncate().text_xs().line_height(rems(1.));
-        let head = v_flex()
+        let (mut heard, state, color, number) = self.session_words(entry, cx);
+        let line = || h_flex().min_w_0().text_xs().line_height(rems(1.));
+        let agent = self.agent(&key);
+        // How far its tasks got, over the one it is on.
+        let tasks = agent.as_ref().and_then(|agent| {
+            let to_do = agent.read(cx).to_do()?;
+            let count = tasks_done(&to_do, cx);
+            let says = language::text(cx, "command_center.tasks.heard").replace("{}", &count);
+            let now = to_do
+                .now
+                .map(|now| one_line(&to_do.tasks[now].title, LINE_MOST));
+            heard = format!("{heard}, {says}");
+            if let Some(now) = &now {
+                heard = format!("{heard}, {now}");
+            }
+            let bar = task_bar(&to_do).debug_selector(move || format!("command-center-bar-{ix}"));
+            let now = div().flex_1().min_w_0().truncate().children(now);
+            let words = line()
+                .gap_2()
+                .child(now.text_color(ui::fg()))
+                .child(div().flex_none().text_color(ui::muted()).child(count));
+            let tasks = v_flex().flex_none().min_w_0().px(rems(10. / 16.));
+            Some(tasks.gap(rems(4. / 16.)).child(bar).child(words))
+        });
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ui::fg())
+            .child(entry.title.clone());
+        let title = h_flex()
+            .h(rems(20. / 16.))
+            .min_w_0()
+            .gap_2()
+            .child(title)
+            .children(number.map(number_badge));
+        // The project is what yields.
+        let project = div().min_w_0().truncate();
+        let about = line()
+            .gap_1()
+            .text_color(ui::muted())
+            .child(project.child(entry.workspace.name.clone()))
+            .child("·")
+            .child(div().flex_none().text_color(color).child(state));
+        let head = h_flex()
             .flex_none()
             .h(rems((CARD_HEAD - 1.) / 16.))
             .min_w_0()
             .px(rems(10. / 16.))
-            .pt(rems(7. / 16.))
-            .child(
-                h_flex()
-                    .h(rems(20. / 16.))
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::fg())
-                            .child(entry.title.clone()),
-                    )
-                    .children(number.map(number_badge)),
-            )
-            .child(
-                words()
-                    .text_color(ui::muted())
-                    .child(entry.workspace.name.clone()),
-            )
-            .child(words().mt(rems(2. / 16.)).text_color(color).child(state));
+            .gap_2()
+            .child(robot(30., color))
+            .child(v_flex().flex_1().min_w_0().child(title).child(about));
 
-        let agent = self.agent(&key);
-        let subagents = agent.map(|agent| agent.read(cx).subagents());
-        let subagents = subagents.unwrap_or_default();
-        // As many as the card has room for.
-        let running: Vec<bool> = subagents
-            .iter()
-            .map(|subagent| subagent.state == SubagentState::Running)
-            .collect();
-        let shown = subagents_shown(&running, every);
-        let lines = subagent_lines(subagents.len(), every);
-        let more = lines > shown.len() || subagents.len() > shown.len();
-        let hidden = subagents.len() - shown.len();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let on_line = |line: usize, row: Stateful<Div>| {
-            let here = on.line == Some(line);
-            let seen = here && on.seen;
-            row.when(here, |row| row.aria_active_descendant())
-                .relative()
-                .flex_none()
-                .h(rems(SUBAGENT / 16.))
-                .min_w_0()
-                .mx(rems(6. / 16.))
-                .pl(rems(20. / 16.))
-                .pr(rems(4. / 16.))
-                .rounded_md()
-                .when(seen, |row| row.border_1().border_color(ui::petal()))
-                // From the session down to it: all of them are its own.
-                .child(
-                    elbow(4.)
-                        .debug_selector(move || format!("command-center-line-agent-{ix}-{line}"))
-                        .left(rems(6. / 16.))
-                        .top_0()
-                        .w(rems(9. / 16.))
-                        .h(rems(SUBAGENT / 2. / 16.)),
-                )
-        };
-        // Its dot says the rest where the text needs the room.
-        let says_state = |state| {
-            use SubagentState::{Finished, Running};
-            width >= SAYS_STATES || !matches!(state, Running | Finished)
-        };
+        let count = agent.map_or(0, |agent| agent.read(cx).subagents().len());
+        let shown = self.subagents_on(&key, every, cx);
         let chosen = self.recipient().filter(|to| to.talk.key == key);
         let chosen = chosen.and_then(|to| to.subagent);
-        for (line, at) in shown.into_iter().enumerate() {
-            let subagent = &subagents[at];
-            let words = subagent_words(subagent, cx);
+        let card = Place {
+            left: 0.,
+            top: 0.,
+            ..at
+        };
+        // What hangs from the session at that line, and the way to it.
+        let hung = |line: usize, folds: bool, body: AnyElement| {
+            let way = placed(elbow(HANG_TURN), subagent_line(card, line, folds));
+            let way = way.debug_selector(move || format!("command-center-line-agent-{ix}-{line}"));
+            let body = placed(div(), subagent_place(card, line, folds)).child(body);
+            [way.into_any_element(), body.into_any_element()]
+        };
+        let on_line = |line: usize, edge: Hsla, row: Stateful<Div>| {
+            let here = on.line == Some(line);
+            row.when(here, |row| row.aria_active_descendant())
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .rounded_md()
+                .border_1()
+                .border_color(if here && on.seen { ui::petal() } else { edge })
+                .px(rems(7. / 16.))
+                .text_xs()
+                .line_height(rems(1.))
+                .cursor_pointer()
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let hidden = count - shown.len();
+        for (line, subagent) in shown.into_iter().enumerate() {
+            let words = subagent_words(&subagent, cx);
             let selected = chosen.as_ref().is_some_and(|to| to.id == subagent.id);
-            // One text: what doesn't fit goes from its end.
-            let mut says = words.name;
-            let task = says.len();
-            if let Some(more) = &words.more {
-                says = format!("{says} · {more}");
-            }
-            let muted = HighlightStyle {
-                color: Some(ui::muted()),
-                ..Default::default()
-            };
-            let more = (task < says.len()).then_some((task..says.len(), muted));
             let id = format!("command-center-map-agent-{key:?}-{}", subagent.id);
-            let (of, subagent) = (key.clone(), subagent.clone());
-            let state = subagent.state;
-            rows.push(
-                on_line(line, h_flex().id(SharedString::from(id)))
-                    .debug_selector(move || format!("command-center-agent-{ix}-{line}"))
-                    .role(Role::TreeItem)
-                    .aria_level(3)
-                    .aria_label(words.heard)
-                    .aria_selected(selected)
-                    .cursor_pointer()
-                    .hover(|row| row.bg(ui::raised()))
-                    .when(selected, |row| {
-                        row.bg(ui::raised()).border_1().border_color(ui::petal())
-                    })
-                    .gap_2()
-                    .text_xs()
-                    .child(dot(words.color, running[at], cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(ui::fg())
-                            .child(StyledText::new(says).with_highlights(more)),
-                    )
-                    .when(says_state(state), |row| {
-                        let state = div().flex_none().text_color(words.color);
-                        row.child(state.child(words.state))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_agent(&of, line, &subagent, window, cx)
-                    }))
-                    .test_support()
-                    .into_any_element(),
-            );
+            let of = key.clone();
+            let name = div()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::fg())
+                .child(words.name);
+            let task = words
+                .task
+                .map(|task| div().truncate().text_color(ui::muted()).child(task));
+            let edge = if selected { ui::petal() } else { ui::border() };
+            let body = on_line(line, edge, h_flex().id(SharedString::from(id)))
+                .debug_selector(move || format!("command-center-agent-{ix}-{line}"))
+                .role(Role::TreeItem)
+                .aria_level(3)
+                .aria_label(words.heard)
+                .aria_selected(selected)
+                .bg(if selected {
+                    ui::raised()
+                } else {
+                    ui::surface()
+                })
+                .hover(|row| row.bg(ui::surface_hover()))
+                .gap(rems(7. / 16.))
+                .child(robot(24., words.color))
+                .child(v_flex().flex_1().min_w_0().child(name).children(task))
+                .child(div().flex_none().text_color(words.color).child(words.state))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_agent(&of, line, &subagent, window, cx)
+                }))
+                .test_support();
+            rows.extend(hung(line, false, body.into_any_element()));
         }
-        if more {
+        if subagents_fold(count) {
+            let line = count - hidden;
             let label = match hidden {
                 0 => language::text(cx, "command_center.map.fewer"),
+                1 => language::text(cx, "command_center.map.more_one"),
                 _ => {
                     language::text(cx, "command_center.map.more").replace("{}", &hidden.to_string())
                 }
             };
             let key = key.clone();
-            let id = format!("command-center-agents-more-{key:?}");
-            rows.push(
-                on_line(rows.len(), h_flex().id(SharedString::from(id)))
-                    .debug_selector(move || format!("command-center-agents-more-{ix}"))
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .aria_expanded(every)
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .cursor_pointer()
-                    .hover(|more| more.text_color(ui::fg()))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.pressed() {
-                            this.map.folds.toggle_subagents(&key);
-                            cx.notify();
-                        }
-                    }))
-                    .test_support()
-                    .into_any_element(),
-            );
+            let id = SharedString::from(format!("command-center-agents-more-{key:?}"));
+            let body = on_line(line, transparent_black(), h_flex().id(id))
+                .debug_selector(move || format!("command-center-agents-more-{ix}"))
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .aria_expanded(every)
+                .text_color(ui::muted())
+                .hover(|more| more.text_color(ui::fg()))
+                .child(div().truncate().child(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.pressed() {
+                        this.map.folds.toggle_subagents(&key);
+                        cx.notify();
+                    }
+                }))
+                .test_support();
+            rows.extend(hung(line, true, body.into_any_element()));
         }
-        self.render_choice("command-center-card", entry, heard, on, cx)
+        let session = self
+            .render_choice("command-center-card", entry, heard, on, cx)
             .flex()
             .flex_col()
             .rounded_lg()
             .child(head)
+            .children(tasks)
+            .test_support();
+        div()
+            .child(placed(div(), card).child(session))
             .children(rows)
-            .test_support()
             .into_any_element()
     }
 
@@ -1142,7 +1197,7 @@ impl CommandCenter {
         }
     }
 
-    /// The same with the subagent on that `line` of a card.
+    /// The same with the subagent on that `line` under a card.
     fn choose_agent(
         &mut self,
         key: &SessionKey,

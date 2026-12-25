@@ -369,7 +369,7 @@ fn the_subagents_say_their_state_and_step(cx: &mut TestAppContext) {
         let subagents = view.subagents();
         assert_eq!(subagents.len(), 1);
         assert_eq!(subagents[0].id, "agent-1");
-        assert_eq!(subagents[0].name, "worker");
+        assert_eq!(subagents[0].name, "Worker");
         assert_eq!(subagents[0].label, None);
         assert_eq!(subagents[0].state, SubagentState::Running);
         assert_eq!(subagents[0].doing.as_deref(), Some("writing"));

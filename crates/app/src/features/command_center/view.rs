@@ -6,6 +6,7 @@ use gentle_core::command_center::{
     OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, one_line, panel_beside, totals, waited,
     without_marks,
 };
+use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -15,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 
-use super::map::{count_words, number_badge, state_words};
+use super::map::{count_words, number_badge, state_words, tasks_done};
 use super::{
     Chosen, CommandCenter, CommandCenterEvent, LINE_MOST, Note, Place, Recipient, Standing, Talk,
 };
@@ -53,6 +54,9 @@ const TALK_MAX_WIDTH: f32 = 760.;
 
 /// Around the screen's parts and between them, px at 100 %.
 const GAP: f32 = 16.;
+
+/// The tasks of a long list shown around the one under way.
+const TASKS_MOST: usize = 7;
 
 /// The most letters of a subagent's task in that menu.
 const MENU_TASK_MOST: usize = 40;
@@ -888,7 +892,7 @@ impl CommandCenter {
         panel
             .children(answers)
             .child(actions)
-            .child(render_state(&agent, said, cx))
+            .child(self.render_state(&agent, said, cx))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it
@@ -1116,6 +1120,108 @@ impl CommandCenter {
             })
     }
 
+    /// What `agent`'s session is at: what it last `said`, its tasks and its
+    /// subagents.
+    fn render_state(
+        &self,
+        agent: &Entity<SessionView>,
+        said: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tasks = self.render_tasks(agent, cx);
+        let agent = agent.read(cx);
+        let subagents = agent.subagents();
+        let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();
+        let section =
+            |id: &'static str, title: &'static str| section(id, language::text(cx, title));
+        v_flex()
+            .min_w_0()
+            .gap_3()
+            .text_sm()
+            .children(said.map(|said| {
+                section("command-center-said-title", "command_center.last_said").child(said)
+            }))
+            .children(tasks)
+            .when(!subagents.is_empty(), |state| {
+                let rows = subagents.into_iter().enumerate().map(|(ix, subagent)| {
+                    let words = subagent_words(&subagent, cx);
+                    h_flex()
+                        .id(("command-center-subagent", ix))
+                        .role(Role::ListItem)
+                        .aria_label(words.heard)
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(words.name))
+                                .children(words.more.map(|more| {
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(ui::muted())
+                                        .child(more)
+                                })),
+                        )
+                        .child(ui::chip(words.state, words.color).flex_none())
+                });
+                state.child(
+                    section("command-center-subagents", "command_center.subagents")
+                        .children(rows.collect::<Vec<_>>()),
+                )
+            })
+            .when(quiet_now, |state| {
+                let nothing = language::text(cx, "command_center.nothing_yet");
+                state.child(quiet("command-center-nothing", nothing))
+            })
+    }
+
+    /// The tasks of `agent`'s session, in the order of its list: around the
+    /// one under way when they are many, or all of them.
+    fn render_tasks(&self, agent: &Entity<SessionView>, cx: &mut Context<Self>) -> Option<Div> {
+        let to_do = agent.read(cx).to_do()?;
+        let count = to_do.tasks.len();
+        let shown = match self.all_tasks {
+            true => 0..count,
+            false => to_do.around(TASKS_MOST),
+        };
+        let tasks = to_do.tasks[shown.clone()].iter().enumerate();
+        let tasks: Vec<_> = tasks.map(|(ix, task)| render_task(ix, task, cx)).collect();
+        let done = tasks_done(&to_do, cx);
+        let toggle = |id: &'static str, label: String, cx: &mut Context<Self>| {
+            let toggle = button(id, label).xsmall().ghost();
+            h_flex().child(toggle.on_click(cx.listener(|this, _, _, cx| {
+                if this.pressed() {
+                    this.all_tasks = !this.all_tasks;
+                    cx.notify();
+                }
+            })))
+        };
+        let more = |id, hidden: usize, cx: &mut Context<Self>| {
+            let label = language::text(cx, "command_center.tasks.more");
+            (hidden > 0).then(|| toggle(id, label.replace("{}", &hidden.to_string()), cx))
+        };
+        let title = language::text(cx, "command_center.tasks");
+        let head = h_flex()
+            .min_w_0()
+            .child(section("command-center-to-do", title).flex_1())
+            .child(quiet("command-center-to-do-done", done).flex_none());
+        Some(
+            v_flex()
+                .min_w_0()
+                .gap_1()
+                .child(head)
+                .children(more("command-center-to-do-before", shown.start, cx))
+                .children(tasks)
+                .children(more("command-center-to-do-after", count - shown.end, cx))
+                .when(self.all_tasks && count > TASKS_MOST, |list| {
+                    let fewer = language::text(cx, "command_center.map.fewer");
+                    list.child(toggle("command-center-to-do-fewer", fewer, cx))
+                }),
+        )
+    }
+
     /// The question being read: its message, and the options or the buttons
     /// that answer it. Its own words are written in the one field there is.
     fn render_answers(
@@ -1300,11 +1406,81 @@ fn section(id: &'static str, title: String) -> Div {
     v_flex().min_w_0().gap_1().child(head.child(label))
 }
 
+/// A task of a list, with what it is on or waits for.
+fn render_task(ix: usize, task: &TodoTask, cx: &App) -> impl IntoElement + use<> {
+    let note = task.note.as_deref().map(|note| one_line(note, LINE_MOST));
+    let note = note.filter(|note| !note.is_empty());
+    let mark = |color: Hsla| {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(rems(1.))
+            .mt(rems(2. / 16.))
+            .rounded(rems(5. / 16.))
+            .border_1()
+            .border_color(color)
+            .text_xs()
+            .text_color(color)
+    };
+    let title = one_line(&task.title, LINE_MOST);
+    let name = div().child(title.clone());
+    let (state, mark, name, note, color) = match task.status.as_str() {
+        "done" => (
+            "command_center.task.done",
+            mark(ui::success()).child(Icon::new(IconName::Check).xsmall()),
+            name.text_color(ui::muted()),
+            None,
+            ui::muted(),
+        ),
+        "in_progress" => (
+            "command_center.task.now",
+            mark(ui::petal()).child(div().size(rems(0.5)).rounded_full().bg(ui::petal())),
+            name.font_weight(FontWeight::SEMIBOLD),
+            note,
+            ui::muted(),
+        ),
+        "blocked" => {
+            let waits = language::text(cx, "command_center.task.waits");
+            (
+                "command_center.task.blocked",
+                mark(ui::warning()).child("!"),
+                name,
+                note.map(|note| waits.replace("{}", &note)),
+                ui::warning(),
+            )
+        }
+        _ => (
+            "command_center.task.pending",
+            mark(ui::muted()),
+            name,
+            None,
+            ui::muted(),
+        ),
+    };
+    let heard = [Some(title), Some(language::text(cx, state)), note.clone()];
+    let heard: Vec<_> = heard.into_iter().flatten().collect();
+    let note = note.map(|note| div().text_xs().text_color(color).child(note));
+    h_flex()
+        .id(("command-center-task", ix))
+        .role(Role::ListItem)
+        .aria_label(heard.join(", "))
+        .items_start()
+        .min_w_0()
+        .gap_2()
+        .py(rems(2. / 16.))
+        .child(mark)
+        .child(v_flex().flex_1().min_w_0().child(name).children(note))
+}
+
 /// What a row says of a subagent.
 pub(super) struct SubagentWords {
     /// Which one it is.
     pub(super) name: String,
-    /// Its task, and what it does now: what yields first.
+    /// Its task, else what it does now.
+    pub(super) task: Option<String>,
+    /// Both of them: what yields first.
     pub(super) more: Option<String>,
     pub(super) state: String,
     pub(super) color: Hsla,
@@ -1332,6 +1508,7 @@ pub(super) fn subagent_words(subagent: &SessionSubagent, cx: &App) -> SubagentWo
     let more = (!says.is_empty()).then(|| says.join(" · "));
     SubagentWords {
         name,
+        task: says.first().cloned(),
         more,
         state,
         color,
@@ -1382,61 +1559,4 @@ fn status(id: &'static str, words: String) -> Stateful<Div> {
     text(id, Role::Status, words)
         .text_xs()
         .text_color(ui::warning())
-}
-
-/// What `agent`'s session is at: what it last `said`, its tasks and its
-/// subagents.
-fn render_state(agent: &Entity<SessionView>, said: Option<Div>, cx: &App) -> Div {
-    let agent = agent.read(cx);
-    // Its first line says how many are done, as its tab puts it.
-    let tasks = agent.todo_brief(cx).map(|brief| {
-        let done = language::text(cx, "command_center.map.tasks");
-        let done = done.replace("{}", &brief.progress.label());
-        let (_, each) = brief.lines.split_once('\n').unwrap_or_default();
-        format!("{done}\n{each}")
-    });
-    let subagents = agent.subagents();
-    let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();
-    let section = |id: &'static str, title: &'static str| section(id, language::text(cx, title));
-    v_flex()
-        .min_w_0()
-        .gap_3()
-        .text_sm()
-        .children(said.map(|said| {
-            section("command-center-said-title", "command_center.last_said").child(said)
-        }))
-        .children(tasks.map(|lines| text("command-center-tasks", Role::Paragraph, lines)))
-        .when(!subagents.is_empty(), |state| {
-            let rows = subagents.into_iter().enumerate().map(|(ix, subagent)| {
-                let words = subagent_words(&subagent, cx);
-                h_flex()
-                    .id(("command-center-subagent", ix))
-                    .role(Role::ListItem)
-                    .aria_label(words.heard)
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().child(words.name))
-                            .children(words.more.map(|more| {
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(ui::muted())
-                                    .child(more)
-                            })),
-                    )
-                    .child(ui::chip(words.state, words.color).flex_none())
-            });
-            state.child(
-                section("command-center-subagents", "command_center.subagents")
-                    .children(rows.collect::<Vec<_>>()),
-            )
-        })
-        .when(quiet_now, |state| {
-            let nothing = language::text(cx, "command_center.nothing_yet");
-            state.child(quiet("command-center-nothing", nothing))
-        })
 }
