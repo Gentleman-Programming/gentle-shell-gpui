@@ -547,6 +547,7 @@ mod tests {
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
                     browser_dock_room: Default::default(),
+                    rail_tooltip: Default::default(),
                     resume_welcome: None,
                     drop_hint: None,
                     pane_mode: false,

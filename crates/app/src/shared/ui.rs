@@ -6,6 +6,7 @@
 //! Views use these instead of ad-hoc colors so every screen looks alike.
 
 use crate::shared::button::ActionButton;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -18,11 +19,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
-    ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, canvas, div,
-    ease_out_quint, point, px, rems, rgb,
+    Animation, AnimationElement, AnimationExt as _, AnyView, App, AppContext as _,
+    AsKeystroke as _, Bounds, BoxShadow, Context, Div, ElementId, EntityId, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyContext, ParentElement as _, Pixels, Rems, Render,
+    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
+    Window, canvas, div, ease_out_quint, point, px, rems, rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -1108,6 +1109,80 @@ pub fn tooltip(text: impl Into<SharedString>) -> Tooltip {
             spread_radius: px(0.),
             inset: false,
         }])
+}
+
+/// Where a tooltip is drawn this frame (window coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TooltipBounds {
+    /// The element the tooltip view returns, its margin included.
+    pub drawn: Bounds<Pixels>,
+    /// The box you see: its background, border and rounded corners.
+    pub visible: Bounds<Pixels>,
+    /// The box's corner radius.
+    pub radius: Pixels,
+}
+
+/// gpui-component's `Tooltip` draws its box `.m_3()` (0.75 rem) inside the
+/// element its view returns, so the box sits that far inside what is
+/// measured, on every side. It exposes no token for it.
+const TOOLTIP_MARGIN_REMS: f32 = 0.75;
+
+/// The box a gpui-component `Tooltip` draws inside `drawn`, the element its
+/// view returns, at `rem_size`.
+pub fn tooltip_box(drawn: Bounds<Pixels>, rem_size: Pixels) -> Bounds<Pixels> {
+    let margin = rem_size.as_f32() * TOOLTIP_MARGIN_REMS;
+    let width = (drawn.size.width.as_f32() - 2. * margin).max(0.);
+    let height = (drawn.size.height.as_f32() - 2. * margin).max(0.);
+    Bounds::new(
+        point(drawn.origin.x + px(margin), drawn.origin.y + px(margin)),
+        gpui_kit::size(px(width), px(height)),
+    )
+}
+
+/// `tip` (a gpui-component `Tooltip`) as GPUI shows it (same placement and
+/// lifetime), reporting to `record` where it is drawn each frame, including
+/// when the window edge forces it to the other side. Native web views draw
+/// above everything GPUI draws, so whoever owns one hides it under these
+/// bounds or cuts a hole in it there ([`WebSurface::set_hole`]).
+///
+/// [`WebSurface::set_hole`]: crate::features::browser::WebSurface::set_hole
+pub fn measured_tooltip(
+    tip: AnyView,
+    record: impl Fn(TooltipBounds) + 'static,
+    cx: &mut App,
+) -> AnyView {
+    let record: Rc<dyn Fn(TooltipBounds)> = Rc::new(record);
+    cx.new(|_| MeasuredTooltip { tip, record }).into()
+}
+
+struct MeasuredTooltip {
+    tip: AnyView,
+    record: Rc<dyn Fn(TooltipBounds)>,
+}
+
+impl Render for MeasuredTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let record = self.record.clone();
+        // The radius `Tooltip` rounds its box with.
+        let radius = cx.theme().radius;
+        // A flex container: its item's margins never collapse out of it (a
+        // block parent may let the box's vertical margin escape), so what is
+        // measured is the box with its whole margin, wherever it is shown.
+        div().relative().flex().child(self.tip.clone()).child(
+            canvas(
+                move |drawn, window, _| {
+                    record(TooltipBounds {
+                        drawn,
+                        visible: tooltip_box(drawn, window.rem_size()),
+                        radius,
+                    })
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
 }
 
 /// Corner radius (px at 100 %) of a row inside an [`island`] with 6 px
@@ -2947,5 +3022,90 @@ mod tests {
         assert_eq!(code_rems(12.), rems(24. / 16.));
 
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::{TooltipBounds, measured_tooltip, tooltip_box};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::component::tooltip::Tooltip;
+    use gpui_kit::{
+        AnyView, Bounds, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+        Render, Styled as _, TestAppContext, Window, div, point, px, size,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn the_box_sits_a_margin_inside_the_drawn_element() {
+        let drawn = Bounds::new(point(px(700.), px(90.)), size(px(110.), px(48.)));
+        let at =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        assert_eq!(tooltip_box(drawn, px(16.)), at(712., 102., 86., 24.));
+        // At 150 % the margin grows with the rem.
+        assert_eq!(tooltip_box(drawn, px(24.)), at(718., 108., 74., 12.));
+    }
+
+    struct Host {
+        tip: Option<AnyView>,
+        seen: Rc<Cell<Option<TooltipBounds>>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.tip.is_none() {
+                let tip = Tooltip::element(|_, _| {
+                    div()
+                        .debug_selector(|| "tip-content".into())
+                        .child("Agents")
+                })
+                .build(window, cx);
+                let seen = self.seen.clone();
+                self.tip = Some(measured_tooltip(tip, move |b| seen.set(Some(b)), cx));
+            }
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(100.))
+                    .top(px(50.))
+                    .child(self.tip.clone().unwrap()),
+            )
+        }
+    }
+
+    /// What a tooltip reports as visible is its box (content, padding and
+    /// border: what a page's hole must match), not the element around it,
+    /// at 100 % and 150 % interface sizes; with the theme's radius.
+    #[gpui::test]
+    fn a_measured_tooltip_reports_the_box_it_draws(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for rem in [16f32, 24.] {
+            let seen: Rc<Cell<Option<TooltipBounds>>> = Rc::default();
+            let host_seen = seen.clone();
+            let (_, cx) = cx.add_window_view(move |window, _| {
+                window.set_rem_size(px(rem));
+                Host {
+                    tip: None,
+                    seen: host_seen,
+                }
+            });
+            cx.run_until_parked();
+            let content = cx.debug_bounds("tip-content").expect("tooltip drawn");
+            let tip = seen.get().expect("tooltip measured");
+            // `Tooltip`: `.px_2().py_0p5().border_1()` around its content.
+            let (dx, dy) = (rem * 0.5 + 1., rem * 0.125 + 1.);
+            let expected: Bounds<Pixels> = Bounds::new(
+                point(content.origin.x - px(dx), content.origin.y - px(dy)),
+                size(
+                    content.size.width + px(2. * dx),
+                    content.size.height + px(2. * dy),
+                ),
+            );
+            assert_eq!(tip.visible, expected, "at rem {rem}");
+            assert!(tip.drawn.contains(&tip.visible.origin) && tip.drawn != tip.visible);
+            let radius = cx.update(|_, cx| cx.theme().radius);
+            assert_eq!(tip.radius, radius);
+        }
     }
 }

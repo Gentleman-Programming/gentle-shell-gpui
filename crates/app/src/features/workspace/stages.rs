@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::features::browser::{
-    BrowserEvent, BrowserPanel, CanvasNotice, card_layout, external, set_card_layout,
+    BrowserEvent, BrowserPanel, CanvasNotice, card_layout, external, page_hole, set_card_layout,
 };
 use crate::features::palette::{BrowserCard, CardCommand};
 use crate::shared::button::ActionButton;
@@ -780,6 +780,7 @@ impl Workspace {
                 } else {
                     // Its last bounds (including its tooltip) are stale.
                     panel.set_covered(true, cx);
+                    panel.set_page_hole(None, cx);
                 }
             });
         }
@@ -800,21 +801,47 @@ impl Workspace {
             .iter()
             .filter_map(|stage| stage.panel.read(cx).geometry.tooltip.get())
             .collect();
+        // A rail's tooltip draws above every card: a page under it is cut
+        // open there rather than hidden.
+        let rail_tooltip = self.rail_tooltip.get();
         for stage in drawn.into_iter().rev() {
             stage.panel.update(cx, |panel, cx| {
+                let page = panel.geometry.page.get();
                 let concealed = covered
                     || (maximized.is_none() && overlay.is_some() && !panel.responsive_floating())
-                    || panel
-                        .geometry
-                        .page
-                        .get()
-                        .is_some_and(|page| above.iter().any(|rect| rect.intersects(&page)));
+                    || page.is_some_and(|page| above.iter().any(|rect| rect.intersects(&page)));
                 panel.set_covered(concealed, cx);
+                let hole = rail_tooltip
+                    .zip(page)
+                    .filter(|_| !concealed)
+                    .and_then(|(tip, page)| page_hole(tip.visible, tip.radius, page));
+                panel.set_page_hole(hole, cx);
                 if let Some(bounds) = panel.geometry.card.get() {
                     above.push(bounds);
                 }
             });
         }
+    }
+
+    /// Tower pages under the rail's tooltip drawn this frame are cut open
+    /// there (see [`TowerView::set_tooltip`]); runs after layout, when it is
+    /// measured.
+    pub(super) fn set_towers_under_tooltip(&self, cx: &mut App) {
+        let tooltip = self.rail_tooltip.get();
+        for pane in self.panes.values() {
+            if pane.item.kind == PaneKind::Tower
+                && let Ok(tower) = pane.item.view.clone().downcast::<TowerView>()
+            {
+                tower.update(cx, |tower, cx| tower.set_tooltip(tooltip, cx));
+            }
+        }
+    }
+
+    /// Any Tower tab exists (its page may sit under the rail's tooltip).
+    pub(super) fn has_tower(&self) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.item.kind == PaneKind::Tower)
     }
 
     /// Tell agent panes whether their web views (an expanded HTML surface)
@@ -1766,6 +1793,7 @@ mod tests {
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
                     browser_dock_room: Default::default(),
+                    rail_tooltip: Default::default(),
                     resume_welcome: None,
                     drop_hint: None,
                     pane_mode: false,
@@ -2263,6 +2291,170 @@ mod tests {
         let before = placements.get().0;
         cx.update(|window, cx| window.close_dialog(cx));
         assert_revealed_then_idle(&mut cx, &placements, before);
+    }
+
+    /// A rail's tooltip opens over the pages beside the rail: a card's page
+    /// under it is cut open where it is drawn and stays shown; one clear of
+    /// it gets no hole.
+    #[gpui::test]
+    fn rail_tooltip_cuts_the_card_page_under_it_open(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            let url = "http://localhost/rail";
+            workspace.update(cx, |w, cx| w.open_web(url.into(), None, true, window, cx));
+            let panel = workspace.read(cx).stage_for(url, cx).unwrap().1;
+            let geometry = panel.read(cx).geometry.clone();
+            geometry.card.set(Some(rect(0., 0., 300., 180.)));
+            geometry.page.set(Some(rect(5., 40., 290., 132.)));
+            let rail_tooltip = workspace.read(cx).rail_tooltip.clone();
+            let tip = |x, y, w, h| {
+                Some(crate::shared::ui::TooltipBounds {
+                    drawn: rect(x - 12., y - 12., w + 24., h + 24.),
+                    visible: rect(x, y, w, h),
+                    radius: gpui_kit::px(6.),
+                })
+            };
+            let page_hole = crate::features::browser::Hole {
+                bounds: rect(245., 20., 90., 22.),
+                radius: gpui_kit::px(6.),
+            };
+            // The page is cut open where the box is, not its margin: a
+            // margin over the page with the box clear of it cuts nothing.
+            for (tooltip, hole) in [
+                (tip(250., 60., 90., 22.), Some(page_hole)),
+                (tip(305., 60., 90., 22.), None),
+                (None, None),
+            ] {
+                rail_tooltip.set(tooltip);
+                workspace.update(cx, |w, cx| {
+                    w.set_stages_covered(false, None, None, None, cx)
+                });
+                let surface = panel.read(cx).surface().read(cx);
+                assert_eq!(
+                    (surface.is_covered(), surface.hole()),
+                    (false, hole),
+                    "a rail tooltip cuts the page open where it is drawn: {tooltip:?}"
+                );
+            }
+            // A page a screen covers gets no hole.
+            rail_tooltip.set(tip(250., 60., 90., 22.));
+            workspace.update(cx, |w, cx| w.set_stages_covered(true, None, None, None, cx));
+            let surface = panel.read(cx).surface().read(cx);
+            assert_eq!((surface.is_covered(), surface.hole()), (true, None));
+        });
+    }
+
+    /// Issue #1074: with a Tower tab open and the right panel closed, the
+    /// rail's tooltip opens over the Tower page. The page is cut open where
+    /// the tooltip is drawn, stays shown, and closes once it is dismissed.
+    #[gpui::test]
+    fn rail_tooltip_cuts_the_tower_page_under_it_open(cx: &mut TestAppContext) {
+        use crate::features::tower::TowerView;
+        use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+        use gpui_kit::{Modifiers, point, px};
+        use std::{cell::RefCell, rc::Rc};
+
+        let (workspace, mut cx) = super::super::render::tests::drawn_workspace(
+            cx,
+            Space::new("Tower".into(), std::env::temp_dir()),
+            1280.,
+            1.,
+        );
+        let made: Rc<RefCell<Option<Entity<TowerView>>>> = Rc::default();
+        let placements = Placements::default();
+        cx.update(|window, cx| {
+            let slot = made.clone();
+            let placed = placements.clone();
+            let mut factories = PaneFactories::get(cx);
+            factories.tower = Some(Rc::new(move |_, _, cx| {
+                let view = cx.new(|cx| TowerView::serving("http://127.0.0.1:1/".into(), cx));
+                // A headless window has no web view: record its placements.
+                let surface = view.read(cx).surface().unwrap().clone();
+                surface.update(cx, |s, _| s.placements = Some(placed.clone()));
+                *slot.borrow_mut() = Some(view.clone());
+                PaneItem {
+                    kind: PaneKind::Tower,
+                    view: view.into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Tower".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            workspace.update(cx, |ws, cx| {
+                // Expanded puts the tools on the right rail; its panel closed.
+                ws.layout_profiles = Default::default();
+                ws.sidebar_visible = false;
+                ws.open_tab(
+                    PaneKind::Tower,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+        });
+        let tower = made.borrow_mut().take().expect("a Tower pane");
+        let surface = tower.read_with(&cx, |tower, _| tower.surface().unwrap().clone());
+        cx.run_until_parked();
+        let covered =
+            |cx: &mut gpui_kit::VisualTestContext| surface.read_with(cx, |s, _| s.is_covered());
+        let hole = |cx: &mut gpui_kit::VisualTestContext| surface.read_with(cx, |s, _| s.hole());
+        assert!(!covered(&mut cx), "nothing is over the page yet");
+        assert_eq!(hole(&mut cx), None);
+        assert!(placements.get().1, "the page gets a visible placement");
+
+        let toggle = cx
+            .debug_bounds("right-sidebar-toggle")
+            .expect("the right rail is drawn");
+        cx.simulate_mouse_move(toggle.center(), None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let tip = workspace
+            .read_with(&cx, |ws, _| ws.rail_tooltip.get())
+            .expect("the rail's tooltip is drawn and measured");
+        let page = tower
+            .read_with(&cx, |tower, _| tower.page_bounds())
+            .expect("the Tower page is measured");
+        assert!(
+            tip.visible.intersects(&page),
+            "tooltip {tip:?} over page {page:?}"
+        );
+        assert!(
+            !covered(&mut cx),
+            "the Tower page stays shown under the tooltip"
+        );
+        assert!(placements.get().1, "and its placement stays visible");
+        assert_eq!(
+            hole(&mut cx),
+            crate::features::browser::page_hole(tip.visible, tip.radius, page),
+            "the Tower page is cut open where the tooltip is drawn"
+        );
+        assert!(hole(&mut cx).is_some());
+
+        let before = placements.get().0;
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(
+            workspace
+                .read_with(&cx, |ws, _| ws.rail_tooltip.get())
+                .is_none(),
+            "a dismissed tooltip leaves no bounds behind"
+        );
+        assert_eq!(hole(&mut cx), None, "the hole closes with the tooltip gone");
+        assert!(!covered(&mut cx));
+        // It never hid, so nothing has to show it again; and an idle page
+        // must not keep requesting frames.
+        assert!(placements.get().1, "the page's last placement is visible");
+        let placed = placements.get().0;
+        assert!(placed >= before);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(placements.get().0, placed, "an idle page stays idle");
     }
 
     #[gpui::test]

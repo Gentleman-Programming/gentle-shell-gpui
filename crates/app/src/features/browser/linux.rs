@@ -12,6 +12,7 @@ use std::ffi::c_ulong;
 use gentle_core::browser::Profile;
 use std::sync::LazyLock;
 
+use x11rb::connection::RequestConnection as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, Window as XWindow};
 use x11rb::rust_connection::RustConnection;
 
@@ -22,6 +23,10 @@ use raw_window_handle::{
 
 /// GTK's loop runs only when someone pumps it.
 pub(super) const NEEDS_PUMP: bool = true;
+
+/// Where the hole opens, X exposes the app's window, whose pixels there are
+/// still the page's until GPUI presents a frame: one is asked for.
+pub(super) const HOLE_NEEDS_FRAME: bool = true;
 
 /// Run GTK's pending events (WebKitGTK's drawing and input). Only called on
 /// the main thread while a web view exists.
@@ -109,6 +114,11 @@ fn remember_host(window: XWindow) {
     });
 }
 
+unsafe extern "C" {
+    /// The X window id of a GDK window of the X11 backend (libgdk-3).
+    fn gdk_x11_window_get_xid(window: *mut gtk::gdk::ffi::GdkWindow) -> c_ulong;
+}
+
 /// GTK, initialized on first use (always from the main thread). Only on X11,
 /// the app window's display server, even under a Wayland session.
 static GTK: LazyLock<Result<(), String>> = LazyLock::new(|| {
@@ -163,6 +173,9 @@ pub(super) struct NativeView {
     _context: Option<wry::WebContext>,
     /// Where it was last placed, and whether it showed.
     placed: Option<(Bounds<Pixels>, u32, bool)>,
+    /// Cut out of the page (page coordinates, logical px), see
+    /// [`Self::set_hole`].
+    hole: Option<super::Hole>,
 }
 
 impl NativeView {
@@ -208,6 +221,7 @@ impl NativeView {
             _flush_display: FlushDisplay(display),
             _context: context,
             placed: None,
+            hole: None,
         })
     }
 
@@ -216,10 +230,86 @@ impl NativeView {
         if self.placed == Some((bounds, scale.to_bits(), visible)) {
             return;
         }
+        let resized = self
+            .placed
+            .is_none_or(|(placed, s, _)| placed.size != bounds.size || s != scale.to_bits());
         // Showing the GTK root can trigger a fresh allocation; size it afterwards.
         let _ = self.webview.set_visible(visible);
         let _ = self.webview.set_bounds(x11_rect(bounds, scale));
         self.placed = Some((bounds, scale.to_bits(), visible));
+        // The shape is as big as the page was: a resized one needs a new one.
+        if resized
+            && self.hole.is_some()
+            && let Err(error) = self.cut_hole()
+        {
+            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip: {error}");
+        }
+    }
+
+    /// Cut `hole` (page coordinates, logical px) out of the page, or close
+    /// the one cut (`None`). The X window wry put the page in (a child of
+    /// the app's) gets a bounding shape of its rect minus the hole (X SHAPE,
+    /// see [`super::x11_shape`]): the app's window, and the tooltip GPUI
+    /// draws there, show through, and every window inside it is clipped too.
+    /// X shapes are rectangles, so the hole's rounded corners are stepped a
+    /// row at a time. Says why when it can't be cut.
+    pub(super) fn set_hole(&mut self, hole: Option<super::Hole>) -> Result<(), String> {
+        self.hole = hole;
+        self.cut_hole()
+    }
+
+    fn cut_hole(&self) -> Result<(), String> {
+        use gtk::glib::translate::ToGlibPtr as _;
+        use gtk::prelude::WidgetExt as _;
+        use wry::WebViewExtUnix as _;
+        let page = self.webview.webview();
+        // The page's GTK window, whose GDK window is wry's X container.
+        let toplevel = page
+            .toplevel()
+            .ok_or("the page has no GTK window around it")?;
+        let container = toplevel
+            .window()
+            .ok_or("the page's GTK window has no X window")?;
+        // SAFETY: a live GDK window of the X11 backend (GTK only runs on X11
+        // here, see `GTK`); libgdk-3 is linked through gtk.
+        let xid = unsafe { gdk_x11_window_get_xid(container.to_glib_none().0) } as u32;
+        let request = |major| match self.hole {
+            None => Some(super::x11_shape::reset_request(major, xid)),
+            // Not placed yet: the first placement cuts it.
+            Some(hole) => self.placed.map(|(bounds, scale, _)| {
+                // X counts the window's own device pixels, as `place` sized it.
+                let scale = f32::from_bits(scale);
+                let size: wry::dpi::PhysicalSize<i32> =
+                    x11_rect(bounds, scale).size.to_physical(1.);
+                let cut = super::surface::device_hole(hole, scale);
+                let rects = super::x11_shape::outside_rects(size.width, size.height, cut);
+                super::x11_shape::rectangles_request(major, xid, &rects)
+            }),
+        };
+        X.with(|x| -> Result<(), String> {
+            let conn = x
+                .get_or_init(|| x11rb::connect(None).ok().map(|(conn, _)| conn))
+                .as_ref()
+                .ok_or("the X server can't be reached")?;
+            let shape = conn
+                .extension_information("SHAPE")
+                .map_err(|error| error.to_string())?
+                .ok_or("the X server has no SHAPE extension")?;
+            let Some(request) = request(shape.major_opcode) else {
+                return Ok(());
+            };
+            // Waits for the server: it either applied the shape before GPUI
+            // draws its next frame, or says why not.
+            conn.send_request_without_reply(&[std::io::IoSlice::new(&request)], Vec::new())
+                .map_err(|error| error.to_string())?
+                .check()
+                .map_err(|error| format!("the X server refused the shape: {error}"))
+        })?;
+        if self.hole.is_none() {
+            // The page draws again where the hole was.
+            toplevel.queue_draw();
+        }
+        Ok(())
     }
 
     pub(super) fn load_url(&self, url: &str) {

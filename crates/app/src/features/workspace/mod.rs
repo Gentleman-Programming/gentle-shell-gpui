@@ -701,6 +701,10 @@ pub struct Workspace {
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
     browser_dock_room: Rc<stages::BrowserDockRoom>,
+    /// Where a rail (or title-bar) shortcut drew its tooltip this frame:
+    /// reset before each frame is laid out, set while one is drawn. Native
+    /// pages under it are cut open there, or they would cover it.
+    rail_tooltip: Rc<std::cell::Cell<Option<ui::TooltipBounds>>>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,
@@ -963,6 +967,7 @@ impl Workspace {
             canvas_outside: Default::default(),
             browser_dock_drag: None,
             browser_dock_room: Default::default(),
+            rail_tooltip: Default::default(),
             resume_welcome: None,
             drop_hint: None,
             pane_mode: false,

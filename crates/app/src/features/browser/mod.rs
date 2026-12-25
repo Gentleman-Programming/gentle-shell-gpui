@@ -40,7 +40,8 @@ pub mod automation;
 pub mod cli;
 pub mod external;
 mod surface;
-pub use surface::WebSurface;
+pub(crate) use surface::page_hole;
+pub use surface::{Hole, WebSurface};
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -309,6 +310,8 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod native;
+#[cfg(any(test, target_os = "linux"))]
+mod x11_shape;
 
 /// How often GTK's loop is pumped while a native view exists (Linux): about
 /// a display frame while the app is in front, and only enough to keep pages
@@ -666,22 +669,6 @@ impl CardGeometry {
             geometry.page.set(None);
             geometry.tooltip.set(None);
         })
-    }
-}
-
-/// Keep GPUI's tooltip placement and lifetime; measure the element it actually
-/// draws (including when the window edge forces it to the other side).
-struct HeaderTooltip {
-    tip: AnyView,
-    geometry: Rc<CardGeometry>,
-}
-
-impl Render for HeaderTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().relative().child(self.tip.clone()).child(
-            self.geometry
-                .measure(|g, bounds| g.tooltip.set(Some(bounds))),
-        )
     }
 }
 
@@ -1082,6 +1069,15 @@ impl BrowserPanel {
         self.cover(cx);
     }
 
+    /// A tooltip of the window's chrome (a rail's) is drawn over `hole` of
+    /// the page (page coordinates, see [`page_hole`]), or none is:
+    /// the page is cut open there instead of hiding (see
+    /// [`WebSurface::set_hole`]).
+    pub(crate) fn set_page_hole(&mut self, hole: Option<Hole>, cx: &mut Context<Self>) {
+        self.surface
+            .update(cx, |surface, cx| surface.set_hole(hole, cx));
+    }
+
     /// The page's native view hides under a screen and under the profile
     /// chooser (it would draw over both).
     fn cover(&mut self, cx: &mut Context<Self>) {
@@ -1266,11 +1262,9 @@ impl BrowserPanel {
             .child(control)
             .tooltip(move |window, cx| {
                 let tip = ui::tooltip(label.clone()).build(window, cx);
-                cx.new(|_| HeaderTooltip {
-                    tip,
-                    geometry: geometry.clone(),
-                })
-                .into()
+                let geometry = geometry.clone();
+                // The whole drawn element, margin included, as before.
+                ui::measured_tooltip(tip, move |tip| geometry.tooltip.set(Some(tip.drawn)), cx)
             })
     }
 
