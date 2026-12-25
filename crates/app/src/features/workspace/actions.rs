@@ -165,7 +165,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.space().map(|space| space.active) else {
+        // The tab behind the Command center isn't the one on screen.
+        let Some(active) = self
+            .space()
+            .filter(|_| self.home.is_none())
+            .map(|space| space.active)
+        else {
             return;
         };
         self.close_tab(active, window, cx);

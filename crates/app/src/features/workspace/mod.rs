@@ -53,6 +53,7 @@ mod actions;
 mod badge;
 mod browser_pane;
 mod closed;
+mod command_center;
 mod commands;
 mod continue_last;
 mod floating_terminal;
@@ -116,6 +117,7 @@ actions!(
         ToggleSidebar,
         ToggleCompactSidebar,
         BrowseTabs,
+        ShowCommandCenter,
         OpenProviders,
         OpenSessions,
         OpenPalette,
@@ -621,6 +623,9 @@ pub struct Workspace {
     current: usize,
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
+    /// When the Command center went on screen, while it is there
+    /// ([`Self::show_command_center`]). Never saved: every launch shows it.
+    home: Option<std::time::Instant>,
     overlay: Option<(Overlay, Subscription)>,
     floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
@@ -921,6 +926,7 @@ impl Workspace {
             next_id: 0,
             tab_stamps: HashMap::new(),
             last_stamp: 0,
+            home: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
@@ -1474,6 +1480,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.leave_command_center(window, cx);
         self.ensure_agent_built(window, cx);
         let Some(session) = self.active_session() else {
             return false;

@@ -67,7 +67,10 @@ impl Workspace {
         let rails = usize::from(profile.has(ToolPlacement::Left))
             + usize::from(profile.has(ToolPlacement::Right));
         let devices = self.devices.read(cx);
-        let device_request = if devices.visible()
+        // The Command center hides these two: they take no room from it.
+        let at_home = self.home.is_some();
+        let device_request = if !at_home
+            && devices.visible()
             && devices.preferred_mode() == crate::shared::floating::Mode::Docked
         {
             let width = crate::features::devices::DOCK_WIDTH / scale;
@@ -88,7 +91,11 @@ impl Workspace {
             responsive::DockRequests {
                 right_at: self.files_sidebar_motion.requested_at,
                 manual_float_at: self.latest_manual_float(cx),
-                browser: self.browser_dock_request(window * scale, scale, cx),
+                browser: if at_home {
+                    responsive::DockRequest::default()
+                } else {
+                    self.browser_dock_request(window * scale, scale, cx)
+                },
                 devices: device_request,
             },
         )

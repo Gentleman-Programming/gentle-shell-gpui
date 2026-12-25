@@ -246,7 +246,10 @@ impl Workspace {
                 let cwd = self.active_cwd(cx);
                 self.open_history(cwd, window, cx)
             }
-            PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.show(cx)),
+            PaletteAction::Devices => {
+                self.leave_command_center(window, cx);
+                self.devices.update(cx, |panel, cx| panel.show(cx))
+            }
             PaletteAction::Settings => self.open_settings(window, cx),
             PaletteAction::AddMachine => self.open_remote_access(window, cx),
             PaletteAction::OpenKeymap => self.open_keymap_file(window, cx),
@@ -291,6 +294,7 @@ impl Workspace {
             PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
+            PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),

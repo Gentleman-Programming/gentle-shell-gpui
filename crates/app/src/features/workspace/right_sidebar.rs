@@ -481,7 +481,7 @@ impl Workspace {
             self.close_overlay(window, cx);
         }
         match action {
-            PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.toggle(cx)),
+            PaletteAction::Devices => self.toggle_devices(window, cx),
             PaletteAction::Screen(Screen::Tower) if self.shown_tower().is_some() => {
                 if let Some(id) = self.shown_tower() {
                     self.close_pane(id, window, cx);
@@ -620,7 +620,7 @@ impl Workspace {
         match tool {
             LayoutTool::Devices => {
                 let devices = self.devices.read(cx);
-                devices.visible() && !devices.responsive_suspended()
+                devices.visible() && !devices.responsive_suspended() && self.home.is_none()
             }
             LayoutTool::Tower => self.shown_tower().is_some(),
             LayoutTool::Docs => matches!(self.overlay, Some((Overlay::Docs(_), _))),

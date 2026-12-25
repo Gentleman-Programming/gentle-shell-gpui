@@ -94,7 +94,7 @@ crates/
 │       ├── features/            # one folder per feature; its entry point is mod.rs
 │       │   ├── session/  workspace/  workspaces/  sessions/  palette/  profiles/  settings/  usage/  setup/
 │       │   ├── browser/  devices/  music/  files/  terminal/  git/  history/  providers/  memory/  onboarding/  notices/  alerts/  hydration/  docs/  remote/
-│       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  tower/  review/  agents_dock/
+│       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  tower/  review/  agents_dock/  command_center/
 │       ├── platform/            # OS integration: single instance, agent command shims, Dock and window icons, installed editors, power state, whether a terminal's shell is idle, the system's trash
 │       └── shared/              # pieces used by several features, with no logic of their own:
 │                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes and GPU layers), assets, banner, surge, pane, gentle_state, qr
@@ -186,6 +186,7 @@ workspace/
 ├── panes.rs        # create, split, focus and close panes
 ├── closed.rs       # reopening closed panes and tabs where they were
 ├── spaces.rs       # named workspaces
+├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it
 ├── menu.rs         # right-click menus (workspace, tab, empty area) and inline workspace rename
 ├── tabs.rs         # tabs and renaming
 ├── persistence.rs  # snapshot and saving

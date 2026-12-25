@@ -8,7 +8,7 @@ use super::*;
 use crate::shared::language;
 
 /// A row, as tall as a Files tree row.
-pub(super) const ROW: f32 = 26.;
+pub(in super::super) const ROW: f32 = 26.;
 /// A tab row's indent under its workspace row: the chevron and its gap, so
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;

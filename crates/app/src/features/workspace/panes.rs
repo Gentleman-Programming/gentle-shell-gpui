@@ -1042,6 +1042,7 @@ impl Workspace {
         let index = index.min(space.tabs.len().saturating_sub(1));
         tab_panel::record_previous(space, index);
         space.active = index;
+        self.home = None;
         // A tab that restores nothing (its file is gone) is dropped and the
         // tab shown before it (else the next one) takes its place, so the
         // shown tab is always built.
@@ -2110,12 +2111,13 @@ impl Workspace {
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
         self.announce_close(window, cx);
-        if space == self.current && !self.spaces[space].tabs.is_empty() {
+        if space == self.current && !self.spaces[space].tabs.is_empty() && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard: keep the root handle focused so the
-            // window-level shortcuts stay reachable there.
+            // own the keyboard, and the Command center shows none: keep the
+            // root handle focused so the window-level shortcuts stay
+            // reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }

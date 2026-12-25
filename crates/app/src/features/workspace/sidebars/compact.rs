@@ -10,6 +10,7 @@
 //! A session's row opens it; only the current workspace has the button to
 //! add one.
 
+use super::super::command_center::Entry;
 use super::super::menu::WorkspaceMenuSource;
 use super::*;
 use crate::shared::language;
@@ -407,6 +408,7 @@ impl Workspace {
             .when(can_expand, |d| {
                 d.child(self.sidebar_compact_button(true, cx).test_support())
             })
+            .child(self.command_center_entry(Entry::Tile { width: TILE_WIDTH }, cx))
             .child(list)
             .child(Self::new_workspace_button(
                 "compact-new-workspace",

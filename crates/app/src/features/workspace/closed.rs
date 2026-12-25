@@ -500,6 +500,7 @@ mod tests {
                     next_id: 3,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    home: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),

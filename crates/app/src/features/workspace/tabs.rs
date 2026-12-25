@@ -8,7 +8,12 @@ impl Workspace {
         self.next_id
     }
 
+    /// The tab on screen: none in an empty workspace, nor while the Command
+    /// center shows in its place.
     pub(super) fn tab(&self) -> Option<&Tab> {
+        if self.home.is_some() {
+            return None;
+        }
         let space = self.space()?;
         space.tabs.get(space.active)
     }
@@ -99,6 +104,9 @@ impl Workspace {
     }
 
     pub(super) fn tab_mut(&mut self) -> Option<&mut Tab> {
+        if self.home.is_some() {
+            return None;
+        }
         let space = self.space_mut()?;
         space.tabs.get_mut(space.active)
     }

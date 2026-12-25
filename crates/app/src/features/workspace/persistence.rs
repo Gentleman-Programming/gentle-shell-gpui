@@ -224,7 +224,8 @@ impl Workspace {
     /// Build the current workspace's first unbuilt tab holding an agent when
     /// no built tab has one, so [`Self::active_session`] finds it.
     pub(super) fn ensure_agent_built(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_session().is_some() {
+        // The Command center acts on no agent, so it needs none built.
+        if self.home.is_some() || self.active_session().is_some() {
             return;
         }
         let unbuilt = self.space().and_then(|space| {

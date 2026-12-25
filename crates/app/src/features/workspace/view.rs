@@ -107,8 +107,7 @@ impl Workspace {
         if !window.is_window_active() || self.overlay.is_some() {
             return None;
         }
-        let space = self.space()?;
-        space.tabs.get(space.active)?.focused()
+        self.focused_pane()
     }
 
     /// What the agents of the other workspaces do, for the workspace chip.
@@ -260,6 +259,8 @@ impl Workspace {
         let (tabs, shown) = self
             .space()
             .map_or((&[][..], 0), |space| (&space.tabs[..], space.active));
+        // The Command center is the selection while it shows.
+        let shown = self.home.is_none().then_some(shown);
         let weak = cx.entity().downgrade();
         // Drawn in the chosen order; `i` stays the tab's own position, which
         // clicks, drops and closing act on.
@@ -278,7 +279,7 @@ impl Workspace {
                     .into_iter()
                     .filter_map(|i| tabs.get(i).map(|tab| (i, tab)))
                     .map(|(i, tab)| {
-                        let active = i == shown;
+                        let active = Some(i) == shown;
                         let status = self.strip_status(tab);
                         let asleep = self.tab_asleep(tab, cx);
                         let focused = tab.focused();
@@ -1160,7 +1161,35 @@ impl Workspace {
         .into_any_element()
     }
 
+    /// No workspace yet: the explorer chooses the first one.
+    fn no_workspace(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_sm()
+            .text_color(ui::muted())
+            .child(language::text(cx, "workspace.empty.no_workspace"))
+            .child(
+                ActionButton::new("empty-open-folder")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::FolderOpen))
+                    .label(language::text(cx, "workspace.open_folder"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_open_explorer(&OpenExplorer, window, cx)
+                    })),
+            )
+    }
+
     pub(super) fn render_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.home.is_some() {
+            return crate::features::command_center::render(self.sessions_needing_you(), cx)
+                .when(self.spaces.is_empty(), |screen| {
+                    screen.child(self.no_workspace(cx))
+                })
+                .into_any_element();
+        }
         match self.tab() {
             Some(tab) => match tab.built_tree() {
                 Some(tree) => {
@@ -1173,26 +1202,7 @@ impl Workspace {
                 // `activate` builds the shown tab before it is drawn.
                 None => div().into_any_element(),
             },
-            // No workspace yet: the explorer chooses the first one.
-            None if self.spaces.is_empty() => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_sm()
-                .text_color(ui::muted())
-                .child(language::text(cx, "workspace.empty.no_workspace"))
-                .child(
-                    ActionButton::new("empty-open-folder")
-                        .primary()
-                        .small()
-                        .icon(Icon::new(IconName::FolderOpen))
-                        .label(language::text(cx, "workspace.open_folder"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.on_open_explorer(&OpenExplorer, window, cx)
-                        })),
-                )
-                .into_any_element(),
+            None if self.spaces.is_empty() => self.no_workspace(cx).size_full().into_any_element(),
             None => v_flex()
                 .size_full()
                 .items_center()
@@ -1406,6 +1416,7 @@ pub(super) mod tests {
                     next_id: 0,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    home: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -1579,6 +1590,39 @@ pub(super) mod tests {
             }
         }
         assert_eq!(wrong, [], "(what, in one batch) counted as finished");
+    }
+
+    /// A run that ends while the Command center shows stays unseen: its pane
+    /// is behind it. Coming back to the pane clears the mark.
+    #[gpui::test]
+    fn a_run_that_ends_behind_the_command_center_stays_unseen(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::a_run_that_ends_behind_the_command_center_stays_unseen",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, session) = covered_agent(cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.reveal_pane(agent, window, cx);
+                ws.show_command_center(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        feed(&session, [started()], &mut cx);
+        feed(&session, [settled(false)], &mut cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(workspace.read(cx).seen_pane(window), None);
+        });
+        assert!(workspace.read_with(&cx, |ws, _| ws.panes[&agent].done_unseen));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.reveal_pane(agent, window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(!workspace.read_with(&cx, |ws, _| ws.panes[&agent].done_unseen));
     }
 
     /// Issue #586 (review): an agent with a process of its own that finished
@@ -3964,6 +4008,7 @@ exec /bin/cat >/dev/null
                         next_id: 1,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        home: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),

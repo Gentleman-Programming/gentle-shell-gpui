@@ -15,7 +15,7 @@ mod compact;
 mod keys;
 mod machine_spaces;
 mod machines;
-mod parts;
+pub(super) mod parts;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
@@ -317,8 +317,8 @@ impl Workspace {
     }
 
     /// The workspaces as the sidebar lists them. While a machine is
-    /// selected none shows as current: there is one selection, and the
-    /// shortcuts act on it.
+    /// selected, or the Command center shows, none shows as current: there
+    /// is one selection.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
@@ -327,7 +327,9 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                current: index == self.current && self.selected_machine.is_none(),
+                current: index == self.current
+                    && self.selected_machine.is_none()
+                    && self.home.is_none(),
                 activity: self.space_activity(space),
                 tabs: space
                     .tabs
@@ -549,7 +551,8 @@ impl Workspace {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
-        let current = index == self.current && self.selected_machine.is_none();
+        let current =
+            index == self.current && self.selected_machine.is_none() && self.home.is_none();
         let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
