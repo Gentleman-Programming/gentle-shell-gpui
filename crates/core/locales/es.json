@@ -3580,6 +3580,7 @@
   "providers.region.international": "Internacional",
   "providers.row.api_key": "Clave de API",
   "providers.row.env": "env",
+  "providers.row.relog": "Volver a entrar",
   "providers.row.signed_in": "con sesión",
   "providers.row.via_prefix": "vía",
   "providers.search.placeholder": "Buscar proveedores",
