@@ -267,3 +267,36 @@ fn a_refusal_takes_no_keyboard(cx: &mut TestAppContext) {
     home.says(TOLD);
     assert_eq!(home.message(), "fix the build");
 }
+
+/// The light that goes with a message doesn't go on to who refused it.
+#[gpui::test]
+fn no_light_takes_a_refused_message(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.moving();
+    home.answering(ONE, "go on");
+    home.holds(ONE, true);
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.keys("enter");
+    home.redraw();
+    assert!(home.shows("command-center-light-0"), "it goes");
+    home.holds(ONE, false);
+    home.comes_to_say(TOLD);
+    home.redraw();
+    assert!(!home.shows("command-center-light-0"), "it was refused");
+    home.after(500);
+    assert!(!home.shows("command-center-told-0"), "it says that it got it");
+}
+
+/// What came back goes on where it ended, also under what was being written.
+#[gpui::test]
+fn typing_goes_on_after_what_came_back(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.answering(ONE, "go on");
+    home.target("command-center-target-0");
+    home.types("go on\nñ 🌹");
+    home.keys("enter");
+    home.comes_to_say(TOLD);
+    home.types(" now");
+    assert_eq!(home.message(), "go on\nñ 🌹 now");
+}

@@ -1518,7 +1518,7 @@ impl CommandCenter {
         let Some(why) = refused else {
             return;
         };
-        self.unsaid(key, &way.text);
+        self.unsaid(key, &way.text, cx);
         let of =
             |note: &mut Note| !note.refused && note.to.as_ref().or(note.open.as_ref()) == Some(key);
         self.note.take_if(of);
@@ -1552,6 +1552,16 @@ impl CommandCenter {
         }
     }
 
+    /// The field has `text`, and the user goes on after it. It takes no
+    /// keyboard: they may be writing somewhere else.
+    fn fill(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.len();
+        self.message.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+        });
+    }
+
     /// `text`, sent to `to`, didn't arrive: it is in the field again, unless
     /// the user went on with something else. Then it waits to be put back.
     fn come_back(
@@ -1567,8 +1577,7 @@ impl CommandCenter {
         let here = now.as_ref().map(Recipient::id) == to.as_ref().map(Recipient::id);
         let here = here && (new_in.is_none() || new_in == self.new_in);
         if here && !self.written(cx) {
-            self.message
-                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.fill(text, window, cx);
             self.note = Some(Note::refused(why));
         } else {
             self.returned.push(Returned {
@@ -1597,12 +1606,11 @@ impl CommandCenter {
             self.choose_to(to, window, cx);
             self.new_in = back.new_in;
         }
-        self.message.update(cx, |input, cx| {
-            if !input.value().trim().is_empty() {
-                text = format!("{}\n{text}", input.value());
-            }
-            input.set_value(text, window, cx)
-        });
+        let written = self.message.read(cx).value();
+        if !written.trim().is_empty() {
+            text = format!("{written}\n{text}");
+        }
+        self.fill(text, window, cx);
         self.focus_message(window, cx);
         cx.notify();
     }

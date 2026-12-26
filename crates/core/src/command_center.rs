@@ -1697,6 +1697,23 @@ impl<K: Clone + PartialEq> Traffic<K> {
         self.forget(now);
     }
 
+    /// The last message that `is` the one its agent refused, at `now`, didn't
+    /// arrive after all: nothing says so any more. A light on its way is gone,
+    /// and what it says by who got it goes as if it was read.
+    pub fn unsaid(&mut self, is: impl Fn(&Message<K>) -> bool, now: u64) {
+        self.latest.take_if(|told| is(told));
+        if let Some(ix) = self.waiting.iter().rposition(|light| is(&light.message)) {
+            self.waiting.remove(ix);
+        } else if let Some(ix) = self.lights.iter().rposition(|light| is(&light.message)) {
+            if self.lights[ix].arrives() > now {
+                self.lights.remove(ix);
+            } else {
+                let read = &mut self.lights[ix].read;
+                *read = now.min(*read);
+            }
+        }
+    }
+
     fn goes_away(&mut self, tie: Tie<K>, now: u64) {
         self.gone.push(Tie { since: now, ..tie });
     }
@@ -3513,6 +3530,39 @@ mod tests {
     /// A light waits a little for who gets it to be on the map; then it is
     /// only written. Off the map nothing is lit, and what both ends tell is
     /// one message.
+    #[test]
+    fn a_refused_message_leaves_the_map() {
+        let all = |_: &Message<u32>| true;
+        let mut traffic = Traffic::default();
+        let one = message(1, 2, "one");
+        traffic.tell(one.clone(), None, true, 0);
+        traffic.tell(message(3, 4, "other"), None, true, 0);
+        traffic.step(0, all);
+        // On its way: it never arrives, and the other one goes on.
+        traffic.unsaid(|told| *told == one, 100);
+        assert_eq!(going(&traffic), [("4".into(), "other".into(), 1)]);
+        assert_eq!(traffic.latest.as_ref().unwrap().text, "other");
+        // Still waiting for its turn.
+        traffic.tell(one.clone(), None, true, 200);
+        traffic.unsaid(|told| *told == one, 200);
+        traffic.step(200, all);
+        assert_eq!((going(&traffic).len(), &traffic.latest), (1, &None));
+        // Sent twice, only the last one was refused.
+        traffic.tell(one.clone(), None, true, 1000);
+        traffic.step(1000, all);
+        traffic.tell(one.clone(), None, true, 1100);
+        traffic.unsaid(|told| *told == one, 1100);
+        traffic.step(1100, all);
+        assert_eq!(going(&traffic).last().unwrap().1, "one");
+        // What it says by who got it goes as one that was read.
+        let arrived = 1000 + TRAVEL + ARRIVAL;
+        traffic.unsaid(|told| *told == one, arrived);
+        let light = traffic.lights().last().unwrap().clone();
+        assert_eq!(light.goes(arrived + ARRIVAL / 2), 0.5);
+        traffic.step(arrived + ARRIVAL, all);
+        assert!(!going(&traffic).iter().any(|light| light.1 == "one"));
+    }
+
     #[test]
     fn a_light_that_cant_go_is_written() {
         let mut traffic = Traffic::default();
