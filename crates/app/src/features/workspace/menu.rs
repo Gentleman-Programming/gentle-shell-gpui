@@ -523,9 +523,12 @@ impl Workspace {
     ) {
         let workspace = cx.entity().downgrade();
         let layout = self.tab_layout;
-        let current = self.current;
         let compact = self.sidebar_compact;
-        let names = self.chip_workspaces_in_sidebar_order(cx);
+        let names: Vec<_> = self
+            .chip_workspaces_in_sidebar_order(cx)
+            .into_iter()
+            .map(|(index, name)| (index, name, self.workspace_selected(index)))
+            .collect();
         let selected = self.selected_machine.clone();
         let shown = self.focused_pane().and_then(|pane| {
             let at = self
@@ -587,16 +590,14 @@ impl Workspace {
             "workspace-selector",
             position,
             move |mut menu, _, cx| {
-                for (index, name) in names {
+                for (index, name, chosen) in names {
                     let weak = workspace.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name)
-                            .checked(index == current && selected.is_none())
-                            .on_click(move |_, window, cx| {
-                                let _ = weak
-                                    .update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
-                            }),
-                    );
+                    menu = menu.item(PopupMenuItem::new(name).checked(chosen).on_click(
+                        move |_, window, cx| {
+                            let _ =
+                                weak.update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
+                        },
+                    ));
                 }
                 let weak = workspace.clone();
                 menu = menu.item(

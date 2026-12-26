@@ -1575,6 +1575,7 @@ mod tests {
             activity: Activity {
                 working,
                 needs_you: 0,
+                done: 0,
             },
         };
         let (view, cx) = open(
@@ -1679,6 +1680,7 @@ mod tests {
             activity: Activity {
                 working: 0,
                 needs_you: 0,
+                done: 0,
             },
         };
         let (view, cx) = open(
