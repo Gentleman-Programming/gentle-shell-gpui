@@ -51,6 +51,10 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// How long a machine has to answer what the phone asks.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long it has to keep a file: up to 15 MB must reach it first, over a
+/// link that may be slow. As long as the phone has to send it here.
+const FILE_DEADLINE: Duration = Duration::from_secs(120);
+
 /// How long a machine has to say its theme: the phone's list waits for all.
 const THEME_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -874,7 +878,12 @@ impl Hub {
         let kind = command["type"].clone();
         let viewer = self.viewer(machine, session)?;
         let id = format!("web-{}", viewer.counter.fetch_add(1, Ordering::Relaxed) + 1);
-        let reply = viewer.ask(&id, &wire::request(session, &id, command))?;
+        let deadline = if kind == "save_file" {
+            FILE_DEADLINE
+        } else {
+            ANSWER_DEADLINE
+        };
+        let reply = viewer.ask_within(&id, &wire::request(session, &id, command), deadline)?;
         match reply["type"].as_str() {
             Some("response") => Ok(reply["record"].clone()),
             _ => Ok(
@@ -1354,10 +1363,15 @@ pub struct Viewer {
 impl Viewer {
     /// Send `message`, answered by a message with `id`, and wait for it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
+        self.ask_within(id, message, ANSWER_DEADLINE)
+    }
+
+    /// Like [`Self::ask`], waiting at most `deadline`.
+    fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
         let reply = match self.connection.send(message) {
-            Ok(()) => answered.recv_timeout(ANSWER_DEADLINE).ok(),
+            Ok(()) => answered.recv_timeout(deadline).ok(),
             Err(_) => None,
         };
         self.pending.lock().unwrap().remove(id);

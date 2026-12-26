@@ -10,7 +10,6 @@ import {
   groupOf,
   joinPath,
   parentPath,
-  profilesOf,
   renderItem,
   routeParts,
   testSummary,
@@ -630,6 +629,884 @@ test('Safari releases a stale keyboard inset on blur or return without an editor
   assert.equal(classes.has('ios-home'), false);
 });
 
+// An iPhone 17 Pro Max (440x956 CSS px) in a Home Screen app, upright, with a
+// finger unless told otherwise. iOS shrinks the layout with the keyboard, so
+// innerHeight and the visible area read the same.
+function sideViewport({ standalone = true, coarse = true, userAgent = 'iPhone', width = 440, height = 956 } = {}) {
+  const handlers = { vv: {}, doc: {}, win: {} };
+  const on = (target) => (name, fn) => { (handlers[target][name] ||= []).push(fn); };
+  const classes = new Set(), styles = new Map();
+  const root = {
+    classList: { toggle: (k, v) => (v ? classes.add(k) : classes.delete(k)) },
+    style: { setProperty: (k, v) => styles.set(k, v), removeProperty: (k) => styles.delete(k) },
+  };
+  const vv = { width, height, offsetTop: 0, scale: 1, addEventListener: on('vv') };
+  const doc = { documentElement: root, activeElement: null, addEventListener: on('doc') };
+  const win = {
+    document: doc, innerWidth: width, innerHeight: height, scrollY: 0, scrollTo() {},
+    navigator: { standalone, userAgent },
+    matchMedia: (query) => ({ matches: query === '(pointer: coarse)' ? coarse : false }),
+    visualViewport: vv, localStorage: memory(), addEventListener: on('win'),
+  };
+  app.fitKeyboard(win);
+  const fire = (name) => { for (const target of Object.values(handlers)) for (const fn of target[name] ?? []) fn(); };
+  const reads = (w, h) => {
+    win.innerWidth = vv.width = w;
+    win.innerHeight = vv.height = h;
+  };
+  const type = (w, h) => {
+    doc.activeElement = { tagName: 'TEXTAREA' };
+    fire('focusin');
+    reads(w, h);
+    fire('resize');
+  };
+  const leave = (w, h) => {
+    doc.activeElement = null;
+    fire('focusout');
+    reads(w, h);
+    fire('resize');
+  };
+  const turn = (w, h) => {
+    reads(w, h);
+    fire('orientationchange');
+    fire('resize');
+  };
+  return { vv, classes, styles, type, leave, turn, blind: () => classes.has('blind') };
+}
+
+// Seen on the iPhone: on its side WebKit reports the keyboard as a 68 px
+// sliver (440 -> 372) while only ~150 px stay visible above it.
+const toItsSide = (env) => {
+  env.type(440, 541);
+  env.leave(440, 956);
+  env.turn(956, 440);
+  env.type(956, 372);
+};
+
+test('an installed iPhone on its side, typing with no keyboard fitted, puts the composer at the top', () => {
+  const env = sideViewport();
+  env.type(440, 541);
+  assert.equal(env.blind(), false, 'upright and fitted');
+  toItsSide(env);
+  assert.equal(env.classes.has('keyboard'), false, 'the 68 px sliver is not fitted');
+  assert.equal(env.blind(), true);
+  // Launched on its side: nothing remembered, the sliver alone.
+  const fresh = sideViewport({ width: 956, height: 440 });
+  fresh.type(956, 372);
+  assert.equal(fresh.blind(), true);
+});
+
+test('upright, the same unfitted sliver never puts the composer at the top', () => {
+  const env = sideViewport();
+  env.type(440, 888);
+  assert.equal(env.classes.has('keyboard'), false);
+  assert.equal(env.blind(), false);
+});
+
+test('a fine pointer, a Safari tab or an iPad never puts the composer at the top on its side', () => {
+  for (const options of [{ coarse: false }, { standalone: false }, { userAgent: 'Macintosh' }, { userAgent: 'iPad' }]) {
+    const env = sideViewport(options);
+    toItsSide(env);
+    assert.equal(env.blind(), false, JSON.stringify(options));
+  }
+});
+
+test('on its side a keyboard that fits, measured or remembered, keeps the composer at the bottom', () => {
+  const env = sideViewport({ width: 956, height: 440 });
+  env.type(956, 200);
+  assert.equal(env.styles.get('--vvh'), '200px');
+  assert.equal(env.blind(), false, 'measured');
+  env.leave(956, 440);
+  env.turn(440, 956);
+  env.turn(956, 440);
+  env.type(956, 372);
+  assert.equal(env.styles.get('--vvh'), '200px', 'the saved keyboard fits the sliver');
+  assert.equal(env.blind(), false, 'remembered');
+});
+
+test('leaving the field, even pinch-zoomed, or turning upright brings the header back', () => {
+  const zoomed = sideViewport();
+  toItsSide(zoomed);
+  assert.equal(zoomed.blind(), true);
+  zoomed.vv.scale = 2;
+  zoomed.leave(956, 440);
+  assert.equal(zoomed.blind(), false, 'left while zoomed');
+
+  const left = sideViewport();
+  toItsSide(left);
+  left.leave(956, 440);
+  assert.equal(left.blind(), false, 'left');
+
+  const upright = sideViewport();
+  toItsSide(upright);
+  upright.turn(440, 372);
+  assert.equal(upright.blind(), false, 'mid-turn, still typing');
+  upright.turn(440, 888);
+  assert.equal(upright.blind(), false, 'upright, still typing');
+  assert.equal(upright.styles.get('--vvh'), '541px', 'above the keyboard remembered upright');
+});
+
+test('with the composer at the top the header, strip and task pill yield, and a sheet opens from the top', () => {
+  assert.match(rule('html.blind .composer'), /order: -2/);
+  assert.match(rule('html.blind .asks:focus-within'), /order: -3/);
+  // The question answered there scrolls inside what the keyboard leaves in sight.
+  assert.match(rule('html.blind .asks:focus-within'), /max-height: 110px/);
+  assert.equal(rule('html.blind .asks.answering'), rule('html.blind .asks:focus-within'));
+  // Both do not fit: the composer steps aside while a question is being answered.
+  for (const answering of ['html.blind .asks:focus-within', 'html.blind .asks.answering', 'html.tight .asks:focus-within']) {
+    assert.equal(rule(`${answering} ~ .composer`), ' display: none ', answering);
+  }
+  for (const near of ['html.blind .asks', 'html.blind .stopwrap', 'html.blind .queued']) assert.match(rule(near), /order: -1/, near);
+  for (const hidden of ['html.blind .convhead', 'html.blind .strip', 'html.blind .todo-pill']) assert.match(rule(hidden), /display: none/, hidden);
+  assert.match(rule('html.blind .sheet-back'), /align-items: flex-start/);
+  assert.match(rule('.sheet-back.full'), /align-items: stretch/, 'the full sheet still fills the screen');
+  // Every rule that names html.blind applies only under it.
+  const blind = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, sel]) => sel.split(',').map((s) => s.trim()))
+    .filter((sels) => sels.some((s) => s.includes('blind')));
+  assert.ok(blind.length >= 5, 'the html.blind rules exist');
+  for (const sels of blind) for (const sel of sels) assert.match(sel, /^html\.blind /, sel);
+  // And without it nothing moves: no order on the column, the sheet from the bottom.
+  for (const plain of ['.composer', '.asks', '.queued', '.stopwrap']) assert.doesNotMatch(rule(plain), /order:/, plain);
+  assert.match(rule('.sheet-back'), /align-items: flex-end/);
+});
+
+// A screenshot taken with the keyboard open on an iPhone hides the keyboard
+// but leaves its accessory bar on the page, the field still focused, while
+// WebKit reports the full page again. Upright in a Home Screen app the page
+// keeps the bar's 68 px until it goes. A clock the test drives stands in for
+// win.setTimeout. An iPhone 15 Pro (393x852) in a Home Screen app unless told
+// otherwise.
+function screenshotViewport({ navigator = { standalone: true, userAgent: 'iPhone' }, coarse = true, width = 393, height = 852, session = memory(), local = memory() } = {}) {
+  const handlers = { vv: {}, doc: {}, win: {} };
+  const on = (target) => (name, fn) => { (handlers[target][name] ||= []).push(fn); };
+  const classes = new Set(), styles = new Map();
+  const root = {
+    classList: { toggle: (k, v) => (v ? classes.add(k) : classes.delete(k)) },
+    style: { setProperty: (k, v) => styles.set(k, v), removeProperty: (k) => styles.delete(k) },
+  };
+  let now = 0;
+  const timers = [];
+  let ids = 0;
+  const log = []; // what moving the focus through a helper field did, in order
+  const vv = { width, height, offsetTop: 0, scale: 1, addEventListener: on('vv') };
+  const doc = { documentElement: root, activeElement: null, addEventListener: on('doc') };
+  const win = {
+    document: doc, innerWidth: width, innerHeight: height, scrollY: 0, scrollTo() {}, navigator,
+    matchMedia: (query) => ({ matches: query === '(pointer: coarse)' ? coarse : false }),
+    visualViewport: vv, localStorage: local, sessionStorage: session, addEventListener: on('win'),
+    setTimeout: (fn, ms) => {
+      timers.push({ id: ++ids, fn, at: now + ms });
+      return ids;
+    },
+    clearTimeout: (id) => {
+      const at = timers.findIndex((timer) => timer.id === id);
+      if (at >= 0) timers.splice(at, 1);
+    },
+  };
+  app.fitKeyboard(win);
+  const fire = (name, event) => { for (const target of Object.values(handlers)) for (const fn of [...(target[name] ?? [])]) fn({ type: name, ...event }); };
+  const attributes = (el) => {
+    const attrs = new Map();
+    el.getAttribute = (key) => attrs.get(key) ?? null;
+    el.setAttribute = (key, value) => { attrs.set(key, String(value)); };
+    return el;
+  };
+  // element.focus(): the one focused before loses the focus first.
+  const take = (el) => {
+    if (doc.activeElement && doc.activeElement !== el) {
+      doc.activeElement = null;
+      fire('focusout');
+    }
+    doc.activeElement = el;
+    fire('focusin');
+  };
+  const helpers = []; // the elements the code put in the page
+  doc.body = { append: (el) => { el.there = true; helpers.push(el); } };
+  doc.createElement = (tag) => {
+    const el = attributes({ tagName: tag.toUpperCase(), style: {}, there: false });
+    el.remove = () => { el.there = false; };
+    el.blur = () => {
+      log.push('blur helper');
+      if (doc.activeElement !== el) return;
+      doc.activeElement = null;
+      fire('focusout');
+    };
+    el.focus = () => {
+      assert.ok(el.there, 'a field outside the page takes no focus');
+      log.push(`focus helper ${el.getAttribute('inputmode')}`);
+      take(el);
+    };
+    return el;
+  };
+  const wait = (ms) => {
+    const end = now + ms;
+    for (;;) {
+      timers.sort((a, b) => a.at - b.at);
+      if (!timers.length || timers[0].at > end) break;
+      const next = timers.shift();
+      now = next.at;
+      next.fn();
+    }
+    now = end;
+  };
+  const field = (tagName = 'TEXTAREA', type) => {
+    const el = { tagName, type, blurs: 0 };
+    el.blur = () => {
+      el.blurs += 1;
+      if (doc.activeElement === el) {
+        doc.activeElement = null;
+        fire('focusout');
+      }
+    };
+    return el;
+  };
+  const focus = (el) => {
+    doc.activeElement = el;
+    fire('focusin');
+  };
+  // A Home Screen app's layout shrinks with the keyboard; a tab's does not.
+  const reads = (w, h) => {
+    win.innerWidth = vv.width = w;
+    if (navigator.standalone !== false) win.innerHeight = h;
+    vv.height = h;
+    fire('resize');
+  };
+  return {
+    win, doc, vv, classes, styles, fire, wait, field, focus, reads, log,
+    blind: () => classes.has('blind'),
+    helpers, pending: () => timers.length,
+  };
+}
+
+const reserve = (env) => [env.classes.has('keyboard'), env.styles.get('--vvh') ?? null];
+const finger = (env, target) => {
+  env.fire('touchstart', { target });
+  env.fire('touchend', { target });
+};
+const inField = { closest: () => ({}) };
+// The focus moved to the hidden field with no keyboard, then out of it.
+const TAKEN = ['focus helper none', 'blur helper'];
+// A screenshot as an iPhone tells it: the window loses the focus as the preview
+// opens, has it back as it closes, and then the page is read, the keyboard gone.
+const screenshot = (env, w = 393, h = 852) => {
+  env.fire('blur');
+  env.wait(3000);
+  env.fire('focus');
+  env.reads(w, h);
+};
+// Upright, typing above a keyboard (852 -> 456) when the screenshot is taken.
+const barred = (env = screenshotViewport()) => {
+  const box = env.field();
+  env.focus(box);
+  env.reads(393, 456);
+  assert.deepEqual(reserve(env), [true, '456px'], 'fitted');
+  screenshot(env);
+  return { env, box };
+};
+
+test('upright, a screenshot leaves the composer right above the bar, its field still focused', () => {
+  const { env, box } = barred();
+  assert.deepEqual(reserve(env), [true, '784px'], 'the page less the 68 px bar');
+  env.fire('scroll');
+  env.wait(60000);
+  assert.deepEqual(reserve(env), [true, '784px'], 'kept');
+  assert.equal(env.doc.activeElement, box);
+  assert.deepEqual([box.blurs, env.log, env.pending()], [0, [], 0], 'nothing tried without a finger');
+  // The keyboard coming back fits as measured; the bar's room is never saved.
+  finger(env, inField);
+  env.reads(393, 456);
+  assert.deepEqual(reserve(env), [true, '456px']);
+  assert.deepEqual(JSON.parse(env.win.localStorage.getItem('gentle-shell.keyboard')), { 393: { full: 852, height: 456 } });
+  // An iPhone 17 Pro Max.
+  const max = screenshotViewport({ width: 440, height: 956 });
+  max.focus(max.field());
+  max.reads(440, 541);
+  screenshot(max, 440, 956);
+  assert.deepEqual(reserve(max), [true, '888px'], 'iPhone 17 Pro Max');
+});
+
+test('the first finger on the page takes the bar away, the page still until its tap is over', () => {
+  const { env, box } = barred();
+  env.fire('touchstart', {});
+  assert.deepEqual(env.log, [], 'the finger still down');
+  env.fire('touchend', {});
+  assert.deepEqual(env.log, ['focus helper none'], 'within the touch, with no keyboard to bring up');
+  env.wait(349);
+  assert.deepEqual(reserve(env), [true, '784px'], 'nothing moves under the tap');
+  env.wait(1);
+  assert.deepEqual(env.log, TAKEN);
+  assert.ok(env.helpers.every((el) => !el.there), 'nothing left in the page');
+  assert.equal(env.doc.activeElement, null, 'nothing being edited');
+  assert.deepEqual(reserve(env), [false, null], 'the whole page again');
+  finger(env, {});
+  env.wait(60000);
+  assert.deepEqual(env.log, TAKEN, 'once per bar');
+  // Typing again and another screenshot: the same.
+  env.focus(box);
+  env.reads(393, 456);
+  screenshot(env);
+  assert.deepEqual(reserve(env), [true, '784px'], 'another screenshot');
+  finger(env, {});
+  env.wait(350);
+  assert.deepEqual([env.log, reserve(env)], [[...TAKEN, ...TAKEN], [false, null]], 'another screenshot');
+});
+
+test('after a turn, with the keyboard misread, a screenshot is told all the same', () => {
+  // Seen on an iPhone 17 Pro Max: 888 of 956 with the keyboard up, then 894 or
+  // the full page with only its bar left.
+  for (const left of [894, 956]) {
+    const env = screenshotViewport({ width: 440, height: 956 });
+    const box = env.field();
+    env.focus(box);
+    env.reads(440, 541);
+    box.blur();
+    env.reads(440, 956);
+    env.wait(250);
+    env.fire('orientationchange');
+    env.focus(box);
+    env.reads(440, 888);
+    assert.deepEqual(reserve(env), [true, '541px'], 'the keyboard measured before the turn');
+    screenshot(env, 440, left);
+    assert.deepEqual(reserve(env), [true, '888px'], `${left}: above the bar, not above a keyboard`);
+    // A tap on the composer: the keyboard, misread as before.
+    finger(env, inField);
+    env.reads(440, 888);
+    env.wait(350);
+    assert.deepEqual(reserve(env), [true, '541px'], `${left}: the keyboard back`);
+    screenshot(env, 440, left);
+    finger(env, {});
+    env.wait(350);
+    assert.deepEqual([env.log, reserve(env)], [TAKEN, [false, null]], `${left}: taken away`);
+  }
+});
+
+test('on its side the composer stays at the top until the first finger takes the bar away', () => {
+  const env = screenshotViewport({ width: 956, height: 440 });
+  env.focus(env.field());
+  env.reads(956, 372);
+  assert.equal(env.blind(), true, 'the composer at the top');
+  screenshot(env, 956, 440);
+  assert.deepEqual([env.blind(), reserve(env)], [true, [false, null]], 'nothing reserved there');
+  finger(env, {});
+  env.wait(349);
+  assert.equal(env.blind(), true, 'nothing moves under the tap');
+  env.wait(1);
+  assert.deepEqual([env.log, env.blind()], [TAKEN, false], 'the composer back at the bottom');
+});
+
+test('on its side the question being answered stays put while the first finger takes the bar away', () => {
+  const env = screenshotViewport({ width: 956, height: 440 });
+  const marks = new Set();
+  const card = { classList: { add: (name) => marks.add(name), remove: (name) => marks.delete(name) } };
+  const field = env.field('INPUT', 'text');
+  field.closest = (selector) => (selector === '.asks' ? card : null);
+  env.focus(field);
+  env.reads(956, 372);
+  screenshot(env, 956, 440);
+  assert.deepEqual([...marks], []);
+  finger(env, {});
+  assert.deepEqual([...marks], ['answering'], 'the focus left it, its place did not');
+  env.wait(350);
+  assert.deepEqual([[...marks], env.blind()], [[], false]);
+});
+
+test('the bar outlives a turn: the composer above it upright, and a tap on it brings the keyboard', () => {
+  const env = screenshotViewport({ width: 440, height: 956 });
+  const box = env.field();
+  env.focus(box);
+  env.reads(440, 541);
+  env.fire('orientationchange');
+  env.reads(956, 372);
+  screenshot(env, 956, 440);
+  env.fire('orientationchange');
+  env.reads(956, 372); // half-turned, as the keyboard read there
+  env.reads(440, 888);
+  assert.deepEqual(reserve(env), [true, '888px'], 'upright again');
+  // The bar alone reads as the misread keyboard does: no event tells it is back.
+  finger(env, inField);
+  env.wait(349);
+  assert.deepEqual(reserve(env), [true, '888px'], 'nothing moves under the tap');
+  env.wait(1);
+  assert.deepEqual(reserve(env), [true, '541px'], 'the keyboard back');
+});
+
+test('a finger on a field while the bar is being taken away ends it at once, and a tap that moves the focus keeps it', () => {
+  const quick = barred();
+  finger(quick.env, {});
+  quick.env.wait(100);
+  quick.env.fire('touchstart', { target: inField });
+  assert.deepEqual(quick.env.log, TAKEN, 'ready for its tap');
+  quick.env.focus(quick.box);
+  quick.env.reads(393, 456);
+  quick.env.wait(60000);
+  assert.equal(quick.env.doc.activeElement, quick.box, 'never let go afterwards');
+  assert.deepEqual(reserve(quick.env), [true, '456px']);
+  const { env } = barred();
+  finger(env, {});
+  const search = env.field('INPUT', 'search');
+  env.focus(search);
+  env.wait(350);
+  assert.equal(env.doc.activeElement, search);
+  assert.equal(search.blurs, 0);
+  assert.ok(env.helpers.every((el) => !el.there));
+  assert.deepEqual(reserve(env), [false, null]);
+});
+
+test('the field gone from the page behind the preview, the first finger still takes the bar away', () => {
+  const env = screenshotViewport();
+  env.focus(env.field());
+  env.reads(393, 456);
+  env.fire('blur');
+  env.doc.activeElement = null;
+  env.fire('focus');
+  env.reads(393, 852);
+  finger(env, {});
+  env.wait(350);
+  assert.deepEqual(env.log, TAKEN);
+});
+
+test('the field left by the bar’s check or for another one ends the room kept for it', () => {
+  const { env, box } = barred();
+  box.blur();
+  env.wait(249);
+  assert.deepEqual(reserve(env), [true, '784px'], 'still for a tapped button’s click');
+  env.wait(1);
+  assert.deepEqual(reserve(env), [false, null]);
+  finger(env, {});
+  env.wait(60000);
+  assert.deepEqual(env.log, [], 'nothing to take away');
+});
+
+test('the attach menu hides the keyboard while the window is away: no bar, and the composer goes down with it', () => {
+  const env = screenshotViewport();
+  const box = env.field();
+  env.focus(box);
+  env.reads(393, 456);
+  env.fire('blur');
+  assert.deepEqual(reserve(env), [true, '456px'], 'the menu open, the keyboard still up');
+  env.reads(393, 852);
+  assert.deepEqual(reserve(env), [false, null], 'no gap');
+  env.fire('focus');
+  env.reads(393, 852);
+  finger(env, {});
+  env.wait(60000);
+  assert.deepEqual([reserve(env), env.log, box.blurs], [[false, null], [], 0], 'the menu closed');
+  // A tap brings the keyboard back, and from then on a screenshot is one again.
+  finger(env, inField);
+  env.reads(393, 456);
+  screenshot(env);
+  assert.deepEqual(reserve(env), [true, '784px']);
+});
+
+test('after a turn the attach menu hiding the misread keyboard leaves no gap either', () => {
+  const env = screenshotViewport({ width: 440, height: 956 });
+  const box = env.field();
+  env.focus(box);
+  env.reads(440, 541);
+  env.fire('orientationchange');
+  env.reads(440, 888);
+  assert.deepEqual(reserve(env), [true, '541px'], 'the keyboard, misread');
+  env.fire('blur');
+  env.reads(440, 894);
+  assert.deepEqual(reserve(env), [false, null], 'gone with the menu open');
+  env.fire('focus');
+  env.reads(440, 894);
+  finger(env, {});
+  env.wait(60000);
+  assert.deepEqual([reserve(env), env.log], [[false, null], []], 'the menu closed: no bar to take away');
+  finger(env, inField);
+  env.reads(440, 888);
+  env.wait(350);
+  assert.deepEqual(reserve(env), [true, '541px'], 'a tap brings it back');
+});
+
+test('the window back with its keyboard, another app in front, or nothing being edited leave no bar', () => {
+  // Control Center, say: the keyboard is still up, fitted or misread.
+  for (const [w, h, up] of [[393, 852, 456], [956, 440, 372]]) {
+    const env = screenshotViewport({ width: w, height: h });
+    const box = env.field();
+    env.focus(box);
+    env.reads(w, up);
+    const as = [env.blind(), reserve(env)];
+    env.fire('blur');
+    env.fire('focus');
+    env.reads(w, up);
+    finger(env, {});
+    env.wait(60000);
+    assert.deepEqual([env.blind(), reserve(env)], as, `${w} wide`);
+    // The keyboard closed later on: not a screenshot.
+    env.reads(w, h);
+    finger(env, {});
+    env.wait(60000);
+    assert.deepEqual([env.log, box.blurs], [[], 0], `${w} wide`);
+  }
+  // Another app and back: iOS brings the keyboard up again.
+  const other = screenshotViewport();
+  other.focus(other.field());
+  other.reads(393, 456);
+  other.fire('blur');
+  other.doc.visibilityState = 'hidden';
+  other.fire('visibilitychange');
+  other.doc.visibilityState = 'visible';
+  other.fire('visibilitychange');
+  other.fire('focus');
+  other.reads(393, 852);
+  assert.deepEqual(reserve(other), [false, null], 'on its way back');
+  other.reads(393, 456);
+  finger(other, {});
+  other.wait(60000);
+  assert.deepEqual([reserve(other), other.log], [[true, '456px'], []], 'another app');
+  const idle = screenshotViewport();
+  screenshot(idle);
+  finger(idle, {});
+  idle.wait(60000);
+  assert.deepEqual([reserve(idle), idle.log], [[false, null], []], 'nothing being edited');
+});
+
+test('an iPhone Safari tab, an iPad, Android and a desktop do nothing about a screenshot', () => {
+  for (const [navigator, coarse, w, h, up] of [
+    [{ standalone: false, userAgent: 'iPhone' }, true, 393, 659, 330],
+    [{ standalone: true, userAgent: 'Macintosh' }, true, 768, 1024, 704],
+    [{ standalone: true, userAgent: 'iPad' }, true, 768, 1024, 704],
+    [{ userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/140 Mobile' }, true, 412, 915, 500],
+    [{ userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/140' }, false, 1200, 900, 500],
+  ]) {
+    const env = screenshotViewport({ navigator, coarse, width: w, height: h });
+    const box = env.field();
+    env.focus(box);
+    env.reads(w, up);
+    screenshot(env, w, h);
+    assert.deepEqual(reserve(env), [false, null], navigator.userAgent);
+    finger(env, {});
+    env.wait(60000);
+    assert.deepEqual([env.log, box.blurs, env.helpers.length], [[], 0, 0], navigator.userAgent);
+  }
+});
+
+test('a page loaded again after a turn still fits the keyboard WebKit misreads', () => {
+  const [session, local] = [memory(), memory()];
+  const first = screenshotViewport({ session, local });
+  const box = first.field();
+  first.focus(box);
+  first.reads(393, 456);
+  box.blur();
+  first.reads(393, 852);
+  first.fire('orientationchange');
+  // WebKit reloads a page it dropped in the background; the readings stay off.
+  const again = screenshotViewport({ session, local });
+  again.focus(again.field());
+  again.reads(393, 784);
+  assert.deepEqual(reserve(again), [true, '456px'], 'as measured before the turn');
+  // Loaded with the page itself already read a bar short.
+  const short = screenshotViewport({ session, local, height: 784 });
+  short.focus(short.field());
+  short.reads(393, 784);
+  assert.deepEqual(reserve(short), [true, '456px'], 'loaded a bar short');
+  // The app opened anew reads right: the bar alone is no keyboard.
+  const anew = screenshotViewport({ local });
+  anew.focus(anew.field());
+  anew.reads(393, 784);
+  assert.deepEqual(reserve(anew), [false, null], 'opened anew');
+});
+
+// While typing with a finger above a short visible area (a phone on its side
+// with its keyboard), html.short hides the header, the working strip and the
+// task pill so the transcript and the composer keep the room.
+const android = { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/140 Mobile' };
+const safari = { standalone: false, userAgent: 'iPhone' };
+const short = (env) => env.classes.has('short');
+
+test('an iPhone Safari tab on its side, fitted at 150 px while typing, hides the header', () => {
+  // An iPhone 17 Pro Max tab on its side: its page keeps ~390 px.
+  const env = screenshotViewport({ navigator: safari, width: 956, height: 390 });
+  const box = env.field();
+  env.focus(box);
+  assert.equal(short(env), false, 'no keyboard yet');
+  env.reads(956, 150);
+  assert.equal(env.classes.has('keyboard'), true, 'fitted');
+  assert.equal(short(env), true);
+  assert.equal(env.blind(), false, 'the composer stays at the bottom');
+  // Upright again with the keyboard: the header is back.
+  env.win.innerHeight = 850;
+  env.reads(440, 470);
+  assert.equal(env.classes.has('keyboard'), true, 'fitted upright');
+  assert.equal(short(env), false, 'upright');
+  env.win.innerHeight = 390;
+  env.reads(956, 150);
+  assert.equal(short(env), true, 'on its side again');
+});
+
+test('Android Chrome on its side, its page shrunk by the keyboard, hides the header', () => {
+  const env = screenshotViewport({ navigator: android, width: 915, height: 360 });
+  const box = env.field();
+  env.focus(box);
+  env.reads(915, 180);
+  assert.equal(env.classes.has('keyboard'), false, 'resizes-content: nothing to fit');
+  assert.equal(short(env), true);
+  env.reads(915, 360);
+  assert.equal(short(env), false, 'the keyboard gone, the page tall enough');
+});
+
+test('an iPhone Home Screen app on its side whose saved keyboard fits hides the header', () => {
+  const env = sideViewport({ width: 956, height: 440 });
+  env.type(956, 140);
+  assert.equal(env.styles.get('--vvh'), '140px', 'measured');
+  assert.equal(short(env), true, 'measured');
+  assert.equal(env.blind(), false);
+  env.leave(956, 440);
+  assert.equal(short(env), false, 'left');
+  env.turn(440, 956);
+  env.turn(956, 440);
+  env.type(956, 372);
+  assert.equal(env.styles.get('--vvh'), '140px', 'the saved keyboard fits the sliver');
+  assert.equal(short(env), true, 'remembered');
+  assert.equal(env.blind(), false);
+});
+
+test('upright phones and tablets with their keyboard keep the header', () => {
+  const cases = [
+    ['Android portrait', { navigator: android, width: 412, height: 915 }, 420],
+    ['iPhone 15 Pro portrait', { width: 393, height: 852 }, 456],
+    ['iPhone SE portrait', { navigator: safari, width: 375, height: 548 }, 343],
+    ['iPad landscape', { navigator: { standalone: false, userAgent: 'Macintosh' }, width: 1024, height: 700 }, 360],
+  ];
+  for (const [name, options, visible] of cases) {
+    const env = screenshotViewport(options);
+    env.focus(env.field());
+    env.reads(options.width, visible);
+    assert.equal(short(env), false, name);
+  }
+  // The same Android phone on its side does hide it.
+  const side = screenshotViewport({ navigator: android, width: 915, height: 360 });
+  side.focus(side.field());
+  side.reads(915, 200);
+  assert.equal(short(side), true, 'Android on its side');
+});
+
+test('a short desktop window with a fine pointer keeps the header', () => {
+  const desktop = { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/140' };
+  for (const coarse of [false, true]) {
+    const env = screenshotViewport({ navigator: desktop, coarse, width: 1200, height: 250 });
+    env.focus(env.field());
+    env.reads(1200, 240);
+    assert.equal(short(env), coarse, `coarse: ${coarse}`);
+  }
+});
+
+test('with the composer at the top (html.blind) the short layout stays off', () => {
+  // A 4-inch iPhone (568x320) Home Screen app launched on its side: its
+  // keyboard reads as a 68 px sliver and the page as 252 px.
+  const env = screenshotViewport({ width: 568, height: 320 });
+  env.focus(env.field());
+  env.reads(568, 252);
+  assert.equal(env.blind(), true);
+  assert.equal(short(env), false, 'blind');
+  // A keyboard that is measured fits: the composer at the bottom, header hidden.
+  env.reads(568, 120);
+  assert.equal(env.blind(), false);
+  assert.equal(short(env), true, 'fitted');
+});
+
+test('leaving the field, even pinch-zoomed or with no resize, brings the header back', () => {
+  const left = screenshotViewport({ navigator: safari, width: 956, height: 390 });
+  const box = left.field();
+  left.focus(box);
+  left.reads(956, 150);
+  assert.equal(short(left), true);
+  box.blur();
+  assert.equal(short(left), true, 'still for a tapped button’s click');
+  left.wait(250);
+  assert.equal(short(left), false, 'left');
+
+  const zoomed = screenshotViewport({ navigator: safari, width: 956, height: 390 });
+  const other = zoomed.field();
+  zoomed.focus(other);
+  zoomed.reads(956, 150);
+  assert.equal(short(zoomed), true);
+  zoomed.vv.scale = 2;
+  zoomed.fire('resize');
+  assert.equal(short(zoomed), true, 'zoomed, still typing');
+  other.blur();
+  assert.equal(short(zoomed), false, 'left while zoomed');
+
+  // A small Android phone on its side, its keyboard hidden with Back and the
+  // field still focused: a tap on the transcript blurs it with no resize.
+  const quiet = screenshotViewport({ navigator: android, width: 640, height: 280 });
+  const field = quiet.field();
+  quiet.focus(field);
+  assert.equal(short(quiet), true, 'focused on a short page');
+  field.blur();
+  assert.equal(short(quiet), false, 'left with no resize');
+  const zoomedAndroid = screenshotViewport({ navigator: android, width: 640, height: 280 });
+  const again = zoomedAndroid.field();
+  zoomedAndroid.focus(again);
+  zoomedAndroid.vv.scale = 2;
+  again.blur();
+  assert.equal(short(zoomedAndroid), false, 'Android, left while zoomed');
+  // Pinch-zoomed it is never set, only cleared.
+  zoomedAndroid.focus(again);
+  assert.equal(short(zoomedAndroid), false, 'focused while zoomed');
+  zoomedAndroid.vv.scale = 1;
+  zoomedAndroid.fire('resize');
+  assert.equal(short(zoomedAndroid), true, 'back at scale 1');
+});
+
+test('the short layout hides the header, the strip and the task pill, and nothing else', () => {
+  for (const hidden of ['html.short .convhead', 'html.short .strip', 'html.short .todo-pill']) assert.match(rule(hidden), /^ ?display: none ?$/, hidden);
+  const named = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, sel]) => /\bshort\b/.test(sel))
+    .map(([, sel, body]) => [sel.split(',').map((s) => s.trim()).sort(), body.trim()]);
+  assert.deepEqual(named, [
+    [['html.short .convhead', 'html.short .strip', 'html.short .todo-pill'], 'display: none'],
+    [['html.short .app'], 'padding-bottom: 0'],
+    [['html.short .queued:empty'], 'padding-bottom: 0'],
+  ]);
+});
+
+// Under a very short visible area (Android Chrome on its side leaves 66 px)
+// html.tight, set with html.short, makes the composer one row: the message and
+// Send, so Send stays above the keyboard.
+const tight = (env) => env.classes.has('tight');
+
+test('Android Chrome on its side with 66 px left above the keyboard makes the composer one row', () => {
+  // Measured on a Pixel 8 on its side: 864 wide, the address bar and the
+  // keyboard leave innerHeight 66 and a visual viewport of 66.3.
+  const env = screenshotViewport({ navigator: android, width: 864, height: 340 });
+  const box = env.field();
+  env.focus(box);
+  assert.equal(tight(env), false, 'no keyboard yet');
+  env.win.innerHeight = 66;
+  env.vv.height = 66.3;
+  env.fire('resize');
+  assert.equal(env.classes.has('keyboard'), false, 'resizes-content: nothing to fit');
+  assert.equal(short(env), true);
+  assert.equal(tight(env), true);
+  box.blur();
+  assert.equal(short(env), false, 'left');
+  assert.equal(tight(env), false, 'left');
+});
+
+test('an iPhone Safari tab on its side fitted at 150 px is one row, at 200 px only short', () => {
+  const env = screenshotViewport({ navigator: safari, width: 956, height: 390 });
+  env.focus(env.field());
+  env.reads(956, 150);
+  assert.equal(env.classes.has('keyboard'), true, 'fitted');
+  assert.equal(short(env), true);
+  assert.equal(tight(env), true);
+  env.reads(956, 200);
+  assert.equal(env.classes.has('keyboard'), true, 'fitted');
+  assert.equal(short(env), true, '200 px');
+  assert.equal(tight(env), false, '200 px');
+});
+
+test('upright phones, a fine pointer and the composer at the top never make it one row', () => {
+  const cases = [
+    ['Android portrait', { navigator: android, width: 412, height: 915 }, 472],
+    ['iPhone 15 Pro portrait', { width: 393, height: 852 }, 456],
+    ['iPhone SE portrait', { navigator: safari, width: 375, height: 548 }, 343],
+  ];
+  for (const [name, options, visible] of cases) {
+    const env = screenshotViewport(options);
+    env.focus(env.field());
+    env.reads(options.width, visible);
+    assert.equal(tight(env), false, name);
+  }
+  const desktop = screenshotViewport({ navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/140' }, coarse: false, width: 1200, height: 100 });
+  desktop.focus(desktop.field());
+  desktop.reads(1200, 90);
+  assert.equal(tight(desktop), false, 'fine pointer');
+  // html.blind on a Home Screen page only 160 px tall on its side.
+  const blind = screenshotViewport({ width: 568, height: 160 });
+  blind.focus(blind.field());
+  blind.reads(568, 150);
+  assert.equal(blind.blind(), true);
+  assert.equal(short(blind), false, 'blind');
+  assert.equal(tight(blind), false, 'blind');
+});
+
+test('the one-row composer goes with the short layout, even pinch-zoomed, and never comes while zoomed', () => {
+  const zoomed = screenshotViewport({ navigator: safari, width: 956, height: 390 });
+  const box = zoomed.field();
+  zoomed.focus(box);
+  zoomed.reads(956, 150);
+  assert.equal(tight(zoomed), true);
+  zoomed.vv.scale = 2;
+  zoomed.fire('resize');
+  assert.equal(tight(zoomed), true, 'zoomed, still typing');
+  box.blur();
+  assert.equal(short(zoomed), false, 'left while zoomed');
+  assert.equal(tight(zoomed), false, 'left while zoomed');
+
+  const android2 = screenshotViewport({ navigator: android, width: 640, height: 120 });
+  const field = android2.field();
+  android2.vv.scale = 2;
+  android2.focus(field);
+  assert.equal(short(android2), false, 'focused while zoomed');
+  assert.equal(tight(android2), false, 'focused while zoomed');
+  android2.vv.scale = 1;
+  android2.fire('resize');
+  assert.equal(short(android2), true, 'back at scale 1');
+  assert.equal(tight(android2), true, 'back at scale 1');
+  field.blur();
+  assert.equal(short(android2), false, 'left with no resize');
+  assert.equal(tight(android2), false, 'left with no resize');
+});
+
+test('the one-row composer keeps the message and Send, hides the rest, and fits in 60 px', () => {
+  for (const hidden of ['html.tight .composer .attach', 'html.tight .composer .cbar', 'html.tight .composer .more', 'html.tight .composer .thumbs']) {
+    assert.match(rule(hidden), /^ ?display: none ?$/, hidden);
+  }
+  assert.match(rule('html.tight .composer .box'), /flex-direction: row/);
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, sel, body]) => [sel.split(',').map((s) => s.trim()), body]);
+  const named = rules.filter(([sels]) => sels.some((s) => /\btight\b/.test(s)));
+  assert.ok(named.length >= 4, 'the html.tight rules exist');
+  // Every rule that names html.tight applies only under it, and none hides the
+  // message or Send, or shrinks Send under 40 px.
+  for (const [sels, body] of named) {
+    for (const sel of sels) {
+      assert.match(sel, /^html\.tight /, sel);
+      if (/display: none/.test(body)) assert.doesNotMatch(sel, /textarea|\.act|\.box|\.ft\b/, sel);
+    }
+    if (sels.some((s) => /\.act\b/.test(s))) assert.doesNotMatch(body, /(width|height):/, 'Send keeps its 44 px');
+  }
+  assert.match(rule('.act'), /width: 44px; height: 44px/);
+  // Its height, from the rules: the composer's padding, the box's border, and
+  // the taller of the message (capped) and Send with the bar's padding.
+  const px = (body, prop) => Number(new RegExp(`(?:^|;)\\s*${prop}: (\\d+)px`).exec(body)?.[1]);
+  const composer = rule('html.tight .composer');
+  const field = rule('html.tight .composer textarea');
+  const ft = px(rule('html.tight .composer .ft'), 'padding');
+  const row = Math.max(px(field, 'max-height'), 44 + 2 * ft);
+  const total = px(composer, 'padding-top') + px(composer, 'padding-bottom') + 2 + row;
+  assert.ok(total <= 60, `${total} px`);
+  assert.match(field, /padding: 10px /, 'one 24 px line in 44 px');
+});
+
+// Measured on Android Chrome on its side (66 px left): the one-row composer sat
+// at 24-78, pushed down by the transcript's own padding (6 + 12 px) and the
+// empty queue's 6 px, so Send's bottom was under the keyboard.
+test('under html.tight only the composer takes height in an empty conversation column', () => {
+  // The transcript keeps no vertical padding: at that size it is all padding.
+  assert.equal(rule('html.tight .tx'), ' padding-top: 0; padding-bottom: 0 ');
+  // An empty queue adds nothing (it has no top padding of its own); one with
+  // messages keeps its padding.
+  assert.match(rule('.queued'), /padding: 0 /);
+  assert.equal(rule('html.short .queued:empty'), ' padding-bottom: 0 ');
+  assert.equal(rule('html.short .queued'), '', 'queued messages keep their room');
+  // But not in the ~66 px where only the composer fits: they come back with the field left.
+  for (const hidden of ['html.tight .queued', 'html.tight .stopwrap']) assert.equal(rule(hidden), ' display: none ', hidden);
+  // The shell's bottom padding (the home indicator's gap) goes: the keyboard covers it.
+  assert.equal(rule('html.short .app'), ' padding-bottom: 0 ');
+  // The other siblings add nothing while empty or hidden: the end card and the
+  // task pill are hidden, the questions have no vertical padding, the stop
+  // error is gone while empty.
+  assert.match(rule('[hidden]'), /display: none !important/);
+  assert.match(rule('.asks'), /padding: 0 max\(/);
+  assert.match(rule('.err:empty'), /display: none/);
+});
+
 test('toolLine gives each tool call one short line: name, subject and result', () => {
   const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
   assert.deepEqual(
@@ -728,19 +1605,6 @@ test('an expanded tool shows its output in its own contained scroll', () => {
   assert.match(rule('.tool-detail'), /overscroll-behavior: contain/);
   assert.match(rule('.tool-line'), /font: [^;]*var\(--ui\)/);
   assert.match(rule('.tool-line'), /text-overflow: ellipsis|overflow: hidden/);
-});
-
-test('the Profiles sheet names the machine whose profiles it shows when it is not the host', () => {
-  const there = profilesOf({ id: 'ssh://me@bee', name: 'bee', host: false });
-  assert.equal(there.title, 'Profiles on bee');
-  assert.equal(there.using('openai'), 'Using \u201copenai\u201d in this session on bee.');
-  assert.equal(there.failed('the session did not answer the request'), 'bee can\u2019t show its profiles here: the session did not answer the request');
-  assert.match(there.empty, /No profiles on bee yet/);
-  const here = profilesOf({ id: 'this', name: 'mac', host: true });
-  assert.equal(here.title, 'Profiles');
-  assert.equal(here.using('openai'), 'Using \u201copenai\u201d in this session.');
-  assert.equal(here.failed('nope'), 'nope');
-  assert.equal(profilesOf(null).title, 'Profiles');
 });
 
 const botCatalog = JSON.parse(readFileSync(new URL('../../../core/locales/en.json', import.meta.url), 'utf8'));
@@ -1694,6 +2558,7 @@ class Dom extends FakeElement {
   constructor(tag) { super(tag); this.dataset = {}; this.parent = null; this.value = ''; }
   get isConnected() { let n = this; while (n) { if (n.isRoot) return true; n = n.parent; } return false; }
   get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
+  get parentNode() { return this.parent; }
   get classList() {
     const el = this;
     const names = () => String(el.className || '').split(' ').filter(Boolean);
@@ -1767,7 +2632,7 @@ function page(t, machines = [], route) {
   const bar = new Dom('p');
   app.useShell(root, bar);
   app.useTexts(botCatalog);
-  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), openShown: false });
+  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), openShown: false });
   t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
     for (const leave of leaves) leave();
@@ -3866,6 +4731,17 @@ test('a late scroll from a clamped restoration keeps where the reader was', asyn
   assert.equal(tx.scrollTop, 200, 'the late event did not replace the saved position');
 });
 
+test('an image that loads while restoration is clamped keeps where the reader was', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 950;
+  resize();
+  assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
+  await tx.fire('load');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the image did not replace the saved position');
+});
+
 test('a reader scroll while restoration is clamped sets a new position', async (t) => {
   const { tx, size, resize } = await shortTranscript(t);
   size.box = 910;
@@ -3889,6 +4765,233 @@ test('lines arriving as the box grows are all counted', async (t) => {
   size.box = 700;
   resize();
   assert.equal(tx.scrollTop, 200, 'the same lines on top, the 500 new ones below');
+});
+
+// Turning the phone re-wraps the text, so a place kept as px from the
+// end is another line. These children wrap to the box's width: `chars`
+// characters of 8 px in rows of 20 px plus 16 px of padding, 12 px apart,
+// under 16 px of padding; the box's top is 50 px down the screen. `hidden`
+// puts a hidden child (a folded tool row) before each listed child.
+async function wrappingTranscript(t, { width = 390, box = 700, hidden = [] } = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  const size = { width, box };
+  let scrolled = 0;
+  const layout = () => {
+    const perLine = Math.floor((size.width - 32) / 8);
+    const at = new Map();
+    let y = 16;
+    for (const n of tx.children.filter((k) => !k.hidden)) {
+      const height = Math.ceil(n.chars / perLine) * 20 + 16;
+      at.set(n, { top: y, bottom: y + height });
+      y += height + 12;
+    }
+    return { at, content: y - 12 + 16 };
+  };
+  const kids = [400, 1200, 60, 900, 2400, 300, 1500, 800, 200, 1000, 50, 700].map((chars) => {
+    const kid = new Dom('div');
+    kid.chars = chars;
+    kid.getBoundingClientRect = () => {
+      const p = layout().at.get(kid);
+      return p ? { top: 50 + p.top - scrolled, bottom: 50 + p.bottom - scrolled } : { top: 0, bottom: 0 };
+    };
+    return kid;
+  });
+  const folded = () => Object.assign(new Dom('div'), { hidden: true, chars: 500 });
+  tx.replaceChildren(...kids.flatMap((kid, i) => (hidden.includes(i) ? [folded(), kid] : [kid])), ...(hidden.includes(kids.length) ? [folded()] : []));
+  tx.getBoundingClientRect = () => ({ top: 50, bottom: 50 + size.box });
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(layout().content, size.box) });
+  Object.defineProperty(tx, 'clientHeight', { get: () => size.box });
+  Object.defineProperty(tx, 'clientWidth', { get: () => size.width });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => scrolled,
+    set: (v) => { scrolled = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  // The scrollTop that puts the box's bottom edge `frac` into `kid`, plus `below` px.
+  const edgeAt = (kid, frac, below = 0) => {
+    const p = layout().at.get(kid);
+    return p.top + frac * (p.bottom - p.top) + below - size.box;
+  };
+  // Where the box's bottom edge cuts the content: the lowest shown child that
+  // starts above it, how far into it, and how many px below it.
+  const cut = () => {
+    const edge = scrolled + size.box;
+    const [kid, p] = [...layout().at].filter(([, q]) => q.top < edge).at(-1);
+    const height = p.bottom - p.top;
+    return { kid, height, frac: Math.min(1, (edge - p.top) / height), below: Math.max(0, edge - p.bottom) };
+  };
+  const scrollTo = async (y) => {
+    await tx.fire('touchstart');
+    await tx.fire('touchend');
+    tx.scrollTop = y;
+    await tx.fire('scroll');
+    t.mock.timers.tick(1000);
+  };
+  const rotate = (w, b) => {
+    Object.assign(size, { width: w, box: b });
+    resize();
+  };
+  // iOS resets the scroll while the box settles; the transcript puts it back.
+  const reset = async () => {
+    scrolled = 0;
+    await tx.fire('scroll');
+  };
+  return { tx, size, kids, resize, edgeAt, cut, scrollTo, rotate, reset, layout };
+}
+
+test('turning upright to on its side keeps the same line of the same message at the bottom of the box', async (t) => {
+  const { tx, kids, edgeAt, cut, scrollTo, rotate, reset } = await wrappingTranscript(t);
+  await scrollTo(1300);
+  const before = cut();
+  assert.equal(before.kid, kids[4], 'the edge cuts the long message');
+  assert.ok(before.frac > 0.2 && before.frac < 0.8);
+  rotate(844, 300);
+  const after = cut();
+  assert.equal(after.kid, kids[4], 'the same message');
+  assert.ok(Math.abs(after.frac - before.frac) <= 0.5 / after.height, `as far into it: ${after.frac} vs ${before.frac}`);
+  assert.equal(tx.scrollTop, Math.round(edgeAt(kids[4], before.frac)));
+  const kept = tx.scrollTop;
+  await reset();
+  assert.equal(tx.scrollTop, kept, 'a reset while it settles goes back to the same place');
+});
+
+test('an image that loads in the message at the bottom does not move the place kept for a turn', async (t) => {
+  const { tx, kids, cut, scrollTo, rotate } = await wrappingTranscript(t);
+  await scrollTo(1300);
+  kids[4].chars *= 2;
+  await tx.fire('load');
+  const before = cut();
+  assert.equal(before.kid, kids[4]);
+  rotate(844, 300);
+  const after = cut();
+  assert.equal(after.kid, kids[4]);
+  assert.ok(Math.abs(after.frac - before.frac) <= 0.5 / after.height, `as far into it: ${after.frac} vs ${before.frac}`);
+});
+
+test('turning on its side to upright keeps the same line of the same message at the bottom of the box', async (t) => {
+  const { tx, size, kids, edgeAt, cut, scrollTo, resize, reset } = await wrappingTranscript(t, { width: 844, box: 300 });
+  await scrollTo(1100);
+  const before = cut();
+  assert.equal(before.kid, kids[6]);
+  assert.ok(before.frac > 0 && before.frac < 1);
+  // The scroll the turn causes arrives before the resize is observed.
+  Object.assign(size, { width: 390, box: 700 });
+  await reset();
+  resize();
+  const after = cut();
+  assert.equal(after.kid, kids[6], 'the same message');
+  assert.ok(Math.abs(after.frac - before.frac) <= 0.5 / after.height, `as far into it: ${after.frac} vs ${before.frac}`);
+  assert.equal(tx.scrollTop, Math.round(edgeAt(kids[6], before.frac)));
+});
+
+test('a turn and a turn back with no scroll in between return to exactly the first place', async (t) => {
+  const { tx, scrollTo, rotate, reset } = await wrappingTranscript(t);
+  await scrollTo(2344);
+  rotate(844, 300);
+  t.mock.timers.tick(1000);
+  rotate(390, 700);
+  assert.equal(tx.scrollTop, 2344);
+  await reset();
+  assert.equal(tx.scrollTop, 2344);
+  // And again the other way round.
+  t.mock.timers.tick(1000);
+  rotate(844, 300);
+  const side = tx.scrollTop;
+  t.mock.timers.tick(1000);
+  rotate(390, 700);
+  t.mock.timers.tick(1000);
+  rotate(844, 300);
+  assert.equal(tx.scrollTop, side);
+});
+
+test('a new width alone, its scroll arriving before the resize, keeps the same message at the bottom edge', async (t) => {
+  // A tablet's split view: the box keeps its height, the text wraps again,
+  // and the browser's clamped scroll comes before the resize is observed.
+  const { tx, size, kids, edgeAt, cut, scrollTo, resize, reset } = await wrappingTranscript(t);
+  await scrollTo(1300);
+  const before = cut();
+  size.width = 844;
+  await reset();
+  resize();
+  assert.equal(cut().kid, kids[4]);
+  assert.equal(tx.scrollTop, Math.round(edgeAt(kids[4], before.frac)));
+});
+
+test('a bottom edge in the space between two messages stays as far below the upper one', async (t) => {
+  const { tx, kids, edgeAt, cut, scrollTo, rotate } = await wrappingTranscript(t);
+  await scrollTo(edgeAt(kids[3], 1, 5));
+  assert.deepEqual([cut().kid, cut().below], [kids[3], 5]);
+  rotate(844, 300);
+  assert.deepEqual([cut().kid, cut().below], [kids[3], 5], 'the same 5 px below it');
+  assert.equal(tx.scrollTop, edgeAt(kids[3], 1, 5));
+});
+
+test('at the end the transcript stays at its end across a turn', async (t) => {
+  const { tx, size, rotate, reset } = await wrappingTranscript(t);
+  assert.equal(tx.scrollTop, tx.scrollHeight - size.box, 'it starts at the end');
+  rotate(844, 300);
+  assert.equal(tx.scrollTop, tx.scrollHeight - 300);
+  await reset();
+  assert.equal(tx.scrollTop, tx.scrollHeight - 300);
+  t.mock.timers.tick(1000);
+  rotate(390, 700);
+  assert.equal(tx.scrollTop, tx.scrollHeight - 700);
+});
+
+test('a turn after the message at the bottom edge was removed keeps the px from the end, without failing', async (t) => {
+  const { tx, kids, edgeAt, scrollTo, rotate } = await wrappingTranscript(t);
+  await scrollTo(edgeAt(kids[10], 0.5));
+  const seen = tx.scrollHeight;
+  const gap = seen - tx.scrollTop - 700;
+  kids[10].remove();
+  rotate(844, 300);
+  const now = tx.scrollHeight;
+  assert.equal(tx.scrollTop, Math.max(0, now - 300 - (gap + Math.max(0, now - seen))), 'as far above the end as before');
+});
+
+test('the keyboard opening after the reader scrolled keeps the px from the end, not the message', async (t) => {
+  const { tx, size, kids, edgeAt, scrollTo, resize } = await wrappingTranscript(t);
+  const at = edgeAt(kids[6], 0.5);
+  await scrollTo(at);
+  // A message above grows in the same frame as the keyboard takes 300 px.
+  kids[2].chars += 400;
+  size.box = 400;
+  resize();
+  assert.equal(tx.scrollTop, at + 300, 'the growth counts as lines below, as before');
+});
+
+test('the resize and the scroll of one turn both putting the transcript back move it once', async (t) => {
+  const { tx, resize, scrollTo, rotate, reset, cut } = await wrappingTranscript(t);
+  await scrollTo(3100);
+  const before = cut();
+  rotate(844, 300);
+  const kept = tx.scrollTop;
+  assert.equal(cut().kid, before.kid);
+  resize();
+  assert.equal(tx.scrollTop, kept, 'a second hold at the same width');
+  await reset();
+  resize();
+  assert.equal(tx.scrollTop, kept);
+});
+
+test('hidden children among the messages do not lose the message at the bottom edge', async (t) => {
+  const { kids, cut, scrollTo, rotate } = await wrappingTranscript(t, { hidden: [0, 3, 4, 5, 7, 12] });
+  await scrollTo(1300);
+  const before = cut();
+  assert.equal(before.kid, kids[4]);
+  rotate(844, 300);
+  const after = cut();
+  assert.equal(after.kid, kids[4], 'the same message');
+  assert.ok(Math.abs(after.frac - before.frac) <= 0.5 / after.height);
 });
 
 test('a drag that began before a resize keeps scrolling, and its momentum too', async (t) => {
@@ -4126,6 +5229,207 @@ test('the images of an earlier page take their room before they load', () => {
   assert.deepEqual(c.items.map((i) => Boolean(i.held)), [true, false]);
 });
 
+// What the agent thinks, and what it says between its tools (providers send
+// that as a thought too): left out, a long turn read as a stuck one.
+const thinking = (text) => ({ role: 'assistant', content: [{ type: 'thinking', thinking: text }] });
+const thoughtRows = (root) => ofClass(ofClass(root, 'tx')[0], 'thought');
+const thoughtsOf = (root) => thoughtRows(root).map((row) => [textOf(ofClass(row, 'thought-text')[0]), row.getAttribute('aria-expanded')]);
+const thinks = (stream, type, extra) => stream.fire('record', { type: 'message_update', assistantMessageEvent: { type, contentIndex: 0, ...extra } });
+
+test('a thought shows as it is written, apart from the answer; written, it folds, and one opened stays open while the answer goes on', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  thinks(stream, 'thinking_start');
+  await settle();
+  assert.equal(thoughtRows(root).length, 0, 'nothing written yet: nothing shows');
+  assert.equal(classed(root, 'say').length, 0);
+  thinks(stream, 'thinking_delta', { delta: 'I am reading ' });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['I am reading', 'true']], 'whole while it is written');
+  thinks(stream, 'thinking_delta', { delta: 'the build log.' });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['I am reading the build log.', 'true']]);
+  assert.equal(textOf(ofClass(thoughtRows(root)[0], 'eyebrow')[0]), 'Thinking…');
+  thinks(stream, 'thinking_end', { content: 'I am reading the build log.' });
+  thinks(stream, 'text_start', { contentIndex: 1 });
+  thinks(stream, 'text_delta', { contentIndex: 1, delta: 'It is' });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['I am reading the build log.', 'false']], 'folded once written');
+  assert.equal(textOf(ofClass(thoughtRows(root)[0], 'eyebrow')[0]), 'Thought');
+  await thoughtRows(root)[0].click();
+  assert.equal(thoughtsOf(root)[0][1], 'true');
+  thinks(stream, 'text_delta', { contentIndex: 1, delta: ' fixed.' });
+  await settle();
+  assert.equal(thoughtsOf(root)[0][1], 'true', 'open while more text arrives');
+  stream.fire('record', { type: 'message_end', message: { role: 'assistant', content: [...thinking('I am reading the build log.').content, { type: 'text', text: 'It is fixed.' }] } });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['I am reading the build log.', 'true']]);
+  const [said] = classed(root, 'say');
+  assert.equal(textOf(ofClass(said, 'md')[0]), 'It is fixed.', 'the answer holds no thought');
+  assert.ok(textOf(said).indexOf('reading') < textOf(said).indexOf('It is fixed.'), 'in the order written');
+  await thoughtRows(root)[0].click();
+  assert.equal(thoughtsOf(root)[0][1], 'false');
+  assert.match(rule('.thought'), /min-height: 44px/);
+  assert.match(rule('.thought[aria-expanded=false] .thought-text'), /-webkit-line-clamp: 5/);
+});
+
+// This phone's storage for one test: what it holds, or null when it refuses.
+function phoneStorage(t, kept = new Map()) {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const refuse = () => { throw new Error('refused'); };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: kept
+    ? { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) }
+    : { getItem: refuse, setItem: refuse, removeItem: refuse } });
+  t.after(() => {
+    app.showThoughts(true);
+    if (before) Object.defineProperty(globalThis, 'localStorage', before);
+    else delete globalThis.localStorage;
+  });
+  return kept;
+}
+
+test('Settings has a switch for the thoughts, on unless it was turned off on this phone', async (t) => {
+  const kept = phoneStorage(t);
+  const { root } = await openSettings(t);
+  const [toggle] = all(root).filter((n) => n.getAttribute?.('role') === 'switch');
+  assert.equal(textOf(byTag(toggle, 'B')[0]), 'Thinking in the chat');
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  await toggle.click();
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.deepEqual([...kept.values()], ['hidden']);
+  await toggle.click();
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(kept.size, 0, 'the default keeps nothing');
+});
+
+test('thoughts turned off show nowhere, written or being written, even when the phone keeps nothing', async (t) => {
+  phoneStorage(t, null);
+  app.showThoughts(false);
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  const answered = { role: 'assistant', content: [...thinking('why').content, { type: 'text', text: 'Because.' }] };
+  stream.fire('snapshot', { messages: [answered, thinking('more')], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  thinks(stream, 'thinking_delta', { delta: 'and then' });
+  await settle();
+  assert.equal(thoughtRows(root).length, 0);
+  assert.deepEqual(classed(root, 'say').map((el) => textOf(el)), ['Because.'], 'only the answer');
+});
+
+test('opening a thought reveals its beginning, and the transcript stays there', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [thinking('long')], state: {}, questions: [] });
+  await settle();
+  const tx = ofClass(root, 'tx')[0];
+  tx.bounds = { top: 100, bottom: 600 };
+  tx.scrollTop = 500;
+  const [row] = thoughtRows(root);
+  row.bounds = { top: 380, bottom: 1300 };
+  await row.click();
+  assert.equal(tx.scrollTop, 780);
+  await row.click();
+  assert.equal(tx.scrollTop, 780, 'folding does not force a scroll');
+});
+
+test('a thought is cut at 16,000 characters, never in half of one, from a snapshot or as it is written, and an empty one shows nothing', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  const answered = { role: 'assistant', content: [...thinking(' ').content, { type: 'text', text: 'Done.' }] };
+  stream.fire('snapshot', { messages: [thinking('a'.repeat(20000)), answered, thinking('')], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  for (let i = 0; i < 5; i++) thinks(stream, 'thinking_delta', { delta: 'b'.repeat(5000) });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [[`${'a'.repeat(16_000)}…`, 'false'], [`${'b'.repeat(16_000)}…`, 'true']]);
+  assert.deepEqual(classed(root, 'say').map((el) => ofClass(el, 'thought').length), [1, 0, 1]);
+});
+
+test('a character that takes two places is not cut in half', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [thinking(`a${'🙂'.repeat(9000)}`)], state: {}, questions: [] });
+  await settle();
+  assert.ok(thoughtsOf(root)[0][0].endsWith('🙂…'));
+});
+
+test('a thought cut while it is written takes no more text', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  for (const delta of ['a'.repeat(15_999), '🙂', 'b']) thinks(stream, 'thinking_delta', { delta });
+  await settle();
+  assert.equal(thoughtsOf(root)[0][0], `${'a'.repeat(15_999)}…`);
+});
+
+test('a reconnection keeps the thought opened and focused, unless the session holds another conversation', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const says = async (text, sessionFile) => {
+    stream.fire('snapshot', { messages: [thinking(text)], state: { sessionFile }, questions: [] });
+    await settle();
+  };
+  await says('one', '/a.jsonl');
+  thoughtRows(root)[0].focus();
+  await thoughtRows(root)[0].click();
+  await says('one', '/a.jsonl');
+  assert.deepEqual(thoughtsOf(root), [['one', 'true']]);
+  assert.equal(document.activeElement, thoughtRows(root)[0]);
+  await says('other', '/b.jsonl');
+  assert.deepEqual(thoughtsOf(root), [['other', 'false']]);
+  assert.notEqual(document.activeElement, thoughtRows(root)[0]);
+});
+
+test('a thought written whole folds at once, and keeps the focus while its message goes on', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  thinks(stream, 'thinking_delta', { delta: 'why' });
+  thinks(stream, 'thinking_end', { content: 'why' });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['why', 'false']]);
+  assert.equal(textOf(ofClass(thoughtRows(root)[0], 'eyebrow')[0]), 'Thought');
+  const before = thoughtRows(root)[0];
+  before.focus();
+  await before.click();
+  thinks(stream, 'text_delta', { contentIndex: 1, delta: 'So' });
+  await settle();
+  const [after] = thoughtRows(root);
+  assert.notEqual(after, before, 'its message was drawn again');
+  assert.equal(document.activeElement, after);
+  assert.equal(after.getAttribute('aria-expanded'), 'true');
+});
+
+test('thoughts and text show in the order they were written, and hidden thoughts leave the text as one', async (t) => {
+  t.after(() => app.showThoughts(true));
+  const content = [{ type: 'text', text: 'Before.' }, { type: 'thinking', thinking: 'Reason' }, { type: 'text', text: 'After.' }, { type: 'text', text: 'End.' }];
+  const parts = () => app.renderItem({ kind: 'assistant', id: 'say-0', blocks: app.blocksOf(content), streaming: false, error: null }).children;
+  page(t);
+  assert.deepEqual(parts().map(textOf), ['Before.', 'ThoughtReason', 'After.End.']);
+  app.showThoughts(false);
+  assert.deepEqual(parts().map(textOf), ['Before.After.End.']);
+});
+
+test('a thought opened stays open under an earlier page and in a snapshot that starts at the same place, and opens no other', async (t) => {
+  const { root, stream, tx, rest } = await compacted(t, { pages: [pageOf([thinking('older'), thinking('old')], null)] });
+  const latest = { messages: [thinking('first'), { role: 'user', content: 'go on' }, thinking('second')], state: {}, questions: [], historyBefore: 'e5' };
+  stream.fire('snapshot', latest);
+  await settle();
+  await thoughtRows(root)[0].click();
+  await rest();
+  assert.match(tx.textContent, /older.*old.*first.*second/s);
+  assert.deepEqual(thoughtsOf(root), [['older', 'false'], ['old', 'false'], ['first', 'true'], ['second', 'false']]);
+  // Written after a notice, which no snapshot holds.
+  stream.fire('record', { type: 'extension_ui_request', method: 'notify', message: 'Saved' });
+  stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  stream.fire('record', { type: 'message_end', message: thinking('third') });
+  await settle();
+  await thoughtRows(root)[4].click();
+  assert.deepEqual(thoughtsOf(root).slice(2), [['first', 'true'], ['second', 'false'], ['third', 'true']]);
+  const more = [...latest.messages, thinking('third'), thinking('fourth')];
+  stream.fire('snapshot', { ...latest, messages: more });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['first', 'true'], ['second', 'false'], ['third', 'true'], ['fourth', 'false']]);
+  stream.fire('snapshot', { ...latest, messages: more.slice(2), historyBefore: 'e9' });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['second', 'false'], ['third', 'false'], ['fourth', 'false']], 'one that starts elsewhere forgets them');
+});
+
 test('releasing the mouse outside the transcript ends the drag before a resize', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const env = page(t, [studio([{ id: 'mouse', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
@@ -4176,6 +5480,12 @@ test('a tap on transcript text dismisses the composer without disturbing selecti
   assert.equal(document.activeElement, null, 'plain text');
 });
 
+test('the composer’s field keeps the height set as it grows; alone in its row it fills the width', () => {
+  assert.match(rule('.box textarea'), /flex: none/);
+  assert.match(rule('.composer.bot textarea'), /flex: 1/, 'beside Send it fills the row');
+  assert.match(rule('html.tight .composer textarea'), /flex: 1/);
+});
+
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
@@ -4188,6 +5498,310 @@ test('one action in the composer: Stop while the agent works and nothing is type
   await field.fire('input');
   assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
   assert.equal(all(root).filter((n) => String(n.className).split(' ').includes('stop')).length, 0, 'no separate Stop button');
+});
+
+// A working session with `steering` and `followUp` queued, whose agent answers
+// each command with `reply(command)` (thrown: refused); `sent` is every command.
+async function queuedOf(t, { steering = [], followUp = [] }, reply = () => ({})) {
+  app.useTexts(botCatalog);
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path !== 'api/command') return answer({});
+    const { command } = JSON.parse(options.body);
+    if (!['clear_queue', 'abort', 'steer', 'follow_up', 'prompt'].includes(command.type)) return answer({});
+    sent.push(command);
+    return reply(command);
+  });
+  env.stream.fire('record', { type: 'queue_update', steering, followUp });
+  await settle();
+  const field = byTag(classed(env.root, 'composer')[0], 'TEXTAREA')[0];
+  return { ...env, sent, field, rows: () => byTag(classed(env.root, 'queued')[0], 'LI').map(textOf) };
+}
+// What `clear_queue` answers: Pi's whole reply, its texts in `data`.
+const taken = (steering, followUp = []) => answer({ type: 'response', success: true, data: { steering, followUp } });
+const refusal = (error) => answer({ error }, 409);
+
+test('editing a queued message brings it to the composer ahead of the draft and queues the others again in order', async (t) => {
+  const { root, stream, sent, field } = await queuedOf(t, { steering: ['one', 'two', 'three'], followUp: ['later'] },
+    (x) => (x.type === 'clear_queue' ? taken(['one', 'two', 'three'], ['later']) : answer({})));
+  field.value = 'my draft';
+  await buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'steer', message: 'one' }, { type: 'steer', message: 'three' }, { type: 'follow_up', message: 'later' }]);
+  assert.equal(field.value, 'two\n\nmy draft');
+  stream.fire('record', { type: 'queue_update', steering: ['one', 'three'], followUp: ['later'] });
+  await settle();
+  assert.match(textOf(classed(root, 'queued')[0]), /3 queued/);
+});
+
+test('a queued message delivered before its edit is not invented: the rest is queued again and the draft stays', async (t) => {
+  const { root, sent, field } = await queuedOf(t, { steering: ['same', 'same'] },
+    (x) => (x.type === 'clear_queue' ? taken(['same']) : answer({})));
+  field.value = 'my draft';
+  await all(root).filter((n) => n.getAttribute?.('aria-label') === 'Edit queued message: same')[0].click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'steer', message: 'same' }]);
+  assert.equal(field.value, 'my draft');
+  assert.match(root.textContent, /That message was already sent/);
+});
+
+test('an edit that finds the turn over sends nothing: every message waits in the composer, the edited one first', async (t) => {
+  let release;
+  const { root, stream, sent, field } = await queuedOf(t, { steering: ['one', 'two'] }, () => new Promise((resolve) => { release = resolve; }));
+  const editing = buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  stream.fire('record', { type: 'agent_end', messages: [] });
+  await settle();
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }]);
+  assert.equal(field.value, 'two\n\none');
+});
+
+test('a message refused when queued again waits in the composer, and a failed edit leaves the queue as it was', async (t) => {
+  let broken = false;
+  const { root, stream, sent, field, rows } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (broken || x.type === 'steer' ? refusal('the agent said no') : taken(['one', 'two'])));
+  await buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  assert.equal(field.value, 'one\n\ntwo');
+  assert.match(root.textContent, /the agent said no/);
+  stream.fire('record', { type: 'queue_update', steering: ['three'], followUp: [] });
+  await settle();
+  broken = true;
+  await buttonNamed(root, 'Edit queued message: three').click();
+  await settle();
+  assert.deepEqual(rows(), ['threeEdit'], 'its row is back');
+  assert.equal(field.value, 'one\n\ntwo');
+  assert.deepEqual(sent.map((x) => x.type), ['clear_queue', 'steer', 'clear_queue']);
+});
+
+test('Send now stops the turn and sends everything queued as one new prompt', async (t) => {
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'], followUp: ['later'] },
+    (x) => (x.type === 'clear_queue' ? taken(['one'], ['later']) : answer({})));
+  field.value = 'my draft';
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'abort' }, { type: 'prompt', message: 'one\n\nlater' }]);
+  assert.equal(field.value, 'my draft');
+});
+
+test('Send now keeps the messages in the composer when the turn could not be stopped', async (t) => {
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'] },
+    (x) => (x.type === 'abort' ? refusal('the agent said no') : taken(['one'])));
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.deepEqual(sent.map((x) => x.type), ['clear_queue', 'abort']);
+  assert.equal(field.value, 'one');
+  assert.match(root.textContent, /Couldn't stop it: the agent said no/);
+});
+
+test('Stop puts the queued messages in the composer, unsent, and still stops when the queue can’t be read', async (t) => {
+  let broken = false;
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'], followUp: ['later'] },
+    (x) => (x.type !== 'clear_queue' ? answer({}) : broken ? refusal('unknown command') : taken(['one'], ['later'])));
+  const stop = () => buttonNamed(root, 'Stop the agent').click();
+  await stop();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'abort' }]);
+  assert.equal(field.value, 'one\n\nlater');
+  field.value = '';
+  await field.fire('input');
+  broken = true;
+  sent.length = 0;
+  await stop();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'abort' }]);
+  assert.equal(field.value, '');
+});
+
+test('a tap edits the message it was shown on, though the queue moved before the row was drawn again', async (t) => {
+  const { root, stream, sent, field } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? taken(['two']) : answer({})));
+  const row = buttonNamed(root, 'Edit queued message: two');
+  stream.fire('record', { type: 'queue_update', steering: ['two'], followUp: [] });
+  await row.click();
+  await settle();
+  assert.equal(field.value, 'two');
+  assert.deepEqual(sent, [{ type: 'clear_queue' }]);
+});
+
+test('a photo still queued after a failed edit keeps its warning', async (t) => {
+  const { root, stream } = await queuedOf(t, {}, (x) => (x.type === 'clear_queue' ? refusal('no') : answer({})));
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AA=='; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const picker = byTag(root, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  for (const fn of picker.listeners.change) fn({ target: { files: [{ name: 'p.png', type: 'image/png', size: 8 }], value: '' } });
+  await settle();
+  await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  // The answer to the send may arrive before its record.
+  stream.fire('record', { type: 'queue_update', steering: ['one', ''], followUp: [] });
+  await settle();
+  const warned = () => /Queued photos are lost/.test(root.textContent);
+  assert.ok(warned());
+  await buttonNamed(root, 'Edit queued message: one').click();
+  await settle();
+  assert.ok(warned());
+});
+
+test('a send and the queue wait for each other, so no message is taken twice', async (t) => {
+  let release;
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'] },
+    (x) => new Promise((resolve) => { release = () => resolve(x.type === 'clear_queue' ? taken(['one']) : answer({})); }));
+  const composer = classed(root, 'composer')[0];
+  const row = buttonNamed(root, 'Edit queued message: one');
+  const now = buttonNamed(root, 'Send now');
+  field.value = 'two';
+  const sending = composer.fire('submit');
+  await settle();
+  row.click();
+  now.click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'steer', message: 'two' }]);
+  release();
+  await sending;
+  await settle();
+  buttonNamed(root, 'Send now').click();
+  await settle();
+  field.value = 'three';
+  composer.fire('submit');
+  await settle();
+  assert.deepEqual(sent.slice(1), [{ type: 'clear_queue' }]);
+});
+
+test('messages taken out of the queue and refused after leaving wait in the composer of the next visit', async (t) => {
+  let release;
+  const { root, view, field } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? new Promise((resolve) => { release = resolve; }) : x.message === 'one' ? refusal('no') : answer({})));
+  field.value = '';
+  const editing = buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  view.leave();
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  const again = () => {
+    const visit = app.conversation('m', 's1');
+    const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+    visit.leave();
+    return value;
+  };
+  assert.equal(again(), 'one');
+  assert.equal(again(), 'one', 'until it is sent');
+});
+
+test('a text refused after its conversation was opened again reaches that screen', async (t) => {
+  let release;
+  const { root, view, stream, sources, leaves } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? new Promise((resolve) => { release = resolve; }) : refusal('no')));
+  const editing = buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  view.leave();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const visit = app.conversation('m', 's1');
+  leaves.push(() => visit.leave());
+  const again = sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  assert.notEqual(again, stream);
+  again.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  const field = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  field.value = 'draft';
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'one\n\ntwo\n\ndraft');
+  assert.equal(classed(root, 'act')[0].dataset.mode, 'send');
+});
+
+test('a text that comes back while another is being sent waits for it, so the one sent is not kept', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { root } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
+  let answered;
+  t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/command' ? new Promise((resolve) => { answered = () => resolve(answer({ success: true })); }) : answer({})));
+  const composer = classed(root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  field.value = 'new';
+  const sending = composer.fire('submit');
+  await settle();
+  app.state.unsent.set('m\ns1', ['old']);
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'new');
+  answered();
+  await sending;
+  await settle();
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'old');
+});
+
+test('a draft typed while the agent restarts is kept on leaving, and the command is not', async (t) => {
+  const { root, view } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/restart' ? new Promise(() => {}) : answer({})));
+  const composer = () => classed(root, 'composer')[0];
+  const field = () => byTag(composer(), 'TEXTAREA')[0];
+  let visit = view;
+  for (const [typed, kept] of [['/reload', ''], ['next task', 'next task']]) {
+    field().value = '/reload';
+    composer().fire('submit');
+    await settle();
+    field().value = typed;
+    visit.leave();
+    visit = app.conversation('m', 's1');
+    assert.equal(field().value, kept);
+  }
+  visit.leave();
+});
+
+test('Send now says why when the queue can’t be taken out', async (t) => {
+  const { root } = await queuedOf(t, { steering: ['one'] }, (x) => (x.type === 'clear_queue' ? refusal('not now') : answer({})));
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.match(root.textContent, /not now/);
+});
+
+test('what is typed and not sent waits for the next visit, and what was sent does not', async (t) => {
+  let answered;
+  const { root, view } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
+  const composer = () => classed(root, 'composer')[0];
+  const field = () => byTag(composer(), 'TEXTAREA')[0];
+  const send = (reply) => t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/command' ? new Promise((resolve) => { answered = () => resolve(reply); }) : answer({})));
+  field().value = 'half a thought';
+  view.leave();
+  let visit = app.conversation('m', 's1');
+  assert.equal(field().value, 'half a thought');
+  assert.equal(classed(root, 'act')[0].className.includes('idle'), false, 'ready to send');
+  for (const [reply, kept] of [[refusal('no'), 'half a thought'], [answer({ success: true }), '']]) {
+    send(reply);
+    const sending = composer().fire('submit');
+    await settle();
+    visit.leave();
+    answered();
+    await sending;
+    await settle();
+    visit = app.conversation('m', 's1');
+    assert.equal(field().value, kept);
+  }
+  visit.leave();
+});
+
+test('nothing is sent ahead of the queue while an edit waits, and leaving the screen queues every message again', async (t) => {
+  let release;
+  const { root, view, sent, field } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? new Promise((resolve) => { release = resolve; }) : answer({})));
+  const editing = buttonNamed(root, 'Edit queued message: one').click();
+  await settle();
+  field.value = 'too early';
+  await classed(root, 'composer')[0].fire('submit');
+  assert.deepEqual(sent, [{ type: 'clear_queue' }]);
+  view.leave();
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  assert.deepEqual(sent.slice(1), [{ type: 'steer', message: 'one' }, { type: 'steer', message: 'two' }]);
 });
 
 test('a photo attached while the agent works turns Stop into Send: the tap sends it as a steer and never stops the agent', async (t) => {
@@ -4362,8 +5976,8 @@ test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives fo
   void sheet;
 });
 
-// The search row the model and the profile sheets open with. The models and
-// profiles are the ones those sheets already list, and `route` answers them.
+// The search row the model sheet opens with. The models are the ones it already
+// lists, and `route` answers them.
 const modelList = [
   { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true },
   { id: 'sonnet-5.5', name: 'Sonnet 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true, input: ['text', 'image'] },
@@ -4371,12 +5985,6 @@ const modelList = [
   { id: 'gemini-3-pro', name: 'Gemini 3 Pro', provider: 'google', contextWindow: 1000000, reasoning: true },
   { id: 'gpt-5.2', name: 'GPT-5.2', provider: 'openai', contextWindow: 400000, reasoning: true },
 ];
-const profileSet = {
-  balanced: { orchestrator: { model: 'Opus 5.5', thinking: 'medium' } },
-  'deep-review': { orchestrator: { model: 'Opus 5.5', thinking: 'high' } },
-  'fast-triage': { orchestrator: { model: 'Haiku 4.5', thinking: 'low' } },
-  reviewer: { orchestrator: { model: 'Sonnet 5.5', thinking: 'medium' } },
-};
 function listSheet(t, route) {
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])], route);
   const view = app.conversation('m', 's1');
@@ -4467,44 +6075,846 @@ test('the model sheet filters as the reader types, keeps only the provider heade
   assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closes on the model it applied');
 });
 
-test('the profile sheet searches the names and the summary each profile already shows', async (t) => {
+// Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
+// contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
+// it answers instead to a method, `asked` every request made of it.
+const OPUS = 'bridge/claude-opus-5-6';
+const ASTRA = 'openai/gpt-6.3-astra';
+const SOL = 'openai/gpt-6.2-sol';
+const profileModels = [
+  { provider: 'bridge', id: 'claude-opus-5-6', name: 'Opus 5.6', api: 'x', reasoning: true },
+  { provider: 'openai', id: 'gpt-6.3-astra', name: 'Astra', api: 'openai-responses', reasoning: true },
+  { provider: 'openai', id: 'gpt-6.2-sol', name: 'Sol', api: 'openai-responses', reasoning: true },
+];
+const profileAgents = ['gentle-ai-worker', 'gentle-ai-explore', 'jd-fix-agent', 'mine'];
+const refusedWith = (code, message = code) => answer({ ok: false, error: { code, message } });
+const lostAnswer = () => answer({ error: 'the session did not answer the request' }, 502);
+const saves = (asked) => asked.filter(([method, params]) => method === 'save_profile' && params.draft.config).map(([, params]) => params);
+const asksOf = (asked, wanted) => asked.filter(([method]) => method === wanted).map(([, params]) => params);
+async function profilesPage(t, { profiles, active = 'work', workflow, binding = { kind: 'explicit', profile: 'fable', origin: 'session' }, on = {}, sessions = 1, models = () => answer({ success: true, data: { models: profileModels } }) } = {}) {
+  const shell = { active, workflow, binding, profiles: profiles ?? {
+    work: { orchestrator: { model: OPUS, thinking: 'high' }, 'gentle-ai-worker': { model: OPUS, thinking: 'high', later: { kept: 1 } }, 'jd-fix-agent': { model: SOL, thinking: 'low' }, elsewhere: { model: 'x/y' } },
+    fable: { orchestrator: { model: ASTRA, thinking: 'high', tier: 'fast' } },
+  } };
   const asked = [];
-  const env = listSheet(t, async (path, request) => {
-    if (path === 'api/desktop' && request?.method === 'POST') {
-      const { method, params } = JSON.parse(request.body);
-      asked.push([method, params]);
-      if (method === 'get_config') return answer({ data: { value: { profiles: profileSet, active: 'balanced' } } });
-      if (method === 'apply_profile') return answer({ data: { status: 'applied' } });
+  const env = page(t, [studio(Array.from({ length: sessions }, (_, i) => ({ id: `s${i + 1}`, state: 'idle', title: 'Work', cwd: '/work/x' })))], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      return command.type === 'get_available_models' ? models() : answer({ success: true, data: {} });
     }
-    return answer({ ok: true, success: true, data: {} });
+    if (path !== 'api/desktop') return answer({ ok: true, data: {} });
+    const { method, params } = JSON.parse(request.body);
+    asked.push([method, params]);
+    const other = await on[method]?.(params, shell);
+    if (other) return other;
+    if (method === 'get_config') return answer({ ok: true, data: { store: 'profiles', status: 'ok', value: { active: shell.active, profiles: shell.profiles, workflow: shell.workflow } } });
+    if (method === 'get_profile_binding') return answer({ ok: true, data: shell.binding });
+    if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: profileAgents.map((name) => ({ name })) } });
+    if (method === 'save_profile') {
+      if (!params.draft.config) return refusedWith('invalid_request', 'Invalid save_profile parameters');
+      shell.profiles[params.profile] = params.draft.config;
+      return answer({ ok: true, data: { profile: params.profile, status: 'saved', notes: [{ level: 'info', text: `Saved "${params.profile}".` }] } });
+    }
+    if (method === 'apply_profile') {
+      shell.binding = { kind: 'explicit', profile: params.profile, origin: 'session' };
+      return answer({ ok: true, data: { status: 'applied', notes: [] } });
+    }
+    return answer({ ok: true, data: {} });
   });
-  await settle();
-  await buttonNamed(env.root, 'Profiles').click();
-  await settle();
+  const enter = async (session = 's1') => {
+    const view = app.conversation('m', session);
+    env.leaves.push(() => view.leave());
+    env.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+    for (let i = 0; i < 6; i += 1) await settle();
+  };
+  await enter();
+  const back = () => ofClass(env.appEl, 'sheet-back')[0];
   const body = () => sheetBodyOf(env);
-  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Profiles');
-  assert.equal(searchField(body()).getAttribute('aria-label'), 'Search profiles');
-  assert.equal(countLine(body()), '4 profiles');
-  assert.deepEqual(shownRows(body()), ['balanced', 'deep-review', 'fast-triage', 'reviewer']);
-  await typed(body, 'rev');
-  assert.deepEqual(shownRows(body()), ['deep-review', 'reviewer']);
-  assert.equal(countLine(body()), '2 of 4 profiles · matching “rev”');
-  // What the profile sets is searched too, not only its name.
-  await typed(body, 'sonnet');
-  assert.deepEqual(shownRows(body()), ['reviewer']);
-  assert.equal(countLine(body()), '1 of 4 profiles · matching “sonnet”');
-  await typed(body, 'zzz');
-  assert.equal(noMatch(body()).hidden, false);
-  assert.equal(textOf(byTag(noMatch(body()), 'H3')[0]), 'No profile matches');
-  assert.match(textOf(byTag(noMatch(body()), 'P')[0]), /“zzz”/);
-  await buttonNamed(noMatch(body()), 'Show every profile').click();
-  assert.deepEqual(shownRows(body()).length, 4);
-  assert.equal(countLine(body()), '4 profiles');
-  // Applying one still works exactly as before, from the list the search drew.
-  await byTag(listRows(body()).find((li) => rowName(li) === 'reviewer'), 'BUTTON')[0].click();
+  const button = (name) => byTag(back(), 'BUTTON').find((b) => b.getAttribute('aria-label') === name || textOf(b) === name || textOf(byTag(b, 'B')[0] ?? b) === name || byTag(b, 'B')[0]?.childNodes[0].textContent === name);
+  const tap = async (name) => {
+    assert.ok(button(name), `a button “${name}” in: ${textOf(back())}`);
+    await button(name).click();
+    await settle();
+    await settle();
+  };
+  const open = async (...path) => {
+    await ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))).click();
+    await settle();
+    await settle();
+    for (const name of path) await tap(name);
+  };
+  // What a row of the sheet says under its name.
+  const says = (name) => textOf(button(name) ?? listRows(body()).find((li) => rowName(li) === name)).replace(name, '').trim();
+  return { ...env, shell, asked, enter, back, body, button, tap, open, says, title: () => textOf(byTag(back(), 'H2')[0]),
+    status: () => ofClass(back(), 'told').map(textOf).join(' '), chip: () => ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))) };
+}
+
+test('the profile chip and the list show the session’s profile, not the default, and name the machine', async (t) => {
+  const phone = await profilesPage(t);
+  assert.equal(textOf(phone.chip()), 'fable');
+  await phone.open();
+  assert.equal(phone.title(), 'Profiles on studio');
+  assert.deepEqual(shownRows(phone.body()).map((name) => name.replace(/ .*/, '')), ['fablesession', 'workdefault']);
+  assert.match(textOf(phone.body()), /In usefable/);
+  assert.match(phone.says('fablesession'), /gpt-6\.3-astra · high/);
+});
+
+test('what came of saving or applying is brought in sight, wherever the profile was read', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('workdefault', 'Full delegation');
+  for (const act of ['Save 1 change', 'Use in this session']) {
+    phone.body().scrollTop = 900;
+    await phone.tap(act);
+    assert.equal(phone.body().scrollTop, 0, act);
+  }
+});
+
+test('beside a long list the maker chips keep their height, and a profile’s tags go under its name', () => {
+  assert.match(rule('.sheet .flt'), /flex-wrap: wrap/);
+  assert.match(rule('.sheet .flt'), /overflow: visible/, 'one that scrolls is squeezed to nothing');
+  assert.match(rule('.part .opt b'), /flex-wrap: wrap/);
+});
+
+test('a session with no profile known shows none, never the default', async (t) => {
+  for (const on of [{ get_profile_binding: () => refusedWith('unsupported_method') }, { get_profile_binding: () => answer({ ok: true, data: { kind: 'inherited', profile: null, origin: null } }) }]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on });
+      assert.equal(textOf(phone.chip()), 'Profile');
+    });
+  }
+});
+
+test('the list searches every word, filters by maker with counts, and shows all again when nothing matches', async (t) => {
+  const names = ['solo', ...Array.from({ length: 9 }, (_, i) => `bench-${i + 1}`), 'claude', 'claude-b'];
+  const phone = await profilesPage(t, { profiles: Object.fromEntries(names.map((name) => [name, { orchestrator: { model: name.startsWith('claude') ? OPUS : ASTRA, thinking: name === 'claude-b' ? 'low' : 'high' } }])), active: 'solo', binding: { kind: 'explicit', profile: 'claude' } });
+  await phone.open();
+  const heads = () => ofClass(phone.body(), 'shead').map((head) => [textOf(head), head.getAttribute('aria-expanded')]);
+  assert.deepEqual(heads(), [['bench9', 'false'], ['claude1', 'true']], 'more than eight start folded');
+  await phone.button('bench9').click();
+  assert.deepEqual(heads()[0], ['bench9', 'true']);
+  assert.equal(shownRows(phone.body()).length, 12);
+  await phone.button('bench9').click();
+  const field = searchField(phone.body());
+  assert.equal(field.getAttribute('aria-label'), 'Name, model or effort');
+  const type = async (text) => { field.value = text; await field.fire('input'); };
+  await type('OPUS low');
+  assert.deepEqual(shownRows(phone.body()), ['claude-b']);
+  assert.equal(countLine(phone.body()), '1 of 12 profiles');
+  await type('bench');
+  assert.equal(shownRows(phone.body()).length, 9, 'whatever is folded');
+  await type('');
+  assert.deepEqual(heads()[0], ['bench9', 'false'], 'and it stays folded');
+  assert.equal(phone.button('OpenAI 10').getAttribute('aria-pressed'), 'false');
+  await phone.button('Claude 2').click();
+  assert.equal(phone.button('Claude 2').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(shownRows(phone.body()), ['claudesession', 'claude-b']);
+  await type('nothing like it');
+  assert.equal(textOf(byTag(noMatch(phone.body()), 'H3')[0]), 'No profile matches');
+  await buttonNamed(noMatch(phone.body()), 'Show all 12').click();
+  assert.equal(searchField(phone.body()).value, '');
+  assert.equal(shownRows(phone.body()).length, 3);
+});
+
+test('a profile opens by job, and All agents saves one model for everything with what the phone doesn’t know kept', async (t) => {
+  const phone = await profilesPage(t, { workflow: { work: { orchestratorMode: 'full-delegation' } }, active: 'fable' });
+  await phone.open('work');
+  assert.equal(phone.title(), 'work');
+  assert.deepEqual(ofClass(phone.body(), 'opt').map((row) => textOf(byTag(row, 'B')[0])), ['All agents', 'Orchestrator', 'Explore', 'Build2 agents', 'Review2 agents', 'Other agents']);
+  assert.match(phone.says('All agents'), /mixed models · mixed effort/);
+  assert.match(phone.says('Build2 agents'), /claude-opus-5-6 · high.*1 agent differs from this/);
+  await phone.tap('All agents');
+  assert.equal(phone.title(), 'All agents');
+  await phone.tap('Astra');
+  await phone.tap('Back to work');
+  assert.match(phone.says('All agents'), /gpt-6\.3-astra · mixed effort/);
+  assert.equal(phone.button('Use in this session'), undefined, 'what is applied is the saved version');
+  const before = structuredClone(phone.shell.profiles.work);
+  await phone.tap('Save 7 changes');
+  const [sent, ...more] = saves(phone.asked);
+  assert.equal(more.length, 0);
+  assert.deepEqual(Object.keys(sent).sort(), ['base', 'draft', 'profile']);
+  assert.deepEqual(sent.base, { config: before, orchestratorMode: 'full-delegation', controlledEngineering: false });
+  assert.deepEqual(sent.draft, { orchestratorMode: 'full-delegation', controlledEngineering: false, config: {
+    orchestrator: { model: ASTRA, thinking: 'high' }, 'gentle-ai-worker': { model: ASTRA, thinking: 'high', later: { kept: 1 } }, 'jd-fix-agent': { model: ASTRA, thinking: 'low' }, elsewhere: { model: 'x/y' },
+    'review-refuter': { model: ASTRA }, 'review-validator': { model: ASTRA }, 'gentle-ai-explore': { model: ASTRA }, mine: { model: ASTRA },
+  } });
+  assert.equal(phone.status(), 'Saved “work”.');
+  assert.ok(phone.button('Use in this session'), 'nothing left to save');
+});
+
+test('a job sets all its agents, and one of them on its own; effort and inherit too', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Build2 agents', 'Opus 5.6', 'medium', 'jd-fix-agent');
+  assert.match(textOf(phone.body()), /Only this agent of Build/);
+  await phone.tap('Sol');
+  await phone.tap('inherit');
+  await phone.tap('Back to Build');
+  assert.match(phone.says('jd-fix-agent'), /gpt-6\.2-sol · inherited effort/);
+  await phone.tap('Back to work');
+  await phone.tap('Save 2 changes');
+  const [{ draft }] = saves(phone.asked);
+  assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
+});
+
+test('Fast shows only where the model offers it, says what it costs, and saves', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Orchestrator');
+  assert.equal(phone.button('Fast'), undefined);
+  await phone.tap('Sol');
+  assert.match(textOf(phone.button('Fast')), /uses more of your OpenAI plan/);
+  assert.equal(phone.button('Fast').getAttribute('role'), 'switch');
+  await phone.tap('Fast');
+  assert.equal(phone.button('Fast').getAttribute('aria-checked'), 'true');
+  await phone.tap('Back to work');
+  assert.match(phone.says('Orchestrator'), /gpt-6\.2-sol · high · Fast/);
+  await phone.tap('All agents');
+  assert.equal(phone.button('Fast').getAttribute('aria-checked'), 'false', 'the fix agent offers it too');
+  await phone.tap('Fast');
+  await phone.tap('Back to work');
+  await phone.tap('Save 3 changes');
+  const { config } = saves(phone.asked)[0].draft;
+  assert.deepEqual([config.orchestrator.tier, config['jd-fix-agent'].tier, config['gentle-ai-worker'].tier], ['fast', 'fast', undefined]);
+});
+
+test('who writes code and Controlled Engineering are edited too, and Discard puts back the saved version', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Full delegation', 'Controlled Engineering');
+  assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Controlled Engineering').getAttribute('aria-checked'), 'true');
+  assert.ok(phone.button('Save 2 changes'));
+  await phone.tap('Discard');
+  assert.equal(phone.button('Organic').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Save 2 changes'), undefined);
+  await phone.tap('Controlled Engineering');
+  await phone.tap('Save 1 change');
+  const [{ draft }] = saves(phone.asked);
+  assert.deepEqual([draft.orchestratorMode, draft.controlledEngineering], ['organic', true]);
+});
+
+test('unsaved edits outlive the profile, the sheet and the conversation, and say so', async (t) => {
+  const phone = await profilesPage(t, { sessions: 2 });
+  await phone.open('work', 'Full delegation', 'Back to profiles');
+  assert.match(textOf(listRows(phone.body())[1]), /^workdefaultunsaved/);
+  await phone.tap('Close');
+  assert.equal(phone.back(), undefined);
+  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles. There are unsaved changes');
+  assert.ok(hasClass(phone.chip(), 'warn'));
+  await phone.enter('s2');
+  assert.ok(hasClass(phone.chip(), 'warn'));
+  await phone.open('workdefaultunsaved');
+  assert.equal(phone.status(), 'The changes you hadn’t saved in “work” are back.');
+  assert.ok(phone.button('Save 1 change'));
+  assert.equal(saves(phone.asked).length, 0);
+  await phone.tap('Save 1 change');
+  await phone.tap('Close');
+  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles');
+});
+
+test('a profile that changed elsewhere isn’t overwritten: the edits go on top of the latest, saved only when asked', async (t) => {
+  let first = true;
+  const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+    if (!params.draft.config || !first) return null;
+    first = false;
+    shell.profiles.work = { ...shell.profiles.work, mine: { model: SOL } };
+    return answer({ ok: true, data: { profile: 'work', status: 'stale', notes: [{ level: 'warning', text: 'changed' }] } });
+  } } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change');
+  assert.match(phone.status(), /^Not saved: “work” changed elsewhere.*save again\.$/);
+  assert.equal(saves(phone.asked).length, 1, 'never by itself');
+  assert.match(phone.says('Other agents'), /gpt-6\.2-sol/);
+  await phone.tap('Save 1 change');
+  const again = saves(phone.asked)[1];
+  assert.deepEqual([again.base.config.mine, again.base.config.orchestrator.model], [{ model: SOL }, OPUS]);
+  assert.deepEqual([again.draft.config.mine, again.draft.config.orchestrator.model], [{ model: SOL }, ASTRA]);
+});
+
+test('a save that didn’t happen, or may have, says so, keeps the edits and isn’t tried again', async (t) => {
+  for (const [reply, said, offers] of [
+    [() => answer({ ok: true, data: { status: 'not_saved', notes: [{ level: 'error', text: 'profiles.json is invalid.' }] } }), /^“work” wasn’t saved: profiles\.json is invalid\. Your changes are still here\.$/],
+    [() => refusedWith('profile_apply_busy'), /^Not saved: Gentle Shell is applying a profile right now\./],
+    [() => refusedWith('profiles_unavailable', 'Profiles owner unavailable for this session'), /^“work” wasn’t saved: Profiles owner unavailable for this session\. Your changes/],
+    [() => answer({ error: 'no session s1' }), /^“work” wasn’t saved: no session s1\./],
+    [() => answer({ error: 'save_profile takes no x' }, 400), /^“work” wasn’t saved: save_profile takes no x\./],
+    [lostAnswer, /^The answer was lost, so it isn’t known whether “work” was saved\. Your changes are still here\./, 'Read it again'],
+    [() => { throw new TypeError('offline'); }, /^The answer was lost/, 'Read it again'],
+    [() => refusedWith('internal_error'), /^The answer was lost/, 'Read it again'],
+    [() => answer({ ok: true, data: null }), /^The answer was lost/, 'Read it again'],
+  ]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on: { save_profile: (params) => (params.draft.config ? reply() : null) } });
+      await phone.open('work', 'Full delegation', 'Save 1 change');
+      assert.match(phone.status(), said);
+      assert.equal(saves(phone.asked).length, 1);
+      assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+      assert.ok(phone.button('Save 1 change'));
+      assert.equal(Boolean(phone.button('Read it again')), Boolean(offers));
+    });
+  }
+});
+
+test('after a lost answer, reading the profile again says whether it was saved', async (t) => {
+  for (const [saved, said] of [[true, /^“work” already has your changes\./], [false, /^“work” was read again and doesn’t have these changes\./]]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+        if (!params.draft.config) return null;
+        if (saved) shell.profiles.work = params.draft.config;
+        return lostAnswer();
+      } } });
+      await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change', 'Read it again');
+      assert.match(phone.status(), said);
+      assert.equal(Boolean(phone.button('Save 1 change')), !saved);
+      assert.equal(saves(phone.asked).length, 1);
+    });
+  }
+});
+
+test('unsaved edits of a profile deleted there are said, not dropped, until discarded', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+    if (!params.draft.config) return null;
+    delete shell.profiles.work;
+    return answer({ ok: true, data: { status: 'stale', notes: [] } });
+  } } });
+  await phone.open('work', 'Full delegation', 'Save 1 change');
+  assert.equal(phone.title(), 'Profiles on studio');
+  assert.match(textOf(phone.body()), /“work” no longer exists on studio, so its unsaved changes can’t be saved\./);
+  await phone.tap('Discard');
+  assert.doesNotMatch(textOf(phone.body()), /no longer exists/);
+});
+
+test('saving the default says its confirmation is given on the computer, and never sends one', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params) => (params.draft.config
+    ? answer({ ok: true, data: { status: 'saved', notes: [{ level: 'info', text: 'Saved "work". The global routing was not refreshed; Make default refreshes it.' }], confirmation: { title: 'Apply?', message: 'x', token: '9b07' } } }) : null) } });
+  await phone.open('work', 'Full delegation', 'Save 1 change');
+  assert.match(phone.status(), /^Saved “work”\. It is the default for new sessions.*make it the default again on studio: the phone can’t confirm that\.$/);
+  assert.equal(phone.button('Save 1 change'), undefined);
+  assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
+});
+
+test('a profile is applied to the session only, and the chip follows', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('workdefault', 'Use in this session');
+  assert.deepEqual(asksOf(phone.asked, 'apply_profile'), [{ profile: 'work', mode: 'session' }]);
+  assert.equal(phone.status(), 'Using “work” in this session on studio.');
+  assert.equal(textOf(phone.chip()), 'work');
+  assert.match(textOf(phone.body()), /On studio · In this session · Default for new sessions/);
+  assert.ok(phone.button('Apply to this session again'), 'a save doesn’t reach a session that has it');
+  for (const other of ['Make default', 'Delete', 'Export', 'Import', 'New profile', 'Rename', 'Duplicate']) assert.equal(phone.button(other), undefined);
+});
+
+test('an apply that didn’t happen, or may have, says so and isn’t tried again', async (t) => {
+  for (const [reply, said] of [
+    [() => answer({ ok: true, data: { status: 'not_applied', notes: [{ level: 'warning', text: 'No sign-in.' }] } }), '“work” wasn’t applied.No sign-in.'],
+    [() => refusedWith('profile_apply_busy'), 'Not applied: Gentle Shell is applying a profile right now.'],
+    [() => refusedWith('unknown_profile'), 'it no longer exists on studio.'],
+    [() => refusedWith('profiles_unavailable', 'no owner'), '“work” wasn’t applied: no owner'],
+    [lostAnswer, 'it isn’t known whether this session uses “work”. Nothing was tried again.'],
+  ]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on: { apply_profile: reply } });
+      await phone.open('workdefault', 'Use in this session');
+      assert.ok(phone.status().includes(said), `${phone.status()} says ${said}`);
+      assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+      assert.equal(textOf(phone.chip()), 'fable');
+    });
+  }
+});
+
+test('a Gentle Shell that can’t save lists and applies, and says to update it', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: () => refusedWith('unsupported_method') } });
+  await phone.open('workdefault');
+  assert.match(textOf(phone.body()), /Update Gentle Shell on studio to edit its profiles from the phone\./);
+  for (const edits of ['All agents', 'Full delegation', 'Controlled Engineering']) assert.equal(phone.button(edits), undefined, edits);
+  assert.match(textOf(phone.body()), /Orchestratorclaude-opus-5-6 · high/);
+  assert.match(textOf(phone.body()), /Controlled Engineering is off/);
+  await phone.tap('Use in this session');
+  assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+  assert.equal(saves(phone.asked).length, 0, 'asking whether it can writes nothing');
+});
+
+test('when the profiles can’t be read the sheet names the machine and says why', async (t) => {
+  const phone = await profilesPage(t, { on: { get_config: () => refusedWith('config_unavailable', 'no session') } });
+  await phone.open();
+  assert.equal(textOf(phone.body()), 'studio can’t show its profiles here: no sessionRead it again');
+});
+
+test('a machine with no profiles says so', async (t) => {
+  const none = await profilesPage(t, { profiles: {} });
+  await none.open();
+  assert.match(textOf(none.body()), /^No profiles on studio yet\./);
+});
+
+test('models or agents that can’t be read leave the ones the profile has', async (t) => {
+  await t.test('agents', async (t) => {
+    const phone = await profilesPage(t, { on: { list_agent_definitions: lostAnswer } });
+    await phone.open('workdefault');
+    assert.match(textOf(phone.body()), /studio’s agents couldn’t be read/);
+    assert.match(phone.says('Other agents'), /y · inherited effort/);
+  });
+  for (const models of [lostAnswer, () => answer({ success: false, error: 'no models' })]) {
+    await t.test('models', async (t) => {
+      const phone = await profilesPage(t, { models });
+      await phone.open('workdefault', 'Orchestrator');
+      assert.match(textOf(phone.body()), /studio’s models couldn’t be read, so only the ones in this profile are listed\./);
+      assert.deepEqual(shownRows(phone.body()), ['leave untouched', 'claude-opus-5-6', 'gpt-6.2-sol', 'y']);
+      await phone.tap('gpt-6.2-sol');
+      await phone.tap('Back to work');
+      await phone.tap('Save 1 change');
+      assert.equal(saves(phone.asked)[0].draft.config.orchestrator.model, SOL);
+    });
+  }
+});
+
+// A request held until `finish`, as one still in flight; `reply` answers it then.
+const held = (reply = () => null) => {
+  let finish;
+  const until = new Promise((resolve) => { finish = resolve; });
+  return { finish, answer: async (...args) => { await until; return reply(...args); } };
+};
+const settled = async () => { for (let i = 0; i < 6; i += 1) await settle(); };
+const heldSave = (reply) => {
+  const save = held(reply);
+  return { finish: save.finish, on: { save_profile: (params, shell) => (params.draft.config ? save.answer(params, shell) : null) } };
+};
+
+test('a save that ends after the sheet was opened again shows what was saved', async (t) => {
+  let finish;
+  const held = new Promise((resolve) => { finish = resolve; });
+  const env = await profilesPage(t, { on: { save_profile: async (params) => { if (params.draft.config) await held; } } });
+  await env.open('fable', 'Controlled Engineering');
+  const saving = env.button('Save 1 change').click(); // not awaited: its answer is held
   await settle();
-  assert.deepEqual(asked.filter(([method]) => method === 'apply_profile'), [['apply_profile', { profile: 'reviewer', mode: 'session' }]]);
-  assert.match(textOf(body()), /Using “reviewer” in this session\./);
+  await env.tap('Close');
+  await env.open();
+  finish();
+  await saving;
+  await settle();
+  assert.doesNotMatch(env.says('fable'), /unsaved/, 'the list says it is saved');
+  await env.tap('fable');
+  assert.equal(env.button('Controlled Engineering').getAttribute('aria-checked'), 'true', 'the saved version, not the one read before');
+});
+
+test('a save that ends while the sheet is being read again isn’t hidden by the older read', async (t) => {
+  const save = heldSave();
+  const read = held();
+  let reads = 0;
+  const phone = await profilesPage(t, { on: { ...save.on, get_config: async (params, shell) => {
+    const { active, profiles, workflow } = structuredClone({ active: shell.active, profiles: shell.profiles, workflow: shell.workflow });
+    reads += 1;
+    if (reads === 2) await read.answer();
+    return answer({ ok: true, data: { status: 'ok', value: { active, profiles, workflow } } });
+  } } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work');
+  phone.button('Save 1 change').click();
+  await settle();
+  await phone.tap('Close');
+  await phone.open();
+  save.finish();
+  await settled();
+  read.finish();
+  await settled();
+  assert.match(phone.says('workdefault'), /gpt-6\.3-astra · high/);
+});
+
+test('Discard and Save leave the focus in the sheet', async (t) => {
+  const env = await profilesPage(t);
+  const focused = () => { for (let at = document.activeElement; at; at = at.parentNode) if (at === env.back()) return true; return false; };
+  await env.open('fable', 'Controlled Engineering');
+  for (const name of ['Discard', 'Save 1 change']) {
+    if (name !== 'Discard') await env.tap('Controlled Engineering');
+    env.button(name).focus();
+    await env.tap(name);
+    assert.ok(focused(), `after ${name}`);
+  }
+});
+
+test('applying, reading again and discarding a deleted profile leave the focus on the sheet’s title', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params) => (params.draft.config ? lostAnswer() : null) } });
+  const press = async (name) => {
+    phone.button(name).focus();
+    await phone.tap(name);
+    assert.equal(document.activeElement?.tagName, 'H2', `after ${name}`);
+    assert.ok(phone.back().contains(document.activeElement), `after ${name}`);
+  };
+  await phone.open('work');
+  await press('Use in this session');
+  await phone.tap('Full delegation');
+  await phone.tap('Save 1 change');
+  await press('Read it again');
+  await phone.tap('Save 1 change');
+  delete phone.shell.profiles.work;
+  await press('Read it again');
+  await press('Discard');
+});
+
+test('an effort or Fast tapped after the profile was read again changes only itself', async (t) => {
+  for (const [pick, wanted] of [
+    [['low'], { model: SOL, thinking: 'low' }],
+    [['Fast'], { model: SOL, thinking: 'high', tier: 'fast' }],
+  ]) {
+    await t.test(pick[0], async (t) => {
+      const save = heldSave((params, shell) => {
+        shell.profiles.work = { ...shell.profiles.work, 'jd-fix-agent': { model: OPUS, thinking: 'xhigh' } };
+        return answer({ ok: true, data: { status: 'stale', notes: [] } });
+      });
+      const phone = await profilesPage(t, { on: save.on });
+      await phone.open('work', 'Orchestrator', 'Sol', 'Back to work');
+      phone.button('Save 1 change').click();
+      await settle();
+      await phone.tap('Orchestrator'); // its page is drawn before the answer
+      const drawn = phone.button(pick[0]);
+      save.finish();
+      await settled();
+      await drawn.click(); // even the button drawn before it
+      await phone.tap('Back to work');
+      const config = () => saves(phone.asked).at(-1).draft.config;
+      await phone.tap(textOf(byTag(phone.back(), 'BUTTON').find((b) => /^Save /.test(textOf(b)))));
+      assert.deepEqual(config()['jd-fix-agent'], { model: OPUS, thinking: 'xhigh' }, 'what changed elsewhere stays');
+      assert.deepEqual(config().orchestrator, wanted);
+    });
+  }
+});
+
+test('a job on screen shows the profile as it was read again', async (t) => {
+  const save = heldSave((params, shell) => {
+    shell.profiles.work = { ...shell.profiles.work, 'gentle-ai-explore': { model: SOL, thinking: 'low' } };
+    return answer({ ok: true, data: { status: 'stale', notes: [] } });
+  });
+  const phone = await profilesPage(t, { on: save.on });
+  await phone.open('work', 'Full delegation');
+  phone.button('Save 1 change').click();
+  await settle();
+  await phone.tap('Explore');
+  save.finish();
+  await settled();
+  assert.equal(phone.title(), 'Explore');
+  assert.equal(phone.button('low').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Sol').getAttribute('aria-pressed'), 'true');
+  await phone.tap('Back to work');
+  assert.match(phone.status(), /^Not saved: “work” changed elsewhere/, 'and what came of the save is said on the way back');
+});
+
+test('a lost save that was written is said as saved when the sheet is opened again', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+    if (!params.draft.config) return null;
+    shell.profiles.work = structuredClone(params.draft.config);
+    return lostAnswer();
+  } } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change', 'Close');
+  await phone.open('workdefaultunsaved');
+  assert.equal(phone.status(), '“work” already has your changes. There is nothing left to save.');
+  assert.ok(phone.button('Use in this session'));
+});
+
+test('edits opened again go on top of what is saved now, also where only what the phone doesn’t know changed', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Close');
+  phone.shell.profiles.work = structuredClone(phone.shell.profiles.work);
+  phone.shell.profiles.work['gentle-ai-worker'].later = { kept: 2 };
+  await phone.open('workdefaultunsaved');
+  assert.equal(phone.status(), 'The changes you hadn’t saved in “work” are back.');
+  await phone.tap('Save 1 change');
+  const [{ base, draft }] = saves(phone.asked);
+  assert.deepEqual([base.config['gentle-ai-worker'].later, draft.config['gentle-ai-worker'].later], [{ kept: 2 }, { kept: 2 }]);
+  assert.equal(draft.config.orchestrator.model, ASTRA);
+});
+
+test('a store that can’t be read is no empty store: it says so, keeps the edits and offers to read it again', async (t) => {
+  let status = 'ok';
+  const store = (params, shell) => (status === 'ok' ? null : answer({ ok: true, data: { store: 'profiles', status, layers: [] } }));
+  const phone = await profilesPage(t, { on: { get_config: store, save_profile: (params) => {
+    if (!params.draft.config) return null;
+    status = 'invalid';
+    return answer({ ok: true, data: { status: 'stale', notes: [] } });
+  } } });
+  await phone.open('work', 'Full delegation', 'Save 1 change');
+  assert.equal(phone.title(), 'work');
+  assert.match(phone.status(), /the latest version couldn’t be read\. Your changes are still here\..*Gentle Shell there can’t read its profiles file \(profiles\.json\)\./);
+  assert.ok(phone.button('Save 1 change'));
+  await phone.tap('Close');
+  await phone.open();
+  assert.match(textOf(phone.body()), /^studio can’t show its profiles here: Gentle Shell there can’t read its profiles file \(profiles\.json\)\./);
+  assert.doesNotMatch(textOf(phone.body()), /no longer exists|No profiles/);
+  assert.equal(phone.button('Discard'), undefined);
+  status = 'ok';
+  phone.button('Read it again').focus();
+  await phone.tap('Read it again');
+  assert.ok(phone.back().contains(document.activeElement));
+  await phone.tap('workdefaultunsaved');
+  assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+  assert.ok(phone.button('Save 1 change'));
+});
+
+test('a file with no profiles yet reads as none', async (t) => {
+  const phone = await profilesPage(t, { on: { get_config: () => answer({ ok: true, data: { store: 'profiles', status: 'missing' } }) } });
+  await phone.open();
+  assert.match(textOf(phone.body()), /^No profiles on studio yet\./);
+});
+
+test('an apply that asks for a confirmation wasn’t done, and says what it asks and where to answer', async (t) => {
+  const phone = await profilesPage(t, { on: { apply_profile: () => answer({ ok: true, data: { profile: 'work', mode: 'session', status: 'confirmation_required', confirmation: { title: 'Switch accounts?', message: 'It bills another plan.\nThis session restarts.', token: '9b07' } } }) } });
+  await phone.open('workdefault', 'Use in this session');
+  assert.deepEqual(byTag(ofClass(phone.back(), 'told')[0], 'P').map(textOf), [
+    '“work” wasn’t applied: Gentle Shell asks for a confirmation the phone can’t give. Confirm it on studio.',
+    'Switch accounts?', 'It bills another plan.', 'This session restarts.']);
+  assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+  assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
+  assert.equal(textOf(phone.chip()), 'fable');
+});
+
+test('leaving a profile while it is applied offers no second apply, and its outcome waits', async (t) => {
+  for (const leave of [['Back to profiles'], ['Close']]) {
+    await t.test(leave[0], async (t) => {
+      const apply = held(() => answer({ ok: true, data: { status: 'not_applied', notes: [{ level: 'warning', text: 'No sign-in.' }] } }));
+      const phone = await profilesPage(t, { on: { apply_profile: apply.answer } });
+      const open = async () => (leave[0] === 'Close' ? phone.open('workdefault') : phone.tap('workdefault'));
+      await phone.open('workdefault');
+      phone.button('Use in this session').click();
+      await settle();
+      await phone.tap(leave[0]);
+      await open();
+      assert.ok(phone.button('Applying…').hasAttribute('disabled'));
+      await phone.tap(leave[0]);
+      apply.finish();
+      await settled();
+      await open();
+      assert.match(phone.status(), /“work” wasn’t applied\.No sign-in\./);
+      assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+      await phone.tap('Back to profiles');
+      await phone.tap('workdefault');
+      assert.equal(phone.status(), '', 'said once');
+    });
+  }
+});
+
+test('an apply is of its session: another one can still use the profile, and isn’t told about it', async (t) => {
+  const apply = held();
+  const phone = await profilesPage(t, { sessions: 2, on: { apply_profile: apply.answer } });
+  await phone.open('workdefault');
+  phone.button('Use in this session').click();
+  await settle();
+  await phone.tap('Close');
+  await phone.enter('s2');
+  await phone.open('workdefault');
+  assert.equal(phone.button('Use in this session').hasAttribute('disabled'), false);
+  apply.finish();
+  await settled();
+  assert.equal(phone.status(), '');
+  assert.ok(phone.button('Use in this session'), 'this session still uses its own');
+});
+
+test('what came of saving the default waits for whoever left before it ended', async (t) => {
+  const save = heldSave(() => answer({ ok: true, data: { status: 'saved', notes: [], confirmation: { title: 'Apply?', message: 'x', token: '9b07' } } }));
+  const phone = await profilesPage(t, { on: save.on });
+  await phone.open('work', 'Full delegation');
+  phone.button('Save 1 change').click();
+  await settle();
+  await phone.tap('Back to profiles');
+  save.finish();
+  await settled();
+  await phone.tap('workdefault');
+  assert.match(phone.status(), /^Saved “work”\. It is the default for new sessions/);
+});
+
+test('a profile’s name wraps beside the sheet’s buttons, however long', () => {
+  assert.match(rule('.sheet header h2'), /min-width: 0/);
+  assert.match(rule('.sheet header h2'), /overflow-wrap: anywhere/);
+  assert.match(rule('.part .notice span'), /overflow-wrap: anywhere/, 'and so does what is said of a deleted profile');
+});
+
+// A profile whose lost save is being read again: `finish` ends that read, taken
+// before anything that is saved meanwhile.
+async function readingAgain(t) {
+  const read = held();
+  let lost = true;
+  let reads = 0;
+  const phone = await profilesPage(t, { on: {
+    save_profile: (params) => {
+      if (!params.draft.config || !lost) return null;
+      lost = false;
+      return lostAnswer();
+    },
+    get_config: async (params, shell) => {
+      const value = structuredClone({ active: shell.active, profiles: shell.profiles, workflow: shell.workflow });
+      reads += 1;
+      if (reads === 2) await read.answer();
+      return answer({ ok: true, data: { status: 'ok', value } });
+    },
+  } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change');
+  phone.button('Read it again').click();
+  await settle();
+  return { ...phone, finish: async () => { read.finish(); await settled(); } };
+}
+
+test('a profile being read again waits to be saved or discarded, also in a sheet opened meanwhile', async (t) => {
+  const phone = await readingAgain(t);
+  const waits = () => ['Discard', 'Save 1 change'].map((name) => phone.button(name).hasAttribute('disabled'));
+  assert.deepEqual(waits(), [true, true]);
+  await phone.tap('Close');
+  await phone.open('workdefaultunsaved');
+  assert.deepEqual(waits(), [true, true]);
+  await phone.finish();
+  assert.deepEqual(waits(), [false, false]);
+  await phone.tap('Save 1 change');
+  assert.equal(phone.status(), 'Saved “work”.');
+});
+
+test('a profile being read again waits to be applied when its lost save was written', async (t) => {
+  const phone = await readingAgain(t);
+  phone.shell.profiles.work = saves(phone.asked)[0].draft.config;
+  await phone.tap('Close');
+  await phone.open('workdefaultunsaved', 'Back to profiles', 'workdefault');
+  assert.ok(phone.button('Use in this session').hasAttribute('disabled'));
+  await phone.finish();
+  assert.equal(phone.button('Use in this session').hasAttribute('disabled'), false);
+});
+
+test('a read older than another profile’s save doesn’t put its old values back', async (t) => {
+  const phone = await readingAgain(t);
+  await phone.tap('Back to profiles');
+  await phone.tap('fablesession');
+  for (const name of ['Orchestrator', 'Sol', 'Back to fable', 'Save 2 changes', 'Back to profiles']) await phone.tap(name);
+  assert.match(phone.says('fablesession'), /gpt-6\.2-sol · high/);
+  await phone.finish();
+  assert.match(phone.says('fablesession'), /gpt-6\.2-sol · high/);
+});
+
+test('an apply that ends after its session was left and entered again reaches the conversation on screen', async (t) => {
+  for (const [lang, reply, other] of [
+    ['en-x-apply', () => answer({ ok: true, data: { status: 'applied', notes: [] } })],
+    ['en-x-apply-lost', lostAnswer],
+    ['en-x-apply-other', () => answer({ ok: true, data: { status: 'applied', notes: [] } }), true],
+  ]) {
+    await t.test(lang, async (t) => {
+      const apply = held();
+      const bound = { s1: 'fable', s2: 'fable' };
+      const phone = await phoneViews(t, lang, async (path, request) => {
+        if (path === 'api/command') return answer({ success: true, data: { models: [] } });
+        const { method, params, session } = JSON.parse(request?.body || '{}');
+        if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
+        if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: bound[session] } });
+        if (method === 'apply_profile') {
+          await apply.answer();
+          bound[session] = params.profile;
+          return reply();
+        }
+        return answer({ ok: true, data: {} });
+      });
+      phone.sources[0].fire('machines', [studio(['s1', 's2'].map((id) => ({ id, state: 'idle', title: id, cwd: '/work/x' })))]);
+      const enter = async (session) => {
+        phone.go(`#/s/m/${session}`);
+        phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+        await settled();
+      };
+      const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
+      await enter('s1');
+      await chip().click();
+      await settled();
+      const press = async (name) => {
+        byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
+        await settled();
+      };
+      await press('work');
+      await press('Use in this session');
+      phone.go('#/');
+      await enter(other ? 's2' : 's1');
+      assert.equal(textOf(chip()), 'fable');
+      apply.finish();
+      await settled();
+      assert.equal(textOf(chip()), other ? 'fable' : 'work');
+    });
+  }
+});
+
+test('a profile read older than an apply doesn’t put the previous profile back on the chip', async (t) => {
+  const old = held();
+  let reads = 0;
+  let uses = 'fable';
+  const phone = await phoneViews(t, 'en-x-old-binding', async (path, request) => {
+    if (path === 'api/command') return answer({ success: true, data: { models: [] } });
+    const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
+    if (method === 'get_profile_binding') {
+      const profile = uses;
+      reads += 1;
+      if (reads === 1) await old.answer(); // the snapshot's own read
+      return answer({ ok: true, data: { profile } });
+    }
+    if (method === 'apply_profile') {
+      uses = params.profile;
+      return answer({ ok: true, data: { status: 'applied', notes: [] } });
+    }
+    return answer({ ok: true, data: {} });
+  });
+  phone.sources[0].fire('machines', [studio([{ id: 's1', state: 'idle', title: 's1', cwd: '/work/x' }])]);
+  phone.go('#/s/m/s1');
+  phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  await settled();
+  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
+  await chip().click();
+  await settled();
+  for (const name of ['work', 'Use in this session']) {
+    byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
+    await settled();
+  }
+  assert.equal(textOf(chip()), 'work');
+  old.finish();
+  await settled();
+  assert.equal(textOf(chip()), 'work');
+});
+
+test('a save that ends in another session of the machine clears its unsaved mark', async (t) => {
+  const save = held();
+  const phone = await phoneViews(t, 'en-x-save-other', async (path, request) => {
+    if (path === 'api/command') return answer({ success: true, data: { models: [] } });
+    const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {} } } } });
+    if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: 'fable' } });
+    if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: [] } });
+    if (method === 'save_profile' && params.draft.config) {
+      await save.answer();
+      return answer({ ok: true, data: { status: 'saved', notes: [] } });
+    }
+    return answer({ ok: true, data: {} });
+  });
+  phone.sources[0].fire('machines', [studio(['s1', 's2'].map((id) => ({ id, state: 'idle', title: id, cwd: '/work/x' })))]);
+  const enter = async (session) => {
+    phone.go(`#/s/m/${session}`);
+    phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+    await settled();
+  };
+  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
+  await enter('s1');
+  const saved = chip().getAttribute('aria-label');
+  await chip().click();
+  await settled();
+  for (const name of ['fable', 'Controlled Engineering', 'Save 1 change']) {
+    byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
+    await settled();
+  }
+  phone.go('#/');
+  await enter('s2');
+  assert.notEqual(chip().getAttribute('aria-label'), saved, 'still to be saved');
+  save.finish();
+  await settled();
+  assert.equal(chip().getAttribute('aria-label'), saved);
+});
+
+test('while searching or with a maker chosen the groups can’t be folded, and offer no toggle', async (t) => {
+  const phone = await profilesPage(t, { profiles: Object.fromEntries(['solo', ...Array.from({ length: 9 }, (_, i) => `bench-${i + 1}`)].map((name) => [name, { orchestrator: { model: name === 'solo' ? OPUS : ASTRA } }])), active: 'solo', binding: { kind: 'explicit', profile: 'solo' } });
+  await phone.open();
+  const heads = () => ofClass(phone.body(), 'shead').map((head) => [head.tagName, textOf(head), head.getAttribute('aria-expanded')]);
+  assert.deepEqual(heads(), [['BUTTON', 'bench9', 'false']]);
+  const field = searchField(phone.body());
+  field.value = 'bench';
+  await field.fire('input');
+  assert.deepEqual(heads(), [['H3', 'bench9', null]]);
+  field.value = '';
+  await field.fire('input');
+  await phone.tap('OpenAI 9');
+  assert.deepEqual(heads(), [['H3', 'bench9', null]]);
+  await phone.tap('OpenAI 9');
+  assert.deepEqual(heads(), [['BUTTON', 'bench9', 'false']]);
 });
 
 // The stylesheet.
@@ -4616,6 +7026,25 @@ test('a switch whose answer is lost shows what the session has now', async (t) =
   await settle();
   assert.match(textOf(sheetBodyOf(env)), /Couldn’t resume it/);
   assert.equal(env.streams().length, 2, 'a fresh stream');
+});
+
+test('a switch whose answer is lost opens no thought of the conversation it may have opened', async (t) => {
+  const env = await slashOf(t, { desktop: (method) => {
+    if (method === 'switch_session') throw new TypeError('network');
+    return listing(past('b'));
+  } });
+  const says = async (text) => {
+    env.streams().at(-1).fire('snapshot', { messages: [thinking(text)], state: {}, questions: [] });
+    await settle();
+  };
+  await says('of this one');
+  await thoughtRows(env.root)[0].click();
+  assert.deepEqual(thoughtsOf(env.root), [['of this one', 'true']]);
+  await env.submit('/resume');
+  await byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  await says('of another');
+  assert.deepEqual(thoughtsOf(env.root), [['of another', 'false']]);
 });
 
 test('after a switch whose answer is lost, the conversation marked before can be picked again', async (t) => {
@@ -5528,4 +7957,579 @@ test('the theme editor fits a 320 px phone: two color columns, 44 px fields', ()
   assert.match(rule('.theme-colors'), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
   assert.match(rule('.gform input'), /min-height: 44px/);
   assert.match(rule('.opt'), /min-height: 52px/);
+});
+
+// ---------------------------------------------------------------------------
+// The first tap on a control acts while a field is being edited on a touch
+// screen (keepFieldOnTap). Seen on an iPhone: WebKit moved the focus on
+// mousedown, the fit above the keyboard dropped, the composer or the sheet
+// jumped and the click landed elsewhere, so the first tap only closed the
+// keyboard.
+
+// `closest` for the selectors the page asks: tag, .class, [attr] and [attr="value"].
+function closestIn(selector) {
+  const parts = selector.split(',').map((part) => part.trim().match(/^([a-z]*)((?:\.[\w-]+)*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/) ?? assert.fail(`unknown selector ${part}`));
+  const matches = (n) => parts.some(([, tag, classes, attr, value]) => (!tag || n.tagName === tag.toUpperCase()) &&
+    classes.split('.').filter(Boolean).every((cls) => hasClass(n, cls)) &&
+    (!attr || (n.hasAttribute(attr) && (value === undefined || n.getAttribute(attr) === value))));
+  for (let n = this; n; n = n.parent) if (n.tagName && matches(n)) return n;
+  return null;
+}
+
+// Installs the rule on the page's document and returns a tap as a browser runs
+// it: pointerdown, then mousedown, which moves the focus to what was pressed
+// unless prevented, then the click.
+// `coarse` (true or false) gives the document a window whose primary pointer
+// is coarse or fine; left out, the document has no window.
+function tapRule(t, { coarse } = {}) {
+  t.mock.method(Dom.prototype, 'closest', closestIn);
+  const on = {};
+  const view = coarse === undefined ? {} : {
+    defaultView: { matchMedia: (query) => ({ matches: query === '(pointer: coarse)' ? coarse : false }) },
+  };
+  app.keepFieldOnTap({
+    addEventListener: (name, fn, capture) => {
+      assert.equal(capture, true, `${name} listens in the capture phase`);
+      (on[name] ||= []).push(fn);
+    },
+    get activeElement() { return document.activeElement; },
+    ...view,
+  });
+  const fire = (name, extra) => {
+    const event = { type: name, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...extra };
+    for (const fn of on[name] || []) fn(event);
+    return event;
+  };
+  // `pointerType` is 'touch' when left out; null fires no pointerdown, and
+  // undefined passed explicitly fires one with no pointerType.
+  return async (target, ...given) => {
+    const pointerType = given.length ? given[0] : 'touch';
+    const control = target.closest('button, input, textarea, select, a[href]');
+    let clicks = 0;
+    control?.addEventListener('click', () => { clicks += 1; });
+    if (pointerType !== null) fire('pointerdown', pointerType === undefined ? { target } : { target, pointerType });
+    const down = fire('mousedown', { target });
+    const early = clicks;
+    if (!down.defaultPrevented && control) document.activeElement = control;
+    const focus = document.activeElement;
+    await control?.click();
+    await settle();
+    return { prevented: down.defaultPrevented, focus, early, clicks, control };
+  };
+}
+
+// The composer's controls and the model sheet's, tapped with `pointerType`
+// while the composer (or the sheet's search) is being typed in.
+async function tapComposerAndModels(t, pointerType, expect) {
+  const sent = [];
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/command' && request?.method === 'POST') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      if (command.type === 'get_available_models') return answer({ data: { models: modelList } });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium', isStreaming: false }, questions: [] });
+  await settle();
+  const tap = tapRule(t);
+  const composer = classed(env.root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  const pill = (label) => ofClass(buttonNamed(env.root, label), 'pill')[0];
+  for (const [name, target] of [
+    ['Send', () => classed(composer, 'act')[0]],
+    ['attach', () => byTag(classed(composer, 'attach')[0], 'SVG')[0]],
+    ['effort chip', () => pill('Effort: medium. Change it')],
+    ['model chip', () => pill('Model: Opus 5.5. Change it')],
+  ]) {
+    field.focus();
+    const tapped = await tap(target(), pointerType);
+    expect(name, tapped, field);
+  }
+  await settle();
+  const body = () => sheetBodyOf(env);
+  assert.equal(countLine(body()), '5 models', 'the model chip opened its sheet');
+  const search = searchField(body());
+  search.focus();
+  await typed(body, 'gem');
+  expect('search clear', await tap(byTag(clearField(body()), 'SVG')[0], pointerType), search);
+  assert.equal(search.value, '', 'the search was cleared');
+  search.focus();
+  await typed(body, 'gpt-5');
+  const row = byTag(listRows(body()).find((li) => rowName(li) === 'GPT-5.2'), 'B')[0];
+  expect('model row', await tap(row, pointerType), search);
+  assert.deepEqual(sent.filter((command) => command.type === 'set_model'), [{ type: 'set_model', provider: 'openai', modelId: 'gpt-5.2' }], 'the model is set once');
+}
+
+for (const pointerType of ['touch', 'pen']) {
+  test(`with a field being edited, a ${pointerType} tap on a control acts once and the field keeps its focus`, async (t) => {
+    await tapComposerAndModels(t, pointerType, (name, tapped, field) => {
+      assert.equal(tapped.prevented, true, `${name}: the mousedown keeps the focus`);
+      assert.equal(tapped.focus, field, `${name}: the field still has the focus when the click comes`);
+      assert.equal(tapped.early, 0, `${name}: the rule clicks nothing itself`);
+      assert.equal(tapped.clicks, 1, `${name}: the click runs once`);
+    });
+  });
+}
+
+test('a mouse click on a control moves the focus as before, even with a field being edited', async (t) => {
+  await tapComposerAndModels(t, 'mouse', (name, tapped) => {
+    assert.equal(tapped.prevented, false, name);
+    assert.equal(tapped.focus, tapped.control, `${name}: the focus went to the control`);
+    assert.equal(tapped.clicks, 1, name);
+  });
+});
+
+// Taps injected by automation and assistive tools on Android Chrome arrive with
+// pointerType '' (measured: the mousedown moved the focus to Send and the
+// keyboard closed). An unknown pointer is a finger only where the primary
+// pointer is coarse; a mouse never is, and touch and pen are on any screen.
+test('a tap of unknown pointer type keeps the field only on a coarse primary pointer; a mouse never does', async (t) => {
+  const { root } = conversationOf(t, { id: 'unknown', state: 'idle', title: 'Unknown', cwd: '/work/x' });
+  const composer = classed(root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  const send = classed(composer, 'act')[0];
+  for (const [name, coarse, pointerType, kept] of [
+    ['"" on a coarse pointer', true, '', true],
+    ['no pointerType on a coarse pointer', true, undefined, true],
+    ['no pointerdown yet on a coarse pointer', true, null, true],
+    ['"" on a fine pointer', false, '', false],
+    ['no pointerdown yet on a fine pointer', false, null, false],
+    ['"" with no window', undefined, '', false],
+    ['mouse on a coarse pointer', true, 'mouse', false],
+    ['touch on a fine pointer', false, 'touch', true],
+    ['pen on a fine pointer', false, 'pen', true],
+  ]) {
+    const tap = tapRule(t, { coarse });
+    field.focus();
+    const tapped = await tap(send, pointerType);
+    assert.equal(tapped.prevented, kept, `${name}: prevented`);
+    assert.equal(tapped.focus, kept ? field : send, `${name}: focus`);
+    assert.equal(tapped.clicks, 1, `${name}: the click runs once`);
+  }
+});
+
+test('the New bot sheet’s Cancel and Create act on the first tap while its name is being typed', async (t) => {
+  const posts = [];
+  const env = openCreate(t, createRoute((body) => {
+    posts.push(body);
+    return answer({ machine: 'one', bot: { id: '0123456789abcdef', name: 'Notes', cwd: '/Users/me/work', instructions: 'Keep the notes tidy.' } });
+  }));
+  await settle();
+  const tap = tapRule(t);
+  await buttonNamed(env.root, 'New bot').click();
+  const nameField = () => byTag(sheetOf(env), 'INPUT').find((el) => el.getAttribute('type') === 'text');
+  nameField().focus();
+  const cancel = await tap(byTag(sheetOf(env), 'BUTTON').find((b) => textOf(b) === 'Cancel'));
+  assert.equal(cancel.prevented, true);
+  assert.equal(cancel.clicks, 1);
+  assert.equal(sheetOf(env), undefined, 'Cancel closed the sheet on the first tap');
+  await buttonNamed(env.root, 'New bot').click();
+  await chooseWork(env);
+  const { field } = await fillText(env);
+  field.focus();
+  const create = buttonNamed(sheetOf(env), 'Create bot');
+  const tapped = await tap(byTag(create, 'SPAN')[0]);
+  assert.equal(tapped.prevented, true);
+  assert.equal(tapped.focus, field);
+  assert.equal(tapped.clicks, 1);
+  await settle();
+  assert.deepEqual(posts, [{ machine: 'one', name: 'Notes', cwd: '/Users/me/work', instructions: 'Keep the notes tidy.' }], 'one create');
+  assert.equal(sheetOf(env), undefined, 'the sheet closes on the bot it made');
+});
+
+test('a tap on another field, with nothing being edited, or on transcript text is left to the browser', async (t) => {
+  const { root } = conversationOf(t, { id: 'tap', state: 'idle', title: 'Tap', cwd: '/work/x' });
+  const tap = tapRule(t);
+  const composer = classed(root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  const send = classed(composer, 'act')[0];
+  const make = (tag, attrs = {}) => {
+    const el = new Dom(tag);
+    for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
+    return el;
+  };
+  // Another field, a select, and a field inside its label take the focus as before.
+  const label = make('label');
+  const labelled = make('input', { type: 'search' });
+  label.append(labelled);
+  for (const [name, other] of [['input', make('input', { type: 'text' })], ['textarea', make('textarea')], ['select', make('select')], ['labelled input', labelled]]) {
+    field.focus();
+    const tapped = await tap(other);
+    assert.equal(tapped.prevented, false, name);
+    assert.equal(tapped.focus, other, `${name} has the focus`);
+  }
+  // Nothing being edited: no focus, a button, a read-only field, a checkbox.
+  const readOnly = make('input', { type: 'text' });
+  readOnly.readOnly = true;
+  const checkbox = make('input');
+  checkbox.type = 'checkbox';
+  for (const [name, focused] of [['nothing', null], ['a button', make('button')], ['a read-only field', readOnly], ['a checkbox', checkbox]]) {
+    document.activeElement = focused;
+    assert.equal((await tap(send)).prevented, false, name);
+  }
+  // Plain transcript text is no control: its tap still dismisses the keyboard.
+  field.focus();
+  field.blur = () => { document.activeElement = null; };
+  const tx = classed(root, 'tx')[0];
+  const text = make('p');
+  tx.append(text);
+  document.getSelection = () => ({ isCollapsed: true });
+  assert.equal((await tap(text)).prevented, false);
+  await tx.fire('click', { target: text });
+  assert.equal(document.activeElement, null, 'the keyboard goes');
+});
+
+test('question cards give way when the conversation column runs short', () => {
+  // Capped at 55dvh but rigid, they pushed the composer under the keyboard
+  // (Android Chrome upright: 9 px; on its side most of it): they shrink and
+  // scroll inside themselves instead.
+  assert.match(rule('.asks'), /flex: 0 1 auto/);
+  assert.match(rule('.asks'), /overflow-y: auto/);
+});
+
+// ---------------------------------------------------------------------------
+// Files attached to a message
+
+const MB = 1024 * 1024;
+const doc = (name, size = 8, type = 'application/pdf') => ({ name, type, size });
+
+// A conversation whose `save_file` is answered by `save(command, n)`; `sent` has every
+// `save_file`, `prompt` and `steer`. A file reads as its name's bytes.
+async function filesOf(t, { working = false, save = (x, n) => answer({ success: true, data: { path: `/up/${n}/${x.name}` } }), message = () => answer({ success: true }), machine } = {}) {
+  app.useTexts(botCatalog);
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,${btoa(file.name)}`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const entry = { id: 's1', state: working ? 'working' : 'idle', title: 'Work', cwd: '/work/x' };
+  const env = conversationOf(t, entry, machine?.(entry));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: working }, questions: [] });
+  await settle();
+  const sent = [];
+  let saves = 0;
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const { command } = JSON.parse(options.body);
+    if (path !== 'api/command' || !['save_file', 'prompt', 'steer'].includes(command.type)) return answer({ success: true, data: {} });
+    sent.push(command);
+    return command.type === 'save_file' ? save(command, ++saves) : message(command);
+  });
+  const composer = classed(env.root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  const picker = byTag(env.root, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  return {
+    ...env, sent, field, picker,
+    act: classed(env.root, 'act')[0],
+    attach: async (...files) => {
+      for (const fn of picker.listeners.change) fn({ target: { files, value: '' } });
+      await settle();
+    },
+    submit: async (text = field.value) => {
+      field.value = text;
+      await composer.fire('submit');
+      await settle();
+    },
+    attached: () => byTag(classed(env.root, 'thumbs')[0], 'LI').map(textOf),
+    error: () => textOf(classed(composer, 'err')[0]),
+  };
+}
+const saveOf = (name) => ({ type: 'save_file', name, data: btoa(name) });
+
+test('any file is attached with its name, size and a remove button, and an image still travels as one', async (t) => {
+  const { root, picker, attach, attached, submit, act, sent } = await filesOf(t, { working: true });
+  assert.equal(picker.getAttribute('accept'), null, 'the clip takes any file');
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+  // iOS and Android give many files no type, and some no name.
+  await attach(doc('report.pdf', 1536), doc('data', 12, ''), doc('', 3 * MB, ''), { name: 'shot.png', type: 'image/png', size: 8 });
+  assert.deepEqual(attached(), ['', 'report.pdf1.5 KB', 'data12 B', 'file3.0 MB']);
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent', 'a file is something to send');
+  await buttonNamed(root, 'Remove file').click();
+  await submit('look');
+  assert.deepEqual(sent, [
+    saveOf('report.pdf'),
+    saveOf('data'),
+    { type: 'steer', message: 'look\n\nAttached files:\n- /up/1/report.pdf\n- /up/2/data', images: [pic('image/png', btoa('shot.png'))] },
+  ]);
+  assert.deepEqual(attached(), []);
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+});
+
+test('pasted files are attached, and the text copied with one still pastes', async (t) => {
+  const { field, attached } = await filesOf(t);
+  const paste = async (text) => {
+    let kept = true;
+    await Promise.all(field.listeners.paste.map((fn) => fn({
+      clipboardData: { items: [{ kind: 'string', type: 'text/plain' }, { kind: 'file', type: '', getAsFile: () => doc('notes.zip') }], getData: () => text },
+      preventDefault() { kept = false; },
+    })));
+    await settle();
+    return kept;
+  };
+  assert.equal(await paste(''), false);
+  assert.equal(await paste('its text'), true);
+  assert.deepEqual(attached(), ['notes.zip8 B', 'notes.zip8 B']);
+});
+
+test('a message takes up to 15 MB of files: one past it is refused by name and the others stay', async (t) => {
+  const { attach, attached, error } = await filesOf(t);
+  await attach(doc('a.mov', 10 * MB), doc('b.mov', 5 * MB + 1), doc('c.mov', 5 * MB), { name: 'big.gif', type: 'image/gif', size: MB });
+  assert.deepEqual(attached(), ['', 'a.mov10.0 MB', 'c.mov5.0 MB']);
+  assert.match(error(), /b\.mov.*15 MB/);
+  assert.doesNotMatch(error(), /[ac]\.mov/);
+});
+
+test('files alone make a message of their block, and a command with a file is a message', async (t) => {
+  const { attach, submit, sent } = await filesOf(t);
+  await attach(doc('a.pdf'));
+  await submit('');
+  await attach(doc('b.pdf'));
+  await submit('/reload');
+  assert.deepEqual(sent.filter((x) => x.type !== 'save_file'), [
+    { type: 'prompt', message: 'Attached files:\n- /up/1/a.pdf' },
+    { type: 'prompt', message: '/reload\n\nAttached files:\n- /up/2/b.pdf' },
+  ]);
+});
+
+test('files added to a queued message being edited join the ones it names', async (t) => {
+  const { attach, submit, sent } = await filesOf(t);
+  await attach(doc('b.pdf'));
+  await submit('read\n\nAttached files:\n- C:\\up\\a.pdf');
+  assert.equal(sent.at(-1).message, 'read\n\nAttached files:\n- C:\\up\\a.pdf\n- /up/1/b.pdf');
+});
+
+test('queued messages with files joined with others or a draft keep one block, at the end', async (t) => {
+  const block = (...paths) => `Attached files:\n${paths.map((path) => `- ${path}`).join('\n')}`;
+  const queue = [`one\n\n${block('/up/a.pdf')}`, block('/up/b.pdf')];
+  const { root, stream, sent, field } = await queuedOf(t, { steering: queue }, (x) => (x.type === 'clear_queue' ? taken(queue) : answer({})));
+  field.value = 'my draft';
+  await buttonNamed(root, 'Edit queued message: one').click();
+  await settle();
+  assert.equal(field.value, `one\n\nmy draft\n\n${block('/up/a.pdf')}`);
+  stream.fire('record', { type: 'queue_update', steering: queue, followUp: [] });
+  await settle();
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.deepEqual(sent.at(-1), { type: 'prompt', message: `one\n\n${block('/up/a.pdf', '/up/b.pdf')}` });
+});
+
+test('a failed send keeps the text and the files, and the next one saves only what is missing', async (t) => {
+  let broken = 'save';
+  const { attach, submit, attached, field, error, sent } = await filesOf(t, {
+    save: (x) => (broken === 'save' && x.name === 'b.pdf' ? answer({ success: false, error: 'the disk is full' }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
+    message: () => (broken === 'send' ? refusal('the agent said no') : answer({ success: true })),
+  });
+  await attach(doc('a.pdf'), doc('b.pdf'));
+  const names = () => sent.splice(0).map((x) => x.name || x.type);
+  await submit('look');
+  assert.deepEqual(names(), ['a.pdf', 'b.pdf']);
+  assert.equal(error(), 'the disk is full');
+  broken = 'send';
+  await submit();
+  assert.deepEqual(names(), ['b.pdf', 'prompt']);
+  assert.equal(error(), 'the agent said no');
+  assert.equal(field.value, 'look');
+  assert.deepEqual(attached(), ['a.pdf8 B', 'b.pdf8 B']);
+  broken = '';
+  await submit();
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'look\n\nAttached files:\n- /up/a.pdf\n- /up/b.pdf' }]);
+  assert.deepEqual([field.value, error(), attached()], ['', '', []]);
+});
+
+test('files attached while a send is on its way stay for the next message, with a 15 MB of their own', async (t) => {
+  const waiting = [];
+  const { attach, submit, attached, error, sent, stream } = await filesOf(t, {
+    working: true,
+    save: (x) => new Promise((resolve) => { waiting.push(() => resolve(answer({ success: true, data: { path: `/up/${x.name}` } }))); }),
+  });
+  await attach(doc('a.mov', 10 * MB));
+  const sending = submit('one');
+  await settle();
+  await attach(doc('b.mov', 10 * MB));
+  assert.equal(error(), '');
+  // The turn ended meanwhile: a steer would wait for one that isn't running.
+  stream.fire('record', { type: 'agent_end', messages: [] });
+  waiting.shift()();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.at(-1), { type: 'prompt', message: 'one\n\nAttached files:\n- /up/a.mov' });
+  assert.deepEqual(attached(), ['b.mov10.0 MB']);
+});
+
+test('leaving the screen while its files are saved still sends the message, steering a turn that runs', async (t) => {
+  let saved;
+  const { attach, submit, sent, view } = await filesOf(t, {
+    working: true,
+    machine: (entry) => studio([{ ...entry, state: 'idle' }]),
+    save: (x) => new Promise((resolve) => { saved = () => resolve(answer({ success: true, data: { path: `/up/${x.name}` } })); }),
+  });
+  await attach(doc('a.mov'));
+  const sending = submit('one');
+  await settle();
+  view.leave();
+  saved();
+  await sending;
+  // Nobody tells a page that left whether a turn runs: Pi decides.
+  assert.deepEqual(sent.at(-1), { type: 'prompt', streamingBehavior: 'steer', message: 'one\n\nAttached files:\n- /up/a.mov' });
+});
+
+test('a file removed while the message is on its way is not in it, and those left say they are being sent', async (t) => {
+  const waiting = [];
+  const { root, attach, submit, attached, sent } = await filesOf(t, {
+    save: (x) => new Promise((resolve) => { waiting.push(() => resolve(answer({ success: true, data: { path: `/up/${x.name}` } }))); }),
+  });
+  await attach(doc('a.pdf'), doc('b.pdf'), doc('c.pdf'));
+  const sending = submit('look');
+  await settle();
+  assert.deepEqual(attached(), ['a.pdfSending…', 'b.pdfSending…', 'c.pdfSending…']);
+  await buttonNamed(root, 'Remove a.pdf').click();
+  await buttonNamed(root, 'Remove b.pdf').click();
+  waiting.shift()();
+  await settle();
+  waiting.shift()();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.map((x) => x.name || x.message), ['a.pdf', 'c.pdf', 'look\n\nAttached files:\n- /up/c.pdf']);
+});
+
+test('a file removed while it was being saved does not stop the message when that fails', async (t) => {
+  let fail;
+  const { root, attach, submit, sent, error } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('look');
+  await settle();
+  await buttonNamed(root, 'Remove a.pdf').click();
+  fail();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.at(-1), { type: 'prompt', message: 'look' });
+  assert.equal(error(), '');
+});
+
+test('a message refused after leaving waits for the next visit with the files it had saved', async (t) => {
+  let refuse;
+  const { root, view, attach, submit } = await filesOf(t, { message: () => new Promise((resolve) => { refuse = () => resolve(refusal('no')); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('look');
+  await settle();
+  view.leave();
+  refuse();
+  await sending;
+  await settle();
+  const visit = app.conversation('m', 's1');
+  const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  visit.leave();
+  assert.equal(value, 'look\n\nAttached files:\n- /up/1/a.pdf');
+});
+
+test('files already saved wait with the text when a send fails after leaving, without one removed', async (t) => {
+  let fail;
+  const { root, view, attach, submit } = await filesOf(t, {
+    save: (x) => (x.name === 'c.pdf' ? new Promise((resolve) => { fail = () => resolve(refusal('no')); }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
+  });
+  await attach(doc('a.pdf'), doc('b.pdf'), doc('c.pdf'));
+  const sending = submit('look');
+  await settle();
+  await buttonNamed(root, 'Remove a.pdf').click();
+  view.leave();
+  assert.equal(app.state.unsent.size, 0, 'on its way');
+  fail();
+  await sending;
+  await settle();
+  assert.deepEqual(app.state.unsent.get('m\ns1'), ['look\n\nAttached files:\n- /up/b.pdf']);
+});
+
+test('files saved for a message that was refused wait with its text when the screen is left later', async (t) => {
+  const { root, view, attach, submit } = await filesOf(t, { message: () => refusal('no') });
+  await attach(doc('a.pdf'));
+  await submit('look');
+  view.leave();
+  const visit = app.conversation('m', 's1');
+  const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  visit.leave();
+  assert.equal(value, 'look\n\nAttached files:\n- /up/1/a.pdf');
+});
+
+test('a message left with nothing once its files are removed is not sent', async (t) => {
+  let saved;
+  const { root, attach, submit, sent } = await filesOf(t, { save: () => new Promise((resolve) => { saved = () => resolve(answer({ success: true, data: { path: '/up/a' } })); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('');
+  await settle();
+  await buttonNamed(root, 'Remove a.pdf').click();
+  saved();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.map((x) => x.type), ['save_file']);
+});
+
+test('attaching more while a send fails keeps the reason it failed', async (t) => {
+  let fail;
+  const { attach, submit, error } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('look');
+  await settle();
+  let read;
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AA=='; read = () => this.onload(); } };
+  await attach({ name: 'p.png', type: 'image/png', size: 8 });
+  fail();
+  await sending;
+  await settle();
+  read();
+  await settle();
+  assert.equal(error(), 'the disk is full');
+});
+
+test('the files of a send that failed and those added meanwhile are not sent together past 15 MB', async (t) => {
+  let fail;
+  const { attach, submit, attached, error, sent } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('no')); }) });
+  await attach(doc('a.mov', 10 * MB));
+  const sending = submit('one');
+  await settle();
+  await attach(doc('b.mov', 10 * MB));
+  fail();
+  await sending;
+  await settle();
+  sent.length = 0;
+  await submit();
+  assert.deepEqual(sent, []);
+  assert.match(error(), /b\.mov.*15 MB/);
+  assert.equal(attached().length, 2);
+});
+
+test('a machine whose server is too old to take files says to update it', async (t) => {
+  const { attach, submit, attached, error, field } = await filesOf(t, { save: () => answer({ type: 'response', success: false, error: 'Unknown command: save_file' }) });
+  await attach(doc('a.pdf'));
+  await submit('look');
+  assert.match(error(), /Update .*server/);
+  assert.doesNotMatch(error(), /Unknown command/);
+  assert.deepEqual([field.value, attached()], ['look', ['a.pdf8 B']]);
+});
+
+test('a sent message shows its text and the names of its files, each with its whole path', async (t) => {
+  const env = await filesOf(t);
+  const { root, stream } = env;
+  const note = '[Image: original 4000x3000, displayed at 2000x1500. Multiply coordinates by 2.00 to map to original image.]';
+  const block = 'Attached files:\n- /up/s1/a b.pdf\n- C:\\up\\s1\\c.txt\n- src/main.rs';
+  const shown = async (content) => {
+    stream.fire('snapshot', { messages: [{ role: 'user', content }], state: { isStreaming: false }, questions: [] });
+    await settle();
+    const prompt = classed(root, 'prompt-body')[0];
+    return [prompt.children[0].textContent, classed(prompt, 'sent-file').map(textOf)];
+  };
+  const names = ['a b.pdf', 'c.txt', 'main.rs'];
+  assert.deepEqual(await shown(`look\n\n${block}`), ['look', names]);
+  assert.deepEqual(await shown(block), ['', names]);
+  assert.deepEqual(await shown([{ type: 'text', text: `look\n\n${block}\n${note}` }, pic()]), ['look', names]);
+  // Only a block of its own, at the end, is one.
+  for (const text of ['look\nAttached files:\n- a', 'Attached files:\n- a\n\nand then', 'Attached files:', `look\n${note}`]) {
+    assert.deepEqual(await shown(text), [text, []]);
+  }
+  await shown(block);
+  const second = classed(root, 'sent-file')[1];
+  assert.equal(second.getAttribute('title'), 'C:\\up\\s1\\c.txt');
+  await second.click();
+  assert.match(textOf(sheetBodyOf(env)), /C:\\up\\s1\\c\.txt/);
+});
+
+test('a queued message of files alone is listed by their names', async (t) => {
+  const { rows } = await queuedOf(t, { steering: ['Attached files:\n- /up/a.pdf\n- /up/b.pdf'] });
+  assert.deepEqual(rows(), ['a.pdf, b.pdfEdit']);
 });
