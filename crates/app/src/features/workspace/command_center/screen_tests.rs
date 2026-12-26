@@ -10,6 +10,7 @@ mod motion;
 mod one_input;
 mod question;
 mod refused;
+mod reopened;
 mod subagents;
 mod there;
 mod to_do;
@@ -77,6 +78,12 @@ const SELECT_ALL: &str = if cfg!(target_os = "macos") {
     "ctrl-a"
 };
 
+/// Where the stand-in backends find `cat` and the like, also in a test that
+/// runs in its own process.
+fn tools() -> Vec<(String, std::ffi::OsString)> {
+    vec![("PATH".into(), "/usr/bin:/bin".into())]
+}
+
 impl Home {
     fn new(cx: &mut TestAppContext) -> Self {
         let (workspace, mut cx, started) = launched(cx);
@@ -131,7 +138,7 @@ impl Home {
                 self.log(n).to_string_lossy().into_owned(),
             ],
             cwd: self.dir.0.clone(),
-            env: Vec::new(),
+            env: tools(),
             launcher: "/bin/sh".into(),
             bundled: None,
         };

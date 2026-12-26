@@ -9,7 +9,7 @@ use gentle_core::remote_machines::THIS_MACHINE;
 
 use super::view::TITLE_ITEM;
 use super::*;
-use crate::features::command_center::{self, CommandCenter, CommandCenterEvent};
+use crate::features::command_center::{self, CommandCenter, CommandCenterEvent, Whom};
 use crate::features::remote;
 
 /// Narrowest window (px at 100 %) whose title bar names the entry; below it
@@ -43,13 +43,7 @@ impl Workspace {
         self.pane_mode = false;
         self.take_pane_mode_card(cx);
         self.home = Some(Instant::now());
-        if self.command_center.is_none() {
-            let view = cx.new(|cx| CommandCenter::new(window, cx));
-            let events = cx.subscribe_in(&view, window, Self::on_command_center);
-            cx.observe_global_in::<remote::Remote>(window, Self::pass_own_words)
-                .detach();
-            self.command_center = Some((view, events));
-        }
+        self.make_command_center(window, cx);
         self.sync_command_center(cx);
         if let Some((view, _)) = &self.command_center {
             view.update(cx, |view, cx| {
@@ -65,6 +59,163 @@ impl Workspace {
         crate::features::browser::reclaim_keyboard(window);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Its screen, made the first time.
+    fn make_command_center(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommandCenter> {
+        if let Some((view, _)) = &self.command_center {
+            return view.clone();
+        }
+        let view = cx.new(|cx| CommandCenter::new(window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_command_center);
+        cx.observe_global_in::<remote::Remote>(window, Self::pass_own_words)
+            .detach();
+        self.command_center = Some((view.clone(), events));
+        view
+    }
+
+    /// What is written there and wasn't sent, to save with `spaces`, the
+    /// workspaces as they are saved.
+    pub(super) fn unsent(&self, spaces: &[SavedWorkspace], cx: &App) -> Vec<SavedMessage> {
+        let Some((view, _)) = &self.command_center else {
+            return Vec::new();
+        };
+        view.read(cx).unsent(cx, |whom| match whom {
+            Whom::New(None) => SavedRecipient::New,
+            Whom::New(Some(id)) => {
+                let mut sites = self.spaces.iter().map(all_sessions::space_site);
+                match sites.position(|site| site.id == id) {
+                    Some(workspace) => SavedRecipient::NewIn { workspace },
+                    None => SavedRecipient::NewOn { machine: id.into() },
+                }
+            }
+            Whom::Session { key, conversation } => self
+                .saved_recipient(key, conversation, spaces, cx)
+                .unwrap_or(SavedRecipient::Gone),
+        })
+    }
+
+    /// The session `key`, by what tells it once the app opens again; none
+    /// when it is gone, or no longer shows `conversation`.
+    fn saved_recipient(
+        &self,
+        key: &SessionKey,
+        conversation: u64,
+        spaces: &[SavedWorkspace],
+        cx: &App,
+    ) -> Option<SavedRecipient> {
+        match key {
+            SessionKey::Detached { machine, session } => {
+                return Some(SavedRecipient::Session {
+                    machine: machine.clone(),
+                    session: session.clone(),
+                });
+            }
+            SessionKey::Pane(pane) => {
+                let agent = self.pane_agent(*pane, cx)?;
+                let agent = agent.read(cx);
+                if [agent.conversation(), agent.conversation_shown()] != [conversation; 2] {
+                    return None;
+                }
+                // Its tab isn't saved: that machine has it.
+                if let Some(at) = agent.remote_session() {
+                    return Some(SavedRecipient::Session {
+                        machine: at.machine.clone(),
+                        session: at.session.clone(),
+                    });
+                }
+            }
+            SessionKey::Saved { .. } => {}
+        }
+        self.spaces.iter().enumerate().find_map(|(ix, space)| {
+            // The panes of each tab that is saved, as they are.
+            let tabs = space.tabs.iter().map(|tab| match &tab.state {
+                TabState::Built { tree, .. } => {
+                    let panes = tree.leaves().into_iter();
+                    let panes = panes.filter(|id| self.saved_pane(*id, cx).is_some());
+                    panes.map(SessionKey::Pane).collect::<Vec<_>>()
+                }
+                TabState::Unbuilt(saved) => {
+                    let leaves = 0..saved.layout.leaves().len();
+                    let tab = tab.id;
+                    leaves.map(|leaf| SessionKey::Saved { tab, leaf }).collect()
+                }
+            });
+            let mut tabs = tabs.filter(|panes| !panes.is_empty()).enumerate();
+            let (tab, leaf) = tabs.find_map(|(tab, panes)| {
+                let leaf = panes.iter().position(|pane| pane == key)?;
+                Some((tab, leaf))
+            })?;
+            let pane = spaces.get(ix)?.tabs.get(tab)?.layout.leaves();
+            Some(SavedRecipient::Tab {
+                workspace: ix,
+                tab,
+                leaf,
+                pane: pane.into_iter().nth(leaf)?,
+            })
+        })
+    }
+
+    /// Have there again what wasn't sent when the app closed, with every tab
+    /// as it was saved. It starts and sends nothing.
+    pub(super) fn restore_unsent(
+        &mut self,
+        messages: Vec<SavedMessage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        let messages: Vec<_> = messages
+            .into_iter()
+            .map(|message| {
+                let (key, new_in) = self.restored_recipient(&message.to);
+                (message, key, new_in)
+            })
+            .collect();
+        let view = self.make_command_center(window, cx);
+        view.update(cx, |view, cx| view.restore(messages, window, cx));
+    }
+
+    /// Who `to` is now: the session, or where the new one goes.
+    fn restored_recipient(&mut self, to: &SavedRecipient) -> (Option<SessionKey>, Option<String>) {
+        let key = match to {
+            SavedRecipient::New => return (None, None),
+            SavedRecipient::NewIn { workspace } => {
+                let space = self.spaces.get(*workspace);
+                return (None, space.map(|space| all_sessions::space_site(space).id));
+            }
+            SavedRecipient::NewOn { machine } => return (None, Some(machine.clone())),
+            SavedRecipient::Session { machine, session } => Some(SessionKey::Detached {
+                machine: machine.clone(),
+                session: session.clone(),
+            }),
+            SavedRecipient::Tab {
+                workspace,
+                tab,
+                leaf,
+                pane,
+            } => self.spaces.get(*workspace).and_then(|space| {
+                let tab = space.tabs.get(*tab)?;
+                let panes = tab.state.unbuilt()?.layout.leaves();
+                (panes.get(*leaf)? == pane).then_some(SessionKey::Saved {
+                    tab: tab.id,
+                    leaf: *leaf,
+                })
+            }),
+            SavedRecipient::Gone => None,
+        };
+        // Of a tab that isn't there.
+        let gone = |this: &mut Self| SessionKey::Saved {
+            tab: this.alloc_id(),
+            leaf: 0,
+        };
+        (Some(key.unwrap_or_else(|| gone(self))), None)
     }
 
     /// Show the Command center, or go back from it to the tab the user came
@@ -104,6 +255,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
+            CommandCenterEvent::Unsent => self.schedule_save(cx),
             CommandCenterEvent::NewSession(text, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);

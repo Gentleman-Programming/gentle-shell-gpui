@@ -87,7 +87,7 @@ impl Home {
     }
 
     #[track_caller]
-    fn nothing_opened(&mut self) {
+    pub(super) fn nothing_opened(&mut self) {
         assert_eq!(self.started.get(), 0, "an agent started");
         let built = self.workspace.read_with(&self.cx, |ws, _| ws.panes.len());
         assert_eq!(built, 0, "a tab was built");

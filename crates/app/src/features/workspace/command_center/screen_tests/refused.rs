@@ -27,7 +27,7 @@ esac; done"#;
 impl Home {
     /// Give agent `n` a backend that answers its messages, and refuses the
     /// ones with `no` in them.
-    fn answering(&mut self, n: usize, no: &str) {
+    pub(super) fn answering(&mut self, n: usize, no: &str) {
         self.refuses(n, no);
         let spec = pi_rpc::LaunchSpec {
             program: "/bin/sh".into(),
@@ -39,7 +39,7 @@ impl Home {
                 json!(NO_KEY).to_string(),
             ],
             cwd: self.dir.0.clone(),
-            env: Vec::new(),
+            env: tools(),
             launcher: "/bin/sh".into(),
             bundled: None,
         };
@@ -55,7 +55,7 @@ impl Home {
     }
 
     /// `n`'s backend reads, and answers nothing until it isn't held.
-    fn holds(&mut self, n: usize, holds: bool) {
+    pub(super) fn holds(&mut self, n: usize, holds: bool) {
         let hold = self.dir.0.join(format!("{n}.jsonl.hold"));
         match holds {
             true => std::fs::write(hold, "").unwrap(),
@@ -64,7 +64,7 @@ impl Home {
     }
 
     /// Time for an answer that changes nothing on screen to come.
-    fn settles(&mut self) {
+    pub(super) fn settles(&mut self) {
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(5));
             self.redraw();

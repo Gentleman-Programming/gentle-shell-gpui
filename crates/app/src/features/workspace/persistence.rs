@@ -313,7 +313,7 @@ impl Workspace {
     }
 
     pub(super) fn snapshot(&self, cx: &App) -> SavedState {
-        let workspaces = self
+        let workspaces: Vec<_> = self
             .spaces
             .iter()
             .map(|space| {
@@ -341,6 +341,7 @@ impl Workspace {
                 }
             })
             .collect();
+        let command_center = self.unsent(&workspaces, cx);
         SavedState {
             version: workspaces::VERSION,
             current: self.current,
@@ -368,6 +369,7 @@ impl Workspace {
             machine_workspaces: self.machine_spaces.list.clone(),
             machine_pins: self.machine_spaces.pins.clone(),
             folded_machines: self.machine_spaces.folded.iter().cloned().collect(),
+            command_center,
         }
     }
 

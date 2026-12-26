@@ -32,10 +32,11 @@ use serde_json::{Value, json};
 use crate::features::remote;
 use crate::features::session::SessionView;
 use crate::features::session::command_center::{
-    NotTaken, QuestionContext, QuestionKind, SessionQuestion, SessionSubagent, Taken,
-    checkbox_option,
+    NotTaken, QuestionContext, QuestionKind, SessionQuestion, SessionSubagent, SubagentState,
+    Taken, checkbox_option,
 };
 use crate::features::workspace::SessionKey;
+use crate::features::workspaces::{SavedMessage, SavedRecipient, SavedSubagent};
 use crate::shared::language;
 use map::Map;
 use motion::{Turn, Unfolding};
@@ -67,6 +68,20 @@ pub enum CommandCenterEvent {
     /// Give a session with no tab open its own, behind this screen, and this
     /// message, which [`CommandCenter::send_opened`] sends.
     OpenBehind(SessionKey, String),
+    /// What is written and not sent, or who it is for, changed: it is to be
+    /// saved ([`CommandCenter::unsent`]).
+    Unsent,
+}
+
+/// Who a message is for, as [`CommandCenter::unsent`] asks what to save of it.
+pub enum Whom<'a> {
+    /// A new session, where [`CommandCenterEvent::NewSession`] says.
+    New(Option<&'a str>),
+    Session {
+        key: &'a SessionKey,
+        /// The one it showed ([`SessionView::conversation_shown`]).
+        conversation: u64,
+    },
 }
 
 pub struct CommandCenter {
@@ -380,10 +395,10 @@ impl CommandCenter {
                 .submit_on_enter(true)
                 .placeholder(hint.clone())
         });
-        let submit = cx.subscribe_in(&message, window, |this, _, event, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = event {
-                this.send(window, cx);
-            }
+        let submit = cx.subscribe_in(&message, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+            InputEvent::Change => cx.emit(CommandCenterEvent::Unsent),
+            _ => {}
         });
         Self {
             sessions: Vec::new(),
@@ -569,6 +584,91 @@ impl CommandCenter {
             Some(_) if self.talk(&talk.key, cx) == *talk => Place::Here,
             Some(_) => Place::Moved,
             None => Place::Closed,
+        }
+    }
+
+    /// What is written and wasn't sent, the messages that came back included,
+    /// each one for who `saves` says. One on its way isn't: it may arrive.
+    pub fn unsent(&self, cx: &App, saves: impl Fn(Whom) -> SavedRecipient) -> Vec<SavedMessage> {
+        let message = |to: Option<&Recipient>, new_in: Option<&String>, text: &str, why| {
+            let subagent = to.and_then(|to| to.subagent.as_ref());
+            SavedMessage {
+                text: text.to_string(),
+                to: saves(match to {
+                    Some(to) => Whom::Session {
+                        key: &to.talk.key,
+                        conversation: to.talk.conversation,
+                    },
+                    None => Whom::New(new_in.map(String::as_str)),
+                }),
+                name: to.map(|to| self.title(&to.talk)).unwrap_or_default(),
+                subagent: subagent.map(|subagent| SavedSubagent {
+                    id: subagent.id.clone(),
+                    name: subagent.name.clone(),
+                    real_name: subagent.real_name.clone(),
+                    label: subagent.label.clone(),
+                }),
+                why,
+            }
+        };
+        let text = self.message.read(cx).value();
+        // It stays in the field while a machine starts the session for it.
+        let goes = self.starting.iter().any(|(_, what)| what == text.trim());
+        let field = (self.written(cx) && !goes).then(|| {
+            let to = self.recipient();
+            message(to.as_ref(), self.new_in.as_ref(), &text, None)
+        });
+        let returned = self.returned.iter().map(|back| {
+            let why = Some(back.why.clone());
+            message(back.to.as_ref(), back.new_in.as_ref(), &back.text, why)
+        });
+        field.into_iter().chain(returned).collect()
+    }
+
+    /// Have again the `messages` that weren't sent when the app closed, each
+    /// one for that session or for a new one there. Nothing is sent, and no
+    /// question is taken as the one the user was answering.
+    pub fn restore(
+        &mut self,
+        messages: Vec<(SavedMessage, Option<SessionKey>, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (message, key, new_in) in messages {
+            let to = key.map(|key| {
+                let talk = Talk {
+                    key,
+                    conversation: 0,
+                };
+                self.titles.insert(talk.clone(), message.name);
+                let subagent = message.subagent.map(|subagent| SessionSubagent {
+                    id: subagent.id,
+                    name: subagent.name,
+                    real_name: subagent.real_name,
+                    label: subagent.label,
+                    // Until its session says.
+                    state: SubagentState::Finished,
+                    doing: None,
+                });
+                Recipient { talk, subagent }
+            });
+            if let Some(why) = message.why {
+                self.returned.push(Returned {
+                    to,
+                    new_in,
+                    text: message.text,
+                    why,
+                    open: None,
+                });
+                continue;
+            }
+            self.chosen = to.map(|to| Chosen {
+                to,
+                reading: None,
+                answered: None,
+            });
+            self.new_in = new_in;
+            self.fill(message.text, window, cx);
         }
     }
 
@@ -1133,6 +1233,9 @@ impl CommandCenter {
             self.page.set_offset(Point::default());
             self.map_at.set(None);
         }
+        if self.written(cx) {
+            cx.emit(CommandCenterEvent::Unsent);
+        }
         cx.notify();
     }
 
@@ -1307,6 +1410,7 @@ impl CommandCenter {
                 input.set_value("", window, cx);
             }
         });
+        cx.emit(CommandCenterEvent::Unsent);
     }
 
     /// Send what is written to the chosen one, or answer its question with
@@ -1560,6 +1664,7 @@ impl CommandCenter {
             input.set_value(text, window, cx);
             input.set_selected_range(end..end, cx);
         });
+        cx.emit(CommandCenterEvent::Unsent);
     }
 
     /// `text`, sent to `to`, didn't arrive: it is in the field again, unless
@@ -1587,6 +1692,7 @@ impl CommandCenter {
                 why,
                 open: None,
             });
+            cx.emit(CommandCenterEvent::Unsent);
         }
         cx.notify();
     }
@@ -1683,6 +1789,7 @@ impl CommandCenter {
         self.note = Some(Note::said(says.replace("{}", self.name_there(machine))));
         if !self.starts(machine, text) {
             self.starting.push((machine.to_string(), text.to_string()));
+            cx.emit(CommandCenterEvent::Unsent);
         }
         cx.notify();
     }
@@ -1747,6 +1854,7 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) {
         self.start_ended(machine, &text);
+        cx.emit(CommandCenterEvent::Unsent);
         let returned = self.returned.len();
         if self.message.read(cx).value().trim() == text {
             self.refused(says, cx);
