@@ -268,12 +268,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Another machine's agent: its files, pages and devices are there.
+        // Another machine's agent: its files and devices are there. A web
+        // page is the same from here; one on loopback needs a tunnel to it.
         if session.read(cx).is_remote() {
             match event {
-                SessionEvent::OpenFile { .. } | SessionEvent::OpenWeb(_) => {
+                SessionEvent::OpenFile { .. } => {
                     self.refuse_for_remote(Some(session), window, cx);
                     return;
+                }
+                SessionEvent::OpenWeb(url) => {
+                    let addresses = gentle_core::web::loopback_addresses(url);
+                    if !addresses.is_empty() {
+                        self.open_if_answered(id, session, url.clone(), addresses, window, cx);
+                        return;
+                    }
                 }
                 SessionEvent::AgentWeb(_)
                 | SessionEvent::DesignCanvas(_)
@@ -406,6 +414,48 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    /// Show a loopback page a remote session's user asked for when one of its
+    /// `addresses` accepts a connection on this computer (a tunnel to that
+    /// machine); otherwise say why not. Nothing if the tab closed meanwhile.
+    fn open_if_answered(
+        &mut self,
+        id: PaneId,
+        session: &Entity<SessionView>,
+        url: String,
+        addresses: Vec<std::net::SocketAddr>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        /// For each address. Loopback answers at once, but Windows takes 2 s
+        /// to refuse a closed port.
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+        let Some(at) = session.read(cx).remote_session() else {
+            return;
+        };
+        let machine = at.machine_name.clone();
+        let session = session.downgrade();
+        let answered = cx.background_spawn(async move {
+            addresses
+                .iter()
+                .any(|address| std::net::TcpStream::connect_timeout(address, WAIT).is_ok())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let answered = answered.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.panes.contains_key(&id) || session.upgrade().is_none() {
+                    return;
+                }
+                if answered {
+                    this.open_web(url, Some(id), true, window, cx);
+                } else {
+                    let reason = crate::features::remote::needs_tunnel(&machine, cx);
+                    window.push_notification(Notification::info(reason), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// A terminal or history (`target` = folder), file (`target` = file) or

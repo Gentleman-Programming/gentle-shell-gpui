@@ -4499,6 +4499,7 @@
   "remote.terminal_unoffered": "El servidor de {} no ofrece terminales, así que esta pestaña no puede abrir una allí.",
   "remote.terminal_offline": "No hay conexión con {}, así que esta pestaña no puede abrir una terminal allí hasta que la haya.",
   "remote.here_only": "El agente de esta pestaña se ejecuta en {}. Esto lee esta computadora, así que no está disponible para ella; su conversación sí, y su Git está en la barra lateral (cambios, ramas, historial).",
+  "remote.needs_tunnel": "En esta computadora nada responde en esa dirección. Para abrirla aquí, necesitas un túnel a {}.",
   "remote.files_read_only": "Los archivos de {} son de solo lectura aquí. Edítalos, créalos, renómbralos, muévelos o elimínalos con el agente de esta pestaña o una terminal en {}.",
   "remote.files_only": "El agente de esta pestaña se ejecuta en {}. Sus Archivos muestran los de esa máquina, de solo lectura, pero su servidor no ejecuta Git para esta aplicación, así que cambios, ramas e historial no están disponibles para ella.",
   "genui.kanban.add_card_to": "Agregar tarjeta a {}",
