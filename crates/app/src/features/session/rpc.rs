@@ -93,6 +93,55 @@ fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
     hasher.finish()
 }
 
+/// Pi's refusal of a plain `prompt` while it is already running a turn
+/// the tab has not seen (`Agent is already processing`).
+const ALREADY_PROCESSING: &str = "Agent is already processing";
+
+/// Whether a `prompt` answer failed for exactly that refusal.
+fn already_processing(result: &Result<Value>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| format!("{error:#}").trim() == ALREADY_PROCESSING)
+}
+
+/// Whether a busy refusal may be resent as a `steer` of the running turn.
+/// Only a steer-capable send (`allow_busy_steer`: an ordinary composer send
+/// the tab took for idle) converts; a fresh-turn-only send (Send now /
+/// double Esc, which took the text out of Pi's queue after a successful
+/// abort and explicitly asked for a plain prompt) surfaces the refusal as
+/// an error instead of steering the text into running work. A refusal
+/// after the conversation changed never resends into the new conversation,
+/// any answer that is not exactly the busy refusal never resends, and a
+/// refusal landing while Stop is in progress for this turn
+/// (`not_stopping`) never resends either: Stop is clearing Pi's queue
+/// first, and a steer sent into that interval would land after the clear,
+/// absent from the drained text Stop restores, and run despite the stop.
+fn should_resend_as_steer(
+    allow_busy_steer: bool,
+    busy_refusal: bool,
+    same_conversation: bool,
+    not_stopping: bool,
+) -> bool {
+    allow_busy_steer && busy_refusal && same_conversation && not_stopping
+}
+
+/// Whether Stop is in progress for the turn a busy refusal belongs to.
+/// Stop stamps `turn_since()` when pressed. While the tab has no turn
+/// clock yet that stamp is the pending prompt's start; when `agent_start`
+/// for Pi's unseen turn then lands before the refusal, the turn clock
+/// switches to that turn's start and the stamp no longer equals it. The
+/// send's own start (`send_since`: the turn clock captured when the plain
+/// send went out, its pending stamp while no turn was showing) still
+/// matches, so the stop governs across that transition. A stamp left by
+/// an earlier, finished turn matches neither and governs nothing.
+fn stop_governs_turn(
+    turn_since: Option<Instant>,
+    stopping: Option<Instant>,
+    send_since: Option<Instant>,
+) -> bool {
+    stopping.is_some_and(|stamp| Some(stamp) == turn_since || Some(stamp) == send_since)
+}
+
 /// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
 /// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
 /// returns their text only; images queued with them are not returned.
@@ -1209,6 +1258,11 @@ impl SessionView {
             )
         });
         if !starting && !continues {
+            // Another conversation starts a new generation (as in
+            // replace_session/open_session), so an in-flight answer for the
+            // old one — a busy refusal awaiting its resend decision —
+            // cannot act on this one.
+            self.conversation += 1;
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
             if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
@@ -1535,8 +1589,10 @@ impl SessionView {
                         if stopped && send_queued {
                             // Pi answers `abort` once its turn has ended, maybe
                             // before this tab has seen that turn end: a new
-                            // prompt, never a steer.
-                            this.send_prompt_as(queued, Vec::new(), false, cx);
+                            // prompt, never a steer — and not resent as one if
+                            // Pi refuses it as busy, because the caller asked
+                            // for a fresh turn only (the refusal surfaces).
+                            this.send_prompt_as(queued, Vec::new(), false, false, None, cx);
                         } else {
                             // Not asked to send them, or the turn may still run
                             // and a send could steer it: the messages wait in
@@ -1900,15 +1956,28 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let steer = self.transcript.running;
-        self.send_prompt_as(text, images, steer, cx);
+        // The steer-capable composer path: a plain send the tab took for
+        // idle may be resent as a steer if Pi refuses it as busy (the turn
+        // it started unseen). A send already steering needs no resend.
+        self.send_prompt_as(text, images, steer, !steer, None, cx);
     }
 
     /// RPC `prompt` with `images`, steering the running turn when `steer`.
+    ///
+    /// `allow_busy_steer` marks the steer-capable composer path: only then
+    /// may a busy refusal of this plain prompt be resent as a steer (see
+    /// [`should_resend_as_steer`]). `settle_pending` is the pending record
+    /// a steer resend owns — its plain send's — so the resend's answer
+    /// settles only that record, never a later send's; plain sends install
+    /// and own their own record here, and a steer that owns none passes
+    /// `None` and settles nothing.
     fn send_prompt_as(
         &mut self,
         text: String,
         images: Vec<attachments::Attachment>,
         steer: bool,
+        allow_busy_steer: bool,
+        settle_pending: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         let command = attachments::prompt_command(&text, &images, steer);
@@ -1919,12 +1988,16 @@ impl SessionView {
         // in flight (`busy`) only decides if its echo may be confirmed as a
         // skill invocation: with another prompt pending, its position is not
         // known.
+        let mut owned_pending = settle_pending;
         if !steer {
             self.ask_title(&text, cx);
             let shown = images.iter().map(|a| a.image.clone()).collect();
             let idle = !self.busy();
-            self.live
-                .expect_reply(&text, shown, self.transcript.items.len(), idle);
+            owned_pending =
+                Some(
+                    self.live
+                        .expect_reply(&text, shown, self.transcript.items.len(), idle),
+                );
         }
         // An extension command may answer with notices: gather them.
         let capture = text.trim_start().starts_with('/').then(|| {
@@ -1935,7 +2008,45 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
+        // A plain prompt's text, images, conversation generation, owned
+        // pending record and the turn clock at send time, kept for one
+        // resend: the tab may look idle while Pi runs a turn it started on
+        // its own (a retry, a compaction continuation, an extension), and
+        // then refuses the prompt as busy instead of taking it.
+        let resent = (!steer).then(|| {
+            (
+                text.clone(),
+                images.clone(),
+                self.conversation,
+                owned_pending,
+                self.turn_since(),
+            )
+        });
         self.request(command, cx, move |this, result, cx| {
+            // Refused as busy unseen on a steer-capable send: steer the
+            // running turn with the same text instead of losing the prompt
+            // to the error notice. A steered resend never retries again,
+            // carries the plain send's pending record so its answer settles
+            // only that record, and any other failure — a fresh-turn-only
+            // send's busy refusal included — reports as before.
+            // Stop in progress for this turn governs admission: no steer
+            // lands inside its clear_queue interval. Its stamp is this
+            // turn's start, or this send's own start when Stop was pressed
+            // before `agent_start` gave the unseen turn a clock of its own
+            // (see `stop_governs_turn`).
+            let not_stopping =
+                |send_since| !stop_governs_turn(this.turn_since(), this.live.stopping, send_since);
+            if let Some((text, images, conversation, pending_id, send_since)) = resent
+                && should_resend_as_steer(
+                    allow_busy_steer,
+                    already_processing(&result),
+                    this.conversation == conversation,
+                    not_stopping(send_since),
+                )
+            {
+                this.send_prompt_as(text, images, true, false, pending_id, cx);
+                return;
+            }
             let reply = this.report(result);
             // A command that answered on its own started no conversation.
             if reply
@@ -1945,9 +2056,9 @@ impl SessionView {
                 cx.emit(SessionEvent::Activity);
             }
             if reply.is_some() {
-                this.live.reply_acknowledged();
+                this.live.reply_acknowledged(owned_pending);
             } else {
-                this.live.reply_failed();
+                this.live.reply_failed(owned_pending);
             }
             if let Some(id) = capture {
                 let handled = reply.is_some_and(|data| data["disposition"] == "handled");
@@ -2118,7 +2229,12 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::{Value, json};
 
-    use super::{discovers_desktop, export_file_stem, parse_commands};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        ALREADY_PROCESSING, already_processing, discovers_desktop, export_file_stem,
+        parse_commands, should_resend_as_steer, stop_governs_turn,
+    };
 
     #[test]
     fn only_a_listed_desktop_command_opens_the_channel() {
@@ -2148,6 +2264,79 @@ mod tests {
         ]}));
         assert_eq!(commands, vec![("a".to_string(), "d".to_string())]);
         assert!(parse_commands(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn only_the_busy_refusal_counts_as_already_processing() {
+        let refused: anyhow::Result<Value> = Err(anyhow!(ALREADY_PROCESSING));
+        assert!(already_processing(&refused));
+
+        // Any other failure reports as before: no resend.
+        let other: anyhow::Result<Value> = Err(anyhow!("some other refusal"));
+        assert!(!already_processing(&other));
+
+        // A successful prompt never resends either.
+        assert!(!already_processing(&Ok(json!({}))));
+    }
+
+    /// Only a steer-capable send may be resent as a steer after a busy
+    /// refusal: a fresh-turn-only send (Send now / double Esc, which took
+    /// the text out of Pi's queue after a successful abort and asked for a
+    /// plain prompt) surfaces the refusal instead, a refusal in a changed
+    /// conversation or a non-busy answer never resends either, and neither
+    /// does a refusal that lands while Stop is clearing the queue for that
+    /// turn: the resend would land after the clear, absent from the text
+    /// Stop drains, and run despite the stop.
+    #[test]
+    fn only_a_steer_capable_send_is_resent_as_a_steer_after_a_busy_refusal() {
+        // The fresh-turn-only choice is preserved: no steer conversion.
+        assert!(!should_resend_as_steer(false, true, true, true));
+        // A steer-capable plain send refused as busy in its own conversation
+        // is resent as a steer (the #1160 behavior).
+        assert!(should_resend_as_steer(true, true, true, true));
+        // A conversation switch meanwhile keeps the old text out of the new
+        // conversation, as before.
+        assert!(!should_resend_as_steer(true, true, false, true));
+        // Any other answer reports as before: no resend.
+        assert!(!should_resend_as_steer(true, false, true, true));
+        assert!(!should_resend_as_steer(false, false, false, true));
+        // A stop in progress for this turn governs admission: a refusal
+        // landing inside Stop's clear_queue interval never resends.
+        assert!(!should_resend_as_steer(true, true, true, false));
+    }
+
+    /// A Stop pressed while the tab still sees its own prompt in flight
+    /// (no turn clock yet) stamps that prompt's start. When `agent_start`
+    /// for Pi's unseen turn lands before the busy refusal, the turn clock
+    /// switches to the new turn's start, but the stop still governs the
+    /// refusal: no steer lands inside its clear_queue interval. A stamp
+    /// from an earlier, finished turn governs nothing: the next turn's
+    /// busy refusal resends as before.
+    #[test]
+    fn a_stop_stamped_before_agent_start_still_governs_the_busy_refusal() {
+        let sent = Instant::now();
+        let turn = sent + Duration::from_millis(50);
+        let earlier = sent - Duration::from_millis(50);
+
+        // Stop stamped this send's start; agent_start then replaced the
+        // turn clock: the stop still governs, so no resend.
+        assert!(stop_governs_turn(Some(turn), Some(sent), Some(sent)));
+        assert!(!should_resend_as_steer(
+            true,
+            true,
+            true,
+            !stop_governs_turn(Some(turn), Some(sent), Some(sent)),
+        ));
+        // Stop pressed with the turn already running: its stamp is the
+        // turn clock's, before and after.
+        assert!(stop_governs_turn(Some(turn), Some(turn), Some(sent)));
+        // A stale stamp from a finished turn never governs a later turn's
+        // refusal: the busy resend still happens (#1160 preserved).
+        assert!(!stop_governs_turn(Some(turn), Some(earlier), Some(sent)));
+        assert!(!stop_governs_turn(Some(turn), Some(earlier), None));
+        // No stop asked for: nothing governs.
+        assert!(!stop_governs_turn(Some(turn), None, Some(sent)));
+        assert!(!stop_governs_turn(None, None, Some(sent)));
     }
 
     #[test]
