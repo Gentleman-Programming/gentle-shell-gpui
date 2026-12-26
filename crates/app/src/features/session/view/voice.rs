@@ -58,7 +58,7 @@ impl SessionView {
                 ),
                 VoicePhase::Starting => (
                     IconName::LoaderCircle,
-                    ui::accent(),
+                    ui::accent_icon(),
                     language::text(cx, "session.voice.starting"),
                     false,
                     false,
@@ -182,7 +182,7 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
                         .child(
                             Icon::new(IconName::Download)
                                 .small()
-                                .text_color(ui::accent()),
+                                .text_color(ui::accent_icon()),
                         ),
                 )
                 .child(

@@ -49,7 +49,11 @@ pub struct Palette {
     pub fg: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
+    /// Links and accent text: meets 4.5:1.
     pub accent: Hsla,
+    /// The accent on an icon: 3:1 is enough (WCAG 1.4.11), so it stays
+    /// closer to the theme's own color.
+    pub accent_icon: Hsla,
     pub accent_active: Hsla,
     pub accent_deep: Hsla,
     pub on_accent: Hsla,
@@ -150,6 +154,7 @@ impl Palette {
         let fg = ink(t.fg, AA_TEXT);
         let muted = ink(t.muted, AA_TEXT);
         let accent = ink(t.accent, AA_TEXT);
+        let accent_icon = ink(t.accent, AA_UI);
         let faint = ink(t.faint, AA_UI);
         let info = ink(t.info, AA_UI);
         let success = ink(t.success, AA_UI);
@@ -215,6 +220,7 @@ impl Palette {
             muted: solid(muted),
             faint: solid(faint),
             accent: solid(accent),
+            accent_icon: solid(accent_icon),
             accent_active: solid(t.accent_active),
             accent_deep: solid(accent_deep),
             on_accent: solid(on_accent),
@@ -294,6 +300,11 @@ pub fn faint() -> Hsla {
 /// Interactive accent: links, focus, selected state.
 pub fn accent() -> Hsla {
     themes::palette(|p| p.accent)
+}
+/// The accent on an icon or a spinner, never on text: held to 3:1 instead of
+/// 4.5:1, so a deep accent keeps its own color.
+pub fn accent_icon() -> Hsla {
+    themes::palette(|p| p.accent_icon)
 }
 /// The brand color (the theme's accent; Gentle Shell's pink by default).
 pub fn petal() -> Hsla {
@@ -1156,7 +1167,11 @@ pub fn picker_row(
         .children(icon.map(|icon| Icon::new(icon).xsmall().text_color(muted())))
         .child(content)
         .when(chosen, |d| {
-            d.child(Icon::new(IconName::Check).xsmall().text_color(accent()))
+            d.child(
+                Icon::new(IconName::Check)
+                    .xsmall()
+                    .text_color(accent_icon()),
+            )
         })
 }
 
@@ -1462,7 +1477,7 @@ fn segmented_options(
                 .on_click(move |_, window, cx| on_select(&i, window, cx))
                 .when_some(icon, |d, icon| {
                     d.child(Icon::new(icon).xsmall().text_color(if active {
-                        accent()
+                        accent_icon()
                     } else {
                         faint()
                     }))
@@ -2778,6 +2793,7 @@ mod tests {
             ("fg", p.fg, AA_TEXT),
             ("muted", p.muted, AA_TEXT),
             ("accent", p.accent, AA_TEXT),
+            ("accent_icon", p.accent_icon, AA_UI),
             ("faint", p.faint, AA_UI),
             ("info", p.info, AA_UI),
             ("success", p.success, AA_UI),
@@ -2842,6 +2858,42 @@ mod tests {
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let p = Palette::new(cute, Glass::DEFAULT);
         assert_eq!(p.fg, Hsla::from(rgb(cute.fg)));
+    }
+
+    #[test]
+    fn a_deep_accent_keeps_its_color_on_icons_but_not_on_text() {
+        // #ff0036 reads at 3:1 on dark glass but not at 4.5:1: icons take
+        // it as it is, links are lightened.
+        use gentle_core::contrast::{AA_UI, WORST_BACKDROPS};
+        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let mut theme = catalog
+            .iter()
+            .find(|t| t.name == "Gentleman-Cute")
+            .unwrap()
+            .clone();
+        (theme.bg, theme.accent) = (0x0a0a0a, 0xff0036);
+        theme.raised = 0x1a1a1a;
+        let p = Palette::new(&theme, Glass::DEFAULT);
+        assert_eq!(p.accent_icon, Hsla::from(rgb(0xff0036)));
+        assert_ne!(p.accent, p.accent_icon);
+
+        // An accent too dark for an icon is still lifted to 3:1.
+        theme.accent = 0x400010;
+        let p = Palette::new(
+            &theme,
+            Glass {
+                opacity: 1.,
+                ..clear_at(0.6)
+            },
+        );
+        assert_ne!(p.accent_icon, Hsla::from(rgb(0x400010)));
+        for backdrop in WORST_BACKDROPS {
+            let icon = contrasts(&p, backdrop, false)
+                .into_iter()
+                .find(|(role, ..)| *role == "accent_icon")
+                .unwrap();
+            assert!(icon.1 >= AA_UI, "{icon:?} over #{backdrop:06x}");
+        }
     }
 
     #[test]

@@ -77,6 +77,7 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | `muted()` | `muted` | Secondary text, subtitles, header icons, card bodies, loading states. |
 | `faint()` | `faint` | Metadata, hints, icons inside fields, `section_label`, "N more" counters. |
 | `accent()` | `accent` | Interactive things: links, focus, selection, the current session, running jobs. |
+| `accent_icon()` | `accent` | The accent on an icon or a spinner, never on text: it only has to reach 3:1, so a deep accent keeps its own color. |
 | `petal()` | `accent` (the same color) | The brand: live dot, `✿`, focused panel, glows, effects. |
 | `petal_active()` | `accent_active` | Stronger variant of `petal`. |
 | `champagne()` | `heading` | Tool card titles, highlighted code. |
@@ -111,6 +112,7 @@ Every theme — built-in, installed, the user's own — reads at **WCAG AA** on 
 | Role | Target | Why |
 | --- | --- | --- |
 | `fg`, `muted`, `accent` (links) | 4.5:1 (`AA_TEXT`) | Body text. |
+| `accent_icon` (icons and spinners in the accent) | 3:1 (`AA_UI`) | Graphics, not text (WCAG 1.4.11). |
 | `faint` (hints, timestamps, placeholders), `info`, `success`, `warning`, `danger` (status icons, dots, counts) | 3:1 (`AA_UI`) | De-emphasized text and status marks that sit next to a label or icon. |
 | `input` (input borders, `c.input`), focus (`ring` = `accent`) | 3:1 | The boundary of a control. |
 | `on_accent` on `accent` | 4.5:1 | Labels of accent buttons. |

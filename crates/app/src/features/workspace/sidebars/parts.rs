@@ -322,7 +322,7 @@ impl Workspace {
                     let status = tab_status(needs_you, running, done_unseen);
                     let color = match status {
                         Some(TabStatus::NeedsYou) => ui::warning(),
-                        Some(TabStatus::Running) => ui::accent(),
+                        Some(TabStatus::Running) => ui::accent_icon(),
                         Some(TabStatus::DoneUnseen) => ui::success(),
                         None => ui::muted(),
                     };
