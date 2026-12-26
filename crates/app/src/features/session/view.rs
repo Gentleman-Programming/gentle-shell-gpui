@@ -2963,6 +2963,12 @@ impl Render for SessionView {
                     .flatten(),
                 |main, line| main.child(line),
             )
+            .when_some(
+                (todo_look == TodoStyle::Island && !surface_open)
+                    .then(|| self.render_todo_strip(rem_size, cx))
+                    .flatten(),
+                |main, strip| main.child(strip),
+            )
             .map(|main| match expanded {
                 Some(surface) => main.child(
                     div()
