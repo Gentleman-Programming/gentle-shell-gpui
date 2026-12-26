@@ -92,7 +92,9 @@
 //!   when `cwd` and `resume` aren't the folder and conversation it has now. A
 //!   server that doesn't say so ignores `ifIdle` and restarts it at once.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
-//!   device attached to it gets `detached`. To a server whose `hello` says
+//!   device attached to it gets `detached`, with [`SESSION_CLOSED`] as its
+//!   reason when the session is gone (a client closed it on purpose) and
+//!   [`AGENT_STOPPED`] when its agent merely stopped. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
 //!   `"undo":<seconds>` (1 to [`MAX_UNDO_SECS`]): its agent keeps running
 //!   that long, listed `closed` and no longer saved, and attaching to it
@@ -276,8 +278,11 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops. After a `restart`
-//!   whose new agent could not start, `error` says why. When the backend
+//!   staying attached to nothing), and when the host stops. A session a client
+//!   closed says [`SESSION_CLOSED`]: an expected end, which a client takes as
+//!   one instead of attaching again. Clients that don't know a reason treat it
+//!   as before, attaching again after a snapshot. After a `restart` whose new
+//!   agent could not start, `error` says why. When the backend
 //!   stopped, it may also carry `exitCode` (number, left out when unknown) and
 //!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
 //!   only to clients that may run programs here).
@@ -3383,6 +3388,15 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
 
 /// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
 pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
+/// The `detached` reason a host gives when a session's agent stopped on its
+/// own: it exited failing or was killed, not closed by a client.
+pub const AGENT_STOPPED: &str = "the session's agent stopped";
+
+/// The `detached` reason a host gives the followers of a session a client
+/// closed on purpose, so a tab takes it as an expected end rather than a
+/// failure to reattach to.
+pub const SESSION_CLOSED: &str = "the session was closed";
 
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.

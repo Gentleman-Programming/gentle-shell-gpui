@@ -19,6 +19,16 @@ use crate::shared::themes;
 /// The choice in force.
 pub(super) struct Choice(pub(super) RemoteTabClose);
 
+/// A close waiting on the remote-close prompt: the tab it will close and
+/// where the close came from ([`super::panes::AfterClose`]), so the answer
+/// lands where the close itself would have — a sidebar row's × still on the
+/// next open session in sidebar order.
+#[derive(Clone, Copy)]
+pub(super) struct PendingClose {
+    pub(super) tab: usize,
+    pub(super) after: super::panes::AfterClose,
+}
+
 impl Global for Choice {}
 
 /// Read the saved choice.
@@ -57,6 +67,7 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: super::panes::AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -65,6 +76,9 @@ impl Workspace {
         };
         match choice(cx) {
             RemoteTabClose::Ask => {
+                // The answer arrives later and elsewhere: keep where this
+                // close came from until then.
+                self.pending_close = Some(PendingClose { tab: id, after });
                 self.ask_remote_close_question(space, id, title, machine, window, cx);
                 true
             }
@@ -148,10 +162,17 @@ impl Workspace {
             return;
         };
         self.settle_remote_close(space, index, answer, cx);
+        // The prompt's own origin when it was this tab's, else an ordinary
+        // close (⌘W, a menu).
+        let after = match self.pending_close.take() {
+            Some(pending) if pending.tab == id => pending.after,
+            _ => super::panes::AfterClose::Person,
+        };
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        let checks = super::panes::CloseChecks { unsaved, busy };
+        self.close_tab_after_checks(space, index, after, checks, window, cx);
     }
 
     /// "Close “<tab>”?" over the workspace: leave the agent running on its

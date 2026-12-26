@@ -150,7 +150,7 @@ impl SessionView {
                 self.transcript.items.is_empty()
                     || matches!(self.backend.preload, Preload::Shown(_))
             }
-            BackendStatus::Starting | BackendStatus::Ready(_) => false,
+            BackendStatus::Starting | BackendStatus::Ready(_) | BackendStatus::Closed => false,
         };
         if self.backend.started && never_ran {
             self.start(window, cx);

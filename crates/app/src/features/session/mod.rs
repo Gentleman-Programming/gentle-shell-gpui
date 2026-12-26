@@ -126,6 +126,11 @@ pub enum SessionEvent {
     BugReport(String),
     /// Explicit music controls or mood text, handled by the window's player.
     MusicCommand(String),
+    /// The session ended on purpose: a client closed it (this window's
+    /// sidebar ×, or another like the phone). Nothing of it is left to show,
+    /// so the workspace lets its tab go and moves to the next open session,
+    /// or to its empty state when none is left.
+    Closed,
     /// Pi forked this process; restore the original in its old layout.
     ForkCreated {
         original: PathBuf,
@@ -826,7 +831,8 @@ impl SessionView {
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
     pub fn close_agent(&self, cx: &mut App) {
-        if self.keep_running {
+        // Already closed on purpose: its tab goes with nothing left to end.
+        if self.keep_running || matches!(self.backend.status, state::BackendStatus::Closed) {
             return;
         }
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
@@ -995,6 +1001,7 @@ impl SessionView {
             state::BackendStatus::Ready(_) => self.models.loaded,
             state::BackendStatus::Failed(_)
             | state::BackendStatus::Exited(_)
+            | state::BackendStatus::Closed
             | state::BackendStatus::FolderMissing => true,
         }
     }

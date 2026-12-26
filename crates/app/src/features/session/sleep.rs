@@ -96,7 +96,7 @@ impl SessionView {
         match self.backend.status {
             BackendStatus::Exited(code) => self.runs_its_own() && code != Some(0),
             BackendStatus::Failed(_) | BackendStatus::FolderMissing => true,
-            BackendStatus::Starting | BackendStatus::Ready(_) => false,
+            BackendStatus::Starting | BackendStatus::Ready(_) | BackendStatus::Closed => false,
         }
     }
 
