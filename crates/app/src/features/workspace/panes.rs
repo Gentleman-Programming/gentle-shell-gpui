@@ -2179,7 +2179,6 @@ impl Workspace {
     ) {
         let was_shown = self.spaces[space].active == index;
         tab_panel::after_removal(&mut self.spaces[space], index);
-        self.prune_tab_selection(cx);
         if after != AfterClose::Session {
             self.announce_close(window, cx);
         }
@@ -2217,6 +2216,7 @@ impl Workspace {
                 self.after_last_tab(space, window, cx, |_, _, _, _| {});
             }
         }
+        self.prune_tab_selection(cx);
     }
 
     /// The session of pane `pane` ended on purpose (this window's sidebar ×,
@@ -3076,6 +3076,62 @@ mod tests {
                 ids[0],
                 "the next open session in the sidebar's order, not the one shown before"
             );
+        });
+    }
+
+    /// Closing the shown tab falls the selection anchor back to the tab
+    /// shown after the close, not the one it passed through on removal: a
+    /// later Shift-click selects from there.
+    #[gpui::test]
+    fn closing_a_shown_session_anchors_the_selection_on_the_shown_tab(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::TabStamps;
+
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            for _ in 0..3 {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+            }
+            let ids: Vec<usize> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+            // Opened in order, so the sidebar draws them newest first:
+            // C [ids[2]], B [ids[1]], A [ids[0]].
+            for (n, id) in ids.iter().enumerate() {
+                ws.tab_stamps.insert(
+                    *id,
+                    TabStamps {
+                        opened: (n + 1) as u64,
+                        active: 0,
+                    },
+                );
+            }
+            // Click C, then B: B is shown and is the anchor, with C read
+            // before it.
+            ws.apply_tab_click(2, false, false, None, window, cx);
+            ws.apply_tab_click(1, false, false, None, window, cx);
+            assert_eq!(ws.tab().unwrap().id, ids[1]);
+            assert_eq!(ws.spaces[0].previous, Some(ids[2]));
+
+            // A session closing on the shown tab brings up the next open
+            // session in the sidebar's order, A.
+            ws.close_tab_in_space(0, 1, super::AfterClose::Session, window, cx);
+            assert_eq!(
+                ws.spaces[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<Vec<_>>(),
+                vec![ids[0], ids[2]],
+                "the closed session's tab is gone"
+            );
+            assert_eq!(ws.tab().unwrap().id, ids[0], "A is shown");
+            let selection = ws.tab_selection.as_ref().expect("selection stays");
+            assert_eq!(selection.anchor, ids[0], "the anchor follows the shown tab");
+
+            // Shift-clicking C now adds from A, not from the removed C.
+            ws.apply_tab_click(1, false, true, None, window, cx);
+            let mut selected = ws.selected_tab_ids(0);
+            selected.sort_unstable();
+            let mut expected = vec![ids[0], ids[2]];
+            expected.sort_unstable();
+            assert_eq!(selected, expected);
         });
     }
 }
