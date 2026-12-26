@@ -277,7 +277,12 @@ pub fn status(paths: &Paths) -> Result<()> {
 
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
 /// command with the secret prefix, then the address to open on it), or why
-/// it can't. It fails when no server answers, and never starts one.
+/// it can't; then the preview gateway's: where previews open once
+/// `tailscale serve` publishes it, else the command that does, or why there
+/// is none: it doesn't serve, its route is unsafe, or what `tailscale
+/// serve` publishes can't be read (a server from before it says nothing of
+/// it). It fails
+/// when no server answers, and never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!(
@@ -312,6 +317,26 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
          machine's owner."
     );
+    match web.gateway {
+        None => {}
+        Some(relay::GatewayStatus {
+            error: Some(error), ..
+        }) => println!("Previews are not available: {error}"),
+        Some(gateway) => {
+            let part = crate::previews::gateway_part_now(gateway.port);
+            match (part.url, part.command, part.error) {
+                (Some(url), ..) => println!("Previews open at {url} through the preview gateway."),
+                (None, Some(command), _) => println!(
+                    "For previews (the web pages your projects start), run this \
+                     once too:\n  {command}"
+                ),
+                (None, None, why) => println!(
+                    "Previews are not available: {}, then run `gentle-shell-server phone-url` again.",
+                    why.unwrap_or_default()
+                ),
+            }
+        }
+    }
     Ok(())
 }
 

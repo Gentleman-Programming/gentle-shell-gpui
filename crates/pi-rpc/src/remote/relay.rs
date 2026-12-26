@@ -179,7 +179,9 @@
 //!   endpoint for the phone, on loopback, behind `tailscale serve`) and
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
 //!   optional, kept across restarts; answered `hosting`, whose `web` is
-//!   [`WebStatus`].
+//!   [`WebStatus`], with how the preview gateway beside it stands
+//!   (`gateway`: `{"port","on","error"}`, [`GatewayStatus`]; left out by
+//!   servers from before it).
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -1780,18 +1782,55 @@ pub struct TailnetStatus {
 /// Phone access, as `hosting`'s `web` says it: switched on or off, on
 /// which loopback port, and why it doesn't serve although it is on (this
 /// machine isn't the host, the port is taken); while it serves, the secret
-/// path `prefix` `tailscale serve` forwards to (told only to local clients).
+/// path `prefix` `tailscale serve` forwards to (told only to local clients);
+/// and its preview gateway (`gateway`), which a server from before it
+/// leaves out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStatus {
     pub on: bool,
     pub port: u16,
     pub error: Option<String>,
     pub prefix: String,
+    pub gateway: Option<GatewayStatus>,
+}
+
+/// The preview gateway beside phone access, as `web`'s `gateway` says it:
+/// on which loopback port, whether it serves, and why it doesn't although
+/// phone access serves (its port taken, or the same as phone access's).
+/// It serves only while phone access does: otherwise off, with no error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayStatus {
+    pub port: u16,
+    pub on: bool,
+    pub error: Option<String>,
+}
+
+impl GatewayStatus {
+    pub fn to_json(&self) -> Value {
+        json!({"port": self.port, "on": self.on, "error": self.error})
+    }
+
+    /// `web`'s `gateway`; `None` when it isn't one.
+    fn parse(gateway: &Value) -> Option<Self> {
+        Some(Self {
+            port: gateway["port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port > 0)?,
+            on: gateway["on"].as_bool()?,
+            error: gateway["error"].as_str().map(str::to_string),
+        })
+    }
 }
 
 impl WebStatus {
     pub fn to_json(&self) -> Value {
-        json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix})
+        let mut web =
+            json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix});
+        if let Some(gateway) = &self.gateway {
+            web["gateway"] = gateway.to_json();
+        }
+        web
     }
 
     /// A `hosting` message's `web`; `None` from a server without it.
@@ -1804,6 +1843,7 @@ impl WebStatus {
                 .and_then(|port| u16::try_from(port).ok())?,
             error: web["error"].as_str().map(str::to_string),
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
+            gateway: GatewayStatus::parse(&web["gateway"]),
         })
     }
 }
@@ -3704,10 +3744,62 @@ mod tests {
             port: 47472,
             error: Some("this machine isn't the host".into()),
             prefix: "ab".repeat(32),
+            gateway: None,
         };
         let hosting = json!({"type": "hosting", "web": status.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(status));
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
+    }
+
+    #[test]
+    fn phone_access_says_how_its_preview_gateway_stands_and_older_servers_leave_it_out() {
+        let serving = WebStatus {
+            on: true,
+            port: 47472,
+            error: None,
+            prefix: "ab".repeat(32),
+            gateway: Some(GatewayStatus {
+                port: 47473,
+                on: true,
+                error: None,
+            }),
+        };
+        assert_eq!(
+            serving.to_json()["gateway"],
+            json!({"port": 47473, "on": true, "error": null})
+        );
+        let hosting = json!({"type": "hosting", "web": serving.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
+        let taken = WebStatus {
+            gateway: Some(GatewayStatus {
+                port: 47473,
+                on: false,
+                error: Some("could not listen on 127.0.0.1 port 47473".into()),
+            }),
+            ..serving.clone()
+        };
+        let hosting = json!({"type": "hosting", "web": taken.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(taken));
+        // A server from before the gateway says nothing of it.
+        let older = WebStatus {
+            gateway: None,
+            ..serving
+        };
+        assert!(older.to_json().get("gateway").is_none());
+        let mut hosting = json!({"type": "hosting", "web": older.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(older.clone()));
+        // Nor does one whose gateway part isn't one.
+        for bad in [
+            json!(null),
+            json!("47473"),
+            json!({"on": true}),
+            json!({"port": 0, "on": true}),
+            json!({"port": 70000, "on": true}),
+            json!({"port": 47473, "on": "yes"}),
+        ] {
+            hosting["web"]["gateway"] = bad.clone();
+            assert_eq!(WebStatus::parse(&hosting), Some(older.clone()), "{bad}");
+        }
     }
 
     #[test]
