@@ -591,7 +591,9 @@ impl SessionView {
             segment_plans: Default::default(),
             paths,
             tool_paths: HashMap::new(),
-            diagrams: Default::default(),
+            diagrams: std::sync::Arc::new(
+                crate::features::files::MermaidDiagrams::of_a_conversation(),
+            ),
             bubble_images: Default::default(),
             expanded: HashSet::new(),
             expanded_code: HashSet::new(),
