@@ -50,7 +50,8 @@ impl Workspace {
     /// is this computer under another address is this computer. A built
     /// one's state is its session's, and any other's what its server listed.
     /// Those of a machine out of reach stay, [`SessionState::Unopened`]: what
-    /// they do isn't known.
+    /// they do isn't known. One that closed on its machine is none, though its
+    /// tab is still open here.
     /// With them, the open workspaces in their order. Machines and workspaces
     /// called the same say what tells them apart.
     /// Reading them starts, wakes and asks nothing.
@@ -132,6 +133,13 @@ impl Workspace {
                                 continue;
                             };
                             let session = agent.read(cx);
+                            // Closed on its machine: only its tab is left.
+                            if session
+                                .remote_session()
+                                .is_some_and(|at| closed_there(at, cx))
+                            {
+                                continue;
+                            }
                             let served = session.served().map(|id| (THIS_MACHINE, id));
                             let at = session.remote_session();
                             let follows = at.map(|at| match at.machine.as_str() {
@@ -381,15 +389,28 @@ fn machine_key(machine: &remote::Machine) -> &str {
     }
 }
 
-/// `session` as the machine whose key is `machine` lists it.
-fn session_ref(machine: &str, session: &str, cx: &App) -> Option<remote::SessionRef> {
+/// The machine that lists the sessions of the one whose key is `machine`:
+/// this computer's have one list, by whichever of its addresses.
+fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
     let mut machines = remote::get(cx)?.machines().iter();
     let machine = machines.find(|m| m.saved.fingerprint == machine)?;
-    let machine = if machine.is_this_computer() {
-        remote::this_computer(cx)?
+    if machine.is_this_computer() {
+        remote::this_computer(cx)
     } else {
-        machine
-    };
+        Some(machine)
+    }
+}
+
+/// Whether `at` closed on its machine, which is connected and doesn't list it.
+fn closed_there(at: &remote::SessionRef, cx: &App) -> bool {
+    lists(&at.machine, cx).is_some_and(|machine| {
+        machine.sessions_known() && machine.sessions.iter().all(|info| info.id != at.session)
+    })
+}
+
+/// `session` as the machine whose key is `machine` lists it.
+pub(super) fn session_ref(machine: &str, session: &str, cx: &App) -> Option<remote::SessionRef> {
+    let machine = lists(machine, cx)?;
     let info = machine.sessions.iter().find(|s| s.id == session)?;
     Some(remote::SessionRef {
         machine: machine.saved.fingerprint.clone(),
@@ -405,7 +426,7 @@ pub(super) fn space_site(space: &Space) -> Site {
     Site::folder(format!("space:{}", space.id), space.name.clone(), &root)
 }
 
-fn machine_site(machine: &remote::Machine) -> Site {
+pub(super) fn machine_site(machine: &remote::Machine) -> Site {
     Site {
         id: machine.saved.fingerprint.clone(),
         name: machine.saved.name.clone(),

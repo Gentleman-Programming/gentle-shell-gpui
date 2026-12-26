@@ -243,7 +243,8 @@ pub fn tell_apart<K>(sessions: &mut [SessionEntry<K>], here: &mut [Site]) {
     workspaces.into_values().for_each(tell_sites_apart);
 }
 
-fn tell_sites_apart(sites: Vec<&mut Site>) {
+/// The same for `sites` alone.
+pub fn tell_sites_apart(sites: Vec<&mut Site>) {
     // Where each one called the same is, by its id.
     let mut called: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     for site in &sites {

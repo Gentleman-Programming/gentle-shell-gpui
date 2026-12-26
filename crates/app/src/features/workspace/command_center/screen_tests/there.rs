@@ -1,0 +1,215 @@
+//! S44: a new session on another machine, from the menu of who gets what is
+//! written. The first message starts it there, in the folder the user chooses.
+
+use gentle_core::remote_machines::THIS_MACHINE;
+use pi_rpc::remote::Connection;
+use pi_rpc::remote::relay::{self, Activity, SessionInfo};
+
+use super::super::super::all_sessions::tests::{Served, listed, serve};
+use super::*;
+use crate::features::explorer::ExplorerEvent;
+
+const ON_BOX: &str = "command-center-target-new-on-0";
+
+fn other() -> SessionInfo {
+    listed("other", Activity::Idle, Some("/srv/app"))
+}
+
+impl Home {
+    /// Two sessions here and one on the machine `box`, with its end of the
+    /// connection. Tabs follow their sessions for real.
+    fn with_box(cx: &mut TestAppContext) -> (Self, Served, Connection) {
+        let mut home = Self::pair(cx);
+        let served = serve(Vec::new(), vec![other()], &mut home.cx);
+        let end = home.answers(&served.1.fingerprint, None, &[other()]);
+        home.cx
+            .update(|_, cx| cx.remove_global::<InertTestBackend>());
+        (home, served, end)
+    }
+
+    /// Everything `end` was asked of `kind`, once there are `count` or after a
+    /// while.
+    fn asked(&mut self, end: &Connection, kind: &str, count: usize) -> Vec<Value> {
+        let incoming = end.incoming();
+        let wait = if count > 0 { 10_000 } else { 200 };
+        let deadline = Instant::now() + Duration::from_millis(wait);
+        let mut asked = Vec::new();
+        while Instant::now() < deadline && (count == 0 || asked.len() < count) {
+            self.redraw();
+            while let Ok(message) = incoming.try_recv() {
+                if message["type"] == kind {
+                    asked.push(message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        asked
+    }
+
+    /// `text`, sent to a new session on the box, in /srv/app: the request.
+    fn sends_there(&mut self, end: &Connection, text: &str) -> Value {
+        self.types(text);
+        self.target(ON_BOX);
+        self.redraw();
+        self.keys("enter");
+        self.picks(ExplorerEvent::OpenAgent("/srv/app".into()));
+        self.asked(end, "open", 1).remove(0)
+    }
+
+    /// Until a screen reader finds `text`.
+    #[track_caller]
+    fn comes_to_say(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.heard().contains(text) {
+            assert!(Instant::now() < deadline, "no {text:?} in {}", self.heard());
+            std::thread::sleep(Duration::from_millis(5));
+            self.redraw();
+        }
+    }
+}
+
+/// Choosing it starts nothing. Sent, the message waits in the field for the
+/// folder and for the machine, and goes once, to the session that starts
+/// there, in a tab behind the Command center.
+#[gpui::test]
+fn a_new_session_starts_on_the_machine_chosen(cx: &mut TestAppContext) {
+    let (mut home, served, end) = Home::with_box(cx);
+    let tabs = home.tabs();
+    home.types("fix the build");
+    home.target(ON_BOX);
+    home.redraw();
+    assert_eq!(
+        home.talks_to(),
+        "New session on box, in a folder you choose"
+    );
+    assert!(home.asked(&end, "open", 0).is_empty(), "nothing starts yet");
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.message(), "fix the build");
+    home.picks(ExplorerEvent::OpenAgent("/srv/app".into()));
+    let open = home.asked(&end, "open", 1).remove(0);
+    assert_eq!(open["cwd"], "/srv/app");
+    home.says("Starting a session on box for your message");
+    assert_eq!(home.message(), "fix the build");
+    // Sent again meanwhile, it is the same one.
+    home.keys("enter");
+    assert!(home.asked(&end, "open", 0).is_empty(), "twice");
+    assert_eq!(home.tabs(), tabs);
+
+    let new = listed("new", Activity::Idle, Some("/srv/app"));
+    end.send(&relay::sessions(&[other(), new])).unwrap();
+    let id = open["id"].as_str().unwrap();
+    end.send(&relay::opened(id, "new")).unwrap();
+    home.comes_to_say("Sent to a new session on box");
+    assert!(at_home(&home.workspace, &mut home.cx));
+    assert_eq!((home.tabs(), home.message()), (tabs + 1, String::new()));
+    assert_eq!(home.asked(&end, "attach", 1)[0]["session"], "new");
+    let snapshot = relay::snapshot("new", json!([]), json!({"sessionId": "s9"}), Vec::new());
+    end.send(&snapshot).unwrap();
+    let sent = home.asked(&end, "request", 1);
+    let is_message = |sent: &Value| sent.to_string().contains("fix the build");
+    let mut all = sent;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !all.iter().any(is_message) {
+        assert!(Instant::now() < deadline, "{all:?}");
+        all.extend(home.asked(&end, "request", 1));
+    }
+    assert_eq!(all.iter().filter(|sent| is_message(sent)).count(), 1);
+    assert!(home.sent(ONE, 0).is_empty() && home.sent(TWO, 0).is_empty());
+    let there = home.workspace.read_with(&home.cx, |ws, cx| {
+        let mut panes = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+        panes.any(|agent| {
+            let agent = agent.read(cx).remote_session();
+            agent.is_some_and(|at| at.machine == served.1.fingerprint && at.session == "new")
+        })
+    });
+    assert!(there);
+}
+
+/// With no folder chosen, refused by the machine, or with its connection cut
+/// before it said, no tab opens, the message stays and the screen says why.
+#[gpui::test]
+fn a_session_that_does_not_start_there_leaves_the_message(cx: &mut TestAppContext) {
+    let (mut home, served, end) = Home::with_box(cx);
+    let tabs = home.tabs();
+    home.types("fix the build");
+    home.target(ON_BOX);
+    home.keys("enter");
+    home.picks(ExplorerEvent::Close);
+    home.says("You didn't choose a folder. Your message is still here.");
+    assert_eq!(home.message(), "fix the build");
+    assert!(home.asked(&end, "open", 0).is_empty());
+
+    home.keys(SELECT_ALL);
+    let open = home.sends_there(&end, "fix the build");
+    let why = "/srv/app is not a folder";
+    let no = json!({"type": "error", "id": open["id"], "message": why});
+    end.send(&no).unwrap();
+    home.comes_to_say("couldn't start on box. Your message is still here. /srv/app is not");
+    assert_eq!(home.message(), "fix the build");
+
+    home.keys(SELECT_ALL);
+    home.sends_there(&end, "fix the build");
+    home.loses(&served);
+    home.comes_to_say("The connection to box ended before it said whether the session started.");
+    assert_eq!(
+        (home.tabs(), home.message()),
+        (tabs, "fix the build".into())
+    );
+}
+
+/// It comes back apart when the user went on with something else, and put
+/// back it is for that machine again.
+#[gpui::test]
+fn a_message_that_comes_back_is_for_its_machine(cx: &mut TestAppContext) {
+    let (mut home, _served, end) = Home::with_box(cx);
+    let open = home.sends_there(&end, "fix the build");
+    home.keys("escape");
+    home.keys(SELECT_ALL);
+    home.types("something else");
+    let no = json!({"type": "error", "id": open["id"], "message": "no room"});
+    end.send(&no).unwrap();
+    home.comes_to_say("couldn't start on box");
+    assert_eq!(home.message(), "something else");
+    assert_eq!(home.talks_to(), "New session in A");
+    home.click("command-center-put-back");
+    home.redraw();
+    assert_eq!(home.message(), "something else\nfix the build");
+    assert_eq!(
+        home.talks_to(),
+        "New session on box, in a folder you choose"
+    );
+}
+
+/// A machine out of reach isn't offered. One that drops once chosen gets
+/// nothing, and neither does this computer in its place. This computer, saved
+/// as a machine too, isn't offered as another one (S41).
+#[gpui::test]
+fn only_other_machines_in_reach_are_offered(cx: &mut TestAppContext) {
+    let (mut home, served, _end) = Home::with_box(cx);
+    let tabs = home.tabs();
+    let offered = |home: &mut Home| {
+        home.click("command-center-target");
+        home.redraw();
+        let offered = home.shows(ON_BOX);
+        home.keys("escape");
+        home.redraw();
+        offered
+    };
+    assert!(offered(&mut home));
+    home.types("fix the build");
+    home.target(ON_BOX);
+    home.loses(&served);
+    home.keys("enter");
+    home.redraw();
+    home.says("Its machine is out of reach. Your message is still here.");
+    assert_eq!(
+        (home.tabs(), home.message()),
+        (tabs, "fix the build".into())
+    );
+    assert!(!offered(&mut home), "out of reach");
+
+    let mac = served.1.fingerprint.as_str();
+    let _ends = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &[other()]));
+    assert!(!offered(&mut home), "this computer");
+}

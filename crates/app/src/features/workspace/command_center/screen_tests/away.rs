@@ -12,7 +12,7 @@ use crate::features::remote::{self, MachineState, SavedMachine, SessionRef};
 
 impl Home {
     /// The machine of `served` drops out of reach.
-    fn loses(&mut self, served: &Served) {
+    pub(super) fn loses(&mut self, served: &Served) {
         let machine = served.1.fingerprint.as_str();
         let why = MachineState::Unreachable("no route".into());
         self.cx.update(|_, cx| {
@@ -161,7 +161,7 @@ fn ours() -> Vec<SessionInfo> {
 impl Home {
     /// The server of `machine` answers, in its run `instance`, and lists
     /// `sessions`: its end of the connection.
-    fn answers(
+    pub(super) fn answers(
         &mut self,
         machine: &str,
         instance: Option<&str>,
@@ -385,4 +385,57 @@ fn this_computers_sessions_stay_by_its_other_address(cx: &mut TestAppContext) {
     home.quiet_about("Your message is still here");
     home.quiet_about("This session closed");
     home.says("\"5 sessions\"");
+}
+
+/// S43: a session closed on its machine goes from the map, the count and the
+/// menu, with its subagents, though its tab is still open here. What was
+/// written to it stays, and nobody gets it. While its machine is out of reach
+/// it was still there: that is no closing.
+#[gpui::test]
+fn a_session_closed_on_its_machine_goes(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let far = || listed("far", Activity::Waiting, Some("/srv/app"));
+    let other = || listed("other", Activity::Idle, Some("/srv/app"));
+    let served = serve(Vec::new(), vec![far(), other()], &mut home.cx);
+    let machine = served.1.fingerprint.as_str();
+    let key = super::super::super::SessionKey::Detached {
+        machine: machine.into(),
+        session: "far".into(),
+    };
+    let tab = opened(&key, &home.workspace, &mut home.cx);
+    home.agents.push(tab);
+    home.attached_to(FAR, "s4", json!([]));
+    home.subagents(FAR, &[("a", "Look around", "running")]);
+    home.ask(FAR, "yes", confirm());
+    home.redraw();
+    home.says("5 sessions · 2 machines");
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+    home.click("command-center-row-1");
+    home.click("command-center-message");
+    home.types("on the moon");
+
+    // As when it closes there: its tab tries to attach again.
+    home.feed(FAR, [event(json!({"type": pi_rpc::remote::RECONNECTING}))]);
+    home.loses(&served);
+    home.says("5 sessions · 2 machines");
+    home.says("far, not reachable, ");
+    let _end = home.answers(machine, None, &[other()]);
+    home.feed(FAR, [Incoming::Exited(None)]);
+    home.redraw();
+    home.says("4 sessions · 2 machines");
+    assert_eq!(home.counts(), "Command center");
+    home.quiet_about("not reachable");
+    home.quiet_about("Look around");
+    home.says("This session closed.");
+    let tabs = home.tabs();
+    home.click("command-center-send");
+    home.redraw();
+    assert_eq!(home.message(), "on the moon");
+    home.click("command-center-target");
+    home.redraw();
+    home.quiet_about("far · box");
+    home.says("other · box");
+    home.keys("escape");
+    assert_eq!(home.tabs(), tabs);
+    assert!(home.sent(ONE, 0).is_empty() && home.sent(TWO, 0).is_empty());
 }

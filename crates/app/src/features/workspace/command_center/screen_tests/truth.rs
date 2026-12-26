@@ -20,7 +20,7 @@ impl Home {
     }
 
     /// In the explorer that is open.
-    fn picks(&mut self, event: ExplorerEvent) {
+    pub(super) fn picks(&mut self, event: ExplorerEvent) {
         act(&self.workspace, &mut self.cx, |ws, _, cx| {
             let Some((Overlay::Explorer(view), _)) = &ws.overlay else {
                 panic!("no explorer");

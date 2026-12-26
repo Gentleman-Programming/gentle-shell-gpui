@@ -286,3 +286,67 @@ fn what_goes_by_under_the_pointer_pushes_nothing(cx: &mut TestAppContext) {
         assert_eq!(home.bounds("command-center-card-0").origin, first.origin);
     }
 }
+
+/// S45: choosing one session after another by their pills pushes the map
+/// nowhere: while the pointer is there, the one before keeps its card and the
+/// chosen one stays a pill.
+#[gpui::test]
+fn going_from_pill_to_pill_pushes_nothing(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 6);
+    // Two across: a third card would take another row.
+    home.cx.simulate_resize(size(px(1000.), px(760.)));
+    home.redraw();
+    home.unfold();
+    home.target("command-center-target-0");
+    home.point_at("command-center-message");
+    let first = home.bounds("command-center-box-0").origin;
+    for pill in [
+        "command-center-pill-1",
+        "command-center-pill-2",
+        "command-center-pill-3",
+        "command-center-pill-4",
+    ] {
+        home.moving();
+        let under = home.bounds(pill);
+        home.point_at(pill);
+        home.after(500);
+        home.click(pill);
+        for _ in 0..10 {
+            home.after(40);
+            assert_eq!(home.bounds("command-center-box-0").origin, first, "{pill}");
+            assert_eq!(home.bounds(pill), under);
+        }
+    }
+    // Once the pointer goes, only the chosen one has a card.
+    home.point_at("command-center-message");
+    home.after(500);
+    assert_eq!(home.labels("command-center-card").len(), 1);
+    assert_eq!(home.bounds("command-center-box-0").origin, first);
+}
+
+/// S45: neither does choosing it from the menu, whatever of the map was under
+/// that.
+#[gpui::test]
+fn choosing_from_the_menu_pushes_nothing(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 6);
+    let idle = |n: usize| listed(&format!("far {n}"), Activity::Idle, Some("/srv/app"));
+    let _served = serve(Vec::new(), (0..6).map(idle).collect(), &mut home.cx);
+    home.redraw();
+    home.unfold();
+    home.click("command-center-fold-box");
+    home.point_at("command-center-message");
+    home.moving();
+    let first = home.bounds("command-center-box-0").origin;
+    for ix in [0, 5, 10, 1, 9, 2, 11, 3] {
+        let choice: &'static str = format!("command-center-target-{ix}").leak();
+        home.target(choice);
+        for _ in 0..10 {
+            home.after(40);
+            assert_eq!(
+                home.bounds("command-center-box-0").origin,
+                first,
+                "{choice}"
+            );
+        }
+    }
+}

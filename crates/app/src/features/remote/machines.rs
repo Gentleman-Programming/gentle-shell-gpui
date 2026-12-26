@@ -2836,11 +2836,39 @@ pub(crate) fn retry_first_host(cx: &mut App) {
 /// Why not, when it can't be asked. `folder` is sent as given: spaces are
 /// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
+    if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
+        machine.opening = Some(id);
+        machine.open_error = None;
+        cx.refresh_windows();
+    }
+    Ok(())
+}
+
+/// The same for who waits for it: the receiver gets the session's id, or why
+/// not, and closes unanswered when the connection drops. It opens no tab.
+pub fn start_there(
+    fingerprint: &str,
+    folder: &str,
+    cx: &mut App,
+) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+    let (id, machine) = ask_open(fingerprint, folder, cx)?.ok_or(GONE)?;
+    let (answer, answered) = async_channel::bounded(1);
+    machine.starting.insert(id, answer);
+    Ok(answered)
+}
+
+/// Ask the machine for a session in `folder`: the request's id, and the
+/// machine to wait for its answer; none in an app that reaches no machine.
+fn ask_open<'a>(
+    fingerprint: &str,
+    folder: &str,
+    cx: &'a mut App,
+) -> Result<Option<(String, &'a mut Machine)>, String> {
     if folder.trim().is_empty() {
         return Err("Enter a folder on that machine, like ~/code/app.".into());
     }
     if !cx.has_global::<Remote>() {
-        return Ok(());
+        return Ok(None);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.opens += 1;
@@ -2854,10 +2882,7 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     connection
         .send(&pi_rpc::remote::relay::open(&id, folder))
         .map_err(|err| format!("{err:#}"))?;
-    machine.opening = Some(id);
-    machine.open_error = None;
-    cx.refresh_windows();
-    Ok(())
+    Ok(Some((id, machine)))
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
