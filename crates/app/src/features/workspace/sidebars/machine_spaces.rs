@@ -41,11 +41,13 @@ pub(super) struct MachineList {
 }
 
 impl MachineList {
-    /// The rows `found` matches: a session by its title or folder, a shell
-    /// by its title, or by its folder or id while it has none.
+    /// The rows `found` matches: a session by its title, the name its row
+    /// shows or its folder, a shell by its title, or by its folder or id
+    /// while it has none.
     pub fn matching(mut self, found: impl Fn(&str) -> bool) -> Self {
-        self.sessions
-            .retain(|info| found(&info.title) || info.cwd.as_deref().is_some_and(&found));
+        self.sessions.retain(|info| {
+            found(&info.title) || found(&info.shown) || info.cwd.as_deref().is_some_and(&found)
+        });
         self.open.retain(|(_, title)| found(title));
         self.detached
             .retain(|info| found(&info.cwd) || found(&info.terminal));
@@ -1105,6 +1107,7 @@ impl Workspace {
                 guide = guide.child(self.remote_session_row(
                     format!("{ix}-w{w}-{n}"),
                     at,
+                    session.shown,
                     session.status,
                     None,
                     cx,
@@ -1203,6 +1206,7 @@ impl Workspace {
             .map(|info| ListedSession {
                 id: info.id.clone(),
                 title: info.title.clone(),
+                shown: entry.shown_title(info, cx),
                 status: None,
                 cwd: info.cwd.clone(),
             })
@@ -3560,6 +3564,34 @@ mod tests {
         // The same clicks fold them once the search is over.
         click_both(&mut cx);
         assert_eq!(shown(&mut cx), [false, false]);
+    }
+
+    /// Named after their folder, a search finds a session by the name its
+    /// row shows (its label), not only by its conversation's title.
+    #[gpui_kit::test]
+    fn a_search_finds_a_session_by_the_name_its_row_shows(cx: &mut TestAppContext) {
+        let names = |names| crate::features::workspace::agent_names::Choice(names);
+        cx.update(|cx| cx.set_global(names(gentle_core::workspaces::AgentNames::Folder)));
+        let sessions = vec![SessionInfo {
+            cwd: Some("/work/project".into()),
+            label: Some("reviewer".into()),
+            ..SessionInfo::named("far", "Fix build")
+        }];
+        let (workspace, mut cx, _saved, _scratch, _received) =
+            served_offering(cx, "search-shown", sessions, &["labels"]);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("review", window, cx))
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
+
+        // Named after their conversation, the label isn't what it shows.
+        cx.update(|_, cx| cx.set_global(names(gentle_core::workspaces::AgentNames::Conversation)));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_none());
     }
 
     fn click(selector: &'static str, cx: &mut VisualTestContext) {

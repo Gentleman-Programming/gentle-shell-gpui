@@ -301,6 +301,10 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).served().map(str::to_string)),
+            label: pane
+                .session
+                .as_ref()
+                .and_then(|session| session.read(cx).shown_label(cx)),
         })
     }
 
@@ -477,6 +481,7 @@ mod tests {
 
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
         SavedPane {
+            label: None,
             kind,
             cwd: PathBuf::from(folder),
             path: None,

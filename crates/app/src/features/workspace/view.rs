@@ -1760,6 +1760,7 @@ done
                     session: None,
                     title: Some("kept".into()),
                     served: Some("kept".into()),
+                    label: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2088,7 +2089,7 @@ done"#;
                     self.barriers += 1;
                     let name = format!("barrier {}", self.barriers);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while self.session.read_with(&self.cx, |view, _| view.title()) != name {
+                    while self.session.read_with(&self.cx, |view, cx| view.title(cx)) != name {
                         assert!(std::time::Instant::now() < deadline, "no answer");
                         // Again each time: a `get_state` answer takes the name away.
                         self.session
@@ -2287,7 +2288,11 @@ done"#;
                 // Asked once the first is cancelled, the second still pending.
                 agent.write("once", "");
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while agent.session.read_with(&agent.cx, |view, _| view.title()) != "first" {
+                while agent
+                    .session
+                    .read_with(&agent.cx, |view, cx| view.title(cx))
+                    != "first"
+                {
                     assert!(std::time::Instant::now() < deadline, "no answer");
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     agent.cx.run_until_parked();
@@ -3037,6 +3042,7 @@ exec /bin/cat >/dev/null
                     state: TabState::Unbuilt(SavedTab {
                         stamps: Default::default(),
                         layout: PaneTree::Leaf(SavedPane {
+                            label: None,
                             kind: PaneKind::Terminal,
                             cwd: std::env::temp_dir(),
                             path: None,
