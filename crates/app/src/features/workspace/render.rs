@@ -1041,15 +1041,6 @@ impl Render for Workspace {
                                             );
                                         },
                                     ))
-                                    .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
-                                        this.workspace_order_drag_ended(true, cx);
-                                    }))
-                                    .on_mouse_up_out(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.workspace_order_drag_ended(false, cx);
-                                        }),
-                                    )
                                     // The sidebar holds no selectable text: a press
                                     // here must not start a window text selection that
                                     // follows the pointer over the conversation (#884).
@@ -1138,6 +1129,26 @@ impl Render for Workspace {
                                                                     )
                                                                 },
                                                             );
+                                                        }
+                                                    },
+                                                );
+                                                // A drag's freeze ends with the mouse
+                                                // going up, over the panel or outside.
+                                                // Heard window-wide in the capture phase:
+                                                // a pane in the body that takes the drop
+                                                // stops the event's propagation, so no
+                                                // bubble listener here would hear it.
+                                                let released = workspace_for_bounds.clone();
+                                                window.on_mouse_event(
+                                                    move |event: &MouseUpEvent, phase, _, cx| {
+                                                        if phase == DispatchPhase::Capture {
+                                                            let over =
+                                                                bounds.contains(&event.position);
+                                                            let _ = released.update(cx, |this, cx| {
+                                                                this.workspace_order_drag_ended(
+                                                                    over, cx,
+                                                                )
+                                                            });
                                                         }
                                                     },
                                                 );
@@ -2474,6 +2485,72 @@ pub(super) mod tests {
         // reply first.
         move_to(&mut cx, elsewhere, false);
         assert_eq!(drawn(&cx), vec![1, 2, 0], "leaving applies the fresh order");
+    }
+
+    /// A tab dragged out of the sidebar and dropped on a pane in the body
+    /// ends the freeze: the pane takes the drop and stops the mouse-up's
+    /// propagation, and the rows must not stay frozen behind it.
+    #[gpui::test]
+    fn a_tab_dropped_on_a_body_pane_releases_the_freeze(cx: &mut TestAppContext) {
+        use super::super::tab_panel::tests::space_with;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![space_with("A", &[1, 2]), space_with("B", &[3])],
+            WorkspaceOrder::Activity,
+        );
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.touch_tab(1, cx);
+            })
+        });
+        draw(&mut cx);
+        let drawn =
+            |cx: &VisualTestContext| workspace.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx));
+        let dragging = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, _| ws.workspace_order_view.drag_active())
+        };
+        assert_eq!(drawn(&cx), vec![0, 1]);
+
+        // The pointer enters over A's second tab: the order freezes, and
+        // B's agent finishing a reply waits behind it.
+        let row = cx
+            .debug_bounds("sidebar-tab-0-1")
+            .expect("A's second tab row")
+            .center();
+        cx.simulate_mouse_move(row, None, Modifiers::none());
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.touch_tab(3, cx)));
+        draw(&mut cx);
+        assert_eq!(drawn(&cx), vec![0, 1], "the freeze holds under the pointer");
+
+        // The tab is dragged over the shown tab's pane.
+        let row = cx
+            .debug_bounds("sidebar-tab-0-1")
+            .expect("A's second tab row")
+            .center();
+        let pane = cx
+            .debug_bounds("workspace-sibling-pane")
+            .expect("the shown tab's pane");
+        let target = pane.center();
+        cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
+        for at in [point(row.x + px(4.), row.y), target, target] {
+            cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+            draw(&mut cx);
+        }
+        assert!(dragging(&cx), "the drag holds the freeze");
+        assert_eq!(drawn(&cx), vec![0, 1], "the drag holds the rows still");
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        draw(&mut cx);
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs.len()),
+            1,
+            "the pane took the drop: the tab joined its split"
+        );
+        assert!(!dragging(&cx), "the drop ends the drag's freeze");
+        assert_eq!(drawn(&cx), vec![1, 0], "the newer workspace moves up");
     }
 
     /// The compact rail gaps the drawn positions, not the saved indices:
