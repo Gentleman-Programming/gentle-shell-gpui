@@ -113,12 +113,49 @@ fn address(url: &str) -> String {
 impl Workspace {
     // ── Opening ─────────────────────────────────────────────────────────────
 
-    /// The card already showing `url` ([`same_page`]), whoever opened it:
-    /// one page never gets two cards.
+    /// The card already showing `url` ([`same_page`]), whoever opened it.
     fn stage_for(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         self.stages
             .iter()
             .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .map(|stage| (stage.id, stage.panel.clone()))
+    }
+
+    /// The card already showing `url` ([`same_page`]) in `profile`.
+    fn stage_for_in_profile(
+        &self,
+        url: &str,
+        profile: &gentle_core::browser::Profile,
+        cx: &App,
+    ) -> Option<(u64, Entity<BrowserPanel>)> {
+        self.stages
+            .iter()
+            .find(|stage| {
+                let panel = stage.panel.read(cx);
+                same_page(panel.url(), url) && panel.profile(cx) == *profile
+            })
+            .map(|stage| (stage.id, stage.panel.clone()))
+    }
+
+    /// The card already showing `url` ([`same_page`]) that an `Op::Open` may
+    /// adopt: one page per store, and a card another name owns is never taken.
+    /// A request with no profile adopts any matching card; one that asks for a
+    /// profile adopts only a card already in that store.
+    fn adoptable_stage(
+        &self,
+        url: &str,
+        name: Option<&str>,
+        profile: Option<&gentle_core::browser::Profile>,
+        cx: &App,
+    ) -> Option<(u64, Entity<BrowserPanel>)> {
+        self.stages
+            .iter()
+            .find(|stage| {
+                let panel = stage.panel.read(cx);
+                same_page(panel.url(), url)
+                    && (name.is_none() || panel.name().is_none())
+                    && profile.is_none_or(|wanted| panel.profile(cx) == *wanted)
+            })
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
@@ -279,29 +316,31 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
-                            // Another card shows it: a blank card gives way,
-                            // a page keeps its own.
-                            Some((existing, _)) if existing != id => {
-                                if panel.read(cx).url().is_empty() {
-                                    this.remove_stage(id, window, cx);
-                                } else {
-                                    // A maximized or zoomed card would keep
-                                    // hiding the one it asked for.
-                                    panel.update(cx, |panel, cx| panel.restore(cx));
-                                    if panel.read(cx).pane_zoomed()
-                                        && let Some(pane) = panel.read(cx).pane()
-                                    {
-                                        this.focus_pane(pane, window, cx);
-                                        this.toggle_pane_zoom(window, cx);
+                        BrowserEvent::OpenAddress(url) => {
+                            let profile = panel.read(cx).profile(cx).clone();
+                            match this.stage_for_in_profile(url, &profile, cx) {
+                                // Another card in the same store shows it: a blank
+                                // card gives way, a page keeps its own.
+                                Some((existing, _)) if existing != id => {
+                                    if panel.read(cx).url().is_empty() {
+                                        this.remove_stage(id, window, cx);
+                                    } else {
+                                        // A maximized or zoomed card would keep
+                                        // hiding the one it asked for.
+                                        panel.update(cx, |panel, cx| panel.restore(cx));
+                                        if panel.read(cx).pane_zoomed()
+                                            && let Some(pane) = panel.read(cx).pane()
+                                        {
+                                            this.focus_pane(pane, window, cx);
+                                            this.toggle_pane_zoom(window, cx);
+                                        }
                                     }
+                                    this.set_stage_shown(existing, true, window, cx);
                                 }
-                                this.set_stage_shown(existing, true, window, cx);
+                                _ => panel
+                                    .update(cx, |panel, cx| panel.navigate(url.clone(), None, cx)),
                             }
-                            _ => {
-                                panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx))
-                            }
-                        },
+                        }
                         BrowserEvent::ZoomPane => {
                             if let Some(pane) = panel.read(cx).pane() {
                                 this.focus_pane(pane, window, cx);
@@ -593,9 +632,15 @@ impl Workspace {
                 let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
                 // No page by that name, but one already shows the URL (the
                 // design canvas, a `gentle-open` page): the agent takes that
-                // card instead of opening a second one on the same page.
+                // card instead of opening a second one on the same page, as
+                // long as no other name owns it and it is already in the
+                // requested store (or no store was asked for). Otherwise the
+                // request gets a card of its own, and the existing card keeps
+                // its store.
                 let same = match (&found, &url) {
-                    (None, Some(url)) => self.stage_for(url, cx),
+                    (None, Some(url)) => {
+                        self.adoptable_stage(url, name.as_deref(), profile.as_ref(), cx)
+                    }
                     _ => None,
                 };
                 let (id, panel) = match (found, same) {
@@ -620,9 +665,9 @@ impl Workspace {
                             if panel.name().is_none() {
                                 panel.set_name(name.clone(), cx);
                             }
-                            if let Some(profile) = profile {
-                                panel.set_profile(profile, cx);
-                            }
+                            // The card keeps its profile: it may be the
+                            // user's page or another agent's, and moving it
+                            // to another store signs them out of it.
                             panel.set_driven(true, cx);
                         });
                         (id, panel)
@@ -3372,6 +3417,37 @@ mod tests {
         workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
     }
 
+    /// A `gentle-browser open` under a name that no card owns is a card of
+    /// its own.
+    fn browser_open_as(
+        workspace: &Entity<Workspace>,
+        name: &str,
+        profile: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (reply, _answer) = std::sync::mpsc::channel();
+        let op = serde_json::json!({"op": "open", "url": url, "name": name, "profile": profile});
+        workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+    }
+
+    /// A `gentle-browser open` with no name and an optional profile.
+    fn browser_open_unnamed(
+        workspace: &Entity<Workspace>,
+        profile: Option<&str>,
+        url: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (reply, _answer) = std::sync::mpsc::channel();
+        let mut op = serde_json::json!({"op": "open", "url": url});
+        if let Some(profile) = profile {
+            op["profile"] = serde_json::json!(profile);
+        }
+        workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+    }
+
     /// What the agent in the bug report did: the design tool opened the
     /// canvas, then it ran `gentle-open` on its URL twice and `gentle-browser
     /// open --name gentle-design` on it. One card, the design one, which the
@@ -3390,6 +3466,162 @@ mod tests {
             assert!(panel.is_driven());
             assert_eq!(panel.name(), Some("gentle-design"));
             assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
+    /// An open under a name that no card owns is a card of its own: the
+    /// report in #1077 had two agents on the same page, and the second one
+    /// took the first one's card and switched its profile.
+    #[gpui::test]
+    fn an_open_with_a_new_name_never_takes_the_card_of_another_name(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            let page = "http://localhost:3000/";
+            browser_open_as(workspace, "lead-a", "agent", page, window, cx);
+            browser_open_as(workspace, "lead-b", "private", page, window, cx);
+
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 2, "each name gets its own card");
+            let first = workspace.stages[0].panel.read(cx);
+            assert_eq!(first.name(), Some("lead-a"));
+            assert_eq!(
+                first.profile(cx).key(),
+                "agent",
+                "the card of another name keeps its profile"
+            );
+            let second = workspace.stages[1].panel.read(cx);
+            assert_eq!(second.name(), Some("lead-b"));
+            assert_eq!(second.profile(cx).key(), "private");
+        });
+    }
+
+    /// An open that asks for another store does not adopt a card in a
+    /// different store (neither dropping the requested profile nor switching
+    /// the existing card's store): it gets its own card in that store.
+    #[gpui::test]
+    fn an_open_with_a_different_profile_gets_its_own_card(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            let page = "http://localhost:3000/";
+            browser_open_as(workspace, "lead-a", "agent", page, window, cx);
+            browser_open_unnamed(workspace, Some("private"), page, window, cx);
+
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 2, "one card per store");
+            let first = workspace.stages[0].panel.read(cx);
+            assert_eq!(
+                first.name(),
+                Some("lead-a"),
+                "the existing card keeps its name"
+            );
+            assert_eq!(
+                first.profile(cx).key(),
+                "agent",
+                "the existing card keeps the store it had"
+            );
+            let second = workspace.stages[1].panel.read(cx);
+            assert_eq!(second.name(), None);
+            assert_eq!(
+                second.profile(cx).key(),
+                "private",
+                "the new card honors the requested store"
+            );
+        });
+    }
+
+    /// An unnamed open with no profile adopts the card already showing the
+    /// page without changing its store.
+    #[gpui::test]
+    fn an_unnamed_open_without_profile_adopts_the_existing_card(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            let page = "http://localhost:3000/";
+            browser_open_as(workspace, "lead-a", "agent", page, window, cx);
+            browser_open_unnamed(workspace, None, page, window, cx);
+
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1, "reuses the existing card");
+            let panel = workspace.stages[0].panel.read(cx);
+            assert_eq!(panel.name(), Some("lead-a"));
+            assert_eq!(panel.profile(cx).key(), "agent");
+        });
+    }
+
+    /// When several cards show the same page in different stores, an unnamed
+    /// open adopts the one in its requested store even if an earlier card has
+    /// another store.
+    #[gpui::test]
+    fn an_unnamed_open_reuses_a_matching_store_past_an_earlier_mismatch(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            let page = "http://localhost:3000/";
+            browser_open_as(workspace, "lead-a", "agent", page, window, cx);
+            browser_open_unnamed(workspace, Some("private"), page, window, cx);
+            browser_open_unnamed(workspace, Some("private"), page, window, cx);
+
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.stages.len(),
+                2,
+                "the second private open reuses the existing private card"
+            );
+            assert_eq!(
+                workspace.stages[0].panel.read(cx).profile(cx).key(),
+                "agent"
+            );
+            assert_eq!(
+                workspace.stages[1].panel.read(cx).profile(cx).key(),
+                "private"
+            );
+        });
+    }
+
+    /// Typing an address into a card only jumps to another card in the same
+    /// store: a card in a different store (e.g. an agent card) is left alone,
+    /// and a matching card in the same store is revealed past an earlier
+    /// mismatch.
+    #[gpui::test]
+    fn address_routing_respects_the_typing_cards_store(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        let page = "http://localhost:3000/";
+        // Card 0: agent store on `page` (hidden).
+        // Card 1: private store on `page` (hidden).
+        // Card 2: private store on another page (shown, focused).
+        ws.update_in(&mut cx, |w, window, cx| {
+            for (name, profile) in [("lead-a", "agent"), ("lead-b", "private")] {
+                let (reply, _answer) = std::sync::mpsc::channel();
+                let op = serde_json::json!({"op": "open", "url": page, "name": name, "profile": profile, "show": false});
+                w.browser_request(op, reply, window, cx);
+            }
+            w.open_web(CANVAS.into(), None, true, window, cx);
+            let typing = w.stages[2].panel.clone();
+            typing.update(cx, |panel, cx| {
+                panel.set_profile(gentle_core::browser::Profile::Private, cx)
+            });
+            assert!(!w.stages[0].shown && !w.stages[1].shown);
+        });
+        click(&mut cx, "browser-address");
+        cx.simulate_input("localhost:3000");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 3);
+            assert!(!w.stages[0].shown, "the agent card is not revealed");
+            assert!(
+                w.stages[1].shown,
+                "the matching private card is revealed past the earlier agent card"
+            );
+            assert_eq!(w.stages[2].panel.read(cx).url(), CANVAS);
+        });
+
+        // A blank shared card typing `page` navigates in its own shared store
+        // rather than closing and revealing the agent or private cards.
+        open_blank(&mut cx);
+        cx.simulate_input("localhost:3000");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 4, "the blank shared card is kept");
+            assert!(!w.stages[0].shown, "the agent card stays hidden");
+            let shared = w.stages[3].panel.read(cx);
+            assert_eq!(shared.profile(cx).key(), "shared");
+            assert_eq!(shared.url(), "http://localhost:3000");
         });
     }
 
