@@ -608,8 +608,10 @@ fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Ve
 
 /// Take every client's attachment to session `id` out, closing its
 /// forwarder's gate so nothing it sends follows the message the caller is
-/// about to send: it returns the clients to tell why, once the state is
-/// unlocked.
+/// about to send: it returns the clients to tell why. The caller tells them
+/// while still holding the state lock, so a refusal the removal just caused
+/// (a concurrent detach, say) is never queued ahead of the notice: sending
+/// only enqueues on the connection's own channel and never needs this lock.
 fn let_go_of(state: &mut State, id: &str) -> Vec<(Arc<Connection>, Via)> {
     let mut told = Vec::new();
     for client in &mut state.clients {
@@ -2660,9 +2662,12 @@ impl Server {
                     // go of now, with nothing left for it to attach again
                     // to.
                     let told = let_go_of(&mut state, &session);
+                    // Said while the state is locked, so no refusal caused
+                    // by letting go of the followers can precede it, and
+                    // before the agent is stopped, which can wait long.
+                    said_closed(&session, told);
                     drop(state);
                     process.shutdown(STOP_GRACE);
-                    said_closed(&session, told);
                 } else {
                     // Asleep, with no window: there is no agent to stop, and
                     // nothing that would end it, so it is unlisted now.
@@ -4408,9 +4413,12 @@ impl Server {
                 // The window ended: its followers are told the session was
                 // closed, as one closed at once is.
                 let told = let_go_of(&mut state, &id);
+                // Said while the state is locked, so no refusal caused by
+                // letting go of the followers can precede it, and before
+                // the agent is stopped, which can wait long.
+                said_closed(&id, told);
                 drop(state);
                 process.shutdown(STOP_GRACE);
-                said_closed(&id, told);
             }
         });
     }
