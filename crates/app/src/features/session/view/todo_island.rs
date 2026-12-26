@@ -196,6 +196,7 @@ impl SessionView {
             });
 
         let card = div()
+            .debug_selector(|| "todo-island".into())
             .absolute()
             .top(rems(TODO_TOP / 16.))
             .left(rems(left / 16.))
@@ -305,9 +306,12 @@ impl SessionView {
 /// Height of the collapsed island, and of its header once unfolded.
 pub(super) const TODO_PILL: f32 = 36.;
 /// The island's 1 px border on both sides, inside its height.
-const TODO_FRAME: f32 = 2.;
+pub(super) const TODO_FRAME: f32 = 2.;
 /// Air between the island and the top of the conversation.
 pub(super) const TODO_TOP: f32 = 10.;
+/// What the conversation leaves for the folded island over its first row,
+/// whose own top padding is 24 px: the island and 8 px of air under it.
+pub(super) const ROOM: f32 = TODO_TOP + TODO_FRAME + TODO_PILL + 8. - 24.;
 /// Conversations wider than this dock the island to the top-right; narrower
 /// ones keep it centered over the transcript.
 const TODO_WIDE: f32 = 800.;
