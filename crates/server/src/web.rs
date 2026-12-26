@@ -89,7 +89,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -151,11 +151,11 @@ const HEADERS: usize = 64;
 
 /// How long a request, head and body, may take to arrive in all, and a
 /// write to be taken.
-const READ_DEADLINE: Duration = Duration::from_secs(10);
-const WRITE_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long a listener sleeps with nothing to accept: its stop's wait.
-const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
+pub(crate) const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 
 /// The most connections served at once, event streams included.
 const CONNECTIONS: usize = 64;
@@ -163,6 +163,10 @@ const CONNECTIONS: usize = 64;
 /// How long what Tailscale says of this machine (its owner, its name) is
 /// kept before it is read again.
 const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// How long a failed read of what Tailscale says of this machine is kept,
+/// so a burst of requests doesn't run `tailscale status` once each.
+const FAILED_FOR: Duration = Duration::from_secs(2);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
@@ -349,7 +353,7 @@ impl Bound {
         let auth = Arc::new(Auth {
             local,
             prefix: self.prefix.clone(),
-            machine: Mutex::default(),
+            machine: Seen::default(),
             push,
         });
         let open = Arc::new(AtomicUsize::new(0));
@@ -383,7 +387,7 @@ impl Bound {
 }
 
 /// One connection served, counted while it is held.
-struct Slot(Arc<AtomicUsize>);
+pub(crate) struct Slot(pub(crate) Arc<AtomicUsize>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -427,14 +431,93 @@ struct Auth {
     local: bool,
     prefix: String,
     /// What Tailscale says of this machine, and when it was read.
-    machine: Mutex<Option<(Instant, Machine)>>,
+    machine: Seen,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
 }
 
+/// What Tailscale said of this machine, and when it was read: one read at
+/// a time, which whoever asks meanwhile waits for.
+#[derive(Default)]
+pub(crate) struct Seen {
+    state: Mutex<Said>,
+    /// A read ended.
+    read: Condvar,
+}
+
+/// What [`Seen`] keeps.
+#[derive(Default)]
+struct Said {
+    /// The last read: when, and what it said (why not, failed).
+    last: Option<(Instant, Result<Machine, String>)>,
+    /// Whether a read is under way.
+    reading: bool,
+}
+
+/// A read under way in [`Seen`], until dropped (a panicking read too).
+struct Reading<'a>(&'a Seen);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().reading = false;
+        self.0.read.notify_all();
+    }
+}
+
+/// This machine as Tailscale says it, read again after [`MACHINE_FOR`],
+/// or [`FAILED_FOR`] after a failed read (`seen` keeps the last read).
+pub(crate) fn this_machine(seen: &Seen) -> Result<Machine, String> {
+    seen_at(seen, Instant::now(), || {
+        let status = Tailscale::find()
+            .and_then(|tailscale| tailscale.status())
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(Machine {
+            owner: status.owner_login,
+            name: status.name,
+        })
+    })
+}
+
+/// What `seen` keeps when read within [`MACHINE_FOR`] of `now` (a failed
+/// read, within [`FAILED_FOR`]), else what `read` says, kept as of when it
+/// ended (or as of `now`, when that is later). While another read is under
+/// way, what it says once it ends: never two at once.
+fn seen_at(
+    seen: &Seen,
+    now: Instant,
+    read: impl FnOnce() -> Result<Machine, String>,
+) -> Result<Machine, String> {
+    let mut state = seen.state.lock().unwrap();
+    loop {
+        if let Some((at, said)) = &state.last {
+            let kept = if said.is_ok() {
+                MACHINE_FOR
+            } else {
+                FAILED_FOR
+            };
+            if now.saturating_duration_since(*at) < kept {
+                return said.clone();
+            }
+        }
+        if !state.reading {
+            break;
+        }
+        state = seen.read.wait(state).unwrap();
+    }
+    state.reading = true;
+    drop(state);
+    let reading = Reading(seen);
+    let said = read();
+    // Kept from when it ended: who waited for a slow read gets it.
+    let ended = Instant::now().max(now);
+    seen.state.lock().unwrap().last = Some((ended, said.clone()));
+    drop(reading);
+    said
+}
+
 /// This machine as Tailscale says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Machine {
+pub(crate) struct Machine {
     /// Its owner's login; empty for a tagged machine.
     owner: String,
     /// Its MagicDNS name, without the trailing dot.
@@ -443,62 +526,58 @@ struct Machine {
 
 impl Auth {
     fn machine(&self) -> Result<Machine, String> {
-        self.machine_at(Instant::now(), || {
-            let status = Tailscale::find()
-                .and_then(|tailscale| tailscale.status())
-                .map_err(|error| format!("{error:#}"))?;
-            Ok(Machine {
-                owner: status.owner_login,
-                name: status.name,
-            })
-        })
+        this_machine(&self.machine)
     }
 
     /// What was read within [`MACHINE_FOR`] of `now`, else what `read` says.
+    #[cfg(test)]
     fn machine_at(
         &self,
         now: Instant,
         read: impl FnOnce() -> Result<Machine, String>,
     ) -> Result<Machine, String> {
-        if let Some((at, machine)) = self.machine.lock().unwrap().as_ref()
-            && now.saturating_duration_since(*at) < MACHINE_FOR
-        {
-            return Ok(machine.clone());
-        }
-        let machine = read()?;
-        *self.machine.lock().unwrap() = Some((now, machine.clone()));
-        Ok(machine)
+        seen_at(&self.machine, now, read)
     }
 }
 
 /// The secret path prefix, 64 hex digits, owner-only in `<state>/web-prefix`;
 /// made on first use, and again once that file is deleted.
 fn prefix(state: &Path) -> Result<String> {
-    let file = state.join("web-prefix");
-    if let Ok(saved) = std::fs::read_to_string(&file) {
+    secret(&state.join("web-prefix"), "the phone prefix")
+}
+
+/// A secret of 64 hex digits (256 random bits), owner-only in `file`: read
+/// from it, else made and saved there, so deleting the file makes another;
+/// `what` it is, for the error.
+pub(crate) fn secret(file: &Path, what: &str) -> Result<String> {
+    if let Ok(saved) = std::fs::read_to_string(file) {
         let saved = saved.trim();
         if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(saved.to_string());
         }
     }
-    let prefix = crate::local::token()?;
-    crate::saved::write_private(&file, &prefix).context("could not save the phone prefix")?;
-    Ok(prefix)
+    let secret = crate::local::token()?;
+    crate::saved::write_private(file, &secret).with_context(|| format!("could not save {what}"))?;
+    Ok(secret)
+}
+
+/// Whether `given` is `secret`, compared in constant time.
+pub(crate) fn same_secret(given: &str, secret: &str) -> bool {
+    use subtle::ConstantTimeEq as _;
+    bool::from(given.as_bytes().ct_eq(secret.as_bytes()))
 }
 
 /// `path` within `/<prefix>` (`/` for the prefix itself); none outside it.
 fn under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    use subtle::ConstantTimeEq as _;
     let (head, rest) = path.strip_prefix('/')?.split_at_checked(prefix.len())?;
     let rest = if rest.is_empty() { "/" } else { rest };
-    let secret = bool::from(head.as_bytes().ct_eq(prefix.as_bytes()));
-    (secret && rest.starts_with('/')).then_some(rest)
+    (same_secret(head, prefix) && rest.starts_with('/')).then_some(rest)
 }
 
 /// Whether a request from `peer` naming `host`, with the
 /// `Tailscale-User-Login` `login`, is served; why not. `machine` reads this
-/// machine as Tailscale says it.
-fn admit(
+/// machine as Tailscale says it. The preview gateway lets in the same way.
+pub(crate) fn admit(
     peer: IpAddr,
     host: Option<&str>,
     login: Option<&str>,
@@ -585,30 +664,35 @@ fn is_json(request: &Request) -> bool {
 }
 
 /// A request as read.
-struct Request {
-    method: String,
-    path: String,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    /// The request target as sent, not decoded.
+    pub(crate) target: String,
+    pub(crate) path: String,
     query: HashMap<String, String>,
-    headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, String)>,
+    /// Whether a header value wasn't UTF-8, so reads altered in `headers`.
+    pub(crate) lossy: bool,
     body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    /// The first header called `name`, whatever its case.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 
-    fn query(&self, name: &str) -> Option<&str> {
+    pub(crate) fn query(&self, name: &str) -> Option<&str> {
         self.query.get(name).map(String::as_str)
     }
 }
 
 /// The request head at the start of `buffer`: its length and the request,
 /// without its body; none while it is cut short.
-fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16, String)> {
+pub(crate) fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16, String)> {
     let bad = |why: &str| (400, why.to_string());
     let mut headers = [httparse::EMPTY_HEADER; HEADERS];
     let mut parsed = httparse::Request::new(&mut headers);
@@ -627,6 +711,7 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16, String)> 
     let (path, query) = split_target(target).ok_or_else(|| bad("a bad request path"))?;
     let request = Request {
         method: parsed.method.unwrap_or_default().to_string(),
+        target: target.to_string(),
         path,
         query,
         headers: parsed
@@ -637,6 +722,10 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16, String)> 
                 (header.name.to_string(), value)
             })
             .collect(),
+        lossy: parsed
+            .headers
+            .iter()
+            .any(|header| std::str::from_utf8(header.value).is_err()),
         body: Vec::new(),
     };
     Ok(Some((head, request)))
@@ -671,7 +760,7 @@ fn receive(
 
 /// Read one request's head from `stream` by `deadline`: the request, and
 /// what came after its head; the status and why, when it can't be.
-fn read_head(
+pub(crate) fn read_head(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<(Request, Vec<u8>), (u16, String)> {
@@ -1453,7 +1542,7 @@ fn keep_alive(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Answer with `body` as JSON, never cached.
-fn reply(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+pub(crate) fn reply(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
     send(
         stream,
         status,
@@ -1463,7 +1552,7 @@ fn reply(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<(
     )
 }
 
-fn send(
+pub(crate) fn send(
     stream: &mut TcpStream,
     status: u16,
     kind: &str,
@@ -1574,10 +1663,11 @@ mod tests {
         let auth = Auth {
             local: false,
             prefix: String::new(),
-            machine: Mutex::default(),
+            machine: Seen::default(),
             push: None,
         };
-        let start = Instant::now();
+        // Ahead of the clock: each read is kept as of when it's asked.
+        let start = Instant::now() + Duration::from_secs(60);
         let reads = std::cell::Cell::new(0);
         let read = |owner: &'static str| {
             let reads = &reads;
@@ -1593,21 +1683,120 @@ mod tests {
         let stale = start + MACHINE_FOR;
         assert_eq!(auth.machine_at(stale, read("b@x")).unwrap().owner, "b@x");
         assert_eq!(reads.get(), 2);
-        // A failed read keeps nothing.
+        // A failed read is kept two seconds, then read again.
         let failed = stale + MACHINE_FOR;
         assert!(auth.machine_at(failed, || Err("down".to_string())).is_err());
-        assert_eq!(auth.machine_at(failed, read("c@x")).unwrap().owner, "c@x");
+        let soon = failed + Duration::from_secs(2) - Duration::from_millis(1);
+        assert_eq!(auth.machine_at(soon, read("c@x")), Err("down".to_string()));
+        assert_eq!(reads.get(), 2);
+        let after = failed + Duration::from_secs(2);
+        assert_eq!(auth.machine_at(after, read("c@x")).unwrap().owner, "c@x");
+        assert_eq!(reads.get(), 3);
+    }
+
+    /// Requests let in while what Tailscale said is stale wait for one
+    /// read, not one `tailscale status` each; a failed one too, kept two
+    /// seconds so a burst of requests doesn't run the CLI once each.
+    #[test]
+    fn what_tailscale_says_is_read_once_however_many_ask_at_once() {
+        let seen = Arc::new(Seen::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let burst = |now: Instant, said: Result<Machine, String>| {
+            let ready = Arc::new(std::sync::Barrier::new(16));
+            let asking: Vec<_> = (0..16)
+                .map(|_| {
+                    let (seen, reads, ready, said) =
+                        (seen.clone(), reads.clone(), ready.clone(), said.clone());
+                    std::thread::spawn(move || {
+                        ready.wait();
+                        seen_at(&seen, now, || {
+                            reads.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(300));
+                            said
+                        })
+                    })
+                })
+                .collect();
+            asking
+                .into_iter()
+                .map(|asked| asked.join().unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Ahead of the clock: each read is kept as of when it's asked.
+        let start = Instant::now() + Duration::from_secs(60);
+        for got in burst(start, machine("a@x")) {
+            assert_eq!(got.unwrap().owner, "a@x");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        let stale = start + MACHINE_FOR;
+        for got in burst(stale, Err("down".into())) {
+            assert_eq!(got, Err("down".to_string()));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // Kept two seconds, then read again.
+        let unread = || -> Result<Machine, String> { panic!("read again too soon") };
+        let soon = stale + Duration::from_secs(2) - Duration::from_millis(1);
+        assert_eq!(seen_at(&seen, soon, unread), Err("down".to_string()));
+        let after = stale + Duration::from_secs(2);
+        for got in burst(after, machine("b@x")) {
+            assert_eq!(got.unwrap().owner, "b@x");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    /// A read stamped as it ends, not as it starts: a slow failed read is
+    /// kept two seconds from when it failed, so who waited for it gets what
+    /// it said without reading again.
+    #[test]
+    fn what_a_slow_read_says_is_kept_from_when_it_ends_and_handed_to_who_waited() {
+        let seen = Arc::new(Seen::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let (started, reading) = mpsc::channel();
+        let first = {
+            let (seen, reads) = (seen.clone(), reads.clone());
+            std::thread::spawn(move || {
+                seen_at(&seen, start, || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    started.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(500));
+                    Err("down".to_string())
+                })
+            })
+        };
+        reading.recv().unwrap();
+        // Asked while it reads (or just after), 2.1 s after it started:
+        // within two seconds of its end, so it gets what that read says.
+        let waiter = {
+            let (seen, reads) = (seen.clone(), reads.clone());
+            std::thread::spawn(move || {
+                seen_at(&seen, start + Duration::from_millis(2_100), || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    machine("late@x")
+                })
+            })
+        };
+        assert_eq!(first.join().unwrap(), Err("down".to_string()));
+        assert_eq!(waiter.join().unwrap(), Err("down".to_string()));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // 2.2 s after it started, under two seconds after it ended: kept.
+        let unread = || -> Result<Machine, String> { panic!("read again too soon") };
+        let soon = start + Duration::from_millis(2_200);
+        assert_eq!(seen_at(&seen, soon, unread), Err("down".to_string()));
     }
 
     fn request(headers: &[(&str, &str)]) -> Request {
         Request {
             method: "POST".into(),
+            target: "/api/open".into(),
             path: "/api/open".into(),
             query: HashMap::new(),
             headers: headers
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
+            lossy: false,
             body: Vec::new(),
         }
     }

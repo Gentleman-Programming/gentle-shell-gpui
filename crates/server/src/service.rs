@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use pi_rpc::remote::phone_serve::{GatewayRoute, gateway_route};
 use pi_rpc::remote::{Connection, plain, relay};
 use serde_json::json;
 
@@ -277,7 +278,12 @@ pub fn status(paths: &Paths) -> Result<()> {
 
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
 /// command with the secret prefix, then the address to open on it), or why
-/// it can't. It fails when no server answers, and never starts one.
+/// it can't; then the preview gateway's: where previews open once
+/// `tailscale serve` publishes it, else the command that does, or why there
+/// is none: it doesn't serve, its route is unsafe, or what `tailscale
+/// serve` publishes can't be read (a server from before it says nothing of
+/// it). It fails
+/// when no server answers, and never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!(
@@ -312,7 +318,49 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
          machine's owner."
     );
+    match web.gateway {
+        None => {}
+        Some(relay::GatewayStatus {
+            error: Some(error), ..
+        }) => println!("Previews are not available: {error}"),
+        Some(gateway) => match published_gateway(gateway.port) {
+            // No command: it could replace what already uses its port.
+            Err(error) => println!(
+                "Previews are not available: what Tailscale Serve publishes on this machine \
+                 can't be read ({error:#}), so neither their address nor a free HTTPS port for \
+                 them is known. Check Tailscale (`tailscale status`, `tailscale serve status`), \
+                 then run `gentle-shell-server phone-url` again."
+            ),
+            Ok(route) => match (route.url(), route.command(gateway.port)) {
+                (Some(url), _) => println!("Previews open at {url} through the preview gateway."),
+                (None, Some(command)) => println!(
+                    "For previews (the web pages your projects start), run this \
+                     once too:\n  {command}"
+                ),
+                (None, None) => println!(
+                    "Previews are not available: Tailscale Serve reaches the preview gateway by \
+                     a route that isn't its alone over private HTTPS (another path on its port, \
+                     plain HTTP, Funnel or a foreground `tailscale serve`), or its configuration \
+                     can't be read. Look for it in `tailscale serve status`, turn it off \
+                     (`tailscale serve --https=<port> off`), then run `gentle-shell-server \
+                     phone-url` again."
+                ),
+            },
+        },
+    }
     Ok(())
+}
+
+/// Where `tailscale serve` publishes the gateway on `gateway` now, on this
+/// machine's current MagicDNS name (`tailscale status`)
+/// ([`gateway_route`]); without that name nowhere, to publish on a port
+/// nothing uses. Why, when Tailscale doesn't say: whatever it publishes, and
+/// on which ports, isn't known.
+fn published_gateway(gateway: u16) -> Result<GatewayRoute> {
+    let tailscale = crate::tailnet::Tailscale::find()
+        .map_err(|_| anyhow!("its tailscale CLI was not found"))?;
+    let host = tailscale.status()?.name.unwrap_or_default();
+    Ok(gateway_route(&tailscale.serve_status()?, gateway, &host))
 }
 
 /// How the server says phone access stands.
