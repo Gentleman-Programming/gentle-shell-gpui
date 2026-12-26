@@ -1,0 +1,4135 @@
+//! The preview gateway end to end: a server made host with phone access
+//! also serves its gateway on another loopback port, which reverse-proxies
+//! the port its `__gentle_target` cookie names on this machine. The
+//! "project's dev server" is a stub HTTP server on a loopback port here.
+#![cfg(unix)]
+
+use std::io::{Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
+// Unix only, as this whole file is (`#![cfg(unix)]` above).
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pi_rpc::remote::relay;
+use pi_rpc::remote::{Connection, Stream, plain};
+use serde_json::{Value, json};
+
+const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
+
+/// A temporary home for the server's state and a stand-in agent; the
+/// server is stopped and the folder removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        // Short: the socket path must fit in sun_path.
+        let dir = std::env::temp_dir().join(format!("gsg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = dir.join("gentle-shell");
+        std::fs::write(&agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(dir)
+    }
+
+    fn command(&self, arg: &str) -> Command {
+        let mut command = Command::new(SERVER);
+        command
+            .arg(arg)
+            .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
+            .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
+            // The desktop app's folder, with its device hub's record: never
+            // the real one.
+            .env("GENTLE_SHELL_GPUI_DATA_DIR", self.0.join("app"));
+        for key in relay::LAUNCH_ENV {
+            command.env_remove(key);
+        }
+        command
+    }
+
+    /// A client through `stdio`, past `hello`.
+    fn client(&self) -> Connection {
+        let child = self
+            .command("stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let connection = Connection::plain(Stream::Child(child), "test".into()).unwrap();
+        connection.send(&plain::hello()).unwrap();
+        let hello = plain::first_message(&connection, Duration::from_secs(20)).expect("hello");
+        plain::check_hello(&hello).unwrap();
+        connection
+    }
+}
+
+impl Scratch {
+    /// The desktop app's device hub record, as the app writes it.
+    fn hub_record(&self, port: u16) {
+        let devices = self.0.join("app").join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let record = json!({"port": port, "pid": 1}).to_string();
+        std::fs::write(devices.join("hub.json"), record).unwrap();
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.command("stop").output();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A loopback port nothing listens on, from 10000-12499: below every
+/// system's ephemeral range (Linux 32768-60999, macOS 49152-65535), where
+/// port 0 and outgoing connections take theirs, so none of those lands on
+/// it meanwhile. The other test files pick theirs apart: previews.rs
+/// 15000-17499, server.rs 20000-29999. Still only free when looked at: what binds it itself
+/// takes [`bind_free`].
+fn free_port() -> u16 {
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let start = ((std::process::id() + call * 101) % 2_500) as u16;
+    (0..2_500)
+        .map(|step| 10_000 + (start + step * 7) % 2_500)
+        .find(|port| TcpStream::connect(("127.0.0.1", *port)).is_err())
+        .expect("a free port")
+}
+
+/// A loopback listener on a [`free_port`], another one when something took
+/// that port first.
+fn bind_free() -> (TcpListener, u16) {
+    for _ in 0..100 {
+        let port = free_port();
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return (listener, port);
+        }
+    }
+    panic!("no free port could be bound");
+}
+
+/// Wait up to `within` for `done`.
+fn wait_for(what: &str, within: Duration, done: impl Fn() -> bool) {
+    let until = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < until, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How phone access stands, from the next `hosting`.
+fn web_of(connection: &Connection) -> relay::WebStatus {
+    loop {
+        let message =
+            plain::first_message(connection, Duration::from_secs(10)).expect("a hosting came");
+        if message["type"] == "hosting" {
+            return relay::WebStatus::parse(&message).expect("hosting says web");
+        }
+    }
+}
+
+/// How phone access stands in the first `hosting` within `within` that
+/// `done` takes, nothing asked meanwhile.
+fn web_once(
+    connection: &Connection,
+    within: Duration,
+    done: impl Fn(&relay::WebStatus) -> bool,
+) -> relay::WebStatus {
+    let until = Instant::now() + within;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let message = plain::first_message(connection, left).expect("the hosting came in time");
+        if message["type"] == "hosting" {
+            let web = relay::WebStatus::parse(&message).expect("hosting says web");
+            if done(&web) {
+                return web;
+            }
+        }
+    }
+}
+
+/// A stand-in `tailscale` CLI whose `status` says this machine is
+/// box.tail1234.ts.net, owned by me@example.com.
+fn stand_in_tailscale(scratch: &Scratch) -> PathBuf {
+    let status = json!({
+        "BackendState": "Running",
+        "Self": {"UserID": 7, "Tags": null, "TailscaleIPs": ["127.0.0.1"],
+            "DNSName": "box.tail1234.ts.net."},
+        "User": {"7": {"ID": 7, "LoginName": "me@example.com"}}
+    });
+    std::fs::write(scratch.0.join("status.json"), status.to_string()).unwrap();
+    let tailscale = scratch.0.join("tailscale");
+    std::fs::write(
+        &tailscale,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in status) cat '{}/status.json' ;; esac\n",
+            scratch.0.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tailscale
+}
+
+/// Start a server with phone access on `phone` and its gateway on
+/// `gateway`, made host; `extra` options and environment besides.
+fn serve(
+    scratch: &Scratch,
+    phone: u16,
+    gateway: u16,
+    extra: &[&str],
+    env: &[(&str, PathBuf)],
+) -> Connection {
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={phone}"))
+        .arg(format!("--web-gateway={gateway}"))
+        .args(extra)
+        .envs(env.iter().map(|(key, value)| (*key, value)))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    assert_eq!(web.prefix.len(), 64);
+    client
+}
+
+/// Where the server keeps the gateway's key.
+fn key_file(scratch: &Scratch) -> PathBuf {
+    scratch.0.join("state/gateway-key")
+}
+
+/// The gateway's key, as phone access's `api/previews` hands it to the
+/// phone: 64 hex digits, from `<state>/gateway-key`.
+fn key_of(scratch: &Scratch) -> String {
+    let key = std::fs::read_to_string(key_file(scratch)).expect("the gateway's key is saved");
+    let key = key.trim().to_string();
+    assert!(
+        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{key}"
+    );
+    key
+}
+
+/// The `__gentle_target` value that names `port` on `machine`, signed as the
+/// gateway signs it with its `key`: `<machine>:<port>:<signature>`, the signature
+/// HMAC-SHA256 of `<machine>:<port>` keyed by the key's text, in lowercase
+/// hex.
+fn signed_target(key: &str, machine: &str, port: u16) -> String {
+    signed(key, &format!("{machine}:{port}"))
+}
+
+/// `named` (what a `__gentle_target` names) signed as [`signed_target`].
+fn signed(key: &str, named: &str) -> String {
+    use ring::hmac;
+    let signature = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()),
+        named.as_bytes(),
+    );
+    let hex: String = signature
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{named}:{hex}")
+}
+
+/// `request` as sent to loopback `port`: the answer, as much of it as came
+/// within five seconds (empty when the connection was closed first).
+fn raw(port: u16, request: &str) -> Vec<u8> {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = socket.write_all(request.as_bytes());
+    let mut answer = Vec::new();
+    let _ = socket.read_to_end(&mut answer);
+    answer
+}
+
+fn text(answer: &[u8]) -> String {
+    String::from_utf8_lossy(answer).into_owned()
+}
+
+/// What the stub dev server answers a plain request with, close-delimited.
+const UPSTREAM_ANSWER: &[u8] =
+    b"HTTP/1.1 207 Multi-Status\r\nContent-Type: text/plain\r\nX-Up: yes\r\n\r\nbody from upstream\x00\xff";
+
+/// [`UPSTREAM_ANSWER`] as the gateway passes it on: never stored, and its
+/// connection closes.
+const CLOSED_ANSWER: &[u8] =
+    b"HTTP/1.1 207 Multi-Status\r\nContent-Type: text/plain\r\nX-Up: yes\r\n\
+    Cache-Control: no-store\r\nConnection: close\r\n\r\nbody from upstream\x00\xff";
+
+/// What it answers `/keepalive`, keeping the connection open after.
+const KEEP_ALIVE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\
+    Keep-Alive: timeout=5\r\n\r\n";
+
+/// What it answers `/chunked`, keeping the connection open after.
+const CHUNKED_ANSWER: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+    3;x=y\r\nabc\r\n0\r\nX-Trailer: t\r\n\r\n";
+
+/// What it answers `/chunked-length`, keeping the connection open after:
+/// chunked, and with a `Content-Length` too (that of what the chunks carry,
+/// which a client taking it would read the chunks' framing by).
+const CHUNKED_WITH_LENGTH: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\
+    Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+
+/// The page the stub dev server serves at `/doc` and its kin.
+const PAGE: &str = "<!doctype html><html lang=\"en\"><HEAD data-x=\"1\">\n\
+    <title>Page</title></head><body><header>hi</header></body></html>";
+
+/// [`PAGE`] with the picker the gateway adds to it.
+const PICKED_PAGE: &str = "<!doctype html><html lang=\"en\"><HEAD data-x=\"1\">\
+    <script src=\"/__gentle/picker.js\" defer></script>\n\
+    <title>Page</title></head><body><header>hi</header></body></html>";
+
+/// The longest page the gateway adds the picker to: a copy of `PAGE_LIMIT`
+/// in `crates/server/src/gateway.rs`, which this file can't import (the
+/// server is a binary). Change both together.
+const PAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// What the stub dev server answers the page paths with, kept open: `/doc`
+/// ([`PAGE`] by length), `/doc-chunked` (in two chunks, with a trailer),
+/// `/doc-gzip` (compressed though identity was asked), `/doc-json`,
+/// `/doc-missing` (404), `/doc-big` (a page one byte past [`PAGE_LIMIT`])
+/// and `/doc-unchanged` (304, no body); none for another.
+fn page_answer(method: &str, path: &str) -> Option<Vec<u8>> {
+    let by_length = |status: &str, kind: &str, more: &str, body: &[u8]| {
+        let mut answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+             Connection: keep-alive\r\n{more}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        if method != "HEAD" {
+            answer.extend_from_slice(body);
+        }
+        answer
+    };
+    let html = "text/html; charset=utf-8";
+    Some(match path {
+        "/doc" => by_length("200 OK", html, "ETag: \"p1\"\r\n", PAGE.as_bytes()),
+        "/doc-chunked" => {
+            let (one, two) = PAGE.split_at(20);
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 {:x}\r\n{one}\r\n{:x};x=y\r\n{two}\r\n0\r\nX-Trailer: t\r\n\r\n",
+                one.len(),
+                two.len()
+            )
+            .into_bytes()
+        }
+        "/doc-gzip" => by_length(
+            "200 OK",
+            html,
+            "Content-Encoding: gzip\r\n",
+            b"\x1f\x8b\x08gz",
+        ),
+        "/doc-json" => by_length("200 OK", "application/json", "", br#"{"html":"<head>"}"#),
+        "/doc-unchanged" => {
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"p1\"\r\nConnection: keep-alive\r\n\r\n".to_vec()
+        }
+        "/doc-missing" => by_length("404 Not Found", html, "", PAGE.as_bytes()),
+        "/doc-big" => {
+            let mut body = b"<html><head></head><body>".to_vec();
+            body.resize(PAGE_LIMIT + 1, b'a');
+            by_length("200 OK", html, "", &body)
+        }
+        _ => return None,
+    })
+}
+
+/// A stub dev server on a loopback port that keeps reading requests on a
+/// connection: each one's head and body is sent on its channel. A WebSocket
+/// upgrade gets 101, `hello` and an echo of what follows; one to
+/// `/no-upgrade` gets 404 instead, and the connection stays open, as it does
+/// after `/keepalive` ([`KEEP_ALIVE_HEAD`] and `ok`), `/chunked`
+/// ([`CHUNKED_ANSWER`]), `/chunked-length` ([`CHUNKED_WITH_LENGTH`]), `/http10` (an HTTP/1.0 answer by length) and the
+/// pages of [`page_answer`]; anything else gets [`UPSTREAM_ANSWER`], closed.
+struct Upstream {
+    port: u16,
+    heads: mpsc::Receiver<String>,
+}
+
+/// The next request on `socket` (`buffer` holds what came after the last):
+/// its head and its body (by Content-Length, or chunked); none once closed.
+fn read_request(socket: &mut TcpStream, buffer: &mut Vec<u8>) -> Option<(String, String)> {
+    let mut chunk = [0u8; 4096];
+    let mut more = |buffer: &mut Vec<u8>| match socket.read(&mut chunk) {
+        Ok(0) | Err(_) => None,
+        Ok(read) => {
+            buffer.extend_from_slice(&chunk[..read]);
+            Some(())
+        }
+    };
+    let head_end = loop {
+        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        more(buffer)?;
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+    let body_end = if head.contains("\r\nTransfer-Encoding: chunked\r\n") {
+        loop {
+            if let Some(at) = buffer[head_end..]
+                .windows(5)
+                .position(|w| w == b"0\r\n\r\n")
+            {
+                break head_end + at + 5;
+            }
+            more(buffer)?;
+        }
+    } else {
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .map_or(0, |length| length.trim().parse::<usize>().unwrap());
+        while buffer.len() < head_end + length {
+            more(buffer)?;
+        }
+        head_end + length
+    };
+    let body = String::from_utf8_lossy(&buffer[head_end..body_end]).into_owned();
+    buffer.drain(..body_end);
+    Some((head, body))
+}
+
+impl Upstream {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent, heads) = mpsc::channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let sent = sent.clone();
+                std::thread::spawn(move || {
+                    let mut buffer = Vec::new();
+                    while let Some((head, body)) = read_request(&mut socket, &mut buffer) {
+                        let _ = sent.send(format!("{head}{body}"));
+                        let mut words = head.split(' ');
+                        let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                        if head.contains("\r\nUpgrade: websocket\r\n") && path != "/no-upgrade" {
+                            let _ = socket.write_all(
+                                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                                  Connection: Upgrade\r\n\r\nhello",
+                            );
+                            let mut chunk = [0u8; 4096];
+                            loop {
+                                match socket.read(&mut chunk) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(read) => {
+                                        if socket.write_all(&chunk[..read]).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let answer = match path {
+                            "/no-upgrade" => {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
+                            }
+                            "/keepalive" if method == "HEAD" => KEEP_ALIVE_HEAD.into(),
+                            "/keepalive" => format!("{KEEP_ALIVE_HEAD}ok").into_bytes(),
+                            "/chunked" => CHUNKED_ANSWER.into(),
+                            "/chunked-length" => CHUNKED_WITH_LENGTH.into(),
+                            "/http10" => b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                            _ => match page_answer(method, path.split('?').next().unwrap()) {
+                                Some(answer) => answer,
+                                None => {
+                                    let _ = socket.write_all(UPSTREAM_ANSWER);
+                                    return;
+                                }
+                            },
+                        };
+                        if socket.write_all(&answer).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { port, heads }
+    }
+
+    /// The next request that reached it.
+    fn next(&self) -> String {
+        self.heads
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request reached the dev server")
+    }
+
+    /// That no request reached it.
+    fn untouched(&self) {
+        assert_eq!(
+            self.heads.recv_timeout(Duration::from_millis(500)).ok(),
+            None
+        );
+    }
+}
+
+/// `request` as sent to loopback `port`: the whole answer, which must end
+/// with the connection closed, not merely go quiet.
+fn closed(port: u16, request: &[u8]) -> Vec<u8> {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    socket.write_all(request).unwrap();
+    let mut answer = Vec::new();
+    match socket.read_to_end(&mut answer) {
+        Ok(_) => answer,
+        Err(error) => panic!("not closed ({error}) after {}", text(&answer)),
+    }
+}
+
+/// The status of an HTTP answer.
+fn status(answer: &[u8]) -> u16 {
+    text(answer)
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("not an HTTP answer: {}", text(answer)))
+}
+
+/// An HTTP answer's body.
+fn body(answer: &[u8]) -> String {
+    let answer = text(answer);
+    answer.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+/// The gateway's own answer `status`, `{"error": why}`, closing its
+/// connection.
+fn refusal(status: u16, why: &str) -> String {
+    let reason = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => panic!("no reason for {status}"),
+    };
+    let body = json!({ "error": why }).to_string();
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The gateway's 409: no preview chosen, closing its connection.
+fn no_preview() -> String {
+    let body = "No preview is selected: open one from Previews in Gentle Shell on your phone.";
+    format!(
+        "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A connection to loopback `port`, its reads given up after 20 s.
+fn connect(port: u16) -> TcpStream {
+    let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    socket
+}
+
+/// The next `length` bytes from `socket`, failing when it closes first.
+fn read_exactly(socket: &mut TcpStream, length: usize) -> String {
+    let mut got = vec![0u8; length];
+    if let Err(error) = socket.read_exact(&mut got) {
+        panic!("{length} bytes never came ({error})");
+    }
+    text(&got)
+}
+
+/// That `socket` is still open with nothing more to read.
+fn open_and_quiet(socket: &mut TcpStream) {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    match socket.read(&mut [0u8; 64]) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("the connection was not kept quiet and open: {other:?}"),
+    }
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+}
+
+/// Through `tailscale serve` only this machine's owner gets in; the owner
+/// opens a preview (cookie, 303), its requests reach the dev server
+/// rewritten as if made there, and the answer comes back byte for byte; a
+/// WebSocket upgrade is spliced both ways; ports that aren't previews and
+/// another machine are refused.
+#[test]
+fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
+    let scratch = Scratch::new("gwowner");
+    let tailscale = stand_in_tailscale(&scratch);
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let _client = serve(
+        &scratch,
+        phone,
+        gateway,
+        &[],
+        &[("GENTLE_SHELL_TAILSCALE", tailscale)],
+    );
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let owner = "Tailscale-User-Login: me@example.com\r\n";
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let get = |target: &str, headers: &str| {
+        raw(
+            gateway,
+            &format!("GET {target} HTTP/1.1\r\n{host}{headers}\r\n"),
+        )
+    };
+
+    // Nobody without tailscale serve's header, nor anyone but the owner.
+    let chosen = signed_target(&key, "this", up);
+    let cookie = format!("Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n");
+    let answer = get("/", &cookie);
+    assert_eq!(status(&answer), 403, "{}", text(&answer));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(&answer)).unwrap(),
+        json!({"error": "phone access answers through tailscale serve, to this machine's owner"})
+    );
+    let answer = get(
+        "/",
+        &format!("{cookie}Tailscale-User-Login: you@example.com\r\n"),
+    );
+    assert_eq!(status(&answer), 403, "{}", text(&answer));
+    let answer = get("/__gentle/health", "");
+    assert_eq!(status(&answer), 403, "{}", text(&answer));
+    upstream.untouched();
+    // Named as another machine, even the owner isn't let in.
+    let answer = raw(
+        gateway,
+        &format!("GET / HTTP/1.1\r\nHost: evil.example\r\n{owner}{cookie}\r\n"),
+    );
+    assert_eq!(status(&answer), 403, "{}", text(&answer));
+    upstream.untouched();
+
+    // The owner: healthy, and opens a preview of the dev server.
+    let answer = get("/__gentle/health", owner);
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    assert_eq!(body(&answer), r#"{"ok":true}"#);
+    let answer = get(
+        &format!("/__gentle/open?machine=this&port={up}&key={key}"),
+        owner,
+    );
+    let said = text(&answer);
+    assert_eq!(status(&answer), 303, "{said}");
+    assert!(said.contains("\r\nLocation: /\r\n"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "\r\nSet-Cookie: __gentle_target={chosen}; Path=/; HttpOnly; SameSite=Lax\r\n"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "\r\nSet-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax\r\n"
+        )),
+        "{said}"
+    );
+    let answer = get(
+        &format!("/__gentle/open?machine=this&port={up}&key={key}&path=%2Fapp%2F%3Fx%3D1"),
+        owner,
+    );
+    assert!(
+        text(&answer).contains("\r\nLocation: /app/?x=1\r\n"),
+        "{}",
+        text(&answer)
+    );
+    // Never somewhere else.
+    for bad in ["path=%2F%2Fevil.example", "path=evil", "path=%2Fa%0D%0AX:1"] {
+        let answer = get(
+            &format!("/__gentle/open?machine=this&port={up}&key={key}&{bad}"),
+            owner,
+        );
+        assert_eq!(status(&answer), 400, "{bad}: {}", text(&answer));
+    }
+    for bad in [
+        "machine=this",
+        "port=80",
+        "machine=this&port=x",
+        "machine=this&port=70000",
+    ] {
+        let answer = get(&format!("/__gentle/open?{bad}&key={key}"), owner);
+        assert_eq!(status(&answer), 400, "{bad}: {}", text(&answer));
+    }
+    let answer = get("/__gentle/other", owner);
+    assert_eq!(status(&answer), 404, "{}", text(&answer));
+    upstream.untouched();
+
+    // A request from its own page through tailscale serve goes to the dev
+    // server as if made on this machine, and its answer comes back as it was
+    // but for its connection, which closes.
+    let answer = closed(
+        gateway,
+        format!(
+            "GET /src/main.ts?v=1%202 HTTP/1.1\r\nHost: box.tail1234.ts.net:8443\r\n\
+             {owner}Tailscale-User-Name: Me\r\nX-Forwarded-Proto: https\r\n\
+             X-Forwarded-Host: box.tail1234.ts.net:8443\r\nX-Forwarded-For: 100.101.1.2\r\n\
+             Origin: https://box.tail1234.ts.net:8443\r\n\
+             Cookie: a=1; __gentle_target={chosen}; __gentle_key={key}; b=2\r\n\
+             X-Custom: kept\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+    assert_eq!(
+        upstream.next(),
+        format!(
+            "GET /src/main.ts?v=1%202 HTTP/1.1\r\nHost: localhost:{up}\r\n\
+             Origin: http://localhost:{up}\r\n\
+             Cookie: a=1; b=2\r\nX-Custom: kept\r\nConnection: close\r\n\r\n"
+        )
+    );
+    // Its only cookies gone, no Cookie at all; a body goes along.
+    let answer = raw(
+        gateway,
+        &format!(
+            "POST /api HTTP/1.1\r\n{host}{owner}{cookie}\
+             Content-Length: 5\r\n\r\nhello"
+        ),
+    );
+    assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+    assert_eq!(
+        upstream.next(),
+        format!(
+            "POST /api HTTP/1.1\r\nHost: localhost:{up}\r\nContent-Length: 5\r\n\
+             Connection: close\r\n\r\nhello"
+        )
+    );
+
+    // A connection kept open lets in each request on it anew: one behind
+    // the owner's from someone else, or without tailscale serve's header,
+    // is refused, nothing of it forwarded, and the connection closed.
+    for (login, why) in [
+        (
+            "Tailscale-User-Login: you@example.com\r\n",
+            "you@example.com is not this machine's owner in Tailscale",
+        ),
+        (
+            "",
+            "phone access answers through tailscale serve, to this machine's owner",
+        ),
+    ] {
+        let first = format!("GET /keepalive HTTP/1.1\r\n{host}{owner}{cookie}\r\n");
+        let second = format!("GET /x HTTP/1.1\r\n{host}{login}{cookie}\r\n");
+        let answer = closed(gateway, format!("{first}{second}").as_bytes());
+        assert_eq!(
+            text(&answer),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok{}",
+                refusal(403, why)
+            )
+        );
+        assert!(upstream.next().starts_with("GET /keepalive HTTP/1.1\r\n"));
+    }
+    upstream.untouched();
+
+    // A WebSocket (HMR): upgraded, then bytes both ways.
+    let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        socket,
+        "GET /hmr HTTP/1.1\r\n{host}{owner}{cookie}\
+         Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\n\r\n"
+    )
+    .unwrap();
+    let read_until = |socket: &mut TcpStream, end: &str| {
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !text(&got).ends_with(end) {
+            let read = socket.read(&mut chunk).unwrap();
+            assert!(read > 0, "closed after {}", text(&got));
+            got.extend_from_slice(&chunk[..read]);
+        }
+        text(&got)
+    };
+    let upgraded = read_until(&mut socket, "hello");
+    assert!(
+        upgraded.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{upgraded}"
+    );
+    assert_eq!(
+        upstream.next(),
+        format!(
+            "GET /hmr HTTP/1.1\r\nHost: localhost:{up}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: abc\r\n\r\n"
+        )
+    );
+    for message in ["one", "two"] {
+        socket.write_all(message.as_bytes()).unwrap();
+        assert_eq!(read_until(&mut socket, message), message);
+    }
+    drop(socket);
+
+    // Not a preview: no port, phone access, the gateway itself.
+    for port in [0, phone, gateway] {
+        let answer = get(
+            &format!("/__gentle/open?machine=this&port={port}&key={key}"),
+            owner,
+        );
+        assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
+        let answer = get(
+            "/",
+            &format!(
+                "{owner}Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+                signed_target(&key, "this", port)
+            ),
+        );
+        assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
+    }
+    // Another machine.
+    let answer = get(
+        &format!("/__gentle/open?machine=ssh%3A%2F%2Fme%40box&port={up}&key={key}"),
+        owner,
+    );
+    assert_eq!(status(&answer), 404, "{}", text(&answer));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(&answer)).unwrap(),
+        json!({"error": "there are no previews of \"ssh://me@box\", only of this machine"})
+    );
+    let answer = get(
+        "/",
+        &format!(
+            "{owner}Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+            signed_target(&key, "box", up)
+        ),
+    );
+    assert_eq!(status(&answer), 404, "{}", text(&answer));
+    upstream.untouched();
+}
+
+/// With `--web-local` the gateway serves this machine's requests without
+/// tailscale serve; with no preview chosen it says so; it runs exactly while
+/// phone access serves, and stopping cuts what it spliced.
+#[test]
+fn the_gateway_serves_only_while_phone_access_does() {
+    let scratch = Scratch::new("gwlocal");
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={phone}"))
+        .arg(format!("--web-gateway={gateway}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    // Not the host yet: neither listens.
+    let client = scratch.client();
+    client.send(&relay::web(None)).unwrap();
+    assert!(web_of(&client).error.is_some());
+    assert!(TcpStream::connect(("127.0.0.1", gateway)).is_err());
+
+    client.send(&relay::make_host(&[])).unwrap();
+    assert_eq!(web_of(&client).error, None);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let host = format!("Host: localhost:{gateway}\r\n");
+    let chosen = signed_target(&key, "this", up);
+    // No preview chosen, or none the gateway signed.
+    for cookie in [
+        format!("Cookie: __gentle_key={key}\r\n"),
+        format!("Cookie: a=1; __gentle_key={key}\r\n"),
+        format!("Cookie: __gentle_key={key}; __gentle_target=this\r\n"),
+        format!("Cookie: __gentle_key={key}; __gentle_target=this:{up}\r\n"),
+    ] {
+        let answer = raw(gateway, &format!("GET / HTTP/1.1\r\n{host}{cookie}\r\n"));
+        assert_eq!(status(&answer), 409, "{cookie}: {}", text(&answer));
+        assert!(
+            body(&answer).contains("No preview is selected"),
+            "{}",
+            text(&answer)
+        );
+    }
+    upstream.untouched();
+    let answer = raw(
+        gateway,
+        &format!(
+            "GET /page HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n\r\n"
+        ),
+    );
+    assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+    upstream.next();
+    // The port is kept for the next start.
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(scratch.0.join("state/gateway.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["port"], gateway);
+
+    // A WebSocket open while phone access is switched off is cut.
+    let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        socket,
+        "GET /hmr HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !text(&got).ends_with("hello") {
+        let read = socket.read(&mut chunk).unwrap();
+        assert!(read > 0);
+        got.extend_from_slice(&chunk[..read]);
+    }
+    upstream.next();
+    client.send(&relay::web(Some(false))).unwrap();
+    assert!(!web_of(&client).on);
+    assert!(TcpStream::connect(("127.0.0.1", gateway)).is_err());
+    assert!(TcpStream::connect(("127.0.0.1", phone)).is_err());
+    // Closed, not merely quiet until the read timeout.
+    match socket.read(&mut chunk) {
+        Ok(0) => {}
+        Err(error)
+            if !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("the spliced connection was not cut: {other:?}"),
+    }
+
+    // Switched on again, both serve again.
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client).error, None);
+    let answer = raw(
+        gateway,
+        &format!("GET /__gentle/health HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+}
+
+/// Start a server with phone access and its gateway for `--web-local`
+/// requests, made host: the client, and the gateway's port.
+fn serve_local(scratch: &Scratch) -> (Connection, u16) {
+    let gateway = free_port();
+    let client = serve(scratch, free_port(), gateway, &["--web-local"], &[]);
+    (client, gateway)
+}
+
+/// What the client sends behind a request is the next request, checked
+/// anew as the first was: one that wouldn't be let in alone never reaches
+/// the dev server, wherever the request before it ends (its head, a body
+/// by length or chunked, a body shorter than what was sent). Behind an
+/// upgrade nothing more is read. A request saying `Connection: close` has
+/// its answer closed, whether the dev server keeps its own open or not.
+#[test]
+fn the_gateway_checks_every_request_behind_another_and_never_lets_one_skip() {
+    let scratch = Scratch::new("gwone");
+    let upstream = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let chosen = signed_target(&key, "this", up);
+    let head = |method: &str, path: &str, more: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n{more}\r\n"
+        )
+    };
+    // Without the gateway's key: never let in alone.
+    let smuggled = format!(
+        "GET /x HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+         Cookie: __gentle_target={chosen}\r\n\r\n"
+    );
+    let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
+    let refused = refusal(404, "not found");
+
+    // An upgrade the dev server refuses, its connection kept: the answer,
+    // closed, and the request behind it never sent.
+    let upgrade = head(
+        "GET",
+        "/no-upgrade",
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+    );
+    let answer = closed(gateway, format!("{upgrade}{smuggled}").as_bytes());
+    assert_eq!(
+        text(&answer),
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    assert!(upstream.next().starts_with("GET /no-upgrade HTTP/1.1\r\n"));
+    upstream.untouched();
+    // The same, sent once the answer came.
+    let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.write_all(upgrade.as_bytes()).unwrap();
+    let answer = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\
+                  Connection: close\r\n\r\n";
+    assert_eq!(read_exactly(&mut socket, answer.len()), answer);
+    let _ = socket.write_all(smuggled.as_bytes());
+    let mut rest = Vec::new();
+    assert!(socket.read_to_end(&mut rest).is_ok(), "closed");
+    assert_eq!(text(&rest), "");
+    upstream.next();
+    upstream.untouched();
+
+    // A dev server that keeps its connections: the answer by its length,
+    // then the request behind it refused.
+    let answer = closed(
+        gateway,
+        format!("{}{smuggled}", head("GET", "/keepalive", "")).as_bytes(),
+    );
+    assert_eq!(text(&answer), format!("{kept}{refused}"));
+    upstream.next();
+    upstream.untouched();
+    // Saying `Connection: close`: closed, whatever the dev server does.
+    let closing = "Connection: close\r\n";
+    let closed_keep = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok";
+    let answer = closed(
+        gateway,
+        format!("{}{smuggled}", head("GET", "/keepalive", closing)).as_bytes(),
+    );
+    assert_eq!(text(&answer), closed_keep);
+    upstream.next();
+    let answer = closed(gateway, head("HEAD", "/keepalive", closing).as_bytes());
+    assert_eq!(
+        text(&answer),
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    upstream.next();
+    let answer = closed(gateway, head("GET", "/chunked", closing).as_bytes());
+    assert_eq!(
+        text(&answer),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n\
+         3;x=y\r\nabc\r\n0\r\nX-Trailer: t\r\n\r\n"
+    );
+    upstream.next();
+    upstream.untouched();
+
+    // A body goes along by its own framing, and what follows it is the
+    // next request, refused.
+    let posted = head("POST", "/keepalive", "Transfer-Encoding: chunked\r\n");
+    let answer = closed(
+        gateway,
+        format!("{posted}5\r\nhello\r\n0\r\n\r\n{smuggled}").as_bytes(),
+    );
+    assert_eq!(text(&answer), format!("{kept}{refused}"));
+    assert!(upstream.next().ends_with(
+        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    ));
+    upstream.untouched();
+    let posted = head("POST", "/keepalive", "Content-Length: 5\r\n");
+    let answer = closed(gateway, format!("{posted}hello{smuggled}").as_bytes());
+    assert_eq!(text(&answer), format!("{kept}{refused}"));
+    assert!(upstream.next().ends_with("Connection: close\r\n\r\nhello"));
+    upstream.untouched();
+    // A body shorter than what was sent: the rest is read as a request of
+    // its own (`loGET /x`), let in or not as any other.
+    let posted = head("POST", "/keepalive", "Content-Length: 3\r\n");
+    let answer = closed(gateway, format!("{posted}hello{smuggled}").as_bytes());
+    assert_eq!(text(&answer), format!("{kept}{refused}"));
+    assert!(upstream.next().ends_with("Connection: close\r\n\r\nhel"));
+    upstream.untouched();
+    // A body whose length can't be told is refused.
+    for framing in [
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+        "Transfer-Encoding: gzip\r\n",
+        "Content-Length: 5\r\nContent-Length: 6\r\n",
+        "Content-Length: x\r\n",
+    ] {
+        let answer = closed(
+            gateway,
+            format!("{}hello", head("POST", "/keepalive", framing)).as_bytes(),
+        );
+        assert_eq!(status(&answer), 400, "{framing}: {}", text(&answer));
+    }
+    upstream.untouched();
+}
+
+/// What a page of another site sends, a proxy's request, or a header that
+/// isn't text, never reaches the dev server.
+#[test]
+fn the_gateway_refuses_other_sites_proxy_requests_and_binary_headers() {
+    let scratch = Scratch::new("gwrefuse");
+    let upstream = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let cookie = format!(
+        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+        signed_target(&key, "this", up)
+    );
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+
+    // Another site's page, by any method, a WebSocket too.
+    let other = "Origin: https://other.tail1234.ts.net\r\n";
+    for request in [
+        format!("GET / HTTP/1.1\r\n{host}{cookie}{other}\r\n"),
+        format!("POST / HTTP/1.1\r\n{host}{cookie}{other}Content-Length: 0\r\n\r\n"),
+        format!(
+            "GET /hmr HTTP/1.1\r\n{host}{cookie}{other}Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\r\n"
+        ),
+        // Its own host, but another scheme than it was reached by.
+        format!("GET / HTTP/1.1\r\n{host}{cookie}Origin: https://127.0.0.1:{gateway}\r\n\r\n"),
+        format!("GET / HTTP/1.1\r\n{host}{cookie}Origin: null\r\n\r\n"),
+    ] {
+        let answer = closed(gateway, request.as_bytes());
+        assert_eq!(status(&answer), 403, "{request}: {}", text(&answer));
+    }
+    upstream.untouched();
+    // Its own page, over http here or https behind tailscale serve.
+    for (more, origin) in [
+        (String::new(), format!("http://127.0.0.1:{gateway}")),
+        (
+            "X-Forwarded-Proto: https\r\n".to_string(),
+            format!("https://127.0.0.1:{gateway}"),
+        ),
+    ] {
+        let answer = closed(
+            gateway,
+            format!("GET / HTTP/1.1\r\n{host}{cookie}{more}Origin: {origin}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+        assert!(
+            upstream
+                .next()
+                .contains(&format!("\r\nOrigin: http://localhost:{up}\r\n"))
+        );
+    }
+
+    // A proxy's request: another host's URL, a tunnel, the whole server.
+    for line in [
+        format!("GET http://127.0.0.1:{up}/ HTTP/1.1"),
+        format!("CONNECT 127.0.0.1:{up} HTTP/1.1"),
+        "OPTIONS * HTTP/1.1".to_string(),
+    ] {
+        let answer = closed(gateway, format!("{line}\r\n{host}{cookie}\r\n").as_bytes());
+        assert_eq!(status(&answer), 400, "{line}: {}", text(&answer));
+    }
+    upstream.untouched();
+
+    // A header that isn't UTF-8 is refused, not passed on altered.
+    let mut request = format!("GET / HTTP/1.1\r\n{host}{cookie}X-Bin: a").into_bytes();
+    request.extend_from_slice(b"\xff\xfe\r\n\r\n");
+    let answer = closed(gateway, &request);
+    assert_eq!(status(&answer), 400, "{}", text(&answer));
+    upstream.untouched();
+}
+
+/// At most 128 connections at once: one more is told so, 503 with
+/// `Retry-After: 1`, and closed, and the server's log says so once per
+/// burst, not once per connection: one connection taken while still at the
+/// cap (one left, another came) is the same burst; only back to at most 112
+/// open is the next one another. Once they leave, it serves again.
+#[test]
+fn the_gateway_caps_its_connections() {
+    let scratch = Scratch::new("gwcap");
+    let (_client, gateway) = serve_local(&scratch);
+    let get = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
+    let why = r#"{"error":"the preview gateway is busy: too many connections at once"}"#;
+    let busy = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nRetry-After: 1\r\nCache-Control: no-store\r\n\
+         Connection: close\r\n\r\n{why}",
+        why.len()
+    );
+    let said = || {
+        std::fs::read_to_string(scratch.0.join("state/server.log"))
+            .unwrap_or_default()
+            .matches("preview gateway: busy")
+            .count()
+    };
+    for burst in 1..=2 {
+        let held: Vec<TcpStream> = (0..128)
+            .map(|_| TcpStream::connect(("127.0.0.1", gateway)).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..3 {
+            let answer = closed(gateway, get.as_bytes());
+            assert_eq!(text(&answer), busy);
+        }
+        // One leaves and another takes its place: still the same burst.
+        let mut held = held;
+        drop(held.pop());
+        let until = Instant::now() + Duration::from_secs(5);
+        let taken = loop {
+            let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            match socket.read(&mut [0u8; 64]) {
+                // Told it's busy: the one that left isn't gone yet.
+                Ok(_) => {}
+                // Nothing: taken, waiting for its request.
+                Err(_) => break socket,
+            }
+            assert!(Instant::now() < until, "a connection was never taken again");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        held.push(taken);
+        let answer = closed(gateway, get.as_bytes());
+        assert_eq!(text(&answer), busy);
+        assert_eq!(
+            said(),
+            burst,
+            "one connection taken at the cap ends no burst"
+        );
+        drop(held);
+        let mut tries = 0;
+        while !text(&raw(gateway, &get)).starts_with("HTTP/1.1 200") {
+            tries += 1;
+            assert!(tries < 100, "served again once they left");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(said(), burst, "said once per burst");
+    }
+}
+
+/// A request the dev server never answers is let go once its client
+/// leaves: the dev server's connection is closed and the gateway's slot
+/// freed, so 128 such requests left behind keep no other out.
+#[test]
+fn the_gateway_lets_go_of_requests_their_clients_left() {
+    let scratch = Scratch::new("gwleft");
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    // Takes requests and never answers; counts those to `/left` (not
+    // another server's probes) and their connections closed.
+    let (listener, up) = bind_free();
+    let counter = || Arc::new(AtomicUsize::new(0));
+    let (heard, ended) = (counter(), counter());
+    let (hearing, ending) = (heard.clone(), ended.clone());
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let (heard, ended) = (hearing.clone(), ending.clone());
+            std::thread::spawn(move || {
+                let Some((head, _)) = read_request(&mut socket, &mut Vec::new()) else {
+                    return;
+                };
+                if !head.starts_with("GET /left ") {
+                    return;
+                }
+                heard.fetch_add(1, Ordering::SeqCst);
+                let mut chunk = [0u8; 1024];
+                while matches!(socket.read(&mut chunk), Ok(read) if read > 0) {}
+                ended.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let request = format!(
+        "GET /left HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+         Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
+        signed_target(&key, "this", up)
+    );
+    let left: Vec<TcpStream> = (0..128)
+        .map(|_| {
+            let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+            socket.write_all(request.as_bytes()).unwrap();
+            socket
+        })
+        .collect();
+    wait_for(
+        "every request reaching the dev server",
+        Duration::from_secs(30),
+        || heard.load(Ordering::SeqCst) == 128,
+    );
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+    drop(left);
+    wait_for(
+        "the dev server's connections closing",
+        Duration::from_secs(10),
+        || ended.load(Ordering::SeqCst) == 128,
+    );
+    let answer = raw(
+        gateway,
+        &format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n"),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+}
+
+/// Phone access moved to another port while it serves: the gateway serves
+/// on, refusing the new port as phone access's, and the old one, once
+/// phone access has left it, is a preview like any other.
+#[test]
+fn the_gateway_follows_phone_access_to_another_port() {
+    let scratch = Scratch::new("gwmove");
+    let (old, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, old, gateway, &["--web-local"], &[]);
+    let new = free_port();
+    assert!(new != old && new != gateway, "{old} {new} {gateway}");
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let open = |port: u16| {
+        raw(
+            gateway,
+            &format!(
+                "GET /__gentle/open?machine=this&port={port}&key={key} HTTP/1.1\r\n{host}\r\n"
+            ),
+        )
+    };
+    let proxied = |port: u16| {
+        closed(
+            gateway,
+            format!(
+                "GET /moved HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+                 Connection: close\r\n\r\n",
+                signed_target(&key, "this", port)
+            )
+            .as_bytes(),
+        )
+    };
+    assert_eq!(status(&open(old)), 403);
+    assert_eq!(status(&proxied(old)), 403);
+
+    client.send(&json!({"type": "web", "port": new})).unwrap();
+    let web = web_once(&client, Duration::from_secs(20), |web| web.port == new);
+    assert_eq!(web.error, None);
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: true,
+            error: None
+        })
+    );
+    let answer = raw(
+        gateway,
+        &format!("GET /__gentle/health HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    assert_eq!(status(&open(new)), 403);
+    assert_eq!(status(&proxied(new)), 403);
+
+    // Something else listening on the old port now is previewed.
+    let until = Instant::now() + Duration::from_secs(10);
+    let listener = loop {
+        match TcpListener::bind(("127.0.0.1", old)) {
+            Ok(listener) => break listener,
+            Err(error) => assert!(Instant::now() < until, "port {old} stayed taken: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            if read_request(&mut socket, &mut Vec::new()).is_some() {
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold");
+            }
+        }
+    });
+    assert_eq!(status(&open(old)), 303);
+    assert_eq!(
+        text(&proxied(old)),
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nold"
+    );
+}
+
+/// The gateway can't take phone access's port.
+#[test]
+fn the_gateway_and_phone_access_take_different_ports() {
+    let scratch = Scratch::new("gwsame");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg(format!("--web-gateway={port}"))
+        .output()
+        .unwrap();
+    assert!(!started.status.success(), "{started:?}");
+    assert_eq!(
+        text(&started.stderr),
+        format!(
+            "gentle-shell-server: --web-gateway={port}: the preview gateway needs another port \
+             than phone access (--web={port})\n"
+        )
+    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+/// The gateway whose port is taken says why in `hosting` (phone access
+/// still serves), and `phone-url` says previews aren't available; once the
+/// port is free, it serves on the next try, every 30 s with nothing asked.
+/// Off with phone access, with no error.
+#[test]
+fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
+    let scratch = Scratch::new("gwtaken");
+    let (phone, gateway) = (free_port(), free_port());
+    let taken = TcpListener::bind(("127.0.0.1", gateway)).unwrap();
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    client.send(&relay::web(None)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.error.as_deref(), web.prefix.len()), (None, 64));
+    let said = web.gateway.expect("hosting says how the gateway stands");
+    assert_eq!((said.port, said.on), (gateway, false));
+    let why = said.error.unwrap_or_default();
+    assert!(
+        why.contains(&format!("could not listen on 127.0.0.1 port {gateway}")),
+        "{why}"
+    );
+    let url = scratch
+        .command("phone-url")
+        .env("GENTLE_SHELL_TAILSCALE", scratch.0.join("no-tailscale"))
+        .output()
+        .unwrap();
+    assert!(url.status.success(), "{url:?}");
+    let printed = text(&url.stdout);
+    assert!(
+        printed.ends_with(&format!("\nPreviews are not available: {why}\n")),
+        "{printed}"
+    );
+    assert!(!printed.contains("--https="), "{printed}");
+
+    drop(taken);
+    // Tried again by itself, within its 30 s and some slack.
+    let web = web_once(&client, Duration::from_secs(50), |web| {
+        web.gateway.as_ref().is_some_and(|gateway| gateway.on)
+    });
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: true,
+            error: None
+        })
+    );
+    let answer = raw(
+        gateway,
+        &format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n"),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+
+    client.send(&relay::web(Some(false))).unwrap();
+    assert_eq!(
+        web_of(&client).gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: false,
+            error: None
+        })
+    );
+}
+
+/// The gateway's port held by another program on `::1` alone is taken too:
+/// it serves on neither address and says why, while phone access serves;
+/// once the port is free, it serves on both.
+#[test]
+fn the_gateway_does_not_serve_while_its_port_is_taken_on_ipv6() {
+    let scratch = Scratch::new("gwtaken6");
+    let (phone, gateway) = (free_port(), free_port());
+    let taken = match TcpListener::bind(("::1", gateway)) {
+        Ok(taken) => taken,
+        Err(error) => return eprintln!("skipped, no ::1 here: {error}"),
+    };
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    client.send(&relay::web(None)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.error.as_deref(), web.prefix.len()), (None, 64));
+    let said = web.gateway.expect("hosting says how the gateway stands");
+    assert_eq!((said.port, said.on), (gateway, false));
+    let why = said.error.unwrap_or_default();
+    assert!(
+        why.starts_with(&format!("could not listen on ::1 port {gateway}: ")),
+        "{why}"
+    );
+    assert!(TcpStream::connect(("127.0.0.1", gateway)).is_err());
+
+    drop(taken);
+    client.send(&relay::web(Some(false))).unwrap();
+    assert!(!web_of(&client).on);
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(
+        web_of(&client).gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: true,
+            error: None
+        })
+    );
+    for address in ["127.0.0.1", "::1"] {
+        let mut socket = TcpStream::connect((address, gateway)).unwrap();
+        write!(
+            socket,
+            "GET /__gentle/health HTTP/1.1\r\nHost: localhost:{gateway}\r\n\r\n"
+        )
+        .unwrap();
+        assert!(read_some(&mut socket, "}").starts_with("HTTP/1.1 200 "));
+    }
+}
+
+/// Phone access switched, in a later run, to the port saved for the
+/// gateway serves there, and the gateway says it can't, rather than being
+/// tried there again and again; given another port, it serves.
+#[test]
+fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
+    let scratch = Scratch::new("gwclash");
+    let (phone, gateway) = (free_port(), free_port());
+    let start = |args: &[String]| {
+        let started = scratch
+            .command("start")
+            .args(args)
+            .arg("--web-local")
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        let web = web_of(&client);
+        assert_eq!((web.error.as_deref(), web.prefix.len()), (None, 64));
+        (client, web)
+    };
+    let stop = || assert!(scratch.command("stop").output().unwrap().status.success());
+    let (client, _) = start(&[format!("--web={phone}"), format!("--web-gateway={gateway}")]);
+    drop(client);
+    stop();
+
+    // Each port saved by another run: the same one.
+    let (client, web) = start(&[format!("--web={gateway}")]);
+    assert_eq!(web.port, gateway);
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: false,
+            error: Some(format!(
+                "port {gateway} is phone access's too: start the server with \
+                 --web-gateway=PORT to give the preview gateway another"
+            )),
+        })
+    );
+    // Phone access is what answers there.
+    let answer = raw(
+        gateway,
+        &format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n"),
+    );
+    assert_ne!(status(&answer), 200, "{}", text(&answer));
+    drop(client);
+    stop();
+
+    let (_client, web) = start(&[format!("--web-gateway={phone}")]);
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: phone,
+            on: true,
+            error: None
+        })
+    );
+}
+
+/// A page the browser loads (a document, or one without `Sec-Fetch-Dest`
+/// asking for HTML) is asked of the dev server uncompressed and gets the
+/// picker added in its head, framed anew by its length; anything else, and a
+/// page that isn't 2xx HTML within 8 MiB in plain bytes, passes as it came.
+#[test]
+fn the_gateway_adds_the_picker_to_the_pages_it_loads_and_only_to_them() {
+    let scratch = Scratch::new("gwpick");
+    let upstream = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let chosen = signed_target(&key, "this", up);
+    let get = |method: &str, path: &str, more: &str| {
+        closed(
+            gateway,
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+                 Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n{more}\
+                 Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+    };
+    let navigate = "Sec-Fetch-Dest: document\r\nAccept: text/html,*/*;q=0.8\r\n\
+                    Accept-Encoding: gzip, deflate, br\r\n";
+    let picked = |more: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{more}\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PICKED_PAGE}",
+            PICKED_PAGE.len()
+        )
+    };
+
+    // A document by its length: asked uncompressed, the picker added once,
+    // right after <head>, and the length counted again.
+    let answer = get("GET", "/doc", navigate);
+    assert_eq!(text(&answer), picked("ETag: \"p1\"\r\n"));
+    let asked = upstream.next();
+    assert!(
+        asked.contains("\r\nAccept-Encoding: identity\r\n"),
+        "{asked}"
+    );
+    assert!(!asked.contains("gzip"), "{asked}");
+    assert_eq!(text(&answer).matches("/__gentle/picker.js").count(), 1);
+    // Chunked, in a frame: one body by its length, without the trailers.
+    let answer = get(
+        "GET",
+        "/doc-chunked",
+        "Sec-Fetch-Dest: iframe\r\nAccept-Encoding: gzip\r\n",
+    );
+    assert_eq!(
+        text(&answer),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML\r\nCache-Control: no-store\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{PICKED_PAGE}",
+            PICKED_PAGE.len()
+        )
+    );
+    assert!(
+        upstream
+            .next()
+            .contains("\r\nAccept-Encoding: identity\r\n")
+    );
+    // A browser without Sec-Fetch-Dest loading a page.
+    let answer = get("GET", "/doc", "Accept: text/html\r\n");
+    assert_eq!(text(&answer), picked("ETag: \"p1\"\r\n"));
+    assert!(
+        upstream
+            .next()
+            .contains("\r\nAccept-Encoding: identity\r\n")
+    );
+
+    // Not a page load: a fetch, an XHR, a HEAD. As it came, and its
+    // Accept-Encoding too.
+    let page = |more: &str, body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+             ETag: \"p1\"\r\n{more}Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            PAGE.len()
+        )
+    };
+    let fetch = "Sec-Fetch-Dest: empty\r\nAccept: text/html\r\nAccept-Encoding: gzip\r\n";
+    assert_eq!(text(&get("GET", "/doc", fetch)), page("", PAGE));
+    assert!(upstream.next().contains("\r\nAccept-Encoding: gzip\r\n"));
+    for more in [
+        "",
+        "Accept: */*\r\n",
+        "X-Requested-With: XMLHttpRequest\r\n",
+    ] {
+        assert_eq!(text(&get("GET", "/doc", more)), page("", PAGE), "{more}");
+        assert!(!upstream.next().contains("identity"));
+    }
+    assert_eq!(text(&get("HEAD", "/doc", navigate)), page("", ""));
+    upstream.next();
+
+    // A page load whose answer isn't 2xx HTML in plain bytes within 8 MiB:
+    // byte for byte as it came, but for its connection.
+    let passed = |answer: Vec<u8>| {
+        let text = String::from_utf8_lossy(&answer)
+            .replacen("Connection: keep-alive\r\n", "", 1)
+            .replacen(
+                "\r\n\r\n",
+                "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                1,
+            );
+        let head = text.find("\r\n\r\n").unwrap() + 4;
+        let body = answer.len() - (answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4);
+        let mut passed = text.as_bytes()[..head].to_vec();
+        passed.extend_from_slice(&answer[answer.len() - body..]);
+        passed
+    };
+    for path in ["/doc-json", "/doc-gzip", "/doc-missing", "/doc-big"] {
+        let answer = get("GET", path, navigate);
+        let expected = passed(page_answer("GET", path).unwrap());
+        assert!(
+            answer == expected,
+            "{path}: {}",
+            text(&answer[..answer.len().min(400)])
+        );
+        assert!(
+            upstream
+                .next()
+                .contains("\r\nAccept-Encoding: identity\r\n")
+        );
+    }
+    upstream.untouched();
+}
+
+/// A stand-in device hub, recorded as the desktop app's: its page, its
+/// state and videos, WebSockets that echo what they get, and the list of
+/// what runs (`running`, as `/api/devices` says it, and closes); anything
+/// else, 200 as if done. Its port, and each request that came but for that
+/// list.
+fn device_hub(scratch: &Scratch, running: &'static str) -> (u16, mpsc::Receiver<String>) {
+    let (listener, port) = bind_free();
+    scratch.hub_record(port);
+    let (sent, asked) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let sent = sent.clone();
+            std::thread::spawn(move || {
+                let Some((head, body)) = read_request(&mut socket, &mut Vec::new()) else {
+                    return;
+                };
+                if head.starts_with("GET /api/devices?booted=1 ") {
+                    let _ = socket.write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{running}").as_bytes(),
+                    );
+                    return;
+                }
+                // Another program of this machine, probing loopback ports:
+                // the gateway names the port as on its own machine.
+                if !head.contains(&format!("\r\nHost: localhost:{port}\r\n")) {
+                    return;
+                }
+                let _ = sent.send(format!("{head}{body}"));
+                let upgrade = head.contains("\r\nUpgrade: websocket\r\n");
+                let page = head.starts_with("GET / ") || head.starts_with("GET /?");
+                let answer = if upgrade {
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\r\n"
+                        .to_string()
+                } else {
+                    let (kind, body) = if page {
+                        ("text/html; charset=utf-8", HUB_PAGE)
+                    } else {
+                        ("application/json", "{}")
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(answer.as_bytes());
+                let mut chunk = [0u8; 1024];
+                while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                    if !upgrade || socket.write_all(&chunk[..read]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, asked)
+}
+
+/// The stand-in hub's page, its own setting of the pin as `expo-device-hub`
+/// writes it when it was started for no single device.
+const HUB_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\" />\
+    <base href=\"/\" /><script>var singleDevice = \"\";</script></head><body></body></html>";
+
+/// The desktop's device hub through the gateway only shows one running
+/// device and takes its touches: opened with `/__gentle/open` on a path that
+/// names the device, kept signed in the preview's cookie, its page goes out
+/// pinned to it, and its state, video and WebSockets pass; anything that
+/// starts, stops, creates or erases a device, manages one, or names another
+/// is refused with 403 before anything is forwarded, whoever asks. The hub
+/// is never opened on no device, by its own port either.
+#[test]
+fn the_gateway_only_watches_and_touches_through_the_device_hub() {
+    let scratch = Scratch::new("gwhub");
+    const DEVICE: &str = "72136A55-52B0-4F09-816E-5F8C6B19C9BA";
+    const OTHER: &str = "F0641277-D996-439D-9639-5E68C8634C01";
+    let (hub, asked) = device_hub(
+        &scratch,
+        r#"{"simulators":[{"id":"72136A55-52B0-4F09-816E-5F8C6B19C9BA","booted":true},
+            {"id":"F0641277-D996-439D-9639-5E68C8634C01","booted":false}],"emulators":[]}"#,
+    );
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let open = |query: &str| {
+        let head = format!("GET /__gentle/open?machine=this&key={key}&{query} HTTP/1.1\r\n");
+        closed(gateway, format!("{head}{host}\r\n").as_bytes())
+    };
+    let untouched = || {
+        assert_eq!(asked.recv_timeout(Duration::from_millis(300)).ok(), None);
+    };
+
+    // Only on a device, and only the hub.
+    let answer = open(&format!("port={hub}"));
+    assert_eq!(
+        text(&answer),
+        refusal(403, "the device hub opens only on a running device")
+    );
+    let ordinary = free_port();
+    let answer = open(&format!(
+        "port={ordinary}&path=%2F%3F__gentle_device%3D{DEVICE}"
+    ));
+    assert_eq!(
+        text(&answer),
+        refusal(
+            403,
+            &format!("the device hub isn't on port {ordinary} any more")
+        )
+    );
+    let long = "x".repeat(129);
+    for bad in ["", "a%2522b", "a%2520b", "%25C3%25A9", long.as_str()] {
+        let answer = open(&format!("port={hub}&path=%2F%3F__gentle_device%3D{bad}"));
+        assert_eq!(
+            text(&answer),
+            refusal(
+                400,
+                "__gentle_device must name a device: up to 128 letters, digits, '.', '_', ':' or '-'"
+            ),
+            "{bad}"
+        );
+    }
+    let answer = open(&format!("port={hub}&path=%2F%3F__gentle_device%3D{DEVICE}"));
+    let said = text(&answer);
+    assert_eq!(status(&answer), 303, "{said}");
+    assert!(
+        said.contains(&format!("\r\nLocation: /?__gentle_device={DEVICE}\r\n")),
+        "{said}"
+    );
+    let chosen = signed(&key, &format!("this:{hub}~{DEVICE}"));
+    assert!(
+        said.contains(&format!("\r\nSet-Cookie: __gentle_target={chosen}; ")),
+        "{said}"
+    );
+    untouched();
+
+    let cookie = |target: &str| format!("Cookie: __gentle_key={key}; __gentle_target={target}\r\n");
+    let ask = |head: &str, more: &str| {
+        let request = format!("{head} HTTP/1.1\r\n{host}{}{more}\r\n", cookie(&chosen));
+        closed(gateway, request.as_bytes())
+    };
+    // Its page, pinned, by whatever loads it.
+    let pin = format!("<script>window.__EXPO_DEVICE_HUB_SINGLE_DEVICE__=\"{DEVICE}\";</script>");
+    let pinned = HUB_PAGE.replacen("<head>", &format!("<head>{pin}"), 1);
+    for loads in [
+        "Sec-Fetch-Dest: iframe\r\n",
+        "Sec-Fetch-Dest: empty\r\n",
+        "",
+    ] {
+        let answer = ask(
+            &format!("GET /?__gentle_device={DEVICE}"),
+            &format!("{loads}Connection: close\r\n"),
+        );
+        assert_eq!(body(&answer), pinned, "{loads}");
+        assert!(
+            asked
+                .recv()
+                .unwrap()
+                .contains("\r\nAccept-Encoding: identity\r\n")
+        );
+    }
+    // What it is made of and reads, never with the picker.
+    for path in [
+        "/_expo/static/js/web/index.js".to_string(),
+        format!("/vendor/serve-sim/api?device={DEVICE}"),
+        format!("/vendor/serve-sim/helper/{DEVICE}/stream.avcc"),
+    ] {
+        let answer = ask(&format!("GET {path}"), "Connection: close\r\n");
+        assert_eq!(
+            (status(&answer), body(&answer).as_str()),
+            (200, "{}"),
+            "{path}"
+        );
+        assert!(asked.recv().unwrap().starts_with(&format!("GET {path} ")));
+    }
+    // Its touches, both ways.
+    let mut socket = connect(gateway);
+    write!(
+        socket,
+        "GET /vendor/serve-sim/helper/ws?device={DEVICE} HTTP/1.1\r\n{host}{}\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        cookie(&chosen)
+    )
+    .unwrap();
+    assert!(read_some(&mut socket, "\r\n\r\n").starts_with("HTTP/1.1 101 "));
+    socket.write_all(b"touch").unwrap();
+    assert_eq!(read_exactly(&mut socket, 5), "touch");
+    drop(socket);
+    asked.recv().unwrap();
+    // Shown, being running already: asked as the gateway writes it, whatever
+    // the page's said, and nothing sent behind it read.
+    let start = "POST /vendor/serve-sim/grid/api/start";
+    let sent = format!("{{\"udid\":\"{OTHER}\"}}");
+    let answer = ask(
+        start,
+        &format!(
+            "X-Other: 1\r\nContent-Length: {}\r\n\r\n{sent}GET /api/devices HTTP/1.1\r\n",
+            sent.len()
+        ),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    let own = format!("{{\"udid\":\"{DEVICE}\"}}");
+    assert_eq!(
+        asked.recv().unwrap(),
+        format!(
+            "{start} HTTP/1.1\r\nHost: localhost:{hub}\r\nOrigin: http://localhost:{hub}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{own}",
+            own.len()
+        )
+    );
+    untouched();
+
+    // Everything else, and any other device.
+    let refused = refusal(
+        403,
+        &format!("the device hub only shows, and passes touches to, {DEVICE} here"),
+    );
+    let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\n";
+    let json = "Content-Type: application/json\r\nContent-Length: 0\r\n";
+    for (head, more) in [
+        ("POST /api/devices/boot".to_string(), json),
+        ("POST /api/devices/shutdown".to_string(), json),
+        ("POST /api/devices/create".to_string(), json),
+        ("POST /api/devices/remove".to_string(), json),
+        ("POST /vendor/serve-sim/grid/api/shutdown".to_string(), json),
+        (
+            format!("POST /vendor/serve-emu/api/apps/install?device={DEVICE}"),
+            json,
+        ),
+        ("GET /vendor/serve-sim/exec-ws".to_string(), upgrade),
+        (
+            format!("GET /vendor/serve-sim/helper/ws?device={OTHER}"),
+            upgrade,
+        ),
+        (format!("GET /vendor/serve-sim/api?device={OTHER}"), ""),
+        (
+            format!("GET /?__gentle_device={OTHER}"),
+            "Sec-Fetch-Dest: iframe\r\n",
+        ),
+        ("GET //x/api/devices".to_string(), ""),
+    ] {
+        assert_eq!(text(&ask(&head, more)), refused, "{head}");
+    }
+    untouched();
+
+    // The hub by its port alone, however the cookie came by its signature.
+    let bare = signed_target(&key, "this", hub);
+    let answer = closed(
+        gateway,
+        format!("GET / HTTP/1.1\r\n{host}{}\r\n", cookie(&bare)).as_bytes(),
+    );
+    assert_eq!(
+        text(&answer),
+        refusal(403, "the device hub opens only on a running device")
+    );
+    // One that doesn't run isn't started to be shown.
+    let stopped = signed(&key, &format!("this:{hub}~{OTHER}"));
+    let answer = closed(
+        gateway,
+        format!(
+            "{start} HTTP/1.1\r\n{host}{}Content-Length: 0\r\n\r\n",
+            cookie(&stopped)
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        text(&answer),
+        refusal(403, &format!("the device hub doesn't start {OTHER} here"))
+    );
+    untouched();
+    // The hub started again on another port: this one is no longer it.
+    scratch.hub_record(ordinary);
+    let answer = ask("GET /favicon.ico", "");
+    assert_eq!(
+        text(&answer),
+        refusal(403, &format!("the device hub isn't on port {hub} any more"))
+    );
+    untouched();
+}
+
+/// A device hub's record that is there but can't be read, or names no port
+/// (being written, damaged), isn't no record: any port may be the hub's, so
+/// nothing opens (502), on a device or on none, a dev server's port neither,
+/// and nothing reaches the hub. Read again, it is as before.
+#[test]
+fn the_gateway_opens_nothing_while_the_device_hub_s_record_is_unreadable() {
+    let scratch = Scratch::new("gwhubrec");
+    const DEVICE: &str = "72136A55-52B0-4F09-816E-5F8C6B19C9BA";
+    let (hub, asked) = device_hub(&scratch, r#"{"simulators":[],"emulators":[]}"#);
+    let dev = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let opened = |port: u16| {
+        let request =
+            format!("GET /__gentle/open?machine=this&key={key}&port={port} HTTP/1.1\r\n{host}\r\n");
+        closed(gateway, request.as_bytes())
+    };
+    let ask = |head: &str, named: &str| {
+        let request = format!(
+            "{head} HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+            signed(&key, named)
+        );
+        closed(gateway, request.as_bytes())
+    };
+    let boot = "POST /api/devices/boot";
+    let record = scratch.0.join("app/devices/hub.json");
+    let good = std::fs::read(&record).unwrap();
+    for (bytes, why) in [
+        (Some(&b""[..]), "it names no port"),
+        (Some(b"{\"port\":51"), "it names no port"),
+        (Some(b"{\"port\":0}"), "it names no port"),
+        (None, ""),
+    ] {
+        std::fs::remove_file(&record).unwrap();
+        match bytes {
+            Some(bytes) => std::fs::write(&record, bytes).unwrap(),
+            // Not a file: unreadable on any system.
+            None => std::fs::create_dir(&record).unwrap(),
+        }
+        for answer in [
+            opened(hub),
+            opened(dev.port),
+            ask(boot, &format!("this:{hub}")),
+            ask("GET /favicon.ico", &format!("this:{hub}~{DEVICE}")),
+            ask("GET /", &format!("this:{}", dev.port)),
+        ] {
+            let said = text(&answer);
+            assert_eq!(status(&answer), 502, "{said}");
+            assert!(
+                said.contains(&format!("the device hub's record can't be read: {why}")),
+                "{said}"
+            );
+        }
+        assert_eq!(asked.recv_timeout(Duration::from_millis(300)).ok(), None);
+        if bytes.is_none() {
+            std::fs::remove_dir(&record).unwrap();
+        }
+        std::fs::write(&record, &good).unwrap();
+    }
+    dev.untouched();
+    assert_eq!(status(&ask(boot, &format!("this:{hub}"))), 403);
+    assert_eq!(status(&opened(dev.port)), 303);
+}
+
+/// The picker is the gateway's own script, served at `/__gentle/picker.js`.
+#[test]
+fn the_gateway_serves_the_picker_script() {
+    let scratch = Scratch::new("gwscript");
+    let (_client, gateway) = serve_local(&scratch);
+    let answer = closed(
+        gateway,
+        format!("GET /__gentle/picker.js HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    let said = text(&answer);
+    assert!(
+        said.contains("\r\nContent-Type: text/javascript; charset=utf-8\r\n"),
+        "{said}"
+    );
+    let script =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/web/picker.js")).unwrap();
+    assert_eq!(body(&answer), script);
+    let answer = closed(
+        gateway,
+        format!("POST /__gentle/picker.js HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(status(&answer), 405, "{}", text(&answer));
+}
+
+fn read_some(socket: &mut TcpStream, end: &str) -> String {
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !text(&got).contains(end) {
+        match socket.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => got.extend_from_slice(&chunk[..read]),
+        }
+    }
+    text(&got)
+}
+
+/// Behind `tailscale serve` (HTTPS, its `Host` kept), a request naming an
+/// `Origin` other than the gateway's own as the browser sees it
+/// (`https://<Host>`) gets 403, a WebSocket's and a POST's too, and never
+/// reaches the dev server; its own page's WebSocket is upgraded, its
+/// `Origin` rewritten as the dev server's own and no `Tailscale-*` header
+/// passed on.
+#[test]
+fn the_gateway_checks_origins_as_tailscale_serve_sends_them() {
+    let scratch = Scratch::new("gworigin");
+    let tailscale = stand_in_tailscale(&scratch);
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let _client = serve(
+        &scratch,
+        phone,
+        gateway,
+        &[],
+        &[("GENTLE_SHELL_TAILSCALE", tailscale)],
+    );
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let base = format!(
+        "Host: box.tail1234.ts.net:8443\r\nX-Forwarded-Proto: https\r\n\
+         Tailscale-User-Login: me@example.com\r\n\
+         Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+        signed_target(&key, "this", up)
+    );
+    let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: k\r\n";
+    for origin in [
+        "https://other.tail1234.ts.net",
+        "https://box.tail1234.ts.net", // other port, same site
+        "https://box.tail1234.ts.net:443",
+        "http://box.tail1234.ts.net:8443",
+        "https://box.tail1234.ts.net:8443.evil.example",
+        "null",
+    ] {
+        for extra in ["", ws] {
+            let answer = closed(
+                gateway,
+                format!("GET /hmr HTTP/1.1\r\n{base}Origin: {origin}\r\n{extra}\r\n").as_bytes(),
+            );
+            assert_eq!(status(&answer), 403, "{origin} {extra}");
+        }
+        let answer = closed(
+            gateway,
+            format!("POST /api HTTP/1.1\r\n{base}Origin: {origin}\r\nContent-Length: 2\r\n\r\nhi")
+                .as_bytes(),
+        );
+        assert_eq!(status(&answer), 403, "{origin}");
+    }
+    upstream.untouched();
+    // Own origin: WS upgraded, Origin rewritten.
+    let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        socket,
+        "GET /hmr HTTP/1.1\r\n{base}Origin: https://box.tail1234.ts.net:8443\r\n{ws}\r\n"
+    )
+    .unwrap();
+    let got = read_some(&mut socket, "hello");
+    assert!(got.starts_with("HTTP/1.1 101"), "{got}");
+    let head = upstream.next();
+    assert!(
+        head.contains(&format!("\r\nOrigin: http://localhost:{up}\r\n")),
+        "{head}"
+    );
+    assert!(!head.to_ascii_lowercase().contains("tailscale-"), "{head}");
+}
+
+/// The gateway's key (`<state>/gateway-key`, owner-only): `/__gentle/open`
+/// without it, or with another, is 404 and sets nothing; with it, it sets
+/// the key's cookie beside the preview's (`Secure` behind HTTPS). Every
+/// proxied request needs that cookie, a WebSocket's too, else 404 with
+/// nothing forwarded; it never reaches the dev server, other cookies do.
+/// Health and the picker need none. The key stays across restarts and is
+/// made anew once its file is deleted.
+#[test]
+fn the_gateway_lets_in_only_with_its_key() {
+    let scratch = Scratch::new("gwkey");
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let mode = std::fs::metadata(key_file(&scratch))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let get = |target: &str, headers: &str| {
+        closed(
+            gateway,
+            format!("GET {target} HTTP/1.1\r\n{host}{headers}\r\n").as_bytes(),
+        )
+    };
+    let not_found = |answer: &[u8], what: &str| {
+        assert_eq!(status(answer), 404, "{what}: {}", text(answer));
+        assert_eq!(body(answer), r#"{"error":"not found"}"#, "{what}");
+        assert!(
+            !text(answer).to_ascii_lowercase().contains("set-cookie"),
+            "{what}: {}",
+            text(answer)
+        );
+    };
+    let last = if key.ends_with('0') { '1' } else { '0' };
+    let wrong = format!("{}{last}", &key[..63]);
+
+    // Opening: only with the key; without it, nothing to tell, not even
+    // what is malformed.
+    let open = format!("/__gentle/open?machine=this&port={up}");
+    for query in [
+        String::new(),
+        format!("&key={wrong}"),
+        "&key=".to_string(),
+        format!("&key={}", &key[..32]),
+        format!("&key={key}0"),
+        format!("&key={}", key.to_ascii_uppercase()),
+        format!("&Key={key}"),
+    ] {
+        not_found(&get(&format!("{open}{query}"), ""), &query);
+    }
+    not_found(&get("/__gentle/open?machine=this&port=x", ""), "malformed");
+    not_found(
+        &get(&open, &format!("Cookie: __gentle_key={key}\r\n")),
+        "the key as a cookie",
+    );
+    let answer = get(&format!("{open}&key={key}"), "");
+    let said = text(&answer);
+    assert_eq!(status(&answer), 303, "{said}");
+    assert!(
+        said.contains(&format!(
+            "\r\nSet-Cookie: __gentle_target={}; Path=/; HttpOnly; SameSite=Lax\r\n",
+            signed_target(&key, "this", up)
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "\r\nSet-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax\r\n"
+        )),
+        "{said}"
+    );
+    // Behind tailscale serve's HTTPS, only over HTTPS.
+    let answer = get(&format!("{open}&key={key}"), "X-Forwarded-Proto: https\r\n");
+    assert!(
+        text(&answer).contains(&format!(
+            "\r\nSet-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax; Secure\r\n"
+        )),
+        "{}",
+        text(&answer)
+    );
+
+    // A preview chosen, but no key, or another: nothing forwarded, by any
+    // method, a WebSocket neither.
+    let target = format!("__gentle_target={}", signed_target(&key, "this", up));
+    for cookie in [
+        format!("Cookie: {target}\r\n"),
+        format!("Cookie: {target}; __gentle_key={wrong}\r\n"),
+        format!("Cookie: {target}; __gentle_key=\r\n"),
+        format!("Cookie: {target}; x__gentle_key={key}\r\n"),
+        format!("Cookie: {target}; __gentle_key={}\r\n", &key[..63]),
+    ] {
+        not_found(&get("/", &cookie), &cookie);
+        not_found(&get(&format!("/?key={key}"), &cookie), &cookie);
+        not_found(
+            &get(
+                "/hmr",
+                &format!("{cookie}Upgrade: websocket\r\nConnection: Upgrade\r\n"),
+            ),
+            &cookie,
+        );
+        not_found(
+            &closed(
+                gateway,
+                format!("POST /api HTTP/1.1\r\n{host}{cookie}Content-Length: 5\r\n\r\nhello")
+                    .as_bytes(),
+            ),
+            &cookie,
+        );
+    }
+    upstream.untouched();
+    // Health and the picker reveal nothing: no key needed.
+    let answer = get("/__gentle/health", "");
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+    let answer = get("/__gentle/picker.js", "");
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+
+    // With the key: forwarded without it, other cookies kept; in a Cookie
+    // header of its own too.
+    let answer = get(
+        "/x",
+        &format!("Cookie: a=1; __gentle_key={key}; {target}; b=2\r\n"),
+    );
+    assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+    let forwarded = upstream.next();
+    assert!(
+        forwarded.contains("\r\nCookie: a=1; b=2\r\n"),
+        "{forwarded}"
+    );
+    assert!(!forwarded.contains(&key), "{forwarded}");
+    let answer = get(
+        "/x",
+        &format!("Cookie: {target}\r\nCookie: __gentle_key={key}\r\n"),
+    );
+    assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+    let forwarded = upstream.next();
+    assert!(!forwarded.contains("Cookie"), "{forwarded}");
+    let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        socket,
+        "GET /hmr HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; {target}\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    )
+    .unwrap();
+    assert!(read_some(&mut socket, "hello").starts_with("HTTP/1.1 101"));
+    assert!(!upstream.next().contains(&key));
+    drop(socket);
+
+    // Started again: the same key, the phone's cookie still good.
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    assert_eq!(key_of(&scratch), key);
+    let with = |key: &str| {
+        format!(
+            "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+            signed_target(key, "this", up)
+        )
+    };
+    assert_eq!(get("/x", &with(&key)), CLOSED_ANSWER);
+    upstream.next();
+
+    // Its file deleted: another key, and the old one is refused.
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    std::fs::remove_file(key_file(&scratch)).unwrap();
+    let _client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    let rotated = key_of(&scratch);
+    assert_ne!(rotated, key);
+    not_found(&get("/x", &with(&key)), "the old key");
+    not_found(&get(&format!("{open}&key={key}"), ""), "the old key");
+    // The preview chosen under the old key isn't one under the new.
+    let answer = get(
+        "/x",
+        &format!("Cookie: __gentle_key={rotated}; {target}\r\n"),
+    );
+    assert_eq!(status(&answer), 409, "{}", text(&answer));
+    upstream.untouched();
+    assert_eq!(get("/x", &with(&rotated)), CLOSED_ANSWER);
+    upstream.next();
+    let mode = std::fs::metadata(key_file(&scratch))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+/// The preview is the one the gateway signed: a `__gentle_target` it didn't
+/// sign (a previewed page's script can set one for a path of its own, which
+/// the browser sends first) is passed over for the first one it did, and
+/// with none it signed no preview is chosen (409). Either way, nothing
+/// reaches the port a forged one names.
+#[test]
+fn the_gateway_previews_only_what_it_signed() {
+    let scratch = Scratch::new("gwsign");
+    let (real, other) = (Upstream::start(), Upstream::start());
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let get = |cookies: &str| {
+        closed(
+            gateway,
+            format!("GET /x HTTP/1.1\r\n{host}Cookie: __gentle_key={key}\r\n{cookies}\r\n")
+                .as_bytes(),
+        )
+    };
+    let chosen = signed_target(&key, "this", real.port);
+    let (_, signature) = chosen.rsplit_once(':').unwrap();
+    let last = if key.ends_with('0') { '1' } else { '0' };
+    let wrong = format!("{}{last}", &key[..63]);
+    let forged = [
+        // Unsigned, as a page's script can set it.
+        format!("this:{}", other.port),
+        // The real signature on another port.
+        format!("this:{}:{signature}", other.port),
+        // Signed with another key.
+        signed_target(&wrong, "this", other.port),
+    ];
+
+    // A forged one first, the gateway's own after it: the gateway's.
+    for forged in &forged {
+        for cookies in [
+            format!("Cookie: __gentle_target={forged}; __gentle_target={chosen}\r\n"),
+            format!("Cookie: __gentle_target={forged}\r\nCookie: __gentle_target={chosen}\r\n"),
+        ] {
+            let answer = get(&cookies);
+            assert_eq!(answer, CLOSED_ANSWER, "{cookies}: {}", text(&answer));
+            let forwarded = real.next();
+            assert!(
+                forwarded.starts_with(&format!(
+                    "GET /x HTTP/1.1\r\nHost: localhost:{}\r\n",
+                    real.port
+                )),
+                "{forwarded}"
+            );
+            assert!(!forwarded.contains("__gentle_target"), "{forwarded}");
+        }
+    }
+    other.untouched();
+
+    // Only forged ones: no preview chosen, and nothing forwarded.
+    let all = format!(
+        "Cookie: __gentle_target={}\r\n",
+        forged.join("; __gentle_target=")
+    );
+    for cookies in forged
+        .iter()
+        .map(|forged| format!("Cookie: __gentle_target={forged}\r\n"))
+        .chain([all])
+    {
+        let answer = get(&cookies);
+        assert_eq!(status(&answer), 409, "{cookies}: {}", text(&answer));
+        assert!(
+            body(&answer).contains("No preview is selected"),
+            "{}",
+            text(&answer)
+        );
+    }
+    real.untouched();
+    other.untouched();
+}
+
+/// The order the gateway checks a proxied request in: its `Origin` (403),
+/// then its key (404), then a preview it signed (409), each before anything
+/// is forwarded; a signature only as the gateway writes it (64 lowercase hex
+/// digits, of the machine and port exactly as written), and its cookies
+/// dropped however they are spaced or whether or not they carry a value.
+#[test]
+fn the_gateway_checks_origin_before_key_and_signatures_strictly() {
+    let scratch = Scratch::new("gwstrict");
+    let (real, other) = (Upstream::start(), Upstream::start());
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let get = |h: &str| {
+        closed(
+            gateway,
+            format!("GET /x HTTP/1.1\r\n{host}{h}\r\n").as_bytes(),
+        )
+    };
+    assert_eq!(status(&get("Origin: https://evil.example\r\n")), 403);
+    assert_eq!(status(&get("")), 404);
+    let chosen = signed_target(&key, "this", real.port);
+    let sig = signed_target(&key, "this", other.port);
+    let (_, sig) = sig.rsplit_once(':').unwrap();
+    for forged in [
+        format!("this:{}:{}", other.port, sig.to_ascii_uppercase()),
+        format!("this:{}:{}", other.port, &sig[..63]),
+        format!("this:{}:{sig}0", other.port),
+        format!("t%68is:{}:{sig}", other.port),
+        format!("this:0{}:{sig}", other.port),
+    ] {
+        let a = get(&format!(
+            "Cookie: __gentle_key={key}; __gentle_target={forged}\r\n"
+        ));
+        assert_eq!(status(&a), 409, "{forged}: {}", text(&a));
+    }
+    other.untouched();
+    let a = get(&format!(
+        "Cookie: a=1;__gentle_key={key};__gentle_target={chosen};b=2\r\n"
+    ));
+    assert_eq!(a, CLOSED_ANSWER);
+    assert!(real.next().contains("\r\nCookie: a=1; b=2\r\n"));
+    let a = get(&format!(
+        "Cookie: __gentle_key ={key}; __gentle_target ={chosen}; __gentle_key\r\n"
+    ));
+    assert_eq!(a, CLOSED_ANSWER);
+    assert!(!real.next().to_ascii_lowercase().contains("cookie"));
+}
+
+/// No service worker runs through the gateway: a request that says it
+/// fetches one (`Service-Worker`, any case, any value, as browsers send
+/// `Service-Worker: script` for a worker's script) gets 403 once let in,
+/// keyed and with a preview chosen, and nothing reaches the dev server. A
+/// worker at the gateway's root would see the key in the phone's next
+/// `/__gentle/open`. The same request without it is the preview's.
+#[test]
+fn the_gateway_runs_no_service_worker() {
+    let scratch = Scratch::new("gwsw");
+    let upstream = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let target = signed_target(&key, "this", upstream.port);
+    let get = |headers: &str| {
+        closed(
+            gateway,
+            format!("GET /sw.js HTTP/1.1\r\n{host}{headers}\r\n").as_bytes(),
+        )
+    };
+    let keyed = format!("Cookie: __gentle_key={key}; __gentle_target={target}\r\n");
+    for worker in [
+        "Service-Worker: script\r\n",
+        "service-worker: script\r\n",
+        "SERVICE-WORKER: anything\r\n",
+        "Service-Worker:\r\n",
+    ] {
+        let answer = get(&format!("{keyed}{worker}"));
+        assert_eq!(status(&answer), 403, "{worker}: {}", text(&answer));
+        assert_eq!(
+            body(&answer),
+            r#"{"error":"service workers don't run in previews"}"#,
+            "{worker}"
+        );
+        // Its WebSocket neither.
+        let answer = get(&format!(
+            "{keyed}{worker}Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        ));
+        assert_eq!(status(&answer), 403, "{worker}: {}", text(&answer));
+    }
+    // The checks before it come first: another site's, no key, no preview.
+    let worker = "Service-Worker: script\r\n";
+    let answer = get(&format!("{keyed}Origin: https://evil.example\r\n{worker}"));
+    assert_eq!(status(&answer), 403, "{}", text(&answer));
+    assert_eq!(
+        body(&answer),
+        r#"{"error":"the gateway answers only its own pages"}"#
+    );
+    let answer = get(&format!("Cookie: __gentle_target={target}\r\n{worker}"));
+    assert_eq!(status(&answer), 404, "{}", text(&answer));
+    let answer = get(&format!("Cookie: __gentle_key={key}\r\n{worker}"));
+    assert_eq!(status(&answer), 409, "{}", text(&answer));
+    upstream.untouched();
+
+    let answer = get(&keyed);
+    assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+    let forwarded = upstream.next();
+    assert!(
+        forwarded.starts_with(&format!(
+            "GET /sw.js HTTP/1.1\r\nHost: localhost:{}\r\n",
+            upstream.port
+        )),
+        "{forwarded}"
+    );
+}
+
+/// A connection carries one request after another while the request lets
+/// it (HTTP/1.1 without `Connection: close`) and its answer's end is known
+/// (by length, chunked, or no body): each answer passed on without
+/// `Connection: close`, each request checked anew as the first was, sent
+/// once the last was answered or all at once (pipelined). Any refusal
+/// closes it, and no request behind it gets past its checks. It also closes
+/// after an answer that ends only with its close, an HTTP/1.0 request or
+/// answer, an upgrade, the gateway's own answers, and once idle for 5 s.
+#[test]
+fn the_gateway_keeps_a_connection_and_checks_every_request_on_it() {
+    let scratch = Scratch::new("gwkeep");
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let _client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let chosen = signed_target(&key, "this", up);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let keyed = format!("Cookie: a=1; __gentle_key={key}; __gentle_target={chosen}\r\n");
+    let request = |method: &str, path: &str, more: &str| {
+        format!("{method} {path} HTTP/1.1\r\n{host}{keyed}{more}\r\n")
+    };
+    let forwarded = |method: &str, path: &str, more: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost:{up}\r\nCookie: a=1\r\n{more}\
+             Connection: close\r\n\r\n"
+        )
+    };
+    let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n\
+                   3;x=y\r\nabc\r\n0\r\nX-Trailer: t\r\n\r\n";
+    let length = "Content-Length: 5\r\n";
+    let by_chunks = "Transfer-Encoding: chunked\r\n";
+
+    // One after another on one connection, each forwarded as made on this
+    // machine and answered, the connection kept.
+    let mut socket = connect(gateway);
+    for (sent, answer, reached) in [
+        (
+            request("GET", "/keepalive", ""),
+            kept.to_string(),
+            forwarded("GET", "/keepalive", ""),
+        ),
+        (
+            request("GET", "/chunked", ""),
+            chunked.to_string(),
+            forwarded("GET", "/chunked", ""),
+        ),
+        (
+            format!("{}hello", request("POST", "/keepalive", length)),
+            kept.to_string(),
+            format!("{}hello", forwarded("POST", "/keepalive", length)),
+        ),
+        (
+            format!(
+                "{}5\r\nhello\r\n0\r\n\r\n",
+                request("POST", "/keepalive", by_chunks)
+            ),
+            kept.to_string(),
+            format!(
+                "{}5\r\nhello\r\n0\r\n\r\n",
+                forwarded("POST", "/keepalive", by_chunks)
+            ),
+        ),
+        (
+            request("HEAD", "/keepalive", ""),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\n".to_string(),
+            forwarded("HEAD", "/keepalive", ""),
+        ),
+    ] {
+        socket.write_all(sent.as_bytes()).unwrap();
+        assert_eq!(read_exactly(&mut socket, answer.len()), answer);
+        assert_eq!(upstream.next(), reached);
+        open_and_quiet(&mut socket);
+    }
+    // All at once: each in turn.
+    let mut socket = connect(gateway);
+    socket
+        .write_all(
+            format!(
+                "{}{}{}",
+                request("GET", "/keepalive", ""),
+                request("GET", "/chunked", ""),
+                request("GET", "/keepalive", "")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let all = format!("{kept}{chunked}{kept}");
+    assert_eq!(read_exactly(&mut socket, all.len()), all);
+    for path in ["/keepalive", "/chunked", "/keepalive"] {
+        assert_eq!(upstream.next(), forwarded("GET", path, ""));
+    }
+    open_and_quiet(&mut socket);
+    drop(socket);
+
+    // Behind a good request, one that isn't let in alone: refused, the
+    // connection closed, nothing of it forwarded; sent once the first was
+    // answered, or right behind it.
+    let last = if key.ends_with('0') { '1' } else { '0' };
+    let wrong = format!("{}{last}", &key[..63]);
+    let other = free_port();
+    let cookie = |key: &str, target: &str| {
+        format!(
+            "GET /x HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={target}\r\n\r\n"
+        )
+    };
+    for (bad, refused) in [
+        (
+            format!("GET /x HTTP/1.1\r\n{host}Cookie: __gentle_target={chosen}\r\n\r\n"),
+            refusal(404, "not found"),
+        ),
+        (cookie(&wrong, &chosen), refusal(404, "not found")),
+        (
+            request("GET", "/x", "Origin: https://evil.example\r\n"),
+            refusal(403, "the gateway answers only its own pages"),
+        ),
+        (cookie(&key, &format!("this:{other}")), no_preview()),
+        (
+            cookie(&key, &signed_target(&wrong, "this", other)),
+            no_preview(),
+        ),
+        (
+            cookie(&key, &signed_target(&key, "this", phone)),
+            refusal(403, &format!("port {phone} is not a preview")),
+        ),
+        (
+            request("GET", "/sw.js", "Service-Worker: script\r\n"),
+            refusal(403, "service workers don't run in previews"),
+        ),
+        (
+            request("POST", "/x", "Content-Length: 5\r\nContent-Length: 6\r\n"),
+            refusal(400, "a body whose length can't be told"),
+        ),
+        (
+            request(
+                "POST",
+                "/x",
+                "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+            ),
+            refusal(400, "a body whose length can't be told"),
+        ),
+        (
+            format!("GET http://127.0.0.1:{up}/ HTTP/1.1\r\n{host}{keyed}\r\n"),
+            refusal(400, "only a path on this server is served"),
+        ),
+    ] {
+        let first = request("GET", "/keepalive", "");
+        // One more behind it, which must never be read either.
+        let behind = request("GET", "/keepalive", "");
+        let answer = closed(gateway, format!("{first}{bad}{behind}").as_bytes());
+        assert_eq!(text(&answer), format!("{kept}{refused}"), "{bad}");
+        assert_eq!(upstream.next(), forwarded("GET", "/keepalive", ""), "{bad}");
+
+        let mut socket = connect(gateway);
+        socket.write_all(first.as_bytes()).unwrap();
+        assert_eq!(read_exactly(&mut socket, kept.len()), kept);
+        assert_eq!(upstream.next(), forwarded("GET", "/keepalive", ""), "{bad}");
+        socket.write_all(bad.as_bytes()).unwrap();
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).unwrap();
+        assert_eq!(text(&rest), refused, "{bad}");
+    }
+    upstream.untouched();
+
+    // Closed after the answer, the request behind it never read: one that
+    // ends only with its close, `Connection: close`, HTTP/1.0 either way,
+    // an upgrade the dev server refused, the gateway's own answers.
+    let behind = request("GET", "/keepalive", "");
+    let closed_keep = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok";
+    for (sent, expected, forwards) in [
+        (
+            request("GET", "/until-closed", ""),
+            text(CLOSED_ANSWER),
+            true,
+        ),
+        (
+            request("GET", "/keepalive", "Connection: close\r\n"),
+            closed_keep.to_string(),
+            true,
+        ),
+        (
+            request("GET", "/keepalive", "Connection: keep-alive, Close\r\n"),
+            closed_keep.to_string(),
+            true,
+        ),
+        (
+            format!("GET /keepalive HTTP/1.0\r\n{host}{keyed}\r\n"),
+            closed_keep.to_string(),
+            true,
+        ),
+        (
+            request("GET", "/http10", ""),
+            "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok".to_string(),
+            true,
+        ),
+        (
+            request(
+                "GET",
+                "/no-upgrade",
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_string(),
+            true,
+        ),
+        (
+            request("GET", "/__gentle/health", ""),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\
+             Cache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                .to_string(),
+            false,
+        ),
+    ] {
+        let answer = closed(gateway, format!("{sent}{behind}").as_bytes());
+        assert_eq!(text(&answer), expected, "{sent}");
+        if forwards {
+            let reached = upstream.next();
+            let line = sent.split(" HTTP/").next().unwrap();
+            assert!(
+                reached.starts_with(&format!("{line} HTTP/1.1\r\n")),
+                "{reached}"
+            );
+        }
+        upstream.untouched();
+    }
+
+    // Idle for 5 s once answered: closed, with nothing said.
+    let mut socket = connect(gateway);
+    socket
+        .write_all(request("GET", "/keepalive", "").as_bytes())
+        .unwrap();
+    assert_eq!(read_exactly(&mut socket, kept.len()), kept);
+    upstream.next();
+    let began = Instant::now();
+    let mut rest = Vec::new();
+    socket.read_to_end(&mut rest).unwrap();
+    assert_eq!(text(&rest), "");
+    let idle = began.elapsed();
+    assert!(
+        idle >= Duration::from_secs(4) && idle < Duration::from_secs(15),
+        "{idle:?}"
+    );
+}
+
+/// The dev server must begin its answer within the gateway's deadline (5
+/// minutes; a debug build's server takes another from
+/// `GENTLE_SHELL_SERVER_TEST_GATEWAY_ANSWER_MS`, 3 s here): past it, 504
+/// and its connection closed. The deadline starts once the request is all
+/// sent, so an upload that takes longer is still answered. A client that
+/// says it sends no more (a half-close) while it waits is taken as gone:
+/// its dev server's connection is closed and it gets no answer.
+#[test]
+fn the_gateway_answers_504_past_its_deadline_counted_from_the_whole_request() {
+    let scratch = Scratch::new("gwlate");
+    let upstream = Upstream::start();
+    // Takes requests and never answers; counts those to `/late` (not
+    // another server's probes) and their connections closed.
+    let (listener, silent) = bind_free();
+    let counter = || Arc::new(AtomicUsize::new(0));
+    let (heard, ended) = (counter(), counter());
+    let (hearing, ending) = (heard.clone(), ended.clone());
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let (heard, ended) = (hearing.clone(), ending.clone());
+            std::thread::spawn(move || {
+                let Some((head, _)) = read_request(&mut socket, &mut Vec::new()) else {
+                    return;
+                };
+                if !head.starts_with("GET /late ") {
+                    return;
+                }
+                heard.fetch_add(1, Ordering::SeqCst);
+                let mut chunk = [0u8; 1024];
+                while matches!(socket.read(&mut chunk), Ok(read) if read > 0) {}
+                ended.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let (phone, gateway) = (free_port(), free_port());
+    let _client = serve(
+        &scratch,
+        phone,
+        gateway,
+        &["--web-local"],
+        &[(
+            "GENTLE_SHELL_SERVER_TEST_GATEWAY_ANSWER_MS",
+            PathBuf::from("3000"),
+        )],
+    );
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let late = format!(
+        "GET /late HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
+        signed_target(&key, "this", silent)
+    );
+
+    let began = Instant::now();
+    let answer = closed(gateway, late.as_bytes());
+    assert_eq!(
+        text(&answer),
+        refusal(
+            504,
+            &format!("port {silent} of this machine did not begin its answer within 3 seconds")
+        )
+    );
+    assert!(began.elapsed() >= Duration::from_secs(3));
+    wait_for(
+        "the late dev server's connection closing",
+        Duration::from_secs(10),
+        || ended.load(Ordering::SeqCst) == 1,
+    );
+
+    // Said it sends no more: gone, never answered, the dev server's
+    // connection closed (before the deadline, or it would get 504).
+    let mut socket = connect(gateway);
+    socket.write_all(late.as_bytes()).unwrap();
+    wait_for(
+        "the request reaching the dev server",
+        Duration::from_secs(10),
+        || heard.load(Ordering::SeqCst) == 2,
+    );
+    socket.shutdown(Shutdown::Write).unwrap();
+    let mut rest = Vec::new();
+    socket.read_to_end(&mut rest).unwrap();
+    assert_eq!(text(&rest), "");
+    wait_for(
+        "the left request's dev server connection closing",
+        Duration::from_secs(10),
+        || ended.load(Ordering::SeqCst) == 2,
+    );
+
+    // An upload that takes longer than the deadline: answered.
+    let mut socket = connect(gateway);
+    socket
+        .write_all(
+            format!(
+                "POST /keepalive HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+                 Content-Length: 10\r\nConnection: close\r\n\r\nhello",
+                signed_target(&key, "this", upstream.port)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(4500));
+    socket.write_all(b"world").unwrap();
+    let mut answer = Vec::new();
+    socket.read_to_end(&mut answer).unwrap();
+    assert_eq!(
+        text(&answer),
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok"
+    );
+    assert!(upstream.next().ends_with("\r\n\r\nhelloworld"));
+}
+
+/// An interim answer (1xx) isn't the answer: once passed on, the final one
+/// not beginning in time still gets 504, and its connection closed.
+#[test]
+fn the_gateway_answers_504_after_an_interim_answer_too() {
+    let scratch = Scratch::new("gwinterim");
+    let interim = |path: &str| match path {
+        "/hinted" => "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n",
+        _ => "HTTP/1.1 100 Continue\r\n\r\n",
+    };
+    let (port, _heads, ended) = dev_server(move |path, _| interim(path).into());
+    let gateway = free_port();
+    let _client = serve(
+        &scratch,
+        free_port(),
+        gateway,
+        &["--web-local"],
+        &[(
+            "GENTLE_SHELL_SERVER_TEST_GATEWAY_ANSWER_MS",
+            PathBuf::from("1000"),
+        )],
+    );
+    let key = key_of(&scratch);
+    for (at, path) in ["/hinted", "/continued"].into_iter().enumerate() {
+        let answer = closed(
+            gateway,
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+                 Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
+                signed_target(&key, "this", port)
+            )
+            .as_bytes(),
+        );
+        let late = format!("port {port} of this machine did not begin its answer within 1 second");
+        assert_eq!(
+            text(&answer),
+            format!("{}{}", interim(path), refusal(504, &late))
+        );
+        wait_for(
+            "the late dev server's connection closing",
+            Duration::from_secs(10),
+            || ended.load(Ordering::SeqCst) == at + 1,
+        );
+    }
+}
+
+/// A chunked body that isn't one (a size that isn't a number, or a size's
+/// line too long): the request is refused at once, the client told why, the
+/// dev server's connection closed though it still waits for the rest, and
+/// nothing behind it read. Nor does it cut an answer already begun.
+#[test]
+fn the_gateway_cuts_the_dev_server_when_a_body_can_t_be_passed_on() {
+    let scratch = Scratch::new("gwbadbody");
+    // Waits for the whole request, but on `/early`, answered at its head;
+    // counts the connections closed.
+    let (listener, port) = bind_free();
+    let (heard, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (hearing, ending) = (heard.clone(), ended.clone());
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let (heard, ended, released) = (hearing.clone(), ending.clone(), released.clone());
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) {
+                        Ok(read @ 1..) => got.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let got = text(&got);
+                if !got.starts_with("POST /") {
+                    return;
+                }
+                heard.fetch_add(1, Ordering::SeqCst);
+                if got.starts_with("POST /early ") {
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nte");
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(60));
+                    let _ = socket.write_all(b"xt");
+                }
+                while matches!(socket.read(&mut chunk), Ok(read) if read > 0) {}
+                ended.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let post = |path: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+             Transfer-Encoding: chunked\r\n\r\n",
+            signed_target(&key, "this", port)
+        )
+    };
+    // The client keeps its connection open: only the refusal closes it.
+    let endless = format!("5;{}", "x".repeat(9000));
+    for (at, bad) in ["zz\r\n", &endless].into_iter().enumerate() {
+        let mut socket = connect(gateway);
+        socket.write_all(post("/wait").as_bytes()).unwrap();
+        wait_for(
+            "the request reaching the dev server",
+            Duration::from_secs(10),
+            || heard.load(Ordering::SeqCst) == at + 1,
+        );
+        socket.write_all(bad.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).unwrap();
+        assert_eq!(
+            text(&answer),
+            refusal(400, "the request's chunked body is malformed")
+        );
+        wait_for(
+            "the dev server's connection closing",
+            Duration::from_secs(10),
+            || ended.load(Ordering::SeqCst) == at + 1,
+        );
+    }
+
+    let mut socket = connect(gateway);
+    socket.write_all(post("/early").as_bytes()).unwrap();
+    let begun = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nCache-Control: no-store\r\n\
+                 Connection: close\r\n\r\nte";
+    assert_eq!(read_exactly(&mut socket, begun.len()), begun);
+    socket.write_all(b"zz\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    release.send(()).unwrap();
+    let mut rest = Vec::new();
+    socket.read_to_end(&mut rest).unwrap();
+    assert_eq!(text(&rest), "xt");
+}
+
+/// A dev server that waits for the whole of each `POST`, answering at its
+/// head an interim 100 to `/continue` and part of its answer to `/early`:
+/// its port, and how many of its connections were closed.
+fn waiting_for_bodies() -> (u16, Arc<AtomicUsize>) {
+    let (listener, port) = bind_free();
+    let ended = Arc::new(AtomicUsize::new(0));
+    let ending = ended.clone();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let ended = ending.clone();
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) {
+                        Ok(read @ 1..) => got.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let got = text(&got);
+                if !got.starts_with("POST /") {
+                    return;
+                }
+                if got.starts_with("POST /continue ") {
+                    let _ = socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                } else if got.starts_with("POST /early ") {
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nte");
+                }
+                while matches!(socket.read(&mut chunk), Ok(read) if read > 0) {}
+                ended.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (port, ended)
+}
+
+/// A request whose body stops coming, its client still there (60 s; a debug
+/// build's server takes another from
+/// `GENTLE_SHELL_SERVER_TEST_GATEWAY_BODY_MS`, 1 s here), is over: the dev
+/// server's connection closed, the client told so once (408), or, when its
+/// answer already began, only closed; nothing behind it read. 128 of them
+/// keep no other out.
+#[test]
+fn the_gateway_lets_go_of_a_body_that_stops_coming() {
+    let scratch = Scratch::new("gwstall");
+    let (port, ended) = waiting_for_bodies();
+    let gateway = free_port();
+    let _client = serve(
+        &scratch,
+        free_port(),
+        gateway,
+        &["--web-local"],
+        &[(
+            "GENTLE_SHELL_SERVER_TEST_GATEWAY_BODY_MS",
+            PathBuf::from("1000"),
+        )],
+    );
+    let key = key_of(&scratch);
+    let post = |path: &str, more: &str| {
+        let mut socket = connect(gateway);
+        write!(
+            socket,
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={}\r\n{more}",
+            signed_target(&key, "this", port)
+        )
+        .unwrap();
+        socket
+    };
+    let refused = refusal(
+        408,
+        "nothing more of the request's body came within 1 second",
+    );
+    let (length, chunked) = (
+        "Content-Length: 10\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n",
+    );
+    for (at, (path, more, expected)) in [
+        ("/wait", format!("{length}hello"), refused.clone()),
+        ("/wait", format!("{chunked}5\r\nhel"), refused.clone()),
+        ("/wait", format!("{chunked}5\r\nhello\r\n"), refused.clone()),
+        ("/wait", length.to_string(), refused.clone()),
+        (
+            "/continue",
+            format!("Expect: 100-continue\r\n{length}"),
+            format!("HTTP/1.1 100 Continue\r\n\r\n{refused}"),
+        ),
+        (
+            "/early",
+            format!("{length}hello"),
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nCache-Control: no-store\r\n\
+             Connection: close\r\n\r\nte"
+                .to_string(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let began = Instant::now();
+        // Kept open: only the gateway closes it.
+        let mut socket = post(path, &more);
+        let mut answer = Vec::new();
+        let done = socket.read_to_end(&mut answer);
+        assert!(done.is_ok(), "{path} {more}: {done:?} {}", text(&answer));
+        assert_eq!(text(&answer), expected, "{path} {more}");
+        assert!(began.elapsed() >= Duration::from_secs(1), "{path} {more}");
+        wait_for(
+            "the dev server's connection closing",
+            Duration::from_secs(10),
+            || ended.load(Ordering::SeqCst) == at + 1,
+        );
+    }
+
+    let mut stalled: Vec<TcpStream> = (0..128)
+        .map(|_| post("/wait", &format!("{length}hello")))
+        .collect();
+    for socket in &mut stalled {
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).unwrap();
+        assert_eq!(text(&answer), refused);
+    }
+    // Their clients still there.
+    let health = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
+    wait_for("their places being free", Duration::from_secs(10), || {
+        text(&raw(gateway, &health)).starts_with("HTTP/1.1 200")
+    });
+    wait_for(
+        "the dev server's connections closing",
+        Duration::from_secs(10),
+        || ended.load(Ordering::SeqCst) == 6 + 128,
+    );
+}
+
+/// Only waiting for the client counts as its body having stopped (2 s
+/// here): one that keeps coming takes as long as it needs, however slowly;
+/// so does one the dev server is slow to take. Nor does it hold for a
+/// connection waiting for its next request.
+#[test]
+fn the_gateway_lets_a_body_that_keeps_coming_take_its_time() {
+    let scratch = Scratch::new("gwtrickle");
+    let upstream = Upstream::start();
+    let gateway = free_port();
+    let idle = Duration::from_secs(2);
+    let _client = serve(
+        &scratch,
+        free_port(),
+        gateway,
+        &["--web-local"],
+        &[(
+            "GENTLE_SHELL_SERVER_TEST_GATEWAY_BODY_MS",
+            PathBuf::from("2000"),
+        )],
+    );
+    let key = key_of(&scratch);
+    let post = |port: u16, path: &str, framing: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={}\r\n{framing}\r\n",
+            signed_target(&key, "this", port)
+        )
+    };
+    let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
+
+    // One connection, each body slower in all than what stops one.
+    let mut socket = connect(gateway);
+    for (framing, parts) in [
+        ("Content-Length: 10\r\n", vec!["1"; 10]),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            vec!["5", "\r\n", "he", "ll", "o", "\r", "\n", "0\r\n", "\r\n"],
+        ),
+    ] {
+        let began = Instant::now();
+        socket
+            .write_all(post(upstream.port, "/keepalive", framing).as_bytes())
+            .unwrap();
+        for part in &parts {
+            std::thread::sleep(Duration::from_millis(350));
+            socket.write_all(part.as_bytes()).unwrap();
+        }
+        assert!(began.elapsed() > idle);
+        assert_eq!(read_exactly(&mut socket, kept.len()), kept);
+        let reached = upstream.next();
+        assert!(reached.ends_with(&parts.concat()), "{reached}");
+        // Its next request, later than that.
+        std::thread::sleep(idle + Duration::from_secs(1));
+    }
+    open_and_quiet(&mut socket);
+
+    // More than the connections hold, a dev server that reads none of it
+    // for longer than that, then all.
+    const LENGTH: usize = 64 * 1024 * 1024;
+    let (listener, slow) = bind_free();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut got = vec![0u8; 64 * 1024];
+                let mut length = 0;
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut got[..1]).is_err() {
+                        return;
+                    }
+                    head.push(got[0]);
+                }
+                if !head.starts_with(b"POST /slow ") {
+                    return;
+                }
+                std::thread::sleep(idle * 2);
+                while length < LENGTH {
+                    match socket.read(&mut got) {
+                        Ok(read @ 1..) => length += read,
+                        _ => return,
+                    }
+                }
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            });
+        }
+    });
+    let mut socket = connect(gateway);
+    let began = Instant::now();
+    socket
+        .write_all(post(slow, "/slow", &format!("Content-Length: {LENGTH}\r\n")).as_bytes())
+        .unwrap();
+    socket.write_all(&vec![b'x'; LENGTH]).unwrap();
+    assert!(began.elapsed() >= idle, "it was all held on the way");
+    assert_eq!(read_exactly(&mut socket, kept.len()), kept);
+}
+
+/// A page that doesn't come whole within 2 s (a server rendering it as it
+/// goes) isn't held longer: what came of it is passed on then, as it came
+/// and without the picker, and the rest as it comes.
+#[test]
+fn the_gateway_passes_a_slow_page_on_as_it_comes() {
+    let scratch = Scratch::new("gwslow");
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    // Sends a page's head and first part at once, the rest once released.
+    let (listener, slow) = bind_free();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let first = "<html><head><title>s</title></head><body>first";
+    let rest = "then the rest</body></html>";
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let released = released.clone();
+            std::thread::spawn(move || {
+                let Some((head, _)) = read_request(&mut socket, &mut Vec::new()) else {
+                    return;
+                };
+                if !head.starts_with("GET /slow") {
+                    return;
+                }
+                let _ = socket.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n",
+                        first.len()
+                    )
+                    .as_bytes(),
+                );
+                let release = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60));
+                if release.is_ok() {
+                    let _ = socket
+                        .write_all(format!("{:x}\r\n{rest}\r\n0\r\n\r\n", rest.len()).as_bytes());
+                }
+                let mut chunk = [0u8; 1024];
+                while matches!(socket.read(&mut chunk), Ok(read) if read > 0) {}
+            });
+        }
+    });
+    let page = |target: &str| {
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={}\r\nSec-Fetch-Dest: document\r\n\
+             Connection: close\r\n\r\n",
+            signed_target(&key, "this", slow)
+        )
+    };
+
+    let begun = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{:x}\r\n{first}\r\n",
+        first.len()
+    );
+    let mut socket = connect(gateway);
+    let began = Instant::now();
+    socket.write_all(page("/slow").as_bytes()).unwrap();
+    assert_eq!(read_exactly(&mut socket, begun.len()), begun);
+    assert!(began.elapsed() >= Duration::from_millis(1500));
+    release.send(()).unwrap();
+    let mut more = Vec::new();
+    socket.read_to_end(&mut more).unwrap();
+    assert_eq!(
+        text(&more),
+        format!("{:x}\r\n{rest}\r\n0\r\n\r\n", rest.len())
+    );
+}
+
+/// A key written over the gateway's key file while it serves is taken up
+/// once phone access starts again (moved to another port here): the gateway
+/// starts again on its own port with the new key, and the old one is
+/// refused from then on.
+#[test]
+fn the_gateway_takes_up_its_key_changed_in_place() {
+    let scratch = Scratch::new("gwrekey");
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    let up = upstream.port;
+    let old = key_of(&scratch);
+    let new: String = old.chars().rev().collect();
+    assert_ne!(new, old);
+    std::fs::write(key_file(&scratch), &new).unwrap();
+    let get = |key: &str| {
+        closed(
+            gateway,
+            format!(
+                "GET /x HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+                 Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
+                signed_target(key, "this", up)
+            )
+            .as_bytes(),
+        )
+    };
+    // Until phone access starts again, the key the gateway started with.
+    assert_eq!(get(&old), CLOSED_ANSWER);
+    upstream.next();
+    assert_eq!(status(&get(&new)), 404);
+
+    let moved = free_port();
+    client.send(&json!({"type": "web", "port": moved})).unwrap();
+    let web = web_once(&client, Duration::from_secs(20), |web| web.port == moved);
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: true,
+            error: None
+        })
+    );
+    assert_eq!(key_of(&scratch), new);
+    assert_eq!(status(&get(&old)), 404);
+    assert_eq!(get(&new), CLOSED_ANSWER);
+    upstream.next();
+    upstream.untouched();
+}
+
+/// An answer framed both by chunks and by `Content-Length` ends where its
+/// chunks do (RFC 9112 §6.3): the gateway passes it on chunked only, its
+/// `Content-Length` left out, on a kept connection and a closing one
+/// alike, and the request after it on a kept connection gets its own
+/// answer whole.
+#[test]
+fn the_gateway_passes_an_answer_both_chunked_and_by_length_as_chunked_only() {
+    let scratch = Scratch::new("gwboth");
+    let upstream = Upstream::start();
+    let (_client, gateway) = serve_local(&scratch);
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let chosen = signed_target(&key, "this", up);
+    let request = |path: &str, more: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n{more}\r\n"
+        )
+    };
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
+    // What its chunks carry, as a client reads them.
+    let carried = |answer: &str| {
+        let (head, mut rest) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(
+            !head.to_ascii_lowercase().contains("content-length"),
+            "{head}"
+        );
+        let mut content = String::new();
+        loop {
+            let (size, after) = rest.split_once("\r\n").unwrap();
+            let size = usize::from_str_radix(size, 16).unwrap();
+            if size == 0 {
+                assert_eq!(after, "\r\n");
+                return content;
+            }
+            content.push_str(&after[..size]);
+            rest = after[size..].strip_prefix("\r\n").unwrap();
+        }
+    };
+
+    // Kept: one after the other, once each was answered.
+    let mut socket = connect(gateway);
+    socket
+        .write_all(request("/chunked-length", "").as_bytes())
+        .unwrap();
+    let answer = read_exactly(&mut socket, chunked.len());
+    assert_eq!(answer, chunked);
+    assert_eq!(carried(&answer), "hello");
+    assert!(
+        upstream
+            .next()
+            .starts_with("GET /chunked-length HTTP/1.1\r\n")
+    );
+    open_and_quiet(&mut socket);
+    socket
+        .write_all(request("/keepalive", "").as_bytes())
+        .unwrap();
+    assert_eq!(read_exactly(&mut socket, kept.len()), kept);
+    assert!(upstream.next().starts_with("GET /keepalive HTTP/1.1\r\n"));
+    open_and_quiet(&mut socket);
+    drop(socket);
+
+    // Kept: all at once.
+    let mut socket = connect(gateway);
+    socket
+        .write_all(
+            format!(
+                "{}{}",
+                request("/chunked-length", ""),
+                request("/keepalive", "")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let all = format!("{chunked}{kept}");
+    assert_eq!(read_exactly(&mut socket, all.len()), all);
+    assert!(
+        upstream
+            .next()
+            .starts_with("GET /chunked-length HTTP/1.1\r\n")
+    );
+    assert!(upstream.next().starts_with("GET /keepalive HTTP/1.1\r\n"));
+    open_and_quiet(&mut socket);
+    drop(socket);
+
+    // Closing.
+    let answer = closed(
+        gateway,
+        request("/chunked-length", "Connection: close\r\n").as_bytes(),
+    );
+    let answer = text(&answer);
+    assert_eq!(
+        answer,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n\
+         5\r\nhello\r\n0\r\n\r\n"
+    );
+    assert_eq!(carried(&answer), "hello");
+    assert!(
+        upstream
+            .next()
+            .starts_with("GET /chunked-length HTTP/1.1\r\n")
+    );
+    upstream.untouched();
+}
+
+/// Through `tailscale serve` (no `--web-local`), every request on a kept
+/// connection is let in anew as the first was: behind the owner's, one
+/// with no login, another's, an empty one, or naming another host is
+/// refused with 403 and its connection closed, whether it came right
+/// behind (pipelined) or once the first was answered; the dev server sees
+/// only the owner's.
+#[test]
+fn the_gateway_admits_every_request_on_a_kept_connection_anew() {
+    let scratch = Scratch::new("gwanew");
+    let tailscale = stand_in_tailscale(&scratch);
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let _client = serve(
+        &scratch,
+        phone,
+        gateway,
+        &[],
+        &[("GENTLE_SHELL_TAILSCALE", tailscale)],
+    );
+    let up = upstream.port;
+    let key = key_of(&scratch);
+    let cookie = format!(
+        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+        signed_target(&key, "this", up)
+    );
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let owner = "Tailscale-User-Login: me@example.com\r\n";
+    let good = format!("GET /keepalive HTTP/1.1\r\n{host}{owner}{cookie}\r\n");
+    let forwarded =
+        format!("GET /keepalive HTTP/1.1\r\nHost: localhost:{up}\r\nConnection: close\r\n\r\n");
+    let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
+    for (bad, why) in [
+        (
+            format!("GET /x HTTP/1.1\r\n{host}{cookie}\r\n"),
+            "phone access answers through tailscale serve, to this machine's owner",
+        ),
+        (
+            format!(
+                "GET /x HTTP/1.1\r\n{host}Tailscale-User-Login: you@example.com\r\n{cookie}\r\n"
+            ),
+            "you@example.com is not this machine's owner in Tailscale",
+        ),
+        (
+            format!("GET /x HTTP/1.1\r\n{host}Tailscale-User-Login: \r\n{cookie}\r\n"),
+            " is not this machine's owner in Tailscale",
+        ),
+        (
+            format!("GET /x HTTP/1.1\r\nHost: evil.example\r\n{owner}{cookie}\r\n"),
+            "phone access answers only as this machine or its own tailnet name",
+        ),
+    ] {
+        let refused = refusal(403, why);
+        // Right behind it, one more behind that, never read either.
+        let answer = closed(gateway, format!("{good}{bad}{good}").as_bytes());
+        assert_eq!(text(&answer), format!("{kept}{refused}"), "{bad}");
+        assert_eq!(upstream.next(), forwarded, "{bad}");
+        upstream.untouched();
+
+        // Once the first was answered.
+        let mut socket = connect(gateway);
+        socket.write_all(good.as_bytes()).unwrap();
+        assert_eq!(read_exactly(&mut socket, kept.len()), kept, "{bad}");
+        assert_eq!(upstream.next(), forwarded, "{bad}");
+        socket.write_all(bad.as_bytes()).unwrap();
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).unwrap();
+        assert_eq!(text(&rest), refused, "{bad}");
+        upstream.untouched();
+    }
+}
+
+/// A dev server that answers a POST before reading its body: the answer
+/// is passed on with `Connection: close` and the connection closed, since
+/// where the next request would begin isn't known yet; neither the rest of
+/// the body nor a request sent behind it reaches a dev server.
+#[test]
+fn the_gateway_closes_when_answered_before_the_body_came() {
+    let scratch = Scratch::new("gwearly");
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    // Answers as soon as a head came, then keeps everything each of its
+    // connections sends.
+    let (listener, early) = bind_free();
+    let heard = Arc::new(Mutex::new(Vec::<Arc<Mutex<Vec<u8>>>>::new()));
+    let hearing = heard.clone();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let got = Arc::new(Mutex::new(Vec::new()));
+            hearing.lock().unwrap().push(got.clone());
+            std::thread::spawn(move || {
+                let mut answered = false;
+                let mut chunk = [0u8; 4096];
+                while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                    let mut got = got.lock().unwrap();
+                    got.extend_from_slice(&chunk[..read]);
+                    if !answered && got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        answered = true;
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                }
+            });
+        }
+    });
+    let cookie = format!(
+        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+        signed_target(&key, "this", early)
+    );
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+
+    let mut socket = connect(gateway);
+    socket
+        .write_all(
+            format!("POST /early HTTP/1.1\r\n{host}{cookie}Content-Length: 10\r\n\r\nhello")
+                .as_bytes(),
+        )
+        .unwrap();
+    let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok";
+    assert_eq!(read_exactly(&mut socket, answer.len()), answer);
+    // The rest of the body, and a request behind it; may find it closed.
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = socket.write_all(format!("worldGET /behind HTTP/1.1\r\n{host}{cookie}\r\n").as_bytes());
+    let mut rest = Vec::new();
+    match socket.read_to_end(&mut rest) {
+        Ok(_) => assert_eq!(text(&rest), ""),
+        // Closed over bytes it never read: closed all the same.
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "{}",
+            text(&rest)
+        ),
+    }
+
+    std::thread::sleep(Duration::from_millis(500));
+    let heard: Vec<String> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|got| text(&got.lock().unwrap()))
+        .collect();
+    // Another server's probe may come too; only the POST is the gateway's.
+    assert_eq!(
+        heard
+            .iter()
+            .filter(|got| got.starts_with("POST /early "))
+            .count(),
+        1,
+        "{heard:?}"
+    );
+    for got in &heard {
+        assert!(
+            !got.contains("world") && !got.contains("/behind"),
+            "{heard:?}"
+        );
+    }
+}
+
+/// A stub dev server on a loopback port of its own that answers a request
+/// for a path with what `answer` says of it, once, then sends back what
+/// comes until its connection is closed: its port, each request's head and
+/// body as they came, and how many of its connections were closed.
+fn dev_server(
+    answer: impl Fn(&str, u16) -> Vec<u8> + Send + Sync + 'static,
+) -> (u16, mpsc::Receiver<String>, Arc<AtomicUsize>) {
+    let (listener, port) = bind_free();
+    let (sent, heads) = mpsc::channel();
+    let ended = Arc::new(AtomicUsize::new(0));
+    let (answer, ending) = (Arc::new(answer), ended.clone());
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let (answer, ended, sent) = (answer.clone(), ending.clone(), sent.clone());
+            std::thread::spawn(move || {
+                let Some((head, body)) = read_request(&mut socket, &mut Vec::new()) else {
+                    return;
+                };
+                let path = head.split(' ').nth(1).unwrap().to_string();
+                let _ = sent.send(format!("{head}{body}"));
+                let _ = socket.write_all(&answer(&path, port));
+                let mut chunk = [0u8; 1024];
+                while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                    if socket.write_all(&chunk[..read]).is_err() {
+                        break;
+                    }
+                }
+                ended.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (port, heads, ended)
+}
+
+/// Every preview has the same URLs, so a browser that stored one's answers
+/// would show them in another: each answer goes out with `Cache-Control:
+/// no-store` in place of the dev server's own caching headers, whatever its
+/// status, a refused upgrade's too. The rest of its headers stay. Nor is
+/// what it stored before asked about again (`If-None-Match`,
+/// `If-Modified-Since`, on `GET` and `HEAD`): it may be another preview's.
+/// On any other method they say when to write, and reach the dev server.
+#[test]
+fn the_gateway_lets_no_browser_store_a_preview() {
+    let scratch = Scratch::new("gwstore");
+    let (port, heads, _) = dev_server(|path, _| {
+        match path {
+            "/app.js" => {
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=3600\r\nETag: \"a\"\r\n\
+                 EXPIRES: Thu, 01 Jan 2099 00:00:00 GMT\r\npragma: cache\r\n\
+                 cache-control: immutable\r\nContent-Length: 2\r\n\r\nok"
+            }
+            "/same" => {
+                "HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\nCache-Control: max-age=60\r\n\r\n"
+            }
+            "/broken" => {
+                "HTTP/1.1 500 Internal Server Error\r\nExpires: 0\r\nContent-Length: 2\r\n\r\nno"
+            }
+            "/ws" => {
+                "HTTP/1.1 404 Not Found\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\n\r\n"
+            }
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        }
+        .into()
+    });
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let ask = |method: &str, path: &str, more: &str| {
+        let answer = closed(
+            gateway,
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+                 Cookie: __gentle_key={key}; __gentle_target={}\r\n{more}\r\n",
+                signed_target(&key, "this", port)
+            )
+            .as_bytes(),
+        );
+        text(&answer)
+    };
+    let get = |path: &str, more: &str| ask("GET", path, more);
+    let close = "Connection: close\r\n";
+    let none = "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+    assert_eq!(
+        get("/app.js", close),
+        format!("HTTP/1.1 200 OK\r\nETag: \"a\"\r\nContent-Length: 2\r\n{none}ok")
+    );
+    heads.recv().unwrap();
+    assert_eq!(
+        get(
+            "/same",
+            &format!(
+                "If-None-Match: \"a\"\r\nif-modified-since: Thu, 01 Jan 2026 00:00:00 GMT\r\n\
+                 X-Kept: 1\r\n{close}"
+            )
+        ),
+        format!("HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n{none}")
+    );
+    assert_eq!(
+        heads.recv().unwrap(),
+        format!(
+            "GET /same HTTP/1.1\r\nHost: localhost:{port}\r\nX-Kept: 1\r\n\
+             Connection: close\r\n\r\n"
+        )
+    );
+    let conditions = "If-None-Match: *\r\nIf-Modified-Since: Thu, 01 Jan 2026 00:00:00 GMT\r\n";
+    for (method, reached) in [
+        ("HEAD", ""),
+        ("PUT", conditions),
+        ("PATCH", conditions),
+        ("DELETE", conditions),
+    ] {
+        let answer = ask(method, "/", &format!("{conditions}{close}"));
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert_eq!(
+            heads.recv().unwrap(),
+            format!(
+                "{method} / HTTP/1.1\r\nHost: localhost:{port}\r\n{reached}\
+                 Connection: close\r\n\r\n"
+            )
+        );
+    }
+    assert_eq!(
+        get("/broken", close),
+        format!("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n{none}no")
+    );
+    assert_eq!(
+        get("/ws", "Upgrade: websocket\r\nConnection: Upgrade\r\n"),
+        format!("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{none}")
+    );
+    assert_eq!(
+        get("/", close),
+        format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{none}ok")
+    );
+}
+
+/// A redirect to the dev server itself, as this machine names it, would
+/// send the phone to its own loopback: it goes to that path on the gateway,
+/// and never to another host by it. One anywhere else is untouched.
+#[test]
+fn the_gateway_brings_a_dev_server_s_own_redirects_back_to_itself() {
+    let scratch = Scratch::new("gwmoved");
+    // What the dev server on `{port}` says, and what the phone gets; none:
+    // the same.
+    let cases = [
+        ("http://localhost:{port}/login?a=1#b", Some("/login?a=1#b")),
+        ("HTTP://LocalHost:{port}/login", Some("/login")),
+        ("http://127.0.0.1:{port}", Some("/")),
+        ("http://[::1]:{port}?a=1", Some("/?a=1")),
+        // `//evil.example` would be another host's.
+        (
+            "http://localhost:{port}//evil.example/",
+            Some("/.//evil.example/"),
+        ),
+        (
+            "http://localhost:{port}/\\evil.example/",
+            Some("/./\\evil.example/"),
+        ),
+        (
+            "http://localhost:{port}/\t/evil.example/",
+            Some("/./\t/evil.example/"),
+        ),
+        ("/login", None),
+        ("login", None),
+        ("https://example.com/login", None),
+        ("http://example.com:{port}/login", None),
+        ("http://localhost.example.com:{port}/login", None),
+        ("http://localhost:{port}@example.com/login", None),
+        ("http://localhost:{port}\\@example.com/login", None),
+        ("http://localhost:{port}0/login", None),
+        ("http://localhost:1/login", None),
+        ("http://localhost/login", None),
+        // The same port, however written, and by HTTPS too.
+        ("http://localhost:0{port}/login", Some("/login")),
+        ("https://localhost:{port}/login", Some("/login")),
+        ("https://localhost/login", None),
+    ];
+    let (port, _heads, _) = dev_server(move |path, port| {
+        let at: usize = path[1..].parse().unwrap();
+        let location = cases[at].0.replace("{port}", &port.to_string());
+        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+            .into_bytes()
+    });
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    for (at, (location, expected)) in cases.iter().enumerate() {
+        let answer = closed(
+            gateway,
+            format!(
+                "GET /{at} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+                 Cookie: __gentle_key={key}; __gentle_target={}\r\nConnection: close\r\n\r\n",
+                signed_target(&key, "this", port)
+            )
+            .as_bytes(),
+        );
+        let answer = text(&answer);
+        let said = answer
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: "))
+            .unwrap_or_else(|| panic!("no Location: {answer}"));
+        let same = location.replace("{port}", &port.to_string());
+        assert_eq!(
+            said,
+            expected.map_or(same.as_str(), |path| path),
+            "{location}"
+        );
+    }
+}
+
+/// The headers a `Connection` names are that connection's alone: neither
+/// the dev server nor the phone gets the other's, on an upgrade either,
+/// whose own headers go along so it still upgrades, in however many
+/// `Connection` fields it asks. Naming `Host` or what frames a body drops
+/// neither.
+#[test]
+fn the_gateway_drops_the_headers_a_connection_names() {
+    let scratch = Scratch::new("gwhop");
+    let (port, heads, _) = dev_server(|path, _| {
+        match path {
+            "/ws" => {
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade, X-Hop\r\nX-Hop: up\r\nSec-WebSocket-Accept: s\r\n\r\nhello"
+            }
+            _ => {
+                "HTTP/1.1 200 OK\r\nX-Hop: up\r\nConnection: x-hop, Content-Length\r\n\
+                 Connection: X-Other\r\nX-Other: up\r\nX-Kept: 1\r\nContent-Length: 2\r\n\r\nok"
+            }
+        }
+        .into()
+    });
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!(
+        "Host: 127.0.0.1:{gateway}\r\nCookie: __gentle_key={key}; __gentle_target={}\r\n",
+        signed_target(&key, "this", port)
+    );
+    let answer = closed(
+        gateway,
+        format!(
+            "POST / HTTP/1.1\r\n{host}Connection: X-Hop, close, Host, Content-Length\r\n\
+             x-hop: down\r\nConnection: X-Other\r\nX-Other: down\r\nX-Kept: 1\r\n\
+             Content-Length: 5\r\n\r\nhello"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        text(&answer),
+        "HTTP/1.1 200 OK\r\nX-Kept: 1\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\
+         Connection: close\r\n\r\nok"
+    );
+    assert_eq!(
+        heads.recv().unwrap(),
+        format!(
+            "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nX-Kept: 1\r\nContent-Length: 5\r\n\
+             Connection: close\r\n\r\nhello"
+        )
+    );
+
+    for asked in [
+        "Connection: X-Hop, Upgrade\r\n",
+        "Connection: X-Hop\r\nconnection: Upgrade\r\n",
+    ] {
+        let mut socket = connect(gateway);
+        write!(
+            socket,
+            "GET /ws HTTP/1.1\r\n{host}Upgrade: websocket\r\n{asked}\
+             X-Hop: down\r\nSec-WebSocket-Key: k\r\n\r\n"
+        )
+        .unwrap();
+        let upgraded = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                        Connection: Upgrade, X-Hop\r\nSec-WebSocket-Accept: s\r\n\r\nhello";
+        assert_eq!(read_exactly(&mut socket, upgraded.len()), upgraded);
+        assert_eq!(
+            heads.recv().unwrap(),
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nUpgrade: websocket\r\n\
+                 {asked}Sec-WebSocket-Key: k\r\n\r\n"
+            )
+        );
+        socket.write_all(b"both ways").unwrap();
+        assert_eq!(read_exactly(&mut socket, 9), "both ways");
+    }
+}
+
+/// An answer's header that isn't text passes on byte for byte.
+#[test]
+fn the_gateway_passes_an_answer_s_header_that_is_not_text() {
+    let scratch = Scratch::new("gwbytes");
+    let (port, _heads, _) = dev_server(|_, _| {
+        b"HTTP/1.1 200 OK\r\nX-Label: a\xff\xfe\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    });
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let answer = closed(
+        gateway,
+        format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={}\r\nConnection: close\r\n\r\n",
+            signed_target(&key, "this", port)
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        answer,
+        b"HTTP/1.1 200 OK\r\nX-Label: a\xff\xfe\r\nContent-Length: 2\r\n\
+          Cache-Control: no-store\r\nConnection: close\r\n\r\nok",
+        "{}",
+        text(&answer)
+    );
+}
+
+/// A stream gone quiet (server-sent events, a body or a page cut short) is let go
+/// once its client leaves: the dev server's connection is closed and the
+/// gateway's slot freed, so 128 of them left behind keep no other out. With
+/// its client still there it is never cut, however long past the deadline
+/// for an answer to begin.
+#[test]
+fn the_gateway_lets_go_of_quiet_streams_their_clients_left() {
+    let scratch = Scratch::new("gwquiet");
+    let events = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+    let (port, _heads, ended) = dev_server(move |path, _| {
+        match path {
+            "/until-closed" => format!("{events}\r\n"),
+            "/chunked" => format!("{events}Transfer-Encoding: chunked\r\n\r\n"),
+            "/length" => format!("{events}Content-Length: 9\r\n\r\n"),
+            // A page, which the gateway holds a while to add its picker.
+            "/page" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<head>".into(),
+            other => panic!("{other}"),
+        }
+        .into_bytes()
+    });
+    let gateway = free_port();
+    let _client = serve(
+        &scratch,
+        free_port(),
+        gateway,
+        &["--web-local"],
+        &[(
+            "GENTLE_SHELL_SERVER_TEST_GATEWAY_ANSWER_MS",
+            PathBuf::from("2000"),
+        )],
+    );
+    let key = key_of(&scratch);
+    let open = |path: &str| {
+        let mut socket = connect(gateway);
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target={}\r\nAccept: text/html\r\n\r\n",
+            signed_target(&key, "this", port)
+        )
+        .unwrap();
+        socket
+    };
+    let paths = ["/until-closed", "/chunked", "/length", "/page"];
+    let mut streams: Vec<TcpStream> = (0..128).map(|at| open(paths[at % 4])).collect();
+    for socket in &mut streams {
+        let head = read_some(socket, "\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    }
+    // Quiet past the deadline, their clients there: all still open.
+    std::thread::sleep(Duration::from_millis(3500));
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+    open_and_quiet(&mut streams[0]);
+    drop(streams);
+    wait_for(
+        "the dev server's connections closing",
+        Duration::from_secs(10),
+        || ended.load(Ordering::SeqCst) == 128,
+    );
+    let health = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
+    wait_for("a slot being free", Duration::from_secs(10), || {
+        text(&raw(gateway, &health)).starts_with("HTTP/1.1 200")
+    });
+}
+
+/// Phone access moved off a port it shared with the gateway lets it go
+/// before the gateway takes it: previews serve there at once, not on a later
+/// try.
+#[test]
+fn phone_access_moved_off_the_gateway_s_port_lets_previews_serve_at_once() {
+    let scratch = Scratch::new("gwoff");
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    client
+        .send(&json!({"type": "web", "port": gateway}))
+        .unwrap();
+    web_once(&client, Duration::from_secs(20), |web| web.port == gateway);
+    client.send(&json!({"type": "web", "port": phone})).unwrap();
+    let web = web_once(&client, Duration::from_secs(20), |web| web.port == phone);
+    assert_eq!(web.error, None);
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: true,
+            error: None,
+        })
+    );
+    let health = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
+    let answer = raw(gateway, &health);
+    assert_eq!(status(&answer), 200, "{}", text(&answer));
+}
+
+/// The port of a dev server that takes WebSockets, answers `bye` to `end` a
+/// second later, and, once its client left, neither closes nor says a thing
+/// for a minute, longer than any test waits.
+fn deaf_websockets() -> u16 {
+    let (listener, port) = bind_free();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                if read_request(&mut socket, &mut Vec::new()).is_none() {
+                    return;
+                }
+                let _ = socket.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                      Connection: Upgrade\r\n\r\n",
+                );
+                let mut said = [0u8; 16];
+                while let Ok(read @ 1..) = socket.read(&mut said) {
+                    if said[..read].ends_with(b"end") {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = socket.write_all(b"bye");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+    });
+    port
+}
+
+/// A WebSocket whose client left, or said it sends no more, is let go of a
+/// little later though its dev server never closes it: 128 of them don't
+/// hold every place. What the dev server still says meanwhile gets to a
+/// client that is there. A quiet one with both sides there is never cut.
+#[test]
+fn the_gateway_lets_go_of_websockets_their_clients_left() {
+    let scratch = Scratch::new("gwwsleft");
+    let port = deaf_websockets();
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let open = || {
+        let mut socket = connect(gateway);
+        write!(
+            socket,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nCookie: __gentle_key={key}; \
+             __gentle_target={}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            signed_target(&key, "this", port)
+        )
+        .unwrap();
+        let head = read_some(&mut socket, "\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        socket
+    };
+    let mut quiet = open();
+    let mut ending = open();
+    let left: Vec<TcpStream> = (0..126).map(|_| open()).collect();
+    let since = Instant::now();
+    drop(left);
+    ending.write_all(b"end").unwrap();
+    ending.shutdown(Shutdown::Write).unwrap();
+    ending
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    assert_eq!(read_exactly(&mut ending, 3), "bye");
+    let closed = ending.read(&mut [0u8; 8]);
+    let took = since.elapsed();
+    assert!(
+        matches!(closed, Ok(0)),
+        "not closed after {took:?}: {closed:?}"
+    );
+    assert!(
+        (Duration::from_secs(4)..Duration::from_secs(9)).contains(&took),
+        "closed after {took:?}"
+    );
+    let health = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
+    // Those left free: more at once than the two places still there.
+    wait_for("their places being free", Duration::from_secs(5), || {
+        let asked: Vec<TcpStream> = (0..100)
+            .map(|_| {
+                let mut socket = connect(gateway);
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = socket.write_all(health.as_bytes());
+                socket
+            })
+            .collect();
+        asked.into_iter().all(|mut socket| {
+            let mut head = [0u8; 12];
+            socket.read_exact(&mut head).is_ok() && &head == b"HTTP/1.1 200"
+        })
+    });
+    // Past that time, and still both ways.
+    std::thread::sleep(Duration::from_secs(6));
+    quiet.write_all(b"end").unwrap();
+    assert_eq!(read_exactly(&mut quiet, 3), "bye");
+}
+
+/// Phone access moved onto the gateway's own port serves there at once,
+/// not on a later try: the gateway lets the port go first, then says why it
+/// doesn't serve, as when both start with the same one.
+#[test]
+fn phone_access_moved_onto_the_gateway_s_port_serves_at_once() {
+    let scratch = Scratch::new("gwonto");
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    client
+        .send(&json!({"type": "web", "port": gateway}))
+        .unwrap();
+    let web = web_once(&client, Duration::from_secs(20), |web| web.port == gateway);
+    assert_eq!(web.error, None);
+    assert_eq!(
+        web.gateway,
+        Some(relay::GatewayStatus {
+            port: gateway,
+            on: false,
+            error: Some(format!(
+                "port {gateway} is phone access's too: start the server with \
+                 --web-gateway=PORT to give the preview gateway another"
+            )),
+        })
+    );
+    let page = raw(
+        gateway,
+        &format!(
+            "GET /{}/ HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n",
+            web.prefix
+        ),
+    );
+    assert_eq!(status(&page), 200, "{}", text(&page));
+}

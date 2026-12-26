@@ -13,8 +13,9 @@
 //! machine, it also listens on the machine's Tailscale addresses, for its
 //! owner (`tailnet.rs`). Made host, it keeps the owner's machine list
 //! (`role.rs`), keeps those machines connected (`hub.rs`) and, with
-//! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`).
-//! From a
+//! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`),
+//! and beside it the preview gateway for what projects serve on this
+//! machine (`gateway.rs`). From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
 //!
@@ -23,7 +24,7 @@
 //! gentle-shell-server start [OPTIONS]    serve in the background, unless one serves
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
-//! gentle-shell-server phone-url          how the phone reaches this machine
+//! gentle-shell-server phone-url          how the phone reaches this machine and its previews
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -40,6 +41,7 @@ mod earlier;
 mod engram;
 mod exec;
 mod files;
+mod gateway;
 mod history;
 mod host;
 mod hub;
@@ -49,6 +51,7 @@ mod login;
 mod notify;
 mod pairing;
 mod paths;
+mod previews;
 mod push;
 mod role;
 mod rpc;
@@ -78,7 +81,9 @@ Commands:
   status     Say whether a server runs, and list its sessions
   phone-url  Print the `tailscale serve` command that puts phone access on
              your tailnet (with its secret path), and the address to open
-             on your phone; or why the phone can't reach this machine
+             on your phone; then where previews open, or the command that
+             publishes the preview gateway, or why previews aren't
+             available; or why the phone can't reach this machine
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -105,11 +110,21 @@ Options (run, start, install):
                               machine's owner in Tailscale gets in
   --web-local                 Also serve requests that don't come through
                               tailscale serve (testing on this machine)
+  --web-gateway=PORT          The preview gateway's port (47473 by default,
+                              not phone access's): while phone access serves,
+                              it serves on loopback (127.0.0.1 and ::1) what
+                              your projects serve on this machine (a dev
+                              server, its live reload, a running simulator),
+                              for the phone;
+                              put it behind `tailscale serve --bg
+                              --https=<port> http://127.0.0.1:<gateway port>`;
+                              only this machine's owner in Tailscale gets in
 
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
-same way (Configuration > Remote access > Phone access).
+same way (Configuration > Remote access > Phone access). The preview gateway
+runs exactly while phone access does, on the port last given.
 
 The server listens on its own machine only (a socket in its state folder, or
 on Windows a loopback port with a private token). Connect from Gentle Shell
