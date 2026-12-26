@@ -151,6 +151,7 @@ session/
 session/
 ├── view.rs                   # Render, conversation rows and shared pieces
 └── view/
+    ├── kept_rows.rs          # rows drawn past the list's edges for a selection
     ├── live.rs               # timers and transient visual state
     ├── transcript_list.rs    # rows, measurements and caches of the virtualized list
     ├── cards.rs              # extension custom message cards
@@ -166,7 +167,7 @@ session/
     └── todo_island.rs        # todo island over the conversation
 ```
 
-`transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
+`transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. A finished answer too long to lay out in one row takes several: `gentle_core::markdown::slice_source` says where its text can be cut without changing how it reads, and only the slices near the screen get Markdown state. Convert between items and rows with `item_row` and `item_at`, never with `ix + 1`. The Kit drops a selection whose ends are no longer drawn, so `kept_rows.rs` keeps drawing the rows of a cut answer it was made over. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
 
 Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
 

@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
+use super::kept_rows::Kept;
 use super::rail::preview;
-use super::{BubbleText, CardSpec, follows_step, line_count};
+use super::{BubbleText, CardSpec, follows_step, has_mermaid, line_count};
 use crate::features::session::attachments;
 use crate::shared::ui;
+use gentle_core::markdown::{Slice, slice_source};
 use gentle_core::scroll::{self, Estimate, RailMark};
 use gentle_core::transcript::{Block, Dirty, Item};
 
@@ -31,32 +33,115 @@ pub(super) enum Row {
     /// The hero and the backend state (empty once both are gone).
     Header,
     Item(usize),
+    /// One piece ([`Part`]) of an answer too long for a row of its own.
+    Part {
+        item: usize,
+        part: usize,
+    },
     Tail(Tail),
     /// The column's bottom padding.
     Footer,
 }
 
-/// The list's rows: the header, one per transcript item, the tail rows and
-/// the footer.
+/// What one row draws of an answer cut into several, so that only the pieces
+/// on screen are laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::features::session) struct Part {
+    /// The answer's blocks in this row.
+    pub(in crate::features::session) blocks: Range<usize>,
+    /// The text block among them that is cut: the row draws `slice` of it.
+    pub(in crate::features::session) block: usize,
+    pub(in crate::features::session) slice: Slice,
+}
+
+/// The rows of a finished answer with a very long text; empty for any other
+/// item, which is one row. A text with Mermaid diagrams stays whole: what it
+/// shows isn't its source.
+fn answer_parts(item: &Item) -> Vec<Part> {
+    let Item::Assistant {
+        blocks,
+        streaming: false,
+        ..
+    } = item
+    else {
+        return Vec::new();
+    };
+    let mut parts: Vec<Part> = Vec::new();
+    let mut next = 0;
+    for (block, content) in blocks.iter().enumerate() {
+        let Block::Text(text) = content else { continue };
+        if has_mermaid(text) {
+            continue;
+        }
+        for slice in slice_source(text) {
+            // The short blocks before a cut text go above its first slice.
+            parts.push(Part {
+                blocks: next.min(block)..block + 1,
+                block,
+                slice,
+            });
+            next = block + 1;
+        }
+    }
+    if let Some(last) = parts.last_mut() {
+        last.blocks.end = blocks.len();
+    }
+    parts
+}
+
+/// The list's rows: the header, one per transcript item (several for an
+/// answer in [`Part`]s), the tail rows and the footer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Shape {
     items: usize,
+    /// The items in several rows and how many, in order.
+    split: Vec<(usize, usize)>,
     tail: Vec<Tail>,
 }
 
 impl Shape {
     fn len(&self) -> usize {
-        self.items + self.tail.len() + 2
+        self.item_row(self.items) + self.tail.len() + 1
+    }
+
+    /// The first row of item `ix`; for the item count, the row after them.
+    fn item_row(&self, ix: usize) -> usize {
+        let before = self.split.iter().take_while(|(item, _)| *item < ix);
+        1 + ix + before.map(|(_, rows)| rows - 1).sum::<usize>()
+    }
+
+    /// The item row `row` (not the header) belongs to, and which of its rows
+    /// it is. Rows after the items count on as if they were items.
+    fn item_at(&self, row: usize) -> (usize, usize) {
+        let mut extra = 0;
+        for &(item, rows) in &self.split {
+            let first = 1 + item + extra;
+            if row < first {
+                break;
+            }
+            if row < first + rows {
+                return (item, row - first);
+            }
+            extra += rows - 1;
+        }
+        (row.saturating_sub(1 + extra), 0)
     }
 
     fn row(&self, ix: usize) -> Option<Row> {
-        let tail_start = 1 + self.items;
-        match ix {
-            0 => Some(Row::Header),
-            ix if ix < tail_start => Some(Row::Item(ix - 1)),
-            ix if ix < tail_start + self.tail.len() => Some(Row::Tail(self.tail[ix - tail_start])),
-            ix if ix + 1 == self.len() => Some(Row::Footer),
-            _ => None,
+        if ix == 0 {
+            return Some(Row::Header);
+        }
+        let (item, part) = self.item_at(ix);
+        if item < self.items {
+            let split = self.split.binary_search_by_key(&item, |(item, _)| *item);
+            return Some(match split {
+                Ok(_) => Row::Part { item, part },
+                Err(_) => Row::Item(item),
+            });
+        }
+        match self.tail.get(item - self.items) {
+            Some(tail) => Some(Row::Tail(*tail)),
+            None => (ix + 1 == self.len()).then_some(Row::Footer),
         }
     }
 }
@@ -70,18 +155,19 @@ struct ListUpdate {
     splice: Option<(Range<usize>, usize)>,
 }
 
+/// Items before the first changed one keep their rows, so `old` places it.
 fn list_update(old: &Shape, new: &Shape, dirty_from: Option<usize>) -> ListUpdate {
     let (old_len, new_len) = (old.len(), new.len());
     let mut first = old_len.max(new_len);
     if let Some(from) = dirty_from {
-        first = first.min(1 + from);
+        first = first.min(old.item_row(from));
     }
     if old.items != new.items {
-        first = first.min(1 + old.items.min(new.items));
+        first = first.min(old.item_row(old.items.min(new.items)));
     } else if let Some(i) =
         (0..old.tail.len().max(new.tail.len())).find(|&i| old.tail.get(i) != new.tail.get(i))
     {
-        first = first.min(1 + old.items + i);
+        first = first.min(old.item_row(old.items) + i);
     }
     let common = old_len.min(new_len);
     ListUpdate {
@@ -114,6 +200,14 @@ pub(super) enum Prepared {
     Thoughts(Vec<OnceCell<SharedString>>),
 }
 
+/// The place in the conversation a new history page keeps on screen.
+pub(super) struct HistoryAnchor {
+    pub(super) item: usize,
+    /// Which of the item's rows.
+    pub(super) part: usize,
+    pub(super) offset: Pixels,
+}
+
 /// How long after it first shows a row still fades in.
 const APPEAR_WINDOW: Duration = Duration::from_millis(300);
 
@@ -122,12 +216,16 @@ const APPEAR_WINDOW: Duration = Duration::from_millis(300);
 pub(in crate::features::session) struct TranscriptList {
     state: ListState,
     /// Retained across the list reset that installs a new page window.
-    pub(super) history_anchor: Option<ListOffset>,
+    pub(super) history_anchor: Option<HistoryAnchor>,
     /// The rows `state` was last told about.
     shape: Shape,
     header: Option<HeaderKey>,
     /// By transcript index.
     prepared: HashMap<usize, Prepared>,
+    /// The answers in several rows, by transcript index.
+    parts: HashMap<usize, Vec<Part>>,
+    /// The rows a selection holds on to.
+    pub(super) kept: Kept,
     /// When each animated row first rendered: it animates in only then, not
     /// each time it scrolls back into view.
     born: HashMap<(&'static str, usize), Instant>,
@@ -237,6 +335,8 @@ impl TranscriptList {
             shape,
             header: None,
             prepared: HashMap::new(),
+            parts: HashMap::new(),
+            kept: Kept::default(),
             born: HashMap::new(),
             heights: HashMap::new(),
             weights: Vec::new(),
@@ -280,6 +380,8 @@ impl TranscriptList {
     /// The transcript was replaced: indices name other items now.
     pub(super) fn forget_items(&mut self) {
         self.prepared.clear();
+        self.parts.clear();
+        self.forget_kept();
         self.born.clear();
         self.heights.clear();
         self.weights.clear();
@@ -330,20 +432,29 @@ impl TranscriptList {
     /// by their content, scaled by what the laid-out rows measured. Also
     /// the pane's height. The tops are re-laid only when something they
     /// depend on changed; the offset is placed on every call.
-    pub(super) fn estimate(&mut self) -> (&Estimate, f32) {
+    pub(in crate::features::session) fn estimate(&mut self) -> (&Estimate, f32) {
         if self.stale {
             self.stale = false;
             self.rail_stale = true;
             self.row_weights.clear();
             self.row_weights.push(HEADER_WEIGHT);
-            self.row_weights.extend((0..self.shape.items).map(|ix| {
-                item_row_weight(
+            for ix in 0..self.shape.items {
+                let weight = item_row_weight(
                     self.weights.get(ix).copied(),
                     self.step_collapsed.contains(&ix),
                     self.step_tight.contains(&ix),
                     self.groups.get(&ix).copied(),
-                )
-            }));
+                );
+                let Some(parts) = self.parts.get(&ix) else {
+                    self.row_weights.push(weight);
+                    continue;
+                };
+                // Each of an answer's rows weighs its share of the text.
+                let len = |part: &Part| part.slice.range.len() as f32;
+                let total: f32 = parts.iter().map(len).sum();
+                self.row_weights
+                    .extend(parts.iter().map(|part| weight * len(part) / total));
+            }
             self.row_weights
                 .extend(self.shape.tail.iter().map(|_| TAIL_WEIGHT));
             self.row_weights.push(FOOTER_WEIGHT);
@@ -370,10 +481,10 @@ impl TranscriptList {
         self.rail_stale = false;
         let tops = &self.estimate.tops;
         let scale = rail / content.max(1.);
-        let ys = self
-            .marks
-            .iter()
-            .map(|(ix, _)| (tops.get(ix + 1).copied().unwrap_or(content) * scale).clamp(0., rail));
+        let ys = self.marks.iter().map(|(ix, _)| {
+            let top = tops.get(self.shape.item_row(*ix)).copied();
+            (top.unwrap_or(content) * scale).clamp(0., rail)
+        });
         scroll::rail_marks(ys, Rc::make_mut(&mut self.rail));
     }
 
@@ -400,6 +511,7 @@ impl TranscriptList {
         self.step_collapsed.retain(|&ix| ix < from);
         self.step_tight.retain(|&ix| ix < from);
         self.groups.retain(|&ix, _| ix < from);
+        self.parts.retain(|&ix, _| ix < from);
         let kept = self.marks.partition_point(|(ix, _)| *ix < from);
         self.marks.truncate(kept);
         let changed = items.get(from..).unwrap_or_default();
@@ -409,6 +521,10 @@ impl TranscriptList {
                 self.step_tight.insert(ix);
             } else {
                 self.step_tight.remove(&ix);
+            }
+            let parts = answer_parts(item);
+            if !parts.is_empty() {
+                self.parts.insert(ix, parts);
             }
             let prepared = match item {
                 Item::Tool { .. } | Item::Shell { .. } => Some(Prepared::Card(OnceCell::new())),
@@ -456,7 +572,14 @@ impl TranscriptList {
         header: HeaderKey,
         dirty: Option<Dirty>,
     ) {
-        let shape = Shape { items, tail };
+        let mut split: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|(ix, _)| **ix < items)
+            .map(|(ix, parts)| (*ix, parts.len()))
+            .collect();
+        split.sort_unstable();
+        let shape = Shape { items, split, tail };
         if dirty.is_some() || self.header != Some(header) || self.shape != shape {
             self.stale = true;
         }
@@ -486,7 +609,8 @@ impl TranscriptList {
 
     /// Items `items` changed height (a fold toggled, a run of steps grew).
     pub(super) fn remeasure_items(&mut self, items: Range<usize>) {
-        let rows = (items.start + 1)..(items.end + 1).min(self.shape.len());
+        let end = self.shape.item_row(items.end).min(self.shape.len());
+        let rows = self.shape.item_row(items.start)..end;
         if rows.is_empty() {
             return;
         }
@@ -542,6 +666,38 @@ impl TranscriptList {
 
     pub(super) fn row(&self, ix: usize) -> Option<Row> {
         self.shape.row(ix)
+    }
+
+    /// The first row of item `ix` ([`Shape::item_row`]).
+    pub(in crate::features::session) fn item_row(&self, ix: usize) -> usize {
+        self.shape.item_row(ix)
+    }
+
+    /// The item row `row` belongs to, and which of its rows it is
+    /// ([`Shape::item_at`]).
+    pub(in crate::features::session) fn item_at(&self, row: usize) -> (usize, usize) {
+        self.shape.item_at(row)
+    }
+
+    /// The rows answer `ix` is cut into; empty for an item in one row.
+    pub(in crate::features::session) fn parts(&self, ix: usize) -> &[Part] {
+        self.parts.get(&ix).map_or(&[], Vec::as_slice)
+    }
+
+    /// The stretch of answer `ix` that row `part` draws, from 0 to 1.
+    pub(super) fn part_span(&self, ix: usize, part: usize) -> Range<f32> {
+        let len = |parts: &[Part]| -> f32 {
+            let lens = parts.iter().map(|part| part.slice.range.len());
+            lens.sum::<usize>() as f32
+        };
+        let parts = self.parts(ix);
+        let total = len(parts).max(1.);
+        len(&parts[..part]) / total..len(&parts[..part + 1]) / total
+    }
+
+    /// Whether text block `block` of item `ix` draws in slices.
+    pub(super) fn is_cut(&self, ix: usize, block: usize) -> bool {
+        self.parts(ix).iter().any(|part| part.block == block)
     }
 
     pub(in crate::features::session) fn state(&self) -> ListState {
@@ -631,6 +787,7 @@ mod tests {
     fn rows_map_to_header_items_tail_and_footer() {
         let shape = Shape {
             items: 2,
+            split: Vec::new(),
             tail: vec![Tail::Between(2)],
         };
         assert_eq!(shape.len(), 5);
@@ -651,6 +808,7 @@ mod tests {
     fn list_updates_start_at_the_first_changed_row() {
         let shape = |items, tail: &[Tail]| Shape {
             items,
+            split: Vec::new(),
             tail: tail.to_vec(),
         };
         // Streaming into the last of 3 items: only its row is re-measured.
@@ -712,6 +870,46 @@ mod tests {
             ListUpdate {
                 remeasure: 3..5,
                 splice: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_item_in_several_rows_moves_the_rows_after_it() {
+        let shape = |split: &[(usize, usize)]| Shape {
+            items: 4,
+            split: split.to_vec(),
+            tail: vec![Tail::Between(4)],
+        };
+        let cut = shape(&[(1, 3), (3, 2)]);
+        let rows: Vec<_> = (0..cut.len()).map(|ix| cut.row(ix).unwrap()).collect();
+        let part = |item, part| Row::Part { item, part };
+        assert_eq!(
+            rows,
+            [
+                Row::Header,
+                Row::Item(0),
+                part(1, 0),
+                part(1, 1),
+                part(1, 2),
+                Row::Item(2),
+                part(3, 0),
+                part(3, 1),
+                Row::Tail(Tail::Between(4)),
+                Row::Footer,
+            ]
+        );
+        assert_eq!(cut.row(cut.len()), None);
+        for item in 0..4 {
+            assert_eq!(cut.item_at(cut.item_row(item)), (item, 0));
+        }
+        // The last answer splits as it ends: its row is measured again, and
+        // the new one takes its place before what followed.
+        assert_eq!(
+            list_update(&shape(&[(1, 3)]), &cut, Some(3)),
+            ListUpdate {
+                remeasure: 6..9,
+                splice: Some((9..9, 1)),
             }
         );
     }

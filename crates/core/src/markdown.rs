@@ -1,16 +1,19 @@
 //! Markdown helpers: where a preview's Mermaid diagrams are, so the app can
 //! draw them in place of their source, a sent message as the Markdown its
-//! bubble renders ([`sent_message`]), and the code spans of an answer that
-//! name a file ([`paths`]).
+//! bubble renders ([`sent_message`]), where a very long answer is cut
+//! ([`slice_source`]), and the code spans of an answer that name a file
+//! ([`paths`]).
 
 use std::ops::Range;
 
 pub mod paths;
 mod segmentation;
 mod sent;
+mod slicing;
 
 pub use segmentation::{MarkdownPlan, MarkdownSegment, SegmentKind, segment_source};
 pub use sent::{literal_html, sent_message, trim_folded};
+pub use slicing::{Slice, slice_source};
 
 /// A fenced ` ```mermaid ` block.
 #[derive(Debug, Clone, PartialEq, Eq)]

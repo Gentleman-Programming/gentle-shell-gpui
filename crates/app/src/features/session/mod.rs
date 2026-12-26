@@ -193,6 +193,13 @@ pub struct SessionView {
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
     markdown: HashMap<(usize, usize), (Entity<TextViewState>, usize, usize)>,
+    /// The same for the slices of an answer in several rows, by item, block
+    /// and where the slice starts, with its segmentation plan. Made when the
+    /// slice first shows; a finished answer's text no longer changes.
+    slices: HashMap<
+        (usize, usize, usize),
+        (Entity<TextViewState>, gentle_core::markdown::MarkdownPlan),
+    >,
     /// Source and segmentation plan for rendered blocks, discarded on transcript changes.
     segment_plans:
         std::cell::RefCell<HashMap<(usize, usize), (String, gentle_core::markdown::MarkdownPlan)>>,
@@ -588,6 +595,7 @@ impl SessionView {
             transcript: Transcript::default(),
             history: Default::default(),
             markdown: HashMap::new(),
+            slices: HashMap::new(),
             segment_plans: Default::default(),
             paths,
             tool_paths: HashMap::new(),

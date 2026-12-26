@@ -1334,6 +1334,7 @@ impl SessionView {
         self.transcript.load_messages(messages);
         self.seed_prompt_history();
         self.markdown.clear();
+        self.slices.clear();
         self.sync_todo_from_history();
     }
 
