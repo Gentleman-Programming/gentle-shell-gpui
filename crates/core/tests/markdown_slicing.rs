@@ -199,3 +199,26 @@ fn a_huge_underlined_heading_is_never_cut() {
     // The same lines with no underline are a paragraph, and are cut.
     assert!(slice_source(&title).len() > 3);
 }
+
+/// A line of dashes past the paragraph's end is not its underline.
+#[test]
+fn dashes_after_a_huge_paragraph_do_not_keep_it_whole() {
+    let paragraph = "a line of one endless paragraph\n".repeat(2500);
+    for next in [
+        "```text\n---\n```\n",
+        "- item\n---\n",
+        "> quote\n---\n",
+        "# Title\nmore\n===\n",
+        "***\n---\n",
+    ] {
+        let source = format!("{paragraph}{next}");
+        let slices = slice_source(&source);
+        assert!(slices.len() > 5, "{next:?}: {} slices", slices.len());
+        assert_rebuilds(&source, &slices);
+    }
+    // These lines do not end it, so what follows still underlines it.
+    for next in ["#tag\n---\n", "2. two\nmore\n===\n", "    ---\n===\n"] {
+        let slices = slice_source(&format!("{paragraph}{next}"));
+        assert!(slices.is_empty(), "{next:?}: {} slices", slices.len());
+    }
+}

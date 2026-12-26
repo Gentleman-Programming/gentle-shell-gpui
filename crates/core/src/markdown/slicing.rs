@@ -131,13 +131,30 @@ fn window_cuts(text: &str, rest: &str) -> Option<Vec<(usize, bool)>> {
     Some(cuts)
 }
 
-/// Whether the paragraph `rest` goes on with may turn out to be a heading:
-/// a line of only `=` or `-` before it ends.
+/// Whether the paragraph that goes on in `rest` turns out to be a heading:
+/// it has an underline further down, before anything ends it.
 fn underlined(rest: &str) -> bool {
-    rest.lines()
-        .map(str::trim)
-        .take_while(|line| !line.is_empty())
-        .any(|line| line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
+    // A line that starts with a letter never ends a paragraph. Without them
+    // there is little left to parse, and it reads the same.
+    let mut lines = String::from("x\n");
+    for line in rest.lines().take_while(|line| !line.trim().is_empty()) {
+        if line.trim_start().starts_with(char::is_alphabetic) {
+            continue;
+        }
+        lines.push_str(line);
+        lines.push('\n');
+        // The first one decides: what comes after it is another block.
+        let mark = line.trim();
+        let indented = line.starts_with("    ") || line.trim_end().contains('\t');
+        if !indented && (mark.bytes().all(|b| b == b'=') || mark.bytes().all(|b| b == b'-')) {
+            let root = markdown::to_mdast(&lines, &markdown::ParseOptions::gfm());
+            return root.is_ok_and(|root| {
+                let first = root.children().and_then(|blocks| blocks.first());
+                matches!(first, Some(Node::Heading(_)))
+            });
+        }
+    }
+    false
 }
 
 /// Whether `node` ties its document's blocks together: what it defines is

@@ -409,3 +409,59 @@ fn the_line_of_an_ended_answer_spans_its_rows(cx: &mut TestAppContext) {
         assert!(drawn(cx, "petal-line"), "row {row}");
     }
 }
+
+/// Scrolling with the button down holds on to the rows of the press, not to
+/// all that go by; once the mouse moves, the selection has everything from
+/// there on.
+#[gpui::test]
+fn a_press_alone_keeps_only_its_rows(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    show(&view, vec![answer(vec![Block::Text(paragraphs(1000))])], cx);
+    scroll_to(&view, 1, 0., cx);
+    let first = cx.debug_bounds("answer-0-0").expect("the first slice");
+    let from = point(first.left() + px(1.), first.top() + px(8.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    for row in 2..8 {
+        scroll_to(&view, row, 0., cx);
+    }
+    let kept = view.read_with(cx, |view, _| view.list.kept_rows());
+    let kept = kept.expect("the rows of the press");
+    assert!(kept.start == 1 && kept.len() <= 2, "{kept:?}");
+
+    let to = point(first.right() - px(1.), from.y + px(120.));
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let numbers = |text: String| -> Vec<usize> {
+        text.lines()
+            .filter_map(|line| {
+                line.strip_prefix("Paragraph ")?
+                    .split(' ')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    };
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let before = numbers(selected(cx));
+    // Everything above the slice it ends in, and some of that one.
+    let end = view.read_with(cx, |view, _| view.list.parts(0)[6].slice.range.clone());
+    let above = |at: usize| paragraphs(1000)[..at].matches("Paragraph").count();
+    let (from, to) = (above(end.start), above(end.end));
+    assert!(
+        before.len() > from && before.len() < to,
+        "{} of {from}..{to}",
+        before.len()
+    );
+    assert!(before.iter().enumerate().all(|(ix, n)| ix == *n), "a hole");
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(numbers(selected(cx)), before);
+}

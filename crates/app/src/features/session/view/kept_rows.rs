@@ -18,7 +18,8 @@ pub(super) struct Kept {
     pub(super) drawn: Vec<(usize, Bounds<Pixels>)>,
     /// The first and last of those rows.
     on_screen: Option<(usize, usize)>,
-    /// The mouse is down: the selection may reach any row on screen.
+    /// The mouse is down: a selection may reach any row on screen. Until
+    /// there is one, only the rows of the press are kept, where it starts.
     pressed: bool,
     /// The first and last place, as item and part: rows move as items split.
     over: Option<[(usize, usize); 2]>,
@@ -61,9 +62,9 @@ impl TranscriptList {
         drawn.retain(|(row, _)| matches!(self.row(*row), Some(Row::Item(_) | Row::Part { .. })));
         drawn.sort_by_key(|(row, _)| *row);
         self.kept.on_screen = drawn.first().zip(drawn.last()).map(|(a, b)| (a.0, b.0));
-        if self.kept.pressed || (selection && self.kept.over.is_none()) {
+        if selection && (self.kept.pressed || self.kept.over.is_none()) {
             self.keep_on_screen();
-        } else if !selection {
+        } else if !selection && !self.kept.pressed {
             self.kept.over = None;
         }
         (drawn, self.kept_rows().unwrap_or_default())
@@ -218,8 +219,15 @@ impl Element for ConversationRows {
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                 let view = view.clone();
-                window.defer(cx, move |_, cx| {
-                    let _ = view.update(cx, |view, _| view.list.kept.pressed = false);
+                window.defer(cx, move |window, cx| {
+                    let selection = TextSelection::has_selection(window, cx);
+                    let _ = view.update(cx, |view, _| {
+                        // It can have started since the last frame.
+                        if selection && view.list.kept.pressed {
+                            view.list.keep_on_screen();
+                        }
+                        view.list.kept.pressed = false;
+                    });
                 });
             }
         });
