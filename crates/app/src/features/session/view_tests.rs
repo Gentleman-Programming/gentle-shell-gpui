@@ -7493,6 +7493,56 @@ fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Te
     let _ = std::fs::remove_file(&saved);
 }
 
+/// S47: a session left waiting on a question, seen again after a restart:
+/// the row of its call waits, as before it, whatever brought the messages;
+/// with no turn running there, the same call was cut.
+#[gpui::test]
+fn an_open_question_of_a_loaded_conversation_never_says_failed(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    use gentle_core::transcript::{Item, ToolStatus};
+    let messages = [
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "ask", "name": "ask_user_question", "arguments": {}},
+        ]}),
+    ];
+    let status = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| match view.transcript.items.last() {
+            Some(Item::Tool { status, .. }) => *status,
+            other => panic!("no call: {other:?}"),
+        })
+    };
+    for (file_first, running, expected) in [
+        (false, true, ToolStatus::Running),
+        (true, true, ToolStatus::Running),
+        (false, false, ToolStatus::Failed),
+        (true, false, ToolStatus::Failed),
+    ] {
+        let (view, cx) = tab(cx);
+        let what = format!("file first {file_first}, running {running}");
+        let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": running}});
+        view.update(cx, |view, cx| {
+            if file_first {
+                view.backend.preload = Preload::Reading;
+                view.show_preloaded(messages.to_vec(), cx);
+            }
+            view.apply_snapshot(&snapshot, cx);
+        });
+        assert_eq!(status(&view, cx), expected, "{what}");
+        // The answer to a `get_messages` asked before the snapshot came.
+        view.update(cx, |view, _| {
+            view.messages_answered(Ok(json!({"messages": messages})))
+        });
+        assert_eq!(status(&view, cx), expected, "{what}, read again");
+        // Brought up to date after its turn ended elsewhere.
+        let mut over = snapshot.clone();
+        over["state"]["isStreaming"] = json!(false);
+        view.update(cx, |view, cx| view.apply_snapshot(&over, cx));
+        assert_eq!(status(&view, cx), ToolStatus::Failed, "{what}, over");
+    }
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.

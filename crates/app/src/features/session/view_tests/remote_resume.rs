@@ -647,6 +647,63 @@ fn paged_history_unavailable_warns_once_on_attach_and_reconnect(cx: &mut TestApp
     }
 }
 
+/// S47: earlier messages loaded while a question is open leave its row
+/// waiting, also once they took the newest ones off the screen and back.
+#[gpui::test]
+fn paged_history_keeps_an_open_question_waiting(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, ToolStatus};
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" {
+            replies[0]["state"] = json!({"isStreaming": true});
+        }
+        let page = match m["command"]["type"].as_str() {
+            _ if m["type"] == "attach" => &mut replies[0],
+            Some("get_history_page") => &mut replies[0]["record"]["data"],
+            _ => return replies,
+        };
+        if page["historyPage"]["start"] == 4 {
+            page["messages"] = json!([{"role":"assistant","content":[
+                {"type":"toolCall","id":"ask","name":"ask_user_question","arguments":{}}]}]);
+        }
+        replies
+    };
+    let asked = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            v.transcript.items.iter().find_map(|item| match item {
+                Item::Tool { status, .. } => Some(*status),
+                _ => None,
+            })
+        })
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    assert_eq!(asked(cx), Some(ToolStatus::Running));
+    let mut turn = |up: bool, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        asked(cx)
+    };
+    for (up, expected) in [
+        (true, Some(ToolStatus::Running)),
+        (true, Some(ToolStatus::Running)),
+        (true, None),
+        (false, Some(ToolStatus::Running)),
+    ] {
+        assert_eq!(turn(up, cx), expected, "up {up}");
+    }
+    // Answered, it stays so when earlier messages are read again.
+    view.update_in(cx, |v, w, cx| {
+        let end = json!({"type":"tool_execution_end","toolCallId":"ask","result":{"content":[]}});
+        v.handle_batch(vec![Incoming::Event(end)], w, cx);
+    });
+    assert_eq!(asked(cx), Some(ToolStatus::Done));
+}
+
 #[gpui::test]
 fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext) {
     use gentle_core::transcript::Item;

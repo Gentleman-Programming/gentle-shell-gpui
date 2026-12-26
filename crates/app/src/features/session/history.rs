@@ -358,6 +358,11 @@ impl History {
         let at_end = latest.bounds.after.is_none()
             && latest.fragment.as_ref().is_none_or(|f| f.next.is_none());
         if at_end {
+            // Its open calls wait still, as on the live end.
+            let live = self.detached.as_ref().unwrap_or(transcript);
+            if live.running && live.running_tools() > 0 {
+                projection.resume(&messages);
+            }
             let prior = if let Some(live) = self.detached.take() {
                 *transcript = live;
                 0

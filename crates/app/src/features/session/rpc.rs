@@ -1228,6 +1228,8 @@ impl SessionView {
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
         self.extension.asked_before.extend(asked);
         self.extension.live = false;
+        // Its state says below whether a turn runs.
+        self.transcript.running = false;
         // What was launched before isn't news.
         self.activity.launches.clear();
         self.apply_state(&snapshot["state"]);
@@ -1262,7 +1264,11 @@ impl SessionView {
                 self.note_incomplete_history(empty, language::text(cx, "session.history.omitted"));
             }
         }
-        self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        if snapshot["state"]["isStreaming"] == true {
+            self.transcript.resume(all.map_or(&[], Vec::as_slice));
+        } else {
+            self.transcript.running = false;
+        }
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
@@ -1346,6 +1352,9 @@ impl SessionView {
             return;
         }
         self.transcript.load_messages(messages);
+        if self.transcript.running {
+            self.transcript.resume(messages);
+        }
         self.seed_prompt_history();
         self.markdown.clear();
         self.sync_todo_from_history();
