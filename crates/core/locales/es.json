@@ -2716,6 +2716,7 @@
   "workspace.machines.session_shown": "{} · se muestra en una pestaña",
   "workspace.machines.session_open": "{}\nÁbrela como pestaña; su agente sigue ejecutándose allí",
   "workspace.machines.session_end": "Terminar \"{title}\" en {machine}: su agente se detiene",
+  "workspace.machines.bot_started_by": "Iniciada por el bot {bot}",
   "workspace.machines.add_workspace": "Agregar workspace…",
   "workspace.machines.add_workspace_detail": "Elige una carpeta en {}",
   "workspace.machines.fold": "Desplegar o contraer \"{}\"",

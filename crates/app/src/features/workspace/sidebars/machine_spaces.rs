@@ -16,7 +16,7 @@
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
-use super::machines::ListedSession;
+use super::machines::{ListedSession, bot_name};
 use super::parts::{INDENT, ROW};
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
@@ -1107,6 +1107,7 @@ impl Workspace {
                     at,
                     session.status,
                     None,
+                    session.bot.as_deref(),
                     cx,
                 ));
             }
@@ -1205,6 +1206,7 @@ impl Workspace {
                 title: info.title.clone(),
                 status: None,
                 cwd: info.cwd.clone(),
+                bot: info.bot_id.as_deref().map(|bot| bot_name(entry, bot)),
             })
             .collect();
         let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);

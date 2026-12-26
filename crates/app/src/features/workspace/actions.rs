@@ -1205,6 +1205,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            attach_only: false,
         };
         let space = Space::new("A".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);

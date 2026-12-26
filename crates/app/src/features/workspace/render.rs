@@ -1333,6 +1333,7 @@ pub(super) mod tests {
                         session: None,
                         title: Some(format!("A terminal tab with a long title {id}")),
                         served: None,
+                        attach_only: false,
                     }),
                     pinned: false,
                     focused: 0,

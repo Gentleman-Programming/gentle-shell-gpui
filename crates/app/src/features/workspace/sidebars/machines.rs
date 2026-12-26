@@ -14,7 +14,7 @@ use super::machine_spaces::MachineList;
 use super::parts::{INDENT, ROW};
 use super::*;
 use crate::features::remote::{
-    self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
+    self, Machine, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
 };
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use crate::features::workspaces::MachineItem;
@@ -33,6 +33,30 @@ pub(super) struct Detached {
     pub cwd: Option<String>,
     /// Under which workspace it lists; never [`Placement::Tab`].
     pub placement: Placement,
+    /// The bot that started it, by name, when a bot did (#1162).
+    pub bot: Option<String>,
+}
+
+/// The name bot `bot_id` goes by on `machine`, or the id itself when the
+/// machine's bot list doesn't say (#1162).
+pub(super) fn bot_name(machine: &Machine, bot_id: &str) -> String {
+    machine
+        .bots
+        .listed
+        .as_ref()
+        .and_then(|bots| bots.iter().find(|bot| bot.id == bot_id))
+        .map_or_else(|| bot_id.to_string(), |bot| bot.spec.name.clone())
+}
+
+/// The name of the bot that started `session` on `machine`, when its
+/// server says a bot did (#1162).
+pub(super) fn session_bot_name(machine: &Machine, session: &str) -> Option<String> {
+    machine
+        .sessions
+        .iter()
+        .find(|row| row.id == session)
+        .and_then(|row| row.bot_id.as_deref())
+        .map(|bot| bot_name(machine, bot))
 }
 
 /// One of another machine's sessions, as its section lists it.
@@ -43,6 +67,8 @@ pub(super) struct ListedSession {
     pub status: Option<SessionStatus>,
     /// The folder it runs in, on its own machine: what groups it.
     pub cwd: Option<String>,
+    /// The bot that started it, by name, when a bot did (#1162).
+    pub bot: Option<String>,
 }
 
 impl ListedSession {
@@ -126,6 +152,7 @@ impl Workspace {
                         title: info.title.clone(),
                         status: machine.status(info),
                         cwd: info.cwd.clone(),
+                        bot: info.bot_id.as_deref().map(|bot| bot_name(machine, bot)),
                     })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
@@ -306,6 +333,7 @@ impl Workspace {
                         at,
                         session.status,
                         None,
+                        session.bot.as_deref(),
                         cx,
                     ));
                 }
@@ -318,6 +346,7 @@ impl Workspace {
                     at,
                     session.status,
                     None,
+                    session.bot.as_deref(),
                     cx,
                 ));
             }
@@ -431,8 +460,34 @@ impl Workspace {
                 status: here.status(info),
                 cwd: info.cwd.clone(),
                 placement,
+                bot: info.bot_id.as_deref().map(|bot| bot_name(here, bot)),
             })
             .collect()
+    }
+
+    /// The bot that started this machine's session `served`, by name,
+    /// when a bot did: what a tab following it carries once the detached
+    /// row it replaces is gone (#1162).
+    pub(super) fn bot_of_served(&self, served: Option<&str>, cx: &App) -> Option<String> {
+        let here = remote::get(cx)?
+            .machines()
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())?;
+        session_bot_name(here, served?)
+    }
+
+    /// The bots that started any of `served`, by name, once each in the
+    /// order given: a split tab's held attribution, focused pane or not.
+    pub(super) fn bots_of_served(&self, served: &[String], cx: &App) -> Vec<String> {
+        let mut bots: Vec<String> = Vec::new();
+        for id in served {
+            if let Some(bot) = self.bot_of_served(Some(id), cx)
+                && !bots.contains(&bot)
+            {
+                bots.push(bot);
+            }
+        }
+        bots
     }
 
     /// Where a session of this machine running in `cwd` lists once no tab
@@ -617,6 +672,7 @@ impl Workspace {
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
+            d.bot.as_deref(),
             cx,
         )
     }
@@ -1086,6 +1142,7 @@ impl Workspace {
         at: SessionRef,
         status: Option<SessionStatus>,
         folder: Option<&str>,
+        bot: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
@@ -1101,7 +1158,7 @@ impl Workspace {
             Some(folder) => format!("{}{what}\n{folder}", at.title),
             None => format!("{}{what}", at.title),
         };
-        let tip: SharedString = language::text(
+        let mut tip = language::text(
             cx,
             match (folder, open) {
                 (Some(_), _) => "workspace.sidebar.detached_open",
@@ -1109,8 +1166,15 @@ impl Workspace {
                 (None, false) => "workspace.machines.session_open",
             },
         )
-        .replace("{}", &named)
-        .into();
+        .replace("{}", &named);
+        // A bot's session says so, naming the bot (#1162).
+        if let Some(bot) = bot {
+            tip.push('\n');
+            tip.push_str(
+                &language::text(cx, "workspace.machines.bot_started_by").replace("{bot}", bot),
+            );
+        }
+        let tip: SharedString = tip.into();
         // The same slot as a tab's: a spinner while it works, an amber dot
         // while it waits for you, a red one once it stopped failing, a green
         // one while its open tab finished a run unseen.
@@ -1128,6 +1192,12 @@ impl Workspace {
         }
         .into();
         let (machine, session) = (at.machine.clone(), at.session.clone());
+        // A bot-started session reopened from this row attaches to that
+        // exact session only — the guarantee the Bots row's own action
+        // has — never the local served constructor, which can start a
+        // different agent if the listing went stale (body finding, PR
+        // #1326 at 702c596a). A plain session keeps that constructor.
+        let attach_only = bot.is_some();
         // Another machine's session: dragged onto one of its workspaces.
         let dragged = folder
             .is_none()
@@ -1154,15 +1224,22 @@ impl Workspace {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
+                if attach_only {
+                    this.open_relay_session(at.clone(), true, window, cx);
+                } else {
+                    this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx);
+                }
             }))
             .map(|d| match dragged {
                 Some((machine, item)) => Self::drag_machine_item(d, machine, item, title.clone()),
                 None => d,
             })
             .child(
-                // An agent's session: the icon a local agent's tab shows.
-                Icon::new(if folder.is_some() {
+                // A bot's session shows the bot; any other agent's shows
+                // the icon a local agent's tab shows.
+                Icon::new(if bot.is_some() {
+                    IconName::Bot
+                } else if folder.is_some() {
                     IconName::Unlink
                 } else {
                     crate::shared::pane::PaneKind::Agent.icon()
@@ -3470,6 +3547,7 @@ mod tests {
     use super::super::super::remote_close;
     use super::super::super::render::tests::drawn_workspace;
     use super::super::super::{Space, Tab, TabState};
+    use super::launcher_tests::redraw_until;
     use super::{Placement, SavedMachine, SessionRef, remote};
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
@@ -3498,6 +3576,7 @@ mod tests {
                     session: None,
                     title: Some(served.into()),
                     served: Some(served.into()),
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4259,6 +4338,7 @@ mod tests {
                     session: None,
                     title: Some("held".into()),
                     served: Some("held".into()),
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4309,6 +4389,280 @@ mod tests {
                     ("stray".to_string(), true),
                 ]
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_detached_session_names_the_bot_that_started_it(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-detached-bot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _received) = recorded();
+        let mut started = listed("bot-started", &root);
+        started.bot_id = Some("bot-1".into());
+        let sessions = vec![started, listed("plain", &root)];
+        cx.update(|_, cx| remote::serve_this_machine(connection, sessions, cx));
+        workspace.update(&mut cx, |ws, cx| {
+            let detached: Vec<_> = ws
+                .detached_sessions(cx)
+                .into_iter()
+                .map(|d| (d.at.session, d.bot))
+                .collect();
+            // No bot list names bot-1 here, so its id stands in for its
+            // name; a session no bot started names none.
+            assert_eq!(
+                detached,
+                [
+                    ("bot-started".to_string(), Some("bot-1".to_string())),
+                    ("plain".to_string(), None),
+                ]
+            );
+        });
+    }
+
+    /// A bot-started session opened as a tab keeps its bot attribution:
+    /// once a tab holds it, the detached bot-marked row is gone
+    /// (`Placement::Tab`), so the tab row itself must say who started it
+    /// (#1162, CR 5039705124) — unbuilt and built alike.
+    #[gpui_kit::test]
+    fn a_tab_following_a_bot_session_keeps_its_started_by_tooltip(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-tab-bot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(served_tab(1, "bot-started", &root));
+        space.tabs.push(served_tab(2, "plain", &root));
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _received) = recorded();
+        let mut started = listed("bot-started", &root);
+        started.bot_id = Some("bot-1".into());
+        cx.update(|_, cx| {
+            remote::serve_this_machine(connection, vec![started, listed("plain", &root)], cx)
+        });
+        workspace.update(&mut cx, |ws, cx| {
+            let tips: Vec<_> = ws
+                .sidebar_tabs(0, cx)
+                .into_iter()
+                .map(|tab| tab.tooltip(cx).to_string())
+                .collect();
+            assert_eq!(tips.len(), 2, "{tips:?}");
+            // No bot list names bot-1 here, so its id stands for its name.
+            assert!(tips[0].contains("bot-1"), "{}", tips[0]);
+            assert_eq!(tips[1], "plain");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 0, window, cx))
+        });
+        workspace.update(&mut cx, |ws, cx| {
+            let tips: Vec<_> = ws
+                .sidebar_tabs(0, cx)
+                .into_iter()
+                .map(|tab| tab.tooltip(cx).to_string())
+                .collect();
+            assert!(tips.iter().any(|tip| tip.contains("bot-1")), "{tips:?}");
+        });
+    }
+
+    /// A split tab whose bot-started pane is not the focused one keeps
+    /// that pane's "Started by" attribution in the tab tooltip, built
+    /// and unbuilt alike, while the focused pane keeps its own kind
+    /// icon (no bot on the focused pane) — CR 5039998265.
+    #[gpui_kit::test]
+    fn a_split_tab_keeps_a_non_focused_bot_panes_attribution(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-split-tab-bot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let pane = |served: &str| SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some(served.into()),
+            served: Some(served.into()),
+            attach_only: false,
+        };
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(pane("bot-started"))),
+                    second: Box::new(PaneTree::Leaf(pane("plain"))),
+                },
+                pinned: false,
+                focused: 1,
+                stamps: Default::default(),
+            }),
+        });
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _received) = recorded();
+        let mut started = listed("bot-started", &root);
+        started.bot_id = Some("bot-1".into());
+        cx.update(|_, cx| {
+            remote::serve_this_machine(connection, vec![started, listed("plain", &root)], cx)
+        });
+        // Unbuilt: the plain pane is focused, yet the tooltip names the bot.
+        workspace.update(&mut cx, |ws, cx| {
+            let tabs = ws.sidebar_tabs(0, cx);
+            assert_eq!(tabs.len(), 1);
+            let tab = &tabs[0];
+            assert_eq!(tab.panes, 2);
+            assert_eq!(tab.bot, None, "focused plain pane: no bot icon");
+            assert_eq!(tab.kind, PaneKind::Agent);
+            let tip = tab.tooltip(cx).to_string();
+            assert!(tip.contains("bot-1"), "{tip}");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 0, window, cx))
+        });
+        // Built: same attribution while the plain pane stays focused.
+        workspace.update(&mut cx, |ws, cx| {
+            let tabs = ws.sidebar_tabs(0, cx);
+            assert_eq!(tabs.len(), 1);
+            let tab = &tabs[0];
+            assert_eq!(tab.panes, 2);
+            assert_eq!(tab.bot, None, "focused plain pane: no bot icon");
+            let tip = tab.tooltip(cx).to_string();
+            assert!(tip.contains("bot-1"), "{tip}");
+        });
+    }
+
+    /// Reopening a detached bot-started session from its workspace row
+    /// attaches to that exact session, never taking the local served
+    /// constructor that could start a different agent if the listing
+    /// went stale; a plain session's row keeps the served constructor.
+    #[gpui_kit::test]
+    fn reopening_a_detached_bot_session_from_its_row_attaches_without_starting(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-detached-bot-attach-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _received) = recorded();
+        let mut started = listed("bot-started", &root);
+        started.bot_id = Some("bot-1".into());
+        cx.update(|_, cx| {
+            remote::serve_this_machine(connection, vec![started, listed("plain", &root)], cx)
+        });
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector: &str| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("sidebar-remote-session-here-plain")
+                .is_some()
+        });
+        // A plain session keeps the local served constructor.
+        click(&mut cx, "sidebar-remote-session-here-plain");
+        workspace.read_with(&cx, |ws, cx| {
+            let pane = ws.focused_pane().unwrap();
+            let session = ws.panes[&pane].session.clone().unwrap();
+            assert_eq!(session.read(cx).served(), Some("plain"));
+            assert!(session.read(cx).remote_session().is_none());
+        });
+        // The bot-started session attaches exactly, served constructor aside.
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("sidebar-remote-session-here-bot-started")
+                .is_some()
+        });
+        click(&mut cx, "sidebar-remote-session-here-bot-started");
+        workspace.read_with(&cx, |ws, cx| {
+            let pane = ws.focused_pane().unwrap();
+            let session = ws.panes[&pane].session.clone().unwrap();
+            assert_eq!(session.read(cx).served(), None);
+            let at = session.read(cx).remote_session().expect("exact attach");
+            assert_eq!(at.session, "bot-started");
+        });
+        // While that exact-attach pane is focused, the tab's bot icon
+        // reads the same this-machine session the held list uses, so
+        // icon and tooltip agree (CR 5048840166).
+        workspace.read_with(&cx, |ws, cx| {
+            let focused = ws.focused_pane().unwrap();
+            let tab = (0..ws.spaces.len())
+                .flat_map(|i| ws.sidebar_tabs(i, cx))
+                .find(|tab| tab.pane == Some(focused))
+                .expect("the focused bot tab");
+            assert_eq!(
+                tab.bot.as_deref(),
+                Some("bot-1"),
+                "focused exact-attach bot icon"
+            );
+        });
+        // Splitting that tab focuses a plain new pane, yet the tab's
+        // tooltip still attributes the bot-started pane it holds: the
+        // held-attribution collector includes this machine's exact-attach
+        // (remote) sessions, not only served ones (CR 5040272315), while
+        // the focused pane's icon stays bot-free.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = (0..ws.spaces.len())
+                .flat_map(|i| ws.sidebar_tabs(i, cx))
+                .find(|tab| tab.panes == 2)
+                .expect("the split bot tab");
+            assert_eq!(tab.bot, None, "focused plain pane: no bot icon");
+            let tip = tab.tooltip(cx).to_string();
+            assert!(tip.contains("bot-1"), "{tip}");
         });
     }
 
@@ -4965,6 +5319,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5361,6 +5716,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5469,6 +5825,7 @@ mod tests {
                 session: None,
                 title: Some("here".into()),
                 served: None,
+                attach_only: false,
             })
         };
         let mut space = Space::new("app".into(), root.clone());
@@ -5773,6 +6130,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    attach_only: false,
                 }),
                 pinned: false,
                 focused: 0,

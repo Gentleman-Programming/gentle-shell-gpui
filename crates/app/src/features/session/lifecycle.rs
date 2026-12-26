@@ -551,13 +551,14 @@ impl SessionView {
         let runs_on = self.runs_on.clone();
         let served = self.served.clone();
         let attach = std::mem::take(&mut self.attach_served);
+        let attach_only = self.attach_only;
         let title = cwd
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| cwd.display().to_string());
         let folder = cwd.to_string_lossy().into_owned();
         self._io = cx.spawn_in(window, async move |this, cx| {
-            let (runs_on, cwd) = match runs_on {
+            let (runs_on, cwd) = match start_runs_on(runs_on.as_ref(), attach_only) {
                 Some(runs_on) => (runs_on, cwd),
                 None => {
                     cx.background_executor()
@@ -631,6 +632,7 @@ impl SessionView {
                         crate::features::remote::start_here(
                             served.as_deref(),
                             attach,
+                            attach_only,
                             &folder,
                             &launch,
                             resume.as_deref(),
@@ -1011,6 +1013,23 @@ fn direct_agent_spec(spec: &pi_rpc::LaunchSpec) -> pi_rpc::LaunchSpec {
     child
 }
 
+/// The backend a start runs on, before the folder's own choice: a
+/// restored exact-attach pane's session runs on this machine's server,
+/// so it starts there whatever backend the tab or its folder selected
+/// — a Command/WSL backend would bypass the server and launch a
+/// different agent instead of following the exact session or failing
+/// (CR 5049366902). An ordinary pane keeps its saved backend; `None`
+/// still resolves through `backend::for_tab` at the call site.
+fn start_runs_on(
+    saved: Option<&gentle_core::backend::Backend>,
+    attach_only: bool,
+) -> Option<gentle_core::backend::Backend> {
+    if attach_only {
+        return Some(gentle_core::backend::Backend::Local);
+    }
+    saved.cloned()
+}
+
 /// What this machine's server adds to its own launch for a local tab: the
 /// tab's variables (`env`, and its canvas in `files`), the app's instance
 /// record (as `features::backend::launch_spec` gives a local agent), and the
@@ -1236,6 +1255,29 @@ mod tests {
         tx.try_send(14).unwrap();
         drop(tx);
         assert_eq!(taken(rx.try_recv().unwrap(), &rx, later), vec![13, 14]);
+    }
+
+    /// A restored exact-attach pane starts on this machine whatever
+    /// backend the folder or tab selected — a Command/WSL backend would
+    /// bypass the server and launch a different agent (CR 5049366902).
+    /// Ordinary panes keep their saved backend (`None` still resolves
+    /// through `backend::for_tab` at the call site).
+    #[test]
+    fn an_exact_attach_start_routes_to_this_machine_whatever_the_backend() {
+        use gentle_core::backend::Backend;
+        let command = Backend::Command {
+            prefix: vec!["docker".into()],
+        };
+        assert_eq!(
+            super::start_runs_on(Some(&command), true),
+            Some(Backend::Local)
+        );
+        assert_eq!(super::start_runs_on(None, true), Some(Backend::Local));
+        assert_eq!(
+            super::start_runs_on(Some(&command), false),
+            Some(command.clone())
+        );
+        assert_eq!(super::start_runs_on(None::<&Backend>, false), None);
     }
 
     #[test]
@@ -2021,7 +2063,9 @@ mod tests {
 
     /// A reopened tab (⇧⌘T) follows again the session its server keeps
     /// running hidden after the tab closed, which no list shows; once the
-    /// server stopped it, the tab opens its conversation anew.
+    /// server stopped it, the tab opens its conversation anew — unless
+    /// the pane was exact-attach only, where an unlisted session fails
+    /// closed and nothing is asked of the server (CR 5048840156).
     #[cfg(unix)]
     #[gpui::test]
     fn a_reopened_tab_follows_again_the_closed_session_its_server_keeps(
@@ -2042,7 +2086,7 @@ mod tests {
         let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
         cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
         // What the server gets when the reopened tab of `served` starts.
-        let mut reopen = |served: &str, sessions: Vec<SessionInfo>| {
+        let mut reopen = |served: &str, sessions: Vec<SessionInfo>, attach_only: bool| {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             let connection = pi_rpc::remote::Connection::plain(
                 pi_rpc::remote::Stream::Unix(ours),
@@ -2074,8 +2118,18 @@ mod tests {
             });
             assert_eq!(shown, 0);
             view.update_in(cx, |view, window, cx| {
-                view.runs_on = Some(gentle_core::backend::Backend::Local);
+                // An attach-only reopen starts on this machine even
+                // when the tab's backend is a command one (CR 5049366902);
+                // the others keep the local backend they had.
+                view.runs_on = Some(if attach_only {
+                    gentle_core::backend::Backend::Command {
+                        prefix: vec!["docker".into()],
+                    }
+                } else {
+                    gentle_core::backend::Backend::Local
+                });
                 view.follow_served(Some(served.into()));
+                view.set_attach_only(attach_only);
                 view.start(window, cx);
             });
             let mut asked = Vec::new();
@@ -2093,8 +2147,18 @@ mod tests {
             closed: true,
             ..SessionInfo::named("closed", "closed")
         };
-        assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
-        assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        assert_eq!(reopen("closed", vec![closed], false), ["attach closed"]);
+        assert_eq!(reopen("closed", Vec::new(), false), ["open"]);
+        // Attach-only and unlisted: the start fails and the server is
+        // asked for nothing — no new session replaces the exact one.
+        assert_eq!(
+            reopen("bot-started", Vec::new(), true),
+            Vec::<String>::new()
+        );
+        let failed = view.read_with(&cx, |view, _| {
+            matches!(view.backend.status, BackendStatus::Failed(_))
+        });
+        assert!(failed, "an unlisted attach-only start fails closed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

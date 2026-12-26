@@ -42,6 +42,12 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The pane's `served` session was opened exact-attach only (a
+    /// bot's assignment session): a restored pane follows that exact
+    /// session or fails, never launching a new one in its place.
+    /// Older files without the field load as false.
+    #[serde(default)]
+    pub attach_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

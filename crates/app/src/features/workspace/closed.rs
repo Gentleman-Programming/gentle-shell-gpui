@@ -440,6 +440,7 @@ mod tests {
                 session: None,
                 title: None,
                 served: None,
+                attach_only: false,
             }),
             pinned: false,
             focused: 0,
@@ -681,6 +682,7 @@ mod tests {
                 path: None,
                 session: None,
                 served: None,
+                attach_only: false,
                 title: None,
             };
             ws.closed.push(Closed {
@@ -805,6 +807,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             path: None,
             served: None,
+            attach_only: false,
             session: None,
             title: None,
         }

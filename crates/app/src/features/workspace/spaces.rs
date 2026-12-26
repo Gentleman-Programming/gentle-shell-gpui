@@ -1072,6 +1072,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            attach_only: false,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,

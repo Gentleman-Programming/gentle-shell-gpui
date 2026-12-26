@@ -275,14 +275,21 @@ impl Workspace {
         {
             return None;
         }
-        // Another machine's session is that machine's to keep.
-        if pane
-            .session
-            .as_ref()
-            .is_some_and(|s| s.read(cx).is_remote())
-        {
-            return None;
-        }
+        // Another machine's session is that machine's to keep; this
+        // machine's exact-attach (remote) session persists as its served
+        // id with attach_only set, so its tab survives restart and the
+        // restored pane follows that exact session or fails, never
+        // launching a new one (CR 5040272305, 5048840156). Bots-row
+        // local assignment tabs share that shape. The close/undo slot
+        // follows saved_pane, so such a pane reopens through the same
+        // served path as a restored tab, flag included.
+        let (saved_served, attach_only) = match &pane.session {
+            Some(session) => {
+                let view = session.read(cx);
+                persisted_served(view.served(), view.remote_session(), view.attach_only())?
+            }
+            None => (None, false),
+        };
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
@@ -297,10 +304,8 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).named_title()),
-            served: pane
-                .session
-                .as_ref()
-                .and_then(|session| session.read(cx).served().map(str::to_string)),
+            served: saved_served,
+            attach_only,
         })
     }
 
@@ -437,6 +442,32 @@ impl Workspace {
     // ── Actions ─────────────────────────────────────────────────────────────
 }
 
+/// What a session pane persists as: `None` when the pane must not be
+/// saved at all (another machine's session is that machine's to keep),
+/// else the `served` id to save with whether it was opened
+/// exact-attach only — its own id without the flag, or, for this
+/// machine's exact-attach session (held as a remote one here), that
+/// session's id with the flag: on restore it round-trips through the
+/// served path (`follow_served`) and the flag makes the launch fail
+/// closed instead of starting a new session when the exact one is
+/// gone (CR 5040272305, 5048840156). A pane already restored from an
+/// exact-attach save carries the live flag (`attach_only`) with its
+/// served id, and saving it again preserves the flag, so the
+/// guarantee survives save-restore-save cycles (CR 5049366909); a
+/// plain served pane's live flag is false, unchanged.
+fn persisted_served(
+    served: Option<&str>,
+    remote: Option<&crate::features::remote::SessionRef>,
+    attach_only: bool,
+) -> Option<(Option<String>, bool)> {
+    match (served, remote) {
+        (_, Some(at)) if at.machine != gentle_core::remote_machines::THIS_MACHINE => None,
+        (Some(id), _) => Some((Some(id.to_string()), attach_only)),
+        (None, Some(at)) => Some((Some(at.session.clone()), true)),
+        (None, None) => Some((None, false)),
+    }
+}
+
 /// One tab as saved. A tab that was never built is written back exactly as
 /// it was restored; a built one is described from its live panes (`pane`),
 /// dropping those that can't be described.
@@ -472,7 +503,10 @@ fn saved_tab(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{PaneKind, PaneTree, SavedPane, SavedTab, Tab, TabState, saved_tab};
+    use super::{
+        PaneKind, PaneTree, SavedPane, SavedTab, Tab, TabState, persisted_served, saved_tab,
+    };
+    use crate::features::remote::SessionRef;
     use crate::shared::pane::SplitAxis;
 
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
@@ -483,6 +517,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            attach_only: false,
         }
     }
 
@@ -558,5 +593,49 @@ mod tests {
         assert!(saved.pinned);
         assert_eq!(saved.layout.leaves().len(), 2);
         assert_eq!(saved.focused, 1);
+    }
+
+    fn at(machine: &str, session: &str) -> SessionRef {
+        SessionRef {
+            machine: machine.into(),
+            machine_name: machine.into(),
+            session: session.into(),
+            title: session.into(),
+        }
+    }
+
+    /// What a pane persists as (CR 5040272305, 5048840156): another
+    /// machine's remote session is never saved; this machine's
+    /// exact-attach (remote) session saves as its served id with
+    /// attach_only set, so its tab survives restart and a restored tab
+    /// follows that exact session or fails, never launching a new one;
+    /// a plain session saves as its own served id without the flag; a
+    /// session with neither saves with no served id.
+    #[test]
+    fn persisted_served_maps_remote_sessions_by_machine() {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        assert_eq!(
+            persisted_served(None, Some(&at(here, "bot-started")), false),
+            Some((Some("bot-started".to_string()), true)),
+            "this machine's exact-attach session persists as served, attach-only"
+        );
+        assert_eq!(
+            persisted_served(None, Some(&at("other-machine", "remote-1")), false),
+            None,
+            "another machine's session is that machine's to keep"
+        );
+        assert_eq!(
+            persisted_served(Some("plain"), None, false),
+            Some((Some("plain".to_string()), false))
+        );
+        assert_eq!(persisted_served(None, None, false), Some((None, false)));
+        // A restored exact-attach pane (served id, live flag set) keeps
+        // the flag on the next save, so the guarantee survives a
+        // save-restore-save cycle (CR 5049366909, 5040272305).
+        assert_eq!(
+            persisted_served(Some("restored"), None, true),
+            Some((Some("restored".to_string()), true)),
+            "a restored attach-only pane stays attach-only when saved again"
+        );
     }
 }

@@ -250,6 +250,10 @@ pub struct SessionView {
     /// The next start only follows `served` again (it already runs there),
     /// instead of starting it again.
     attach_served: bool,
+    /// This tab was restored from an exact-attach pane (a bot's
+    /// assignment session): its start follows `served` or fails,
+    /// never launching a new session in its place (CR 5048840156).
+    attach_only: bool,
     /// The conversation file of `served` on this machine, as its server
     /// listed it: shown at the next start while the agent wakes.
     served_file: Option<PathBuf>,
@@ -610,6 +614,7 @@ impl SessionView {
             awaiting_workspace_snapshot: false,
             served: None,
             attach_served: false,
+            attach_only: false,
             served_file: None,
             keep_running: false,
             end_remote: false,
@@ -829,6 +834,21 @@ impl SessionView {
     pub fn follow_served(&mut self, served: Option<String>) {
         self.attach_served = served.is_some();
         self.served = served;
+    }
+
+    /// Whether this tab was restored from an exact-attach pane: its
+    /// start follows `served` or fails, never launching a new session
+    /// in its place. Set by the restore path from the saved pane.
+    pub fn set_attach_only(&mut self, attach_only: bool) {
+        self.attach_only = attach_only;
+    }
+
+    /// Whether this tab was restored from an exact-attach pane (see
+    /// [`Self::set_attach_only`]). Read when saving, so a restored
+    /// pane stays attach-only across save-restore-save cycles
+    /// (CR 5049366909).
+    pub fn attach_only(&self) -> bool {
+        self.attach_only
     }
 
     /// Whether the tab follows another machine's session.

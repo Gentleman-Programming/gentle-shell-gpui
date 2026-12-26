@@ -50,6 +50,13 @@ pub(super) struct TabEntry {
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
     pub todo: Option<crate::features::session::TodoBrief>,
+    /// The bot that started its focused pane's session, by name, when a
+    /// bot did (#1162): what its icon carries.
+    pub bot: Option<String>,
+    /// Every bot that started a session a pane of this tab holds, by
+    /// name, once each in pane order: what its tooltip carries, so a
+    /// non-focused split pane keeps its attribution (CR 5039998265).
+    pub held_bots: Vec<String>,
 }
 
 impl TabEntry {
@@ -90,17 +97,31 @@ impl TabEntry {
     }
 
     pub fn tooltip(&self, cx: &App) -> SharedString {
-        if self.panes > 1 {
+        let mut tip = if self.panes > 1 {
             format!(
                 "{} · {} {}",
                 self.title,
                 self.panes,
                 language::text(cx, "workspace.tabs.panes")
             )
-            .into()
         } else {
-            self.title.clone()
+            self.title.to_string()
+        };
+        // A bot's session says so, naming the bot (#1162) — every pane
+        // the tab holds, not only the focused one, whose icon alone the
+        // focused pane decides.
+        let bots: Vec<&String> = if self.held_bots.is_empty() {
+            self.bot.iter().collect()
+        } else {
+            self.held_bots.iter().collect()
+        };
+        for bot in bots {
+            tip.push('\n');
+            tip.push_str(
+                &language::text(cx, "workspace.machines.bot_started_by").replace("{bot}", bot),
+            );
         }
+        tip.into()
     }
 }
 
@@ -577,6 +598,18 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
                             todo: None,
+                            bot: focused
+                                .and_then(|pane| pane.served.as_deref())
+                                .and_then(|served| self.bot_of_served(Some(served), cx)),
+                            held_bots: self.bots_of_served(
+                                &saved
+                                    .layout
+                                    .leaves()
+                                    .iter()
+                                    .filter_map(|pane| pane.served.clone())
+                                    .collect::<Vec<_>>(),
+                                cx,
+                            ),
                         }
                     }
                     TabState::Built { tree, focused, .. } => {
@@ -604,6 +637,43 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
+                            // The focused pane's bot reads the same
+                            // this-machine session as `held_bots` below
+                            // (served, else exact-attach here), so the
+                            // icon and the tooltip agree; a focused pane
+                            // that is no bot session keeps its own icon
+                            // (CR 5048840166).
+                            bot: self
+                                .panes
+                                .get(focused)
+                                .and_then(|pane| pane.session.as_ref())
+                                .and_then(|session| {
+                                    let view = session.read(cx);
+                                    here_session_id(view.served(), view.remote_session())
+                                })
+                                .and_then(|served| self.bot_of_served(Some(&served), cx)),
+                            // Held attribution also counts this machine's
+                            // exact-attach sessions (a bot row reopened
+                            // through the relay path holds its session as
+                            // a remote one here, never as served): another
+                            // machine's stays excluded (CR 5040272315).
+                            held_bots: self.bots_of_served(
+                                &leaves
+                                    .iter()
+                                    .filter_map(|pane| {
+                                        self.panes.get(pane).and_then(|pane| {
+                                            pane.session.as_ref().and_then(|session| {
+                                                let view = session.read(cx);
+                                                here_session_id(
+                                                    view.served(),
+                                                    view.remote_session(),
+                                                )
+                                            })
+                                        })
+                                    })
+                                    .collect::<Vec<_>>(),
+                                cx,
+                            ),
                         }
                     }
                 }
@@ -780,9 +850,15 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A tab's kind icon in its state's tone.
+    /// A tab's kind icon in its state's tone; a bot's session shows the
+    /// bot, as its detached row did (#1162).
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+        let kind = if tab.bot.is_some() {
+            IconName::Bot
+        } else {
+            tab.kind.icon()
+        };
+        Icon::new(kind).small().text_color(tab.tone())
     }
 
     /// A New workspace button: the workspace switcher, like Search
@@ -846,5 +922,64 @@ impl Workspace {
                     this.on_new_terminal_tab(&NewTerminalTab, window, cx)
                 }),
             ))
+    }
+}
+
+/// The session id of this machine a pane's bot attribution reads: its
+/// served id, else its exact-attach (remote) session when that session
+/// is this machine's; another machine's session never counts here.
+/// The focused tab's `bot` and the `held_bots` list derive from this one
+/// lookup, so icon and tooltip agree (CR 5048840166).
+fn here_session_id(
+    served: Option<&str>,
+    remote: Option<&crate::features::remote::SessionRef>,
+) -> Option<String> {
+    served.map(str::to_owned).or_else(|| {
+        remote
+            .filter(|at| at.machine == gentle_core::remote_machines::THIS_MACHINE)
+            .map(|at| at.session.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::here_session_id;
+    use crate::features::remote::SessionRef;
+
+    fn at(machine: &str, session: &str) -> SessionRef {
+        SessionRef {
+            machine: machine.into(),
+            machine_name: machine.into(),
+            session: session.into(),
+            title: session.into(),
+        }
+    }
+
+    /// The session id a pane's bot attribution reads (CR 5048840166): a
+    /// plain served id, else this machine's exact-attach (remote) id;
+    /// another machine's session never counts here.
+    #[test]
+    fn here_session_id_prefers_served_then_this_machine_remote() {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        assert_eq!(
+            here_session_id(None, Some(&at(here, "bot-started"))),
+            Some("bot-started".to_string()),
+            "this machine's exact-attach session counts for the focused bot"
+        );
+        assert_eq!(
+            here_session_id(None, Some(&at("other-machine", "remote-1"))),
+            None,
+            "another machine's session is excluded"
+        );
+        assert_eq!(
+            here_session_id(Some("plain"), None),
+            Some("plain".to_string())
+        );
+        assert_eq!(
+            here_session_id(Some("plain"), Some(&at(here, "bot-started"))),
+            Some("plain".to_string()),
+            "served wins when both are held, as the held collector read it"
+        );
+        assert_eq!(here_session_id(None, None), None);
     }
 }
