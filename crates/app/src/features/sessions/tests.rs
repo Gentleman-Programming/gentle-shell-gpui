@@ -879,8 +879,9 @@ fn a_rename_never_creates_or_corrupts_a_file() {
     assert_eq!(read_summary(&open).unwrap().name.as_deref(), Some("Named"));
 }
 
-/// A process that has exited, for a pid nothing runs.
-fn exited_pid() -> u32 {
+/// A process that has exited, for a pid nothing runs. Keep it while its pid
+/// is in use: Windows gives the pid to a new process once it's dropped.
+fn exited_process() -> std::process::Child {
     let mut child = if cfg!(windows) {
         std::process::Command::new("cmd")
             .args(["/C", "exit"])
@@ -890,7 +891,7 @@ fn exited_pid() -> u32 {
     }
     .unwrap();
     child.wait().unwrap();
-    child.id()
+    child
 }
 
 /// A session is deleted only once no tab of the window shows it and no
@@ -935,8 +936,18 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
     assert_eq!(delete_blocker(&session, &[], &agent, true), None);
 
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
-    std::fs::write(feeds.join("abc.json"), snapshot("abc", exited_pid())).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &agent, true), None);
+    let exited = exited_process();
+    std::fs::write(feeds.join("abc.json"), snapshot("abc", exited.id())).unwrap();
+    // Windows lists a process for a moment after it exited.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while delete_blocker(&session, &[], &agent, true).is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an exited process still blocks the delete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(exited);
     assert_eq!(
         delete_blocker(&session, &[], &agent, false),
         Some(DeleteBlocker::Running)

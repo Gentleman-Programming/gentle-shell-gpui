@@ -338,7 +338,7 @@ One PR per change, from a `feat/…` or `refactor/…` branch. PRs are merged wi
 
 | Workflow | Triggers | What it does |
 | --- | --- | --- |
-| `ci.yml` (CI) | `push` to `main` and `pull_request`, both with `paths-ignore: ["**.md", "packaging/icons/**"]` | Matrix `macos-latest`, `ubuntu-latest`, `windows-latest` (`fail-fast: false`): `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without debug info (`CARGO_PROFILE_DEV_DEBUG=0`). Cache `Swatinem/rust-cache@v2`, saved only on `main` (`save-if`); pull requests restore it. |
+| `ci.yml` (CI) | `push` to `main` (with `paths-ignore: ["**.md", "packaging/icons/**"]`) and `pull_request` | Matrix `macos-latest`, `ubuntu-latest`, `windows-latest` (`fail-fast: false`): `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, on every crate for `main` and on the [affected ones](#what-a-pull-request-tests) for a pull request, without debug info (`CARGO_PROFILE_DEV_DEBUG=0`). Cache `Swatinem/rust-cache@v2`, saved only on `main` (`save-if`); pull requests restore it. |
 | `cache-warm.yml` (Cache warm) | `push` to `main` touching `Cargo.lock`, `**/Cargo.toml`, `cache-warm.yml` or `release.yml`; `workflow_dispatch` | Builds `--profile dist` for the four targets and saves the cache with `shared-key: dist-<target>`. It exists because a tag can only restore caches from the default branch. |
 | `release.yml` (Release) | Tags `v*`; `workflow_dispatch` (dry run) | See [Releases](#releases). |
 | `security.yml` (Security) | `pull_request`, `push` to `main`, Mondays, `workflow_dispatch` | `cargo-deny`, dependency review, `zizmor` on the workflows and the PR risk report. See [`security.md`](security.md). |
@@ -347,7 +347,25 @@ Every workflow has a read-only token unless a job needs more, actions are pinned
 
 Concurrency: CI uses `group: ci-${{ github.ref }}` with `cancel-in-progress: true` (a new push to the same branch cancels the previous one); Cache warm also cancels; Release uses `cancel-in-progress: false`.
 
-A change that only touches Markdown or `packaging/icons/` does not run CI.
+A push to `main` that only touches Markdown or `packaging/icons/` does not run CI.
+
+### What a pull request tests
+
+A pull request lints and tests the crates it changes and the ones that depend on them, on the three systems; `main` always tests everything. [`.github/scripts/affected_crates.py`](../.github/scripts/affected_crates.py) decides, reading the dependencies from `cargo metadata`:
+
+| Changes in | Tested |
+| --- | --- |
+| `crates/app/`, `packaging/`, `docs/design-tokens.svg` | app |
+| `crates/core/`, `CREDITS.md` | core, app |
+| `phone.*` or `bots.*` texts in `crates/core/locales/` | core, app, server |
+| `crates/server/` | server |
+| `crates/pi-rpc/` | pi-rpc, server, app |
+| Other Markdown, `docs/`, `scripts/`, `.github/` except `ci.yml` and the script | nothing: the `test` checks pass in seconds |
+| Anything else (`Cargo.lock`, any `Cargo.toml`, `vendor/`, `ci.yml`) | everything |
+
+See what a branch would test with `python3 .github/scripts/affected_crates.py --base "$(git merge-base origin/main HEAD)"`. A crate that starts reading a file outside its folder (`include_str!`, a test fixture) needs that file in the script's `INPUTS`.
+
+CI runs the tests with `RUST_TEST_THREADS=8`, more than the runners' cores, because most of their time is waiting. A test that measures time needs room for that.
 
 Caches: GitHub keeps 10 GB per repository and evicts the least recently used past that. Main's CI caches (~3.7 GB for the three systems) and Cache warm's `dist` caches (~2.9 GB for the four targets) have to fit; a pull request that saved its own would evict them and the next build would start cold (15–18 min instead of 2–4). That is why only `main` saves, and why the CI run on `push` to `main` after a merge isn't redundant: it refreshes the cache every pull request starts from.
 

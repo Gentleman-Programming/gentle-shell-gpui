@@ -925,8 +925,10 @@ fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
         socket.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
     }
+    // macOS has no 127.0.0.2: without a limit it tries for 75 s.
+    let elsewhere = std::net::SocketAddr::from(([127, 0, 0, 2], port));
     assert!(
-        TcpStream::connect(("127.0.0.2", port)).is_err(),
+        TcpStream::connect_timeout(&elsewhere, Duration::from_secs(1)).is_err(),
         "listener must not bind all IPv4 addresses"
     );
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
