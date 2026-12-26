@@ -251,6 +251,10 @@ pub struct GenUi {
     pinned_shown: Option<String>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
+    /// The first pins read while the tab starts and the session file they
+    /// were read for, until the server names it: what differs from them was
+    /// pinned or unpinned meanwhile.
+    pins_read: Option<(PathBuf, Vec<String>)>,
     /// Templates being inserted, by the id asked for: an error outcome for
     /// one is reported, as no surface waits for it.
     inserting: HashSet<String>,
@@ -456,6 +460,8 @@ impl GenUi {
     /// Pin `id` to the side panel and show it there (`false`: unpin), and
     /// remember it for the conversation saved at `session`.
     pub fn pin(&mut self, id: &str, on: bool, session: Option<&Path>, cx: &mut App) {
+        // Next to the ones kept there, when they weren't read yet.
+        self.restore_pins(session, cx);
         let had = self.pins.iter().any(|p| p == id);
         if on {
             if !had {
@@ -494,19 +500,71 @@ impl GenUi {
         if self.pins_for.as_deref() == Some(session) {
             return;
         }
-        let unsaved = self.pins_for.is_none();
+        // The same conversation, though its path can be spelled in another
+        // way (a WSL launch): a session file's name is unique.
+        let read = self.pins_read.take();
+        let same = |(from, _): &(PathBuf, _)| from.file_name() == session.file_name();
+        let unsaved = read.as_ref().map_or(self.pins_for.is_none(), same);
         self.pins_for = Some(session.to_path_buf());
         let Some(dir) = store::dir(cx) else { return };
-        let before = std::mem::replace(&mut self.pins, store::pins(&dir, session));
-        if unsaved && before.iter().any(|id| !self.pins.contains(id)) {
+        let kept = store::pins(&dir, session);
+        let first = read.filter(same);
+        let read = first
+            .as_ref()
+            .map(|(_, ids)| ids.clone())
+            .unwrap_or_default();
+        self.pins_read = first.or_else(|| Some((session.to_path_buf(), kept.clone())));
+        let before = std::mem::replace(&mut self.pins, kept.clone());
+        let shown = self.pinned_shown.take();
+        if unsaved {
+            self.pins
+                .retain(|id| before.contains(id) || !read.contains(id));
             for id in before {
-                if !self.pins.contains(&id) {
+                if !read.contains(&id) && !self.pins.contains(&id) {
                     self.pins.push(id);
                 }
             }
-            self.save_pins(Some(session), cx);
+            if self.pins != kept {
+                self.save_pins(Some(session), cx);
+            }
+            self.pinned_shown = shown.filter(|id| self.pins.contains(id));
         }
-        self.pinned_shown = self.pins.last().cloned();
+        self.show_pins(cx);
+    }
+
+    /// The server named `session` as the conversation's file: what was pinned
+    /// or unpinned while the tab started is kept with it, whatever path the
+    /// launch had.
+    pub fn settle_pins(&mut self, session: Option<&Path>, cx: &mut App) {
+        self.restore_pins(session, cx);
+        if session.is_some() {
+            self.pins_read = None;
+        }
+    }
+
+    /// Show the pins kept for the conversation saved at `session` along with
+    /// it, while its tab starts. The server can name another path for it, so
+    /// [`Self::settle_pins`] still has the last word.
+    pub fn preload_pins(&mut self, session: &Path, cx: &mut App) {
+        let Some(dir) = store::dir(cx).filter(|_| self.pins_for.is_none()) else {
+            return;
+        };
+        let read = store::pins(&dir, session);
+        for id in &read {
+            if !self.pins.contains(id) {
+                self.pins.push(id.clone());
+            }
+        }
+        self.pins_read = Some((session.to_path_buf(), read));
+        self.show_pins(cx);
+    }
+
+    /// The pins changed as a whole: the side panel shows the last one, unless
+    /// it shows one already.
+    fn show_pins(&mut self, cx: &mut App) {
+        if self.pinned_shown.is_none() {
+            self.pinned_shown = self.pins.last().cloned();
+        }
         for (id, surface) in &self.surfaces {
             surface.set_env(self.root.as_deref(), self.pins.contains(id), cx);
         }
