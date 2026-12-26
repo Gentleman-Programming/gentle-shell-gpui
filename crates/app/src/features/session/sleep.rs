@@ -14,6 +14,8 @@ use gpui_kit::*;
 use serde_json::json;
 
 use super::SessionView;
+use super::state::BackendStatus;
+use gentle_core::backend::Backend;
 use gentle_core::hibernation::Sleep;
 
 impl SessionView {
@@ -36,6 +38,40 @@ impl SessionView {
     pub(crate) fn listed_asleep(&self, cx: &App) -> bool {
         self.served_session()
             .is_some_and(|(machine, session)| crate::features::remote::asleep(machine, session, cx))
+    }
+
+    /// Whether the tab's agent is a process of its own (a WSL distro's, a
+    /// custom command's), by the backend it runs on: a restored tab still
+    /// keeps the id of the server session it had before. Unknown until a
+    /// first start comes up, when no run of it can have finished either.
+    fn runs_its_own(&self) -> bool {
+        self.remote.is_none()
+            && self
+                .runs_on
+                .as_ref()
+                .is_some_and(|backend| *backend != Backend::Local)
+    }
+
+    /// Whether its server last listed the session as stopped, failing. Never
+    /// for an agent process of the tab's own ([`Self::own_agent_failed`]).
+    pub(crate) fn listed_failed(&self, cx: &App) -> bool {
+        !self.runs_its_own()
+            && self.served_session().is_some_and(|(machine, session)| {
+                crate::features::remote::failed(machine, session, cx)
+            })
+    }
+
+    /// Whether the tab's own agent process stopped, failing, or couldn't
+    /// start. An exit with 0 is no failure, as for a server. Never for a
+    /// server's session: its server says ([`Self::listed_failed`]), not the
+    /// link to it.
+    pub(crate) fn own_agent_failed(&self) -> bool {
+        self.runs_its_own()
+            && match self.backend.status {
+                BackendStatus::Exited(code) => code != Some(0),
+                BackendStatus::Failed(_) | BackendStatus::FolderMissing => true,
+                BackendStatus::Starting | BackendStatus::Ready(_) => false,
+            }
     }
 
     /// Take what the server last listed of the session: asleep, or awake.
