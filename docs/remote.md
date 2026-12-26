@@ -220,6 +220,8 @@ Like `rex server tailscale pair`, the server's machine shows its tailnet address
 
 ## Make host
 
+After a server rollback loses first-host receipts, an updated local Windows app and server can start a new attempt without treating earlier attempts as settled. An attempt already awaiting confirmation keeps its original key across reconnects and may remain unknown; this recovery does not cancel or settle it. An older server without recovery support cannot start Windows first-host promotion; one with recovery support but no recovery epoch uses the older protocol and cannot recover lost receipts this way. An older app cannot use the new epoch to recover after rollback.
+
 One machine keeps the machine list every computer of the owner shares: the host. Any machine in Remote access → Machines whose server is reached as its owner (this machine, or one added by its SSH or tailnet address) offers **Make host**; a machine paired from a link doesn't (this computer is one of its paired devices there, which may not). A remote Windows machine cannot be promoted. This Windows PC can become the first host only if no other host or server is configured: make it the host before adding any server, and remove an already-added own tailnet address entry first.
 
 ```mermaid

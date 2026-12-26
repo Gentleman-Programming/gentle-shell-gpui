@@ -558,6 +558,71 @@ fn until_exit(client: &Connection, terminal: &str, input: &str) -> String {
 
 #[cfg(windows)]
 #[test]
+fn first_host_rollback_recovers_new_attempt_across_server_restarts() {
+    use pi_rpc::remote::relay::first_host_recovery_key;
+
+    let state = State::new("first-host-rollback");
+    let (client, _) = relay_client(&state);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"old", "key":"old"})
+        )["outcome"],
+        "cancelled"
+    );
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    let path = state.0.join("machines.json");
+    std::fs::write(&path, br#"{"host":false,"machines":[]}"#).unwrap();
+    let (client, hello) = relay_client(&state);
+    assert_eq!(hello["firstHostRecovery"], true);
+    let epoch = hello["firstHostRecoveryEpoch"]
+        .as_str()
+        .expect("recovery epoch");
+    let key = first_host_recovery_key(epoch, "0123456789abcdef").unwrap();
+    let stale = first_host_recovery_key(epoch, "fedcba9876543210").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for message in [
+        json!({"type":"first_host_resolve", "id":"r", "key":"old"}),
+        json!({"type":"first_host_apply", "id":"a", "key":"old", "machines":[]}),
+    ] {
+        assert_eq!(request(&client, message)["outcome"], "unknown");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    client
+        .send(&json!({"type":"first_host_apply", "id":"new", "key":key, "machines":[]}))
+        .unwrap();
+    loop {
+        let reply = receive(&client);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(reply["outcome"], "applied");
+            assert_eq!(reply["key"], key);
+            break;
+        }
+    }
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    let (client, hello) = relay_client(&state);
+    assert_ne!(hello["firstHostRecoveryEpoch"], epoch);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"persisted", "key":key})
+        )["outcome"],
+        "applied"
+    );
+    let before = std::fs::read(&path).unwrap();
+    for message in [
+        json!({"type":"first_host_resolve", "id":"stale-r", "key":stale}),
+        json!({"type":"first_host_apply", "id":"stale-a", "key":stale, "machines":[]}),
+    ] {
+        assert_eq!(request(&client, message)["outcome"], "unknown");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn first_host_recovery_fences_late_requests_and_survives_restart() {
     let state = State::new("first-host-wire");
     let (client, hello) = relay_client(&state);
@@ -950,6 +1015,31 @@ fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
         is_event_stream |= line.trim_end() == "Content-Type: text/event-stream";
     }
     assert!(is_event_stream);
+    // Drain any initial machines event, then require an idle open connection;
+    // receiving bytes alone could be followed immediately by EOF.
+    let open_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut pending = [0; 1024];
+    loop {
+        let remaining = open_deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "event stream never became idle");
+        stream
+            .get_ref()
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(200))))
+            .unwrap();
+        match stream.read(&mut pending) {
+            Ok(0) => panic!("event stream closed before disable"),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("event stream failed before disable: {error}"),
+        }
+    }
     client.send(&relay::web(Some(false))).unwrap();
     loop {
         if let Some(web) = relay::WebStatus::parse(&receive(&client))

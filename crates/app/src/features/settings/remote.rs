@@ -132,15 +132,56 @@ fn dispatch_host_switch(
 
 fn apply_valid_remote_draft(
     setting: RemoteHost,
-    field: Field,
     drafts: [&str; 3],
-) -> (Option<RemoteHost>, Option<&'static str>) {
-    let applied = field.apply(setting.clone(), drafts[field.index()]);
-    let reason = applied.as_ref().err().copied();
-    let complete = Field::ALL.into_iter().try_fold(setting, |current, each| {
-        each.apply(current, drafts[each.index()])
-    });
-    (complete.ok(), reason)
+) -> (Option<RemoteHost>, [Option<&'static str>; 3]) {
+    let mut candidate = setting;
+    let mut errors = [None; 3];
+    for field in Field::ALL {
+        match field.apply(candidate.clone(), drafts[field.index()]) {
+            Ok(updated) => candidate = updated,
+            Err(reason) => errors[field.index()] = Some(reason),
+        }
+    }
+    (
+        errors.iter().all(Option::is_none).then_some(candidate),
+        errors,
+    )
+}
+
+fn subscribe_remote_drafts<T: 'static>(
+    inputs: &[Entity<InputState>; 3],
+    cx: &mut Context<T>,
+    handler: fn(&mut T, Field, &mut Context<T>),
+) -> Vec<Subscription> {
+    Field::ALL
+        .into_iter()
+        .zip(inputs)
+        .map(|(field, input)| {
+            cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    handler(this, field, cx);
+                }
+            })
+        })
+        .collect()
+}
+
+fn dispatch_remote_draft(
+    setting: RemoteHost,
+    inputs: &[Entity<InputState>; 3],
+    refused: &mut [Option<&'static str>; 3],
+    cx: &mut App,
+    dispatch: impl FnOnce(RemoteHost, &mut App),
+) {
+    let drafts = inputs
+        .each_ref()
+        .map(|input| input.read(cx).value().to_string());
+    let (applied, errors) =
+        apply_valid_remote_draft(setting, drafts.each_ref().map(String::as_str));
+    *refused = errors;
+    if let Some(setting) = applied {
+        dispatch(setting, cx);
+    }
 }
 
 fn validation_key(reason: &str) -> Option<&'static str> {
@@ -169,6 +210,17 @@ fn machine_add_error_text(cx: &App, error: &remote::AddMachineError) -> String {
         || error.message().to_string(),
         |key| language::text(cx, key),
     )
+}
+
+fn machine_add_outcome(state: &remote::Remote, cx: &App) -> Option<Div> {
+    state
+        .add_machine_error_detail()
+        .map(|error| error_notice(machine_add_error_text(cx, error)))
+        .or_else(|| {
+            state
+                .added_machine()
+                .map(|added| status_line(IconName::CircleCheck, ui::success(), added.to_string()))
+        })
 }
 
 /// The catalog key of a choice's label.
@@ -309,6 +361,7 @@ fn phone_outcome(
         h_flex().pt_2().gap_4().flex_wrap().children(code).child(
             v_flex()
                 .flex_1()
+                .flex_basis(rems(200. / 16.))
                 .min_w_0()
                 .child(
                     div()
@@ -317,15 +370,23 @@ fn phone_outcome(
                         .child(language::text(cx, "settings.remote.web.ready_label")),
                 )
                 .child(language::text(cx, "settings.remote.web.ready"))
-                .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
                 .child(
-                    Button::new("remote-copy-phone-link")
-                        .debug_selector(|| "remote-copy-phone-link".into())
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Copy))
-                        .label(language::text(cx, "settings.remote.web.copy_link"))
-                        .on_click(move |_, window, cx| copy(&generation, window, cx)),
+                    div()
+                        .debug_selector(|| "remote-phone-url".into())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(url.clone()),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("remote-copy-phone-link")
+                            .debug_selector(|| "remote-copy-phone-link".into())
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Copy))
+                            .label(language::text(cx, "settings.remote.web.copy_link"))
+                            .on_click(move |_, window, cx| copy(&generation, window, cx)),
+                    ),
                 ),
         ),
     )
@@ -380,18 +441,8 @@ impl RemoteUi {
                 state
             })
         });
-        let mut subscriptions: Vec<Subscription> = Field::ALL
-            .iter()
-            .zip(&inputs)
-            .map(|(field, input)| {
-                let field = *field;
-                cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        this.apply_remote_field(field, cx);
-                    }
-                })
-            })
-            .collect();
+        let mut subscriptions =
+            subscribe_remote_drafts(&inputs, cx, SettingsView::apply_remote_field);
         let machine_add = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(
                 cx,
@@ -585,23 +636,18 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Take what was typed in `field`: a valid value is saved and applied,
-    /// an invalid one is refused with the reason and changes nothing.
-    fn apply_remote_field(&mut self, field: Field, cx: &mut Context<Self>) {
+    /// Apply all valid drafts together, or show each refusal without saving.
+    fn apply_remote_field(&mut self, _field: Field, cx: &mut Context<Self>) {
         let Some(setting) = remote::get(cx).map(|remote| remote.setting().clone()) else {
             return;
         };
-        let drafts = self
-            .remote
-            .inputs
-            .each_ref()
-            .map(|input| input.read(cx).value().to_string());
-        let (applied, reason) =
-            apply_valid_remote_draft(setting, field, drafts.each_ref().map(String::as_str));
-        self.remote.refused[field.index()] = reason;
-        if let Some(setting) = applied {
-            remote::set(setting, cx);
-        }
+        dispatch_remote_draft(
+            setting,
+            &self.remote.inputs,
+            &mut self.remote.refused,
+            cx,
+            remote::set,
+        );
         cx.notify();
     }
 
@@ -1374,14 +1420,7 @@ impl SettingsView {
             )
         });
         // The last add's outcome, under the field.
-        let outcome = state
-            .add_machine_error_detail()
-            .map(|error| error_notice(machine_add_error_text(cx, error)))
-            .or_else(|| {
-                state.added_machine().map(|added| {
-                    status_line(IconName::CircleCheck, ui::success(), added.to_string())
-                })
-            });
+        let outcome = machine_add_outcome(state, cx);
         let list_error = state.machines_error().map(str::to_string);
         // This machine's sessions list under Workspaces in the sidebar,
         // where new ones start too.
@@ -1788,7 +1827,11 @@ impl HostPart {
             {
                 language::text(
                     cx,
-                    "settings.remote.machines.windows_host_confirmation_pending",
+                    if remote::get(cx).is_none() || remote::can_stop_waiting_first_host(cx) {
+                        "settings.remote.machines.windows_host_confirmation_pending"
+                    } else {
+                        "settings.remote.machines.windows_host_confirmation_stopped"
+                    },
                 )
             } else if self.is_host {
                 language::text(cx, "settings.remote.machines.windows_host_active")
@@ -1810,19 +1853,45 @@ impl HostPart {
                     self.blocked_reason
                         == Some("settings.remote.machines.windows_host_confirmation_pending"),
                     |row| {
+                        let disabled = !connected || !remote::can_retry_first_host(cx);
                         row.child(
-                            h_flex().flex_wrap().child(
-                                Button::new(("remote-retry-first-host", ix))
-                                    .debug_selector(|| "remote-retry-first-host".into())
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(!connected)
-                                    .label(language::text(
-                                        cx,
-                                        "settings.remote.machines.windows_host_retry",
-                                    ))
-                                    .on_click(|_, _, cx| remote::retry_first_host(cx)),
-                            ),
+                            h_flex()
+                                .flex_wrap()
+                                .when(remote::can_stop_waiting_first_host(cx), |row| {
+                                    row.child(
+                                        Button::new(("remote-stop-waiting-first-host", ix))
+                                            .debug_selector(|| "remote-stop-waiting-first-host".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .label(language::text(
+                                                cx,
+                                                "settings.remote.machines.windows_host_stop_waiting",
+                                            ))
+                                            .on_click(|_, _, cx| remote::stop_waiting_first_host(cx)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .debug_selector(move || {
+                                            if disabled {
+                                                "remote-retry-first-host-disabled".into()
+                                            } else {
+                                                "remote-retry-first-host-enabled".into()
+                                            }
+                                        })
+                                        .child(
+                                            Button::new(("remote-retry-first-host", ix))
+                                                .debug_selector(|| "remote-retry-first-host".into())
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(disabled)
+                                                .label(language::text(
+                                                    cx,
+                                                    "settings.remote.machines.windows_host_retry",
+                                                ))
+                                                .on_click(|_, _, cx| remote::retry_first_host(cx)),
+                                        ),
+                                ),
                         )
                     },
                 )

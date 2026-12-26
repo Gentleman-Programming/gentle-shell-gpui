@@ -137,6 +137,7 @@ pub struct Machine {
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
     first_host_recovery: bool,
+    first_host_recovery_epoch: Option<Value>,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
     exec: bool,
@@ -198,6 +199,8 @@ pub(super) struct Machines {
     /// The Make host sent and not answered yet.
     making: Option<Making>,
     first_host: Option<FirstHostAttempt>,
+    /// Wait for the local host's ordinary list before sharing local changes.
+    first_host_awaiting_publication: bool,
     /// Numbers `open` requests.
     opens: u64,
     /// The machines removed here and not added again since, in this run or
@@ -215,6 +218,8 @@ struct FirstHostAttempt {
     id: String,
     connection: Weak<Connection>,
     phase: FirstHostPhase,
+    observed_host_publication: bool,
+    stopped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +253,7 @@ impl Machines {
             host: None,
             making: None,
             first_host: None,
+            first_host_awaiting_publication: false,
             opens: 0,
             forgotten: Vec::new(),
             _adding: Task::ready(()),
@@ -834,6 +840,7 @@ impl Machine {
             shell_folders: ShellFolders::default(),
             os: None,
             first_host_recovery: false,
+            first_host_recovery_epoch: None,
             exec: false,
             engram: false,
             files: false,
@@ -2037,7 +2044,7 @@ async fn serve(
                     }
                 }
                 if !assignment && !run && !daily {
-                    route(fingerprint, &message, cx);
+                    route_from(fingerprint, &message, Some(source), cx);
                 }
             });
         }
@@ -2049,6 +2056,37 @@ async fn serve(
         }
     });
     refused.unwrap_or(State::Connecting)
+}
+
+#[cfg(test)]
+pub(super) fn test_connection(fingerprint: &str, cx: &mut App) -> Arc<Connection> {
+    machine(fingerprint, cx)
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .clone()
+}
+
+#[cfg(test)]
+pub(super) fn test_first_host_result(
+    fingerprint: &str,
+    source: &Arc<Connection>,
+    message: &Value,
+    cx: &mut App,
+) {
+    receive_first_host_result(fingerprint, &Arc::downgrade(source), message, cx);
+}
+
+fn recovery_epoch(machine: &Machine, hello: &Value) -> Option<Value> {
+    if machine.saved.is_this_machine()
+        && machine.os.as_deref() == Some("windows")
+        && machine.first_host_recovery
+    {
+        hello.get("firstHostRecoveryEpoch").cloned()
+    } else {
+        None
+    }
 }
 
 fn is_current_connection(fingerprint: &str, source: &Weak<Connection>, cx: &App) -> bool {
@@ -2102,6 +2140,7 @@ fn attached(
     let close_undo = plain::closes_with_undo(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.first_host_recovery_epoch = recovery_epoch(machine, hello);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
@@ -2164,7 +2203,22 @@ fn attached(
 /// Give `message` from the machine to whom it is for: its session list to
 /// the machine, the host's machine list to this computer's, a session's
 /// messages to the tabs following that session.
+#[cfg(test)]
 pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
+    route_from(fingerprint, message, None, cx);
+}
+
+#[cfg(test)]
+pub(super) fn test_route_from(
+    fingerprint: &str,
+    message: &Value,
+    source: &Arc<Connection>,
+    cx: &mut App,
+) {
+    route_from(fingerprint, message, Some(&Arc::downgrade(source)), cx);
+}
+
+fn route_from(fingerprint: &str, message: &Value, source: Option<&Weak<Connection>>, cx: &mut App) {
     // What this machine's server says of its host.
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
         return;
@@ -2190,7 +2244,37 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             .try_global::<Remote>()
             .is_some_and(|remote| remote.machines.host.as_deref() == Some(fingerprint));
         if from_host && let Some(list) = wire::parse_machine_list(message) {
-            heard_list(fingerprint, list, cx);
+            if source.is_some_and(|source| !is_current_connection(fingerprint, source, cx)) {
+                return;
+            }
+            let release = list.host
+                && fingerprint == remote_machines::THIS_MACHINE
+                && source.is_some_and(|source| is_current_connection(fingerprint, source, cx));
+            let deferred = cx
+                .global::<Remote>()
+                .machines
+                .first_host_awaiting_publication;
+            if deferred
+                && release
+                && !list
+                    .machines
+                    .iter()
+                    .all(|entry| serde_json::from_value::<Saved>(entry.clone()).is_ok())
+            {
+                return;
+            }
+            if list.host
+                && fingerprint == remote_machines::THIS_MACHINE
+                && let Some(source) = source
+                && is_current_connection(fingerprint, source, cx)
+                && let Some(attempt) = cx.global_mut::<Remote>().machines.first_host.as_mut()
+                && std::ptr::eq(source.as_ptr(), attempt.connection.as_ptr())
+            {
+                // Observation, not successful persistence: an old receipt is no safer
+                // even if writing this publication to disk fails.
+                attempt.observed_host_publication = true;
+            }
+            heard_list(fingerprint, list, release, cx);
         }
         return;
     }
@@ -2318,6 +2402,10 @@ fn receive_first_host_result(
         == Some(wire::FirstHostOutcome::Cancelled)
     {
         machines.first_host = None;
+        machines.clear_pending_add_notice();
+        if machines.host.as_deref() != Some(fingerprint) {
+            machines.first_host_awaiting_publication = false;
+        }
         cx.refresh_windows();
         return;
     }
@@ -2331,6 +2419,8 @@ fn receive_first_host_result(
     {
         return;
     }
+    let observed_host_publication = attempt.observed_host_publication;
+    let stopped = attempt.stopped;
     // A snapshot supersedes this machine's earlier hello, but must not
     // overwrite a different host discovered while the attempt was pending.
     if role.host {
@@ -2349,8 +2439,24 @@ fn receive_first_host_result(
     {
         return;
     }
-    heard_list(fingerprint, role, cx);
-    cx.global_mut::<Remote>().machines.first_host = None;
+    let was_host = role.host;
+    // A receipt may predate an observed publication; don't replace it with the
+    // receipt. Non-host snapshots still carry a role change that must be applied.
+    if !was_host || (!stopped && !observed_host_publication) {
+        heard_list(fingerprint, role, false, cx);
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    if !was_host {
+        machines.first_host_awaiting_publication = false;
+    }
+    machines.first_host = None;
+    machines.clear_pending_add_notice();
+    if was_host
+        && machines.host.as_deref() == Some(fingerprint)
+        && let Some(connection) = machines.host_connection()
+    {
+        let _ = connection.send(&wire::machines());
+    }
     cx.refresh_windows();
 }
 
@@ -2436,7 +2542,7 @@ fn this_machine_at(cx: &App) -> Option<String> {
 /// The host's machine list `list` came from `from`: this computer's list
 /// becomes it; or, from a host that stepped down, the machine it names is
 /// the host now (none when it isn't one of this computer's).
-fn heard_list(from: &str, list: MachineList, cx: &mut App) {
+fn heard_list(from: &str, list: MachineList, release: bool, cx: &mut App) {
     if list.host {
         let machines = list
             .machines
@@ -2444,7 +2550,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
             .filter_map(|machine| serde_json::from_value::<Saved>(machine).ok())
             .filter(|machine| !machine.is_this_machine())
             .collect();
-        adopt(machines, cx);
+        adopt(machines, release, cx);
         return;
     }
     let this_machine = this_machine_at(cx);
@@ -2468,7 +2574,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
 /// copy read at start, the machines gone from it forgotten, the new ones
 /// connected, and sent to the host when it differs from `heard`. The host
 /// itself stays, whatever its list says.
-fn adopt(heard: Vec<Saved>, cx: &mut App) {
+fn adopt(heard: Vec<Saved>, release: bool, cx: &mut App) {
     let machines = &mut cx.global_mut::<Remote>().machines;
     let host = machines.host.clone();
     let (local, mut base) = match machines.dir.as_deref() {
@@ -2507,12 +2613,25 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     {
         list.push(kept.saved.clone());
     }
-    if let Some(dir) = machines.dir.as_deref()
-        && let Err(error) = write(dir, FILE, &list).and_then(|()| write(dir, SHARED_FILE, &heard))
-    {
-        machines.error = Some(error);
+    let saved = if let Some(dir) = machines.dir.as_deref() {
+        match write(dir, FILE, &list).and_then(|()| write(dir, SHARED_FILE, &heard)) {
+            Ok(()) => true,
+            Err(error) => {
+                machines.error = Some(error);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if release && saved {
+        machines.first_host_awaiting_publication = false;
     }
-    if shared != heard {
+    let machines = &cx.global::<Remote>().machines;
+    if shared != heard
+        && !(machines.first_host_awaiting_publication
+            && machines.host.as_deref() == Some(remote_machines::THIS_MACHINE))
+    {
         share(&shared, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
@@ -2579,11 +2698,16 @@ fn entries(list: &[Saved]) -> Vec<Value> {
 /// A change to the list made here, `list` now, goes to the host, which
 /// every computer reads it from. Unreachable, the host misses it.
 fn share(list: &[Saved], cx: &App) {
-    let connection = cx
-        .try_global::<Remote>()
-        .and_then(|remote| remote.machines.host_connection());
-    if let Some(connection) = connection {
-        let _ = connection.send(&wire::put_machines(&entries(list)));
+    if let Some(remote) = cx.try_global::<Remote>()
+        && let Some(connection) = remote.machines.host_connection()
+    {
+        if remote.machines.first_host_awaiting_publication
+            && remote.machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)
+        {
+            let _ = connection.send(&wire::machines());
+        } else {
+            let _ = connection.send(&wire::put_machines(&entries(list)));
+        }
     }
 }
 
@@ -2687,25 +2811,41 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             let machine = machines.list.iter().find(|m| m.saved.fingerprint == host)?;
             Some((machine.saved.name.clone(), machine.connection.clone()?))
         });
+    let id = format!("host-{}", machines.opens + 1);
+    let apply = if windows_first_host {
+        let nonce = RandomState::new().hash_one(&id);
+        let key = match &target.first_host_recovery_epoch {
+            Some(epoch) => epoch
+                .as_str()
+                .and_then(|epoch| wire::first_host_recovery_key(epoch, &format!("{nonce:016x}")))
+                .ok_or_else(|| {
+                    language::text(cx, "settings.remote.machines.windows_host_unverified")
+                })?,
+            None => format!("first-host-{nonce:016x}-{id}"),
+        };
+        let request = wire::first_host_apply(&id, &key, &entries(&list));
+        DeviceMessage::parse(&request).map_err(|_| {
+            language::text(cx, "settings.remote.machines.windows_host_invalid_list")
+        })?;
+        Some((key, request))
+    } else {
+        None
+    };
     let at = remote_machines::reached_at(&target.saved, this_machine.as_deref());
     let name = target.saved.name.clone();
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.opens += 1;
-    let id = format!("host-{}", machines.opens);
-    if windows_first_host {
-        let nonce = RandomState::new().hash_one(&id);
-        let key = format!("first-host-{nonce:016x}-{id}");
+    if let Some((key, request)) = apply {
         machines.first_host = Some(FirstHostAttempt {
-            key: key.clone(),
+            key,
             id: id.clone(),
             connection: Arc::downgrade(&connection),
             phase: FirstHostPhase::Apply,
+            observed_host_publication: false,
+            stopped: false,
         });
         // A send failure can still mean the server received the request.
-        let result = send_first_host_apply(
-            &connection,
-            &wire::first_host_apply(&id, &key, &entries(&list)),
-        );
+        let result = send_first_host_apply(&connection, &request);
         if result.is_err() {
             machines.resolve_first_host(&connection);
             cx.refresh_windows();
@@ -2728,21 +2868,23 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Retry confirmation of the pending attempt, never its promotion.
-pub(crate) fn retry_first_host(cx: &mut App) {
-    let Some(remote) = cx.try_global::<Remote>() else {
-        return;
-    };
-    if remote.machines.first_host.is_none() {
-        return;
-    }
-    let connection = remote
-        .machines
+fn first_host_retry_connection(cx: &App) -> Option<Arc<Connection>> {
+    let machines = &cx.try_global::<Remote>()?.machines;
+    machines.first_host.as_ref()?;
+    machines
         .list
         .iter()
-        .find(|m| m.saved.is_this_machine() && m.first_host_recovery)
-        .and_then(|m| m.connection.clone());
-    if let Some(connection) = connection {
+        .find(|m| m.saved.is_this_machine() && m.state == State::Connected && m.first_host_recovery)
+        .and_then(|m| m.connection.clone())
+}
+
+pub(crate) fn can_retry_first_host(cx: &App) -> bool {
+    first_host_retry_connection(cx).is_some()
+}
+
+/// Retry confirmation of the pending attempt, never its promotion.
+pub(crate) fn retry_first_host(cx: &mut App) {
+    if let Some(connection) = first_host_retry_connection(cx) {
         cx.global_mut::<Remote>()
             .machines
             .resolve_first_host(&connection);
@@ -3031,6 +3173,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         shell_folders: ShellFolders::default(),
         os: None,
         first_host_recovery: false,
+        first_host_recovery_epoch: None,
         exec: false,
         engram: false,
         files: false,
@@ -3261,6 +3404,7 @@ pub(crate) fn serve_machine(
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.first_host_recovery_epoch = recovery_epoch(&machine, hello);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
@@ -3472,6 +3616,7 @@ pub(crate) enum AddMachineError {
         message: &'static str,
         key: &'static str,
     },
+    PendingFirstHost(String),
     Other(String),
 }
 
@@ -3479,14 +3624,23 @@ impl AddMachineError {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Validation { message, .. } => message,
-            Self::Other(message) => message,
+            Self::PendingFirstHost(message) | Self::Other(message) => message,
         }
     }
 
     pub(crate) fn key(&self) -> Option<&'static str> {
         match self {
             Self::Validation { key, .. } => Some(key),
+            Self::PendingFirstHost(_) => Some("settings.remote.machines.host_promotion_pending"),
             Self::Other(_) => None,
+        }
+    }
+}
+
+impl Machines {
+    fn clear_pending_add_notice(&mut self) {
+        if matches!(self.add_error, Some(AddMachineError::PendingFirstHost(_))) {
+            self.add_error = None;
         }
     }
 }
@@ -3591,12 +3745,36 @@ fn pair(link: &str, device: &str, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Whether Settings can stop blocking server additions for a pending attempt.
+pub(crate) fn can_stop_waiting_first_host(cx: &App) -> bool {
+    cx.try_global::<Remote>()
+        .and_then(|remote| remote.machines.first_host.as_ref())
+        .is_some_and(|attempt| !attempt.stopped)
+}
+
+pub(crate) fn stop_waiting_first_host(cx: &mut App) {
+    if !can_stop_waiting_first_host(cx) {
+        return;
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.first_host.as_mut().unwrap().stopped = true;
+    machines.first_host_awaiting_publication = true;
+    if machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)
+        && let Some(connection) = machines.host_connection()
+    {
+        let _ = connection.send(&wire::machines());
+    }
+    machines.clear_pending_add_notice();
+    cx.refresh_windows();
+}
+
 /// Add the machine at `address` (SSH, or `tailscale://`), which runs
 /// `gentle-shell-server`, once this computer reaches it.
 fn add_server(address: &ServerAddress, cx: &mut App) {
-    if cx.global::<Remote>().machines.first_host.is_some() {
+    if can_stop_waiting_first_host(cx) {
         let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
-        cx.global_mut::<Remote>().machines.add_error = Some(AddMachineError::Other(error));
+        cx.global_mut::<Remote>().machines.add_error =
+            Some(AddMachineError::PendingFirstHost(error));
         cx.refresh_windows();
         return;
     }
@@ -3644,7 +3822,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
 
 /// Reaching `new` to add it ended: save the machine and keep it connected,
 /// or say why not.
-fn added(
+pub(super) fn added(
     new: Saved,
     identity: Identity,
     reached: anyhow::Result<(Connection, Value)>,

@@ -222,6 +222,8 @@ struct Shared {
     /// Turns of the scene's loop, so tests can see it rest.
     #[cfg(test)]
     turns: AtomicU64,
+    #[cfg(test)]
+    elapsed_override: Mutex<Option<Duration>>,
 }
 
 impl Shared {
@@ -316,6 +318,8 @@ impl Scene {
             tween: Mutex::new(None),
             #[cfg(test)]
             turns: AtomicU64::default(),
+            #[cfg(test)]
+            elapsed_override: Mutex::new(None),
         });
         let worker = shared.clone();
         let theme = setup.theme.clone();
@@ -643,7 +647,10 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
         let previous = Duration::from_micros(shared.interval.load(Ordering::Relaxed));
-        let elapsed = scene_step(previous, last.elapsed());
+        let elapsed = last.elapsed();
+        #[cfg(test)]
+        let elapsed = shared.elapsed_override.lock().unwrap().unwrap_or(elapsed);
+        let elapsed = scene_step(previous, elapsed);
         last = Instant::now();
         let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
         if app_changed {
@@ -1138,6 +1145,35 @@ mod tests {
     }
 
     #[test]
+    fn run_applies_scene_step_to_rendered_time() {
+        for (interval, expected) in [(17, 0.25), (400, 0.405)] {
+            let scene = scene_with_code(
+                Pace {
+                    period: Duration::from_millis(1),
+                    share: 1.,
+                },
+                "let first; SCENES.x = { draw(g, t) { first ??= t; g.rect(first, 0, 1, 1, '#fff'); } }",
+            );
+            *scene.shared.elapsed_override.lock().unwrap() = Some(Duration::from_secs(1));
+            scene
+                .shared
+                .interval
+                .store(interval * 1000, Ordering::Relaxed);
+            scene.set_moving(true);
+            scene.set_size(300., 200.);
+            wait_until("the time probe frame", || {
+                scene.shared.latest.lock().unwrap().frame.is_some()
+            });
+            let frame = scene.shared.latest.lock().unwrap().frame.clone().unwrap();
+            assert!(
+                (frame.commands[1] - expected).abs() < 1e-9,
+                "interval {interval}ms: {}",
+                frame.commands[1]
+            );
+        }
+    }
+
+    #[test]
     fn a_half_second_frame_keeps_the_one_eighth_cpu_limit() {
         let limit = Pace {
             period: Duration::from_secs_f64(1. / 12.),
@@ -1340,14 +1376,11 @@ mod tests {
         }
     }
 
-    /// A scene drawing one small rect, as fast as `limit` lets it; one
-    /// pixel wider per finished compaction.
-    fn small_scene(limit: Pace) -> Scene {
+    fn scene_with_code(limit: Pace, code: &str) -> Scene {
         Scene::start(
             Setup {
                 theme: "scene-rest-test".into(),
-                code: "SCENES.x = { draw(g) { g.rect(0, 0, 1 + g.app.compactions, 1, '#fff') } }"
-                    .into(),
+                code: code.into(),
                 cell: 22.,
                 speed: 1.,
                 colors: COLORS.into(),
@@ -1357,6 +1390,15 @@ mod tests {
                 clock: None,
             },
             limit,
+        )
+    }
+
+    /// A scene drawing one small rect, as fast as `limit` lets it; one
+    /// pixel wider per finished compaction.
+    fn small_scene(limit: Pace) -> Scene {
+        scene_with_code(
+            limit,
+            "SCENES.x = { draw(g) { g.rect(0, 0, 1 + g.app.compactions, 1, '#fff') } }",
         )
     }
 
