@@ -8478,6 +8478,8 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
 
     // This machine, the host, with its session.
     let mut events = Events::open(port, "/api/events");
+    // What a page needs to tell a silent connection from a dead one.
+    assert_eq!(events.next().0, "alive");
     let this = loop {
         let machines = events.next_of("machines");
         let this = machines[0].clone();

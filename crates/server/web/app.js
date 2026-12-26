@@ -184,11 +184,13 @@ function stream(url, handlers, onLink) {
   let retry = 0;
   let refusals = 0;
   let stopped = false;
-  let heard = 0; // when it last said something, once the host said `alive`
+  let alive = false; // whether its host says `alive`
+  let heard = 0; // when it last said something, from its first news on
   const open = () => {
     clearTimeout(timer);
     if (stopped) return;
     source?.close();
+    alive = false;
     heard = 0;
     source = new EventSource(url);
     timer = setTimeout(revive, OPEN_WITHIN);
@@ -213,10 +215,15 @@ function stream(url, handlers, onLink) {
       clearTimeout(timer);
       timer = setTimeout(open, SILENT);
     };
-    source.addEventListener('alive', hears);
+    // The first `alive` comes as it opens. What follows may be a long
+    // conversation on a slow network, which is heard only once it is whole.
+    source.addEventListener('alive', () => {
+      if (alive) hears();
+      alive = true;
+    });
     for (const [name, handle] of Object.entries(handlers)) {
       source.addEventListener(name, (event) => {
-        if (heard) hears();
+        if (alive) hears();
         let data;
         try {
           data = JSON.parse(event.data);

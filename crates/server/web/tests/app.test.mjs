@@ -7111,6 +7111,18 @@ test('an open stream whose host goes silent gives way to a new one', (t) => {
   assert.equal(streams().length, 2);
 });
 
+// A long conversation takes its time on a slow network, and the page hears
+// nothing until all of it came.
+test('a conversation still on its way is not taken for silence', (t) => {
+  const { streams } = streamsOf(t);
+  streams()[0].fire('alive', {});
+  t.mock.timers.tick(120000);
+  assert.equal(streams().length, 1, 'cut, it would start over and never come');
+  streams()[0].fire('snapshot', { messages: [], state: {}, questions: [] });
+  t.mock.timers.tick(25000);
+  assert.equal(streams().length, 2);
+});
+
 test('back in the foreground, the page asks the host again though its stream looks open', async (t) => {
   const { sources } = await phoneViews(t, 'en-x-dead');
   const hosts = () => sources.filter((s) => s.url === 'api/events');
