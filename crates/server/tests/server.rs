@@ -5611,9 +5611,9 @@ fn closing_a_running_session_tells_its_followers_it_was_closed() {
     for (who, client) in [("follower", &follower), ("closer", &closer)] {
         let detached = next(client, "detached");
         assert_eq!(detached["session"], session.as_str(), "{who}: {detached}");
+        // Pinned literally: the wire string is the contract peers read.
         assert_eq!(
-            detached["reason"],
-            relay::SESSION_CLOSED,
+            detached["reason"], "the session was closed",
             "{who}: {detached}"
         );
         assert!(detached.get("exitCode").is_none(), "{who}: {detached}");
