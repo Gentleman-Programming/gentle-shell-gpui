@@ -251,7 +251,12 @@ fn a_refusal_takes_no_keyboard(cx: &mut TestAppContext) {
     home.at_tab(12);
     home.types("hel");
     home.holds(new, false);
-    home.settles();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while home.agents[new].read_with(&home.cx, |agent, _| agent.notices().is_empty()) {
+        assert!(Instant::now() < deadline, "it never refused it");
+        std::thread::sleep(Duration::from_millis(5));
+        home.redraw();
+    }
     home.types("lo");
     let composer = home.agents[TWO].read_with(&home.cx, |agent, cx| {
         agent.composer().read(cx).value().to_string()

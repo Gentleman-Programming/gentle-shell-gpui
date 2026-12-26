@@ -421,8 +421,11 @@ fn an_answer_that_cannot_be_given_is_told_and_kept(cx: &mut TestAppContext) {
     assert!(home.heard().contains("on the moon"));
 
     // An option, and the connection goes before the server says anything.
-    let list = relay::sessions(&[asks("s", choice("q3"))]);
-    home.told(&server, &list, "Deploy: Where to?");
+    // Its title is its own, to tell when it has taken the place of `q2`.
+    let mut next = choice("q3");
+    next["title"] = json!("Deploy: Which one?");
+    let list = relay::sessions(&[asks("s", next)]);
+    home.told(&server, &list, "Deploy: Which one?");
     home.click("command-center-row-1");
     home.redraw();
     home.click("command-center-option-1");
