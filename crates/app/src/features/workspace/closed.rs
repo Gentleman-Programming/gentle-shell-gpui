@@ -507,6 +507,8 @@ mod tests {
                     workspace_order_hover_swallowed: false,
                     tab_panel_bounds: None,
                     workspace_cycle: None,
+                    home: None,
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -631,6 +633,9 @@ mod tests {
             title: "Pane".into(),
             running: false,
             needs_you: false,
+            asked: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
         }
