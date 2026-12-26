@@ -14,19 +14,8 @@ pub fn diagnose_current_https_url(
     target: &str,
     node_status: &str,
 ) -> Result<String, ServeError> {
-    let node: Value = serde_json::from_str(node_status).map_err(|_| ServeError::Unsafe)?;
-    match node.get("BackendState").and_then(Value::as_str) {
-        Some("Stopped" | "NeedsLogin" | "NeedsMachineAuth") => return Err(ServeError::Unavailable),
-        Some("Running") => {}
-        _ => return Err(ServeError::Unsafe),
-    }
-    let host = node
-        .pointer("/Self/DNSName")
-        .and_then(Value::as_str)
-        .and_then(|name| name.strip_suffix('.'))
-        .filter(|host| valid_host(host))
-        .ok_or(ServeError::Unsafe)?;
-    if let Some(url) = verified_url(status, target, Some(host)) {
+    let host = current_host(node_status)?;
+    if let Some(url) = verified_url(status, target, Some(&host)) {
         return Ok(url);
     }
     let config: Value = serde_json::from_str(status).map_err(|_| ServeError::Unsafe)?;
@@ -69,7 +58,7 @@ pub fn diagnose_current_https_url(
                         handlers.values().any(|handler| !handler.is_object())
                     })
                 })
-                || route_host.eq_ignore_ascii_case(host)
+                || route_host.eq_ignore_ascii_case(&host)
             {
                 return Err(ServeError::Unsafe);
             }
@@ -168,6 +157,31 @@ fn verified_url(status: &str, target: &str, current_host: Option<&str>) -> Optio
     })
 }
 
+/// Whether the preview gateway's `/__gentle/health` answered as itself:
+/// 200 with `{"ok":true}`.
+pub fn gateway_health_ok(status: u16, body: &str) -> bool {
+    status == 200
+        && serde_json::from_str::<Value>(body).is_ok_and(|body| body["ok"] == Value::Bool(true))
+}
+
+/// This node's MagicDNS name (no trailing dot) from `tailscale status --json`
+/// (`node_status`), while Tailscale is connected: the host the preview
+/// gateway's route is read on (`pi_rpc::remote::phone_serve::gateway_route`).
+pub fn current_host(node_status: &str) -> Result<String, ServeError> {
+    let node: Value = serde_json::from_str(node_status).map_err(|_| ServeError::Unsafe)?;
+    match node.get("BackendState").and_then(Value::as_str) {
+        Some("Stopped" | "NeedsLogin" | "NeedsMachineAuth") => return Err(ServeError::Unavailable),
+        Some("Running") => {}
+        _ => return Err(ServeError::Unsafe),
+    }
+    node.pointer("/Self/DNSName")
+        .and_then(Value::as_str)
+        .and_then(|name| name.strip_suffix('.'))
+        .filter(|host| valid_host(host))
+        .map(str::to_string)
+        .ok_or(ServeError::Unsafe)
+}
+
 fn valid_host(host: &str) -> bool {
     let Some(name) = host.strip_suffix(".ts.net") else {
         return false;
@@ -183,4 +197,48 @@ fn valid_host(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_node_s_name_is_read_only_while_tailscale_is_connected() {
+        assert_eq!(
+            current_host(
+                r#"{"BackendState":"Running","Self":{"DNSName":"studio.example.ts.net."}}"#
+            ),
+            Ok("studio.example.ts.net".into())
+        );
+        for state in ["Stopped", "NeedsLogin", "NeedsMachineAuth"] {
+            let node = format!(r#"{{"BackendState":"{state}"}}"#);
+            assert_eq!(current_host(&node), Err(ServeError::Unavailable), "{node}");
+        }
+        for node in [
+            "{}",
+            "not json",
+            r#"{"BackendState":"Running"}"#,
+            r#"{"BackendState":"Running","Self":{"DNSName":"studio.example.ts.net"}}"#,
+            r#"{"BackendState":"Running","Self":{"DNSName":"box.ts.net."}}"#,
+            r#"{"BackendState":"Running","Self":{"DNSName":"Studio.example.ts.net."}}"#,
+        ] {
+            assert_eq!(current_host(node), Err(ServeError::Unsafe), "{node}");
+        }
+    }
+
+    #[test]
+    fn the_gateway_health_answer_says_it_is_the_gateway() {
+        assert!(gateway_health_ok(200, r#"{"ok":true}"#));
+        assert!(gateway_health_ok(200, "{\"ok\": true}\n"));
+        for (status, body) in [
+            (200, r#"{"ok":false}"#),
+            (200, "ok"),
+            (200, ""),
+            (403, r#"{"ok":true}"#),
+            (502, r#"{"error":"bad gateway"}"#),
+        ] {
+            assert!(!gateway_health_ok(status, body), "{status} {body}");
+        }
+    }
 }

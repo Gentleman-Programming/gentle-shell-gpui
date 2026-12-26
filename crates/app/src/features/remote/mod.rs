@@ -361,6 +361,13 @@ pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
 }
 
+/// This machine is the host, as once made one.
+#[cfg(all(test, unix))]
+pub(crate) fn host_here(cx: &mut App) {
+    let host = gentle_core::remote_machines::THIS_MACHINE.to_string();
+    cx.global_mut::<Remote>().machines.host = Some(host);
+}
+
 /// Whether the machine whose key is `fingerprint` last listed session
 /// `session` as stopped, failing; like [`asleep`], also while it is out of
 /// reach.

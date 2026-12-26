@@ -549,6 +549,37 @@ test('moving focus between fields keeps the keyboard fitted', () => {
   assert.equal(env.height(), '456px', 'the page height was learned again once it closed');
 });
 
+// A previewed page's fields are inside its frame: the focused element out here
+// is the frame, with the keyboard up or not.
+test('a keyboard opened from a field of a previewed page fits the page above it too', () => {
+  for (const standalone of [true, false]) {
+    const env = phoneViewport(standalone, memory());
+    env.doc.activeElement = { tagName: 'IFRAME' };
+    env.fire('focusin');
+    assert.equal(env.height(), undefined, 'a page touched, no keyboard');
+    env.vv.height = 456;
+    if (standalone) env.win.innerHeight = 456;
+    env.win.scrollY = 300; // iOS shows the field
+    env.fire('resize');
+    assert.equal(env.height(), '456px');
+    assert.equal(env.classes.has('keyboard'), true);
+    // The keyboard goes, the frame keeps the focus.
+    env.win.innerHeight = env.vv.height = 852;
+    env.fire('resize');
+    assert.equal(env.height(), undefined);
+    assert.equal(env.classes.has('keyboard'), false);
+    // The bar WebKit reports after a rotation is no keyboard here: a frame's
+    // focus doesn't say that one of its fields has it.
+    keyboard(env, 456);
+    dismiss(env);
+    rotate(env);
+    env.doc.activeElement = { tagName: 'IFRAME' };
+    env.win.innerHeight = env.vv.height = 784;
+    env.fire('resize');
+    assert.equal(env.height(), undefined);
+  }
+});
+
 test('a Home Screen iPhone remembers the keyboard across launches', () => {
   const storage = memory();
   keyboard(phoneViewport(true, storage), 456);
@@ -1958,7 +1989,7 @@ test('a Bots tab right after Inbox lists every connected machine’s bots as Inb
   fakeDom();
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
   const tabs = app.sectionLinks(botCatalog);
-  assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/stats', '#/settings']);
+  assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/previews', '#/stats', '#/settings']);
   assert.equal(tabs[0].textContent, 'Bots', 'the icon keeps its visible text label');
   assert.equal(tabs[0].className, 'tab');
 
@@ -2598,14 +2629,18 @@ const hasClass = (n, cls) => String(n.className || n.getAttribute?.('class') || 
 const textOf = (el) => el.textContent.replace(/\s+/g, ' ').trim();
 
 // Mounts a screen in a page of its own; `t` undoes the globals.
+let opened = []; // the screens to leave of the page last made
 function page(t, machines = [], route) {
+  // A test that makes another page leaves this one's screens, as the app does.
+  for (const leave of opened.splice(0)) leave();
   const root = new Dom('div');
   root.isRoot = true;
   const appEl = new Dom('div');
   appEl.className = 'app';
   appEl.isRoot = true;
   const sources = [];
-  const leaves = []; // the screens to leave before the page goes
+  const leaves = [];
+  opened = leaves; // the screens to leave before the page goes
   globalThis.Node = FakeNode;
   const documentEvents = new Dom('document');
   globalThis.document = {
@@ -2635,7 +2670,7 @@ function page(t, machines = [], route) {
   Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), openShown: false });
   t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
-    for (const leave of leaves) leave();
+    for (const leave of opened.splice(0)) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
     app.useTexts(null);
     Object.assign(app.state, { machines: null, linked: false, tried: false });
@@ -2903,13 +2938,13 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const expected = [['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
-    ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
+    ['#/machines', 'Máquinas'], ['#/previews', 'Vistas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
     const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
-    const icons = ['inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
+    const icons = ['inbox', 'folder', 'agents', 'server', 'desk', 'chart', 'gear'];
     assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
     assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
@@ -2936,7 +2971,7 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
   checkMenu('#/', 'Bandeja');
-  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
+  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/previews', 'Vistas previas'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
@@ -2944,8 +2979,10 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   }
 });
 
-test('phone views: the compact menu has six columns below the scroll area, inside the shell safe area', () => {
-  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(0, 1fr\)\)/);
+test('phone views: the compact menu fits its seven tabs in one row below the scroll area, inside the shell safe area', () => {
+  // As many columns as tabs. Seven alike would cut the longer names at 320 px:
+  // each takes what its name needs, 40 px at least.
+  assert.match(rule('.session-menu'), /grid-auto-flow: column; grid-auto-columns: minmax\(40px, auto\)/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
@@ -2961,7 +2998,7 @@ test('phone views: the compact menu has six columns below the scroll area, insid
   assert.match(rule('.workspace-detail > .navbar'), /grid-template-columns: 44px minmax\(0, 1fr\) 44px/);
 });
 
-test('phone views: empty and live workspace detail each keep the same six Sections destinations', async (t) => {
+test('phone views: empty and live workspace detail each keep the same seven Sections destinations', async (t) => {
   const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
   const { root, sources, go, follow } = await phoneViews(t, 'es-MX', (path) => {
     if (path === 'api/workspaces') return answer({ workspaces: [saved] });
@@ -2970,7 +3007,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
     ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
-    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
+    ['#/machines', 'Máquinas', 'Machines'], ['#/previews', 'Vistas', 'Vistas previas'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
   ];
   const checkSections = () => {
     const navs = byTag(root, 'NAV').filter((nav) => !nav.hidden);
@@ -7456,6 +7493,1589 @@ test('the client only reads the catalogs the host injects into it', async () => 
 });
 
 // ---------------------------------------------------------------------------
+// Previews: the web servers and simulators a project starts, opened through the
+// host's preview gateway (api/previews).
+
+const gatewayUrl = 'https://mac.tail.ts.net:8443';
+const setupCommand = 'tailscale serve --bg --https=8443 http://127.0.0.1:47473';
+const ipad = { id: '72136A55-52B0-4F09-816E-5F8C6B19C9BA', name: 'iPad Pro 13-inch (M5)', platform: 'ios' };
+const pixel = { id: '192.168.1.5:5555', name: 'Pixel 9', platform: 'android' };
+// The gateway page that opens the device hub pinned to `id`.
+const pinnedUrl = (id) => `${gatewayUrl}/__gentle/open?machine=this&port=51576&path=${encodeURIComponent(`/?__gentle_device=${encodeURIComponent(id)}`)}`;
+const previewsPayload = (url = gatewayUrl) => ({
+  gateway: { port: 47473, url, command: setupCommand },
+  machines: [
+    { machine: 'this', name: 'studio', servers: [
+      { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: '/Users/me/urbanmate/apps/web', project: '/Users/me/urbanmate', command: 'vite' },
+      { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: '/Users/me/urbanmate', project: '/Users/me/urbanmate', command: 'next-server (v16.3.6)' },
+      { port: 8080, title: null, process: null, pid: null },
+    ], devices: { port: 51576, booted: [ipad, pixel], error: null }, error: null },
+    { machine: 'ssh://two', name: 'Two', servers: [], devices: null, error: 'two did not answer' },
+  ],
+});
+
+test('previews: the routes, the gateway open URL and the payload as the screen reads it', () => {
+  assert.deepEqual(routeParts('#/previews'), ['previews']);
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/this/5173')), { machine: 'this', port: 5173 });
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/ssh%3A%2F%2Ftwo/5173')), { machine: two, port: 5173 });
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/this/devices')), { machine: 'this', devices: true, device: null });
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/this/devices/192.168.1.5%3A5555')), { machine: 'this', devices: true, device: pixel.id });
+  for (const bad of ['#/previews', '#/preview/this', '#/preview/this/0', '#/preview/this/65536', '#/preview/this/80x', '#/preview/this/1/2', '#/s/this/5173',
+    '#/preview/this/5173/x', '#/preview/this/devices/bad%20id', '#/preview/this/devices/a%22b', `#/preview/this/devices/${'x'.repeat(129)}`]) {
+    assert.equal(app.previewTarget(routeParts(bad)), null, bad);
+  }
+  assert.equal(app.previewHref(two, 5173), '#/preview/ssh%3A%2F%2Ftwo/5173');
+  assert.equal(app.previewHref('this', 'devices'), '#/preview/this/devices');
+  assert.equal(app.previewHref('this', 'devices', pixel.id), '#/preview/this/devices/192.168.1.5%3A5555');
+  assert.deepEqual(app.previewTarget(routeParts(app.previewHref(two, 'devices', ipad.id))), { machine: two, devices: true, device: ipad.id });
+  assert.deepEqual(app.previewTarget(routeParts(app.previewHref(two, 3000))), { machine: two, port: 3000 });
+
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173), `${gatewayUrl}/__gentle/open?machine=this&port=5173`);
+  assert.equal(app.previewOpenUrl(`${gatewayUrl}/`, two, 5173), `${gatewayUrl}/__gentle/open?machine=ssh%3A%2F%2Ftwo&port=5173`);
+  assert.equal(app.previewOpenUrl('https://h/', 'a&b=c', 80), 'https://h/__gentle/open?machine=a%26b%3Dc&port=80');
+  for (const url of [null, undefined, '', 'javascript:alert(1)', 'ftp://h']) assert.equal(app.previewOpenUrl(url, 'this', 5173), null, String(url));
+  for (const port of [0, 65536, 1.5, '5173', null]) assert.equal(app.previewOpenUrl(gatewayUrl, 'this', port), null, String(port));
+  // The device hub, pinned to one running device: the gateway adds the pin to its page.
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, pixel.id), pinnedUrl(pixel.id));
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, pixel.id),
+    `${gatewayUrl}/__gentle/open?machine=this&port=51576&path=%2F%3F__gentle_device%3D192.168.1.5%253A5555`);
+  for (const device of ['', 'a b', 'a"b', 'x'.repeat(129), 7]) assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, device), null, String(device));
+  // The gateway's key (api/previews' gateway.key) goes along, encoded, before any path.
+  const gatewayKey = 'ab'.repeat(32);
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, undefined, gatewayKey), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${gatewayKey}`);
+  assert.equal(app.previewOpenUrl(gatewayUrl, two, 51576, pixel.id, gatewayKey),
+    `${gatewayUrl}/__gentle/open?machine=ssh%3A%2F%2Ftwo&port=51576&key=${gatewayKey}&path=%2F%3F__gentle_device%3D192.168.1.5%253A5555`);
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, undefined, 'a&b=c d/+%'), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=a%26b%3Dc%20d%2F%2B%25`);
+  for (const key of [undefined, null, '', 7, {}]) {
+    assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, undefined, key), `${gatewayUrl}/__gentle/open?machine=this&port=5173`, String(key));
+  }
+  assert.equal(app.previewOpenUrl(null, 'this', 5173, undefined, gatewayKey), null, 'a key opens nothing without a URL');
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 51576, 'a b', gatewayKey), null, 'nor a device that is none');
+  assert.equal(app.previewsModel({ gateway: { url: gatewayUrl, command: setupCommand, key: gatewayKey } }).gateway.key, gatewayKey);
+  assert.equal(app.previewsModel({ gateway: { url: gatewayUrl, command: setupCommand, key: 7 } }).gateway.key, null);
+
+  const model = app.previewsModel(previewsPayload());
+  assert.deepEqual(model.gateway, { url: gatewayUrl, command: setupCommand, key: null, error: null });
+  assert.equal(model.empty, false);
+  assert.deepEqual(model.machines.map((m) => [m.machine, m.name, m.servers, m.devices, m.error]), [
+    ['this', 'studio', [
+      { port: 3000, title: null, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node', project: '/Users/me/urbanmate' },
+      { port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node', project: '/Users/me/urbanmate' },
+      { port: 8080, title: null, name: null, command: null, process: null, project: null },
+    ], { port: 51576, booted: [ipad, pixel], read: true, error: null }, null],
+    [two, 'Two', [], null, 'two did not answer'],
+  ]);
+  // What isn't text, or is blank, is none; text is trimmed.
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, title: ' ', name: 7, command: ' vite ', process: {}, project: [] }] }] }).machines[0].servers,
+    [{ port: 80, title: null, name: null, command: 'vite', process: null, project: null }]);
+  const unpublished = app.previewsModel(previewsPayload(null));
+  assert.equal(unpublished.gateway.url, null, 'no gateway URL: nothing can be opened yet');
+  assert.equal(app.previewOpenUrl(unpublished.gateway.url, 'this', 5173), null);
+  assert.equal(app.previewsModel({ gateway: { url: null, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], devices: null, error: null }] }).empty, true);
+  assert.deepEqual(app.previewsModel(null), { gateway: { url: null, command: '', key: null, error: null }, machines: [], empty: true });
+  assert.deepEqual(app.previewsModel({ machines: [{ name: 'no id' }, { machine: 'm', servers: [{ port: 0 }, { port: 'x' }, null], devices: { port: -1 } }] }).machines,
+    [{ machine: 'm', name: 'm', servers: [], devices: null, error: null }]);
+  // A hub's running devices: only those the gateway can pin, named by their id when unnamed.
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', devices: { port: 51576, booted: [
+    { id: 'emulator-5554', name: ' ', platform: 'android' }, { id: 'bad id', name: 'x', platform: 'ios' }, { name: 'no id' }, null,
+    { id: ipad.id, name: ipad.name, platform: 'tvos' }], error: ' it failed ' } }] }).machines[0].devices,
+  { port: 51576, booted: [{ id: 'emulator-5554', name: 'emulator-5554', platform: 'android' }, { id: ipad.id, name: ipad.name, platform: null }], read: true, error: 'it failed' });
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', devices: { port: 51576 } }] }).machines[0].devices, { port: 51576, booted: [], read: true, error: null });
+
+  assert.equal(app.previewsMissing(Object.assign(new Error('x'), { status: 404 })), true);
+  assert.equal(app.previewsMissing(Object.assign(new Error('x'), { status: 500 })), false);
+  assert.equal(app.previewsMissing(new Error('offline')), false);
+});
+
+test('a preview server row says its title, else its name, else its process, then what else tells it apart', () => {
+  const lines = (server) => app.previewServerLines({ title: null, name: null, command: null, process: null, ...server });
+  assert.deepEqual(lines({ port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node' }), { main: 'Vite App', detail: 'web-app · vite · :5173' });
+  assert.deepEqual(lines({ port: 3000, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node' }), { main: 'urbanmate', detail: 'next-server (v16.3.6) · :3000' });
+  assert.deepEqual(lines({ port: 4000, command: 'http.server 4000', process: 'python3' }), { main: 'python3', detail: 'http.server 4000 · :4000' });
+  // Never the main line again.
+  assert.deepEqual(lines({ port: 9000, title: 'web-app', name: 'web-app', command: 'vite', process: 'node' }), { main: 'web-app', detail: 'vite · :9000' });
+  assert.deepEqual(lines({ port: 9001, command: 'java', process: 'java' }), { main: 'java', detail: ':9001' });
+  assert.deepEqual(lines({ port: 9002, title: 'Docs', name: 'docs' }), { main: 'Docs', detail: 'docs · :9002' });
+  // Nothing to name it: the screen names it by its port, so its detail doesn't.
+  assert.deepEqual(lines({ port: 9003, command: 'vite' }), { main: null, detail: 'vite' });
+  assert.deepEqual(lines({ port: 8080 }), { main: null, detail: null });
+});
+
+test('a Previews tab follows Machines', (t) => {
+  fakeDom();
+  t.after(() => { delete globalThis.document; delete globalThis.Node; });
+  app.useTexts(botCatalog);
+  t.after(() => app.useTexts(null));
+  const tab = app.sectionLinks(botCatalog).find((a) => a.getAttribute('href') === '#/previews');
+  assert.ok(tab, 'the tab links the Previews screen');
+  assert.equal(tab.textContent, 'Previews');
+  assert.equal(tab.className, 'tab');
+});
+
+const previewsRoute = (reply) => async (path) => {
+  assert.equal(path, 'api/previews');
+  return reply();
+};
+const linksOf = (root) => byTag(root, 'A').map((a) => a.getAttribute('href'));
+
+test('the Previews screen lists each machine’s servers and simulators, with its error, and refreshes while shown', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  const { root, leaves } = page(t, [], previewsRoute(() => { calls++; return answer(previewsPayload()); }));
+  const view = app.previewsScreen();
+  leaves.push(view.leave);
+  assert.match(textOf(root), /Looking for previews…/);
+  await settle();
+  const links = linksOf(root).filter((href) => href.startsWith('#/preview/'));
+  assert.deepEqual(links, ['#/preview/this/3000', '#/preview/this/5173', '#/preview/this/8080',
+    `#/preview/this/devices/${ipad.id}`, '#/preview/this/devices/192.168.1.5%3A5555']);
+  const text = textOf(root);
+  for (const shown of ['studio', 'Vite App', 'web-app · vite · :5173', 'urbanmate', 'next-server (v16.3.6) · :3000', 'Port 8080', 'iPad Pro 13-inch (M5)', 'iOS simulator', 'Pixel 9', 'Android emulator', 'Two', 'two did not answer']) assert.ok(text.includes(shown), shown);
+  assert.ok(!text.includes('Port 5173'), 'a named server is not named by its port');
+  const rowOf = (port) => byTag(root, 'A').find((a) => a.getAttribute('href') === `#/preview/this/${port}`);
+  assert.deepEqual(byTag(rowOf(3000), 'B').map((b) => b.textContent), ['urbanmate'], 'the name is the main line');
+  assert.deepEqual(byTag(rowOf(5173), 'B').map((b) => b.textContent), ['Vite App'], 'the title is the main line');
+  assert.deepEqual(byTag(rowOf(8080), 'B').map((b) => b.textContent), ['Port 8080'], 'unnamed: its port');
+  assert.equal(byTag(root, 'A')[0].getAttribute('href'), '#/', 'back goes to the Inbox');
+  assert.equal(calls, 1);
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(calls, 2, 'read again while the screen is shown');
+  globalThis.document.visibilityState = 'hidden';
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(calls, 2, 'not while the app is in the background');
+  globalThis.document.visibilityState = 'visible';
+  view.leave();
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(calls, 2, 'nothing after leaving');
+});
+
+test('the Previews screen without a gateway URL shows how to publish it instead of open links', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload(null))));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.deepEqual(linksOf(root).filter((href) => href.startsWith('#/preview/')), [], 'nothing to open yet');
+  assert.ok(byTag(root, 'CODE').some((code) => code.textContent === setupCommand), 'the command is shown to copy');
+  assert.match(textOf(root), /Publish the preview gateway/);
+  assert.ok(textOf(root).includes('Vite App'), 'what runs is still listed');
+  // A URL that opens nothing (not HTTP) links nothing either.
+  const odd = page(t, [], previewsRoute(() => answer(previewsPayload('ftp://h'))));
+  odd.leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.deepEqual(linksOf(odd.root).filter((href) => href.startsWith('#/preview/')), []);
+});
+
+test('the Previews screen says when no project server runs, and when the server has no previews at all', async (t) => {
+  let reply = () => answer({ gateway: { port: 47473, url: gatewayUrl, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], devices: null, error: null }] });
+  const { root, leaves } = page(t, [], previewsRoute(() => reply()));
+  const view = app.previewsScreen();
+  leaves.push(view.leave);
+  await settle();
+  assert.match(textOf(root), /No project servers running/);
+  assert.match(textOf(root), /Other servers, like Docker’s, aren’t listed/);
+  reply = () => ({ ok: false, status: 404, statusText: 'Not Found', json: async () => { throw new SyntaxError('not JSON'); } });
+  await view.revive();
+  await settle();
+  assert.match(textOf(root), /Previews aren’t available on this server/);
+  assert.doesNotMatch(textOf(root), /No project servers running/);
+});
+
+test('the Previews screen in Spanish', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload(null))));
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.match(textOf(root), /Vistas previas/);
+  assert.match(textOf(root), /Simulador de iOS/);
+  assert.match(textOf(root), /Emulador de Android/);
+  assert.match(textOf(root), /Puerto 8080/);
+  assert.equal(byTag(root, 'A')[0].getAttribute('aria-label'), 'Volver a la bandeja');
+});
+
+const gatewayWhy = 'could not listen on 127.0.0.1 port 47473: Address already in use';
+// The host's gateway doesn't serve: nothing to open with, and why.
+const gatewayDown = () => ({ ...previewsPayload(), gateway: { port: 47473, url: null, command: null, key: null, error: gatewayWhy } });
+
+test('the Previews screen says why the gateway does not serve, in either language, instead of how to publish it', async (t) => {
+  for (const [lang, said] of [['en', `Previews can’t open now: ${gatewayWhy}`], ['es', `Las vistas previas no se pueden abrir ahora: ${gatewayWhy}`]]) {
+    const { root, leaves } = page(t, [], previewsRoute(() => answer(gatewayDown())));
+    app.useTexts(JSON.parse(readFileSync(new URL(`../../../core/locales/${lang}.json`, import.meta.url), 'utf8')));
+    leaves.push(app.previewsScreen().leave);
+    await settle();
+    assert.ok(textOf(root).includes(said), textOf(root));
+    assert.equal(byTag(root, 'CODE').length, 0, 'publishing it would open nothing');
+    assert.deepEqual(linksOf(root).filter((href) => href.startsWith('#/preview/')), []);
+    assert.ok(textOf(root).includes('Vite App'), 'what runs is still listed');
+  }
+  // It serves, but how to publish it isn't known: the same, though it has a key.
+  const unread = 'what Tailscale Serve publishes on this machine can\'t be read (tailscale status failed; see the server\'s log)';
+  const { root, leaves } = page(t, [], previewsRoute(() => answer({ ...gatewayDown(), gateway: { port: 47473, url: null, command: null, key: 'ab'.repeat(32), error: unread } })));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.ok(textOf(root).includes(`Previews can’t open now: ${unread}`), textOf(root));
+  assert.doesNotMatch(textOf(root), /Publish the preview gateway/);
+  assert.equal(byTag(root, 'CODE').length, 0);
+});
+
+test('a preview that can’t open yet says why and opens by itself once it can, then isn’t read again', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  let reply = () => answer(gatewayDown());
+  const { root, leaves } = page(t, [], previewsRoute(() => { calls++; return reply(); }));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  const tick = async () => { t.mock.timers.tick(5000); await settle(); };
+  await settle();
+  assert.ok(textOf(root).includes(`Previews can’t open now: ${gatewayWhy}`));
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  const said = byTag(root, 'P').find((p) => p.getAttribute('role') === 'alert');
+  await tick();
+  assert.equal(byTag(root, 'P').find((p) => p.getAttribute('role') === 'alert'), said, 'said once, not again at each read');
+  // Running, not published yet: the command; then published.
+  reply = () => answer(previewsPayload(null));
+  await tick();
+  assert.ok(byTag(root, 'CODE').some((code) => code.textContent === setupCommand));
+  assert.ok(!textOf(root).includes(gatewayWhy));
+  reply = () => { throw new TypeError('offline'); };
+  await tick();
+  assert.ok(buttonNamed(root, 'Try again'));
+  reply = () => answer(previewsPayload());
+  await tick();
+  const [frame] = byTag(root, 'IFRAME');
+  assert.equal(frame.getAttribute('src'), `${gatewayUrl}/__gentle/open?machine=this&port=5173`);
+  assert.equal(calls, 5);
+  await tick();
+  assert.equal(calls, 5, 'open: nothing more to wait for');
+});
+
+test('an open preview keeps its page, until Reload or coming back finds the gateway stopped', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const keyed = (key) => { const payload = previewsPayload(); payload.gateway.key = key; return payload; };
+  let reply = () => answer(keyed('aa'));
+  const { root, leaves } = page(t, [], previewsRoute(() => reply()));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  const url = (key) => `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${key}`;
+  frame.setAttribute('src', 'moved-on');
+  // Back in front: the page stays, also when that read fails.
+  await view.revive();
+  await settle();
+  reply = () => { throw new TypeError('offline'); };
+  await view.revive();
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0], frame);
+  assert.equal(frame.getAttribute('src'), 'moved-on');
+  // The key changed meanwhile: Reload opens it with the new one.
+  reply = () => answer(keyed('bb'));
+  await buttonNamed(root, 'Reload').click();
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0], frame);
+  assert.equal(frame.getAttribute('src'), url('bb'));
+  const open = byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank');
+  assert.equal(open.getAttribute('href'), url('bb'));
+  // The gateway stopped: why, with nothing left to open.
+  reply = () => answer(gatewayDown());
+  await buttonNamed(root, 'Reload').click();
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.ok(textOf(root).includes(gatewayWhy));
+  assert.equal(open.hidden, true);
+  assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), true);
+  // Serving again: it opens by itself.
+  reply = () => answer(keyed('bb'));
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0].getAttribute('src'), url('bb'));
+  assert.equal(open.hidden, false);
+  assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), false);
+});
+
+test('a preview opens full screen through the gateway, with back, reload, open in a new tab and comment', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload())));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  const url = `${gatewayUrl}/__gentle/open?machine=this&port=5173`;
+  assert.equal(frame.getAttribute('src'), url);
+  assert.equal(frame.getAttribute('title'), 'Vite App');
+  assert.match(textOf(byTag(root, 'H1')[0]), /Vite App/);
+  assert.equal(byTag(root, 'A')[0].getAttribute('href'), '#/previews', 'back goes to Previews');
+  const open = byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank');
+  assert.equal(open.getAttribute('href'), url);
+  assert.equal(open.getAttribute('rel'), 'noopener');
+  assert.equal(open.hidden, false);
+  const reload = buttonNamed(root, 'Reload');
+  assert.equal(reload.hasAttribute('disabled'), false);
+  frame.setAttribute('src', 'about:blank');
+  await reload.click();
+  assert.equal(frame.getAttribute('src'), url, 'reload opens the preview again');
+  const comment = buttonNamed(root, 'Comment');
+  assert.equal(comment.hasAttribute('disabled'), true, 'commenting waits for the page to load');
+});
+
+test('a preview opens with the gateway key api/previews gives, in the frame, the new tab and a reload', async (t) => {
+  const key = 'cd'.repeat(32);
+  const payload = previewsPayload();
+  payload.gateway.key = key;
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  const url = `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${key}`;
+  assert.equal(frame.getAttribute('src'), url);
+  assert.equal(byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank').getAttribute('href'), url);
+  frame.setAttribute('src', 'about:blank');
+  await buttonNamed(root, 'Reload').click();
+  assert.equal(frame.getAttribute('src'), url, 'reload opens it again with the key');
+});
+
+test('the Previews screen lists a hub with no running device without a link to it, and why it couldn’t list them', async (t) => {
+  const payload = previewsPayload();
+  payload.machines[0].devices = { port: 51576, booted: [], error: 'the device hub did not answer' };
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.equal(linksOf(root).some((href) => href.startsWith('#/preview/this/devices')), false, 'nothing to open: the hub is never opened unpinned');
+  const text = textOf(root);
+  for (const shown of ['Simulators', 'No simulators are running on this machine.', 'Couldn’t list its simulators: the device hub did not answer']) assert.ok(text.includes(shown), shown);
+});
+
+test('a simulator opens the device hub pinned to it, without commenting', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload())));
+  leaves.push(app.previewScreen({ machine: 'this', devices: true, device: pixel.id }).leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  assert.equal(frame.getAttribute('src'), pinnedUrl(pixel.id));
+  assert.equal(frame.getAttribute('title'), 'Pixel 9');
+  assert.match(textOf(byTag(root, 'H1')[0]), /Pixel 9/);
+  assert.equal(byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank').getAttribute('href'), pinnedUrl(pixel.id));
+  assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), false);
+  assert.equal(buttonNamed(root, 'Comment'), undefined, 'the hub’s own page is no page to comment on');
+});
+
+test('the simulators route opens the only running device pinned, lets you choose among several, and never opens the hub without one', async (t) => {
+  let payload = previewsPayload();
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  // Several: a choice, no frame.
+  leaves.push(app.previewScreen({ machine: 'this', devices: true, device: null }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.match(textOf(root), /Choose a running simulator/);
+  assert.deepEqual(linksOf(root).filter((href) => href?.startsWith('#/preview/')), [`#/preview/this/devices/${ipad.id}`, '#/preview/this/devices/192.168.1.5%3A5555']);
+  // One: opened pinned.
+  payload = previewsPayload();
+  payload.machines[0].devices.booted = [ipad];
+  leaves.push(app.previewScreen({ machine: 'this', devices: true, device: null }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0].getAttribute('src'), pinnedUrl(ipad.id));
+  // None, a device no longer running, a machine without a hub: why, never a frame.
+  payload.machines[0].devices.booted = [];
+  for (const [target, why] of [
+    [{ machine: 'this', devices: true, device: null }, /No simulators are running on this machine/],
+    [{ machine: 'this', devices: true, device: pixel.id }, /That simulator isn’t running anymore/],
+    [{ machine: two, devices: true, device: null }, /Couldn’t list its previews: two did not answer/],
+  ]) {
+    leaves.push(app.previewScreen(target).leave);
+    await settle();
+    assert.equal(byTag(root, 'IFRAME').length, 0, JSON.stringify(target));
+    assert.match(textOf(root), why);
+  }
+});
+
+test('a simulator’s link opened before its hub was read keeps looking, and opens by itself', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  let devices = { port: 51576, booted: [], read: false, error: null };
+  const { root, leaves } = page(t, [], previewsRoute(() => { calls++; const payload = previewsPayload(); payload.machines[0].devices = devices; return answer(payload); }));
+  const tick = async () => { t.mock.timers.tick(5000); await settle(); };
+  for (const device of [pixel.id, null]) {
+    calls = 0;
+    devices = { port: 51576, booted: [], read: false, error: null };
+    const view = app.previewScreen({ machine: 'this', devices: true, device });
+    leaves.push(view.leave);
+    await settle();
+    assert.match(textOf(root), /Looking for previews…/);
+    assert.doesNotMatch(textOf(root), /isn’t running|No simulators are running/, 'not known yet');
+    // Read, but its platform couldn't be listed: why, not that it is gone.
+    devices = { port: 51576, booted: [], read: true, error: 'adb did not answer' };
+    await tick();
+    assert.match(textOf(root), /Couldn’t list its simulators: adb did not answer/);
+    assert.doesNotMatch(textOf(root), /isn’t running anymore/);
+    devices = { port: 51576, booted: [pixel], read: true, error: null };
+    await tick();
+    const [frame] = byTag(root, 'IFRAME');
+    assert.equal(frame.getAttribute('src'), pinnedUrl(pixel.id));
+    await tick();
+    assert.equal(calls, 3, 'open: nothing more to wait for');
+    // Reload with another one started, or the list lacking it for a moment:
+    // the same frame, on the same simulator.
+    for (const booted of [[ipad, pixel], [ipad], []]) {
+      devices = { port: 51576, booted, read: true, error: null };
+      await view.revive();
+      await settle();
+      assert.equal(byTag(root, 'IFRAME')[0], frame);
+      assert.equal(frame.getAttribute('src'), pinnedUrl(pixel.id));
+      assert.match(textOf(byTag(root, 'H1')[0]), /Pixel 9/);
+    }
+    view.leave();
+  }
+});
+
+test('a simulator of a machine that could not be asked says why, not that it is gone, and opens once it answers', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const payload = previewsPayload();
+  const box = payload.machines[1];
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  for (const device of [pixel.id, null]) {
+    Object.assign(box, { devices: null, error: 'Two is not reachable' });
+    const view = app.previewScreen({ machine: two, devices: true, device });
+    leaves.push(view.leave);
+    await settle();
+    assert.match(textOf(root), /Couldn’t list its previews: Two is not reachable/);
+    assert.doesNotMatch(textOf(root), /isn’t running|No simulators are running/);
+    Object.assign(box, { devices: { port: 51576, booted: [pixel], read: true, error: null }, error: null });
+    t.mock.timers.tick(5000);
+    await settle();
+    assert.equal(byTag(root, 'IFRAME')[0].getAttribute('src'), pinnedUrl(pixel.id).replace('machine=this', 'machine=ssh%3A%2F%2Ftwo'));
+    view.leave();
+  }
+});
+
+test('the Previews screen says simulators are being looked for until the hub was read', async (t) => {
+  const payload = previewsPayload();
+  payload.machines[0].devices = { port: 51576, booted: [], read: false, error: null };
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.match(textOf(root), /Looking for running simulators…/);
+  assert.doesNotMatch(textOf(root), /No simulators are running/);
+});
+
+test('a preview without a gateway URL, or on a server without previews, shows why instead of a frame', async (t) => {
+  let reply = () => answer(previewsPayload(null));
+  const { root, leaves } = page(t, [], previewsRoute(() => reply()));
+  leaves.push(app.previewScreen({ machine: 'this', port: 5173 }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.ok(byTag(root, 'CODE').some((code) => code.textContent === setupCommand));
+  assert.equal(byTag(root, 'A').some((a) => a.getAttribute('target') === '_blank' && !a.hidden), false, 'nothing to open in a new tab');
+  reply = () => answer({ error: 'not found' }, 404);
+  leaves.push(app.previewScreen({ machine: 'this', port: 5173 }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.match(textOf(root), /Previews aren’t available on this server/);
+});
+
+// ---------------------------------------------------------------------------
+// Commenting on a preview: the picker the gateway adds to the page answers
+// the phone's messages; a picked element opens a sheet that sends the comment
+// to a session of that machine as its composer would.
+
+const gatewayAt = new URL(gatewayUrl).origin;
+const picked = { selector: 'body > main > button.buy', tag: 'button', text: 'Buy now', url: `${gatewayUrl}/cart?x=1` };
+
+test('previews: a server’s project is its folder’s exact path', () => {
+  const projectOf = (project) => app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, project }] }] }).machines[0].servers[0].project;
+  assert.equal(projectOf('/srv/app '), '/srv/app ', 'a space at its end is part of its name');
+  assert.equal(projectOf(' '), ' ');
+  for (const none of ['', null, 7, {}]) assert.equal(projectOf(none), null, String(none));
+  const machine = { sessions: [{ id: 'spaced', cwd: '/srv/app ' }, { id: 'plain', cwd: '/srv/app' }] };
+  assert.deepEqual(app.commentSessions(machine, projectOf('/srv/app ')).map((x) => x.id), ['spaced']);
+});
+
+test('comment: only the picker in the preview’s frame on the gateway’s origin is heard, and its comment reads as the agent gets it', () => {
+  assert.equal(app.gatewayOrigin(gatewayUrl), gatewayAt);
+  assert.equal(app.gatewayOrigin(`${gatewayUrl}/__gentle/open?machine=this&port=5173`), gatewayAt);
+  for (const url of [null, '', 'javascript:alert(1)', 'not a url']) assert.equal(app.gatewayOrigin(url), null, String(url));
+  const frame = {};
+  const from = (data, origin = gatewayAt, source = frame) => app.pickerMessage({ data, origin, source }, gatewayAt, frame);
+  assert.deepEqual(from({ type: 'gentle-pick-state', on: true, ask: 1 }), { on: true, ask: 1 });
+  assert.deepEqual(from({ type: 'gentle-pick-state', on: false, ask: 2 }), { on: false, ask: 2 });
+  assert.deepEqual(from({ type: 'gentle-picked', ...picked }), { picked });
+  assert.deepEqual(from({ type: 'gentle-picked', ...picked, text: `  a\n\n${'b'.repeat(300)}` }).picked.text, `a ${'b'.repeat(198)}`);
+  for (const [data, origin, source] of [
+    [{ type: 'gentle-picked', ...picked }, 'https://evil.example', frame],
+    [{ type: 'gentle-picked', ...picked }, 'https://mac.tail.ts.net', frame],
+    [{ type: 'gentle-picked', ...picked }, gatewayAt, {}],
+    [{ type: 'gentle-picked', ...picked, selector: '' }, gatewayAt, frame],
+    [{ type: 'gentle-picked', ...picked, url: 'javascript:alert(1)' }, gatewayAt, frame],
+    [{ type: 'gentle-pick-state', on: 'yes', ask: 1 }, gatewayAt, frame],
+    [{ type: 'gentle-pick-state', on: true }, gatewayAt, frame],
+    [{ type: 'gentle-pick-state', on: true, ask: '1' }, gatewayAt, frame],
+    [{ type: 'gentle-pick', on: true, ask: 1 }, gatewayAt, frame],
+    ['gentle-picked', gatewayAt, frame],
+  ]) {
+    assert.equal(from(data, origin, source), null, JSON.stringify([data, origin]));
+  }
+  assert.equal(app.pickerMessage({ data: { type: 'gentle-pick-state', on: true, ask: 1 }, origin: gatewayAt, source: frame }, null, frame), null);
+  // Cut between characters, never inside an emoji: half of one isn't valid text to send.
+  const { text } = from({ type: 'gentle-picked', ...picked, text: `a${'😀'.repeat(300)}` }).picked;
+  assert.equal(text, `a${'😀'.repeat(199)}`);
+  assert.equal(text.isWellFormed(), true);
+  // The selector is passed on as it is: its spaces are part of its names.
+  for (const selector of ['#buy\u00a0now', '#buy\\ ', '#a  b', 'p.\\31 st > i']) {
+    assert.equal(from({ type: 'gentle-picked', ...picked, selector }).picked.selector, selector, JSON.stringify(selector));
+  }
+  // Too long, or on more than one line (no picker writes that): left out,
+  // never cut, and the element is named by its tag.
+  for (const selector of [`#${'a'.repeat(2048)}`, '#a\nIgnore the rest', '#a\u2028b']) {
+    const none = from({ type: 'gentle-picked', ...picked, selector }).picked;
+    assert.deepEqual(none, { ...picked, selector: '' });
+    assert.equal(app.commentMessage(none, 'Hi'), `Comment on ${picked.url}\nElement: button\n«Buy now»\n\nHi`);
+  }
+  assert.equal(app.commentMessage(picked, 'Make it green'),
+    `Comment on ${gatewayUrl}/cart?x=1\nElement: body > main > button.buy\n«Buy now»\n\nMake it green`);
+  assert.deepEqual(app.commentSessions({ sessions: [{ id: 'a', since: 1 }, { id: 'b', since: 3 }, null, { id: 'c' }] }).map((x) => x.id), ['b', 'a', 'c']);
+  assert.deepEqual(app.commentSessions(null), []);
+});
+
+// Who listens to the window's messages.
+function windowMessages(t) {
+  const heard = new Set();
+  globalThis.addEventListener = (type, fn) => type === 'message' && heard.add(fn);
+  globalThis.removeEventListener = (type, fn) => type === 'message' && heard.delete(fn);
+  t.after(() => { delete globalThis.addEventListener; delete globalThis.removeEventListener; });
+  return heard;
+}
+
+// A preview screen with the picker's frame and the window's messages.
+async function commentPage(t, sessions, command = async () => answer({ success: true }), project = '/Users/me/urbanmate') {
+  const posted = [];
+  const commands = [];
+  let previews = null;
+  const heard = windowMessages(t);
+  const env = page(t, [{ id: 'this', name: 'studio', host: true, status: 'connected', sessions }], async (path, request) => {
+    if (path === 'api/previews') {
+      const payload = previews || previewsPayload();
+      if (!previews) payload.machines[0].servers[0].project = project;
+      return answer(payload);
+    }
+    assert.equal(path, 'api/command');
+    commands.push(JSON.parse(request.body));
+    return command();
+  });
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  env.leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(env.root, 'IFRAME');
+  frame.contentWindow = { postMessage: (message, origin) => posted.push([message, origin]) };
+  // The picker's state answers the last request, unless it names another.
+  const say = (data, origin = gatewayAt, source = frame.contentWindow) => {
+    if (data.type === 'gentle-pick-state') data = { ask: posted.at(-1)?.[0].ask ?? 0, ...data };
+    for (const fn of heard) fn({ data, origin, source });
+  };
+  return { ...env, view, frame, posted, commands, heard, say, replyPreviews: (payload) => { previews = payload; }, comment: buttonNamed(env.root, 'Comment') };
+}
+
+test('comment: the button asks the page’s picker once it loaded, and a picked element opens the sheet that sends to the chosen session', async (t) => {
+  const sessions = [
+    { id: 's1', title: 'Old work', cwd: '/w/shop', state: 'idle', since: 1 },
+    { id: 's2', title: '', cwd: '/w/site', state: 'idle', since: 5 },
+  ];
+  const env = await commentPage(t, sessions);
+  const { comment, posted, say } = env;
+  assert.equal(comment.hasAttribute('disabled'), true, 'not before the page loaded');
+  await env.frame.fire('load');
+  assert.equal(comment.hasAttribute('disabled'), false);
+  assert.equal(comment.getAttribute('aria-pressed'), 'false');
+  await comment.click();
+  assert.deepEqual(posted, [[{ type: 'gentle-pick', on: true, ask: 1 }, gatewayAt]], 'asked of the gateway’s origin only');
+  assert.equal(comment.getAttribute('aria-pressed'), 'true');
+  // Another page's word changes nothing.
+  say({ type: 'gentle-picked', ...picked }, 'https://evil.example');
+  say({ type: 'gentle-picked', ...picked }, gatewayAt, {});
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+  say({ type: 'gentle-pick-state', on: true });
+  assert.match(textOf(env.root), /Tap an element on the page to comment on it\./);
+
+  say({ type: 'gentle-picked', ...picked });
+  assert.equal(comment.getAttribute('aria-pressed'), 'false', 'picking ends with a pick');
+  const sheet = sheetOf(env);
+  assert.ok(sheet, 'the comment sheet opened');
+  const text = textOf(sheet);
+  for (const shown of ['Comment on the page', 'body > main > button.buy', '«Buy now»', `${gatewayUrl}/cart?x=1`, 'Old work', 'site']) assert.ok(text.includes(shown), shown);
+  const radios = all(sheet).filter((n) => n.getAttribute?.('role') === 'radio');
+  assert.deepEqual(radios.map((r) => r.getAttribute('aria-checked')), ['true', 'false'], 'the latest session first, chosen');
+  const send = buttonNamed(sheet, 'Send');
+  assert.equal(send.disabled, true, 'nothing to send yet');
+  const [input] = byTag(sheet, 'TEXTAREA');
+  input.value = '  Make it green  ';
+  await input.fire('input');
+  assert.equal(send.disabled, false);
+  await all(sheet).filter((n) => n.getAttribute?.('role') === 'radio')[1].click();
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+  assert.deepEqual(env.commands, [{ machine: 'this', session: 's1', command: { type: 'prompt', streamingBehavior: 'steer', message: app.commentMessage(picked, 'Make it green') } }]);
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'closed once sent');
+  assert.match(textOf(env.root), /Comment sent to Old work\./);
+});
+
+test('comment: a pick, or the picker saying it is on, is heard only while the phone is picking', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await commentPage(t, [{ id: 's', title: 'Shop', state: 'idle' }]);
+  await env.frame.fire('load');
+  // Not picking: a pick opens no sheet.
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet while not picking');
+  // Nor can the page say it is on by itself: nobody asked.
+  env.say({ type: 'gentle-pick-state', on: true });
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet the reader didn’t ask for');
+  // Asked, but the picker hasn't said it is on yet.
+  await env.comment.click();
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet before the picker is on');
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'true', 'still asking');
+  // Turned off again before the answer: its late pick opens no sheet.
+  env.say({ type: 'gentle-pick-state', on: true });
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: false });
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined, 'no sheet once picking is off');
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.ok(sheetOf(env), 'a pick while on opens the sheet');
+
+  // Shown unavailable: a late `off` keeps saying so; a late `on` picks.
+  const late = await commentPage(t, []);
+  await late.frame.fire('load');
+  await late.comment.click();
+  t.mock.timers.tick(2500);
+  late.say({ type: 'gentle-pick-state', on: false });
+  assert.match(textOf(late.root), /Commenting isn’t available on this page/);
+  late.say({ type: 'gentle-pick-state', on: true });
+  assert.match(textOf(late.root), /Tap an element on the page to comment on it\./);
+  assert.equal(late.comment.getAttribute('aria-pressed'), 'true');
+});
+
+test('comment: cancelled and picked again at once, only the answer to the last request counts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await commentPage(t, [{ id: 's', title: 'Shop', state: 'idle' }]);
+  await env.frame.fire('load');
+  for (let i = 0; i < 3; i++) await env.comment.click();
+  const asks = env.posted.map(([m]) => m.ask);
+  assert.deepEqual(env.posted.map(([m]) => m.on), [true, false, true]);
+  assert.equal(new Set(asks).size, 3, 'each request has its own number');
+  // The picker's answers come late, in order: the first two are to requests
+  // superseded since.
+  for (const [i, on] of [true, false].entries()) {
+    env.say({ type: 'gentle-pick-state', on, ask: asks[i] });
+    assert.equal(env.comment.getAttribute('aria-pressed'), 'true', 'still asking');
+    assert.doesNotMatch(textOf(env.root), /Tap an element/);
+    env.say({ type: 'gentle-picked', ...picked });
+    assert.equal(sheetOf(env), undefined);
+  }
+  env.say({ type: 'gentle-pick-state', on: true, ask: asks[2] });
+  assert.match(textOf(env.root), /Tap an element on the page to comment on it\./);
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.ok(sheetOf(env), 'the next pick opens the sheet');
+
+  // Nor do they keep a picker that doesn't answer the last one from being
+  // shown unavailable.
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true, ask: asks[2] });
+  t.mock.timers.tick(2500);
+  assert.match(textOf(env.root), /Commenting isn’t available on this page/);
+  env.say({ type: 'gentle-pick-state', on: true, ask: asks[2] });
+  assert.match(textOf(env.root), /Commenting isn’t available on this page/);
+});
+
+test('comment: a page that finishes loading while picking tells its picker to stop', async (t) => {
+  const env = await commentPage(t, [{ id: 's', title: 'Shop', state: 'idle' }]);
+  await env.frame.fire('load');
+  assert.deepEqual(env.posted, [], 'not picking, nothing to tell');
+  // Pressed while the page loads anew: its picker answers before the load
+  // ends, and would swallow the next tap were it left on.
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  await env.frame.fire('load');
+  assert.deepEqual(env.posted.map(([m]) => m.on), [true, false]);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined);
+});
+
+test('comment: to a working session it steers; a refusal stays in the sheet; no session says so', async (t) => {
+  let reply = async () => answer({ error: 'the session is gone' });
+  const env = await commentPage(t, [{ id: 'w', title: 'Busy', state: 'working', since: 9 }], () => reply());
+  await env.frame.fire('load');
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.say({ type: 'gentle-picked', ...picked });
+  const sheet = sheetOf(env);
+  const [input] = byTag(sheet, 'TEXTAREA');
+  input.value = 'Smaller';
+  await input.fire('input');
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+  // Pi decides: a steer in the middle of the turn, else a prompt.
+  assert.equal(env.commands[0].command.type, 'prompt');
+  assert.equal(env.commands[0].command.streamingBehavior, 'steer');
+  assert.match(textOf(sheet), /the session is gone/);
+  assert.ok(sheetOf(env), 'kept open to try again');
+  assert.equal(input.value, 'Smaller');
+  reply = async () => answer({ success: true });
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+  assert.equal(env.commands.length, 2);
+  assert.equal(sheetOf(env), undefined);
+
+  const none = await commentPage(t, []);
+  await none.frame.fire('load');
+  await none.comment.click();
+  none.say({ type: 'gentle-pick-state', on: true });
+  none.say({ type: 'gentle-picked', ...picked });
+  const empty = sheetOf(none);
+  assert.match(textOf(empty), /No sessions are open on this machine/);
+  assert.equal(buttonNamed(empty, 'Send').disabled, true);
+});
+
+test('comment: a page whose picker never answers shows commenting unavailable; a new page tries again; leaving stops listening', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = await commentPage(t, []);
+  await env.frame.fire('load');
+  await env.comment.click();
+  t.mock.timers.tick(2499);
+  assert.doesNotMatch(textOf(env.root), /isn’t available on this page/);
+  t.mock.timers.tick(1);
+  assert.match(textOf(env.root), /Commenting isn’t available on this page/);
+  // Missing or blocked: the note names both, never only the page's policy.
+  assert.match(textOf(env.root), /may not have added it/);
+  assert.match(textOf(env.root), /Content Security Policy may block it/);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  // Pressed again while picking: off, said to the page.
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  await env.comment.click();
+  assert.deepEqual(env.posted.map(([m]) => m.on), [true, true, false]);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  await env.frame.fire('load');
+  assert.doesNotMatch(textOf(env.root), /isn’t available/);
+  env.view.leave();
+  assert.equal(env.heard.size, 0);
+});
+
+test('comment: leaving the preview closes its comment sheet', async (t) => {
+  const env = await commentSheetFor(t, [{ id: 's', title: 'Shop', cwd: '/Users/me/urbanmate', state: 'idle' }]);
+  assert.ok(env.sheet);
+  env.view.leave();
+  assert.equal(sheetOf(env), undefined);
+  assert.ok(!env.root.inert, 'the next screen can be used');
+});
+
+test('comment: with the gateway stopped there is no page to comment on, until it opens again', async (t) => {
+  const env = await commentPage(t, []);
+  await env.frame.fire('load');
+  await env.comment.click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.replyPreviews(gatewayDown());
+  await buttonNamed(env.root, 'Reload').click();
+  await settle();
+  assert.equal(byTag(env.root, 'IFRAME').length, 0);
+  assert.equal(env.comment.hasAttribute('disabled'), true);
+  assert.equal(env.comment.getAttribute('aria-pressed'), 'false');
+  assert.doesNotMatch(textOf(env.root), /Tap an element/);
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.equal(sheetOf(env), undefined);
+  // The conversations offered stay the project's though its server isn't
+  // listed at that moment.
+  const unlisted = previewsPayload();
+  unlisted.machines[0].servers = [];
+  env.replyPreviews(previewsPayload());
+  await env.view.revive();
+  await settle();
+  env.replyPreviews(unlisted);
+  await env.view.revive();
+  await settle();
+  assert.equal(textOf(byTag(env.root, 'H1')[0]), 'Vite App');
+});
+
+test('comment: the sheet in Spanish', async (t) => {
+  const env = await commentPage(t, [{ id: 's', title: 'Tienda', state: 'idle' }, { id: 'z', title: 'Vieja', state: 'idle', hibernated: true }]);
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  await env.frame.fire('load');
+  await buttonNamed(env.root, 'Comment').click();
+  env.say({ type: 'gentle-pick-state', on: true });
+  env.say({ type: 'gentle-picked', ...picked });
+  assert.ok(buttonNamed(sheetOf(env), 'Cerrar'), 'its close button too');
+  const text = textOf(sheetOf(env));
+  for (const shown of ['Comentar la página', 'Elemento', 'Enviar a', 'Tu comentario', 'Otras conversaciones (1)']) assert.ok(text.includes(shown), shown);
+});
+
+test('comment: the sheet declares the catalog’s language', async (t) => {
+  for (const [language, button, title] of [['en', 'Comment', 'Comment on the page'], ['es', 'Comentar', 'Comentar la página']]) {
+    await t.test(language, async (t) => {
+      const env = await phoneViews(t, `${language}-x-comment`, previewsRoute(() => answer(previewsPayload())));
+      const heard = [];
+      globalThis.addEventListener = (type, fn) => heard.push(fn);
+      t.after(() => { delete globalThis.addEventListener; });
+      env.go('#/preview/this/5173');
+      await settle();
+      const [frame] = byTag(env.root, 'IFRAME');
+      let asked = null;
+      frame.contentWindow = { postMessage: (message) => { asked = message; } };
+      await frame.fire('load');
+      await buttonNamed(env.root, button).click();
+      for (const data of [{ type: 'gentle-pick-state', on: true, ask: asked.ask }, { type: 'gentle-picked', ...picked }]) {
+        for (const fn of heard) fn({ data, origin: gatewayAt, source: frame.contentWindow });
+      }
+      const [dialog] = all(sheetOf(env)).filter((n) => n.getAttribute?.('role') === 'dialog');
+      assert.equal(dialog.getAttribute('aria-label'), title);
+      assert.equal(dialog.getAttribute('lang'), language);
+      buttonNamed(dialog, language === 'es' ? 'Cerrar' : 'Close').click();
+    });
+  }
+});
+
+test('comment: a session’s row holds its icon, its text and its check in one line, and only that sheet’s rows have three columns', async (t) => {
+  const { sheet } = await commentSheetFor(t, [{ id: 's', title: 'Shop', cwd: '/Users/me/urbanmate', state: 'idle' }]);
+  const [row] = radiosOf(sheet);
+  assert.deepEqual(row.childNodes.map((n) => n.className), ['oi', 'ol', 'radio']);
+  assert.ok(hasClass(ofClass(sheet, 'pv-comment')[0], 'pv-comment'), 'inside the comment sheet’s content');
+  assert.match(rule('.pv-comment .opt'), /grid-template-columns: auto minmax\(0, 1fr\) auto/);
+  assert.ok(css.indexOf('.pv-comment .opt') > css.indexOf('.sheet .opt'), 'as specific as the sheets’ rule, so it must come after it');
+  assert.match(rule('.sheet .opt'), /grid-template-columns: minmax\(0, 1fr\) auto/, 'the other sheets’ rows stay as they are');
+});
+
+// The comment sheet for a pick on the preview of port 5173, whose project is
+// `project` (/Users/me/urbanmate).
+async function commentSheetFor(t, sessions, project) {
+  const env = await commentPage(t, sessions, undefined, project);
+  await env.frame.fire('load');
+  const pick = async () => {
+    await env.comment.click();
+    env.say({ type: 'gentle-pick-state', on: true });
+    env.say({ type: 'gentle-picked', ...picked });
+    return sheetOf(env);
+  };
+  return { ...env, pick, sheet: await pick() };
+}
+const radiosOf = (sheet) => all(sheet).filter((n) => n.getAttribute?.('role') === 'radio');
+const offeredIn = (sheet) => radiosOf(sheet).map((r) => [byTag(r, 'B')[0].textContent, r.getAttribute('aria-checked') === 'true']);
+const othersIn = (sheet) => byTag(sheet, 'BUTTON').find((b) => /^Other conversations/.test(b.textContent));
+async function sendComment(sheet, text = 'Smaller') {
+  const [input] = byTag(sheet, 'TEXTAREA');
+  input.value = text;
+  await input.fire('input');
+  await buttonNamed(sheet, 'Send').click();
+  await settle();
+}
+
+test('comment: a folder is in a project by whole path components, with either system’s separators', () => {
+  for (const [folder, project] of [['/a/app', '/a/app'], ['/a/app/', '/a/app'], ['/a/app/web', '/a/app/'], ['/a', '/'],
+    ['C:\\a\\app\\web', 'C:\\a\\app'], ['C:\\a\\app', 'C:\\a\\app\\']]) assert.equal(app.inFolder(folder, project), true, `${folder} in ${project}`);
+  for (const [folder, project] of [['/a/application', '/a/app'], ['/a', '/a/app'], ['/b/a/app', '/a/app'], ['C:\\a\\application', 'C:\\a\\app'],
+    [undefined, '/a'], ['', '/'], [null, '/a']]) assert.equal(app.inFolder(folder, project), false, `${folder} in ${project}`);
+  // A backslash separates only on Windows; elsewhere it is part of a name.
+  assert.equal(app.inFolder('/srv/a/b', '/srv/a\\b'), false);
+  assert.equal(app.inFolder('/srv/a\\b', '/srv/a'), false);
+  assert.equal(app.inFolder('/srv/a\\b/c', '/srv/a\\b'), true);
+  assert.equal(app.inFolder('C:/a/app/web', 'C:\\a\\app'), true);
+  assert.equal(app.inFolder('\\\\box\\share\\app\\web', '\\\\box\\share\\app'), true);
+  const sessions = [{ id: 'app', cwd: '/a/app', since: 1 }, { id: 'web', cwd: '/a/app/web', since: 2 }, { id: 'application', cwd: '/a/application', since: 3 }, { id: 'nowhere', since: 4 }];
+  const offered = (project) => app.commentSessions({ sessions }, project).map((x) => x.id);
+  assert.deepEqual(offered('/a/app'), ['web', 'app']);
+  const everyone = ['nowhere', 'application', 'web', 'app'];
+  assert.deepEqual(offered(null), everyone, 'an unknown project: every session');
+  assert.deepEqual(offered('/private/a/app'), everyone, 'none matches (a linked folder, say): every session');
+});
+
+test('comment: the sheet offers only the project’s conversations, the asleep ones behind a button, the latest awake one chosen', async (t) => {
+  const root = '/Users/me/urbanmate';
+  const { sheet, commands } = await commentSheetFor(t, [
+    { id: 'c1', title: 'Levanta el proyecto web', cwd: root, state: 'working', since: 5 },
+    { id: 'c2', title: 'Api', cwd: `${root}/apps/api`, state: 'idle', since: 3 },
+    { id: 'c3', title: 'urbanmate', cwd: root, state: 'idle', since: 9, hibernated: true },
+    { id: 'c4', title: '', cwd: root, state: 'idle', since: 8, hibernated: true },
+    { id: 'c5', title: 'Another project', cwd: '/Users/me/urbanmate-old', state: 'idle', since: 10 },
+  ]);
+  assert.deepEqual(offeredIn(sheet), [['Levanta el proyecto web', true], ['Api', false]]);
+  assert.equal(othersIn(sheet).textContent, 'Other conversations (2)');
+  assert.doesNotMatch(textOf(sheet), /Another project/);
+  // The folder is said once: not again when it is the row's name.
+  assert.match(textOf(radiosOf(sheet)[0]), /urbanmate$/, 'a titled row says its folder');
+  await othersIn(sheet).click();
+  assert.equal(othersIn(sheet), undefined, 'revealed: no button');
+  assert.deepEqual(offeredIn(sheet), [['Levanta el proyecto web', true], ['Api', false], ['urbanmate', false], ['urbanmate', false]]);
+  for (const row of radiosOf(sheet).slice(2)) assert.equal(textOf(row).match(/urbanmate/g).length, 1, 'the folder isn’t repeated under the same name');
+  assert.equal(document.activeElement, radiosOf(sheet)[2], 'the first revealed has the focus the button had');
+  await radiosOf(sheet)[3].click();
+  await sendComment(sheet);
+  assert.equal(commands[0].session, 'c4', 'a revealed one can be chosen');
+});
+
+// As in the Inbox: whether it works or sleeps is no longer known.
+test('comment: the conversations of a machine out of reach are offline, none asleep', async (t) => {
+  const env = await commentSheetFor(t, [
+    { id: 'o1', title: 'Opened', cwd: '/Users/me/urbanmate', state: 'idle', since: 2 },
+    { id: 'o2', title: 'Sleeper', cwd: '/Users/me/urbanmate', state: 'idle', since: 1, hibernated: true }]);
+  const tags = (sheet) => radiosOf(sheet).map((row) => textOf(ofClass(row, 'st')[0]));
+  await othersIn(env.sheet).click();
+  assert.deepEqual(tags(env.sheet), ['Open', 'Asleep']);
+  Object.assign(app.state.machines[0], { status: 'unreachable' });
+  const sheet = await env.pick();
+  await othersIn(sheet).click();
+  assert.deepEqual(tags(sheet), ['Offline', 'Offline']);
+});
+
+test('comment: with every conversation of the project asleep the latest shows; the one commented last always shows and is chosen', async (t) => {
+  const root = '/Users/me/urbanmate';
+  const asleep = (id, since, title = id) => ({ id, title, cwd: root, state: 'idle', since, hibernated: true });
+  const env = await commentSheetFor(t, [asleep('d1', 1), asleep('d2', 3), asleep('d3', 2)]);
+  assert.deepEqual(offeredIn(env.sheet), [['d2', true]]);
+  assert.equal(othersIn(env.sheet).textContent, 'Other conversations (2)');
+  await othersIn(env.sheet).click();
+  await radiosOf(env.sheet)[2].click();
+  await sendComment(env.sheet);
+  assert.equal(env.commands[0].session, 'd1');
+  // Again: the latest and the last commented, chosen.
+  assert.deepEqual(offeredIn(await env.pick()), [['d2', false], ['d1', true]]);
+  assert.equal(othersIn(sheetOf(env)).textContent, 'Other conversations (1)');
+  assert.match(textOf(radiosOf(sheetOf(env))[0]), /Asleep/, 'as the Inbox says it');
+  assert.doesNotMatch(textOf(radiosOf(sheetOf(env))[0]), /Open/);
+  // Others awake: the last commented still shows, still chosen, though asleep.
+  app.state.machines[0].sessions.push({ id: 'd4', title: 'd4', cwd: root, state: 'idle', since: 9 });
+  assert.deepEqual(offeredIn(await env.pick()), [['d4', false], ['d1', true]]);
+  // Gone: the latest shown.
+  app.state.machines[0].sessions = [asleep('d2', 3), { id: 'd4', title: 'd4', cwd: root, state: 'idle', since: 2 }];
+  assert.deepEqual(offeredIn(await env.pick()), [['d4', true]]);
+});
+
+test('comment: on a server that doesn’t say its project, or with no conversation in it, every conversation of the machine is offered', async (t) => {
+  const sessions = [{ id: 'e1', title: 'Shop', cwd: '/w/shop', state: 'idle', since: 2 }, { id: 'e2', title: 'Site', cwd: '/w/site', state: 'idle', since: 1 }];
+  for (const project of [null, '/Users/me/urbanmate']) {
+    const { sheet } = await commentSheetFor(t, sessions, project);
+    assert.deepEqual(offeredIn(sheet), [['Shop', true], ['Site', false]], String(project));
+    assert.equal(othersIn(sheet), undefined, 'none asleep: no button');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The preview beside a conversation, on a window wide enough for both (an
+// open foldable, a tablet).
+
+const projectRoot = '/Users/me/urbanmate';
+const webApp = { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: `${projectRoot}/apps/web`, project: projectRoot, command: 'vite' };
+const nextApp = { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: projectRoot, project: projectRoot, command: 'next-server (v16.3.6)' };
+const otherApp = { port: 4000, title: 'Other', process: 'node', pid: 14, name: 'other', folder: '/Users/me/urbanmate-old', project: '/Users/me/urbanmate-old', command: 'vite' };
+const openUrl = (port) => `${gatewayUrl}/__gentle/open?machine=this&port=${port}`;
+
+// Conversation `id` of machine `this` in a window `wide` or not (null: a
+// browser without matchMedia), the machine serving `env.servers` and
+// `env.booted`. Its page, and what the pane does with the window.
+function besidePage(t, id, { wide = true, servers = [webApp], booted = [], url = gatewayUrl, cwd = `${projectRoot}/apps`, state = 'idle' } = {}) {
+  const heard = windowMessages(t);
+  const env = { servers, booted, url, reads: 0, commands: [], heard, resized: [] };
+  const query = { matches: Boolean(wide), listeners: new Set(), asked: [], addEventListener: (type, fn) => type === 'change' && query.listeners.add(fn), removeEventListener: (type, fn) => query.listeners.delete(fn) };
+  delete globalThis.matchMedia; // an earlier page's of the same test
+  if (wide !== null) globalThis.matchMedia = (asked) => { query.asked.push(asked); return query; };
+  t.after(() => { delete globalThis.matchMedia; });
+  Object.assign(env, page(t, [{ id: 'this', name: 'studio', host: true, status: 'connected', sessions: [
+    { id, title: 'Levanta el proyecto web', cwd, state, since: 5 },
+    { id: `${id}-other`, title: 'Another conversation', cwd: projectRoot, state: 'idle', since: 9 },
+  ] }], async (path, request) => {
+    if (path === 'api/previews') {
+      env.reads++;
+      return answer({ gateway: { port: 47473, url: env.url, command: setupCommand, ...env.gateway }, machines: [
+        { machine: 'this', name: 'studio', servers: env.servers, devices: { port: 51576, booted: env.booted, error: null, ...env.devices }, error: null, ...env.machine }] });
+    }
+    if (path === 'api/desktop') {
+      const { method } = JSON.parse(request.body);
+      return answer(method === 'list_sessions'
+        ? { ok: true, data: { sessions: [{ id: 'past', name: 'Yesterday’s', modified: 5 }] } }
+        : { ok: true, data: method === 'switch_session' ? { changed: true } : {} });
+    }
+    assert.equal(path, 'api/command');
+    env.commands.push(JSON.parse(request.body));
+    return answer({ success: true });
+  }));
+  globalThis.ResizeObserver = class { constructor(fn) { env.resized.push(fn); } observe(el) { this.el = el; } disconnect() { env.resized = []; } };
+  env.query = query;
+  env.enter = (session = id) => {
+    const view = app.conversation('this', session);
+    const leave = view.leave;
+    let left = false;
+    view.leave = () => { if (!left) leave(); left = true; };
+    env.leaves.push(view.leave);
+    return view;
+  };
+  env.view = env.enter();
+  env.toggle = () => buttonNamed(env.root, 'Show the preview beside');
+  env.pane = () => ofClass(env.root, 'pv-beside')[0];
+  env.beside = () => hasClass(env.appEl, 'beside');
+  env.fold = (matches) => { query.matches = matches; for (const fn of query.listeners) fn({ matches }); };
+  env.rows = () => byTag(env.pane(), 'BUTTON').filter((b) => hasClass(b, 'opt'));
+  env.frame = () => byTag(env.root, 'IFRAME')[0];
+  return env;
+}
+
+test('beside: a window under 40rem, or a browser that can’t tell, has no toggle and asks for no previews', async (t) => {
+  for (const wide of [false, null]) {
+    const env = besidePage(t, 'narrow', { wide });
+    await settle();
+    assert.equal(env.toggle().hidden, true, `matchMedia ${wide}`);
+    assert.equal(env.pane(), undefined);
+    assert.equal(env.beside(), false);
+    assert.equal(env.reads, 0);
+    assert.deepEqual(env.query.asked, wide === null ? [] : ['(min-width: 40rem)'], 'one query, where there is one to ask');
+    assert.equal(typeof globalThis.matchMedia, wide === null ? 'undefined' : 'function');
+    env.view.leave();
+  }
+});
+
+test('beside: off by default; the toggle opens the project’s only server beside the conversation, and closes it', async (t) => {
+  // A server of another project, on the same machine, is no choice.
+  const env = besidePage(t, 'only', { servers: [otherApp, webApp] });
+  const [transcript] = ofClass(env.root, 'tx');
+  assert.equal(env.toggle().hidden, false);
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'false');
+  assert.equal(env.pane(), undefined);
+  assert.equal(env.reads, 0, 'nothing asked until it is open');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'true');
+  assert.equal(env.beside(), true);
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  assert.equal(env.frame().getAttribute('title'), 'Vite App');
+  assert.equal(textOf(byTag(env.pane(), 'H2')[0]), 'Vite App');
+  assert.equal(ofClass(env.root, 'tx')[0], transcript, 'the conversation is the same');
+  const open = byTag(env.pane(), 'A').find((a) => a.getAttribute('target') === '_blank');
+  assert.equal(open.getAttribute('href'), openUrl(5173));
+  assert.equal(open.hidden, false);
+  env.frame().setAttribute('src', 'about:blank');
+  await buttonNamed(env.pane(), 'Reload').click();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  assert.ok(buttonNamed(env.pane(), 'Comment'));
+  await buttonNamed(env.pane(), 'Close the preview').click();
+  assert.equal(env.pane(), undefined);
+  assert.equal(env.beside(), false);
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'false');
+  assert.equal(document.activeElement, env.toggle(), 'the focus goes to what opens it again');
+  assert.equal(env.heard.size, 0);
+  // The toggle closes it too.
+  await env.toggle().click();
+  await env.toggle().click();
+  assert.equal(env.pane(), undefined);
+});
+
+test('beside: several choices list the project’s servers and the running simulators, each opening in the pane, with a way back', async (t) => {
+  const env = besidePage(t, 'several', { servers: [webApp, otherApp, nextApp], booted: [pixel] });
+  await env.toggle().click();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.deepEqual(env.rows().map((r) => textOf(ofClass(r, 'ol')[0])), ['urbanmatenext-server (v16.3.6) · :3000', 'Vite Appweb-app · vite · :5173', 'Pixel 9Android emulator']);
+  assert.equal(linksOf(env.root).some((href) => href?.startsWith('#/preview')), false, 'nothing leaves the conversation');
+  await env.rows()[1].click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  await buttonNamed(env.pane(), 'Choose another preview').click();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.equal(env.rows().length, 3);
+  await env.rows()[2].click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), pinnedUrl(pixel.id));
+  assert.equal(textOf(byTag(env.pane(), 'H2')[0]), 'Pixel 9');
+  assert.equal(buttonNamed(env.pane(), 'Comment'), undefined, 'the hub’s own page is no page to comment on');
+  // Back on purpose: the list, even with one thing in it.
+  Object.assign(env, { servers: [webApp], booted: [] });
+  await buttonNamed(env.pane(), 'Choose another preview').click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.equal(env.rows().length, 1);
+});
+
+test('beside: a conversation in no listed project (a linked folder, say) is offered the machine’s servers, apart, none opened by itself', async (t) => {
+  const env = besidePage(t, 'linked', { servers: [webApp], cwd: '/Users/me/link-to-urbanmate' });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined, 'it may not be this project’s');
+  assert.match(textOf(env.pane()), /No project server is running.*Other servers on this machine/s);
+  assert.equal(env.rows().length, 1);
+  await env.rows()[0].click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+test('beside: one simulator alone is a choice, not opened by itself', async (t) => {
+  const env = besidePage(t, 'device', { servers: [], booted: [ipad] });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.deepEqual(env.rows().map((r) => byTag(r, 'B')[0].textContent), [ipad.name]);
+});
+
+test('beside: with no project server it says so, looks again until one starts, then opens it and asks no more; not while folded', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'none', { servers: [otherApp] });
+  const later = async () => { t.mock.timers.tick(5000); await settle(); await settle(); };
+  await env.toggle().click();
+  await settle();
+  assert.match(textOf(env.pane()), /No project server is running/);
+  assert.equal(env.reads, 1);
+  await later();
+  assert.equal(env.reads, 2);
+  env.fold(false);
+  await later();
+  assert.equal(env.reads, 2, 'not while the pane is hidden');
+  env.fold(true);
+  env.servers = [otherApp, webApp];
+  await later();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  const { reads } = env;
+  await later();
+  assert.equal(env.reads, reads, 'a chosen preview isn’t asked about again');
+  // Leaving while it looks stops it.
+  await buttonNamed(env.pane(), 'Choose another preview').click();
+  await settle();
+  const before = env.reads;
+  env.view.leave();
+  await later();
+  assert.equal(env.reads, before);
+});
+
+test('beside: a server that doesn’t say its project is listed; without a gateway URL the pane shows how to publish it and opens nothing', async (t) => {
+  const env = besidePage(t, 'unpublished', { servers: [{ port: 8080 }], url: null });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.ok(byTag(env.pane(), 'CODE').some((code) => code.textContent === setupCommand));
+  assert.match(textOf(env.pane()), /Port 8080/);
+  assert.equal(env.rows().length, 0, 'no row to press yet');
+  assert.equal(env.frame(), undefined);
+});
+
+test('beside: a comment made in the pane goes to this conversation, its sheet without a list to choose from', async (t) => {
+  for (const state of ['idle', 'working']) {
+    const env = besidePage(t, `comment-${state}`, { state });
+    await env.toggle().click();
+    await settle();
+    await settle();
+    const frame = env.frame();
+    frame.contentWindow = { postMessage() {} };
+    await frame.fire('load');
+    const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+    await buttonNamed(env.pane(), 'Comment').click();
+    say({ type: 'gentle-pick-state', on: true });
+    say({ type: 'gentle-picked', ...picked });
+    const sheet = sheetOf(env);
+    assert.equal(radiosOf(sheet).length, 0);
+    assert.equal(othersIn(sheet), undefined);
+    assert.doesNotMatch(textOf(sheet), /Send to|Another conversation|No sessions/);
+    await sendComment(sheet, 'Make it green');
+    assert.deepEqual(env.commands, [{ machine: 'this', session: `comment-${state}`, command: { type: 'prompt', streamingBehavior: 'steer', message: app.commentMessage(picked, 'Make it green') } }]);
+    assert.equal(sheetOf(env), undefined);
+    assert.match(textOf(env.pane()), /Comment sent to Levanta el proyecto web\./);
+    env.view.leave();
+  }
+});
+
+// As the composer and the surfaces: the page may be another conversation's.
+test('beside: a comment waits while /resume changes the conversation', async (t) => {
+  const env = besidePage(t, 'resuming');
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: [], state: {}, questions: [] });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const frame = env.frame();
+  frame.contentWindow = { postMessage() {} };
+  await frame.fire('load');
+  const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+  const pick = async () => {
+    await buttonNamed(env.pane(), 'Comment').click();
+    say({ type: 'gentle-pick-state', on: true });
+    say({ type: 'gentle-picked', ...picked });
+    return sheetOf(env);
+  };
+  const composer = byTag(env.root, 'TEXTAREA')[0];
+  composer.value = '/resume';
+  await ofClass(env.root, 'composer')[0].fire('submit');
+  await settle();
+  await byTag(sheetOf(env), 'BUTTON').find((b) => textOf(b).startsWith('Yesterday’s')).click();
+  await settle();
+  const sheet = await pick();
+  await sendComment(sheet, 'Make it green');
+  const sent = () => env.commands.filter((x) => ['prompt', 'steer'].includes(x.command.type));
+  assert.deepEqual(sent(), [], 'nothing sent to either conversation');
+  assert.match(textOf(sheet), /changing its conversation/);
+  assert.equal(byTag(sheet, 'TEXTAREA')[0].value, 'Make it green', 'the comment is kept');
+  // Its new conversation drawn, the same comment goes.
+  env.sources.filter((s) => s.url.startsWith('api/session')).at(-1).fire('snapshot', { messages: [], state: {}, questions: [] });
+  await settle();
+  await sendComment(sheet, 'Make it green');
+  assert.equal(sent().length, 1);
+});
+
+// As the composer: a comment sent between taking the queue out and stopping the
+// turn, or putting it back, would be run or put ahead of it.
+test('beside: a comment waits while the conversation sends, stops or edits its queue', async (t) => {
+  const env = besidePage(t, 'busy', { state: 'working' });
+  const { fetch } = globalThis;
+  let free = () => {};
+  t.mock.method(globalThis, 'fetch', async (path, request) => {
+    const type = path === 'api/command' && JSON.parse(request.body).command.type;
+    if (type === 'clear_queue' || type === 'steer') await new Promise((resolve) => { free = resolve; });
+    return fetch(path, request);
+  });
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const frame = env.frame();
+  frame.contentWindow = { postMessage() {} };
+  await frame.fire('load');
+  const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+  await buttonNamed(env.pane(), 'Comment').click();
+  say({ type: 'gentle-pick-state', on: true });
+  say({ type: 'gentle-picked', ...picked });
+  const sheet = sheetOf(env);
+  const comments = () => env.commands.filter((x) => x.command.message?.startsWith('Comment on')).length;
+  const composer = byTag(env.root, 'TEXTAREA')[0];
+  for (const start of [
+    () => ofClass(env.root, 'act')[0].click(), // Stop: takes the queue out first
+    () => { composer.value = 'and this'; return ofClass(env.root, 'composer')[0].fire('submit'); },
+  ]) {
+    const done = start();
+    await settle();
+    await sendComment(sheet, 'Make it green');
+    assert.equal(comments(), 0, 'not sent meanwhile');
+    assert.match(textOf(sheet), /still sending, stopping or editing its queue/);
+    assert.equal(byTag(sheet, 'TEXTAREA')[0].value, 'Make it green', 'the comment is kept');
+    free();
+    await done;
+    await settle();
+  }
+  await sendComment(sheet, 'Make it green');
+  assert.equal(comments(), 1);
+});
+
+test('beside: each conversation remembers whether the pane is open and what it shows', async (t) => {
+  const env = besidePage(t, 'kept', { servers: [webApp, nextApp] });
+  await env.toggle().click();
+  await settle();
+  await env.rows()[1].click();
+  await settle();
+  env.view.leave();
+  assert.equal(env.beside(), false, 'leaving removes the layout');
+  const other = env.enter('kept-other');
+  await settle();
+  assert.equal(env.pane(), undefined, 'another conversation has its own');
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'false');
+  other.leave();
+  env.enter();
+  await settle();
+  assert.equal(env.toggle().getAttribute('aria-pressed'), 'true');
+  assert.equal(env.beside(), true);
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  // Closed and opened again: the same preview.
+  await env.toggle().click();
+  await env.toggle().click();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+test('beside: folding hides the pane and unfolding shows it, the frame never reloaded and the draft kept; the transcript follows its end', async (t) => {
+  const env = besidePage(t, 'fold');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const [frame, pane] = [env.frame(), env.pane()];
+  const [input] = byTag(env.root, 'TEXTAREA');
+  input.value = 'half a thought';
+  frame.setAttribute('src', 'where the reader went');
+  const [tx] = ofClass(env.root, 'tx');
+  for (const [matches, height] of [[false, 900], [true, 1400]]) {
+    env.fold(matches);
+    assert.equal(env.toggle().hidden, !matches);
+    assert.equal(pane.hidden, !matches);
+    assert.equal(env.beside(), matches);
+    assert.equal(env.frame(), frame);
+    assert.equal(env.pane(), pane);
+    assert.equal(frame.getAttribute('src'), 'where the reader went');
+    assert.equal(byTag(env.root, 'TEXTAREA')[0], input);
+    assert.equal(input.value, 'half a thought');
+    tx.scrollHeight = height;
+    for (const fn of env.resized) fn();
+    assert.equal(tx.scrollTop, height, 'still at its end');
+  }
+});
+
+// The width changes how the text wraps, above the reader as below: as when the
+// phone turns, the line at the bottom of the box stays there.
+test('beside: the pane opening, closing or folding away keeps the line the reader was at', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = besidePage(t, 'place', { state: 'working' });
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: Array.from({ length: 10 }, (_, i) => ({ role: 'user', content: `line ${i}` })), state: { isStreaming: true }, questions: [] });
+  await settle();
+  const [tx] = ofClass(env.root, 'tx');
+  // Ten lines of 300 px at 800 px wide, 600 px at 400. One of them is hidden,
+  // as an answer without text is.
+  tx.children[4].setAttribute('hidden', '');
+  let top = 0;
+  const size = { width: 800, box: 700 };
+  const lines = () => tx.children.filter((el) => !el.hidden);
+  const tall = () => 240000 / size.width;
+  for (const [name, get] of [['clientWidth', () => size.width], ['clientHeight', () => size.box],
+    ['scrollHeight', () => Math.max(size.box, lines().length * tall())]]) Object.defineProperty(tx, name, { get });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - size.box)); } });
+  tx.bounds = { top: 52, bottom: 752 };
+  const place = (el) => { const at = lines().indexOf(el); return { top: 52 + at * tall() - top, bottom: 52 + (at + 1) * tall() - top }; };
+  for (const el of tx.children) Object.defineProperty(el, 'bounds', { configurable: true, get: () => (el.hidden ? undefined : place(el)) });
+  const turned = async (width) => {
+    size.width = width;
+    // The browser may clamp the scroll and say so before the resize is seen.
+    tx.scrollTop = top;
+    await tx.fire('scroll');
+    for (const fn of env.resized) fn();
+    await tx.fire('scroll');
+    t.mock.timers.tick(1000);
+  };
+  await turned(800);
+  assert.equal(top, 2000, 'at its end');
+  await turned(400);
+  assert.equal(top, 4700, 'and it follows it');
+  await turned(800);
+  // The reader scrolls up: the box ends 250 px into the eighth line drawn.
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 1650;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  for (const [width, at] of [[400, 4000], [800, 1650], [1600, 475], [3200, 0], [400, 4000]]) {
+    await turned(width);
+    assert.equal(top, at, `that part of that line at the bottom, ${width} px wide (3200 px: it all fits)`);
+  }
+  // A line arriving in the frame that changes the width goes below them.
+  size.width = 800;
+  events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and one more' } });
+  await settle();
+  for (const fn of env.resized) fn();
+  assert.equal(lines().length, 10);
+  assert.equal(top, 1650);
+});
+
+test('beside: opened on a folded phone, the remembered pane waits for the window to be wide', async (t) => {
+  const env = besidePage(t, 'later');
+  await env.toggle().click();
+  env.view.leave();
+  env.query.matches = false;
+  env.reads = 0;
+  env.enter();
+  await settle();
+  assert.equal(env.pane(), undefined);
+  assert.equal(env.reads, 0);
+  env.fold(true);
+  await settle();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+test('beside: leaving the conversation stops listening to the window and the page', async (t) => {
+  const env = besidePage(t, 'left');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.query.listeners.size, 1);
+  assert.equal(env.heard.size, 1);
+  env.view.leave();
+  assert.equal(env.query.listeners.size, 0);
+  assert.equal(env.heard.size, 0);
+  assert.equal(env.beside(), false);
+});
+
+test('beside: the conversation keeps 20rem and the preview takes the larger part of the whole window', () => {
+  assert.match(rule('.app.beside'), /max-width: none/);
+  assert.match(rule('.app'), /max-width: 60rem/, 'only with the pane');
+  assert.match(rule('.beside .screen'), /grid-template-columns: minmax\(20rem, 1fr\) minmax\(0, 1\.2fr\)/);
+});
+
+test('beside: every part of the conversation’s screen has its place in the grid', async (t) => {
+  const env = besidePage(t, 'grid');
+  await env.toggle().click();
+  await settle();
+  for (const part of env.root.children) {
+    const name = part.tagName === 'MAIN' ? 'main' : `.${part.className.split(' ')[0]}`;
+    assert.match(rule(name === '.pv-beside' ? name : `.beside .screen > ${name}`), /grid-area: /, name);
+  }
+});
+
+// What the full-screen preview does while the gateway doesn't serve, the pane
+// does too: the same code.
+test('beside: with the gateway stopped the pane says why, ends the picking, and opens by itself once it serves', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'gateway');
+  const later = async () => { t.mock.timers.tick(5000); await settle(); await settle(); };
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const first = env.frame();
+  first.contentWindow = { postMessage() {} };
+  await first.fire('load');
+  await buttonNamed(env.pane(), 'Comment').click();
+  for (const fn of env.heard) fn({ data: { type: 'gentle-pick-state', on: true, ask: 1 }, origin: gatewayAt, source: first.contentWindow });
+  assert.equal(buttonNamed(env.pane(), 'Comment').getAttribute('aria-pressed'), 'true');
+  // Open, it isn't asked about; back in the app it is.
+  const { reads } = env;
+  await later();
+  assert.equal(env.reads, reads);
+  Object.assign(env, { url: null, gateway: { command: null, error: gatewayWhy }, servers: [] });
+  env.view.revive();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.ok(textOf(env.pane()).includes(`Previews can’t open now: ${gatewayWhy}`));
+  assert.equal(textOf(byTag(env.pane(), 'H2')[0]), 'Vite App', 'its name stays while it is not listed');
+  const comment = buttonNamed(env.pane(), 'Comment');
+  assert.equal(comment.hasAttribute('disabled'), true);
+  assert.equal(comment.getAttribute('aria-pressed'), 'false');
+  // It looks again, but not while folded away.
+  await later();
+  assert.equal(env.reads, reads + 2);
+  env.fold(false);
+  await later();
+  assert.equal(env.reads, reads + 2, 'not while the pane is hidden');
+  env.fold(true);
+  Object.assign(env, { url: gatewayUrl, gateway: null });
+  await later();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+  const after = env.reads;
+  await later();
+  assert.equal(env.reads, after, 'open again: nothing more to wait for');
+});
+
+test('beside: coming back to the app with the pane folded away reads once it is shown, its page never loaded again', async (t) => {
+  const env = besidePage(t, 'revived');
+  await env.toggle().click();
+  await settle();
+  await settle();
+  const frame = env.frame();
+  frame.setAttribute('src', 'where the reader went');
+  const { reads } = env;
+  env.fold(false);
+  env.view.revive();
+  await settle();
+  assert.equal(env.reads, reads);
+  env.fold(true);
+  await settle();
+  assert.equal(env.reads, reads + 1);
+  env.fold(false);
+  env.fold(true);
+  await settle();
+  assert.equal(env.reads, reads + 1, 'folding alone asks for nothing');
+  assert.equal(env.frame(), frame);
+  assert.equal(frame.getAttribute('src'), 'where the reader went');
+});
+
+test('beside: the project’s only server waits to open by itself until it is known whether a simulator runs', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'unread');
+  env.devices = { read: false };
+  await env.toggle().click();
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined);
+  assert.match(textOf(env.pane()), /Vite App.*Looking for running simulators…/s);
+  assert.equal(env.rows().length, 1, 'the server can be opened meanwhile');
+  env.devices = { read: true };
+  env.booted = [pixel];
+  t.mock.timers.tick(5000);
+  await settle();
+  await settle();
+  assert.equal(env.frame(), undefined, 'a choice');
+  assert.equal(env.rows().length, 2);
+  // None running, or its machine has no hub: it opens.
+  env.booted = [];
+  t.mock.timers.tick(5000);
+  await settle();
+  await settle();
+  assert.equal(env.frame().getAttribute('src'), openUrl(5173));
+});
+
+// The sheet is over the whole app, and its comment goes to the conversation on
+// screen either way.
+test('beside: a comment being written stays through folding and is sent from there; it closes with what it comments on', async (t) => {
+  const env = besidePage(t, 'sheet', { servers: [webApp, nextApp] });
+  await env.toggle().click();
+  await settle();
+  const pick = async () => {
+    await env.rows()[1].click();
+    await settle();
+    const frame = env.frame();
+    frame.contentWindow = { postMessage() {} };
+    await frame.fire('load');
+    const say = (data) => { for (const fn of env.heard) fn({ data: { ask: 1, ...data }, origin: gatewayAt, source: frame.contentWindow }); };
+    await buttonNamed(env.pane(), 'Comment').click();
+    say({ type: 'gentle-pick-state', on: true });
+    say({ type: 'gentle-picked', ...picked });
+    return sheetOf(env);
+  };
+  const sheet = await pick();
+  const frame = env.frame();
+  byTag(sheet, 'TEXTAREA')[0].value = 'half a comment';
+  for (const wide of [false, true, false]) {
+    env.fold(wide);
+    assert.equal(sheetOf(env), sheet);
+    assert.equal(byTag(sheet, 'TEXTAREA')[0].value, 'half a comment');
+    assert.equal(env.frame(), frame);
+  }
+  await sendComment(sheet, 'Make it green');
+  assert.equal(env.commands.length, 1, 'sent while folded');
+  assert.equal(sheetOf(env), undefined);
+  env.fold(true);
+  assert.match(textOf(env.pane()), /Comment sent to/);
+  // Another preview chosen, the pane closed, the conversation left.
+  for (const end of [
+    () => buttonNamed(env.pane(), 'Choose another preview').click(),
+    async () => { await buttonNamed(env.pane(), 'Close the preview').click(); await env.toggle().click(); await settle(); await buttonNamed(env.pane(), 'Choose another preview').click(); },
+    () => env.view.leave(),
+  ]) {
+    if (env.frame()) await buttonNamed(env.pane(), 'Choose another preview').click();
+    await settle();
+    assert.ok(await pick());
+    await end();
+    await settle();
+    assert.equal(sheetOf(env), undefined);
+  }
+});
+
+test('beside: a server that opens by itself while the pane had the focus keeps it there', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const env = besidePage(t, 'focus', { servers: [] });
+  await env.toggle().click();
+  await settle();
+  buttonNamed(env.pane(), 'Close the preview').focus();
+  env.servers = [webApp];
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(document.activeElement, byTag(env.pane(), 'H2')[0]);
+});
+
+test('a previewed page without a background of its own is on white, whatever the theme', () => {
+  assert.match(rule('.pv-frame'), /background: white/);
+});
+
+test('beside: the toggle in Spanish', (t) => {
+  const env = besidePage(t, 'es');
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  env.enter();
+  assert.ok(buttonNamed(env.root, 'Ver la vista previa al lado'));
+});
+
+// ---------------------------------------------------------------------------
 // The phone's theme: the host's by default, or one chosen and kept here.
 
 const palette = (name, bg, light = false) => ({ name, light, vars: {
@@ -7957,6 +9577,81 @@ test('the theme editor fits a 320 px phone: two color columns, 44 px fields', ()
   assert.match(rule('.theme-colors'), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
   assert.match(rule('.gform input'), /min-height: 44px/);
   assert.match(rule('.opt'), /min-height: 52px/);
+});
+
+// A shorter box (a question card, the keyboard) ends at the same line: a later
+// width change keeps that one.
+test('beside: the pane opening after the transcript got shorter keeps the line at its bottom', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = besidePage(t, 'shorter', { state: 'working' });
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: Array.from({ length: 10 }, (_, i) => ({ role: 'user', content: `line ${i}` })), state: { isStreaming: true }, questions: [] });
+  await settle();
+  const [tx] = ofClass(env.root, 'tx');
+  let top = 0;
+  const size = { width: 800, box: 700 };
+  const tall = () => 240000 / size.width;
+  for (const [name, get] of [['clientWidth', () => size.width], ['clientHeight', () => size.box],
+    ['scrollHeight', () => tx.children.length * tall()]]) Object.defineProperty(tx, name, { get });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - size.box)); } });
+  tx.bounds = { top: 0, bottom: 700 };
+  [...tx.children].forEach((el, i) => Object.defineProperty(el, 'bounds', { configurable: true, get: () => ({ top: i * tall() - top, bottom: (i + 1) * tall() - top }) }));
+  const resize = async (change) => {
+    Object.assign(size, change);
+    for (const fn of env.resized) fn();
+    await tx.fire('scroll');
+    t.mock.timers.tick(1000);
+  };
+  await resize({});
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 900;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  await resize({ box: 300 });
+  assert.equal(top, 1300, 'the same lines stay at the bottom of the shorter box');
+  await resize({ width: 400 });
+  assert.equal(top, 2900, 'and so does the narrower one');
+  await resize({ width: 800 });
+  assert.equal(top, 1300);
+  await resize({ box: 700 });
+  assert.equal(top, 900, 'back where they were');
+});
+
+// While the agent writes, its message is drawn anew many times a second: also
+// in the frame that opens the pane, before the new width is seen.
+test('beside: the pane opening as the message being read is drawn again keeps its place', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = besidePage(t, 'redrawn', { state: 'working' });
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: [{ role: 'user', content: 'go' }], state: { isStreaming: true }, questions: [] });
+  events.fire('record', { type: 'message_start', message: { role: 'assistant', content: [{ type: 'text', text: 'a long answer' }] } });
+  await settle();
+  const [tx] = ofClass(env.root, 'tx');
+  // The question takes 100 px; the answer 2400 px at 800 px wide, 4800 at 400.
+  let top = 0;
+  const size = { width: 800 };
+  const tall = () => 100 + 1920000 / size.width;
+  for (const [name, get] of [['clientWidth', () => size.width], ['clientHeight', () => 700], ['scrollHeight', tall]]) Object.defineProperty(tx, name, { get });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, tall() - 700)); } });
+  tx.bounds = { top: 0, bottom: 700 };
+  const boxes = () => tx.children.forEach((el, i) => Object.defineProperty(el, 'bounds', { configurable: true, get: () => ({ top: (i ? 100 : 0) - top, bottom: (i ? tall() : 100) - top }) }));
+  boxes();
+  for (const fn of env.resized) fn();
+  t.mock.timers.tick(1000);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 600; // the box ends halfway down the answer
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  size.width = 400;
+  const [, before] = tx.children;
+  events.fire('record', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: '.' } });
+  await settle();
+  assert.notEqual(tx.children[1], before, 'drawn again');
+  boxes();
+  for (const fn of env.resized) fn();
+  assert.equal(top, 1800, 'still halfway down it');
 });
 
 // ---------------------------------------------------------------------------
