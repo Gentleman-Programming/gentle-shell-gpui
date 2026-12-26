@@ -1,7 +1,9 @@
 //! The kanban panel: columns of cards laid out here (not by flex), so a
-//! card dragged between columns, the gap opening where it will land and
-//! the drop itself all glide. Click a card for its details (edit, ask,
-//! delete); double-click to edit; Alt-arrows move the selected card. A
+//! card moved between columns and the drop of a dragged one glide. The
+//! columns share the board's width; where they would get too narrow they
+//! stack, so none is ever out of view at a side. Click a card for its
+//! details (edit, ask, delete); double-click to edit; Alt-arrows move the
+//! selected card. A
 //! card moved into a `starts` column goes to the agent at once, which
 //! dispatches a subagent for it; a card with an `agentId` shows that
 //! subagent's live status, and its details can stop it.
@@ -27,7 +29,15 @@ use crate::shared::{language, ui};
 
 /// Board geometry, px at 100 %.
 const PAD: f32 = 12.;
+/// A column's width until the board is measured.
 const COL_W: f32 = 236.;
+/// Columns that would be narrower than this are stacked.
+const COL_MIN: f32 = 200.;
+/// Side by side, a column fits about 50 characters of a title: wider ones
+/// only take a card's assignee away from its title.
+const COL_MAX: f32 = 360.;
+/// From a column's edge to its cards.
+const CARD_INSET: f32 = 8.;
 const COL_GAP: f32 = 12.;
 const HEAD_H: f32 = 34.;
 const CARD_GAP: f32 = 8.;
@@ -60,40 +70,82 @@ fn agent_color(status: &AgentStatus) -> Hsla {
     }
 }
 
+/// A column's box, and the bottom of its cards.
+struct ColumnBox {
+    x: f32,
+    y: f32,
+    height: f32,
+    bottom: f32,
+}
+
 /// Where everything sits on the board (px at 100 %, from its top-left).
 struct Layout {
-    /// Each column's x and the bottom of its cards.
-    columns: Vec<(f32, f32)>,
+    columns: Vec<ColumnBox>,
+    /// Every column's width.
+    column_w: f32,
     /// Each card's top-left and height.
     cards: HashMap<String, (f32, f32, f32)>,
-    width: f32,
     height: f32,
 }
 
-fn layout(board: &Board, without: Option<&str>) -> Layout {
-    let mut columns = Vec::new();
+impl Layout {
+    fn card_w(&self) -> f32 {
+        self.column_w - CARD_INSET * 2.
+    }
+}
+
+/// `board` in a `width` (px at 100 %; `None` before it is measured): its
+/// columns side by side, or one under the other when they don't fit. The
+/// card held (`without`) isn't placed; stacked, its column keeps its room,
+/// or the next ones would rise under the pointer that holds it.
+fn layout(board: &Board, without: Option<&str>, width: Option<f32>) -> Layout {
+    let n = board.columns.len().max(1) as f32;
+    let share = width.map_or(COL_W, |w| (w - PAD * 2. - (n - 1.) * COL_GAP) / n);
+    let (stacked, column_w) = match width {
+        Some(width) if share < COL_MIN => (true, (width - PAD * 2.).max(CARD_INSET * 2.)),
+        _ => (false, share.min(COL_MAX)),
+    };
+    let mut columns: Vec<ColumnBox> = Vec::new();
     let mut cards = HashMap::new();
-    let mut bottom_max: f32 = 0.;
-    for (ci, column) in board.columns.iter().enumerate() {
-        let x = PAD + ci as f32 * (COL_W + COL_GAP);
-        let mut y = PAD + HEAD_H;
+    let (mut x, mut top) = (PAD, PAD);
+    for column in &board.columns {
+        let mut y = top + HEAD_H;
+        let mut room = 0.;
         for card in board.cards.iter().filter(|c| c.column == column.id) {
+            let h = card_height(card);
             if Some(card.id.as_str()) == without {
+                if stacked {
+                    room = h + CARD_GAP;
+                }
                 continue;
             }
-            let h = card_height(card);
-            cards.insert(card.id.clone(), (x + 8., y, h));
+            cards.insert(card.id.clone(), (x + CARD_INSET, y, h));
             y += h + CARD_GAP;
         }
-        bottom_max = bottom_max.max(y + ADD_H);
-        columns.push((x, y));
+        let height = y + room + ADD_H - top;
+        columns.push(ColumnBox {
+            x,
+            y: top,
+            height,
+            bottom: y,
+        });
+        if stacked {
+            top += height + COL_GAP;
+        } else {
+            x += column_w + COL_GAP;
+        }
     }
-    let n = board.columns.len().max(1) as f32;
+    let end = columns.iter().map(|c| c.y + c.height).fold(PAD, f32::max);
+    if !stacked {
+        for column in &mut columns {
+            column.height = end - PAD;
+        }
+    }
     Layout {
         columns,
+        column_w,
         cards,
-        width: PAD * 2. + n * COL_W + (n - 1.) * COL_GAP,
-        height: bottom_max + PAD,
+        height: end + PAD,
     }
 }
 
@@ -138,6 +190,8 @@ pub(super) struct KanbanState {
     pub adding: Option<AddCard>,
     /// The board's bounds last frame (they move with its scroll).
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Its width last frame, px at 100 %.
+    width: Rc<Cell<Option<f32>>>,
 }
 
 impl KanbanState {
@@ -149,6 +203,7 @@ impl KanbanState {
             editor: None,
             adding: None,
             bounds: Rc::new(Cell::new(Bounds::default())),
+            width: Rc::default(),
         }
     }
 
@@ -173,9 +228,48 @@ impl KanbanState {
     }
 
     pub fn height(&self) -> f32 {
-        layout(self.edits.working(), None)
+        self.layout(self.edits.working(), None)
             .height
             .clamp(200., MAX_HEIGHT - CHROME)
+    }
+
+    fn layout(&self, board: &Board, without: Option<&str>) -> Layout {
+        layout(board, without, self.width.get())
+    }
+
+    /// Point the held card at the column under `at` (the nearest one in a
+    /// gap; px at 100 %) and the index among its other cards whose middle is
+    /// below `at`.
+    fn aim(&mut self, (bx, by): (f32, f32)) {
+        let Some(drag) = &self.drag else { return };
+        let board = self.edits.working();
+        let base = self.layout(board, Some(&drag.card));
+        let card_w = base.card_w();
+        let target = board
+            .columns
+            .iter()
+            .zip(&base.columns)
+            .min_by(|(_, a), (_, b)| {
+                let off = |at: f32, from: f32, size: f32| (from - at).max(at - from - size).max(0.);
+                let d = |c: &ColumnBox| off(bx, c.x, base.column_w).hypot(off(by, c.y, c.height));
+                d(a).total_cmp(&d(b))
+            })
+            .map(|(column, _)| {
+                let slots: Vec<(f32, f32)> = board
+                    .ids(&column.id)
+                    .iter()
+                    .filter(|c| **c != drag.card)
+                    .filter_map(|c| base.cards.get(c).map(|&(_, y, h)| (y, h)))
+                    .collect();
+                (column.id.clone(), drop_index(by, &slots))
+            });
+        if let Some(drag) = &mut self.drag {
+            drag.target = target;
+            // Cards got narrower since it was pressed: hold it by its middle.
+            if drag.grab.0 > card_w {
+                drag.grab.0 = card_w / 2.;
+            }
+        }
     }
 
     /// The board drawn: the working one, or the drop preview while a card
@@ -229,14 +323,14 @@ impl PanelView {
     fn kanban_edit(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         let before = self
             .kanban()
-            .map(|s| places(&layout(s.edits.working(), None)));
+            .map(|s| places(&s.layout(s.edits.working(), None)));
         let applied = self.edit_with(cx, |body| match body {
             Body::Kanban(s) => Some(s.edits.edit(&change)),
             _ => None,
         });
         let after = self
             .kanban()
-            .map(|s| places(&layout(s.edits.working(), None)));
+            .map(|s| places(&s.layout(s.edits.working(), None)));
         if applied && let (Some(before), Some(after)) = (before, after) {
             self.glides.shift_all(&before, &after);
         }
@@ -554,7 +648,7 @@ impl PanelView {
         window.focus(&self.focus, cx);
         let (px_, py) = self.board_point(event.position, window);
         let Some(s) = state(self) else { return };
-        let Some(&(x, y, _)) = layout(s.edits.working(), None).cards.get(id) else {
+        let Some(&(x, y, _)) = s.layout(s.edits.working(), None).cards.get(id) else {
             return;
         };
         s.drag = Some(CardDrag {
@@ -569,47 +663,17 @@ impl PanelView {
     }
 
     fn drag_card(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (bx, by) = self.board_point(event.position, window);
-        let Some(s) = self.kanban() else { return };
+        let at = self.board_point(event.position, window);
+        let Some(s) = state(self) else { return };
         let Some(drag) = &s.drag else { return };
         let moved = drag.moved || {
             let d = event.position - drag.from;
             f32::from(d.x).hypot(f32::from(d.y)) >= DRAG_SLOP
         };
-        let card = drag.card.clone();
-        let board = s.edits.working();
-        let before = places(&layout(&s.shown(), Some(&card)));
-        // The column under the pointer (the nearest one in a gap), and the
-        // index among its other cards whose middle is below the pointer.
-        let base = layout(board, Some(&card));
-        let target = board
-            .columns
-            .iter()
-            .zip(&base.columns)
-            .min_by(|(_, (a, _)), (_, (b, _))| {
-                let d = |x: f32| (bx - (x + COL_W / 2.)).abs();
-                d(*a).total_cmp(&d(*b))
-            })
-            .map(|(column, _)| {
-                let slots: Vec<(f32, f32)> = board
-                    .ids(&column.id)
-                    .iter()
-                    .filter(|c| **c != card)
-                    .filter_map(|c| base.cards.get(c).map(|&(_, y, h)| (y, h)))
-                    .collect();
-                (column.id.clone(), drop_index(by, &slots))
-            });
-        if let Some(drag) = state(self).and_then(|s| s.drag.as_mut()) {
+        s.aim(at);
+        if let Some(drag) = &mut s.drag {
             drag.now = event.position;
             drag.moved = moved;
-            drag.target = target;
-        }
-        if moved
-            && let Some(after) = self
-                .kanban()
-                .map(|s| places(&layout(&s.shown(), Some(&card))))
-        {
-            self.glides.shift_all(&before, &after);
         }
         cx.notify();
     }
@@ -648,7 +712,7 @@ impl PanelView {
         }
         // It lands from where it was let go.
         if let Some(to) = self.kanban().and_then(|s| {
-            places(&layout(s.edits.working(), None))
+            places(&s.layout(s.edits.working(), None))
                 .get(&drag.card)
                 .copied()
         }) {
@@ -668,25 +732,48 @@ impl PanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The board may have scrolled or been resized under a card held still.
+        if let Some(at) = self
+            .kanban()
+            .and_then(|s| s.drag.as_ref())
+            .map(|d| self.board_point(d.now, window))
+            && let Some(s) = state(self)
+        {
+            s.aim(at);
+        }
         let Some(s) = self.kanban() else {
             return div().into_any_element();
         };
         let shown = s.shown();
         let dragged = s.drag.as_ref().filter(|d| d.moved).map(|d| d.card.clone());
-        let geometry = layout(&shown, dragged.as_deref());
+        // Where `aim` measures the held card against: its own column keeps
+        // its room until it is dropped.
+        let geometry = s.layout(s.edits.working(), dragged.as_deref());
         let r = |v: f32| rems(v / 16.);
-        let mut board = div().relative().w(r(geometry.width)).h(r(geometry.height));
-        let cell = s.bounds.clone();
+        let mut board = div().relative().w_full().h(r(geometry.height));
+        let (cell, width, held) = (s.bounds.clone(), s.width.clone(), s.drag.is_some());
         board = board.child(
-            canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
-                .absolute()
-                .size_full(),
+            canvas(
+                move |bounds, window, _| {
+                    let moved = cell.replace(bounds).origin != bounds.origin;
+                    let now = f32::from(bounds.size.width) * 16. / f32::from(window.rem_size());
+                    // The columns were laid out for the last width, and a held
+                    // card for the last scroll: draw them for this one on the
+                    // next frame. However small the change, it may cross the
+                    // limit; the width never depends on the layout.
+                    if width.replace(Some(now)) != Some(now) || (held && moved) {
+                        ui::request_animation_frame(window);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
         );
-        let column_h = geometry.height - PAD * 2.;
         let starts_tip = language::text(cx, "genui.kanban.starts_tip");
         let add_card_label = language::text(cx, "genui.kanban.add_card");
         let add_card_to = language::text(cx, "genui.kanban.add_card_to");
-        for (column, &(x, _)) in shown.columns.iter().zip(&geometry.columns) {
+        for (column, place) in shown.columns.iter().zip(&geometry.columns) {
             let count = shown.ids(&column.id).len();
             let over = column.limit.is_some_and(|l| count > l as usize);
             let count_text = match column.limit {
@@ -699,10 +786,10 @@ impl PanelView {
                 v_flex()
                     .debug_selector(move || selector)
                     .absolute()
-                    .left(r(x))
-                    .top(r(PAD))
-                    .w(r(COL_W))
-                    .h(r(column_h))
+                    .left(r(place.x))
+                    .top(r(place.y))
+                    .w(r(geometry.column_w))
+                    .h(r(place.height))
                     .rounded_xl()
                     .bg(ui::well())
                     .border_1()
@@ -772,13 +859,13 @@ impl PanelView {
         if let Some(adding) = &s.adding
             && let Some(ci) = shown.columns.iter().position(|c| c.id == adding.column)
         {
-            let (x, bottom) = geometry.columns[ci];
+            let place = &geometry.columns[ci];
             board = board.child(
                 div()
                     .absolute()
-                    .left(r(x + 8.))
-                    .top(r(bottom))
-                    .w(r(COL_W - 16.))
+                    .left(r(place.x + CARD_INSET))
+                    .top(r(place.bottom))
+                    .w(r(geometry.card_w()))
                     .child(
                         ui::field()
                             .h(r(28.))
@@ -796,7 +883,7 @@ impl PanelView {
             };
             let (dx, dy, opacity) = self.glides.at(&card.id);
             let element = self
-                .render_card(card, h, false, cx)
+                .render_card(card, (geometry.card_w(), h), false, cx)
                 .absolute()
                 .left(r(x + dx))
                 .top(r(y + dy))
@@ -809,7 +896,7 @@ impl PanelView {
         {
             let (bx, by) = self.board_point(drag.now, window);
             board = board.child(
-                self.render_card(card, card_height(card), true, cx)
+                self.render_card(card, (geometry.card_w(), card_height(card)), true, cx)
                     .absolute()
                     .left(r(bx - drag.grab.0))
                     .top(r(by - drag.grab.1)),
@@ -822,7 +909,7 @@ impl PanelView {
                 div()
                     .id("genui-board")
                     .size_full()
-                    .scroll_xy()
+                    .scroll_y()
                     .on_mouse_move(cx.listener(Self::drag_card))
                     .on_mouse_up(
                         MouseButton::Left,
@@ -845,7 +932,7 @@ impl PanelView {
     fn render_card(
         &self,
         card: &Card,
-        height: f32,
+        (width, height): (f32, f32),
         lifted: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -857,7 +944,7 @@ impl PanelView {
         v_flex()
             .id(SharedString::from(format!("genui-card-{}", card.id)))
             .debug_selector(move || selector)
-            .w(rems((COL_W - 16.) / 16.))
+            .w(rems(width / 16.))
             .h(rems(height / 16.))
             .p(rems(CARD_PAD / 16.))
             .gap(rems(4. / 16.))
@@ -904,23 +991,30 @@ impl PanelView {
                             .gap_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .children(card.tags.iter().take(3).enumerate().map(|(i, t)| {
-                                let selector = format!("genui-card-tag-{}-{i}", card.id);
-                                ui::chip(t.clone(), ui::provider_color(t))
-                                    .debug_selector(move || selector)
+                            // The tags yield first: the ref keeps its line.
+                            .child(
+                                h_flex()
+                                    .flex_grow(1.)
                                     .min_w_0()
-                                    .truncate()
-                            }))
-                            .when(card.tags.len() > 3, |d| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(rems(10.5 / 16.))
-                                        .text_color(ui::faint())
-                                        .child(format!("+{}", card.tags.len() - 3)),
-                                )
-                            })
-                            .child(div().flex_1())
+                                    .gap_1()
+                                    .overflow_hidden()
+                                    .children(card.tags.iter().take(3).enumerate().map(|(i, t)| {
+                                        let selector = format!("genui-card-tag-{}-{i}", card.id);
+                                        ui::chip(t.clone(), ui::provider_color(t))
+                                            .debug_selector(move || selector)
+                                            .min_w_0()
+                                            .truncate()
+                                    }))
+                                    .when(card.tags.len() > 3, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(rems(10.5 / 16.))
+                                                .text_color(ui::faint())
+                                                .child(format!("+{}", card.tags.len() - 3)),
+                                        )
+                                    }),
+                            )
                             .children(card.code_ref.as_ref().map(|code_ref| {
                                 super::refs::chip(
                                     format!("genui-card-ref-{}", card.id),

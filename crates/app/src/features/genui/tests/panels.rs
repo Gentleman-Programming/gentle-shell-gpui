@@ -8,18 +8,21 @@ use gpui_kit::component::scroll::ScrollbarMode;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled as _,
-    Subscription, TestAppContext, VisualTestContext, Window, div, point, px,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size,
+    Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, point, px, size,
 };
 use serde_json::{Value, json};
 
 use super::super::diagram::{DiagramEvent, SendState};
 use super::super::panel::{Body, PanelView};
 use super::{Seen, event_json, ops};
+use crate::shared::{themes, ui};
 
 /// Stands in for the conversation: shows one surface and keeps what it asks for.
 pub(super) struct Host {
     view: Entity<PanelView>,
+    /// The room the surface gets.
+    size: Size<Pixels>,
     seen: Vec<Seen>,
     _subscription: Subscription,
 }
@@ -28,9 +31,9 @@ impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size_full().p_4().child(
             div()
-                .w(px(900.))
+                .w(self.size.width)
                 .max_w_full()
-                .h(px(460.))
+                .h(self.size.height)
                 .child(self.view.clone()),
         )
     }
@@ -61,11 +64,12 @@ pub(super) fn open<'a>(
         });
         Host {
             view,
+            size: size(px(900.), px(460.)),
             seen: Vec::new(),
             _subscription: subscription,
         }
     });
-    cx.run_until_parked();
+    settle(cx);
     (host, cx)
 }
 
@@ -738,6 +742,508 @@ fn kanban_card_keeps_long_content_inside_the_card(cx: &mut TestAppContext) {
             child.left() >= card.left() && child.right() <= card.right(),
             "{selector} overflows the card: {child:?} (card {card:?})"
         );
+    }
+}
+
+/// Give the surface `width` x `height` px and draw the frames it asks for
+/// then; one that keeps asking has a redraw loop.
+fn resize(host: &Entity<Host>, width: f32, height: f32, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        host.update(cx, |host, cx| {
+            host.size = size(px(width), px(height));
+            cx.notify();
+        })
+    });
+    settle(cx);
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    for _ in 0..4 {
+        cx.run_until_parked();
+        if cx.update(|window, cx| window.simulate_next_frame(cx)) == 0 {
+            return;
+        }
+    }
+    panic!("the surface keeps asking for frames");
+}
+
+const COLUMNS: [&str; 3] = [
+    "genui-column-todo",
+    "genui-column-doing",
+    "genui-column-done",
+];
+
+/// Two cards to do, two being done, none done.
+fn three_columns() -> Value {
+    json!({
+        "columns": [{"id": "todo", "label": "To do"}, {"id": "doing", "label": "Doing"}, {"id": "done", "label": "Done"}],
+        "cards": [
+            {"id": "a", "title": "Login", "column": "todo"},
+            {"id": "b", "title": "Signup", "column": "todo"},
+            {"id": "c", "title": "Search", "column": "doing"},
+            {"id": "d", "title": "Export", "column": "doing"}
+        ]
+    })
+}
+
+fn wheel(cx: &mut VisualTestContext, at: Point<Pixels>, x: f32, y: f32) {
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(x), px(y))),
+        ..Default::default()
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn kanban_columns_share_the_width_and_stack_when_too_narrow(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", three_columns());
+    let near = |a: Pixels, b: f32| (f32::from(a) - b).abs() <= 1.5;
+    for scale in [0.8, 1., 1.5] {
+        cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+        // The card's width that gives each column `share` px at 100 %: three
+        // of them, two gaps, the padding and the card's own border.
+        let room = |share: f32| (share * 3. + 48.) * scale + 2.;
+        // Wide, just enough, too narrow by a little, very narrow, and back.
+        for (share, width) in [
+            (400., Some(360.)),
+            (240., Some(240.)),
+            (202., Some(202.)),
+            (198., None),
+            (90., None),
+            (202., Some(202.)),
+        ] {
+            resize(&host, room(share), 460., cx);
+            let [todo, doing, done] = COLUMNS.map(|column| bounds(cx, column));
+            let what = format!("{share} px a column at {scale}: {todo:?} {doing:?} {done:?}");
+            match width {
+                Some(width) => {
+                    assert!(
+                        todo.top() == doing.top() && doing.top() == done.top(),
+                        "{what}"
+                    );
+                    assert!(
+                        todo.right() < doing.left() && doing.right() < done.left(),
+                        "{what}"
+                    );
+                    for column in [todo, doing, done] {
+                        assert!(near(column.size.width, width * scale), "{what}");
+                    }
+                }
+                None => {
+                    assert!(
+                        todo.left() == doing.left() && doing.left() == done.left(),
+                        "{what}"
+                    );
+                    assert!(
+                        todo.bottom() < doing.top() && doing.bottom() < done.top(),
+                        "{what}"
+                    );
+                    for column in [todo, doing, done] {
+                        assert!(
+                            near(column.size.width, room(share) - 2. - 24. * scale),
+                            "{what}"
+                        );
+                    }
+                }
+            }
+            for (card, column) in [("genui-card-a", todo), ("genui-card-d", doing)] {
+                let card = bounds(cx, card);
+                assert!(
+                    near(card.size.width, f32::from(column.size.width) - 16. * scale),
+                    "{what}"
+                );
+                assert!(column.contains(&card.center()), "{what}");
+            }
+        }
+    }
+}
+
+/// Less than a pixel is enough to cross the limit (650 px here).
+#[gpui::test]
+fn kanban_columns_stack_as_soon_as_the_limit_is_crossed(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", three_columns());
+    for (width, stacked) in [(650.5, false), (649.6, true), (650.5, false)] {
+        resize(&host, width, 460., cx);
+        let [todo, doing, _] = COLUMNS.map(|column| bounds(cx, column));
+        assert_eq!(todo.left() == doing.left(), stacked, "at {width}");
+    }
+}
+
+#[gpui::test]
+fn kanban_stacked_board_scrolls_down_and_takes_drags_keys_and_new_cards(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", three_columns());
+    resize(&host, 320., 460., cx);
+    // Between Search and Export.
+    let [a, c, d] = ["genui-card-a", "genui-card-c", "genui-card-d"].map(|card| bounds(cx, card));
+    let between = (c.center().y + d.center().y) / 2.;
+    drag(cx, a.center(), point(a.center().x, between));
+    let [a, c, d] =
+        ["genui-card-a", "genui-card-c", "genui-card-d"].map(|card| bounds(cx, card).top());
+    assert!(c < a && a < d, "dropped between them: {c:?} {a:?} {d:?}");
+
+    cx.simulate_keystrokes("escape");
+
+    resize(&host, 320., 300., cx);
+
+    // Never sideways; down to the last column, where a drag finds its place.
+    let first = bounds(cx, COLUMNS[0]);
+    let at = a_point_on(&host, cx);
+    wheel(cx, at, -200., 0.);
+    assert_eq!(bounds(cx, COLUMNS[0]).origin, first.origin);
+    wheel(cx, at, 0., -2000.);
+    assert!(bounds(cx, COLUMNS[0]).top() < first.top());
+    let (d, done) = (bounds(cx, "genui-card-d").center(), bounds(cx, COLUMNS[2]));
+    cx.simulate_mouse_down(d, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(done.center(), Some(MouseButton::Left), Modifiers::none());
+    settle(cx);
+    let now = bounds(cx, COLUMNS[2]).center();
+    cx.simulate_mouse_move(now, Some(MouseButton::Left), Modifiers::none());
+    settle(cx);
+    cx.simulate_mouse_up(now, MouseButton::Left, Modifiers::none());
+    settle(cx);
+    assert!(bounds(cx, COLUMNS[2]).contains(&bounds(cx, "genui-card-d").center()));
+
+    cx.simulate_keystrokes("escape");
+
+    // The wheel under a card held still: it lands in the column shown there.
+    let d = bounds(cx, "genui-card-d").center();
+    cx.simulate_mouse_down(d, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        d - point(px(0.), px(8.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    settle(cx);
+    wheel(cx, d, 0., 2000.);
+    let held = d - point(px(0.), px(8.));
+    let under = COLUMNS
+        .into_iter()
+        .find(|column| bounds(cx, column).contains(&held))
+        .expect("a column under the card");
+    assert_ne!(under, COLUMNS[2]);
+    cx.simulate_mouse_up(held, MouseButton::Left, Modifiers::none());
+    settle(cx);
+    assert!(bounds(cx, under).contains(&bounds(cx, "genui-card-d").center()));
+
+    cx.simulate_keystrokes("escape");
+
+    // The keyboard moves by board order, and a new card goes where asked.
+    click(cx, "genui-card-b");
+    cx.simulate_keystrokes("alt-right escape");
+    assert!(bounds(cx, COLUMNS[1]).contains(&bounds(cx, "genui-card-b").center()));
+    let todo = bounds(cx, COLUMNS[0]);
+    let add = point(todo.left() + px(40.), todo.bottom() - px(15.));
+    cx.simulate_click(add, Modifiers::none());
+    cx.simulate_input("Billing");
+    cx.simulate_keystrokes("enter escape");
+    assert!(bounds(cx, COLUMNS[0]).contains(&bounds(cx, "genui-card-billing").center()));
+}
+
+fn hold(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    hover(cx, to);
+}
+
+fn hover(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+    settle(cx);
+}
+
+fn release(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    settle(cx);
+    // The dropped card's details would cover the next ones.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+}
+
+/// The column drawn at `at`.
+fn column_at(cx: &mut VisualTestContext, at: Point<Pixels>) -> Option<&'static str> {
+    COLUMNS
+        .into_iter()
+        .find(|column| bounds(cx, column).contains(&at))
+}
+
+/// The column the held card would land in.
+fn aimed(host: &Entity<Host>, cx: &mut VisualTestContext) -> String {
+    cx.update(|_, cx| match &host.read(cx).view.read(cx).body {
+        Some(Body::Kanban(s)) => {
+            let target = s.drag.as_ref().and_then(|d| d.target.clone());
+            format!("genui-column-{}", target.expect("a held card").0)
+        }
+        _ => panic!("not a board"),
+    })
+}
+
+/// A first, a middle and a last card, tall and short; an only card in a
+/// column that starts work; an empty column.
+fn tall_board() -> Value {
+    let tall = |id: &str, column: &str| json!({"id": id, "title": id, "column": column, "description": "d", "tags": ["x"]});
+    json!({
+        "columns": [{"id": "todo", "label": "To do"}, {"id": "doing", "label": "Doing", "starts": true}, {"id": "done", "label": "Done"}],
+        "cards": [tall("a", "todo"), {"id": "b", "title": "b", "column": "todo"}, tall("e", "todo"), tall("f", "doing")]
+    })
+}
+
+#[gpui::test]
+fn kanban_stacked_card_stays_in_the_column_under_the_pointer(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", tall_board());
+    resize(&host, 340., 700., cx);
+    for (card, home) in [
+        ("genui-card-a", COLUMNS[0]),
+        ("genui-card-b", COLUMNS[0]),
+        ("genui-card-e", COLUMNS[0]),
+        ("genui-card-f", COLUMNS[1]),
+    ] {
+        for grab in [0.05, 0.25, 0.5, 0.75, 0.95] {
+            for dy in [-6., 6.] {
+                let held = bounds(cx, card);
+                let from = point(held.center().x, held.top() + held.size.height * grab);
+                let to = from + point(px(0.), px(dy));
+                hold(cx, from, to);
+                let what = format!("{card} taken at {grab} and moved {dy} px");
+                assert_eq!(column_at(cx, to), Some(home), "{what}");
+                release(cx, to);
+                let card = bounds(cx, card).center();
+                assert_eq!(column_at(cx, card), Some(home), "{what}");
+            }
+        }
+    }
+    assert!(sent(&host, cx).is_empty(), "nothing was dispatched");
+}
+
+#[gpui::test]
+fn kanban_stacked_columns_hold_still_under_a_held_card(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", tall_board());
+    // Whole, then scrolled to its end.
+    for (height, scroll) in [(700., 0.), (430., -2000.)] {
+        resize(&host, 340., height, cx);
+        let at = a_point_on(&host, cx);
+        wheel(cx, at, 0., scroll);
+        let boxes = COLUMNS.map(|column| bounds(cx, column));
+        let card = bounds(cx, "genui-card-e");
+        let (x, start) = (card.center().x, f32::from(card.bottom()) - 12.);
+        let end = f32::from(boxes[2].bottom()) - 2.;
+        hold(cx, point(px(x.into()), px(start)), point(x, px(start + 5.)));
+        // Down through the three columns and back up.
+        let down: Vec<f32> = (0..)
+            .map(|i| start + 5. + 3. * i as f32)
+            .take_while(|y| *y < end)
+            .collect();
+        let mut seen = Vec::new();
+        for y in down.iter().chain(down.iter().rev()) {
+            hover(cx, point(x, px(*y)));
+            assert_eq!(COLUMNS.map(|column| bounds(cx, column)), boxes, "at {y}");
+            let aimed = aimed(&host, cx);
+            if let Some(ix) = boxes.iter().position(|b| b.contains(&point(x, px(*y)))) {
+                assert_eq!(aimed, COLUMNS[ix], "at {y}");
+            }
+            if seen.last() != Some(&aimed) {
+                seen.push(aimed);
+            }
+        }
+        assert_eq!(seen, [0, 1, 2, 1, 0].map(|ix| COLUMNS[ix]), "no flicker");
+        // Over the border, back and forth.
+        for _ in 0..3 {
+            for (y, column) in [
+                (boxes[1].bottom() - px(1.), 1),
+                (boxes[2].top() + px(1.), 2),
+            ] {
+                hover(cx, point(x, y));
+                assert_eq!(aimed(&host, cx), COLUMNS[column]);
+            }
+        }
+        // Into the empty column, and home again for the next round.
+        let empty = point(x, boxes[2].top() + px(20.));
+        hover(cx, empty);
+        release(cx, empty);
+        let card = bounds(cx, "genui-card-e").center();
+        assert_eq!(column_at(cx, card), Some(COLUMNS[2]));
+        click(cx, "genui-card-e");
+        cx.simulate_keystrokes("alt-left alt-left escape");
+        settle(cx);
+        // Dragged, nothing was sent; moved by Alt-←, it passed once through
+        // the column that starts work.
+        assert_eq!(sent(&host, cx).len(), 1);
+    }
+}
+
+/// A point on the board, for the wheel.
+fn a_point_on(host: &Entity<Host>, cx: &mut VisualTestContext) -> Point<Pixels> {
+    let size = cx.update(|_, cx| host.read(cx).size);
+    point(px(16.) + size.width / 2., px(16.) + size.height / 2.)
+}
+
+#[gpui::test]
+fn kanban_resize_keeps_the_edit_the_selection_and_the_drag(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", three_columns());
+    // An edit begun side by side is saved stacked; the card stays selected.
+    double_click(cx, "genui-card-a");
+    cx.simulate_input("Sign in");
+    resize(&host, 600., 460., cx);
+    assert!(bounds(cx, COLUMNS[0]).bottom() < bounds(cx, COLUMNS[1]).top());
+    cx.simulate_keystrokes("enter alt-down");
+    assert!(bounds(cx, "genui-card-b").top() < bounds(cx, "genui-card-a").top());
+
+    cx.simulate_keystrokes("escape");
+
+    // Held by its right end, in a board that goes back side by side: the
+    // narrower card is still under the pointer and lands where it shows.
+    let card = bounds(cx, "genui-card-a");
+    let held = point(card.right() - px(10.), card.center().y);
+    cx.simulate_mouse_down(held, MouseButton::Left, Modifiers::none());
+    let held = held + point(px(0.), px(8.));
+    cx.simulate_mouse_move(held, Some(MouseButton::Left), Modifiers::none());
+    settle(cx);
+    resize(&host, 900., 460., cx);
+    assert!(bounds(cx, "genui-card-a").contains(&held));
+    assert!(bounds(cx, COLUMNS[1]).contains(&held));
+    cx.simulate_mouse_up(held, MouseButton::Left, Modifiers::none());
+    settle(cx);
+    assert!(bounds(cx, COLUMNS[1]).contains(&bounds(cx, "genui-card-a").center()));
+
+    click(cx, "genui-panel-send");
+    let event = last_event(&host, cx);
+    let card = &event["spec"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "a");
+    assert_eq!(card.unwrap()["title"], "Sign in");
+}
+
+/// The line is what tells two refs to one file apart: the name is cut, the
+/// line never, wherever the chip is drawn.
+#[gpui::test]
+fn a_file_reference_cuts_its_name_and_keeps_its_line(cx: &mut TestAppContext) {
+    let code_ref = "docs/a-very-long-database-design-document-name.md:1143-1208";
+    let item = |label: &str| json!({"id": "a", "title": label, "label": label, "ref": code_ref});
+    let mut card = item("Login");
+    card["tags"] = json!(["frontend", "backend", "infrastructure", "docs"]);
+    card["assignee"] = json!("Ada Lovelace");
+    let long = "a long checklist label that fills its row ".repeat(6);
+    for (kind, spec, clicked, chip, line) in [
+        (
+            "kanban",
+            json!({"columns": ["To do", "Doing", "Done"], "cards": [card]}),
+            Some("genui-card-a"),
+            "genui-card-ref-a",
+            "genui-card-ref-a-line",
+        ),
+        (
+            "kanban",
+            json!({"columns": ["To do"], "cards": [card]}),
+            Some("genui-card-a"),
+            "genui-card-details-ref-a",
+            "genui-card-details-ref-a-line",
+        ),
+        (
+            "checklist",
+            json!({"items": [item(&long)]}),
+            None,
+            "genui-item-ref-a",
+            "genui-item-ref-a-line",
+        ),
+        (
+            "table",
+            json!({"columns": [{"key": "name", "label": "Name"}], "rows": [{"id": "a", "cells": {"name": long}, "ref": code_ref}]}),
+            None,
+            "genui-row-ref-a",
+            "genui-row-ref-a-line",
+        ),
+    ] {
+        let (host, cx) = open(cx, kind, spec);
+        // Three columns of 200 px.
+        resize(&host, 652., 460., cx);
+        if let Some(card) = clicked {
+            click(cx, card);
+        }
+        let (chip_at, line_at) = (bounds(cx, chip), bounds(cx, line));
+        let what = format!("{chip}: {chip_at:?}, line {line_at:?}");
+        // Ten characters of 11 px mono.
+        assert!(line_at.size.width > px(50.), "{what}");
+        assert!(
+            line_at.right() <= chip_at.right() && line_at.left() > chip_at.left() + px(20.),
+            "{what}"
+        );
+        if chip == "genui-card-ref-a" {
+            let card = bounds(cx, "genui-card-a");
+            assert!(
+                chip_at.left() >= card.left() && chip_at.right() <= card.right(),
+                "{what} {card:?}"
+            );
+        }
+    }
+}
+
+/// The code size makes the chip's text bigger, not its place: a table's Code
+/// column, a card, a panel.
+#[gpui::test]
+fn a_file_reference_stays_in_its_place_at_any_code_size(cx: &mut TestAppContext) {
+    if crate::features::workspace::isolate_test_homes(
+        "features::genui::tests::panels::a_file_reference_stays_in_its_place_at_any_code_size",
+    ) {
+        return;
+    }
+    let code_ref = "docs/a-very-long-database-design-document-name.md:1143-1208";
+    let card = json!({"id": "a", "title": "Login", "ref": code_ref, "tags": ["frontend", "backend", "docs"], "assignee": "Ada"});
+    let long = "a long label that fills its row ".repeat(6);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        themes::init(cx);
+    });
+    for code_size in [10., 13., 18., 20., 24., 32.] {
+        cx.update(|cx| {
+            let fonts = &mut cx.global_mut::<themes::Themes>().fonts;
+            fonts.set_size(themes::FontSlot::Code, code_size);
+            ui::apply_theme(cx);
+        });
+        // The lines' own width: a checklist row has room for them.
+        let (_, view) = open(
+            cx,
+            "checklist",
+            json!({"items": [{"id": "a", "label": "x", "ref": "a:1143-1208"}]}),
+        );
+        let whole = bounds(view, "genui-item-ref-a-line").size.width;
+        for (kind, spec, chip, line) in [
+            (
+                "table",
+                json!({"columns": [{"key": "name", "label": "Name"}], "rows": [{"id": "a", "cells": {"name": long}, "ref": code_ref}]}),
+                "genui-row-ref-a",
+                "genui-row-ref-a-line",
+            ),
+            (
+                "kanban",
+                json!({"columns": ["To do", "Doing", "Done"], "cards": [card]}),
+                "genui-card-ref-a",
+                "genui-card-ref-a-line",
+            ),
+            (
+                "checklist",
+                json!({"items": [{"id": "a", "label": long, "ref": code_ref}]}),
+                "genui-item-ref-a",
+                "genui-item-ref-a-line",
+            ),
+        ] {
+            let (host, cx) = open(cx, kind, spec);
+            // Three columns of 200 px.
+            resize(&host, 652., 460., cx);
+            let (chip, line) = (bounds(cx, chip), bounds(cx, line));
+            let what = format!("{kind} at {code_size}: {chip:?}, line {line:?} of {whole:?}");
+            // The Code column is 132 px wide; the card also has its padding,
+            // the assignee and the gap before it.
+            assert!(kind != "table" || chip.size.width <= px(132.), "{what}");
+            if kind == "kanban" {
+                let end = bounds(cx, "genui-card-a").right() - px(10. + 20. + 4.);
+                assert!(chip.right() <= end, "{what}, in {end:?}");
+            }
+            assert!(line.right() <= chip.right(), "{what}");
+            // Cut only when they don't fit beside the icon.
+            if whole + px(28.) <= px(132.) {
+                assert!(line.size.width >= whole - px(0.5), "{what}");
+            }
+        }
     }
 }
 
