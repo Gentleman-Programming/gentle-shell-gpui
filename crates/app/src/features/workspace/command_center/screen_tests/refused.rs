@@ -285,7 +285,10 @@ fn no_light_takes_a_refused_message(cx: &mut TestAppContext) {
     home.redraw();
     assert!(!home.shows("command-center-light-0"), "it was refused");
     home.after(500);
-    assert!(!home.shows("command-center-told-0"), "it says that it got it");
+    assert!(
+        !home.shows("command-center-told-0"),
+        "it says that it got it"
+    );
 }
 
 /// What came back goes on where it ended, also under what was being written.
