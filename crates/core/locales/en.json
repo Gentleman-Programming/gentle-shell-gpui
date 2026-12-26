@@ -3580,6 +3580,7 @@
   "providers.region.international": "International",
   "providers.row.api_key": "API key",
   "providers.row.env": "env",
+  "providers.row.relog": "Relog",
   "providers.row.signed_in": "signed in",
   "providers.row.via_prefix": "via",
   "providers.search.placeholder": "Search providers",

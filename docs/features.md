@@ -544,7 +544,7 @@ Configuration → General → **Where agents run** keeps the app as the native f
 
 ### Providers (🔑) — Sign in once, from the app
 
-Sign in with a subscription (Claude Pro/Max, ChatGPT, Copilot, …) or an API key (DeepSeek, OpenAI, Gemini, …), or sign out. It runs Pi's own `ModelRuntime.login` through a small Node helper, and Pi writes `auth.json` as `/login` does.
+Sign in with a subscription (Claude Pro/Max, ChatGPT, Copilot, …) or an API key (DeepSeek, OpenAI, Gemini, …), or sign out. It runs Pi's own `ModelRuntime.login` through a small Node helper, and Pi writes `auth.json` as `/login` does. Once a provider is signed in with an account, its **Sign in** button says **Relog**: it signs in again, to renew an expired sign-in or change the account. A provider that works through an API key or the environment keeps **Sign in**.
 
 Under its name, each row also says where the provider's requests go: the host they are sent to, and its region where one family serves from more than one (Z.AI's China and international endpoints), so a key is stored under the right one.
 
