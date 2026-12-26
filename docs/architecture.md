@@ -138,6 +138,7 @@ session/
 ├── builtins.rs     # command classification and capture of extension output (pure)
 ├── attachments.rs  # image validation, payload and decode cache; reading a dropped or picked path (the pure rules live in `core`'s `attachments`)
 ├── voice.rs        # dictation actions: toggle, install confirmation, Esc cancel; the slice lives in `state/desktop/voice.rs` over `core`'s `voice` machine
+├── local_voice.rs  # a remote tab's dictation on this computer: the voice-only helper process and its channel
 └── view.rs, view/  # render (see below)
 ```
 
@@ -168,7 +169,7 @@ session/
 
 `transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
 
-Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
+Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo). The mic is always this computer's: on a remote tab, `local_voice.rs` starts a voice-only `gentle-shell --mode rpc --no-session` here on the first press and the voice slice runs on its channel (`voice_desktop`), so recording, the install and transcription happen here and only the transcript reaches the remote session's composer; the remote channel's voice domain is never adopted.
 
 The agent tab is one drop target for both a drag from Finder and one from the file tree (`files::FileDrag`): `view.rs` follows the drag (`follow_file_drag`, since GPUI has no drag-leave hook) and veils the tab (`render_drop_veil`) while it lasts, and both payloads go through `submit.rs`'s `attach_paths`, so the rules for folders, duplicates and warnings stay in one place.
 

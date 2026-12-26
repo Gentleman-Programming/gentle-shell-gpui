@@ -27,6 +27,7 @@ mod history;
 mod identity;
 pub mod input_style;
 mod lifecycle;
+mod local_voice;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -184,6 +185,9 @@ pub struct SessionView {
     /// Gentle Desktop's permission-mode state on this backend (see
     /// [`state::desktop::permission`]); it borrows `desktop`'s session.
     permission: state::desktop::permission::Permission,
+    /// On a tab following another machine's session, this computer's
+    /// dictation: its mic records here (see [`local_voice`]).
+    local_voice: Option<local_voice::LocalVoice>,
     /// A `reload_credentials` sent after a sign-in, until it answers: a
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
@@ -585,6 +589,7 @@ impl SessionView {
             backend: state::Backend::new(prompt),
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
+            local_voice: None,
             transcript: Transcript::default(),
             history: Default::default(),
             markdown: HashMap::new(),
@@ -726,6 +731,11 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::new(cwd, None, window, cx, false);
+        this.local_voice = Self::local_voice_for(&at.machine);
+        if this.local_voice.is_some() {
+            // Its mic records here: the other machine's channel serves none.
+            this.desktop.voice_elsewhere();
+        }
         this.remote = Some(at);
         this
     }

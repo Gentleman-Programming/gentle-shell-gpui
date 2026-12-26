@@ -151,6 +151,11 @@ impl Voice {
         self.supported() && self.seeded && !self.unavailable
     }
 
+    /// The seed read failed: this peer shows no mic until it is replaced.
+    pub(in crate::features::session) fn failed(&self) -> bool {
+        self.unavailable
+    }
+
     /// The recording/install machine, including local start intent.
     pub(in crate::features::session) fn machine(&self) -> &VoiceMachine {
         &self.machine

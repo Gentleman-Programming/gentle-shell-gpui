@@ -40,7 +40,14 @@ impl SessionView {
     /// The mic toggle: start when idle, stop and transcribe when the mic is
     /// open, the install confirmation on first use.
     pub(super) fn toggle_voice(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_toggle() {
+        // A remote tab records on this computer, whose dictation starts on
+        // the first press (`local_voice`).
+        if self.voice_waits_here() {
+            self.local_voice_press(cx);
+            cx.notify();
+            return;
+        }
+        if self.voice_desktop_mut().voice_toggle() {
             self.sync_voice(cx);
         }
         cx.notify();
@@ -48,7 +55,7 @@ impl SessionView {
 
     /// The human approved the ~670 MB local download.
     pub(super) fn confirm_voice_install(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_confirm_install() {
+        if self.voice_desktop_mut().voice_confirm_install() {
             self.sync_voice(cx);
         }
         cx.notify();
@@ -56,13 +63,13 @@ impl SessionView {
 
     /// The human declined the download: nothing is sent.
     pub(super) fn dismiss_voice_install(&mut self, cx: &mut Context<Self>) {
-        self.desktop.voice_dismiss_install();
+        self.voice_desktop_mut().voice_dismiss_install();
         cx.notify();
     }
 
     /// Discard the recording without transcribing.
     pub(super) fn cancel_voice(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_cancel() {
+        if self.voice_desktop_mut().voice_cancel() {
             self.sync_voice(cx);
         }
         cx.notify();
@@ -72,7 +79,7 @@ impl SessionView {
     /// anything else Esc would stop (the abort chain's close step). The
     /// provisional region leaves with it; the user's draft stays.
     pub(super) fn voice_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.desktop.voice().recording() {
+        if self.voice_desktop().voice().recording() {
             self.voice_send_pending = false;
             self.in_window(cx, |this, window, cx| {
                 this.voice_remove_provisional(window, cx);
@@ -80,7 +87,7 @@ impl SessionView {
             self.cancel_voice(cx);
             true
         } else {
-            false
+            self.local_voice_drop_press(cx)
         }
     }
 
@@ -88,7 +95,7 @@ impl SessionView {
     /// commits over the provisional region and submits once. A second send
     /// while the cut is awaiting its transcript starts nothing.
     pub(super) fn voice_send_cut(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_stop() {
+        if self.voice_desktop_mut().voice_stop() {
             self.voice_send_pending = true;
             self.sync_voice(cx);
         }

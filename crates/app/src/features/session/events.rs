@@ -455,7 +455,7 @@ impl SessionView {
     /// accepts it exactly once. Permission responses go to whoever's request is pending;
     /// permission events to the permission slice; everything else stays on the
     /// channel (probe, sequencing, resync, and every benign foreign record).
-    fn handle_desktop_ui(&mut self, request: &UiRequest, cx: &mut Context<Self>) {
+    pub(super) fn handle_desktop_ui(&mut self, request: &UiRequest, cx: &mut Context<Self>) {
         let decoded = decode_widget(request);
         // An unrelated delta leaves the merged context untouched; it is not
         // fresh context data and must not replace a compaction estimate.
