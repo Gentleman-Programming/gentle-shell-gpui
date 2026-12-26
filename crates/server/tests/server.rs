@@ -60,7 +60,7 @@ if [ -f log-sleep ]; then
   trap 'printf "healthy\n" >> ../project/state-probes; exit 0' TERM
 fi
 while IFS= read -r line; do
-  case "$line" in *extension_ui_response*) continue ;; esac
+  case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
@@ -5622,6 +5622,90 @@ fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() 
     // Refused, it left the open one open.
     assert_eq!(answer("q2"), (200, json!({"ok": true})));
     assert_eq!(asking(None)["sessions"][0]["state"], "idle");
+}
+
+/// Whatever a session asks is answered from the phone's list: a list that
+/// takes several says what is marked, and what the list has no room for comes
+/// whole when asked. Its agent gets each answer word for word.
+#[test]
+fn phone_access_gives_any_question_whole_and_its_agent_gets_the_answer() {
+    let mut told = Told::new("webwhole");
+    let ask = |id: &str, method: &str, more: Value| {
+        let mut ask = json!({"type": "extension_ui_request", "id": id, "method": method});
+        ask.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        ask
+    };
+    let long = "Before a review runs, read this. ".repeat(100);
+    let (yes, own) = ("Run it", "Type something.");
+    let rows = ["[x] Text", "[ ] Files", "Done", own];
+    for (id, method, asks, reads, answer) in [
+        (
+            "several",
+            "select",
+            json!({"title": "Keep?", "options": rows}),
+            Value::Null,
+            json!({"value": "[ ] Files"}),
+        ),
+        (
+            "consent",
+            "select",
+            json!({"title": long, "options": [yes, "Not now"]}),
+            json!({"title": long, "options": [yes, "Not now"]}),
+            json!({"value": yes}),
+        ),
+        (
+            "command",
+            "confirm",
+            json!({"title": "Go?", "message": long}),
+            json!({"title": "Go?", "message": long}),
+            json!({"confirmed": true}),
+        ),
+        (
+            "text",
+            "editor",
+            json!({"title": "Edit", "prefill": "one\ntwo"}),
+            json!({"title": "Edit", "prefill": "one\ntwo"}),
+            json!({"value": "one"}),
+        ),
+    ] {
+        told.emit(&[ask(id, method, asks)]);
+        let listed = told.listed(|session| session["question"]["id"] == id);
+        assert_eq!(listed["question"]["here"], reads.is_null(), "{id}");
+        let mut whole = reads;
+        if whole.is_null() {
+            assert_eq!(
+                listed["question"]["marks"],
+                json!([{"on": true, "label": "Text"}, {"on": false, "label": "Files"}, null, null])
+            );
+            assert_eq!(listed["question"]["own"], own);
+        } else {
+            whole["id"] = json!(id);
+            whole["method"] = json!(method);
+            whole["here"] = json!(true);
+        }
+        assert_eq!(told.details()["dialog"], whole, "{id}");
+        let mut body = json!({"machine": "this", "session": told.session, "id": id});
+        body.as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        let port = (told.port, told.prefix.as_str());
+        assert_eq!(
+            http(port, "POST", "/api/answer", None, Some(&body)),
+            (200, json!({"ok": true}))
+        );
+        told.listed(|session| session["question"].is_null());
+        // Once it took another command, it read the answer before it.
+        told.does(json!({"type": "warn"}));
+        let got = std::fs::read_to_string(told.scratch.project().join("project/answers"));
+        let got: Value = serde_json::from_str(got.unwrap().lines().last().unwrap()).unwrap();
+        let mut sent = json!({"type": "extension_ui_response", "id": id});
+        sent.as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        assert_eq!(got, sent);
+    }
 }
 
 /// A question is answered while its agent has yet to send the conversation,

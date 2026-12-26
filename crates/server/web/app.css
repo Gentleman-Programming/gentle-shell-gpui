@@ -999,6 +999,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .runs .rh b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .runs .rh .st { margin-left: 0 }
 .runs .d { font-size: var(--tab-size); overflow-wrap: anywhere }
+.runs .run-task { min-width: 0; font-size: var(--tab-size); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .runs .meta, .meta { font-size: var(--tab-size); color: var(--muted) }
 .runs .acts { display: flex; gap: var(--gap); margin-top: 2px }
 .runs .btn { justify-self: start }

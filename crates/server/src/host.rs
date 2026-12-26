@@ -54,7 +54,7 @@ use serde_json::{Map, Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
-use crate::hub::details::Told;
+use crate::hub::details::{Told, dialog};
 use crate::hub::letters;
 use crate::images::{FileIndex, Images};
 use crate::local;
@@ -2770,7 +2770,14 @@ impl Server {
                 let (at_work, awake) = (found.at_work(), found.awake());
                 let data = match command["subagent"].as_str() {
                     Some(id) => found.told.subagent(id, at_work, awake),
-                    None => found.told.details(at_work, awake, question),
+                    None => {
+                        let mut details = found.told.details(at_work, awake, question);
+                        let asked = found.questions.first();
+                        if let Some(dialog) = asked.and_then(|(request, _)| dialog(request)) {
+                            details["dialog"] = dialog;
+                        }
+                        details
+                    }
                 };
                 let record =
                     json!({"type":"response","command":command["type"],"success":true,"data":data});

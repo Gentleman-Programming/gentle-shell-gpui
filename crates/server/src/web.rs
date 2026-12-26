@@ -29,7 +29,8 @@
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/session-details?machine=<id>&session=<id>`: the to-do of a
-//!   session at work and what was said about its open question, `{todo?,question?}`
+//!   session at work, what was said about its open question, and the question
+//!   itself when the list has no room for it, `{todo?,question?,dialog?}`
 //!   ([`crate::hub::details`]), or `{error}`; it wakes no agent.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and

@@ -6,6 +6,8 @@
 use gentle_core::todo_view::{Progress, current};
 use gentle_core::tools::{TodoTask, todo_tasks};
 use pi_rpc::desktop_rpc::{PROMPT_COMMAND, WIDGET_KEY};
+use pi_rpc::remote::relay::Question;
+use pi_rpc::{UiMethod, UiRequest};
 use serde_json::{Map, Value, json};
 
 use super::agents::{self, Agents};
@@ -342,8 +344,58 @@ pub fn checked_failure(failed: &Value) -> Option<String> {
     said(failed, FAILURE_LETTERS)
 }
 
+/// The dialog `request` whole, when the list has no room for all of it.
+pub fn dialog(request: &UiRequest) -> Option<Value> {
+    let (method, mut dialog) = match &request.method {
+        UiMethod::Select { title, options } => {
+            ("select", json!({"title": title, "options": options}))
+        }
+        UiMethod::Confirm { title, message } => {
+            ("confirm", json!({"title": title, "message": message}))
+        }
+        UiMethod::Input { title, placeholder } => {
+            ("input", json!({"title": title, "placeholder": placeholder}))
+        }
+        UiMethod::Editor { title, prefill } => {
+            ("editor", json!({"title": title, "prefill": prefill}))
+        }
+        _ => return None,
+    };
+    let listed = Question::of(request, 0);
+    if method != "editor" && listed.is_some_and(|question| !question.cut) {
+        return None;
+    }
+    dialog["id"] = json!(request.id);
+    dialog["method"] = json!(method);
+    Some(dialog)
+}
+
+/// A dialog from a server of any version, only what is known of it. It is
+/// never cut: nobody answers what they can't read whole.
+fn checked_dialog(dialog: &Value) -> Option<Value> {
+    let method = dialog["method"].as_str()?;
+    if !["select", "confirm", "input", "editor"].contains(&method) {
+        return None;
+    }
+    let mut checked = json!({"id": dialog["id"].as_str()?, "method": method});
+    for field in ["title", "message", "placeholder", "prefill"] {
+        if let Some(text) = dialog[field].as_str() {
+            checked[field] = json!(text);
+        }
+    }
+    if method == "select" {
+        let options = dialog["options"].as_array()?;
+        if !options.iter().all(Value::is_string) {
+            return None;
+        }
+        checked["options"] = json!(options);
+    }
+    Some(checked)
+}
+
 /// A session's details from a server of any version: only what is known of
-/// them, each text cut, and nothing in place of what doesn't come.
+/// them, each text cut but its dialog's, and nothing in place of what doesn't
+/// come.
 pub fn checked(details: &Value) -> Value {
     let mut checked = json!({});
     let tasks = details["todo"].as_array().into_iter().flatten();
@@ -368,6 +420,9 @@ pub fn checked(details: &Value) -> Value {
     }
     if let Some(about) = agents::checked_about(&details["subagent"]) {
         checked["subagent"] = about;
+    }
+    if let Some(dialog) = checked_dialog(&details["dialog"]) {
+        checked["dialog"] = dialog;
     }
     let question = &details["question"];
     if let (Some(id), Some(number), Some(of)) = (
@@ -430,6 +485,8 @@ mod tests {
             json!(null),
             json!([1]),
             json!({"todo": 1, "question": {"id": 1}}),
+            json!({"dialog": {"id": "q", "method": "notify"}}),
+            json!({"dialog": {"id": "q", "method": "select", "options": ["A", 1]}}),
         ] {
             assert_eq!(checked(&odd), json!({}));
         }

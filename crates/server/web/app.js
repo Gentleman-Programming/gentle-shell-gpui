@@ -2210,6 +2210,8 @@ const CENTER_STATES = {
 const SUBAGENT_STATES = { running: 'working', waiting: 'info', finished: 'ok', failed: 'error', stopped: '' };
 // Presses closer than this are one series: only its first can answer.
 const SERIES = 500;
+// The subagents of a long list the panel shows at first, as the app's does.
+const CREW_MOST = 5;
 // A to-do past this many tasks has one continuous bar, and opens around the
 // task under way.
 const TODO_PARTS = 12;
@@ -2370,14 +2372,16 @@ export function center() {
   let left = false;
   let sending = false;
   let own = null; // words for the field that the list they answer opens: {to, list, text, sent}
+  const lists = new Map(); // by session, a list that takes several on its way, one round for each mark (sendList)
   let answered = null; // {id, k}: the question just answered, until the list moves on
   let press = null; // what was on screen when the press under way began
   let pressedAt = -Infinity;
   let before = 0; // where the page was when a session was chosen
   let picker = null;
   const questions = new Map(); // each question's sending and answered state
-  let details = null; // {wanted, k, of, says, failed, data}: what was read of the chosen one beyond the list, `of` which to-do and subagents
+  let details = null; // {wanted, k, asked, of, says, over, failed, data}: what was read of the chosen one beyond the list, `asked` its question's id, `of` which to-do and subagents
   let wholeTodo = false; // a long to-do shows every task
+  let wholeCrew = false; // a long list of subagents shows every one
   let latest = null; // the last message told
   let held = null; // the one written when a press on it began
   let wrote = []; // the last message of each two sessions, the latest pairs
@@ -2433,13 +2437,22 @@ export function center() {
 
   function questionOf(target) {
     const { session } = findSession(target?.machine, target?.session);
-    const req = session?.question;
+    const listed = session?.question;
     // Nothing written to a subagent, or tapped there, answers its session's.
-    if (!req || target.agent || stateOf(session) !== 'needs_you') return null;
-    const k = `${keyOf(target)}\n${req.id}`;
+    if (!listed || target.agent || stateOf(session) !== 'needs_you') return null;
+    const k = `${keyOf(target)}\n${listed.id}`;
     if (!questions.has(k)) questions.set(k, { busy: false, done: false, error: '' });
-    return Object.assign(questions.get(k), { req });
+    // One the list has no room for is read whole with what it leaves out.
+    const whole = !listed.here && details?.k === keyOf(target) && details.data?.dialog;
+    return Object.assign(questions.get(k), { req: whole?.id === listed.id ? { ...listed, ...whole } : listed });
   }
+
+  // Whether `q` may still come whole.
+  const unread = (q) => !q.req.here && !(details?.over && details.asked === q.req.id);
+
+  // Which options of a list that takes several are marked: by the user, or
+  // else as it came.
+  const marked = (q) => q.marks || q.req.marks.map((mark) => mark?.on === true);
 
   // -- what the list leaves out, read for the chosen session alone
 
@@ -2468,10 +2481,11 @@ export function center() {
     const last = details;
     if (last?.wanted === wanted && !(news && (last.failed || chosen.agent) && last.says !== says)) return;
     const before = last?.k === k ? last : null;
-    const reading = { wanted, k, of: before?.of, says, failed: false, data: before?.data ?? null };
+    const reading = { wanted, k, asked: q?.req.id, of: before?.of, says, over: false, failed: false, data: before?.data ?? null };
     details = reading;
     const got = (data) => {
       if (left || details !== reading) return;
+      reading.over = true;
       reading.data = data;
       draw();
     };
@@ -2487,7 +2501,7 @@ export function center() {
         reading.failed = true;
         const kept = before?.data;
         const same = before?.of?.crew === of.crew;
-        got(kept ? { question: kept.question, todo: before.of?.todo === of.todo ? kept.todo : null,
+        got(kept ? { question: kept.question, dialog: kept.dialog, todo: before.of?.todo === of.todo ? kept.todo : null,
           subagents: same ? kept.subagents : null, subagent: same ? kept.subagent : null } : null);
       });
   }
@@ -2498,7 +2512,7 @@ export function center() {
   const shown = () => {
     const q = questionOf(chosen);
     const at = chosen ? null : place();
-    return [draftKey(), q?.req.id, Boolean(known(q)), at?.machine.id, at?.root].join('\n');
+    return [draftKey(), q?.req.id, q?.req.here, Boolean(known(q)), at?.machine.id, at?.root].join('\n');
   };
   main.addEventListener('pointerdown', (event) => {
     press = { on: shown(), series: event.timeStamp - pressedAt < SERIES };
@@ -2589,6 +2603,8 @@ export function center() {
     own = null; // its words are still in its draft
     answered = null;
     if (!chosen) before = scroll.scrollTop;
+    // Back from one of its subagents, their list is as it was.
+    if (target?.machine !== chosen?.machine || target?.session !== chosen?.session) wholeCrew = false;
     chosen = target;
     person = agent;
     wholeTodo = false;
@@ -2650,7 +2666,7 @@ export function center() {
     if (chosen.agent) return 'message';
     if (stateOf(session) !== 'needs_you') return 'message';
     const q = questionOf(chosen);
-    return q?.req.here && !q.busy && !q.done && (q.req.own || q.req.method === 'input') ? 'answer' : null;
+    return q?.req.here && !q.busy && !q.done && !lists.has(draftKey()) && (q.req.own || q.req.method === 'input') ? 'answer' : null;
   }
 
   const refusal = (error) => (wasAnswered(error) ? error.message : ui('center_unconfirmed'));
@@ -2679,7 +2695,10 @@ export function center() {
     const text = input.value.trim();
     const what = purpose();
     if (!text || !what || sending || own) return;
-    if (what === 'answer') return answerWritten(chosen, questionOf(chosen), text);
+    if (what === 'answer') {
+      const q = questionOf(chosen);
+      return q.req.marks ? sendList(chosen, q, q.req.own, text) : answerWritten(chosen, q, text);
+    }
     const at = place();
     if (what === 'start' && !at) return pickPlace();
     let target = chosen;
@@ -2757,13 +2776,60 @@ export function center() {
     if (!left) draw();
   }
 
+  // A list that takes several is asked again after each mark, with another
+  // id: what the user marked goes one round at a time, then the option that
+  // `end`s it, with their own words (`text`) when it asks for them.
+  function sendList(to, q, end, text = '') {
+    lists.set(keyOf(to), { to, end, text, says: listSays(q), on: q.req.marks.map((mark) => mark?.on === true), want: marked(q) });
+    return sendRound(to, q);
+  }
+  const listSays = ({ req }) => JSON.stringify([req.title, req.options.map((option, n) => req.marks?.[n]?.label ?? option)]);
+
+  async function sendRound(to, q) {
+    const k = keyOf(to);
+    const list = lists.get(k);
+    const { on, want, end, text } = list;
+    // Unmarked first: Gentle Shell takes a list with all of it marked as sent.
+    const off = on.findIndex((marked, n) => marked && !want[n]);
+    const next = off < 0 ? want.findIndex((marked, n) => marked && !on[n]) : off;
+    if (next < 0) {
+      lists.delete(k);
+      return text ? answerWritten(to, q, text) : finish(to, q, { value: end });
+    }
+    Object.assign(list, { id: q.req.id, busy: true });
+    on[next] = !on[next];
+    const all = on.every((marked, n) => marked || !q.req.marks[n]);
+    await (all ? finish : give)(to, q, { value: q.req.options[next] });
+    list.busy = false;
+    if (!q.done || (all && text)) lists.delete(k);
+    if (q.done && all && text) say(ui('center_words_kept'), true);
+    if (!left) draw();
+  }
+
+  // The next round of each list on its way: only of the same one, marked as
+  // it was left, and never while the question may be an old one.
+  function passLists() {
+    if (isStale()) return;
+    for (const [k, list] of lists) {
+      const { machine, session } = findSession(list.to.machine, list.to.session);
+      const q = questionOf(list.to);
+      if (list.busy || (session && !online(machine)) || (q ? q.req.id === list.id || unread(q) : stateOf(session) === 'working')) continue;
+      const same = q?.req.marks && listSays(q) === list.says && q.req.marks.every((mark, n) => (mark?.on === true) === list.on[n]);
+      // Its own words wait in its draft, as any others, once another is chosen.
+      if (same && (!list.text || k === draftKey())) {
+        q.marks = list.want;
+        sendRound(list.to, q);
+      } else lists.delete(k);
+    }
+  }
+
   // Anything but that field, or the end of its run, and they stay written.
   function passWords() {
     if (!own?.sent || isStale()) return;
     const { to: target, list, text } = own;
     const { session } = findSession(target.machine, target.session);
     const q = questionOf(target);
-    if (q ? q.req.id === list.id : stateOf(session) === 'working') return;
+    if (q ? q.req.id === list.id || unread(q) : stateOf(session) === 'working') return;
     own = null;
     if (q?.req.method === 'input' && q.req.title === list.title) finish(target, q, { value: text }, text);
     else say(ui('center_words_kept'), true);
@@ -2804,7 +2870,7 @@ export function center() {
     const hint = { start: 'center_write_new', message: 'center_write_message', answer: 'center_write_answer' }[what] || waits;
     input.placeholder = ui(what === 'message' && chosen.agent ? 'center_subagent_write' : hint);
     input.setAttribute('aria-label', chosen ? ui('center_to', { name }) : ui('new_session'));
-    submit.textContent = ui(sending || own ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
+    submit.textContent = ui(sending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
     submit.disabled = !input.value.trim() || !what || sending || Boolean(own);
     show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
       ? [h('span', { class: 'center-name' }, name),
@@ -2835,14 +2901,32 @@ export function center() {
 
   const agentState = (state) => h('span', { class: `center-state ${SUBAGENT_STATES[state]}` }, ui(`center_subagent_${state}`));
 
-  // A session's subagents, each an agent of its own; `more` aren't here.
-  const crewList = (x, crew, more = 0) => h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, crew.map((one) => {
+  const crewRow = (x, one) => {
     const k = keyOf({ machine: x.machine.id, session: x.session.id, agent: one.id });
     return h('li', {}, h('button', { class: 'subagent', type: 'button', 'aria-pressed': String(k === draftKey()), 'data-key': `agent-${k}`, onclick: () => toggleAgent(x, one) },
       h('span', { class: `state-tile ${SUBAGENT_STATES[one.state]}`, 'aria-hidden': 'true' }, icon('bot')),
       h('span', { class: 'session-copy' }, h('strong', {}, one.name), one.task && h('span', { class: 'subagent-task' }, one.task)), agentState(one.state)));
-  }), more > 0 && h('li', {}, h('button', { class: 'ghost', type: 'button', 'data-key': `agents-${key(x.machine.id, x.session.id)}`,
-    onclick: () => choose({ machine: x.machine.id, session: x.session.id }) }, ui(more === 1 ? 'center_subagents_more_one' : 'center_subagents_more', { n: more }))));
+  };
+  const crewMore = (more) => ui(more === 1 ? 'center_subagents_more_one' : 'center_subagents_more', { n: more });
+
+  // A session's subagents, each an agent of its own; `more` aren't here.
+  const crewList = (x, crew, more = 0) => h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, crew.map((one) => crewRow(x, one)),
+    more > 0 && h('li', {}, h('button', { class: 'ghost', type: 'button', 'data-key': `agents-${key(x.machine.id, x.session.id)}`,
+      onclick: () => choose({ machine: x.machine.id, session: x.session.id }) }, crewMore(more))));
+
+  // `total` of them in the panel, `all` that were read: a few of a long list,
+  // the ones at work and then the last launched, and the rest when asked.
+  function crewPanel(x, all, total) {
+    if (all.length <= CREW_MOST) return crewList(x, all, total - all.length);
+    const active = ({ state }) => ['running', 'waiting'].includes(state);
+    const listed = [...all].reverse().sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
+    return h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, listed.slice(0, CREW_MOST),
+      h('li', {}, h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(wholeCrew), 'data-key': 'agents-more', onclick: () => {
+        wholeCrew = !wholeCrew;
+        draw();
+      } }, crewMore(total - CREW_MOST), icon('chev', 'tw'))),
+      wholeCrew && listed.slice(CREW_MOST));
+  }
 
   // The chosen subagent: what it needs, what it was asked, what it did and
   // what came of it, and where goes what is written about it.
@@ -2877,6 +2961,32 @@ export function center() {
     ];
   }
 
+  // The question `q` of the chosen session, to answer it there, or why not.
+  function questionPanel(q, about, { machine, session }) {
+    if (!q?.req.here) {
+      const reading = q && online(machine) && unread(q);
+      const told = q && details?.data?.dialog?.id === q.req.id;
+      return h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
+        q && h('p', { class: 'msg', role: 'status' }, reading ? ui('center_subagent_reading') : [online(machine) && !told && `${ui('center_subagent_unread')} `, ui('center_in_session')]));
+    }
+    const target = chosen;
+    const free = () => fresh() && !q.busy && !q.done && !lists.has(keyOf(target));
+    const { marks, own: words } = q.req;
+    return [askCard(q, { machine, session, about, field: q.req.method === 'editor', off: !online(machine), sending: lists.has(keyOf(target)),
+      marks: marks && marked(q), mark: (at) => {
+        if (!free()) return;
+        pressedAt = -Infinity; // a mark sends nothing: a tap after it is no second tap
+        q.marks = marked(q).map((on, n) => (n === at ? !on : on));
+        draw();
+      },
+      answer: (payload) => {
+        if (!free() || !online(findSession(target.machine, target.session).machine)) return;
+        if (marks && payload.value) sendList(target, q, payload.value);
+        else finish(target, q, payload);
+      } }),
+    (words || q.req.method === 'input') && h('p', { class: 'session-summary' }, ui('center_or_write'))];
+  }
+
   // The chosen session: what the phone knows of it, its question, and the way
   // into its conversation.
   function drawPanel() {
@@ -2906,19 +3016,15 @@ export function center() {
     if (one) person = one;
     const href = chosen && sessionHref(chosen.machine, chosen.session);
     show(panel, [chosen, said, session?.title, session?.cwd, project(session), session?.error, machineName(machine), machine?.status, isStale(), age,
-      state.latest.get(draftKey()), q, line, todo, tasks, about, wholeTodo, crew, all, one, read, person, details && [details.failed, Boolean(details.data)]], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : chosen.agent ? agentPanel(session, one, read) : [
+      state.latest.get(draftKey()), q && { ...q, draft: null }, q && unread(q), lists.has(draftKey()), wholeCrew, line, todo, tasks, about, wholeTodo, crew, all, one, read, person, details && [details.failed, Boolean(details.data)]], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : chosen.agent ? agentPanel(session, one, read) : [
       h('h2', { tabindex: '-1' }, sessionTitle(session)),
       h('p', { class: 'center-facts' }, h('span', { class: `center-state ${CENTER_STATES[said][0]}` }, ui(CENTER_STATES[said][1])),
         ` · ${[project(session), machineName(machine), age && age !== 'now' && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
       session.cwd && pathView(session.cwd),
       line && h('p', { class: 'center-line' }, line),
-      said === 'needs_you' && (q?.req.here
-        ? [askCard(q, { machine, session, field: false, about, answer: (payload) => fresh() && !q.busy && !q.done && finish(chosen, q, payload) }),
-          (q.req.own || q.req.method === 'input') && h('p', { class: 'session-summary' }, ui('center_or_write'))]
-        : h('div', { class: 'ask' }, about?.of > 1 && h('p', { class: 'qh' }, ui('center_question_of', about)), h('p', { class: 'q' }, q ? q.req.title : ui('center_unsaid')), aboutQuestion(about), about?.descriptions && h('ul', { class: 'ask-options' }, Object.entries(about.descriptions).map(([label, text]) => h('li', {}, h('b', {}, label), text && ` ${text}`))),
-          q && h('p', { class: 'msg' }, ui('center_in_session')))),
+      said === 'needs_you' && questionPanel(q, about, { machine, session }),
       todo && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks)),
-      crew && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')), crewList({ machine, session }, all, all === crew.shown ? crew.more : 0)),
+      crew && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')), crewPanel({ machine, session }, all, all === crew.shown || all.length > CREW_MOST ? crew.shown.length + crew.more : all.length)),
       h('a', { class: 'btn sec', href, 'data-key': 'open' }, ui('center_open')),
     ]));
     if (held && !panel.contains(document.activeElement)) panel.querySelector('h2')?.focus();
@@ -3021,6 +3127,7 @@ export function center() {
 
   function draw(news = false) {
     passWords();
+    passLists();
     moveOn();
     readDetails(news === true);
     sections.updateBadge();
@@ -3068,10 +3175,13 @@ function planList(tasks) {
 // A question the agent waits on: `answer` gets what is chosen. With `field`
 // false the words are written elsewhere, beside what says whose question it is.
 // `about` is what the agent said of it, when it came (api/session-details).
-function askCard(q, { machine, session, answer, field: written = true, about = null }) {
+// With `marks`, which options of a list that takes several are marked, `mark`
+// changes one and only what ends the list answers. `off`: nothing can be sent
+// now; `sending`: what was marked is on its way.
+function askCard(q, { machine, session, answer, field: written = true, about = null, marks = null, mark, off = false, sending = false }) {
   const r = q.req;
   const id = `ask-${r.id}`;
-  const disabled = q.busy || q.done;
+  const disabled = q.busy || q.done || off || sending;
   let body;
   if (r.method === 'confirm') {
     body = [
@@ -3083,7 +3193,12 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
   } else if (r.method === 'select') {
     body = [
       r.message ? h('p', { class: 'msg' }, r.message) : null,
-      h('div', { class: 'choices' }, (r.options || []).filter((option) => option !== r.own).map((option, i) => {
+      marks && h('div', { class: 'choices', role: 'group', 'aria-labelledby': `${id}-q` }, r.marks.map((one, i) => one
+        && h('button', { class: 'btn sec', type: 'button', role: 'checkbox', 'aria-checked': String(marks[i]), disabled, 'data-key': `${id}-${i}`, onclick: () => mark(i) },
+          h('span', { class: `ck ${marks[i] ? 'done' : ''}`, 'aria-hidden': 'true' }, marks[i] && icon('check', 'm')),
+          about?.descriptions?.[one.label] ? h('span', { class: 'described' }, one.label, h('small', {}, about.descriptions[one.label])) : one.label))),
+      marks ? h('div', { class: 'acts' }, r.options.filter((option, i) => !r.marks[i] && option !== r.own).map((option, i) => h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-end-${i}`, onclick: () => answer({ value: option }) }, option)))
+      : h('div', { class: 'choices' }, (r.options || []).filter((option) => option !== r.own).map((option, i) => {
         const label = typeof option === 'string' ? option : option?.label ?? String(option);
         return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) },
         about?.descriptions?.[label] ? h('span', { class: 'described' }, label, h('small', {}, about.descriptions[label])) : label, icon('chev', 'go'));
@@ -3114,7 +3229,7 @@ function askCard(q, { machine, session, answer, field: written = true, about = n
     h('h2', { class: 'q', id: `${id}-q` }, r.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_untitled')),
     aboutQuestion(about),
     body,
-    h('p', { class: 'outcome', role: 'status' }, q.busy ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
+    h('p', { class: 'outcome', role: 'status' }, q.busy || sending ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
     h('p', { class: 'err', role: 'alert' }, q.error));
 }
 
@@ -5260,13 +5375,19 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     const sheet = openSheet('Subagents', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
     const draw = async () => {
       try {
+        // Their tasks come from its server, as in the Command center; an older
+        // one doesn't say them.
+        const details = request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`).catch(() => null);
         const agents = (await ask('list_subagents'))?.agents || [];
+        const known = (await details)?.subagents || [];
         bar.agents = agents;
         drawBar();
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
           const live = isLiveAgent(a);
+          const task = known.find(({ id }) => id === a.id)?.task;
           return h('li', { class: live ? 'live' : '' },
             h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
+            task && h('p', { class: 'run-task' }, task),
             h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')),
             h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
             live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {

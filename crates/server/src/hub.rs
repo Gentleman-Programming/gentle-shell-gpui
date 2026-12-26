@@ -974,8 +974,9 @@ impl Hub {
     }
 
     /// What the Command center shows of `session` on `machine` beyond the
-    /// list: its to-do, its subagents and what was said about its question, or
-    /// what its `subagent` is about. Asked of that machine's server without attaching, so nothing wakes; an older one
+    /// list: its to-do, its subagents, what was said about its question and the
+    /// question whole when the list has no room for it, or what its `subagent`
+    /// is about. Asked of that machine's server without attaching, so nothing wakes; an older one
     /// refuses.
     pub fn session_details(
         &self,
@@ -989,7 +990,13 @@ impl Hub {
             .link(machine)?
             .ask(&id, &wire::request(session, &id, command))?;
         match reply["type"].as_str() {
-            Some("response") => Ok(details::checked(&reply["record"]["data"])),
+            Some("response") => {
+                let mut details = details::checked(&reply["record"]["data"]);
+                if let Some(dialog) = details.get_mut("dialog") {
+                    center::dialog_for_phone(dialog);
+                }
+                Ok(details)
+            }
             _ => Err(refusal(&reply)),
         }
     }

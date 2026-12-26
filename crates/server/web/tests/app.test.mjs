@@ -8627,6 +8627,156 @@ test('Command center: what can’t be answered whole there, or an older server d
   assert.deepEqual(c.posts, []);
 });
 
+// A list that takes several, as the host says it: what is `on`, then what ends it.
+const KEEP = ['Text', 'Files', 'Links'];
+const several = (id, on, extra = {}) => ({ id, title: 'Keep: What?', own: OWN,
+  options: [...KEEP.map((label) => `[${on.includes(label) ? 'x' : ' '}] ${label}`), 'Done', OWN],
+  marks: [...KEEP.map((label) => ({ on: on.includes(label), label })), null, null], ...extra });
+const boxes = (c) => all(c.panel()).filter((n) => n.getAttribute?.('role') === 'checkbox').map((n) => [textOf(n), n.getAttribute('aria-checked')]);
+const box = (c, label) => all(c.panel()).find((n) => n.getAttribute?.('role') === 'checkbox' && textOf(n) === label);
+
+test('Command center: several options are marked there and go once, with what ends the list', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, several('r1', ['Text']))])]);
+  await c.tap(c.queue()[0]);
+  assert.deepEqual(boxes(c), [['Text', 'true'], ['Files', 'false'], ['Links', 'false']]);
+  // As fast as they are tapped, once the panel is open.
+  for (const [label, after] of [['Text', 1000], ['Files', 100], ['Links', 100]]) await c.tap(box(c, label), after);
+  assert.deepEqual(boxes(c).map(([, on]) => on), ['false', 'true', 'true']);
+  assert.deepEqual(c.posts, [], 'nothing goes until it is sent');
+  await c.tap('Done', 100);
+  // One round at a time: unmarked first, as all of them marked would end it.
+  assert.deepEqual(answersOf(c.posts), [{ machine: 'm', session: 'a', id: 'r1', value: '[x] Text' }]);
+  await c.tap('Done');
+  await c.tap(box(c, 'Links'));
+  c.feed(boxed([asks('a', 1, several('r1', ['Text']))]));
+  c.feed(boxed([doing('a', 'working')]));
+  await settled();
+  assert.equal(c.posts.length, 1, 'neither a press nor the same list sends anything more');
+  c.feed(boxed([asks('a', 1, several('r2', []))]));
+  await settled();
+  c.feed(boxed([asks('a', 1, several('r3', ['Files']))]));
+  await settled();
+  c.feed(boxed([asks('a', 1, several('r4', ['Files', 'Links']))]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]),
+    [['r1', '[x] Text'], ['r2', '[ ] Files'], ['r3', '[ ] Links'], ['r4', 'Done']]);
+  // The next question of the same call is answered there too.
+  c.feed(boxed([asks('a', 1, { id: 'next' })]));
+  await c.tap('Red');
+  assert.deepEqual(answersOf(c.posts).slice(4), [{ machine: 'm', session: 'a', id: 'next', value: 'Red' }]);
+});
+
+test('Command center: the rest of a list isn’t sent to one that changed, nor after a refusal', async (t) => {
+  let refuse = false;
+  const c = centerOf(t, [boxed([asks('a', 1, several('r1', []))])], () => (refuse ? answer({ error: 'that question was already answered, or it expired' }) : null));
+  await c.tap(c.queue()[0]);
+  await c.tap(box(c, 'Files'));
+  await c.tap('Done');
+  c.feed(boxed([asks('a', 1, several('r2', ['Links']))]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['r1'], 'someone else marked another');
+  assert.deepEqual(boxes(c).map(([, on]) => on), ['false', 'false', 'true']);
+  refuse = true;
+  await c.tap(box(c, 'Files'));
+  await c.tap('Done');
+  assert.match(textOf(c.panel()), /already answered, or it expired/);
+  c.feed(boxed([asks('a', 1, several('r3', ['Files', 'Links']))]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['r1', 'r2']);
+});
+
+test('Command center: own words go with what is marked', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, several('r1', []))])]);
+  await c.tap(c.queue()[0]);
+  await c.tap(box(c, 'Files'));
+  await c.write('and the logs');
+  await c.tap('Answer');
+  c.feed(boxed([asks('a', 1, several('r2', ['Files']))]));
+  await settled();
+  c.feed(boxed([asks('a', 1, { id: 'w', method: 'input', title: 'Keep: What?', options: undefined })]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]), [['r1', '[ ] Files'], ['r2', OWN], ['w', 'and the logs']]);
+  assert.equal(c.field().value, '');
+});
+
+{
+  const long = 'Read this before the review runs. '.repeat(60).trim();
+  const cut = { options: undefined, cut: true, here: false };
+  for (const [method, listed, dialog, does, payload] of [
+    ['select', cut, { title: long, options: ['Run it', 'Not now'] }, (c) => c.tap('Run it'), { value: 'Run it' }],
+    ['confirm', cut, { title: 'Go?', message: long }, (c) => c.tap('Approve'), { confirmed: true }],
+    ['editor', { options: undefined, here: false }, { title: 'Edit it', prefill: 'one\ntwo' }, async (c) => {
+      const [form] = byTag(c.panel(), 'FORM');
+      const [field] = byTag(form, 'TEXTAREA');
+      assert.equal(field.textContent, 'one\ntwo');
+      field.value = 'one';
+      await field.fire('input');
+      c.feed(...app.state.machines);
+      assert.equal(byTag(c.panel(), 'TEXTAREA')[0], field, 'the field stays while the list goes on');
+      await c.down();
+      await form.fire('submit');
+      await settled();
+    }, { value: 'one' }],
+  ]) {
+    test(`Command center: a ${method} the list has no room for is read whole and answered there`, async (t) => {
+      const c = centerOf(t, [boxed([asks('a', 1, { id: `q-${method}`, method, title: 'Read this…', ...listed })])]);
+      c.details.a = { dialog: { id: `q-${method}`, method, here: true, ...dialog } };
+      await c.tap(c.queue()[0]);
+      assert.ok(textOf(c.panel()).includes(dialog.message || dialog.title), method);
+      assert.doesNotMatch(textOf(c.panel()), /in its conversation/);
+      // Only its own answers: no free words for it.
+      await c.write('sure');
+      await c.tap(byTag(classed(c.root, 'center-box-input')[0], 'BUTTON').at(-1));
+      assert.deepEqual(c.posts, [], method);
+      await c.write('');
+      await does(c);
+      assert.deepEqual(answersOf(c.posts), [{ machine: 'm', session: 'a', id: `q-${method}`, ...payload }]);
+    });
+  }
+}
+
+test('Command center: own words reach the field of a question the list has no room for', async (t) => {
+  const cut = { title: 'Read this…', options: undefined, cut: true, here: false };
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', ...cut })])]);
+  const title = 'Read this before the review runs. '.repeat(60).trim();
+  c.details.a = { dialog: { id: 'q1', method: 'select', here: true, title, options: ['Yes', OWN], own: OWN } };
+  await c.tap(c.queue()[0]);
+  await c.write('Only the server');
+  await c.tap('Answer');
+  c.details.a = { dialog: { id: 'q2', method: 'input', here: true, title } };
+  c.feed(boxed([asks('a', 1, { id: 'q2', ...cut, method: 'input' })]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]), [['q1', OWN], ['q2', 'Only the server']]);
+});
+
+test('Command center: a question that can’t be read whole says why it isn’t answered there', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', options: undefined, cut: true, here: false })])]);
+  const fetched = globalThis.fetch;
+  let fail;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise((_, no) => { fail = no; }) : fetched(path, options));
+  await c.tap(c.queue()[0]);
+  assert.match(textOf(c.panel()), /Reading what it is about…/);
+  assert.doesNotMatch(textOf(c.panel()), /in its conversation/);
+  fail(new TypeError('gone'));
+  await settled();
+  assert.match(textOf(c.panel()), /couldn’t be read\..*answered in its conversation/);
+});
+
+for (const [kind, question, name] of [['choice', { id: 'q1' }, 'Red'], ['list that takes several', several('q1', []), 'Done']]) {
+  test(`Command center: a ${kind} isn’t answered while the list is stale`, async (t) => {
+    const c = centerOf(t, [boxed([asks('a', 1, question)])]);
+    await c.tap(c.queue()[0]);
+    const old = buttonNamed(c.root, name);
+    app.state.linked = false;
+    await c.down();
+    await old.click(); // before the page draws again
+    await settled();
+    assert.deepEqual(c.posts, []);
+    c.feed(...app.state.machines);
+    for (const button of byTag(classed(c.panel(), 'ask')[0], 'BUTTON')) assert.notEqual(button.getAttribute('disabled'), null, textOf(button));
+  });
+}
+
 test('Command center: a tap chooses a session, another or Close goes back, and each keeps what was written to it', async (t) => {
   const c = centerOf(t, [boxed([doing('w', 'working'), doing('i', 'idle')])]);
   await c.write('for a new one');
@@ -8991,6 +9141,49 @@ test('Command center: subagents hang under their session as agents of their own,
   await settled();
   assert.equal(listed().length, 4);
 });
+
+test('Command center: the panel shows five subagents, those at work and then the latest, and the rest when asked', async (t) => {
+  const every = Array.from({ length: 9 }, (_, n) => helper(`s${n}`, `Agent ${n}`, n === 1 ? 'running' : n === 3 ? 'waiting' : 'finished'));
+  const c = centerOf(t, [boxed([doing('many', 'working', crew([every[0], every[1], every[3]], { more: 6 }))])]);
+  c.details.many = { subagents: every };
+  await c.tap(c.row('many'));
+  const names = () => classed(c.panel(), 'subagent').map((one) => textOf(byTag(one, 'STRONG')[0]).split(' ')[1]).join('');
+  const more = () => buttonNamed(c.panel(), '4 more subagents');
+  assert.equal(names(), '31876');
+  await c.tap(more());
+  assert.equal(names(), '318765420');
+  assert.equal(more().getAttribute('aria-expanded'), 'true');
+  // One of the rest is chosen, and back from it the list is as it was.
+  await c.tap(classed(c.panel(), 'subagent').at(-1));
+  assert.match(textOf(c.panel()), /Agent 0.*Subagent of Talk many/);
+  await c.tap('See Talk many');
+  assert.equal(names(), '318765420');
+  await c.tap(more());
+  assert.equal(names(), '31876');
+});
+
+for (const [what, subagents, tasks] of [
+  ['each say their task in a line, beside what they do, and nothing without one', [helper('a0', 'Worker 1', 'running', { task: 'Write the tests' }),
+    helper('a1', 'Worker 2', 'finished', { task: 'Map the links' }), helper('a2', 'Docs', 'finished', { task: undefined })], ['Write the tests', 'Map the links', null]],
+  ['still list on a server that doesn’t say their tasks', null, [null, null, null]],
+]) {
+  test(`a conversation’s subagents ${what}`, async (t) => {
+    const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+    t.mock.method(globalThis, 'fetch', async (path, options) => {
+      if (path.startsWith('api/session-details?')) return answer(subagents ? { subagents } : { error: 'unknown request' });
+      const agents = ['running', 'completed', 'completed'].map((status, n) => ({ id: `a${n}`, agent: 'worker', status, lastStep: status, ...(!n && { activeTool: 'bash' }) }));
+      return answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents } : {} });
+    });
+    env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+    await settled();
+    await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+    await settled();
+    const rows = byTag(sheetBodyOf(env), 'LI');
+    assert.deepEqual(rows.map((li) => classed(li, 'run-task').map(textOf)[0] ?? null), tasks);
+    assert.match(textOf(rows[0]), /running bash/);
+    assert.match(rule('.runs .run-task'), /text-overflow: ellipsis; white-space: nowrap/);
+  });
+}
 
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
   const listed = (extra = {}) => boxed([asks('b9', 1, { id: 'q1' }, { ...crew(three), ...extra })]);

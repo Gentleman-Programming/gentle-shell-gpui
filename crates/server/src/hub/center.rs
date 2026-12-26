@@ -13,24 +13,53 @@ use serde_json::{Value, json};
 
 use super::{THIS, agents, details};
 
-/// How the options of a list that is asked again after each choice begin.
-const TOGGLES: [&str; 5] = ["[x] ", "[X] ", "[ ] ", "☑ ", "☐ "];
+/// How the options of a list that is asked again after each choice begin, and
+/// whether each is marked.
+const TOGGLES: [(&str, bool); 5] = [
+    ("[x] ", true),
+    ("[X] ", true),
+    ("[ ] ", false),
+    ("☑ ", true),
+    ("☐ ", false),
+];
 
-/// `question` for the phone, with whether it can be answered `here`, without
-/// its conversation, and the option that asks for the user's `own` words.
+/// `question` for the phone, with whether the list has all it takes to answer
+/// it `here`, without its conversation.
 pub fn for_phone(question: &Question) -> Value {
-    let rounds = |option: &String| TOGGLES.iter().any(|toggle| option.starts_with(toggle));
-    let here = match question.method.as_str() {
-        "select" => !question.options.is_empty() && !question.options.iter().any(rounds),
-        "editor" => false,
-        _ => true,
-    };
     let mut value = question.to_json();
-    value["here"] = json!(here && !question.cut);
-    if let Some(own) = own_words(&question.options) {
-        value["own"] = json!(own);
-    }
+    let whole = !question.cut && question.method != "editor";
+    say_how(&mut value, &question.options, whole);
     value
+}
+
+/// A dialog that came whole with a session's details, as [`for_phone`].
+pub fn dialog_for_phone(dialog: &mut Value) {
+    let options = dialog["options"].as_array().into_iter().flatten();
+    let options: Vec<String> = options
+        .filter_map(|option| Some(option.as_str()?.to_string()))
+        .collect();
+    say_how(dialog, &options, true);
+}
+
+/// Adds how `question` is answered: `here` when it is `whole` and not a list
+/// of nothing, the option that asks for the user's `own` words and, for a list
+/// that takes several, the `marks` of its options, none for one that ends it.
+fn say_how(question: &mut Value, options: &[String], whole: bool) {
+    let nothing = question["method"] == "select" && options.is_empty();
+    question["here"] = json!(whole && !nothing);
+    if let Some(own) = own_words(options) {
+        question["own"] = json!(own);
+    }
+    let marks = options.iter().map(|option| {
+        TOGGLES.iter().find_map(|(toggle, on)| {
+            let label = option.strip_prefix(toggle)?;
+            Some(json!({"on": on, "label": label}))
+        })
+    });
+    let marks: Vec<Option<Value>> = marks.collect();
+    if marks.iter().any(Option::is_some) {
+        question["marks"] = json!(marks);
+    }
 }
 
 /// What a machine's list says of a session for the Command center.
@@ -323,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_question_is_answered_here_only_when_all_of_it_is_and_in_one_go() {
+    fn a_question_is_answered_here_only_when_all_of_it_is() {
         let here = |value: Value| for_phone(&asks(value))["here"] == true;
         let select = |options: Value| json!({"id": "q", "method": "select", "title": "Which?", "options": options});
         assert!(here(select(json!(["A", "B"]))));
@@ -337,9 +366,12 @@ mod tests {
             json!({"id": "q", "method": "editor", "title": "Edit"})
         ));
         assert!(!here(select(json!([]))));
-        for toggle in ["[x] A", "[ ] A", "☐ A"] {
-            assert!(!here(select(json!([toggle, "Done"]))), "{toggle}");
+        for (toggle, on) in [("[x] A", true), ("[ ] A", false), ("☐ A", false)] {
+            let several = for_phone(&asks(select(json!([toggle, "Done"]))));
+            assert_eq!(several["here"], true, "{toggle}");
+            assert_eq!(several["marks"], json!([{"on": on, "label": "A"}, null]));
         }
+        assert_eq!(for_phone(&asks(select(json!(["A"])))).get("marks"), None);
         for row in gentle_core::command_center::OWN_WORDS {
             let own = for_phone(&asks(select(json!(["A", row]))));
             assert_eq!((&own["here"], &own["own"]), (&json!(true), &json!(row)));
