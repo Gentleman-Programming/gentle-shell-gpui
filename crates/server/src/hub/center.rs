@@ -41,15 +41,11 @@ pub fn dialog_for_phone(dialog: &mut Value) {
     say_how(dialog, &options, true);
 }
 
-/// Adds how `question` is answered: `here` when it is `whole` and not a list
-/// of nothing, the option that asks for the user's `own` words and, for a list
-/// that takes several, the `marks` of its options, none for one that ends it.
+/// Adds how `question` is answered: `here` when it is `whole` and has an
+/// option that ends it, the option that asks for the user's `own` words and,
+/// for a list that takes several, the `marks` of its options, none for one
+/// that ends it.
 fn say_how(question: &mut Value, options: &[String], whole: bool) {
-    let nothing = question["method"] == "select" && options.is_empty();
-    question["here"] = json!(whole && !nothing);
-    if let Some(own) = own_words(options) {
-        question["own"] = json!(own);
-    }
     let marks = options.iter().map(|option| {
         TOGGLES.iter().find_map(|(toggle, on)| {
             let label = option.strip_prefix(toggle)?;
@@ -57,6 +53,11 @@ fn say_how(question: &mut Value, options: &[String], whole: bool) {
         })
     });
     let marks: Vec<Option<Value>> = marks.collect();
+    let endless = question["method"] == "select" && marks.iter().all(Option::is_some);
+    question["here"] = json!(whole && !endless);
+    if let Some(own) = own_words(options) {
+        question["own"] = json!(own);
+    }
     if marks.iter().any(Option::is_some) {
         question["marks"] = json!(marks);
     }
@@ -372,6 +373,8 @@ mod tests {
             assert_eq!(several["marks"], json!([{"on": on, "label": "A"}, null]));
         }
         assert_eq!(for_phone(&asks(select(json!(["A"])))).get("marks"), None);
+        // One that nothing ends can't be sent from there.
+        assert_eq!(for_phone(&asks(select(json!(["[ ] A"]))))["here"], false);
         for row in gentle_core::command_center::OWN_WORDS {
             let own = for_phone(&asks(select(json!(["A", row]))));
             assert_eq!((&own["here"], &own["own"]), (&json!(true), &json!(row)));

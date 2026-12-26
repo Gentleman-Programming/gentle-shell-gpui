@@ -5379,16 +5379,15 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         // one doesn't say them.
         const details = request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`).catch(() => null);
         const agents = (await ask('list_subagents'))?.agents || [];
-        const known = (await details)?.subagents || [];
         bar.agents = agents;
         drawBar();
+        const does = new Map(); // by id, the line under each one's task
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
           const live = isLiveAgent(a);
-          const task = known.find(({ id }) => id === a.id)?.task;
+          does.set(a.id, h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')));
           return h('li', { class: live ? 'live' : '' },
             h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
-            task && h('p', { class: 'run-task' }, task),
-            h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')),
+            does.get(a.id),
             h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
             live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
@@ -5400,6 +5399,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
               draw();
             } }, 'Cancel') : null);
         })) : h('p', { class: 'hint' }, 'No subagents in this session.'));
+        for (const { id, task } of (await details)?.subagents || []) if (task) does.get(id)?.before(h('p', { class: 'run-task' }, task));
       } catch (error) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }

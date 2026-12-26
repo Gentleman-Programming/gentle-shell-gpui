@@ -9185,6 +9185,25 @@ for (const [what, subagents, tasks] of [
   });
 }
 
+test('a conversation’s subagents are listed, and can be stopped, before their tasks arrive', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  let tell;
+  t.mock.method(globalThis, 'fetch', async (path, options) => (path.startsWith('api/session-details?')
+    ? new Promise((resolve) => { tell = () => resolve(answer({ subagents: [helper('a0', 'Worker 1', 'running', { task: 'Write the tests' })] })); })
+    : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  await settled();
+  const stop = buttonNamed(sheetBodyOf(env), 'Cancel');
+  assert.ok(stop);
+  assert.equal(classed(sheetBodyOf(env), 'run-task').length, 0);
+  tell();
+  await settled();
+  assert.deepEqual(classed(sheetBodyOf(env), 'run-task').map(textOf), ['Write the tests']);
+  assert.equal(buttonNamed(sheetBodyOf(env), 'Cancel'), stop, 'the list isn’t drawn again');
+});
+
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
   const listed = (extra = {}) => boxed([asks('b9', 1, { id: 'q1' }, { ...crew(three), ...extra })]);
   const c = centerOf(t, [listed()]);
