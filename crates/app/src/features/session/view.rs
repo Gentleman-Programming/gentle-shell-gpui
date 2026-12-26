@@ -19,11 +19,12 @@ use gpui_kit::*;
 use super::attachments;
 use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
+use crate::features::genui::pinned::{self, Place};
 use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
-use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
+use gentle_core::todo_view::{PANEL_W, RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, LiveTitle, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
@@ -2877,6 +2878,7 @@ impl Render for SessionView {
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
         self.watch_surfaces(window, cx);
+        crate::features::genui::pinned::save_when_dropped(cx);
         self.step_glide(window, cx);
         // Timed effects (the composer's, answers fading) ask for each next
         // frame only while they play.
@@ -2912,6 +2914,17 @@ impl Render for SessionView {
         // Where the task list shows (Configuration › Appearance).
         let todo_look = self.todo_style_now(rem_size, cx);
         let todo_floats = self.todo_panel_floats(rem_size, cx);
+        // Where the pinned surfaces' panel goes; the keyboard doesn't stay on
+        // what folding hides.
+        let place = self.genui.place_pinned(rem_size);
+        if self.genui.pinned_lost_focus(place, window, cx) {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.keyboard_target(cx), cx);
+            });
+        }
+        let pinned_strip = (place != Place::Beside && !surface_open)
+            .then(|| self.render_pinned_strip(place, todo_look, rem_size, cx))
+            .flatten();
         let main = v_flex()
             .relative()
             .flex_1()
@@ -2966,6 +2979,7 @@ impl Render for SessionView {
                     .flatten(),
                 |main, line| main.child(line),
             )
+            .children(pinned_strip)
             .map(|main| match expanded {
                 Some(surface) => main.child(
                     div()
@@ -2986,6 +3000,7 @@ impl Render for SessionView {
                 None => main.child(
                     div()
                         .id("transcript")
+                        .debug_selector(|| "transcript-area".into())
                         .relative()
                         .flex_1()
                         .min_h_0()
@@ -3174,6 +3189,14 @@ impl Render for SessionView {
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil(cx)));
 
+        let todo_column = (!todo_floats)
+            .then(|| self.render_todo_panel(rem_size, false, cx))
+            .flatten();
+        let column = match todo_column {
+            Some(_) => rem_size * (PANEL_W / 16.),
+            None => px(0.),
+        };
+
         // A node, so a dialog's highlighted option, under the focused
         // session, can claim it (`aria_active_descendant`).
         h_flex()
@@ -3194,11 +3217,115 @@ impl Render for SessionView {
             .relative()
             .size_full()
             .child(main)
-            .when(!todo_floats, |d| {
-                d.children(self.render_todo_panel(rem_size, false, cx))
-            })
-            .children(self.genui.render_pinned(cx))
+            .children(todo_column)
+            .child(self.genui.measure_session(view, column, cx))
+            .children(self.render_pinned_panel(place, rem_size, window, cx))
             .children(self.render_link_menu())
+    }
+}
+
+// ── The pinned panel ───────────────────────────────────────────────────────
+
+impl SessionView {
+    /// The strip with the button that opens the folded panel, at the
+    /// conversation's top right. In its flow, as the progress line's room,
+    /// so the button covers no message.
+    fn render_pinned_strip(
+        &mut self,
+        place: Place,
+        todo: TodoStyle,
+        rem_size: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.genui.pinned_count() == 0 {
+            return None;
+        }
+        // Hardly wider than the task island: the button goes under it.
+        let pane = self.pane_width.get() * 16. / f32::from(rem_size);
+        let under = todo == TodoStyle::Island && !self.todo.tasks.is_empty() && pane < 320.;
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(rems(pinned::STRIP / 16.))
+                .when(under, |d| d.mt(rems(44. / 16.)))
+                // Open, the panel has it at the same place.
+                .when(place == Place::Folded, |d| {
+                    d.child(self.render_pinned_toggle(cx))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_pinned_toggle(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let open = self.genui.pinned_open();
+        self.genui
+            .pinned_toggle(cx)
+            .absolute()
+            .top(rems(6. / 16.))
+            .right(rems(8. / 16.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.genui.set_pinned_open(!open);
+                cx.notify();
+            }))
+            .test_support()
+    }
+
+    /// The pinned surfaces' panel, wherever it goes: always the same element
+    /// ids, so its surfaces keep their scroll from one place to another.
+    fn render_pinned_panel(
+        &mut self,
+        place: Place,
+        rem_size: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let panel = self
+            .genui
+            .render_pinned(cx.entity_id(), place, rem_size, cx)?;
+        let layer = div().absolute().top_0().bottom_0().right_0();
+        Some(match place {
+            Place::Beside => panel.into_any_element(),
+            // Laid out to keep its scroll, and nothing else: not painted, so
+            // no key reaches it, and clipped to nothing for the pointer. A
+            // screen reader would still find it: with one, it isn't there.
+            Place::Folded if window.is_a11y_active() => return None,
+            Place::Folded => layer
+                .w_0()
+                .overflow_hidden()
+                .invisible()
+                .child(panel)
+                .into_any_element(),
+            // The layer hears a click outside and lets it through; a menu
+            // the panel opened lies over it and keeps its own clicks.
+            Place::Over => layer
+                .left_0()
+                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    this.genui.set_pinned_open(false);
+                    cx.notify();
+                }))
+                .child(
+                    panel
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            let stroke = &event.keystroke;
+                            if stroke.key == "escape" && !stroke.modifiers.modified() {
+                                this.genui.set_pinned_open(false);
+                                // As an Esc that closes anything: it arms
+                                // no stop, and ends one armed before.
+                                this.escape_closed_over();
+                                this.live.escape_stop.reset();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        // The conversation's live indicators don't show
+                        // through it.
+                        .child(self.live_slots.cover())
+                        .child(self.render_pinned_toggle(cx)),
+                )
+                .into_any_element(),
+        })
     }
 }
 

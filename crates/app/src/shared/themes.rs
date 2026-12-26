@@ -221,6 +221,16 @@ pub(crate) fn write_key(path: &Path, key: &str, new: Value) -> std::io::Result<(
     write_keys(path, [(key, new)])
 }
 
+/// Remove `key` from the app's settings file, keeping every other key; no
+/// write when it isn't there.
+pub(crate) fn remove_key(path: &Path, key: &str) -> std::io::Result<()> {
+    let mut object = settings_to_update(path)?;
+    match object.remove(key) {
+        Some(_) => write_settings(path, object),
+        None => Ok(()),
+    }
+}
+
 /// Set several keys in the app's settings file in one write, keeping every
 /// other key.
 fn write_keys<'a>(
