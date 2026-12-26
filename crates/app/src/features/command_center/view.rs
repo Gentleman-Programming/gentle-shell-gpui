@@ -473,6 +473,10 @@ impl CommandCenter {
                         .child(div().text_color(ui::warning()).child(says))
                         .child(div().truncate().child(wrote)),
                 )
+                .children(back.open.clone().map(|key| {
+                    let id = "command-center-returned-open";
+                    self.open_button(id, key, cx).xsmall()
+                }))
                 .child(
                     reached(ActionButton::new(("command-center-put-back", ix)).xsmall())
                         .debug_selector(|| "command-center-put-back".into())

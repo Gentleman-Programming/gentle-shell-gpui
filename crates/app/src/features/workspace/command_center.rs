@@ -46,6 +46,8 @@ impl Workspace {
         if self.command_center.is_none() {
             let view = cx.new(|cx| CommandCenter::new(window, cx));
             let events = cx.subscribe_in(&view, window, Self::on_command_center);
+            cx.observe_global_in::<remote::Remote>(window, Self::pass_own_words)
+                .detach();
             self.command_center = Some((view, events));
         }
         self.sync_command_center(cx);
@@ -81,6 +83,17 @@ impl Workspace {
         if let Some(keyboard) = keyboard.filter(|_| self.home.is_none()) {
             keyboard.focus(window, cx);
         }
+    }
+
+    /// What the machines list changed: the user's words that wait for one of
+    /// their questions go on, also while the Command center doesn't show.
+    fn pass_own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.command_center.as_ref().map(|(view, _)| view.clone());
+        let Some(view) = view.filter(|view| view.read(cx).own_words_wait()) else {
+            return;
+        };
+        self.sync_command_center(cx);
+        view.update(cx, |view, cx| view.follow_own_words(window, cx));
     }
 
     fn on_command_center(
@@ -242,18 +255,25 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let started = answer.recv().await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let given = match started {
-                    Ok(Ok(session)) => this.give_to_new(&machine, &session, &text, window, cx),
-                    Ok(Err(why)) => Err(Some(why)),
-                    // The connection ended first.
-                    Err(_) => Err(None),
+                let session = match started {
+                    Ok(Ok(session)) => session,
+                    not => {
+                        // With none the connection ended first.
+                        let why = not.ok().and_then(Result::err);
+                        view.update(cx, |view, cx| {
+                            view.not_started_there(&machine, text, why, window, cx)
+                        });
+                        cx.notify();
+                        return;
+                    }
                 };
+                let given = this.give_to_new(&machine, &session, &text, window, cx);
                 view.update(cx, |view, cx| match given {
                     Ok((pane, agent)) => {
                         let key = SessionKey::Pane(pane);
                         view.sent_to_new(key, &agent, &text, Some(&machine), window, cx)
                     }
-                    Err(why) => view.not_started_there(&machine, text, why, window, cx),
+                    Err(not) => view.started_without(&machine, text, not, window, cx),
                 });
                 cx.notify();
             });
@@ -262,7 +282,8 @@ impl Workspace {
     }
 
     /// Give `text` to `session`, which `machine` just started, in its tab: the
-    /// one the user opened meanwhile, or a new one behind what is shown.
+    /// one the user opened meanwhile, or a new one behind what is shown. Else
+    /// why not, and that tab, if it has one.
     fn give_to_new(
         &mut self,
         machine: &str,
@@ -270,8 +291,8 @@ impl Workspace {
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(PaneId, Entity<SessionView>), Option<String>> {
-        let refused = |why: &'static str, cx: &App| Some(language::text(cx, why));
+    ) -> Result<(PaneId, Entity<SessionView>), (String, Option<SessionKey>)> {
+        let refused = |why: &'static str, cx: &App| (language::text(cx, why), None);
         let Some(at) = all_sessions::session_ref(machine, session, cx) else {
             return Err(refused("command_center.closed", cx));
         };
@@ -285,7 +306,10 @@ impl Workspace {
         };
         match agent.update(cx, |agent, cx| agent.send_message(text, window, cx)) {
             Ok(_) => Ok((pane, agent)),
-            Err(why) => Err(Some(command_center::refusal(why, cx))),
+            Err(why) => {
+                let why = command_center::refusal(why, cx);
+                Err((why, Some(SessionKey::Pane(pane))))
+            }
         }
     }
 

@@ -29,7 +29,7 @@ impl Home {
 
     /// Everything `end` was asked of `kind`, once there are `count` or after a
     /// while.
-    fn asked_all(&mut self, end: &Connection, kind: &str, count: usize) -> Vec<Value> {
+    pub(super) fn asked_all(&mut self, end: &Connection, kind: &str, count: usize) -> Vec<Value> {
         let incoming = end.incoming();
         let wait = if count > 0 { 10_000 } else { 200 };
         let deadline = Instant::now() + Duration::from_millis(wait);
@@ -53,7 +53,9 @@ impl Home {
         self.redraw();
         self.keys("enter");
         self.picks(ExplorerEvent::OpenAgent("/srv/app".into()));
-        self.asked_all(end, "open", 1).remove(0)
+        let open = self.asked_all(end, "open", 1);
+        assert_eq!(open.len(), 1, "{open:?}");
+        open[0].clone()
     }
 
     /// Until a screen reader finds `text`.
@@ -90,7 +92,9 @@ fn a_new_session_starts_on_the_machine_chosen(cx: &mut TestAppContext) {
     home.redraw();
     assert_eq!(home.message(), "fix the build");
     home.picks(ExplorerEvent::OpenAgent("/srv/app".into()));
-    let open = home.asked_all(&end, "open", 1).remove(0);
+    let open = home.asked_all(&end, "open", 1);
+    assert_eq!(open.len(), 1, "{open:?}");
+    let open = &open[0];
     assert_eq!(open["cwd"], "/srv/app");
     home.says("Starting a session on box for your message");
     assert_eq!(home.message(), "fix the build");
@@ -117,6 +121,7 @@ fn a_new_session_starts_on_the_machine_chosen(cx: &mut TestAppContext) {
         assert!(Instant::now() < deadline, "{all:?}");
         all.extend(home.asked_all(&end, "request", 1));
     }
+    all.extend(home.asked_all(&end, "request", 0));
     assert_eq!(all.iter().filter(|sent| is_message(sent)).count(), 1);
     assert!(home.sent(ONE, 0).is_empty() && home.sent(TWO, 0).is_empty());
     let there = home.workspace.read_with(&home.cx, |ws, cx| {
@@ -159,6 +164,107 @@ fn a_session_that_does_not_start_there_leaves_the_message(cx: &mut TestAppContex
         (home.tabs(), home.message()),
         (tabs, "fix the build".into())
     );
+}
+
+/// What came of one start says nothing of another: the one that goes on isn't
+/// asked for again, whatever else started meanwhile. Refused, it can be.
+#[gpui::test]
+fn two_starts_there_end_each_on_its_own(cx: &mut TestAppContext) {
+    let (mut home, _served, end) = Home::with_box(cx);
+    let first = home.sends_there(&end, "fix the build");
+    home.keys(SELECT_ALL);
+    let second = home.sends_there(&end, "write the docs");
+    let asks_for_a_folder = |home: &mut Home| {
+        home.redraw();
+        home.keys("enter");
+        home.redraw();
+        home.workspace.read_with(&home.cx, |ws, _| {
+            matches!(ws.overlay, Some((Overlay::Explorer(_), _)))
+        })
+    };
+
+    let new = listed("new", Activity::Idle, Some("/srv/app"));
+    end.send(&relay::sessions(&[other(), new])).unwrap();
+    end.send(&relay::opened(first["id"].as_str().unwrap(), "new"))
+        .unwrap();
+    home.comes_to_say("Sent to a new session on box");
+    assert_eq!(home.message(), "write the docs");
+    assert!(!asks_for_a_folder(&mut home), "after the first one");
+    home.says("Starting a session on box for your message");
+
+    // A new session here is no news of it either.
+    let started = home.started.clone();
+    home.cx
+        .update(|_, cx| cx.set_global(InertTestBackend(started)));
+    home.keys(SELECT_ALL);
+    home.types("something here");
+    home.target("command-center-target-new");
+    home.keys("enter");
+    home.redraw();
+    home.says("Sent to a new session in A");
+    home.types("write the docs");
+    home.target(ON_BOX);
+    assert!(!asks_for_a_folder(&mut home), "after a local one");
+    assert!(home.asked_all(&end, "open", 0).is_empty(), "twice");
+
+    let no = json!({"type": "error", "id": second["id"], "message": "no room"});
+    end.send(&no).unwrap();
+    home.comes_to_say("couldn't start on box");
+    assert!(asks_for_a_folder(&mut home), "it can be sent again");
+}
+
+/// A session that started there without getting the message isn't told as one
+/// that didn't start: the message stays, and that session can be opened, when
+/// it is there to open.
+#[gpui::test]
+fn a_session_that_started_without_the_message_is_told(cx: &mut TestAppContext) {
+    let (mut home, _served, end) = Home::with_box(cx);
+    let told = "The session started on box, but it didn't get your message.";
+    let open = home.sends_there(&end, "!");
+    end.send(&relay::opened(open["id"].as_str().unwrap(), "gone"))
+        .unwrap();
+    home.comes_to_say(told);
+    home.quiet_about("couldn't start");
+    assert_eq!(home.message(), "!");
+    assert!(!home.shows("command-center-sent-open"), "nothing to open");
+
+    // The user is on something else by then: it is told with the message.
+    home.keys(SELECT_ALL);
+    let open = home.sends_there(&end, "!");
+    home.keys(SELECT_ALL);
+    home.types("something else");
+    let list = ["new", "newer"].map(|id| listed(id, Activity::Idle, Some("/srv/app")));
+    end.send(&relay::sessions(&list)).unwrap();
+    end.send(&relay::opened(open["id"].as_str().unwrap(), "new"))
+        .unwrap();
+    home.comes_to_say(told);
+    assert_eq!(home.message(), "something else");
+    assert!(home.shows("command-center-returned-open"));
+
+    home.keys(SELECT_ALL);
+    let open = home.sends_there(&end, "!");
+    end.send(&relay::opened(open["id"].as_str().unwrap(), "newer"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !home.shows("command-center-sent-open") {
+        assert!(Instant::now() < deadline, "{}", home.heard());
+        std::thread::sleep(Duration::from_millis(5));
+        home.redraw();
+    }
+    assert_eq!(home.message(), "!");
+    let shown = |home: &mut Home| {
+        home.redraw();
+        assert!(!at_home(&home.workspace, &mut home.cx));
+        home.workspace.read_with(&home.cx, |ws, cx| {
+            let agent = ws.active_session().unwrap();
+            agent.read(cx).remote_session().unwrap().session.clone()
+        })
+    };
+    home.click("command-center-sent-open");
+    assert_eq!(shown(&mut home), "newer");
+    home.back_home();
+    home.click("command-center-returned-open");
+    assert_eq!(shown(&mut home), "new");
 }
 
 /// It comes back apart when the user went on with something else, and put

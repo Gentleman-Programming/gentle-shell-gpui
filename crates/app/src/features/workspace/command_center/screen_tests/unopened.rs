@@ -9,6 +9,7 @@ use pi_rpc::remote::relay::{self, Activity, Question, SessionInfo};
 use super::super::super::all_sessions::tests::{Served, listed, serve};
 use super::super::tests::change_saved;
 use super::*;
+use crate::features::remote::{self, MachineState};
 
 fn asks(id: &str, question: Value) -> SessionInfo {
     SessionInfo {
@@ -24,6 +25,14 @@ fn choice(id: &str) -> Value {
 
 fn line(id: &str) -> Value {
     json!({"id": id, "method": "input", "title": "Deploy: Where to?", "asked": 8})
+}
+
+/// What the server tells of the question `q1`, asked by `details`.
+fn details_of(details: &Value) -> Value {
+    let told = json!({"type": "response", "command": "get_session_details", "success": true,
+        "data": {"question": {"id": "q1", "number": 1, "of": 2,
+            "descriptions": {"Here": "This Mac"}, "context": {"risk": "It restarts"}}}});
+    relay::response("s", details["id"].as_str().unwrap(), told)
 }
 
 impl Home {
@@ -100,14 +109,10 @@ fn a_question_shows_and_is_answered_before_its_tab_is_built(cx: &mut TestAppCont
 
     let details = home.asked(&server, "request");
     assert_eq!(details["command"]["type"], "get_session_details");
-    let told = json!({"type": "response", "command": "get_session_details", "success": true,
-        "data": {"question": {"id": "q1", "number": 1, "of": 2,
-            "descriptions": {"Here": "This Mac"}, "context": {"risk": "It restarts"}}}});
-    let told = relay::response("s", details["id"].as_str().unwrap(), told);
-    home.told(&server, &told, "It restarts");
+    home.told(&server, &details_of(&details), "It restarts");
     home.says("Here, This Mac");
-    home.redraw();
-    assert!(server.incoming().try_recv().is_err(), "asked again");
+    let again = home.asked_all(&server, "request", 0);
+    assert!(again.is_empty(), "asked again");
 
     home.click("command-center-option-0");
     let answer = home.asked(&server, "answer");
@@ -116,7 +121,8 @@ fn a_question_shows_and_is_answered_before_its_tab_is_built(cx: &mut TestAppCont
     // Still listed: it isn't asked twice.
     home.redraw();
     home.click("command-center-option-0");
-    assert!(server.incoming().try_recv().is_err(), "answered twice");
+    let again = home.asked_all(&server, "answer", 0);
+    assert!(again.is_empty(), "answered twice");
     server.send(&relay::resolved("s", "q1")).unwrap();
     let next = asks(
         "s",
@@ -157,7 +163,106 @@ fn own_words_reach_a_session_of_another_machine(cx: &mut TestAppContext) {
     let words = UiAnswer::Value("on the moon".into());
     let answer = home.asked(&server, "answer");
     assert_eq!(answer, relay::answer_to("far", "q2", &words));
+    let again = home.asked_all(&server, "answer", 0);
+    assert!(again.is_empty(), "answered twice");
     home.nothing_opened();
+}
+
+/// They go on, once, with the Command center left for a tab.
+#[gpui::test]
+fn own_words_go_on_with_the_command_center_left(cx: &mut TestAppContext) {
+    let (mut home, served) = Home::reopened(cx, vec![asks("far", choice("q1"))]);
+    let there = served.1.fingerprint.clone();
+    let server = home.answers(&there, None, &[asks("far", choice("q1"))]);
+    home.click("command-center-row-1");
+    home.click("command-center-message");
+    home.types("on the moon");
+    home.keys("enter");
+    assert_eq!(home.asked(&server, "answer")["id"], "q1");
+    home.at_tab(12);
+    assert!(!at_home(&home.workspace, &mut home.cx));
+    server.send(&relay::resolved("far", "q1")).unwrap();
+    let list = relay::sessions(&[asks("far", line("q2"))]);
+    server.send(&list).unwrap();
+    let words = UiAnswer::Value("on the moon".into());
+    let answer = home.asked(&server, "answer");
+    assert_eq!(answer, relay::answer_to("far", "q2", &words));
+    server.send(&list).unwrap();
+    let again = home.asked_all(&server, "answer", 0);
+    assert!(again.is_empty(), "answered twice");
+    assert!(!at_home(&home.workspace, &mut home.cx));
+    home.back_home();
+    assert_eq!(home.message(), "");
+    let again = home.asked_all(&server, "answer", 0);
+    assert!(again.is_empty(), "answered twice");
+}
+
+/// What is known of a question that didn't come, refused or not told as it
+/// should, is asked again once, when the question is listed again.
+#[gpui::test]
+fn refused_details_are_asked_again_once(cx: &mut TestAppContext) {
+    for malformed in [true, false] {
+        let (mut home, _served) = Home::reopened(cx, Vec::new());
+        let list = [asks("s", choice("q1"))];
+        let server = home.answers(THIS_MACHINE, None, &list);
+        let fails = |details: &Value| match malformed {
+            true => json!({"type": "response", "session": "s", "id": details["id"],
+                "record": "nonsense"}),
+            false => relay::error(details, "not now"),
+        };
+        home.click("command-center-row-1");
+        home.redraw();
+        let details = home.asked(&server, "request");
+        server.send(&fails(&details)).unwrap();
+        let again = home.asked_all(&server, "request", 0);
+        assert!(again.is_empty(), "before it is listed again");
+
+        server.send(&relay::sessions(&list)).unwrap();
+        let details = home.asked_all(&server, "request", 1);
+        assert_eq!(details.len(), 1, "{details:?}");
+        server.send(&fails(&details[0])).unwrap();
+        let again = home.asked_all(&server, "request", 0);
+        assert!(again.is_empty(), "again and again");
+        server.send(&relay::sessions(&list)).unwrap();
+        let again = home.asked_all(&server, "request", 0);
+        assert!(again.is_empty(), "a third time");
+        assert!(home.shows("command-center-option-1"));
+        home.nothing_opened();
+    }
+}
+
+/// The same when it couldn't be sent, or its connection dropped before the
+/// answer: once it is back.
+#[gpui::test]
+fn lost_details_are_asked_again_once_connected(cx: &mut TestAppContext) {
+    for sent in [true, false] {
+        let (mut home, _served) = Home::reopened(cx, Vec::new());
+        let list = [asks("s", choice("q1"))];
+        let server = home.answers(THIS_MACHINE, None, &list);
+        if !sent {
+            // Nothing reaches it, and it still counts as connected.
+            home.drops(THIS_MACHINE);
+            home.cx.update(|_, cx| {
+                remote::set_machine_state(THIS_MACHINE, MachineState::Connected, cx)
+            });
+            home.redraw();
+        }
+        home.target("command-center-target-0");
+        assert!(home.shows("command-center-option-1"), "{sent}");
+        if sent {
+            home.asked(&server, "request");
+            home.drops(THIS_MACHINE);
+            home.redraw();
+        }
+        let server = home.answers(THIS_MACHINE, None, &list);
+        let details = home.asked_all(&server, "request", 1);
+        assert_eq!(details.len(), 1, "{sent}: {details:?}");
+        home.told(&server, &details_of(&details[0]), "It restarts");
+        server.send(&relay::sessions(&list)).unwrap();
+        let again = home.asked_all(&server, "request", 0);
+        assert!(again.is_empty(), "{sent}: it is known");
+        home.nothing_opened();
+    }
 }
 
 /// L24: an answer goes to the question that was read, never to the one that

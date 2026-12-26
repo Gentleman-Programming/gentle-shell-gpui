@@ -2940,6 +2940,7 @@
   "command_center.still_waits": "Its question still waits for your answer.",
   "command_center.refused.new": "A session couldn't start in this workspace's folder. Your message is still here.",
   "command_center.refused.there": "The session couldn't start on {machine}. Your message is still here. {why}",
+  "command_center.refused.started": "The session started on {machine}, but it didn't get your message. {why}",
   "command_center.refused.unknown": "The connection to {machine} ended before it said whether the session started. Look there before you send it again: your message is still here.",
   "command_center.refused.no_workspace": "Open a workspace first: the session's tab goes in one. Your message is still here.",
   "command_center.refused.empty": "There is nothing to run after the !",

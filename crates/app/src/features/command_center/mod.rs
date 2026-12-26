@@ -81,9 +81,8 @@ pub struct CommandCenter {
     /// The listed questions answered here, by machine and session: their
     /// server hasn't taken them out of its list yet.
     given: HashMap<(String, String), String>,
-    /// The listed question being read, by its id, and what its server told of
-    /// it once asked.
-    told: Option<(String, Value)>,
+    /// What its server told of the listed question being read, once asked.
+    told: Option<Told>,
     /// The open workspaces, and the one shown.
     workspaces: Vec<Site>,
     workspace: usize,
@@ -92,9 +91,9 @@ pub struct CommandCenter {
     /// Where a new session goes, by its id, when it isn't the workspace shown:
     /// another one, or a machine.
     new_in: Option<String>,
-    /// The machine that starts a session, and the message for it, which stays
-    /// in the field until then.
-    starting: Option<(String, String)>,
+    /// The machines that start a session, each with the message for it, which
+    /// stays in the field until then.
+    starting: Vec<(String, String)>,
     for_you: ForYou<SessionKey>,
     /// The session being read, which is also the one talked to; none is a
     /// new session, with the list in the panel.
@@ -263,6 +262,16 @@ struct Said {
     drawn: Entity<TextViewState>,
 }
 
+/// What a server told of a listed question.
+struct Told {
+    /// The question, by its id.
+    question: String,
+    details: Value,
+    /// It didn't come: it is asked once more when its machine has listed its
+    /// sessions again, past this many times.
+    again: Option<u64>,
+}
+
 /// What was sent and didn't arrive.
 struct Returned {
     to: Option<Recipient>,
@@ -270,6 +279,8 @@ struct Returned {
     new_in: Option<String>,
     text: String,
     why: String,
+    /// The session that started without it, to open it.
+    open: Option<SessionKey>,
 }
 
 /// Words for a list that offers to type something: that option is chosen,
@@ -379,7 +390,7 @@ impl CommandCenter {
             workspace: 0,
             machines: Vec::new(),
             new_in: None,
-            starting: None,
+            starting: Vec::new(),
             for_you: ForYou::default(),
             chosen: None,
             message,
@@ -482,7 +493,7 @@ impl CommandCenter {
         own_words
             .retain(|words| words._agent.is_none() || self.place(&words.talk, cx) == Place::Here);
         self.own_words = own_words;
-        self.read_agent(true, cx);
+        self.read_agent(self.shows, cx);
     }
 
     /// The conversations chosen, or with something written to them that hasn't
@@ -748,7 +759,8 @@ impl CommandCenter {
     fn passes(&self, note: &Note) -> bool {
         let to = note.to.as_ref().or(note.open.as_ref());
         let undone = note.later.is_some();
-        let starting = self.starting.is_some();
+        // What says that one starts is of no session yet.
+        let starting = to.is_none() && !self.starting.is_empty();
         !note.refused
             && !undone
             && !starting
@@ -858,42 +870,59 @@ impl CommandCenter {
     ) -> QuestionContext {
         match (self.agent(key), &self.told) {
             (Some(agent), _) => agent.read(cx).question_context(question),
-            (None, Some((id, told))) if *id == question.id => {
-                QuestionContext::listed(question, told)
+            (None, Some(told)) if told.question == question.id => {
+                QuestionContext::listed(question, &told.details)
             }
             (None, _) => QuestionContext::listed(question, &Value::Null),
         }
     }
 
     /// Ask, once, what is known of the listed question being read: its server
-    /// has it, and neither asks nor wakes its agent.
+    /// has it, and neither asks nor wakes its agent. When it doesn't come it is
+    /// asked once more ([`Told::again`]).
     fn read_told(&mut self, cx: &mut Context<Self>) {
         let Some((talk, question)) = self.read() else {
             return;
         };
-        let known = self.told.as_ref().is_some_and(|(id, _)| *id == question.id);
-        if known || self.agent(&talk.key).is_some() {
+        let told = self.told.as_ref();
+        let told = told.filter(|told| told.question == question.id);
+        let (asked, again) = (told.is_some(), told.and_then(|told| told.again));
+        if (asked && again.is_none()) || self.agent(&talk.key).is_some() {
             return;
         }
         let Some((machine, session)) = self.listed_at(&talk.key) else {
             return;
         };
-        self.told = Some((question.id.clone(), Value::Null));
+        let listed = remote::listed_session(&machine, &session, cx);
+        let listed = listed.and_then(|listed| listed.question.as_ref());
+        let lists = remote::Machine::connected(&machine, cx).map(|it| it.sessions_listed());
+        if listed.is_none_or(|listed| listed.id != question.id) || again == lists {
+            return;
+        }
+        let again = lists.filter(|_| !asked);
+        self.told = Some(Told {
+            question: question.id.clone(),
+            details: Value::Null,
+            again: None,
+        });
         let id = format!("details-{}", question.id);
         let command = json!({"type": "get_session_details"});
         let asked = relay::request(&session, &id, command);
-        let Some(told) = remote::ask_session(&machine, &session, &id, &asked, cx) else {
-            return;
-        };
+        let reply = remote::ask_session(&machine, &session, &id, &asked, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(mut reply) = told.recv().await else {
-                return;
+            let reply = match reply {
+                Some(reply) => reply.recv().await.ok(),
+                None => None,
             };
+            // Refused, or not as it should be, it has none.
+            let details = reply.and_then(|mut it| Some(it.pointer_mut("/record/data")?.take()));
+            let details = details.filter(Value::is_object);
             let _ = this.update(cx, |this, cx| {
-                if let Some((id, told)) = &mut this.told
-                    && *id == question.id
+                if let Some(told) = &mut this.told
+                    && told.question == question.id
                 {
-                    *told = reply["record"]["data"].take();
+                    told.again = again.filter(|_| details.is_none());
+                    told.details = details.unwrap_or_default();
                     cx.notify();
                 }
             });
@@ -1277,8 +1306,7 @@ impl CommandCenter {
                     self.refused(language::text(cx, "command_center.refused.away"), cx);
                     return;
                 }
-                let starting = self.starting.as_ref();
-                if starting.is_some_and(|(on, what)| on == machine && *what == text) {
+                if self.starts(machine, &text) {
                     self.starts_there(machine, &text, cx);
                     return;
                 }
@@ -1464,6 +1492,7 @@ impl CommandCenter {
                 new_in,
                 text,
                 why,
+                open: None,
             });
         }
         cx.notify();
@@ -1556,8 +1585,22 @@ impl CommandCenter {
     pub fn starts_there(&mut self, machine: &str, text: &str, cx: &mut Context<Self>) {
         let says = language::text(cx, "command_center.starting_on");
         self.note = Some(Note::said(says.replace("{}", self.name_there(machine))));
-        self.starting = Some((machine.to_string(), text.to_string()));
+        if !self.starts(machine, text) {
+            self.starting.push((machine.to_string(), text.to_string()));
+        }
         cx.notify();
+    }
+
+    /// Whether `machine` is starting a session for `text`.
+    fn starts(&self, machine: &str, text: &str) -> bool {
+        let mut starting = self.starting.iter();
+        starting.any(|(on, what)| on == machine && what == text)
+    }
+
+    /// `machine` isn't starting a session for `text` any more.
+    fn start_ended(&mut self, machine: &str, text: &str) {
+        self.starting
+            .retain(|(on, what)| on != machine || what != text);
     }
 
     /// `machine` started no session for `text`, and `why`: it isn't known when
@@ -1570,7 +1613,6 @@ impl CommandCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.starting = None;
         let says = match why {
             Some(_) => "command_center.refused.there",
             None => "command_center.refused.unknown",
@@ -1578,11 +1620,48 @@ impl CommandCenter {
         let says = language::text(cx, says)
             .replacen("{machine}", self.name_there(machine), 1)
             .replacen("{why}", &why.unwrap_or_default(), 1);
+        self.stays(machine, text, says, None, window, cx);
+    }
+
+    /// `machine` started a session for `text`, which didn't get it, and
+    /// `why`; `open` is that session, when it can be opened.
+    pub fn started_without(
+        &mut self,
+        machine: &str,
+        text: String,
+        (why, open): (String, Option<SessionKey>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let says = language::text(cx, "command_center.refused.started")
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", &why, 1);
+        self.stays(machine, text, says, open, window, cx);
+    }
+
+    /// `text`, for a new session on `machine`, went to none and stays the
+    /// user's: it `says` so, and offers to `open` that one.
+    fn stays(
+        &mut self,
+        machine: &str,
+        text: String,
+        says: String,
+        open: Option<SessionKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_ended(machine, &text);
+        let returned = self.returned.len();
         if self.message.read(cx).value().trim() == text {
             self.refused(says, cx);
         } else {
             let new_in = Some(machine.to_string());
             self.come_back(None, new_in, text, says, window, cx);
+        }
+        if let Some(back) = self.returned.get_mut(returned) {
+            back.open = open;
+        } else if let Some(note) = &mut self.note {
+            note.open = open;
         }
     }
 
@@ -1597,7 +1676,9 @@ impl CommandCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.starting = None;
+        if let Some(machine) = on {
+            self.start_ended(machine, text);
+        }
         self.follow_message(None, key.clone(), agent, text, cx);
         if let Some(way) = self.on_the_way.last_mut() {
             way.new_in = on.map(str::to_string);
@@ -2010,9 +2091,14 @@ impl CommandCenter {
         self.words_failed(words, language::text(cx, why), window, cx);
     }
 
+    /// Whether the user's words wait for a session with no agent here.
+    pub fn own_words_wait(&self) -> bool {
+        self.own_words.iter().any(|words| words._agent.is_none())
+    }
+
     /// [`Self::pass_own_words`] for the sessions with no agent here to tell
     /// when.
-    fn follow_own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn follow_own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let listed = self.own_words.iter().filter(|w| w._agent.is_none());
         let listed: Vec<_> = listed.map(|words| words.talk.clone()).collect();
         for talk in listed {

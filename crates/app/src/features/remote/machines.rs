@@ -671,6 +671,19 @@ impl Machine {
         self.assignments.get(bot)
     }
 
+    /// The machine whose key is `fingerprint`, while it is connected. This
+    /// computer's is the one that says what its sessions do.
+    pub(crate) fn connected<'a>(fingerprint: &str, cx: &'a App) -> Option<&'a Self> {
+        let machine = match fingerprint == remote_machines::THIS_MACHINE {
+            true => this_computer(cx)?,
+            false => {
+                let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+                machines.find(|machine| machine.saved.fingerprint == fingerprint)?
+            }
+        };
+        (machine.state == State::Connected).then_some(machine)
+    }
+
     /// How many session lists it sent since this app started.
     pub(crate) fn sessions_listed(&self) -> u64 {
         self.sessions_listed
@@ -2948,17 +2961,8 @@ pub(crate) fn listed_session<'a>(
     session: &str,
     cx: &'a App,
 ) -> Option<&'a SessionInfo> {
-    let machine = match fingerprint == remote_machines::THIS_MACHINE {
-        true => this_computer(cx)?,
-        false => {
-            let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
-            machines.find(|machine| machine.saved.fingerprint == fingerprint)?
-        }
-    };
-    let mut sessions = machine.sessions.iter();
-    sessions
-        .find(|listed| listed.id == session)
-        .filter(|_| machine.state == State::Connected)
+    let mut sessions = Machine::connected(fingerprint, cx)?.sessions.iter();
+    sessions.find(|listed| listed.id == session)
 }
 
 /// Send `message`, whose id is `id`, to the server of `session`, which isn't
