@@ -320,7 +320,7 @@ pub(crate) mod tests {
     /// it is sent as `gentle-shell-server` would (the program directly, in
     /// the folder, with the variables) and answers how it ended, and lists
     /// and reads its files (`fs_list`, `fs_read`) and changes them
-    /// (`fs_create`, `fs_rename`, `fs_copy`, `fs_delete`) as it would; what it
+    /// (`fs_create`, `fs_rename`, `fs_copy`, `fs_delete`, `fs_write`) as it would; what it
     /// was asked comes in `Heard`. `up: false` drops its end at once.
     pub(crate) fn played_machine(up: bool) -> (crate::features::remote::Runner, Heard) {
         play(up, None)
@@ -462,7 +462,51 @@ pub(crate) mod tests {
                 }
                 Err(error) => refused(format!("{}: {error}", path.display())),
             },
+            "fs_write" => write_answer(id, message, &path)?,
             _ => return None,
+        })
+    }
+
+    /// A played machine's answer to `fs_write` of its file `path`, as its
+    /// server gives it: saved atomically only while the file's size and
+    /// last write are still what `expect` says (`fs_write_result` with the
+    /// saved file's), else `error` with `conflict` and what they are now.
+    fn write_answer(
+        id: &str,
+        message: &serde_json::Value,
+        path: &Path,
+    ) -> Option<serde_json::Value> {
+        use base64::Engine as _;
+        use pi_rpc::remote::relay::{self as wire, FsStamp, FsWriteRefusal, changes};
+        use std::io::Write as _;
+        let stamp = |meta: &std::fs::Metadata| FsStamp {
+            len: meta.len(),
+            modified: meta.modified().ok().map(|modified| {
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+            }),
+        };
+        let expect = FsStamp {
+            len: message["expect"]["len"].as_u64()?,
+            modified: message["expect"]["modified"].as_u64(),
+        };
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(message["data"].as_str()?)
+            .ok()?;
+        let refused = |message: String, conflict| {
+            wire::fs_write_refused(id, &FsWriteRefusal { message, conflict })
+        };
+        Some(match std::fs::metadata(path) {
+            Err(error) => refused(error.to_string(), None),
+            Ok(meta) if stamp(&meta) != expect => {
+                refused("written since it was read".into(), Some(stamp(&meta)))
+            }
+            Ok(_) => match changes::atomic_write(path, |out| out.write_all(&data)) {
+                Ok(meta) => wire::fs_write_result(id, stamp(&meta)),
+                Err(error) => refused(error.to_string(), None),
+            },
         })
     }
 

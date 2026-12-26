@@ -3191,4 +3191,254 @@ Binary files a/logo.png and b/logo.png differ
         assert!(why.starts_with("studio: "), "{why}");
         let _ = fs::remove_dir_all(dir.path());
     }
+
+    /// A pane showing `name`, a file of the folder `there` of a machine of
+    /// the list whose server says `hello`; that folder is `here` on this
+    /// computer (a played machine), and what the machine was asked comes in
+    /// the `Heard`.
+    #[cfg(unix)]
+    fn file_on_machine<'a>(
+        hello: serde_json::Value,
+        there: &std::path::Path,
+        here: &std::path::Path,
+        name: &str,
+        cx: &'a mut gpui_kit::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::FileView>,
+        &'a mut gpui_kit::VisualTestContext,
+        crate::features::git::tests::Heard,
+        std::net::TcpStream,
+    ) {
+        use crate::features::git;
+        use crate::features::remote::{self, SavedMachine, SessionRef};
+        use gentle_core::remote_machines::SshAddress;
+        use pi_rpc::remote::relay::SessionInfo;
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let store = temp_dir(&format!("{name}-store"));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@studio").unwrap());
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let kept = listener.accept().unwrap().0;
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "studio".into())
+                .unwrap();
+        let (played, heard) = git::tests::connection_at(there, here);
+        let session = SessionInfo {
+            cwd: Some(there.to_string_lossy().into_owned()),
+            ..SessionInfo::named("far", "far")
+        };
+        let folder = cx.update(|cx| {
+            remote::load(
+                Some(store.join("settings.json")),
+                Some(store.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved, connection, &hello, vec![session], cx);
+            remote::run_over(&at.machine, played, cx);
+            remote::files_folder(&at, cx).expect("its files are listed there")
+        });
+        let path = folder.join(name);
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::machine_file(folder, path, window, cx)
+        });
+        (view, cx, heard, kept)
+    }
+
+    /// Replace what the pane's editor holds with `text`, as typing would.
+    #[cfg(unix)]
+    fn type_over(
+        view: &gpui_kit::Entity<super::FileView>,
+        text: &str,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                if let super::Body::Code(editor) = &view.body {
+                    let editor = editor.clone();
+                    super::replace_buffer(&editor, text.into(), window, cx);
+                }
+                view.refresh_dirty(cx);
+            })
+        });
+    }
+
+    /// Save the pane, and wait for the machine's answer.
+    #[cfg(unix)]
+    fn save_now(view: &gpui_kit::Entity<super::FileView>, cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.save(&super::Save, window, cx)));
+        cx.run_until_parked();
+    }
+
+    /// Whether the pane shows the banner of a file written meanwhile.
+    #[cfg(unix)]
+    fn conflicted(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> bool {
+        view.read_with(cx, |view, _| {
+            view.edit
+                .as_ref()
+                .is_some_and(|edit| matches!(edit.banner, Some(super::Banner::Conflict(_))))
+        })
+    }
+
+    /// What a file's size and last write are, as its machine says them.
+    #[cfg(unix)]
+    fn stamp_json(path: &std::path::Path) -> serde_json::Value {
+        let meta = fs::metadata(path).unwrap();
+        let ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        serde_json::json!({"len": meta.len(), "modified": ms})
+    }
+
+    /// S3: on a machine whose server changes its files (`fileWrites`), an
+    /// opened file is edited as one here is and saved there, expecting the
+    /// size and last write it was read with. Written there meanwhile, the
+    /// save is refused and the conflict banner shows, the file there kept:
+    /// Reload reads it again; Keep mine saves over it, unless it was
+    /// written yet again. A write there under unsaved edits asks too.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_machine_that_changes_its_files_saves_an_opened_one_there(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let here = temp_dir("save-there");
+        let file = here.join("notes.txt");
+        fs::write(&file, "one\n").unwrap();
+        let there = PathBuf::from(format!("/gs-viewer-save-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (view, cx, heard, _kept) = file_on_machine(hello, &there, &here, "notes.txt", cx);
+        assert_eq!(text(&view, cx).as_deref(), Some("one\n"));
+        view.read_with(cx, |view, _| assert!(view.edit.is_some(), "editable"));
+        let read = stamp_json(&file);
+
+        type_over(&view, "two\n", cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.has_unsaved());
+            assert_eq!(view.title(), "notes.txt •");
+        });
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\n");
+        let write = heard
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|message| message["type"] == "fs_write")
+            .cloned()
+            .expect("saved there");
+        assert_eq!(
+            (&write["path"], &write["expect"]),
+            (
+                &serde_json::json!(there.join("notes.txt").to_string_lossy()),
+                &read
+            )
+        );
+        view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+
+        // Written there meanwhile: refused, nothing written, it asks.
+        type_over(&view, "mine\n", cx);
+        fs::write(&file, "theirs, longer\n").unwrap();
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs, longer\n");
+        assert!(conflicted(&view, cx));
+        view.read_with(cx, |view, _| assert!(view.has_unsaved()));
+        // Reload: what is there now, editable still.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.reload_from_disk(window, cx)));
+        assert_eq!(text(&view, cx).as_deref(), Some("theirs, longer\n"));
+        view.read_with(cx, |view, _| {
+            assert!(view.edit.is_some() && !view.has_unsaved());
+        });
+
+        // Keep mine saves over the write, but not over a third one.
+        type_over(&view, "mine again\n", cx);
+        fs::write(&file, "a third party\n").unwrap();
+        save_now(&view, cx);
+        assert!(conflicted(&view, cx));
+        fs::write(&file, "and a fourth one\n").unwrap();
+        view.update(cx, |view, cx| view.keep_mine(cx));
+        cx.run_until_parked();
+        assert!(conflicted(&view, cx), "written again since");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "and a fourth one\n");
+        view.update(cx, |view, cx| view.keep_mine(cx));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine again\n");
+        view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+
+        // Written there under unsaved edits: they stay, and it asks.
+        type_over(&view, "unsaved\n", cx);
+        fs::write(&file, "outside\n").unwrap();
+        let (root, main) = view.read_with(cx, |view, _| {
+            (view.remote.as_ref().unwrap().root.clone(), view.path.clone())
+        });
+        cx.update(|window, cx| {
+            let stamp = super::stamp_there(&root, &main).expect("its stamp there");
+            let read = super::read_there(&root, &main, false);
+            view.update(cx, |view, cx| {
+                assert!(view.stale_there(Some(stamp)), "written there");
+                view.changed_there(stamp, read, window, cx);
+            });
+        });
+        assert_eq!(text(&view, cx).as_deref(), Some("unsaved\n"));
+        assert!(conflicted(&view, cx));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "outside\n");
+        assert!(!there.exists());
+        let _ = fs::remove_dir_all(&here);
+    }
+
+    /// S4/L11: a machine whose server doesn't change its files keeps an
+    /// opened file read-only, and so does one that does when the read came
+    /// cut (it isn't all of the file, so saving it would lose the rest).
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_file_stays_read_only_without_file_writes_or_whole_text(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let here = temp_dir("read-only-there");
+        fs::write(here.join("notes.txt"), "one\n").unwrap();
+        let there = PathBuf::from(format!("/gs-viewer-ro-{}/app", std::process::id()));
+        let older = serde_json::json!({"type": "hello", "version": 1, "files": true});
+        let (view, cx_older, heard, _kept) =
+            file_on_machine(older, &there, &here, "notes.txt", cx);
+        assert_eq!(text(&view, cx_older).as_deref(), Some("one\n"));
+        view.read_with(cx_older, |view, _| assert!(view.edit.is_none()));
+        save_now(&view, cx_older);
+        assert!(
+            !heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message["type"] == "fs_write")
+        );
+
+        let writes = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (view, cx, _, _kept) = file_on_machine(writes, &there, &here, "notes.txt", cx);
+        assert_eq!(text(&view, cx).as_deref(), Some("one\n"));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.edit.is_some(), "editable");
+                let cut = super::Stamp {
+                    modified: None,
+                    len: 4 + 1,
+                };
+                view.show_text("one\n".into(), 4, Some(cut), false, window, cx);
+                assert!(view.edit.is_none(), "only part of it");
+            })
+        });
+        assert_eq!(fs::read_to_string(here.join("notes.txt")).unwrap(), "one\n");
+        let _ = fs::remove_dir_all(&here);
+    }
 }
