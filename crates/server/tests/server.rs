@@ -67,6 +67,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*)
       command=get_messages
+      [ ! -f stall-messages ] || continue
       if [ -f pages ]; then
         printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":' "$id"
         cat pages
@@ -11105,6 +11106,8 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
 
     // The client attached when it went to sleep is not detached: a prompt
     // wakes it, resuming its own conversation, and the answer comes back.
+    // Before it, a snapshot tells the client another agent answers now
+    // (#1173).
     client
         .send(&relay::request(
             &session,
@@ -11112,7 +11115,20 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
             json!({"type": "prompt", "message": "again"}),
         ))
         .unwrap();
-    assert_eq!(next(&client, "response")["id"], "p2");
+    let mut before = Vec::new();
+    let answer = loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no response");
+        if message["type"] == "response" {
+            break message;
+        }
+        before.push(message);
+    };
+    assert_eq!(answer["id"], "p2");
+    let snapshot = before
+        .iter()
+        .find(|message| message["type"] == "snapshot")
+        .unwrap_or_else(|| panic!("no snapshot after the wake: {before:?}"));
+    assert_eq!(snapshot["session"], session.as_str());
     let started = agents_started(&scratch);
     assert_eq!(started.len(), 2, "{started:?}");
     assert_eq!(
@@ -11123,6 +11139,262 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
     let listed = next(&client, "sessions");
     assert_eq!(listed["sessions"][0].get("hibernated"), None, "{listed}");
     assert_eq!(listed["sessions"][0]["state"], "idle");
+}
+
+/// A paged attachment that stays attached through hibernation gets a paged
+/// snapshot of the agent that wakes, not one refused as stale (#1173).
+#[test]
+fn a_paged_attachment_keeps_its_history_pages_after_a_wake() {
+    let scratch = Scratch::new("hib-paged");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let first = history_attach(&client, &session);
+    assert!(first["historyPage"].is_object(), "{first}");
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    client
+        .send(&relay::request(
+            &session,
+            "p2",
+            json!({"type": "prompt", "message": "again"}),
+        ))
+        .unwrap();
+    let woken = next(&client, "snapshot");
+    assert_eq!(woken.get("historyError"), None, "{woken}");
+    assert!(woken["historyPage"].is_object(), "{woken}");
+}
+
+/// A paged session woken by a client's own `get_messages` answers it with a
+/// page and a cursor that reads on, not a refresh refused as superseded by
+/// the wake's snapshot (#1173).
+#[test]
+fn a_get_messages_that_wakes_a_paged_session_answers_with_its_page() {
+    let scratch = Scratch::new("hib-get");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    history_attach(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    let answer = history_request(&client, &session, json!({"type": "get_messages"}));
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["data"].get("historyError"), None, "{answer}");
+    let cursor = &answer["data"]["historyPage"]["before"];
+    assert!(cursor.is_string(), "{answer}");
+    let page = history_request(
+        &client,
+        &session,
+        json!({"type": "get_history_page", "cursor": cursor}),
+    );
+    assert_eq!(page["success"], true, "{page}");
+    assert!(
+        page["data"]["messages"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty()),
+        "{page}"
+    );
+}
+
+/// A wake whose new agent can't be read for a snapshot (its `get_state`
+/// fails) sends no made-up snapshot: the client keeps following, and the
+/// waking prompt is answered once, as the agent answered it (#1173).
+#[test]
+fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
+    let scratch = Scratch::new("hib-unread");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+
+    let prompt = |id: &str| relay::request(&session, id, json!({"type": "prompt", "message": id}));
+    client.send(&prompt("p2")).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        let answered = message["type"] == "response" && message["id"] == "p2";
+        seen.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m["type"] == "snapshot" || m["type"] == "detached"),
+        "{seen:?}"
+    );
+    // Still following: the next request is answered too, and p2 never again.
+    client.send(&prompt("p3")).unwrap();
+    let mut after = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no p3");
+        let answered = message["type"] == "response" && message["id"] == "p3";
+        after.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// A wake whose new agent never answers the snapshot's `get_state` waits
+/// a bounded time for it, then goes on as when that read fails: the client
+/// keeps following, and the waking prompt is answered once, as the agent
+/// answered it (#1173).
+#[test]
+fn a_wake_whose_snapshot_read_stalls_answers_the_waking_request_once() {
+    let scratch = Scratch::new("hib-stall");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("stall-state"), b"").unwrap();
+
+    let prompt = |id: &str| relay::request(&session, id, json!({"type": "prompt", "message": id}));
+    client.send(&prompt("p2")).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        let answered = message["type"] == "response" && message["id"] == "p2";
+        seen.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m["type"] == "snapshot" || m["type"] == "detached"),
+        "{seen:?}"
+    );
+    // Still following: the next request is answered too, and p2 never again.
+    client.send(&prompt("p3")).unwrap();
+    let mut after = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no p3");
+        let answered = message["type"] == "response" && message["id"] == "p3";
+        after.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// A wake whose new agent never answers the snapshot's `get_messages` but
+/// runs the waking request loses nothing it said meanwhile: with no snapshot
+/// to hold it, the client gets it in order, once (#1173).
+#[test]
+fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
+    let scratch = Scratch::new("hib-stall-messages");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("stall-messages"), b"").unwrap();
+
+    let mut seen = Vec::new();
+    for (id, command) in [
+        ("r2", json!({"type": "run"})),
+        ("q3", json!({"type": "ask", "tag": "go"})),
+        ("p4", json!({"type": "prompt", "message": "more"})),
+    ] {
+        client.send(&relay::request(&session, id, command)).unwrap();
+        loop {
+            let message =
+                plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+            let answered = message["type"] == "response" && message["id"] == id;
+            match message["type"].as_str() {
+                Some("event") => seen.push(message["record"]["type"].clone()),
+                Some("response") => seen.push(message["id"].clone()),
+                Some("snapshot" | "detached") => panic!("{message}"),
+                _ => {}
+            }
+            if answered {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        ["agent_start", "r2", "extension_ui_request", "q3", "p4"]
+    );
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// An attach whose `get_state` fails still shows the conversation its
+/// `get_messages` read: only a wake goes without a snapshot (#1173).
+#[test]
+fn an_attach_whose_state_fails_keeps_its_conversation() {
+    let scratch = Scratch::new("attach-unread");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+    let snapshot = attach_for_sweep(&client, &session);
+    let messages = snapshot["messages"].as_array();
+    assert!(messages.is_some_and(|m| !m.is_empty()), "{snapshot}");
 }
 
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
