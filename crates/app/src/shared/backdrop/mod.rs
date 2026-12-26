@@ -452,6 +452,21 @@ impl Motion {
         ))
     }
 }
+/// Whether the window draws a scene's tween cadence itself. It can't on
+/// Windows under gpui 0.3.0 (measured: a 1/60 s timer drew 18 draws a
+/// second, request_animation_frame 126, GPUI's animation scheduler 28–38 at
+/// Fluid and 9 with Smooth's 50 ms timer), so there every motion draws the
+/// scene's own frames.
+const WINDOW_DRAWS_TWEEN: bool = !cfg!(windows);
+/// The tween the window draws for a moving scene, or `None` when it draws
+/// only the scene's own frames.
+fn tween_policy(motion: Motion, active: bool, code: Option<&str>) -> Option<(Duration, Pace)> {
+    if WINDOW_DRAWS_TWEEN {
+        motion.tween(active, code)
+    } else {
+        None
+    }
+}
 
 struct MotionChoice(Motion);
 
@@ -975,9 +990,12 @@ fn layer(
     let reduce = cx.reduce_motion();
     let moves = |speed| !working && scene_moves(motion, speed, idle, active, unfocused, reduce);
     let moving = moves(backdrop.speed);
-    let tween = motion
-        .tween(active, backdrop.scene.as_ref().map(|s| s.code.as_ref()))
-        .filter(|_| moving);
+    let tween = tween_policy(
+        motion,
+        active,
+        backdrop.scene.as_ref().map(|s| s.code.as_ref()),
+    )
+    .filter(|_| moving);
     let tween_every = tween.map(|(every, _)| every);
     // A GIF plays whenever motion may run, whatever the scene's speed.
     let lively = moves(1.);
@@ -2239,7 +2257,8 @@ mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use super::{
         Motion, Power, QUIET, STRIDE, UNFOCUSED_KEY, WORKING_KEY, eased, lets_move,
-        read_animate_unfocused, read_animate_while_working, run_end, scene_moves, work_rest,
+        read_animate_unfocused, read_animate_while_working, run_end, scene_moves, tween_policy,
+        work_rest,
     };
     use std::time::{Duration, Instant};
 
@@ -2263,6 +2282,38 @@ mod tests {
         assert_eq!(run_end(&frame, 0), 2);
         assert_eq!(run_end(&frame, 2), 5);
         assert_eq!(run_end(&frame, 5), 6);
+    }
+
+    #[test]
+    fn tween_policy_and_motion_tweens() {
+        // Fluid and Smooth move the shapes between keyframes: Fluid draws 60
+        // a second with the scene at 15, Smooth 20 with the scene at 8.
+        let (every, pace) = Motion::Fluid.tween(true, None).unwrap();
+        assert_eq!(every, Duration::from_secs_f64(1. / 60.));
+        assert_eq!(pace.period, Duration::from_secs_f64(1. / 15.));
+        let (every, pace) = Motion::Smooth.tween(true, None).unwrap();
+        assert_eq!(every, Duration::from_millis(50));
+        assert_eq!(pace.period, Duration::from_millis(125));
+        // Calm and Still draw the scene's frames alone, and rain never tweens.
+        assert_eq!(Motion::Calm.tween(true, None), None);
+        assert_eq!(Motion::Still.tween(true, None), None);
+        let rain = super::builtin_scene("heavy-rain-forest");
+        assert_eq!(Motion::Smooth.tween(true, rain), None);
+        // On Windows the window cannot draw a tween cadence, so every motion
+        // draws the scene's own frames; elsewhere it follows Motion::tween.
+        if cfg!(windows) {
+            assert_eq!(tween_policy(Motion::Fluid, true, None), None);
+            assert_eq!(tween_policy(Motion::Smooth, true, None), None);
+        } else {
+            assert_eq!(
+                tween_policy(Motion::Fluid, true, None),
+                Motion::Fluid.tween(true, None)
+            );
+            assert_eq!(
+                tween_policy(Motion::Smooth, true, None),
+                Motion::Smooth.tween(true, None)
+            );
+        }
     }
 
     #[test]
