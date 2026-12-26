@@ -760,7 +760,7 @@ On by default; Configuration → Water reminder turns it off, changes how often 
 Known gaps and things not tested yet, so you know what to expect:
 
 - **First release:** v0.1.0 is the first one, so the in-app updater (download, checksum, replace, restart) can only be tested end to end once v0.1.1 exists. The Windows and Linux builds first compile in that release's CI; they have only been type-checked on macOS.
-- **Signing:** macOS builds are ad-hoc signed, not notarized, and Windows builds are unsigned, hence the first-launch warnings above.
+- **Signing:** macOS releases are notarized only when built with the [signing secrets](development.md#macos-signing-and-notarization) (0.1.37 and earlier are ad-hoc signed), and Windows builds are unsigned, hence the first-launch warnings above.
 - **Claude usage on older Shells:** before Gentle Shell 4.8, Usage & stats shows nothing for Claude through `pi-claude-bridge` (Shell kept those 5h/7d windows in its terminal UI); the app sees only the bridge's high-usage warnings (the composer's `7d 57%` chip).
 - **Desktop channel, untested paths:** the screens were clicked through against a real Gentle Shell 4.8.0 (permissions live, jobs and helpers with cancel, profiles save / apply / Make default with Shell's confirmation, usage, design canvas, music via `ctl --json`), but not the fallback against a Shell older than 4.8 (covered only by unit tests), nor Claude's live 5h/7d windows (they arrive from response headers of a signed-in Claude session).
 - **Commit message generation** has no timeout or cancel; if `gentle-shell` hangs, the spinner stays.

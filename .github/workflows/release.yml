@@ -121,9 +121,54 @@ jobs:
         with:
           path: ~/apt-archives
           key: apt-${{ runner.arch }}-${{ env.ImageOS }}-v1
+      # Built apart from packaging, so no build script or proc macro runs in the
+      # step that holds the signing secrets.
+      - name: Build macOS app
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --profile dist --locked -p gentle-shell-gpui --target "${{ matrix.target }}"
+          cargo build --profile dist --locked -p gentle-shell-server --target "${{ matrix.target }}"
+      # With the MACOS_* secrets (docs/development.md) the app is signed with
+      # Developer ID and notarized; with none of them it is signed ad hoc.
       - name: Package macOS app
         if: runner.os == 'macOS'
-        run: packaging/macos/bundle.sh "${{ matrix.target }}" "$VERSION"
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          GENTLE_BIN: target/${{ matrix.target }}/dist/gentle-shell-gpui
+          GENTLE_SERVER_BIN: target/${{ matrix.target }}/dist/gentle-shell-server
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ -z "$CERTIFICATE_P12$CERTIFICATE_PASSWORD$NOTARY_KEY_P8$NOTARY_KEY_ID$NOTARY_ISSUER_ID" ]]; then
+            echo "::warning::no macOS signing secrets: the app is signed ad hoc and Gatekeeper will block it"
+            packaging/macos/bundle.sh "$TARGET" "$VERSION"
+            exit
+          fi
+          for name in CERTIFICATE_P12 CERTIFICATE_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            [[ -n "${!name}" ]] || { echo "::error::missing secret MACOS_$name"; exit 1; }
+          done
+          keys="$(mktemp -d)"
+          keychain="$keys/signing.keychain-db"
+          trap 'security delete-keychain "$keychain" || true; rm -rf "$keys"' EXIT
+          base64 --decode <<< "$CERTIFICATE_P12" > "$keys/certificate.p12"
+          printf '%s\n' "$NOTARY_KEY_P8" > "$keys/notary.p8"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$keys/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')"
+          [[ -n "$identity" ]] || { echo "::error::MACOS_CERTIFICATE_P12 has no valid Developer ID Application identity"; exit 1; }
+          unset CERTIFICATE_P12 CERTIFICATE_PASSWORD NOTARY_KEY_P8
+          MACOS_SIGN_IDENTITY="$identity" NOTARY_KEY_PATH="$keys/notary.p8" \
+            packaging/macos/bundle.sh "$TARGET" "$VERSION"
       - name: Package macOS server
         if: runner.os == 'macOS'
         run: packaging/server/package.sh "${{ matrix.target }}" "$VERSION"

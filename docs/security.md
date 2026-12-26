@@ -101,6 +101,7 @@ Files can't enforce these; an admin of `Gentleman-Programming/gentle-shell-gpui`
 - Workflow permissions: **Read repository contents and packages permissions**; leave "Allow GitHub Actions to create and approve pull requests" off.
 - Optional: "Require actions to be pinned to a full-length commit SHA".
 - **`SOLVE_TOKEN`** (Settings → Secrets and variables → Actions → New repository secret): a personal access token of the repository owner, with an expiry date. If they're a member of the organization: fine-grained, resource owner the organization, only this repository, with **Contents: Read and write** and **Pull requests: Read and write**. An outside collaborator can't pick the organization as resource owner, so it's a classic token with only the **`public_repo`** scope (the repository is public). `/solve` merges and the Solvers workflow edits the list with it; without it the bot says it can't merge. Whoever can change `main`'s workflows can use it, the same as any secret: that's why `.github/` has Code Owners. Revoke it and the bot stops merging.
+- **`MACOS_*`** (same place): the Developer ID certificate and notary key that sign macOS releases ([the five secrets](development.md#macos-signing-and-notarization)). Whoever holds them can sign software as that developer, so they belong to the project's owners. Only the packaging step of `release.yml` receives them, after the build, so no `build.rs` or proc macro runs with them.
 
 **Settings → Rules → Rulesets → New branch ruleset** (target: default branch, enforcement: Active):
 
