@@ -2,8 +2,9 @@
 //! reached (its local socket, SSH, the tailnet): each end sends `hello` in
 //! [`PROTOCOL_VERSION`] first; the server's adds its version,
 //! `"closeUndo": true` ([`closes_with_undo`]), `"labels": true` (it keeps
-//! the name a person gave a session's tab, [`takes_labels`]), `"exec":
-//! true` (it runs `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
+//! the name a person gave a session's tab, [`takes_labels`]),
+//! `"answerListed": true` ([`answers_listed`]), `"exec": true` (it runs
+//! `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
@@ -66,6 +67,13 @@ pub fn closes_with_undo(hello: &Value) -> bool {
 /// say so answers it "unknown message type".
 pub fn takes_labels(hello: &Value) -> bool {
     hello["labels"] == true
+}
+
+/// Whether the server whose `hello` this is takes the answer to the question
+/// its list says from a client that isn't attached to the session
+/// (`"answerListed": true`): one that doesn't say so refuses it.
+pub fn answers_listed(hello: &Value) -> bool {
+    hello["answerListed"] == true
 }
 
 /// Whether the server whose `hello` this is runs `exec`
