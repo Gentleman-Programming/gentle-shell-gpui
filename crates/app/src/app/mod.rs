@@ -719,6 +719,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    ("Agents", "Search prompt history", "ctrl-shift-r", session::OpenHistory, Some(session::CONTEXT)),
     ("Agents", "Delete to line start", "ctrl-u", session::DeleteToLineStart, Some(session::CONTEXT)),
     ("Agents", "Delete to line end", if cfg!(target_os = "macos") { "ctrl-k" } else { "ctrl-shift-k" }, session::DeleteToLineEnd, Some(session::CONTEXT)),
     ("Agents", "Clear composer", "ctrl-c", session::ClearComposer, Some(session::CONTEXT)),
