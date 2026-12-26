@@ -18,7 +18,7 @@ use crate::features::bots::{
 };
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::remote::{self, AssignmentHistory, AssignmentRun, MachineState};
-use gentle_core::remote_machines::THIS_MACHINE;
+use gentle_core::remote_machines::{THIS_MACHINE, Tone, folder_tone};
 use gpui_kit::component::input::{Enter, Textarea, TextareaState};
 
 /// What a focusable row of a machine's bots is.
@@ -114,8 +114,9 @@ impl Workspace {
         if let Some(note) = note.filter(|_| !searching) {
             let retry = note == "bots.note.list_failed";
             let target_owned = target.to_owned();
+            let text = language::text(cx, note);
             rows = rows.child(
-                Self::quiet_row(language::text(cx, note), BOT_INDENT - 6.)
+                Self::quiet_row(text.clone(), BOT_INDENT - 6.)
                     .id(SharedString::from(format!("bots-note-{target}")))
                     .debug_selector({
                         let target = target.to_owned();
@@ -125,12 +126,15 @@ impl Workspace {
                     .h_auto()
                     .min_h(rems(ROW / 16.))
                     .when(retry, |row| {
-                        row.cursor_pointer()
+                        row.role(Role::Button)
+                            .aria_label(text)
+                            .cursor_pointer()
                             .hover(|s| s.text_color(ui::muted()))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 remote::refresh_bots(&target_owned, cx)
                             }))
-                    }),
+                    })
+                    .test_support(),
             );
         }
         for (id, name) in listed {
@@ -162,6 +166,34 @@ impl Workspace {
         } else {
             group.child(rows)
         })
+    }
+
+    /// The most urgent thing machine `target`'s bots are at, for its row
+    /// while it is folded.
+    pub(super) fn bots_tone(target: &str, cx: &App) -> Option<Tone> {
+        let machine = bots::machine(target, cx)?;
+        folder_tone(machine.bots.listed.iter().flatten().filter_map(|bot| {
+            match bots::bot_doing(machine, &bot.id) {
+                (_, true) => Some(Tone::Waiting),
+                (0, false) => None,
+                _ => Some(Tone::Working),
+            }
+        }))
+    }
+
+    /// Machine `target` is folded: the keyboard has none of its bots to go
+    /// through, and what they do is still read, for its row.
+    pub(super) fn hide_bots(&self, target: &str, cx: &mut Context<Self>) {
+        self.bots.order.borrow_mut().remove(target);
+        let keys: Vec<BotKey> = bots::machine(target, cx)
+            .and_then(|machine| machine.bots.listed.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|bot| (target.to_owned(), bot.id.clone()))
+            .collect();
+        for key in &keys {
+            self.read_bot(key, self.bots.expanded.contains(key), cx);
+        }
     }
 
     /// "Bots · <machine>" and, where a bot can be made, its ＋; the new-bot
@@ -223,6 +255,8 @@ impl Workspace {
                         d.child(
                             h_flex()
                                 .id(SharedString::from(format!("bots-new-{target}")))
+                                .role(Role::Button)
+                                .aria_label(language::text(cx, "bots.new"))
                                 .debug_selector({
                                     let target = target.to_owned();
                                     move || format!("bots-new-{target}")
@@ -242,7 +276,8 @@ impl Workspace {
                                     cx.stop_propagation();
                                     this.open_new_bot(owner.clone(), window, cx)
                                 }))
-                                .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted())),
+                                .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+                                .test_support(),
                         )
                     })
                     .children(reveal),
@@ -297,10 +332,14 @@ impl Workspace {
             .map(|(sheet, _)| Self::hang(sheet.clone().into_any_element()));
         let selector = format!("bot-{target}-{bot}");
         let (open, menu, keys, gear) = (key.clone(), key.clone(), row.clone(), key.clone());
+        let settings_label = language::text(cx, "bots.settings.open");
         v_flex()
             .child(
                 h_flex()
                     .id(SharedString::from(selector.clone()))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .aria_expanded(expanded)
                     .debug_selector(move || selector)
                     .group("sidebar-bot")
                     .track_focus(&focus)
@@ -353,11 +392,14 @@ impl Workspace {
                     .children(super::expanded_agent_status(
                         working > 0,
                         needs_you && working == 0,
+                        false,
                         cx.reduce_motion(),
                     ))
                     .child(
                         div()
                             .id(SharedString::from(format!("bot-settings-{target}-{bot}")))
+                            .role(Role::Button)
+                            .aria_label(settings_label)
                             .debug_selector({
                                 let selector = format!("bot-settings-{target}-{bot}");
                                 move || selector
@@ -381,8 +423,10 @@ impl Workspace {
                                 cx.stop_propagation();
                                 this.open_bot_sheet(&gear, window, cx)
                             }))
-                            .child(Icon::new(IconName::Settings).xsmall()),
-                    ),
+                            .child(Icon::new(IconName::Settings).xsmall())
+                            .test_support(),
+                    )
+                    .test_support(),
             )
             .children(sheet)
     }
@@ -440,30 +484,31 @@ impl Workspace {
         let mut rows = Vec::new();
         if count == 0 && (failed || loading) {
             let retry = key.clone();
+            let text = language::text(
+                cx,
+                if failed {
+                    "bots.assignments.failed"
+                } else {
+                    "bots.assignments.loading"
+                },
+            );
             rows.push(
-                Self::quiet_row(
-                    language::text(
-                        cx,
-                        if failed {
-                            "bots.assignments.failed"
-                        } else {
-                            "bots.assignments.loading"
-                        },
-                    ),
-                    ASSIGNMENT_INDENT - 6.,
-                )
-                .id(SharedString::from(format!(
-                    "bot-assignments-state-{target}-{bot}"
-                )))
-                .when(failed, |row| {
-                    row.cursor_pointer()
-                        .debug_selector(|| "bot-assignments-failed".into())
-                        .hover(|s| s.text_color(ui::muted()))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            remote::refresh_assignments(&retry.0, &retry.1, cx)
-                        }))
-                })
-                .into_any_element(),
+                Self::quiet_row(text.clone(), ASSIGNMENT_INDENT - 6.)
+                    .id(SharedString::from(format!(
+                        "bot-assignments-state-{target}-{bot}"
+                    )))
+                    .when(failed, |row| {
+                        row.role(Role::Button)
+                            .aria_label(text)
+                            .cursor_pointer()
+                            .debug_selector(|| "bot-assignments-failed".into())
+                            .hover(|s| s.text_color(ui::muted()))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                remote::refresh_assignments(&retry.0, &retry.1, cx)
+                            }))
+                    })
+                    .test_support()
+                    .into_any_element(),
             );
         }
         for line in lines {
@@ -475,8 +520,11 @@ impl Workspace {
             order.push(row.focus_key());
             let (more, keys) = (key.clone(), row.clone());
             let selector = format!("bot-show-all-{target}-{bot}");
+            let label =
+                language::text(cx, "bots.assignments.show_all").replace("{}", &count.to_string());
             rows.push(
                 Self::bots_action_row(selector, &focus)
+                    .aria_label(label.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bots.show_all.insert(more.clone());
                         cx.notify();
@@ -484,10 +532,8 @@ impl Workspace {
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         this.bots_row_key(&keys, event, window, cx)
                     }))
-                    .child(
-                        language::text(cx, "bots.assignments.show_all")
-                            .replace("{}", &count.to_string()),
-                    )
+                    .child(label)
+                    .test_support()
                     .into_any_element(),
             );
         }
@@ -524,17 +570,20 @@ impl Workspace {
         }
         .into();
         let indicator = match doing {
-            Doing::Working => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Doing::NeedsYou => super::expanded_agent_status(false, true, cx.reduce_motion()),
-            Doing::Starting => super::expanded_agent_status(true, false, cx.reduce_motion()),
+            Doing::Working => super::expanded_agent_status(true, false, false, cx.reduce_motion()),
+            Doing::NeedsYou => super::expanded_agent_status(false, true, false, cx.reduce_motion()),
+            Doing::Starting => super::expanded_agent_status(true, false, false, cx.reduce_motion()),
             Doing::Failed => Some(super::failed_agent_status()),
-            _ => None,
+            _ => super::session_status(None, self.finished_unseen(open), cx.reduce_motion()),
         };
         let selector = format!("bot-assignment-{id}");
         let tag = format!("bot-assignment-{id}-{}", doing.tag());
         let (click, keys) = (key.clone(), row.clone());
         h_flex()
             .id(SharedString::from(selector.clone()))
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_toggled(shown.into())
             .debug_selector(move || selector)
             .track_focus(&focus)
             .flex_none()
@@ -584,6 +633,7 @@ impl Workspace {
                     .child(word),
             )
             .children(indicator)
+            .test_support()
             .into_any_element()
     }
 
@@ -652,7 +702,9 @@ impl Workspace {
         order.push(row.focus_key());
         let can = bots::machine(target, cx).is_some_and(|m| m.assignments_online());
         let (open, keys) = (key.clone(), row.clone());
+        let label = language::text(cx, "bots.assignments.new");
         Self::bots_action_row(format!("bot-new-assignment-{target}-{bot}"), &focus)
+            .aria_label(label.clone())
             .when(can, |d| {
                 d.on_click(
                     cx.listener(move |this, _, window, cx| this.open_composer(&open, window, cx)),
@@ -663,14 +715,17 @@ impl Workspace {
             }))
             .gap_1()
             .child(Icon::new(IconName::Plus).xsmall())
-            .child(language::text(cx, "bots.assignments.new"))
+            .child(label)
+            .test_support()
             .into_any_element()
     }
 
-    /// A quiet row that acts: "Show all", "New assignment…".
+    /// A quiet row that acts: "Show all", "New assignment…". The caller
+    /// names it and adds `.test_support()` last.
     fn bots_action_row(selector: String, focus: &FocusHandle) -> Stateful<Div> {
         h_flex()
             .id(SharedString::from(selector.clone()))
+            .role(Role::Button)
             .debug_selector(move || selector)
             .track_focus(focus)
             .flex_none()
@@ -1341,6 +1396,8 @@ impl Workspace {
         self.bots
             .focus_handle(&Row::Header(target.clone()).focus_key(), cx)
             .focus(window, cx);
+        // Its machine unfolds, or there is nothing to show.
+        self.fold_machines(std::slice::from_ref(&target), false, cx);
         self.bots.reveal = Some(target);
         cx.notify();
     }
@@ -1545,6 +1602,21 @@ mod tests {
         })
     }
 
+    /// Whether the daily work of each of `bots` on `target` is its server's
+    /// last answer, with no read on its way. The answers cross a socket: a
+    /// sheet opened before they are in reads nothing new.
+    fn daily_answered(cx: &mut VisualTestContext, target: &str, bots: &[&str]) -> bool {
+        cx.update(|_, cx| {
+            crate::features::bots::machine(target, cx).is_some_and(|machine| {
+                bots.iter().all(|bot| {
+                    machine
+                        .bot_daily(bot)
+                        .is_some_and(|daily| daily.rule.is_some() && !daily.is_pending())
+                })
+            })
+        })
+    }
+
     /// `sessions` listed by the server at `relay`, the window drawn with
     /// them (they move the rows below them).
     fn sessions(
@@ -1581,6 +1653,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Searching a bot's name shows its machine, whose sessions don't match.
+    #[gpui_kit::test]
+    fn a_machine_found_by_its_bot_doesnt_say_it_has_no_sessions(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("bot-found");
+        let (workspace, mut cx) = window(cx, scratch.0.clone(), 1280., 1.);
+        let defs = json!({"botDefinitions": true});
+        let relay = attach(&mut cx, &studio(), &defs);
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let mut session = SessionInfo::named("0000000000000009", "App");
+        session.cwd = Some("/srv/app".into());
+        sessions(&mut cx, &relay, STUDIO, &[session]);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("notes", window, cx))
+            })
+        });
+        redraw_until(&mut cx, |cx| drawn(cx, &format!("bot-{STUDIO}-{BOT}")));
+        assert!(!drawn(&mut cx, "machine-no-sessions"));
     }
 
     #[gpui_kit::test]
@@ -1675,6 +1768,44 @@ mod tests {
                 .all(|request| request["type"] != "bot_create"),
             "create was sent again"
         );
+    }
+
+    /// Folded since before its bots were known, a machine's row still says
+    /// one of them needs you.
+    #[gpui_kit::test]
+    fn a_folded_machine_says_a_bot_needs_you(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &runs_hello());
+        workspace.update(&mut cx, |ws, cx| {
+            ws.fold_machines(&[STUDIO.to_owned()], true, cx)
+        });
+        let request = next_of(&mut cx, &relay, "bot_list");
+        let bots = [bot(BOT, "Notes", "/srv")];
+        relay.send(&wire::bots(id(&request), &bots)).unwrap();
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| {
+                crate::features::bots::machine(STUDIO, cx).is_some_and(|m| m.bots.listed.is_some())
+            })
+        });
+        let read = next_of(&mut cx, &relay, "bot_assignment_list");
+        let assignment = "0000000000000061";
+        list(
+            &relay,
+            &read,
+            BOT,
+            &[record(BOT, assignment, "Review the notes")],
+            json!({assignment: live("0000000000000062")}),
+        );
+        let waiting = SessionInfo {
+            activity: Some(Activity::Waiting),
+            ..SessionInfo::named("0000000000000062", "Notes")
+        };
+        sessions(&mut cx, &relay, STUDIO, &[waiting]);
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| Workspace::bots_tone(STUDIO, cx)) == Some(super::Tone::Waiting)
+        });
+        assert!(drawn(&mut cx, "sidebar-machine-status-0"));
+        assert!(!drawn(&mut cx, &format!("bots-new-{STUDIO}")));
     }
 
     #[gpui_kit::test]
@@ -1794,7 +1925,10 @@ mod tests {
                 "sessionAvailable": true}),
             )
             .unwrap();
-        assert_eq!(next_of(&mut cx, &relay, "attach"), wire::attach(session));
+        assert_eq!(
+            next_of(&mut cx, &relay, "attach"),
+            wire::paged_attach(session)
+        );
         redraw_until(&mut cx, |cx| !drawn(cx, "bot-composer"));
         assert!(
             drain(&mut cx, &relay)
@@ -1844,7 +1978,10 @@ mod tests {
             |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len());
         let before = tabs(&mut cx);
         click(&mut cx, &format!("bot-assignment-{assignment}"));
-        assert_eq!(next_of(&mut cx, &relay, "attach"), wire::attach(session));
+        assert_eq!(
+            next_of(&mut cx, &relay, "attach"),
+            wire::paged_attach(session)
+        );
         assert_eq!(tabs(&mut cx), before + 1);
         // Again: the tab it has shows; nothing else is asked.
         click(&mut cx, &format!("bot-assignment-{assignment}"));
@@ -1894,7 +2031,10 @@ mod tests {
                 "sessionAvailable": true}),
             )
             .unwrap();
-        assert_eq!(next_of(&mut cx, &relay, "attach"), wire::attach(session));
+        assert_eq!(
+            next_of(&mut cx, &relay, "attach"),
+            wire::paged_attach(session)
+        );
     }
 
     #[gpui_kit::test]
@@ -1931,6 +2071,7 @@ mod tests {
         // An answer naming another bot is not this bot's.
         answer(&reads[0], OTHER, json!(null));
         answer(&reads[0], BOT, json!(null));
+        redraw_until(&mut cx, |cx| daily_answered(cx, STUDIO, &[BOT, OTHER]));
 
         let row = format!("bot-{STUDIO}-{BOT}");
         let at = cx.debug_bounds(sel(row)).unwrap().center();
@@ -1942,7 +2083,11 @@ mod tests {
         let read = next_of(&mut cx, &relay, "bot_activation_daily_get");
         assert_eq!(read["botId"], BOT);
         answer(&read, BOT, json!(null));
-        redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-none"));
+        // The list's read already said "none": wait for this one, as Save
+        // sends nothing while a read is on its way.
+        redraw_until(&mut cx, |cx| {
+            daily_answered(cx, STUDIO, &[BOT]) && drawn(cx, "bot-daily-none")
+        });
         assert!(!drawn(&mut cx, "bot-daily-turn-off"));
         // A server that reports no clock takes no time or days.
         assert!(!drawn(&mut cx, "bot-daily-time"));
@@ -1999,6 +2144,7 @@ mod tests {
             let read = next_of(&mut cx, &relay, "bot_activation_daily_get");
             answer(&read, &json!(null), true);
         }
+        redraw_until(&mut cx, |cx| daily_answered(cx, STUDIO, &[BOT, OTHER]));
         let open = |cx: &mut VisualTestContext, bot: &str| {
             let at = cx.debug_bounds(sel(format!("bot-{STUDIO}-{bot}"))).unwrap();
             cx.simulate_mouse_move(at.center(), None, Modifiers::none());
@@ -2359,9 +2505,12 @@ mod tests {
             cx.simulate_keystrokes("escape");
             redraw_until(&mut cx, |cx| !asking(cx));
         }
-        // Each one ended its deletion: a new one goes out.
+        // Each one ended its deletion: a new one goes out, only one. It
+        // crosses a socket: wait for it before counting what else came.
         confirm_deletion(&mut cx, STUDIO, BOT);
-        assert_eq!(deletions(drain(&mut cx, &relay)), 1);
+        let request = next_of(&mut cx, &relay, "bot_delete");
+        assert_eq!(request["botId"], BOT);
+        assert_eq!(deletions(drain(&mut cx, &relay)), 0);
     }
 
     #[gpui_kit::test]

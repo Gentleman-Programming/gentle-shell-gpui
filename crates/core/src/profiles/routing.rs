@@ -11,7 +11,7 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// Routed by key only; they inherit Pi's persisted default (agents-config.ts).
 pub(super) const PROVIDER_REVIEW_ROLES: [&str; 2] = ["review-refuter", "review-validator"];
 /// lib/openai-fast-tier.ts `FAST_MODELS`.
-const FAST_MODELS: [&str; 10] = [
+const FAST_MODELS: &[&str] = &[
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -22,6 +22,7 @@ const FAST_MODELS: [&str; 10] = [
     "gpt-6.1-terra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
 ];
 
 /// One model from RPC `get_available_models`.
@@ -30,7 +31,8 @@ pub struct ModelChoice {
     pub provider: String,
     pub id: String,
     pub name: String,
-    pub reasoning: bool,
+    /// The levels it takes ([`thinking_levels`]).
+    pub thinking_levels: Vec<&'static str>,
 }
 
 impl ModelChoice {
@@ -93,6 +95,36 @@ pub fn sort_like_shell<T>(
         let case = provider.chars().map(char::is_uppercase).collect::<Vec<_>>();
         (rank, primary, case, provider)
     });
+}
+
+/// Gathers each provider's models together, providers in the order they
+/// first appear (so after [`sort_like_shell`], the current model's provider
+/// leads, then the default's) and models in their order within it.
+pub fn group_by_provider<T, K: PartialEq>(models: Vec<T>, provider: impl Fn(&T) -> K) -> Vec<T> {
+    let mut groups: Vec<(K, Vec<T>)> = Vec::new();
+    for model in models {
+        let key = provider(&model);
+        match groups.iter_mut().find(|(p, _)| *p == key) {
+            Some((_, group)) => group.push(model),
+            None => groups.push((key, vec![model])),
+        }
+    }
+    groups.into_iter().flat_map(|(_, group)| group).collect()
+}
+
+/// A model's price as `$input/$output`, in USD per million tokens, the way
+/// Gentle Shell's catalog states it. `None` when it has no price (local and
+/// custom models report zeros).
+pub fn format_model_price(input: f64, output: f64) -> Option<String> {
+    if !input.is_finite() || !output.is_finite() || (input <= 0. && output <= 0.) {
+        return None;
+    }
+    let amount = |usd: f64| {
+        let text = format!("{:.3}", usd.max(0.));
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        format!("${text}")
+    };
+    Some(format!("{}/{}", amount(input), amount(output)))
 }
 
 pub fn is_thinking_level(value: &str) -> bool {
@@ -287,7 +319,25 @@ pub fn normalized_json(config: &Routing) -> Value {
         .to_json()
 }
 
-/// `clampToSupportedLevel`.
+/// The levels a model of `get_available_models` takes, low to high (Pi's
+/// `getSupportedThinkingLevels`): not the ones its `thinkingLevelMap` maps to
+/// `null`, and `xhigh` and `max` only when it maps them.
+pub fn thinking_levels(model: &Value) -> Vec<&'static str> {
+    if model["reasoning"].as_bool() != Some(true) {
+        return vec!["off"];
+    }
+    let map = &model["thinkingLevelMap"];
+    THINKING_LEVELS
+        .into_iter()
+        .filter(|level| match map.get(level) {
+            Some(mapped) => !mapped.is_null(),
+            None => !matches!(*level, "xhigh" | "max"),
+        })
+        .collect()
+}
+
+/// `clampToSupportedLevel`: `level`, or the nearest of `supported`: the next
+/// one up, else down.
 pub fn clamp_level(level: &str, supported: &[&str]) -> String {
     if supported.contains(&level) {
         return level.to_string();
@@ -306,7 +356,103 @@ pub fn clamp_level(level: &str, supported: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelChoice, sort_like_shell};
+    use super::{
+        ModelChoice, THINKING_LEVELS, clamp_level, format_model_price, group_by_provider,
+        sort_like_shell, thinking_levels,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn grouping_keeps_each_provider_together_in_first_seen_order() {
+        // The current model (openai) and the default (anthropic) lead.
+        let models = vec![
+            ("openai", "gpt-a"),
+            ("anthropic", "sonnet"),
+            ("anthropic", "opus"),
+            ("google", "gemini"),
+            ("openai", "gpt-b"),
+        ];
+        let models = group_by_provider(models, |m| m.0);
+        assert_eq!(
+            models,
+            [
+                ("openai", "gpt-a"),
+                ("openai", "gpt-b"),
+                ("anthropic", "sonnet"),
+                ("anthropic", "opus"),
+                ("google", "gemini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn price_reads_input_and_output_per_million_tokens() {
+        assert_eq!(format_model_price(3.0, 15.0).as_deref(), Some("$3/$15"));
+        assert_eq!(
+            format_model_price(0.25, 1.25).as_deref(),
+            Some("$0.25/$1.25")
+        );
+        assert_eq!(
+            format_model_price(0.075, 0.3).as_deref(),
+            Some("$0.075/$0.3")
+        );
+        assert_eq!(format_model_price(0.0, 2.5).as_deref(), Some("$0/$2.5"));
+        // Local and custom models report zeros: no price to show.
+        assert_eq!(format_model_price(0.0, 0.0), None);
+        assert_eq!(format_model_price(f64::NAN, 1.0), None);
+    }
+
+    /// The phone's `supportedLevels`, and Pi's: a level mapped to `null` is
+    /// refused, and `xhigh` and `max` need an entry of their own.
+    #[test]
+    fn a_models_levels_follow_its_map() {
+        let levels = |map| thinking_levels(&json!({"reasoning": true, "thinkingLevelMap": map}));
+        let up_to_high = ["off", "minimal", "low", "medium", "high"];
+        assert_eq!(levels(json!({})), up_to_high);
+        assert_eq!(levels(json!(null)), up_to_high);
+        assert_eq!(levels(json!({"xhigh": null, "max": null})), up_to_high);
+        assert_eq!(
+            levels(json!({"off": null, "xhigh": "xhigh"})),
+            ["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            levels(json!({"minimal": null, "low": "low", "max": "max"})),
+            ["off", "low", "medium", "high", "max"]
+        );
+        assert_eq!(
+            levels(json!({"xhigh": "high", "max": "max"})),
+            THINKING_LEVELS
+        );
+    }
+
+    #[test]
+    fn a_model_with_no_map_takes_up_to_high_and_one_without_reasoning_only_off() {
+        assert_eq!(
+            thinking_levels(&json!({"reasoning": true})),
+            ["off", "minimal", "low", "medium", "high"]
+        );
+        assert_eq!(thinking_levels(&json!({"reasoning": false})), ["off"]);
+        assert_eq!(
+            thinking_levels(&json!({"thinkingLevelMap": {"max": "max"}})),
+            ["off"]
+        );
+    }
+
+    #[test]
+    fn an_effort_goes_to_the_next_level_up_else_down() {
+        let some = ["low", "high"];
+        for (level, nearest) in [
+            ("off", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("xhigh", "high"),
+            ("max", "high"),
+        ] {
+            assert_eq!(clamp_level(level, &some), nearest, "{level}");
+        }
+        assert_eq!(clamp_level("xhigh", &["high", "max"]), "max");
+        assert_eq!(clamp_level("max", &["off"]), "off");
+    }
 
     /// Gentle Shell's `supportsOpenAIFast` list, provider included.
     #[test]
@@ -315,9 +461,14 @@ mod tests {
             provider: provider.into(),
             id: id.into(),
             name: id.into(),
-            reasoning: true,
+            thinking_levels: THINKING_LEVELS.to_vec(),
         };
-        for id in ["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"] {
+        for id in [
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        ] {
             assert!(model("openai", id).supports_fast(), "openai/{id}");
             assert!(
                 model("openai-codex", id).supports_fast(),
@@ -430,7 +581,7 @@ mod tests {
             provider: provider.into(),
             id: id.into(),
             name: name.into(),
-            reasoning: false,
+            thinking_levels: vec!["off"],
         }
     }
 

@@ -30,7 +30,7 @@ impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
     /// repaint at once (tests feed batches this way).
     #[cfg(test)]
-    pub(super) fn handle_batch(
+    pub(crate) fn handle_batch(
         &mut self,
         batch: impl IntoIterator<Item = Incoming>,
         window: &mut Window,
@@ -85,6 +85,7 @@ impl SessionView {
             }
             Incoming::Exited(code) => {
                 self.backend.status = BackendStatus::Exited(code);
+                self.identity.backend_gone();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
@@ -96,16 +97,58 @@ impl SessionView {
         }
     }
 
+    /// Pi emits no event when the session's model changes (an extension
+    /// fallback calling `setModel` only records it in the session); the next
+    /// assistant message names the model that answered. Another one means
+    /// the model chip's state is stale, so `get_state` is read again.
+    fn message_from_another_model(&self, message: &Value) -> bool {
+        let Some(current) = self.models.current.as_ref() else {
+            return false;
+        };
+        message["provider"]
+            .as_str()
+            .is_some_and(|provider| provider != current.provider)
+            || message["model"]
+                .as_str()
+                .is_some_and(|model| model != current.id)
+    }
+
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let answering = self.transcript.streaming_item();
-        let effects = self.transcript.apply(event);
-        if let Some(ix) = answering
-            && self.transcript.streaming_item() != Some(ix)
-        {
-            self.answer_finished(ix, cx);
+        if matches!(
+            event["type"].as_str(),
+            Some(
+                "agent_start"
+                    | "agent_settled"
+                    | "message_start"
+                    | "message_update"
+                    | "message_end"
+                    | "tool_execution_start"
+                    | "tool_execution_update"
+                    | "tool_execution_end"
+                    | "auto_retry_start"
+            )
+        ) {
+            self.history.live_changed();
         }
+        let effects = if let Some(live) = self.history.detached() {
+            let effects = live.apply(event);
+            self.transcript.running = live.running;
+            self.transcript.last_usage = live.last_usage;
+            effects
+        } else {
+            let answering = self.transcript.streaming_item();
+            let effects = self.transcript.apply(event);
+            if let Some(ix) = answering
+                && self.transcript.streaming_item() != Some(ix)
+            {
+                self.answer_finished(ix, cx);
+            }
+            effects
+        };
         match event["type"].as_str() {
-            Some("queue_update") => self.activity.queued = queued_count(event),
+            Some("queue_update") => {
+                self.activity.queue = gentle_core::message_queue::parse(event);
+            }
             Some("compaction_start") => {
                 self.usage.compacting = true;
                 self.usage.context_details_open = false;
@@ -145,7 +188,12 @@ impl SessionView {
                     }
                 }
             }
+            Some(pi_rpc::remote::RECORD_DROPPED) => {
+                let warning = language::text(cx, "session.events.record_dropped");
+                self.transcript.notice(NoticeLevel::Warning, warning);
+            }
             Some(pi_rpc::remote::RECONNECTING) => {
+                self.history.invalidate();
                 self.reconnecting = true;
                 self.waking = None;
                 self.wake_asked = false;
@@ -156,9 +204,15 @@ impl SessionView {
             Some("thinking_level_changed") => {
                 self.models.thinking = event["level"].as_str().unwrap_or("off").to_string();
             }
+            Some("message_start" | "message_end")
+                if event["message"]["role"] == "assistant"
+                    && self.message_from_another_model(&event["message"]) =>
+            {
+                self.refresh_model(cx);
+            }
             Some("bash_execution_update") => {
                 if let (Some(index), Some(delta)) = (self.active_shell, event["delta"].as_str()) {
-                    self.transcript.shell_output(index, delta);
+                    self.live_transcript().shell_output(index, delta);
                 }
             }
             Some("tool_execution_start") => {
@@ -210,11 +264,13 @@ impl SessionView {
             _ => {}
         }
         if effects.settled {
+            self.bound_live_history(cx);
             self.activity.phase = None;
-            self.activity.queued = 0;
+            self.activity.queue.clear();
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
+                self.identity.finished();
                 cx.emit(SessionEvent::Activity);
                 let active = window.is_window_active();
                 crate::features::alerts::fire(
@@ -225,8 +281,8 @@ impl SessionView {
             }
         }
         if effects.settled {
-            // Always once at turn end, whatever the tool calls scheduled.
-            self.refresh_git(cx);
+            // A read started before this turn ended may not include its last edits.
+            self.refresh_git_after(Some(Instant::now()), cx);
         } else if effects.files_touched {
             self.refresh_git_soon(cx);
         }
@@ -243,18 +299,21 @@ impl SessionView {
         if request.method.is_dialog() {
             if let Some(timeout) = request.timeout {
                 let id = request.id.clone();
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(timeout))
                         .await;
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let front = this.extension.dialogs.front().is_some_and(|d| d.id == id);
                         let open = this.extension.dialogs.len();
                         this.extension.dialogs.retain(|d| d.id != id);
+                        let expired = this.extension.dialogs.len() < open;
                         // Unanswered: Pi resolved it, and the devices hear so.
-                        if this.extension.dialogs.len() < open
-                            && let Some(link) = this.link()
-                        {
+                        if expired && let Some(link) = this.link() {
                             link.expire_ui(&id);
+                        }
+                        if front && expired {
+                            this.prepare_dialog(window, cx);
                         }
                         this.sync_chrome(cx);
                         cx.notify();
@@ -273,6 +332,19 @@ impl SessionView {
                 method: request.method,
             });
             if first {
+                if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
+                    // Tab titles, including restored ones, can be the first prompt.
+                    let name = if let Some(at) = &self.remote {
+                        format!("{} · {}", at.session, at.machine_name)
+                    } else {
+                        self.session_name
+                            .clone()
+                            .unwrap_or_else(|| crate::shared::ui::split_path(&self.cwd).1)
+                    };
+                    let attention = language::text(cx, "settings.general.status.needs_attention");
+                    let note = Notification::info(format!("{name} · {attention}"));
+                    window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
+                }
                 self.prepare_dialog(window, cx);
             }
             return;
@@ -317,17 +389,29 @@ impl SessionView {
                     }
                 }
             }
-            UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {
-                Some(text) => {
-                    if key == "gentle:mode" {
-                        self.mode = gentle_core::gentle_state::PermissionMode::from_status(&text);
+            UiMethod::SetStatus { key, text } => {
+                let text = text.filter(|t| !t.trim().is_empty());
+                // The permission mode decides things, so it is read exactly
+                // as sent: cleaning never turns another text into a mode.
+                if key == "gentle:mode"
+                    && let Some(text) = &text
+                {
+                    self.mode = gentle_core::gentle_state::PermissionMode::from_status(text);
+                }
+                // TUI-oriented agents color their status: what is shown is
+                // plain text, and one with nothing but styling is none.
+                match text
+                    .map(|t| gentle_core::text::plain(&t))
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    Some(text) => {
+                        self.extension.statuses.insert(key, text);
                     }
-                    self.extension.statuses.insert(key, text);
+                    None => {
+                        self.extension.statuses.remove(&key);
+                    }
                 }
-                None => {
-                    self.extension.statuses.remove(&key);
-                }
-            },
+            }
             UiMethod::SetWidget { key, lines, .. } => {
                 let lines = lines.filter(|l| !l.is_empty());
                 if key == gentle_core::genui::OUTCOME_WIDGET {
@@ -425,6 +509,7 @@ impl SessionView {
                     self.sync_design(cx);
                     self.sync_config(cx);
                     self.sync_output(cx);
+                    self.sync_voice(cx);
                 }
             }
             DesktopRoute::Supervision => {
@@ -457,6 +542,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Subscription => {
                 let applied = self.desktop.subscription_apply_decoded(decoded);
@@ -473,6 +559,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Design => {
                 let applied = self.desktop.design_apply_decoded(decoded);
@@ -489,6 +576,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Config => {
                 let applied = self.desktop.config_apply_decoded(decoded);
@@ -508,6 +596,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Output => {
                 let applied = self.desktop.output_apply_decoded(decoded);
@@ -516,6 +605,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Review => {
                 let applied = self.desktop.review_apply_decoded(decoded);
@@ -532,6 +622,26 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
+            }
+            DesktopRoute::Voice => {
+                let applied = self.desktop.voice_apply_decoded(decoded);
+                match applied.report.as_ref() {
+                    // Events were lost: the channel owns the get_snapshot
+                    // resync, and the status is read again behind it. The
+                    // record was already accepted, so it is never accepted
+                    // again.
+                    Some(desktop::voice::Report::OutOfOrderSequence) => {
+                        let sends = self.desktop.resync();
+                        self.send_desktop(sends, cx);
+                    }
+                    _ => self.apply_voice(applied, cx),
+                }
+                self.sync_voice(cx);
+                self.sync_supervision(cx);
+                self.sync_design(cx);
+                self.sync_config(cx);
+                self.sync_output(cx);
             }
             DesktopRoute::Reads => {
                 let applied = self.desktop.reads_apply_decoded(decoded);
@@ -540,6 +650,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Channel => {
                 let applied = self.desktop.ui_decoded(decoded);
@@ -550,6 +661,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
         }
         self.sync_review(cx);
@@ -624,26 +736,30 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
-    /// Point keyboard focus at the front dialog: its text field, or the
-    /// session itself so typing does not leak into the composer.
+    /// Initialize even off screen, but only move the keyboard within this
+    /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
-            Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
-            Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
-            Some(_) => {
-                window.focus(&self.focus_handle, cx);
-                return;
-            }
-            None => {
-                self.focus_composer(window, cx);
-                return;
-            }
+        let field = match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { placeholder, .. }) => Some((None, placeholder.clone())),
+            Some(UiMethod::Editor { prefill, .. }) => Some((prefill.clone(), None)),
+            _ => None,
         };
-        self.dialog_input.update(cx, |state, cx| {
-            state.set_value(text.unwrap_or_default(), window, cx);
-            state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
-            state.focus(window, cx);
-        });
+        if let Some((text, placeholder)) = field {
+            self.dialog_input.update(cx, |state, cx| {
+                state.set_value(text.unwrap_or_default(), window, cx);
+                state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
+            });
+        }
+        // A field focused and resolved in one batch isn't in the last rendered tree yet.
+        if self.focus_handle.contains_focused(window, cx)
+            || self
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            window.focus(&self.keyboard_target(cx), cx);
+        }
     }
 
     /// Answer the front dialog and show the next one.
@@ -679,43 +795,121 @@ impl SessionView {
         cx.notify();
     }
 
-    pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_after(None, cx);
+    }
+
+    fn git_folder(&self, cx: &App) -> Option<git::Folder> {
         // This computer's folder isn't the remote agent's: its own folder
         // there, when its machine runs git, else nothing.
-        let cwd = match &self.remote {
-            None => git::Folder::here(&self.cwd),
-            Some(at) => match crate::features::remote::session_folder(at, cx) {
-                Some(folder) => folder,
-                None => return,
-            },
+        match &self.remote {
+            None => Some(git::Folder::here(&self.cwd)),
+            Some(at) => crate::features::remote::session_folder(at, cx),
+        }
+    }
+
+    fn refresh_git_after(&mut self, after: Option<Instant>, cx: &mut Context<Self>) {
+        let Some(cwd) = self.git_folder(cx) else {
+            return;
         };
-        self.git.seq += 1;
-        self.git.at = Some(Instant::now());
+        let requested = Instant::now();
+        let (seq, after) = self.git.begin_refresh(after);
         cx.spawn(async move |this, cx| {
-            let (snapshot, repository) = cx
+            let (cwd, observed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let snapshot = git::snapshot(&cwd);
-                    let repository = snapshot
-                        .as_ref()
-                        .and_then(|_| git::toplevel(&cwd))
-                        .and_then(|top| git::repository_path(&cwd, &top));
-                    (snapshot, repository)
+                    let observed = git::observe(&cwd, after);
+                    (cwd, observed)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.git.snapshot = snapshot;
-                this.git.repository = repository;
-                cx.notify();
+                if this.git_folder(cx).as_ref() != Some(&cwd) || !this.git.accept_completion(seq) {
+                    return;
+                }
+                if let Some(read) = observed {
+                    this.apply_observation(read, cx);
+                } else if this.git.latest_scan.is_none_or(|last| requested > last) {
+                    this.git.latest_scan = Some(requested);
+                    if this.git.observed.take().is_some() {
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
     }
 
+    /// Nominate a prior match or a child with missing or changed scope. Only the
+    /// background check can confirm its inventory. Even an unchanged snapshot
+    /// must advance freshness so a delayed direct scan cannot replace it.
+    pub(crate) fn sidebar_git_candidate(
+        &self,
+        read: &git::Observation,
+        cx: &App,
+    ) -> Option<git::Folder> {
+        if self
+            .git
+            .latest_scan
+            .is_some_and(|last| last >= read.started)
+        {
+            return None;
+        }
+        let cwd = self.git_folder(cx)?;
+        if cwd == read.cwd {
+            return None;
+        }
+        let candidate = match &self.git.observed {
+            Some(old) if old.cwd != cwd || old.top != read.top => false,
+            Some(old) if old.same_inventory(read) => true,
+            // The parent's first index can replace a child's private scope.
+            _ => read.snapshot.is_some() && read.has_child_in_scope(&cwd),
+        };
+        (candidate && read.matches_backend(&cwd)).then_some(cwd)
+    }
+
+    /// Accept only a read made for this folder or freshly verified for it.
+    pub(crate) fn observe_sidebar_git(&mut self, read: &git::Observation, cx: &mut Context<Self>) {
+        let Some(cwd) = self.git_folder(cx) else {
+            return;
+        };
+        if cwd == read.cwd {
+            self.apply_observation(read.clone(), cx);
+        }
+    }
+
+    fn apply_observation(&mut self, read: git::Observation, cx: &mut Context<Self>) {
+        let old = self.git.observed.as_ref();
+        let stale = self
+            .git
+            .latest_scan
+            .is_some_and(|last| last >= read.started);
+        if stale || !read.matches_backend(&read.cwd) {
+            return;
+        }
+        self.git.latest_scan = Some(read.started);
+        // A failed scan is not a clean worktree. Keep dirty data only for
+        // the same inventory, without advancing its observation time.
+        if read.snapshot.is_none()
+            && old.is_some_and(|old| {
+                read.can_retain(old) && old.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
+            })
+        {
+            return;
+        }
+        let changed = self.git.snapshot() != read.snapshot.as_deref();
+        self.git.observed = Some(read);
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// [`Self::refresh_git`] at most once per [`GIT_REFRESH_INTERVAL`]: a
     /// call inside it defers one refresh to its end.
     fn refresh_git_soon(&mut self, cx: &mut Context<Self>) {
-        if self.git.scheduled {
+        // Even an ordinary refresh before the timer fires must see this edit.
+        self.git.required_after = Some(Instant::now());
+        if self.git.scheduled.is_some() {
+            self.git.scheduled = Some(self.git.seq);
             return;
         }
         let wait = git_refresh_wait(self.git.at.map(|at| at.elapsed()));
@@ -723,14 +917,12 @@ impl SessionView {
             self.refresh_git(cx);
             return;
         }
-        self.git.scheduled = true;
-        let seq = self.git.seq;
+        self.git.scheduled = Some(self.git.seq);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
-                this.git.scheduled = false;
-                // A refresh since (the turn ended) already covered it.
-                if this.git.seq == seq {
+                // Skip only if a refresh was requested after the latest edit.
+                if this.git.scheduled.take() == Some(this.git.seq) {
                     this.refresh_git(cx);
                 }
             });
@@ -773,7 +965,7 @@ impl SessionView {
             // the conversation for the agent.
             DiagramEvent::Send(command) => {
                 let surface = surface.clone();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, _, cx| {
                     surface.sent(result, cx);
                 });
             }
@@ -797,15 +989,14 @@ impl SessionView {
                 cx.notify();
             }
             DiagramEvent::Request(command) => {
-                let this = cx.entity().downgrade();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, this, cx| {
                     let note = match result {
                         Ok(()) => {
                             Notification::success(language::text(cx, "session.events.docs_asked"))
                         }
                         Err(error) => Notification::warning(error),
                     };
-                    let _ = this.update(cx, |this, cx| this.toast(note, cx));
+                    this.toast(note, cx);
                 });
             }
             DiagramEvent::OpenRef(code_ref) => {
@@ -890,10 +1081,9 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let command = self.genui.insert_command(template);
-        let this = cx.entity().downgrade();
-        self.run_extension_command(command, cx, move |result, cx| {
+        self.run_extension_command(command, cx, |result, this, cx| {
             if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| this.toast(Notification::warning(error), cx));
+                this.toast(Notification::warning(error), cx);
             }
         });
     }
@@ -908,7 +1098,8 @@ impl SessionView {
 /// `review_mode_changed`; output owns `get_job_output`/`get_subagent_thread`;
 /// reads owns
 /// `list_sessions`, `switch_session`, `get_usage_stats`,
-/// `get_update_status` and `get_status`; everything else belongs to the channel (probe,
+/// `get_update_status` and `get_status`; voice owns its five methods and
+/// `voice_update`; everything else belongs to the channel (probe,
 /// resync, `session_snapshot`, and every benign foreign/late record). The
 /// shared session then accepts the record exactly once, in the slice that
 /// owns it.
@@ -921,6 +1112,7 @@ pub(in crate::features::session) enum DesktopRoute {
     Review,
     Output,
     Reads,
+    Voice,
     Channel,
 }
 
@@ -990,6 +1182,15 @@ pub(in crate::features::session) fn route_desktop_widget(
                 Some(DesktopMethod::GetJobOutput) | Some(DesktopMethod::GetSubagentThread)
             ) {
                 DesktopRoute::Output
+            } else if matches!(
+                pending,
+                Some(DesktopMethod::VoiceStatus)
+                    | Some(DesktopMethod::VoiceInstall)
+                    | Some(DesktopMethod::VoiceStart)
+                    | Some(DesktopMethod::VoiceStop)
+                    | Some(DesktopMethod::VoiceCancel)
+            ) {
+                DesktopRoute::Voice
             } else if pending.is_some_and(desktop::reads::is_read) {
                 DesktopRoute::Reads
             } else {
@@ -1026,6 +1227,9 @@ pub(in crate::features::session) fn route_desktop_widget(
             if event.event == desktop::review::REVIEW_MODE_CHANGED =>
         {
             DesktopRoute::Review
+        }
+        Ok(Some(DesktopRecord::Event(event))) if event.event == desktop::voice::VOICE_UPDATE => {
+            DesktopRoute::Voice
         }
         _ => DesktopRoute::Channel,
     }
@@ -1070,12 +1274,6 @@ impl TurnActivity {
             gentle_core::gentle_state::upsert_job(&mut self.jobs, job, None);
         }
     }
-}
-
-/// Messages waiting behind the turn (`queue_update`).
-fn queued_count(event: &Value) -> usize {
-    let count = |key: &str| event[key].as_array().map_or(0, Vec::len);
-    count("steering") + count("followUp")
 }
 
 /// The text a shell tool's result carries: the command's output.
@@ -1137,8 +1335,53 @@ fn git_refresh_wait(since_last: Option<Duration>) -> Duration {
     })
 }
 
+impl super::state::GitStatus {
+    pub(super) fn snapshot(&self) -> Option<&git::GitSnapshot> {
+        self.observed.as_ref()?.snapshot.as_deref()
+    }
+
+    fn begin_refresh(&mut self, after: Option<Instant>) -> (u64, Option<Instant>) {
+        self.seq += 1;
+        self.at = Some(Instant::now());
+        self.required_after = self.required_after.max(after);
+        (self.seq, self.required_after)
+    }
+
+    fn accept_completion(&mut self, seq: u64) -> bool {
+        if seq <= self.applied_seq {
+            return false;
+        }
+        self.applied_seq = seq;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_refresh_overtaking_a_write_still_reads_the_edit() {
+        use crate::features::git;
+        let Some(repo) = git::tests::stat_dirty_repo("overtaking-write") else {
+            return;
+        };
+        let old = git::snapshot(&repo).unwrap();
+        assert!(!old.files.iter().any(|file| file.path == "same.txt"));
+        let pending = git::hold_inventory(git::toplevel(&repo).unwrap(), old);
+        std::fs::write(repo.join("same.txt"), "new content\n").unwrap();
+        let mut state = super::super::state::GitStatus::default();
+        let (write_seq, write) = state.begin_refresh(Some(std::time::Instant::now()));
+        let (latest, ordinary) = state.begin_refresh(None);
+        // The last request reaches the pool first, while the old scan is held.
+        let first = git::observe(&repo, ordinary).unwrap().snapshot.unwrap();
+        pending.join().unwrap();
+        let second = git::observe(&repo, write).unwrap().snapshot.unwrap();
+        std::fs::remove_dir_all(repo.path()).unwrap();
+        assert_eq!(state.seq, latest);
+        assert!(write_seq < latest);
+        assert!(second.files.iter().any(|file| file.path == "same.txt"));
+        assert_eq!(first, second);
+    }
+
     use std::time::Duration;
 
     use pi_rpc::desktop_rpc::{DesktopMethod, SCHEMA, WIDGET_KEY, decode_widget};
@@ -1147,12 +1390,28 @@ mod tests {
 
     use super::{
         DesktopRoute, GIT_REFRESH_INTERVAL, NotifyTarget, design_canvas, git_refresh_wait,
-        notice_level, notify_target, queued_count, route_desktop_widget, tool_design_canvas,
-        tool_output,
+        notice_level, notify_target, route_desktop_widget, tool_design_canvas, tool_output,
     };
     use crate::features::browser::CanvasNotice;
     use crate::features::session::state::TurnActivity;
     use gentle_core::transcript::NoticeLevel;
+
+    #[test]
+    fn git_completions_progress_during_edits_without_regressing() {
+        let mut git = super::super::state::GitStatus {
+            seq: 2,
+            ..Default::default()
+        };
+        // Each completion arrives with another request already pending.
+        assert!(git.accept_completion(1));
+        git.seq = 3;
+        assert!(git.accept_completion(2));
+        git.seq = 5;
+        assert!(git.accept_completion(4));
+        // Request 3 finishes after 4 has been displayed.
+        assert!(!git.accept_completion(3));
+        assert!(git.accept_completion(5));
+    }
 
     #[test]
     fn git_refreshes_are_spaced_out() {
@@ -1166,13 +1425,6 @@ mod tests {
             git_refresh_wait(Some(Duration::from_secs(9))),
             Duration::ZERO
         );
-    }
-
-    #[test]
-    fn queue_counts_steering_and_follow_ups() {
-        let event = json!({"type": "queue_update", "steering": ["a"], "followUp": ["b", "c"]});
-        assert_eq!(queued_count(&event), 3);
-        assert_eq!(queued_count(&json!({"type": "queue_update"})), 0);
     }
 
     #[test]
@@ -1334,6 +1586,58 @@ mod tests {
 
     fn record(value: Value) -> Vec<String> {
         vec![value.to_string()]
+    }
+
+    #[test]
+    fn voice_records_route_to_the_voice_slice() {
+        let response = widget(Some(record(json!({
+            "schema": SCHEMA,
+            "kind": "response",
+            "requestId": "desktop-1",
+            "ok": true,
+            "data": {"ok": true},
+        }))));
+        let decoded = decode_widget(&response);
+        for method in [
+            DesktopMethod::VoiceStatus,
+            DesktopMethod::VoiceInstall,
+            DesktopMethod::VoiceStart,
+            DesktopMethod::VoiceStop,
+            DesktopMethod::VoiceCancel,
+        ] {
+            assert!(
+                matches!(
+                    route_desktop_widget(&decoded, Some(method)),
+                    DesktopRoute::Voice
+                ),
+                "{method}"
+            );
+        }
+        // The voice event goes to the voice slice; an event no slice owns
+        // stays on the channel for sequencing and resync.
+        let voice_event = widget(Some(record(json!({
+            "schema": SCHEMA,
+            "kind": "event",
+            "seq": 1,
+            "event": "voice_update",
+            "data": {"installed": true, "installing": false, "download": null,
+                     "recording": false, "transcribing": false, "error": null},
+        }))));
+        assert!(matches!(
+            route_desktop_widget(&decode_widget(&voice_event), None),
+            DesktopRoute::Voice
+        ));
+        let foreign = widget(Some(record(json!({
+            "schema": SCHEMA,
+            "kind": "event",
+            "seq": 2,
+            "event": "telemetry_changed",
+            "data": {"enabled": false, "source": "", "reason": "", "toggle": "off", "locked": false},
+        }))));
+        assert!(matches!(
+            route_desktop_widget(&decode_widget(&foreign), None),
+            DesktopRoute::Channel
+        ));
     }
 
     #[test]

@@ -7,16 +7,19 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::workspaces::{ProjectSection, project_sections};
 
 mod accordion;
 mod bots;
 mod compact;
 mod keys;
+mod machine_spaces;
 mod machines;
 mod parts;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
+pub(super) use machine_spaces::MachineSpaces;
 
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
@@ -36,7 +39,10 @@ pub(super) struct TabEntry {
     pub pinned: bool,
     pub running: bool,
     pub needs_you: bool,
-    /// This machine's server lists one of its agents as stopped, failing.
+    /// A run ended in a pane nobody has seen since (issue #586).
+    pub done_unseen: bool,
+    /// The server of one of its agents, this machine's or another's, lists it
+    /// as stopped, failing.
     pub failed: bool,
     /// One of the tab's server sessions is listed asleep.
     pub asleep: bool,
@@ -48,13 +54,16 @@ pub(super) struct TabEntry {
 
 impl TabEntry {
     /// The kind icon carries the tab's state, like the horizontal strip:
-    /// amber when an agent needs you, the accent while one works, faint
-    /// while it sleeps (calm, never a warning).
+    /// amber when an agent needs you, the accent while one works, success
+    /// when a run ended unseen (unless the agent then stopped failing, which
+    /// its red dot reports), faint while it sleeps (calm, never a warning).
     pub fn tone(&self) -> Hsla {
         if self.needs_you {
             ui::warning()
         } else if self.running {
             ui::accent()
+        } else if self.done_unseen && !self.failed {
+            ui::success()
         } else if self.asleep {
             ui::faint()
         } else if self.shown {
@@ -67,9 +76,17 @@ impl TabEntry {
     /// The expanded navigator's inline loading, attention or failure
     /// indicator.
     pub fn status_dot(&self, reduce_motion: bool) -> Option<Div> {
-        expanded_agent_status(self.running, self.needs_you, reduce_motion)
-            .or_else(|| self.failed.then(failed_agent_status))
-            .or_else(|| self.asleep.then(asleep_agent_status))
+        use gentle_core::tab_attention::{RowStatus, row_status};
+        match row_status(self.needs_you, self.running, self.failed, self.done_unseen) {
+            Some(RowStatus::Failed) => Some(failed_agent_status()),
+            Some(RowStatus::Tab(_)) => expanded_agent_status(
+                self.running,
+                self.needs_you,
+                self.done_unseen,
+                reduce_motion,
+            ),
+            None => self.asleep.then(asleep_agent_status),
+        }
     }
 
     pub fn tooltip(&self, cx: &App) -> SharedString {
@@ -87,27 +104,36 @@ impl TabEntry {
     }
 }
 
-/// Keep the loading indicator in the same slot as the attention dot.
+/// Keep the loading indicator in the same slot as the attention dot:
+/// needs you > running > finished unseen (issue #586).
 /// No perimeter animation in expanded rows.
-fn expanded_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> Option<Div> {
-    if !running && !needs_you {
-        return None;
-    }
+fn expanded_agent_status(
+    running: bool,
+    needs_you: bool,
+    done_unseen: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    let status = gentle_core::tab_attention::tab_status(needs_you, running, done_unseen)?;
     let slot = h_flex()
         .flex_none()
         .size(rems(12. / 16.))
         .items_center()
         .justify_center();
-    Some(if needs_you {
-        slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::warning()))
-    } else if reduce_motion {
-        slot.child(
+    Some(match status {
+        gentle_core::tab_attention::TabStatus::NeedsYou => {
+            slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::warning()))
+        }
+        gentle_core::tab_attention::TabStatus::DoneUnseen => slot
+            .debug_selector(|| "agent-status-done".into())
+            .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::success())),
+        gentle_core::tab_attention::TabStatus::Running if reduce_motion => slot.child(
             Icon::new(IconName::Loader)
                 .xsmall()
                 .text_color(ui::accent()),
-        )
-    } else {
-        slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
+        ),
+        gentle_core::tab_attention::TabStatus::Running => {
+            slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
+        }
     })
 }
 
@@ -132,6 +158,64 @@ fn failed_agent_status() -> Div {
         .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::danger()))
 }
 
+/// What another machine's session row shows in the same slot: `tone`, as
+/// its server lists it, and over a quiet or sleeping one the run its open
+/// tab finished unseen ([`Workspace::finished_unseen`]).
+fn session_status(
+    tone: Option<gentle_core::remote_machines::Tone>,
+    finished: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    use gentle_core::remote_machines::Tone;
+    if finished && matches!(tone, None | Some(Tone::Asleep | Tone::Quiet)) {
+        return expanded_agent_status(false, false, true, reduce_motion);
+    }
+    tone_status(tone, reduce_motion)
+}
+
+/// What a session's `tone`, or that of the folded row over several
+/// ([`gentle_core::remote_machines::folder_tone`]), shows in the same slot.
+fn tone_status(
+    tone: Option<gentle_core::remote_machines::Tone>,
+    reduce_motion: bool,
+) -> Option<Div> {
+    use gentle_core::remote_machines::Tone;
+    match tone? {
+        Tone::Working => expanded_agent_status(true, false, false, reduce_motion),
+        Tone::Waiting => expanded_agent_status(false, true, false, reduce_motion),
+        Tone::Error => Some(failed_agent_status()),
+        Tone::Asleep => Some(asleep_agent_status()),
+        Tone::Quiet => None,
+    }
+}
+
+/// The words for what [`tone_status`] draws, for a screen reader.
+fn tone_text(tone: gentle_core::remote_machines::Tone, cx: &App) -> Option<String> {
+    use gentle_core::remote_machines::Tone;
+    let key = match tone {
+        Tone::Working => "workspace.sidebar.entry.working",
+        Tone::Waiting => "workspace.sidebar.entry.needs_you",
+        Tone::Error => "workspace.sidebar.entry.failed",
+        Tone::Asleep => "workspace.sidebar.entry.asleep",
+        Tone::Quiet => return None,
+    };
+    Some(language::text(cx, key))
+}
+
+/// A row over several sessions of another machine, described for a screen
+/// reader: its folder's `path`, which tells two of one name apart, and
+/// while folded the state its indicator shows (`tone`).
+fn folder_description(
+    path: &str,
+    tone: Option<gentle_core::remote_machines::Tone>,
+    cx: &App,
+) -> SharedString {
+    match tone.and_then(|tone| tone_text(tone, cx)) {
+        Some(state) => format!("{path} · {state}").into(),
+        None => path.to_owned().into(),
+    }
+}
+
 /// One workspace as the sidebar draws it.
 pub(super) struct SpaceEntry {
     pub index: usize,
@@ -144,7 +228,7 @@ pub(super) struct SpaceEntry {
 
 impl SpaceEntry {
     /// The workspace switcher's dot: amber when an agent needs you, the
-    /// accent while one works.
+    /// accent while one works, success when a run ended unseen.
     pub fn dot(&self, cx: &App) -> Option<(Hsla, String)> {
         if self.activity.needs_you > 0 {
             Some((
@@ -155,6 +239,11 @@ impl SpaceEntry {
             Some((
                 ui::accent(),
                 language::text(cx, "workspace.sidebar.entry.working"),
+            ))
+        } else if self.activity.done > 0 {
+            Some((
+                ui::success(),
+                language::text(cx, "workspace.sidebar.entry.done"),
             ))
         } else {
             None
@@ -249,6 +338,193 @@ impl Workspace {
             .collect()
     }
 
+    fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
+        project_sections(
+            self.spaces
+                .iter()
+                .map(|space| space.project_group.as_deref()),
+        )
+    }
+
+    fn toggle_sidebar_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self
+            .collapsed_project_groups
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.collapsed_project_groups.retain(|entry| entry != name);
+        } else {
+            self.collapsed_project_groups.push(name.to_string());
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// A project group's header: chevron, its badge or logo, name and
+    /// activity (seen even folded). A click folds it; right-click or the menu
+    /// button opens the group's menu; the plus opens a folder into it;
+    /// dropping a workspace on it adds that workspace.
+    fn project_group_row(
+        &self,
+        name: &str,
+        members: &[usize],
+        spaces: &[SpaceEntry],
+        expanded: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title: SharedString = name.to_string().into();
+        let hover: SharedString = format!("sidebar-project-{title}").into();
+        let working = members.iter().any(|&i| spaces[i].activity.working > 0);
+        let needs_you = members.iter().any(|&i| spaces[i].activity.needs_you > 0);
+        let done = members.iter().any(|&i| spaces[i].activity.done > 0);
+        // A folded group shows the current workspace's highlight for it.
+        let holds_current = !expanded && members.iter().any(|&i| spaces[i].current);
+        let mark = Mark::group(name, self.project_group_style(name));
+        let renaming = self.renaming_group(name);
+        let add_tooltip: SharedString = language::text(cx, "workspace.group.new_workspace").into();
+        let menu_tooltip: SharedString = language::text(cx, "workspace.group.menu").into();
+        let action = |id: &'static str, icon: IconName, tooltip: SharedString| {
+            h_flex()
+                .id(SharedString::from(format!("{id}-{title}")))
+                .flex_none()
+                .size(rems(22. / 16.))
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .invisible()
+                .group_hover(hover.clone(), |s| s.visible())
+                .hover(|d| d.bg(ui::surface_hover()))
+                .child(Icon::new(icon).xsmall().text_color(ui::muted()))
+                .tooltip(move |window, cx| ui::tooltip(tooltip.clone()).build(window, cx))
+        };
+        let (menu_name, add_name, drop_name, toggle_name, right_name) = (
+            title.clone(),
+            title.clone(),
+            title.clone(),
+            title.clone(),
+            title.clone(),
+        );
+        h_flex()
+            .id(hover.clone())
+            .group(hover.clone())
+            .relative()
+            .flex_none()
+            .rounded_md()
+            .h(rems(26. / 16.))
+            .gap_1p5()
+            .when(compact, |d| d.w(rems(28. / 16.)).justify_center())
+            .when(!compact, |d| d.w_full().min_w_0().pl(rems(4. / 16.)).pr_2())
+            .cursor_pointer()
+            .when(holds_current, |d| d.bg(ui::raised()))
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                let title = title.clone();
+                d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_sidebar_project(toggle_name.as_ref(), cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_project_menu(right_name.to_string(), event.position, window, cx);
+                }),
+            )
+            // Padded like a workspace row's chevron, so both line up.
+            .when(!compact, |d| {
+                d.child(
+                    h_flex().flex_none().px_1().child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    ),
+                )
+            })
+            .child(super::badge::workspace_avatar(&mark))
+            .when(!compact, |d| {
+                d.map(|d| {
+                    if renaming {
+                        d.child(self.group_rename_input(cx))
+                    } else {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::fg())
+                                .child(title.clone()),
+                        )
+                    }
+                })
+            })
+            .children(
+                expanded_agent_status(working, needs_you, done, cx.reduce_motion()).map(|dot| {
+                    if compact {
+                        dot.absolute().top(px(-2.)).right(px(-2.))
+                    } else {
+                        dot
+                    }
+                }),
+            )
+            .when(!compact, |d| {
+                d.child(
+                    action("project-add", IconName::Plus, add_tooltip.clone())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.add_workspace_to_group(add_name.to_string(), window, cx);
+                        })),
+                )
+                .child(
+                    action("project-menu", IconName::Ellipsis, menu_tooltip.clone()).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_menu(
+                                menu_name.to_string(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
+                )
+            })
+            // The rail has no room for the field: it floats beside the tile.
+            .when(compact && renaming, |d| {
+                d.child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            h_flex()
+                                .occlude()
+                                .ml(rems(32. / 16.))
+                                .w(rems(180. / 16.))
+                                .p_1()
+                                .rounded_md()
+                                .bg(ui::popover_bg())
+                                .border_1()
+                                .border_color(ui::border())
+                                .child(self.group_rename_input(cx)),
+                        ),
+                    )
+                    .with_priority(1),
+                )
+            })
+            .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
+            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
+                this.drop_workspace_on_group(drag.index, drop_name.as_ref(), window, cx);
+            }))
+            .into_any_element()
+    }
+
     /// The machine (its key) whose session a tab follows: such a tab lists
     /// under that machine, not under its workspace.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
@@ -257,6 +533,12 @@ impl Workspace {
         };
         let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
         session.remote_session().map(|at| at.machine.clone())
+    }
+
+    /// Whether open pane `id` shows a run finished unseen.
+    fn finished_unseen(&self, id: Option<PaneId>) -> bool {
+        id.and_then(|id| self.pane_status(id))
+            == Some(gentle_core::tab_attention::TabStatus::DoneUnseen)
     }
 
     /// The tabs of workspace `index`: built ones with their panes' titles and
@@ -268,7 +550,6 @@ impl Workspace {
             return Vec::new();
         };
         let current = index == self.current && self.selected_machine.is_none();
-        let failed = self.failed_here(cx);
         let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
@@ -291,6 +572,7 @@ impl Workspace {
                             pinned: tab.pinned,
                             running: false,
                             needs_you: false,
+                            done_unseen: false,
                             failed: false,
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
@@ -315,13 +597,10 @@ impl Workspace {
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
-                            failed: leaves.iter().any(|pane| {
-                                self.panes
-                                    .get(pane)
-                                    .and_then(|p| p.session.as_ref())
-                                    .and_then(|session| session.read(cx).served())
-                                    .is_some_and(|served| failed.iter().any(|id| id == served))
-                            }),
+                            done_unseen: leaves
+                                .iter()
+                                .any(|pane| self.panes.get(pane).is_some_and(|p| p.done_unseen)),
+                            failed: leaves.iter().any(|pane| self.pane_failed(*pane, cx)),
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
@@ -413,6 +692,9 @@ impl Workspace {
     ) -> AnyElement {
         let (space, index, id) = (tab.space, tab.index, tab.id);
         let row = row
+            .role(Role::Tab)
+            .aria_label(tab.title.clone())
+            .aria_selected(tab.shown)
             .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
             .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -454,9 +736,10 @@ impl Workspace {
                 .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
                     this.drop_pane_on_tab_list(drag.pane, index, window, cx);
                 }))
+                .test_support()
                 .into_any_element()
         } else {
-            row.into_any_element()
+            row.test_support().into_any_element()
         }
     }
 
@@ -513,12 +796,12 @@ impl Workspace {
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))
-            .tooltip(ui::with_action_keys(
-                &language::text(cx, "workspace.menu.new_workspace"),
+            .action_tooltip(
+                language::text(cx, "workspace.menu.new_workspace"),
                 &OpenWorkspaces,
                 None,
                 cx,
-            ))
+            )
             .on_click(cx.listener(|this, _, window, cx| this.open_workspace_switcher(window, cx)))
     }
 

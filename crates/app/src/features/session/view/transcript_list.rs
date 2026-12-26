@@ -121,6 +121,8 @@ const APPEAR_WINDOW: Duration = Duration::from_millis(300);
 /// rows are re-measured only from the first changed item on.
 pub(in crate::features::session) struct TranscriptList {
     state: ListState,
+    /// Retained across the list reset that installs a new page window.
+    pub(super) history_anchor: Option<ListOffset>,
     /// The rows `state` was last told about.
     shape: Shape,
     header: Option<HeaderKey>,
@@ -141,7 +143,7 @@ pub(in crate::features::session) struct TranscriptList {
     /// Items that render a step row right after another step row (see
     /// `follows_step`): their row drops the top padding.
     step_tight: HashSet<usize>,
-    /// Items inside a run of finished steps
+    /// Items inside a run of steps
     /// (`gentle_core::transcript::steps::step_run`), by transcript index:
     /// how each renders and estimates.
     groups: HashMap<usize, GroupRow>,
@@ -164,6 +166,9 @@ pub(in crate::features::session) struct TranscriptList {
     /// Whether thinking shows ([`super::super::thinking_view`]): the
     /// weights, runs and rows above were derived with it.
     thinking: bool,
+    /// Whether the turn was running when the runs above were derived: the
+    /// last one is live while it does.
+    running: bool,
 }
 
 /// Header, tail and footer rows, in the same "lines" as item weights.
@@ -179,12 +184,12 @@ const STEP_LINE_WEIGHT: f32 = 2.;
 /// steps only).
 const ROW_PAD_WEIGHT: f32 = 24. / 17.;
 
-/// How an item inside a run of finished steps renders.
+/// How an item inside a run of steps renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GroupRow {
-    /// The run's first step, folded: its row is the run's summary line.
+    /// The run's first item, folded: its row is the run's line.
     Summary,
-    /// The run's first step, unfolded: the summary line above its own row.
+    /// The run's first item, unfolded: the run's line above its own row.
     Open,
     /// Any other item of a folded run: no row at all.
     Hidden,
@@ -228,6 +233,7 @@ impl TranscriptList {
         state.set_follow_mode(FollowMode::Tail);
         Self {
             state,
+            history_anchor: None,
             shape,
             header: None,
             prepared: HashMap::new(),
@@ -246,6 +252,7 @@ impl TranscriptList {
             rail_stale: true,
             rem_size: None,
             thinking: true,
+            running: false,
         }
     }
 
@@ -258,6 +265,16 @@ impl TranscriptList {
     /// derived again: [`Self::prepare`] from the first).
     pub(super) fn set_thinking(&mut self, shown: bool) -> bool {
         std::mem::replace(&mut self.thinking, shown) != shown
+    }
+
+    /// Note whether the turn runs; whether that changed (the last run of
+    /// steps must then be derived again).
+    pub(super) fn set_running(&mut self, running: bool) -> bool {
+        std::mem::replace(&mut self.running, running) != running
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.running
     }
 
     /// The transcript was replaced: indices name other items now.

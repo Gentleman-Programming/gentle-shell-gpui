@@ -22,22 +22,35 @@ const TILE_HEIGHT: f32 = 28.;
 const SESSION_HEIGHT: f32 = 24.;
 const GROUP_GAP: f32 = 6.;
 
-/// Compact tiles use the perimeter for both working and attention states.
-/// Attention takes priority: a steady warning outline, without a dot.
-fn compact_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> Option<Div> {
-    if needs_you {
-        Some(
+/// Compact tiles use the perimeter for working, attention and finished
+/// states. Attention takes priority: a steady warning outline, without a
+/// dot; a run ended unseen keeps a steady success outline (issue #586).
+fn compact_agent_status(
+    running: bool,
+    needs_you: bool,
+    done_unseen: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    match gentle_core::tab_attention::tab_status(needs_you, running, done_unseen)? {
+        gentle_core::tab_attention::TabStatus::NeedsYou => Some(
             div()
                 .absolute()
                 .inset_0()
                 .rounded(rems(6. / 16.))
                 .border_1()
                 .border_color(ui::warning()),
-        )
-    } else if running {
-        Some(ui::tab_work_orbit(rems(6. / 16.), reduce_motion))
-    } else {
-        None
+        ),
+        gentle_core::tab_attention::TabStatus::Running => {
+            Some(ui::tab_work_orbit(rems(6. / 16.), reduce_motion))
+        }
+        gentle_core::tab_attention::TabStatus::DoneUnseen => Some(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(rems(6. / 16.))
+                .border_1()
+                .border_color(ui::success().opacity(0.65)),
+        ),
     }
 }
 
@@ -60,8 +73,28 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces(cx) {
-            let index = space.index;
+        let spaces = self.sidebar_spaces(cx);
+        let sections = self.sidebar_project_sections();
+        let entries = sections.iter().flat_map(|section| {
+            let members = section.visible_members(&self.collapsed_project_groups, false);
+            let header = match section {
+                ProjectSection::Workspace(_) => None,
+                ProjectSection::Group { name, members: all } => {
+                    Some(Err((*name, all.as_slice(), !members.is_empty())))
+                }
+            };
+            header.into_iter().chain(members.iter().copied().map(Ok))
+        });
+        for entry in entries {
+            let index = match entry {
+                Ok(index) => index,
+                Err((name, members, expanded)) => {
+                    list = list
+                        .child(self.project_group_row(name, members, &spaces, expanded, true, cx));
+                    continue;
+                }
+            };
+            let space = &spaces[index];
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);
@@ -79,6 +112,11 @@ impl Workspace {
             let folded = (!open).then_some(&space.activity);
             let row = h_flex()
                 .id(("compact-workspace", index))
+                .debug_selector(move || format!("compact-workspace-{index}"))
+                .role(Role::Button)
+                .aria_label(space.name.clone())
+                .aria_expanded(open)
+                .aria_toggled(space.current.into())
                 .relative()
                 .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 .w(rems(TILE_WIDTH / 16.))
@@ -119,6 +157,7 @@ impl Workspace {
                     compact_agent_status(
                         activity.working > 0,
                         activity.needs_you > 0,
+                        activity.done > 0,
                         cx.reduce_motion(),
                     )
                 }))
@@ -127,6 +166,8 @@ impl Workspace {
                         ui::warning()
                     } else if activity.working > 0 {
                         ui::accent()
+                    } else if activity.done > 0 {
+                        ui::success()
                     } else {
                         ui::muted()
                     };
@@ -150,7 +191,8 @@ impl Workspace {
                             .text_color(tone)
                             .child(space.tabs.to_string()),
                     )
-                });
+                })
+                .test_support();
             list = list.child(row);
             if !open {
                 continue;
@@ -171,6 +213,7 @@ impl Workspace {
                                     pane.item.kind,
                                     pane.running,
                                     pane.needs_you,
+                                    pane.done_unseen,
                                 ))
                             })
                             .collect(),
@@ -178,32 +221,35 @@ impl Workspace {
                             .layout
                             .leaves()
                             .iter()
-                            .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false))
+                            .map(|pane| {
+                                (None, saved_title(pane, cx), pane.kind, false, false, false)
+                            })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, running, needs_you)) in
+                    for (leaf, (pane, title, kind, running, needs_you, done_unseen)) in
                         entries.into_iter().enumerate()
                     {
+                        use gentle_core::tab_attention::{TabStatus, tab_status};
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
                         let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
-                        let color = if needs_you {
-                            ui::warning()
-                        } else if running {
-                            ui::accent()
-                        } else if asleep {
-                            ui::faint()
-                        } else if selected {
-                            ui::fg()
-                        } else {
-                            ui::muted()
+                        let color = match tab_status(needs_you, running, done_unseen) {
+                            Some(TabStatus::NeedsYou) => ui::warning(),
+                            Some(TabStatus::Running) => ui::accent(),
+                            Some(TabStatus::DoneUnseen) => ui::success(),
+                            None if asleep => ui::faint(),
+                            None if selected => ui::fg(),
+                            None => ui::muted(),
                         };
                         let tip: SharedString =
                             format!("{} · {} · {}", space.name, number, title).into();
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .role(Role::Tab)
+                                .aria_label(title)
+                                .aria_selected(selected)
                                 .relative()
                                 .when(leaf == 0, |d| {
                                     d.child(self.track_tab_row(tab_id, TabListKind::Rail))
@@ -234,6 +280,7 @@ impl Workspace {
                                 .children(compact_agent_status(
                                     running,
                                     needs_you,
+                                    done_unseen,
                                     cx.reduce_motion(),
                                 ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -252,7 +299,8 @@ impl Workspace {
                                         this.spaces[index].active = tab_index;
                                         this.switch_workspace(index, window, cx);
                                     }
-                                })),
+                                }))
+                                .test_support(),
                         );
                     }
                     continue;
@@ -288,6 +336,7 @@ impl Workspace {
                     .children(compact_agent_status(
                         tab.running,
                         tab.needs_you,
+                        tab.done_unseen,
                         cx.reduce_motion(),
                     ))
                     .when_some(
@@ -314,6 +363,11 @@ impl Workspace {
             list = list.child(
                 h_flex()
                     .id(("compact-add-session", index))
+                    .role(Role::Button)
+                    .aria_label(language::text(
+                        cx,
+                        "workspace.sidebar.new_agent_or_terminal_short",
+                    ))
                     .mt_px()
                     .w(rems(TILE_WIDTH / 16.))
                     .h(rems(SESSION_HEIGHT / 16.))
@@ -338,7 +392,10 @@ impl Workspace {
                             this.open_workspace_add_menu(index, event.position, window, cx);
                         }),
                     )
-                    .child(Icon::new(IconName::Plus).small().text_color(ui::muted())),
+                    // Lets a screen reader click it (see `parts.rs`).
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Icon::new(IconName::Plus).small().text_color(ui::muted()))
+                    .test_support(),
             );
         }
 
@@ -348,7 +405,7 @@ impl Workspace {
             .gap_1()
             .py_2()
             .when(can_expand, |d| {
-                d.child(self.sidebar_compact_button(true, cx))
+                d.child(self.sidebar_compact_button(true, cx).test_support())
             })
             .child(list)
             .child(Self::new_workspace_button(

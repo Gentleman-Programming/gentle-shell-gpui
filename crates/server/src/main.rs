@@ -36,11 +36,14 @@ mod activations;
 mod assignments;
 mod bots;
 mod bridge;
+mod earlier;
 mod engram;
 mod exec;
 mod files;
+mod history;
 mod host;
 mod hub;
+mod images;
 mod local;
 mod login;
 mod notify;
@@ -50,10 +53,13 @@ mod push;
 mod role;
 mod rpc;
 mod saved;
+mod scene;
 mod service;
 mod tailnet;
 #[cfg(unix)]
 mod terminal;
+mod theme;
+mod uploads;
 mod web;
 
 use std::process::ExitCode;
@@ -136,7 +142,11 @@ fn main() -> ExitCode {
 fn run(command: &str) -> anyhow::Result<()> {
     let paths = paths::Paths::resolve()?;
     match command {
-        "run" => host::serve(&paths, &options()?),
+        "run" => {
+            service::drop_forwarded_agent();
+            service::use_installed_path();
+            host::serve(&paths, &options()?)
+        }
         "start" => service::start(&paths, &options()?).map(|started| {
             let endpoint = paths.endpoint.display();
             if started {

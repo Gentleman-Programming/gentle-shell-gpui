@@ -169,7 +169,7 @@ Streaming Markdown, collapsible thinking, and tool cards (`Edit path +12 −3`, 
 
 - **A composer that steers**: Enter sends, or steers the agent while it runs; Esc twice or `⌘.` stops it; `!cmd` runs a shell command; `@` finds files; `/` lists commands and skills.
 - **Attachments**: files and images by 📎, paste or drag and drop; long pastes fold into a chip.
-- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or six other looks).
+- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or six other looks). Turn on **Task notices** to get a notification when a task finishes. Blocked tasks stay on the list without a notification.
 - **Effort with a show**: each thinking level plays its own surge over the window, up to Gentle Shell's rose bursting out at max.
 
 **[Docs →](docs/features.md#the-conversation)**
@@ -211,7 +211,7 @@ When a diagram, a table or a form beats a text answer, the agent shows one right
 Everything Gentle Shell lets you decide in the terminal, on native screens.
 
 - **Agents (`⌘⇧A`)**: every helper live, with its model, tokens, cost and thread, and a Stop button; background jobs in their own tab.
-- **Profiles**: model, effort and Fast tier per agent, saved through Gentle Shell itself.
+- **Profiles**: a searchable library; model, effort and Fast per job, per agent or for all of them at once, saved through Gentle Shell itself.
 - **Permissions**: Normal, Auto, YOLO or Super YOLO, applied to the live session; review mode (receipt-driven development) one click away.
 - **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does.
 - **Usage & stats**: subscription windows and local token and cost stats.
@@ -302,7 +302,7 @@ flowchart LR
 Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission mode, persona, MCP and packages) in one Configuration screen, plus the app's own look.
 
 - **Themes and glass**: Gentle Shell's themes, your Pi themes and popular terminal schemes, with transparency, opacity and interface size.
-- **Animated backgrounds**: live scenes behind the glass (13 ship, from koi ponds to neon rain), or ask an agent to write one.
+- **Animated backgrounds**: live scenes and GPU-drawn landscapes behind the glass, from koi ponds to northern lights, or ask an agent to write one.
 - **Music (♪)**: endless music composed live by gentle-stream, from lo-fi to chiptune.
 - **Water reminder**: every so often, pixel drops fill a glass to remind you to drink some water.
 
@@ -328,7 +328,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
 | **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
 
-To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app.
+To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app. Windows files are not signed yet: see the [code signing policy](docs/code-signing-policy.md), [privacy](docs/privacy.md) and [how to uninstall](docs/install.md#uninstall).
 
 ---
 
@@ -340,7 +340,7 @@ On first launch a setup screen checks what the app needs: Node.js, Gentle Shell 
 
 ### From source
 
-Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.md#requirements)).
+Needs Gentle Shell, Node.js and Rust 1.100 or newer ([requirements](docs/install.md#requirements)).
 
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
@@ -372,6 +372,8 @@ cargo run --release -- .
 | [Architecture](docs/architecture.md) | Boundaries, dependency rules, testing, and where each thing goes. |
 | [Design system](docs/design-system.md) | Colors, typography, components, animations and screen patterns. |
 | [Integrations](docs/integrations.md) | How the app talks to Gentle Shell and other services. |
+| [Code signing policy](docs/code-signing-policy.md) | What gets signed, who approves it, and the current status. |
+| [Privacy](docs/privacy.md) | What leaves your computer and how to turn off telemetry. |
 | [Development](docs/development.md) | Building, isolated testing, CI and releases. |
 | [Decisions (ADRs)](docs/adr/) | Why things are the way they are. |
 | [AGENTS.md](AGENTS.md) | The short entry point for new developers and AI agents. |
@@ -438,4 +440,4 @@ Everyone who has committed to this repository is credited in [CREDITS.md](CREDIT
   <img src="https://img.shields.io/badge/License-MIT-F095C8?style=for-the-badge&labelColor=1A1218" alt="MIT License">
 </p>
 
-> **Trademark notice:** The gentle-shell™ and gentle-pi™ names and associated logos are trademarks of Alan Buscaglia. The MIT License applies to the code; it does not permit implying endorsement or official affiliation. See Gentle Shell's [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).
+> **Trademark notice:** The gentle-shell™ and gentle-pi™ names and associated logos are trademarks of Alan Buscaglia. The [MIT License](LICENSE) applies to the code; it does not permit implying endorsement or official affiliation. See Gentle Shell's [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).
