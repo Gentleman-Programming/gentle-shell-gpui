@@ -3,6 +3,7 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod first_prompt;
 mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
