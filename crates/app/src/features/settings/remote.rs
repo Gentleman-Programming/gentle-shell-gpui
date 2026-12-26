@@ -1072,6 +1072,10 @@ impl SettingsView {
         {
             return;
         }
+        // The preview gateway's route, beside the phone's, is not in its way.
+        let gateway = remote::get(cx)
+            .and_then(|state| state.web()?.gateway.as_ref())
+            .map(|gateway| gateway.port);
         let generation = self.remote.phone_checks.start(target.clone());
         self.remote.phone_task = Some(cx.spawn(async move |this, cx| {
             let upstream = target.clone();
@@ -1079,8 +1083,14 @@ impl SettingsView {
                 .background_executor()
                 .spawn(async move {
                     pi_rpc::remote::phone_serve::probe_diagnosed(|status, node| {
+                        let status = match gateway {
+                            Some(gateway) => {
+                                pi_rpc::remote::phone_serve::without_gateway_routes(status, gateway)
+                            }
+                            None => status.to_string(),
+                        };
                         gentle_core::phone_serve::diagnose_current_https_url(
-                            status, &upstream, node,
+                            &status, &upstream, node,
                         )
                     })
                 })
@@ -2011,3 +2021,55 @@ fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
 mod notice_alignment_tests;
 #[cfg(test)]
 mod phone_access_tests;
+
+#[cfg(test)]
+mod previews_tests {
+    use gentle_core::phone_serve::ServeError;
+    use serde_json::{Value, json};
+
+    const NODE: &str = r#"{"BackendState":"Running","Self":{"DNSName":"studio.example.ts.net."}}"#;
+    const PHONE: &str = "http://127.0.0.1:47472/prefix";
+
+    /// The phone's route on 443 and the gateway's on 8444, as the two
+    /// `tailscale serve --bg` commands leave them.
+    fn both() -> Value {
+        json!({
+            "TCP": {"443": {"HTTPS": true}, "8444": {"HTTPS": true}},
+            "Web": {
+                "studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}},
+                "studio.example.ts.net:8444":
+                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}
+            }
+        })
+    }
+
+    #[test]
+    fn the_phone_route_is_verified_beside_the_gateway_route() {
+        use gentle_core::phone_serve::diagnose_current_https_url;
+        use pi_rpc::remote::phone_serve::without_gateway_routes;
+        let status = both().to_string();
+        // Two routes on this node: the phone's alone can't be told apart.
+        assert_eq!(
+            diagnose_current_https_url(&status, PHONE, NODE),
+            Err(ServeError::Unsafe)
+        );
+        let phone = without_gateway_routes(&status, 47473);
+        assert_eq!(
+            diagnose_current_https_url(&phone, PHONE, NODE),
+            Ok("https://studio.example.ts.net/".into())
+        );
+        // Only a route that is the gateway's alone is left out.
+        let mut extra = both();
+        extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
+            json!({"Proxy": "http://127.0.0.1:1"});
+        let extra = extra.to_string();
+        assert_eq!(
+            diagnose_current_https_url(&without_gateway_routes(&extra, 47473), PHONE, NODE),
+            Err(ServeError::Unsafe)
+        );
+        assert_eq!(
+            diagnose_current_https_url(&without_gateway_routes(&status, 47474), PHONE, NODE),
+            Err(ServeError::Unsafe)
+        );
+    }
+}

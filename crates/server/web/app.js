@@ -1156,7 +1156,7 @@ function route(acknowledgedWorkspace) {
   }
   view?.leave?.();
   view = null;
-  let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
+  let lang = ['bots', 'all-bots', 'previews', 'preview'].includes(parts[0]) ? botLang : 'en';
   if (workspace) {
     view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4], acknowledgedWorkspace);
     lang = botLang;
@@ -1178,6 +1178,8 @@ function route(acknowledgedWorkspace) {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
+  else if (parts[0] === 'previews') view = previewsScreen();
+  else if (previewTarget(parts)) view = previewScreen(previewTarget(parts));
   else {
     view = inbox(parts[0] === 'spaces' && parts.length === 1);
     lang = botLang;
@@ -1192,8 +1194,8 @@ function backLink(href = '#/', label = 'Back to Inbox') {
   return h('a', { class: 'back', href, 'aria-label': label }, icon('back'));
 }
 
-function navbar(title) {
-  return h('header', { class: 'navbar' }, backLink(), h('h1', { tabindex: '-1' }, title), h('span', { class: 'pad' }));
+function navbar(title, backLabel) {
+  return h('header', { class: 'navbar' }, backLink('#/', backLabel), h('h1', { tabindex: '-1' }, title), h('span', { class: 'pad' }));
 }
 
 // Replace a region's children, keeping focus on the element with the same
@@ -2186,6 +2188,7 @@ export function sectionLinks(texts) {
   return [
     texts && sectionLink('#/all-bots', 'agents', texts['bots.title']),
     sectionLink('#/machines', 'server', ui('nav_machines'), { 'aria-label': ui('machines_label') }),
+    sectionLink('#/previews', 'desk', ui('nav_previews'), { 'aria-label': ui('previews_label') }),
     sectionLink('#/stats', 'chart', ui('nav_stats'), { 'aria-label': ui('stats_label') }),
     sectionLink('#/settings', 'gear', ui('nav_settings')),
   ].filter(Boolean);
@@ -5951,6 +5954,246 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
+// Previews: the web servers a project starts on a machine
+// (api/previews), opened through the host's preview gateway: a page of its own
+// origin that selects the target and proxies it, so HMR works untouched.
+
+const PREVIEW_REFRESH = 5000;
+const validPort = (n) => Number.isInteger(n) && n > 0 && n < 65536;
+
+// The route of one preview: a server's port.
+export const previewHref = (machine, port) => `#/preview/${encodeURIComponent(machine)}/${port}`;
+
+// What `#/preview/<machine>/<port>` points at, or null.
+export function previewTarget(parts) {
+  if (parts?.[0] !== 'preview' || !parts[1] || parts.length !== 3) return null;
+  const port = /^\d{1,5}$/.test(parts[2]) ? Number(parts[2]) : 0;
+  return validPort(port) ? { machine: parts[1], port } : null;
+}
+
+// The gateway page that selects a preview and goes to it; null while the
+// gateway has no URL the phone can reach (it is not published yet).
+// `key` is the gateway's (api/previews' `gateway.key`): the gateway opens a
+// preview only with it, and keeps it in a cookie the page can't read.
+export function previewOpenUrl(gatewayUrl, machine, port, key) {
+  if (typeof gatewayUrl !== 'string' || !/^https?:\/\/[^/]/i.test(gatewayUrl) || !validPort(port)) return null;
+  const keyed = typeof key === 'string' && key ? `&key=${encodeURIComponent(key)}` : '';
+  return `${gatewayUrl.replace(/\/+$/, '')}/__gentle/open?machine=${encodeURIComponent(machine)}&port=${port}${keyed}`;
+}
+
+// api/previews as the screens draw it; anything malformed is left out. The
+// gateway's `error` says why nothing opens, with no URL nor command then. A
+// server keeps its page `title`, its package's (or folder's) `name`, its
+// short `command` and its `process`, each text or null.
+export function previewsModel(data) {
+  const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const gateway = { url: text(data?.gateway?.url), command: text(data?.gateway?.command) || '', key: text(data?.gateway?.key), error: text(data?.gateway?.error) };
+  const machines = (Array.isArray(data?.machines) ? data.machines : []).filter((m) => text(m?.machine)).map((m) => ({
+    machine: m.machine,
+    name: text(m.name) || m.machine,
+    servers: (Array.isArray(m.servers) ? m.servers : []).filter((x) => validPort(x?.port))
+      .map((x) => ({ port: x.port, title: text(x.title), name: text(x.name), command: text(x.command), process: text(x.process) }))
+      .sort((a, b) => a.port - b.port),
+    error: text(m.error),
+  }));
+  return { gateway, machines, empty: machines.every((m) => !m.servers.length && !m.error) };
+}
+
+// What a server's row says: its page title, else its name, else its process,
+// as its main line (null: the screen names it by its port); then its name,
+// command and `:port`, without the main line again, as its detail.
+export function previewServerLines(server) {
+  const main = server.title || server.name || server.process || null;
+  const parts = [server.name, server.command, main ? `:${server.port}` : null].filter((part) => part && part !== main);
+  return { main, detail: parts.length ? parts.join(' · ') : null };
+}
+
+// The server answered that it has no previews at all: one from before them.
+export function previewsMissing(error) {
+  return error?.status === 404;
+}
+
+function previewsUnavailable() {
+  return h('div', { class: 'empty' },
+    h('span', { class: 'tile' }, icon('off')),
+    h('h2', {}, ui('previews_unavailable_title')),
+    h('p', {}, ui('previews_unavailable_body')));
+}
+
+// Why the gateway opens nothing: it doesn't serve, or can't be reached
+// safely (`error`); else how to publish it, with its command to copy.
+function previewsSetup(gateway) {
+  if (gateway.error) return h('p', { class: 'err', role: 'alert' }, ui('previews_gateway_failed', { error: gateway.error }));
+  return h('section', { class: 'pv-setup' },
+    h('h2', { class: 'label eyebrow' }, ui('previews_setup_title')),
+    h('p', { class: 'hint' }, ui('previews_setup_body')),
+    gateway.command ? h('div', { class: 'md' }, markdown(`\`\`\`\n${gateway.command}\n\`\`\``)) : null);
+}
+
+const previewsLoading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('previews_loading'));
+
+// One row of a list of previews: a link when it can be opened.
+function previewRow(href, name, detail, key) {
+  const content = [h('span', { class: 'oi' }, icon('desk')), h('span', { class: 'ol' }, h('b', {}, name), detail ? h('span', {}, detail) : null)];
+  return h('li', {}, href
+    ? h('a', { class: 'opt', href, 'data-key': key }, content, icon('chev', 'go'))
+    : h('div', { class: 'opt' }, content));
+}
+
+// Reads api/previews now and, while `repeat()`, every few seconds with the app
+// in front; `onData(model)` or `onError(error)` with each answer, until `stop`.
+function previewsFeed({ onData, onError, repeat = () => true }) {
+  let left = false;
+  let busy = false;
+  async function load() {
+    if (busy || left) return;
+    busy = true;
+    let data = null;
+    let failed = null;
+    try {
+      data = previewsModel(await request('api/previews'));
+    } catch (error) {
+      failed = error;
+    }
+    busy = false;
+    if (left) return;
+    if (failed) onError(failed);
+    else onData(data);
+  }
+  const stopTimer = every(PREVIEW_REFRESH, () => {
+    if (document.visibilityState !== 'hidden' && repeat()) load();
+  });
+  load();
+  return {
+    load,
+    stop() {
+      left = true;
+      stopTimer();
+    },
+  };
+}
+
+export function previewsScreen() {
+  const body = h('div', { class: 'scroll' });
+  const shown = { model: null, missing: false, error: '' };
+  screen.replaceChildren(navbar(ui('previews_title'), ui('back_to_inbox')), h('main', {}, body));
+
+  // A machine's servers; links only once the gateway has a URL.
+  function machineBlock(m, gateway) {
+    const rows = m.servers.map((x) => {
+      const { main, detail } = previewServerLines(x);
+      const href = previewOpenUrl(gateway.url, m.machine, x.port) ? previewHref(m.machine, x.port) : null;
+      return previewRow(href, main || ui('preview_port', { port: x.port }), detail, `pv-${m.machine}-${x.port}`);
+    });
+    return h('section', {},
+      h('h2', { class: 'label eyebrow mhead' }, icon('server'), m.name),
+      m.error ? h('p', { class: 'err', role: 'alert' }, ui('previews_machine_failed', { error: m.error })) : null,
+      rows.length ? h('ul', { class: 'opts' }, rows) : m.error ? null : h('p', { class: 'hint' }, ui('previews_none_here')));
+  }
+
+  function draw() {
+    const { model, missing, error } = shown;
+    if (missing) return refill(body, previewsUnavailable());
+    if (!model && error) {
+      return refill(body, [h('p', { class: 'err', role: 'alert' }, ui('previews_failed', { error })),
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => feed.load() }, ui('previews_retry'))]);
+    }
+    if (!model) return refill(body, previewsLoading());
+    refill(body, [
+      error ? h('p', { class: 'err', role: 'alert' }, ui('previews_failed', { error })) : null,
+      model.gateway.url ? null : previewsSetup(model.gateway),
+      model.empty
+        ? h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('desk')), h('h2', {}, ui('previews_empty_title')), h('p', {}, ui('previews_empty_body')))
+        : model.machines.map((m) => machineBlock(m, model.gateway)),
+    ]);
+  }
+
+  draw();
+  const feed = previewsFeed({
+    onData(model) {
+      Object.assign(shown, { model, missing: false, error: '' });
+      draw();
+    },
+    onError(error) {
+      if (previewsMissing(error)) Object.assign(shown, { model: null, missing: true, error: '' });
+      else shown.error = error.message;
+      draw();
+    },
+  });
+  return { revive: feed.load, leave: feed.stop };
+}
+
+// Line icons the page's sprite lacks.
+const lineIcon = (...paths) => s('svg', { class: 'i', 'aria-hidden': 'true', viewBox: '0 0 24 24' }, paths.map((d) => s('path', { d })));
+const reloadIcon = () => lineIcon('M20 12a8 8 0 1 1-2.34-5.66', 'M20 4v5h-5');
+const externalIcon = () => lineIcon('M14 4h6v6M20 4l-9 9', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5');
+
+// One preview ({machine, port}), full screen: the gateway's page for it in a
+// frame. Until it can open it says why, reading again; once open its page is
+// left alone, read again only by Reload or on coming back to the app, which
+// say if the gateway stopped meanwhile.
+export function previewScreen(target) {
+  const fallback = ui('preview_port', { port: target.port });
+  const title = h('h1', { tabindex: '-1' }, fallback);
+  const body = h('div', { class: 'pv' });
+  let url = null;
+  let frame = null;
+  let said = null; // what `say` shows, not drawn (nor announced) again
+  // The frame is another origin: opening it again is its reload, and it
+  // selects this preview again should another one have been opened since.
+  const reload = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('preview_reload'), disabled: true,
+    onclick() {
+      if (!frame) return;
+      frame.setAttribute('src', url);
+      feed.load();
+    } }, reloadIcon());
+  const open = h('a', { class: 'iconbtn', target: '_blank', rel: 'noopener', 'aria-label': ui('preview_open_tab'), hidden: true }, externalIcon());
+  screen.replaceChildren(
+    h('header', { class: 'navbar' }, h('a', { class: 'back', href: '#/previews', 'aria-label': ui('preview_back') }, icon('back')), title, reload, open),
+    h('main', {}, body),
+  );
+  refill(body, previewsLoading());
+
+  const say = (what, draw) => {
+    if (said === what) return;
+    said = what;
+    refill(body, h('div', { class: 'scroll' }, draw()));
+  };
+  const feed = previewsFeed({
+    repeat: () => !frame,
+    onData(model) {
+      const machine = model.machines.find((m) => m.machine === target.machine);
+      const server = machine?.servers.find((x) => x.port === target.port);
+      const name = server && previewServerLines(server).main;
+      title.textContent = name || fallback;
+      const next = previewOpenUrl(model.gateway.url, target.machine, target.port, model.gateway.key);
+      open.hidden = !next;
+      if (!next) {
+        reload.setAttribute('disabled', '');
+        frame = null;
+        return say(JSON.stringify(model.gateway), () => previewsSetup(model.gateway));
+      }
+      reload.removeAttribute('disabled');
+      open.setAttribute('href', next);
+      if (!frame) {
+        said = null;
+        frame = h('iframe', { class: 'pv-frame', src: next });
+        refill(body, frame);
+      } else if (next !== url) frame.setAttribute('src', next);
+      frame.setAttribute('title', name || fallback);
+      url = next;
+    },
+    onError(error) {
+      if (frame) return; // its page may well be there still
+      if (previewsMissing(error)) return say('missing', previewsUnavailable);
+      say(`failed ${error.message}`, () => [h('p', { class: 'err', role: 'alert' }, ui('previews_failed', { error: error.message })),
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => feed.load() }, ui('previews_retry'))]);
+    },
+  });
+  return { revive: feed.load, leave: feed.stop };
+}
+
+// ---------------------------------------------------------------------------
 // Settings: the host and its machines, this phone's theme and notifications
 
 // The sheet that makes or edits this phone's one custom theme, shown live on
@@ -6448,10 +6691,15 @@ export function fitKeyboard(win = globalThis.window) {
   };
   const fit = (event) => {
     if (mended) return;
-    const editing = editingField(doc.activeElement);
+    // A previewed page's fields are inside its frame: out here only the frame
+    // has the focus, whether one of them has it or not. A keyboard is fitted
+    // for it too, but it is no field of this page's (html.blind, html.short).
+    const typing = editingField(doc.activeElement);
+    const framed = doc.activeElement?.tagName === 'IFRAME';
+    const editing = typing || framed;
     // On its side: an installed iPhone's layout shrinks with the keyboard but
     // stays wider than tall (956x372).
-    const blind = phone && editing && win.innerWidth > win.innerHeight &&
+    const blind = phone && typing && win.innerWidth > win.innerHeight &&
       win.matchMedia?.('(pointer: coarse)')?.matches === true;
     if (event?.type === 'focusout') {
       before = 0;
@@ -6516,7 +6764,7 @@ export function fitKeyboard(win = globalThis.window) {
         else if (phone && entry?.full === page) height = Math.min(height, entry.height);
       } else if (gone) {
         if (bar && win.innerWidth <= win.innerHeight) height = page - ACCESSORY_BAR;
-      } else if (phone && rotated && drop >= 44 && entry?.full === page &&
+      } else if (!framed && phone && rotated && drop >= 44 && entry?.full === page &&
                  entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
         height = entry.height;
       }

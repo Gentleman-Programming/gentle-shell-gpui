@@ -1,9 +1,15 @@
-//! Bounded, read-only query of the local Tailscale Serve configuration.
+//! Bounded, read-only query of the local Tailscale Serve configuration, and
+//! the rule the server's `api/previews` and `phone-url` read the preview
+//! gateway's route by ([`gateway_route`]), with the HTTPS port to publish it
+//! on ([`gateway_https_port`]).
 
+use std::collections::HashSet;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 const ARGS: [&str; 3] = ["serve", "status", "--json"];
 const NODE_ARGS: [&str; 3] = ["status", "--json", "--peers=false"];
@@ -59,10 +65,17 @@ pub fn probe_diagnosed<E: PartialEq>(
     } else {
         program
     };
-    probe_diagnosed_with(
-        |args| read_status(crate::command(&program).args(args)),
-        verify,
-    )
+    probe_diagnosed_with(|args| ask(&program, args), verify)
+}
+
+/// What the Tailscale CLI `program` prints for `args`; none when it fails or
+/// takes too long.
+fn ask(program: &Path, args: &[&str]) -> Option<String> {
+    let mut command = crate::command(program);
+    // The macOS app's binary is GUI and CLI in one: without a terminal it is
+    // the GUI unless `TAILSCALE_BE_CLI` is set.
+    command.args(args).env("TAILSCALE_BE_CLI", "1");
+    read_status(&mut command)
 }
 
 /// Probe and verify synchronously. Call from a background executor, not a UI thread.
@@ -86,6 +99,211 @@ pub fn probe_with(
     }
     let before = verify(&status, &node_before)?;
     (verify(&status, &node_after).as_deref() == Some(before.as_str())).then_some(before)
+}
+
+/// The HTTPS port suggested to publish the preview gateway on, beside phone
+/// access's route, unless something else is served there
+/// ([`gateway_https_port`]).
+pub const GATEWAY_HTTPS_PORT: u16 = 8444;
+
+/// The HTTPS port phone access is published on: its command names none
+/// (`tailscale serve --bg http://…`), so it replaces what this one serves.
+const PHONE_HTTPS_PORT: u16 = 443;
+
+/// The HTTPS port to publish the preview gateway on while the `tailscale
+/// serve` configuration `status` has no route to it: [`GATEWAY_HTTPS_PORT`],
+/// or the next one up nothing uses there, on any name and in any way (a
+/// `TCP`, `Web` or `AllowFunnel` entry, a foreground one's too), since
+/// `tailscale serve --https=<port>` replaces the route a port has. With
+/// every one taken, [`GATEWAY_HTTPS_PORT`].
+pub fn gateway_https_port(status: &Value) -> u16 {
+    let sessions = status["Foreground"].as_object();
+    let used: HashSet<u16> = sessions
+        .into_iter()
+        .flat_map(|sessions| sessions.values())
+        .chain([status])
+        .flat_map(|config| ["TCP", "Web", "AllowFunnel"].map(|part| config[part].as_object()))
+        .flatten()
+        .flatten()
+        .filter(|(_, value)| **value != Value::Bool(false))
+        // `<port>`, or `<host>:<port>`.
+        .filter_map(|(name, _)| name.rsplit(':').next()?.parse().ok())
+        .collect();
+    (GATEWAY_HTTPS_PORT..=u16::MAX)
+        .find(|port| !used.contains(port))
+        .unwrap_or(GATEWAY_HTTPS_PORT)
+}
+
+/// Where a `tailscale serve` configuration publishes the preview gateway,
+/// as [`gateway_route`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayRoute {
+    /// At `https://<host>:<port>`: this node's name, and the HTTPS port,
+    /// never phone access's.
+    Published { host: String, port: u16 },
+    /// No route on this node's name proxies `/` to it, but perhaps on phone
+    /// access's port; `https`, the port to publish it on
+    /// ([`gateway_https_port`]).
+    Missing { https: u16 },
+    /// One does, but not as its only handler, not as HTTPS, or through
+    /// Funnel; or the configuration has a foreground overlay or can't be
+    /// read.
+    Unsafe,
+}
+
+impl GatewayRoute {
+    /// `https://<host>:<port>` (no path) when published.
+    pub fn url(&self) -> Option<String> {
+        match self {
+            Self::Published { host, port } => Some(format!("https://{host}:{port}")),
+            Self::Missing { .. } | Self::Unsafe => None,
+        }
+    }
+
+    /// The command that publishes the gateway on loopback `gateway`: on the
+    /// HTTPS port it is published on, else on the one suggested. None when
+    /// [`Self::Unsafe`]: publishing it again would leave there what makes
+    /// it so.
+    pub fn command(&self, gateway: u16) -> Option<String> {
+        let https = match self {
+            Self::Published { port, .. } => port,
+            Self::Missing { https } => https,
+            Self::Unsafe => return None,
+        };
+        Some(format!(
+            "tailscale serve --bg --https={https} http://127.0.0.1:{gateway}"
+        ))
+    }
+}
+
+/// Where the background `tailscale serve` configuration `status` (`tailscale
+/// serve status --json`) publishes the preview gateway listening on loopback
+/// `gateway`, on this node's current MagicDNS name `host` (no trailing dot):
+/// the lowest HTTPS port whose `/` proxies to the gateway's root
+/// (`[http://]<127.0.0.1|localhost|[::1]>:<gateway>[/]`), other than 443,
+/// phone access's: its command would replace the gateway there, so one only
+/// there is to be published on another. That route must be
+/// the gateway's alone (its only handler `/`, nothing but `Proxy`), served
+/// as HTTPS (its port's `TCP` entry only `{"HTTPS":true}`) and not through
+/// Funnel, and the configuration must have no foreground overlay; else
+/// [`GatewayRoute::Unsafe`]. A route on another name (left from before a
+/// rename), another port or a path is none. Like the phone's route, it
+/// describes configuration, not reachability.
+pub fn gateway_route(status: &Value, gateway: u16, host: &str) -> GatewayRoute {
+    let Some(config) = status.as_object() else {
+        return GatewayRoute::Unsafe;
+    };
+    if config
+        .get("Foreground")
+        .is_some_and(|v| v.as_object().is_none_or(|v| !v.is_empty()))
+    {
+        return GatewayRoute::Unsafe;
+    }
+    let missing = || GatewayRoute::Missing {
+        https: gateway_https_port(status),
+    };
+    let Some(web) = config.get("Web") else {
+        return missing();
+    };
+    let Some(web) = web.as_object() else {
+        return GatewayRoute::Unsafe;
+    };
+    let lowest = web
+        .iter()
+        .filter(|(_, server)| gateway_root(server, gateway))
+        .filter_map(|(host_port, server)| {
+            let (name, port) = host_port.rsplit_once(':')?;
+            if !name.eq_ignore_ascii_case(host) {
+                return None;
+            }
+            Some((port.parse::<u16>().ok()?, port, server))
+        })
+        .filter(|(number, ..)| *number != PHONE_HTTPS_PORT)
+        .min_by_key(|(number, ..)| *number);
+    let Some((number, port, server)) = lowest else {
+        return missing();
+    };
+    let only_root = server
+        .get("Handlers")
+        .and_then(Value::as_object)
+        .is_some_and(|handlers| handlers.len() == 1)
+        && server
+            .pointer("/Handlers/~1")
+            .and_then(Value::as_object)
+            .is_some_and(|handler| handler.len() == 1);
+    let https = config
+        .get("TCP")
+        .and_then(|tcp| tcp.get(port))
+        .and_then(Value::as_object)
+        .is_some_and(|tcp| tcp.len() == 1 && tcp.get("HTTPS") == Some(&Value::Bool(true)));
+    let funnel = config.get("AllowFunnel").is_some_and(|funnel| {
+        funnel.as_object().is_none_or(|funnel| {
+            funnel.iter().any(|(name, value)| {
+                !value.is_boolean()
+                    || (value.as_bool() == Some(true)
+                        && name.eq_ignore_ascii_case(&format!("{host}:{port}")))
+            })
+        })
+    });
+    if number == 0 || number.to_string() != port || !only_root || !https || funnel {
+        return GatewayRoute::Unsafe;
+    }
+    GatewayRoute::Published {
+        host: host.to_string(),
+        port: number,
+    }
+}
+
+/// `status` without the web routes that are the preview gateway's alone (only
+/// `/`, proxying to loopback `gateway`), so the phone's route is verified
+/// beside it (the desktop's phone check takes one route per node). What
+/// isn't a configuration is returned as it came.
+pub fn without_gateway_routes(status: &str, gateway: u16) -> String {
+    let Ok(mut config) = serde_json::from_str::<Value>(status) else {
+        return status.to_string();
+    };
+    let Some(web) = config.get_mut("Web").and_then(Value::as_object_mut) else {
+        return status.to_string();
+    };
+    let gateways: Vec<String> = web
+        .iter()
+        .filter(|(_, server)| {
+            gateway_root(server, gateway)
+                && server["Handlers"].as_object().map(|h| h.len()) == Some(1)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let ports: Vec<String> = gateways
+        .iter()
+        .filter_map(|name| Some(name.rsplit_once(':')?.1.to_string()))
+        .collect();
+    for name in &gateways {
+        web.remove(name);
+    }
+    // Its port's TCP entry goes with it, unless another route still uses it.
+    let kept: Vec<String> = web
+        .keys()
+        .filter_map(|name| Some(name.rsplit_once(':')?.1.to_string()))
+        .collect();
+    if let Some(tcp) = config.get_mut("TCP").and_then(Value::as_object_mut) {
+        for port in ports.iter().filter(|port| !kept.contains(port)) {
+            tcp.remove(port);
+        }
+    }
+    config.to_string()
+}
+
+/// Whether a web route's `/` proxies to the preview gateway's root on
+/// loopback `gateway`: `[http://]<loopback>:<gateway>[/]`.
+fn gateway_root(server: &Value, gateway: u16) -> bool {
+    let Some(proxy) = server.pointer("/Handlers/~1/Proxy").and_then(Value::as_str) else {
+        return false;
+    };
+    let proxy = proxy.strip_prefix("http://").unwrap_or(proxy);
+    let proxy = proxy.strip_suffix('/').unwrap_or(proxy);
+    proxy.rsplit_once(':').is_some_and(|(host, port)| {
+        ["127.0.0.1", "localhost", "[::1]"].contains(&host) && port.parse::<u16>() == Ok(gateway)
+    })
 }
 
 fn read_status(command: &mut Command) -> Option<String> {
@@ -190,7 +408,259 @@ impl<T: Read + std::os::windows::io::AsHandle> ProbePipe for T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::{self, Write};
+
+    const HOST: &str = "studio.example.ts.net";
+    const PHONE: &str = "http://127.0.0.1:47472/prefix";
+
+    /// The phone's route on 443 and the gateway's on 8444, as the two
+    /// `tailscale serve --bg` commands leave them.
+    fn both() -> Value {
+        json!({
+            "TCP": {"443": {"HTTPS": true}, "8444": {"HTTPS": true}},
+            "Web": {
+                "studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}},
+                "studio.example.ts.net:8444":
+                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}
+            }
+        })
+    }
+
+    fn published(port: u16) -> GatewayRoute {
+        GatewayRoute::Published {
+            host: HOST.into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn the_gateway_route_is_found_on_this_node_by_its_loopback_port() {
+        let route = |status: &Value| gateway_route(status, 47473, HOST);
+        assert_eq!(route(&both()), published(8444));
+        // The node's name in any case.
+        assert_eq!(
+            gateway_route(&both(), 47473, "Studio.Example.ts.net"),
+            GatewayRoute::Published {
+                host: "Studio.Example.ts.net".into(),
+                port: 8444
+            }
+        );
+        // `localhost`, `[::1]`, no scheme and a trailing slash reach it too;
+        // the lowest port wins.
+        let on = |entries: Value, tcp: Value| json!({"TCP": tcp, "Web": entries});
+        let proxy = |to: &str| json!({"Handlers": {"/": {"Proxy": to}}});
+        assert_eq!(
+            route(&on(
+                json!({"studio.example.ts.net:8446": proxy("http://localhost:47473/")}),
+                json!({"8446": {"HTTPS": true}})
+            )),
+            published(8446)
+        );
+        assert_eq!(
+            route(&on(
+                json!({
+                    "studio.example.ts.net:9000": proxy("http://[::1]:47473"),
+                    "studio.example.ts.net:8445": proxy("127.0.0.1:47473"),
+                }),
+                json!({"9000": {"HTTPS": true}, "8445": {"HTTPS": true}})
+            )),
+            published(8445)
+        );
+        // 443 is phone access's, whose command would replace it there: not
+        // published on it alone, to publish on another; with one on another
+        // port too, that one counts.
+        let alone = on(
+            json!({"studio.example.ts.net:443": proxy("http://127.0.0.1:47473")}),
+            json!({"443": {"HTTPS": true}}),
+        );
+        assert_eq!(route(&alone), GatewayRoute::Missing { https: 8444 });
+        assert_eq!(
+            route(&alone).command(47473).as_deref(),
+            Some("tailscale serve --bg --https=8444 http://127.0.0.1:47473")
+        );
+        let mut besides = alone;
+        besides["TCP"]["9443"] = json!({"HTTPS": true});
+        besides["Web"]["studio.example.ts.net:9443"] = proxy("http://127.0.0.1:47473");
+        assert_eq!(route(&besides), published(9443));
+    }
+
+    #[test]
+    fn a_missing_or_unsafe_gateway_route_says_which() {
+        let route = |status: &Value| gateway_route(status, 47473, HOST);
+        // None at all, only the phone's, another port, a path, the gateway
+        // under a path, or another node's name: no route.
+        let mut phone_only = both();
+        phone_only["Web"]
+            .as_object_mut()
+            .unwrap()
+            .remove("studio.example.ts.net:8444");
+        let at = |proxy: Value| json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"studio.example.ts.net:8444": proxy}});
+        for status in [
+            json!({}),
+            json!({"TCP": {}, "Web": {}}),
+            phone_only,
+            at(json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}})),
+            at(json!({"Handlers": {"/app": {"Proxy": "http://127.0.0.1:47473"}}})),
+            at(json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473/sub"}}})),
+            at(json!({"Handlers": {"/": {"Proxy": "http://10.0.0.1:47473"}}})),
+            json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"old.example.ts.net:8444":
+                {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}}}),
+        ] {
+            let https = gateway_https_port(&status);
+            assert_eq!(route(&status), GatewayRoute::Missing { https }, "{status}");
+        }
+        // Public through Funnel, plain HTTP, no TCP entry, more handlers
+        // than the root, more than `Proxy`, a foreground overlay (even one
+        // that serves the gateway), or what can't be read: unsafe.
+        let mut funnel = both();
+        funnel["AllowFunnel"] = json!({"studio.example.ts.net:8444": true});
+        let mut odd_funnel = both();
+        odd_funnel["AllowFunnel"] = json!({"other.example.ts.net:1": "yes"});
+        let mut plain = both();
+        plain["TCP"]["8444"] = json!({"HTTP": true});
+        let mut no_tcp = both();
+        no_tcp["TCP"].as_object_mut().unwrap().remove("8444");
+        let mut extra = both();
+        extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
+            json!({"Proxy": "http://127.0.0.1:1"});
+        let mut wider = both();
+        wider["Web"]["studio.example.ts.net:8444"]["Handlers"]["/"]["Text"] = json!("hi");
+        let mut foreground = both();
+        foreground["Foreground"] = json!({"abc": {}});
+        let foreground_only = json!({"Foreground": {"abc": both()}});
+        for status in [
+            funnel,
+            odd_funnel,
+            plain,
+            no_tcp,
+            extra,
+            wider,
+            foreground,
+            foreground_only,
+            json!([]),
+            json!({"Web": []}),
+        ] {
+            assert_eq!(route(&status), GatewayRoute::Unsafe, "{status}");
+        }
+        // Funnel on another route, or off on this one, is no matter.
+        let mut elsewhere = both();
+        elsewhere["AllowFunnel"] =
+            json!({"studio.example.ts.net:443": true, "studio.example.ts.net:8444": false});
+        assert_eq!(route(&elsewhere), published(8444));
+    }
+
+    #[test]
+    fn the_gateway_route_says_its_url_and_the_command_that_publishes_it() {
+        assert_eq!(
+            published(8444).url().as_deref(),
+            Some("https://studio.example.ts.net:8444")
+        );
+        assert_eq!(GatewayRoute::Missing { https: 8444 }.url(), None);
+        assert_eq!(GatewayRoute::Unsafe.url(), None);
+        assert_eq!(
+            published(9443).command(47473).as_deref(),
+            Some("tailscale serve --bg --https=9443 http://127.0.0.1:47473")
+        );
+        assert_eq!(
+            GatewayRoute::Missing { https: 8445 }
+                .command(5000)
+                .as_deref(),
+            Some("tailscale serve --bg --https=8445 http://127.0.0.1:5000")
+        );
+        // Publishing it again would leave there what makes it unsafe.
+        assert_eq!(GatewayRoute::Unsafe.command(47473), None);
+    }
+
+    /// 8444, or the next port up nothing uses, so the command replaces no
+    /// other route: whatever is served there, on any name, in a foreground
+    /// session too.
+    #[test]
+    fn the_suggested_https_port_is_one_nothing_uses() {
+        let https = json!({"HTTPS": true});
+        let web = json!({"Handlers": {"/": {"Proxy": PHONE}}});
+        for (status, port) in [
+            (json!({}), 8444),
+            (json!([]), 8444),
+            (
+                json!({"TCP": {"443": https}, "Web": {"studio.example.ts.net:443": web}}),
+                8444,
+            ),
+            // Below it, or above with it free.
+            (json!({"TCP": {"8443": https, "8445": https}}), 8444),
+            (both(), 8445),
+            (
+                json!({"TCP": {"8444": {"TCPForward": "127.0.0.1:22"}}}),
+                8445,
+            ),
+            (json!({"Web": {"old.example.ts.net:8444": web}}), 8445),
+            (
+                json!({"AllowFunnel": {"studio.example.ts.net:8444": true}}),
+                8445,
+            ),
+            (
+                json!({"AllowFunnel": {"studio.example.ts.net:8444": false}}),
+                8444,
+            ),
+            (
+                json!({"TCP": {"8444": https, "8445": https}, "Foreground":
+                    {"abc": {"TCP": {"8446": https}}}}),
+                8447,
+            ),
+        ] {
+            assert_eq!(gateway_https_port(&status), port, "{status}");
+        }
+    }
+
+    #[test]
+    fn only_routes_that_are_the_gateway_s_alone_are_left_out() {
+        let status = both().to_string();
+        let left: Value = serde_json::from_str(&without_gateway_routes(&status, 47473)).unwrap();
+        assert_eq!(
+            left,
+            json!({
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": {"studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}}}
+            })
+        );
+        // Another gateway port, or a route with more than the gateway's
+        // root: kept, with its port's TCP entry.
+        let kept = |status: &str, gateway| {
+            serde_json::from_str::<Value>(&without_gateway_routes(status, gateway)).unwrap()
+        };
+        assert_eq!(kept(&status, 47474), both());
+        let mut extra = both();
+        extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
+            json!({"Proxy": "http://127.0.0.1:1"});
+        assert_eq!(kept(&extra.to_string(), 47473), extra);
+        // A port another route still uses keeps its TCP entry.
+        let mut shared = both();
+        shared["Web"]["other.example.ts.net:8444"] = json!({"Handlers": {"/": {"Proxy": PHONE}}});
+        assert_eq!(kept(&shared.to_string(), 47473)["TCP"], both()["TCP"]);
+        // What isn't a configuration passes as it came.
+        assert_eq!(without_gateway_routes("not json", 47473), "not json");
+        assert_eq!(without_gateway_routes("[]", 47473), "[]");
+    }
+
+    /// The macOS app's binary is GUI and CLI in one, and prints JSON only
+    /// when told to be the CLI.
+    #[cfg(unix)]
+    #[test]
+    fn the_tailscale_program_is_asked_to_be_a_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("pi-rpc-tailscale-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("Tailscale");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n[ \"$TAILSCALE_BE_CLI\" = 1 ] && printf '%s' \"$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let said = ask(&program, &ARGS);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(said.as_deref(), Some("serve status --json"));
+    }
 
     #[test]
     fn phone_serve_timeout_closes_reader_while_inherited_writer_is_open() {

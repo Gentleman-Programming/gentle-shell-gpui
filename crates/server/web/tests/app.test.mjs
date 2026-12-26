@@ -549,6 +549,37 @@ test('moving focus between fields keeps the keyboard fitted', () => {
   assert.equal(env.height(), '456px', 'the page height was learned again once it closed');
 });
 
+// A previewed page's fields are inside its frame: the focused element out here
+// is the frame, with the keyboard up or not.
+test('a keyboard opened from a field of a previewed page fits the page above it too', () => {
+  for (const standalone of [true, false]) {
+    const env = phoneViewport(standalone, memory());
+    env.doc.activeElement = { tagName: 'IFRAME' };
+    env.fire('focusin');
+    assert.equal(env.height(), undefined, 'a page touched, no keyboard');
+    env.vv.height = 456;
+    if (standalone) env.win.innerHeight = 456;
+    env.win.scrollY = 300; // iOS shows the field
+    env.fire('resize');
+    assert.equal(env.height(), '456px');
+    assert.equal(env.classes.has('keyboard'), true);
+    // The keyboard goes, the frame keeps the focus.
+    env.win.innerHeight = env.vv.height = 852;
+    env.fire('resize');
+    assert.equal(env.height(), undefined);
+    assert.equal(env.classes.has('keyboard'), false);
+    // The bar WebKit reports after a rotation is no keyboard here: a frame's
+    // focus doesn't say that one of its fields has it.
+    keyboard(env, 456);
+    dismiss(env);
+    rotate(env);
+    env.doc.activeElement = { tagName: 'IFRAME' };
+    env.win.innerHeight = env.vv.height = 784;
+    env.fire('resize');
+    assert.equal(env.height(), undefined);
+  }
+});
+
 test('a Home Screen iPhone remembers the keyboard across launches', () => {
   const storage = memory();
   keyboard(phoneViewport(true, storage), 456);
@@ -1958,7 +1989,7 @@ test('a Bots tab right after Inbox lists every connected machine’s bots as Inb
   fakeDom();
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
   const tabs = app.sectionLinks(botCatalog);
-  assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/stats', '#/settings']);
+  assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/previews', '#/stats', '#/settings']);
   assert.equal(tabs[0].textContent, 'Bots', 'the icon keeps its visible text label');
   assert.equal(tabs[0].className, 'tab');
 
@@ -2903,13 +2934,13 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const expected = [['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
-    ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
+    ['#/machines', 'Máquinas'], ['#/previews', 'Vistas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
     const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
-    const icons = ['inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
+    const icons = ['inbox', 'folder', 'agents', 'server', 'desk', 'chart', 'gear'];
     assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
     assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
@@ -2936,7 +2967,7 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
   checkMenu('#/', 'Bandeja');
-  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
+  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/previews', 'Vistas previas'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
@@ -2944,8 +2975,10 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   }
 });
 
-test('phone views: the compact menu has six columns below the scroll area, inside the shell safe area', () => {
-  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(0, 1fr\)\)/);
+test('phone views: the compact menu fits its seven tabs in one row below the scroll area, inside the shell safe area', () => {
+  // As many columns as tabs. Seven alike would cut the longer names at 320 px:
+  // each takes what its name needs, 40 px at least.
+  assert.match(rule('.session-menu'), /grid-auto-flow: column; grid-auto-columns: minmax\(40px, auto\)/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
@@ -2961,7 +2994,7 @@ test('phone views: the compact menu has six columns below the scroll area, insid
   assert.match(rule('.workspace-detail > .navbar'), /grid-template-columns: 44px minmax\(0, 1fr\) 44px/);
 });
 
-test('phone views: empty and live workspace detail each keep the same six Sections destinations', async (t) => {
+test('phone views: empty and live workspace detail each keep the same seven Sections destinations', async (t) => {
   const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
   const { root, sources, go, follow } = await phoneViews(t, 'es-MX', (path) => {
     if (path === 'api/workspaces') return answer({ workspaces: [saved] });
@@ -2970,7 +3003,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
     ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
-    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
+    ['#/machines', 'Máquinas', 'Machines'], ['#/previews', 'Vistas', 'Vistas previas'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
   ];
   const checkSections = () => {
     const navs = byTag(root, 'NAV').filter((nav) => !nav.hidden);
@@ -7453,6 +7486,340 @@ test('the client only reads the catalogs the host injects into it', async () => 
   assert.ok(literals.length > 0, 'the client reads its catalog by literal key');
   const outside = literals.filter((key) => !exact.includes(key) && !prefixes.some((prefix) => key.startsWith(prefix)));
   assert.deepEqual(outside, [], 'every literal key belongs to a catalog the host injects');
+});
+
+// ---------------------------------------------------------------------------
+// Previews: the web servers a project starts, opened through the host's preview
+// gateway (api/previews).
+
+const gatewayUrl = 'https://mac.tail.ts.net:8443';
+const setupCommand = 'tailscale serve --bg --https=8443 http://127.0.0.1:47473';
+const previewsPayload = (url = gatewayUrl) => ({
+  gateway: { port: 47473, url, command: setupCommand },
+  machines: [
+    { machine: 'this', name: 'studio', servers: [
+      { port: 5173, title: 'Vite App', process: 'node', pid: 12, name: 'web-app', folder: '/Users/me/urbanmate/apps/web', command: 'vite' },
+      { port: 3000, title: null, process: 'node', pid: 13, name: 'urbanmate', folder: '/Users/me/urbanmate', command: 'next-server (v16.3.6)' },
+      { port: 8080, title: null, process: null, pid: null },
+    ], error: null },
+    { machine: 'ssh://two', name: 'Two', servers: [], error: 'two did not answer' },
+  ],
+});
+
+test('previews: the routes, the gateway open URL and the payload as the screen reads it', () => {
+  assert.deepEqual(routeParts('#/previews'), ['previews']);
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/this/5173')), { machine: 'this', port: 5173 });
+  assert.deepEqual(app.previewTarget(routeParts('#/preview/ssh%3A%2F%2Ftwo/5173')), { machine: two, port: 5173 });
+  for (const bad of ['#/previews', '#/preview/this', '#/preview/this/0', '#/preview/this/65536', '#/preview/this/80x', '#/preview/this/1/2', '#/s/this/5173',
+    '#/preview/this/5173/x']) {
+    assert.equal(app.previewTarget(routeParts(bad)), null, bad);
+  }
+  assert.equal(app.previewHref(two, 5173), '#/preview/ssh%3A%2F%2Ftwo/5173');
+  assert.deepEqual(app.previewTarget(routeParts(app.previewHref(two, 3000))), { machine: two, port: 3000 });
+
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173), `${gatewayUrl}/__gentle/open?machine=this&port=5173`);
+  assert.equal(app.previewOpenUrl(`${gatewayUrl}/`, two, 5173), `${gatewayUrl}/__gentle/open?machine=ssh%3A%2F%2Ftwo&port=5173`);
+  assert.equal(app.previewOpenUrl('https://h/', 'a&b=c', 80), 'https://h/__gentle/open?machine=a%26b%3Dc&port=80');
+  for (const url of [null, undefined, '', 'javascript:alert(1)', 'ftp://h']) assert.equal(app.previewOpenUrl(url, 'this', 5173), null, String(url));
+  for (const port of [0, 65536, 1.5, '5173', null]) assert.equal(app.previewOpenUrl(gatewayUrl, 'this', port), null, String(port));
+  // The gateway's key (api/previews' gateway.key) goes along, encoded.
+  const gatewayKey = 'ab'.repeat(32);
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, gatewayKey), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${gatewayKey}`);
+  assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, 'a&b=c d/+%'), `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=a%26b%3Dc%20d%2F%2B%25`);
+  for (const key of [undefined, null, '', 7, {}]) {
+    assert.equal(app.previewOpenUrl(gatewayUrl, 'this', 5173, key), `${gatewayUrl}/__gentle/open?machine=this&port=5173`, String(key));
+  }
+  assert.equal(app.previewOpenUrl(null, 'this', 5173, gatewayKey), null, 'a key opens nothing without a URL');
+  assert.equal(app.previewsModel({ gateway: { url: gatewayUrl, command: setupCommand, key: gatewayKey } }).gateway.key, gatewayKey);
+  assert.equal(app.previewsModel({ gateway: { url: gatewayUrl, command: setupCommand, key: 7 } }).gateway.key, null);
+
+  const model = app.previewsModel(previewsPayload());
+  assert.deepEqual(model.gateway, { url: gatewayUrl, command: setupCommand, key: null, error: null });
+  assert.equal(model.empty, false);
+  assert.deepEqual(model.machines.map((m) => [m.machine, m.name, m.servers, m.error]), [
+    ['this', 'studio', [
+      { port: 3000, title: null, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node' },
+      { port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node' },
+      { port: 8080, title: null, name: null, command: null, process: null },
+    ], null],
+    [two, 'Two', [], 'two did not answer'],
+  ]);
+  // What isn't text, or is blank, is none; text is trimmed.
+  assert.deepEqual(app.previewsModel({ machines: [{ machine: 'm', servers: [{ port: 80, title: ' ', name: 7, command: ' vite ', process: {} }] }] }).machines[0].servers,
+    [{ port: 80, title: null, name: null, command: 'vite', process: null }]);
+  const unpublished = app.previewsModel(previewsPayload(null));
+  assert.equal(unpublished.gateway.url, null, 'no gateway URL: nothing can be opened yet');
+  assert.equal(app.previewOpenUrl(unpublished.gateway.url, 'this', 5173), null);
+  assert.equal(app.previewsModel({ gateway: { url: null, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], error: null }] }).empty, true);
+  assert.deepEqual(app.previewsModel(null), { gateway: { url: null, command: '', key: null, error: null }, machines: [], empty: true });
+  assert.deepEqual(app.previewsModel({ machines: [{ name: 'no id' }, { machine: 'm', servers: [{ port: 0 }, { port: 'x' }, null] }] }).machines,
+    [{ machine: 'm', name: 'm', servers: [], error: null }]);
+
+  assert.equal(app.previewsMissing(Object.assign(new Error('x'), { status: 404 })), true);
+  assert.equal(app.previewsMissing(Object.assign(new Error('x'), { status: 500 })), false);
+  assert.equal(app.previewsMissing(new Error('offline')), false);
+});
+
+test('a preview server row says its title, else its name, else its process, then what else tells it apart', () => {
+  const lines = (server) => app.previewServerLines({ title: null, name: null, command: null, process: null, ...server });
+  assert.deepEqual(lines({ port: 5173, title: 'Vite App', name: 'web-app', command: 'vite', process: 'node' }), { main: 'Vite App', detail: 'web-app · vite · :5173' });
+  assert.deepEqual(lines({ port: 3000, name: 'urbanmate', command: 'next-server (v16.3.6)', process: 'node' }), { main: 'urbanmate', detail: 'next-server (v16.3.6) · :3000' });
+  assert.deepEqual(lines({ port: 4000, command: 'http.server 4000', process: 'python3' }), { main: 'python3', detail: 'http.server 4000 · :4000' });
+  // Never the main line again.
+  assert.deepEqual(lines({ port: 9000, title: 'web-app', name: 'web-app', command: 'vite', process: 'node' }), { main: 'web-app', detail: 'vite · :9000' });
+  assert.deepEqual(lines({ port: 9001, command: 'java', process: 'java' }), { main: 'java', detail: ':9001' });
+  assert.deepEqual(lines({ port: 9002, title: 'Docs', name: 'docs' }), { main: 'Docs', detail: 'docs · :9002' });
+  // Nothing to name it: the screen names it by its port, so its detail doesn't.
+  assert.deepEqual(lines({ port: 9003, command: 'vite' }), { main: null, detail: 'vite' });
+  assert.deepEqual(lines({ port: 8080 }), { main: null, detail: null });
+});
+
+test('a Previews tab follows Machines', (t) => {
+  fakeDom();
+  t.after(() => { delete globalThis.document; delete globalThis.Node; });
+  app.useTexts(botCatalog);
+  t.after(() => app.useTexts(null));
+  const tab = app.sectionLinks(botCatalog).find((a) => a.getAttribute('href') === '#/previews');
+  assert.ok(tab, 'the tab links the Previews screen');
+  assert.equal(tab.textContent, 'Previews');
+  assert.equal(tab.className, 'tab');
+});
+
+const previewsRoute = (reply) => async (path) => {
+  assert.equal(path, 'api/previews');
+  return reply();
+};
+const linksOf = (root) => byTag(root, 'A').map((a) => a.getAttribute('href'));
+
+test('the Previews screen lists each machine’s servers, with its error, and refreshes while shown', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  const { root, leaves } = page(t, [], previewsRoute(() => { calls++; return answer(previewsPayload()); }));
+  const view = app.previewsScreen();
+  leaves.push(view.leave);
+  assert.match(textOf(root), /Looking for previews…/);
+  await settle();
+  const links = linksOf(root).filter((href) => href.startsWith('#/preview/'));
+  assert.deepEqual(links, ['#/preview/this/3000', '#/preview/this/5173', '#/preview/this/8080']);
+  const text = textOf(root);
+  for (const shown of ['studio', 'Vite App', 'web-app · vite · :5173', 'urbanmate', 'next-server (v16.3.6) · :3000', 'Port 8080', 'Two', 'two did not answer']) assert.ok(text.includes(shown), shown);
+  assert.ok(!text.includes('Port 5173'), 'a named server is not named by its port');
+  const rowOf = (port) => byTag(root, 'A').find((a) => a.getAttribute('href') === `#/preview/this/${port}`);
+  assert.deepEqual(byTag(rowOf(3000), 'B').map((b) => b.textContent), ['urbanmate'], 'the name is the main line');
+  assert.deepEqual(byTag(rowOf(5173), 'B').map((b) => b.textContent), ['Vite App'], 'the title is the main line');
+  assert.deepEqual(byTag(rowOf(8080), 'B').map((b) => b.textContent), ['Port 8080'], 'unnamed: its port');
+  assert.equal(byTag(root, 'A')[0].getAttribute('href'), '#/', 'back goes to the Inbox');
+  assert.equal(calls, 1);
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(calls, 2, 'read again while the screen is shown');
+  globalThis.document.visibilityState = 'hidden';
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(calls, 2, 'not while the app is in the background');
+  globalThis.document.visibilityState = 'visible';
+  view.leave();
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(calls, 2, 'nothing after leaving');
+});
+
+test('the Previews screen without a gateway URL shows how to publish it instead of open links', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload(null))));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.deepEqual(linksOf(root).filter((href) => href.startsWith('#/preview/')), [], 'nothing to open yet');
+  assert.ok(byTag(root, 'CODE').some((code) => code.textContent === setupCommand), 'the command is shown to copy');
+  assert.match(textOf(root), /Publish the preview gateway/);
+  assert.ok(textOf(root).includes('Vite App'), 'what runs is still listed');
+  // A URL that opens nothing (not HTTP) links nothing either.
+  const odd = page(t, [], previewsRoute(() => answer(previewsPayload('ftp://h'))));
+  odd.leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.deepEqual(linksOf(odd.root).filter((href) => href.startsWith('#/preview/')), []);
+});
+
+test('the Previews screen says when no project server runs, and when the server has no previews at all', async (t) => {
+  let reply = () => answer({ gateway: { port: 47473, url: gatewayUrl, command: setupCommand }, machines: [{ machine: 'this', name: 'studio', servers: [], error: null }] });
+  const { root, leaves } = page(t, [], previewsRoute(() => reply()));
+  const view = app.previewsScreen();
+  leaves.push(view.leave);
+  await settle();
+  assert.match(textOf(root), /No project servers running/);
+  assert.match(textOf(root), /Other servers, like Docker’s, aren’t listed/);
+  reply = () => ({ ok: false, status: 404, statusText: 'Not Found', json: async () => { throw new SyntaxError('not JSON'); } });
+  await view.revive();
+  await settle();
+  assert.match(textOf(root), /Previews aren’t available on this server/);
+  assert.doesNotMatch(textOf(root), /No project servers running/);
+});
+
+test('the Previews screen in Spanish', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload(null))));
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.match(textOf(root), /Vistas previas/);
+  assert.match(textOf(root), /Puerto 8080/);
+  assert.equal(byTag(root, 'A')[0].getAttribute('aria-label'), 'Volver a la bandeja');
+});
+
+const gatewayWhy = 'could not listen on 127.0.0.1 port 47473: Address already in use';
+// The host's gateway doesn't serve: nothing to open with, and why.
+const gatewayDown = () => ({ ...previewsPayload(), gateway: { port: 47473, url: null, command: null, key: null, error: gatewayWhy } });
+
+test('the Previews screen says why the gateway does not serve, in either language, instead of how to publish it', async (t) => {
+  for (const [lang, said] of [['en', `Previews can’t open now: ${gatewayWhy}`], ['es', `Las vistas previas no se pueden abrir ahora: ${gatewayWhy}`]]) {
+    const { root, leaves } = page(t, [], previewsRoute(() => answer(gatewayDown())));
+    app.useTexts(JSON.parse(readFileSync(new URL(`../../../core/locales/${lang}.json`, import.meta.url), 'utf8')));
+    leaves.push(app.previewsScreen().leave);
+    await settle();
+    assert.ok(textOf(root).includes(said), textOf(root));
+    assert.equal(byTag(root, 'CODE').length, 0, 'publishing it would open nothing');
+    assert.deepEqual(linksOf(root).filter((href) => href.startsWith('#/preview/')), []);
+    assert.ok(textOf(root).includes('Vite App'), 'what runs is still listed');
+  }
+  // It serves, but how to publish it isn't known: the same, though it has a key.
+  const unread = 'what Tailscale Serve publishes on this machine can\'t be read (tailscale status failed; see the server\'s log)';
+  const { root, leaves } = page(t, [], previewsRoute(() => answer({ ...gatewayDown(), gateway: { port: 47473, url: null, command: null, key: 'ab'.repeat(32), error: unread } })));
+  leaves.push(app.previewsScreen().leave);
+  await settle();
+  assert.ok(textOf(root).includes(`Previews can’t open now: ${unread}`), textOf(root));
+  assert.doesNotMatch(textOf(root), /Publish the preview gateway/);
+  assert.equal(byTag(root, 'CODE').length, 0);
+});
+
+test('a preview that can’t open yet says why and opens by itself once it can, then isn’t read again', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  let reply = () => answer(gatewayDown());
+  const { root, leaves } = page(t, [], previewsRoute(() => { calls++; return reply(); }));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  const tick = async () => { t.mock.timers.tick(5000); await settle(); };
+  await settle();
+  assert.ok(textOf(root).includes(`Previews can’t open now: ${gatewayWhy}`));
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  const said = byTag(root, 'P').find((p) => p.getAttribute('role') === 'alert');
+  await tick();
+  assert.equal(byTag(root, 'P').find((p) => p.getAttribute('role') === 'alert'), said, 'said once, not again at each read');
+  // Running, not published yet: the command; then published.
+  reply = () => answer(previewsPayload(null));
+  await tick();
+  assert.ok(byTag(root, 'CODE').some((code) => code.textContent === setupCommand));
+  assert.ok(!textOf(root).includes(gatewayWhy));
+  reply = () => { throw new TypeError('offline'); };
+  await tick();
+  assert.ok(buttonNamed(root, 'Try again'));
+  reply = () => answer(previewsPayload());
+  await tick();
+  const [frame] = byTag(root, 'IFRAME');
+  assert.equal(frame.getAttribute('src'), `${gatewayUrl}/__gentle/open?machine=this&port=5173`);
+  assert.equal(calls, 5);
+  await tick();
+  assert.equal(calls, 5, 'open: nothing more to wait for');
+});
+
+test('an open preview keeps its page, until Reload or coming back finds the gateway stopped', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const keyed = (key) => { const payload = previewsPayload(); payload.gateway.key = key; return payload; };
+  let reply = () => answer(keyed('aa'));
+  const { root, leaves } = page(t, [], previewsRoute(() => reply()));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  const url = (key) => `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${key}`;
+  frame.setAttribute('src', 'moved-on');
+  // Back in front: the page stays, also when that read fails.
+  await view.revive();
+  await settle();
+  reply = () => { throw new TypeError('offline'); };
+  await view.revive();
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0], frame);
+  assert.equal(frame.getAttribute('src'), 'moved-on');
+  // The key changed meanwhile: Reload opens it with the new one.
+  reply = () => answer(keyed('bb'));
+  await buttonNamed(root, 'Reload').click();
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0], frame);
+  assert.equal(frame.getAttribute('src'), url('bb'));
+  const open = byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank');
+  assert.equal(open.getAttribute('href'), url('bb'));
+  // The gateway stopped: why, with nothing left to open.
+  reply = () => answer(gatewayDown());
+  await buttonNamed(root, 'Reload').click();
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.ok(textOf(root).includes(gatewayWhy));
+  assert.equal(open.hidden, true);
+  assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), true);
+  // Serving again: it opens by itself.
+  reply = () => answer(keyed('bb'));
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME')[0].getAttribute('src'), url('bb'));
+  assert.equal(open.hidden, false);
+  assert.equal(buttonNamed(root, 'Reload').hasAttribute('disabled'), false);
+});
+
+test('a preview opens full screen through the gateway, with back, reload and open in a new tab', async (t) => {
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(previewsPayload())));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  const url = `${gatewayUrl}/__gentle/open?machine=this&port=5173`;
+  assert.equal(frame.getAttribute('src'), url);
+  assert.equal(frame.getAttribute('title'), 'Vite App');
+  assert.match(textOf(byTag(root, 'H1')[0]), /Vite App/);
+  assert.equal(byTag(root, 'A')[0].getAttribute('href'), '#/previews', 'back goes to Previews');
+  const open = byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank');
+  assert.equal(open.getAttribute('href'), url);
+  assert.equal(open.getAttribute('rel'), 'noopener');
+  assert.equal(open.hidden, false);
+  const reload = buttonNamed(root, 'Reload');
+  assert.equal(reload.hasAttribute('disabled'), false);
+  frame.setAttribute('src', 'about:blank');
+  await reload.click();
+  assert.equal(frame.getAttribute('src'), url, 'reload opens the preview again');
+});
+
+test('a preview opens with the gateway key api/previews gives, in the frame, the new tab and a reload', async (t) => {
+  const key = 'cd'.repeat(32);
+  const payload = previewsPayload();
+  payload.gateway.key = key;
+  const { root, leaves } = page(t, [], previewsRoute(() => answer(payload)));
+  const view = app.previewScreen({ machine: 'this', port: 5173 });
+  leaves.push(view.leave);
+  await settle();
+  const [frame] = byTag(root, 'IFRAME');
+  const url = `${gatewayUrl}/__gentle/open?machine=this&port=5173&key=${key}`;
+  assert.equal(frame.getAttribute('src'), url);
+  assert.equal(byTag(root, 'A').find((a) => a.getAttribute('target') === '_blank').getAttribute('href'), url);
+  frame.setAttribute('src', 'about:blank');
+  await buttonNamed(root, 'Reload').click();
+  assert.equal(frame.getAttribute('src'), url, 'reload opens it again with the key');
+});
+
+test('a preview without a gateway URL, or on a server without previews, shows why instead of a frame', async (t) => {
+  let reply = () => answer(previewsPayload(null));
+  const { root, leaves } = page(t, [], previewsRoute(() => reply()));
+  leaves.push(app.previewScreen({ machine: 'this', port: 5173 }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.ok(byTag(root, 'CODE').some((code) => code.textContent === setupCommand));
+  assert.equal(byTag(root, 'A').some((a) => a.getAttribute('target') === '_blank' && !a.hidden), false, 'nothing to open in a new tab');
+  reply = () => answer({ error: 'not found' }, 404);
+  leaves.push(app.previewScreen({ machine: 'this', port: 5173 }).leave);
+  await settle();
+  assert.equal(byTag(root, 'IFRAME').length, 0);
+  assert.match(textOf(root), /Previews aren’t available on this server/);
+});
+
+test('a previewed page without a background of its own is on white, whatever the theme', () => {
+  assert.match(rule('.pv-frame'), /background: white/);
 });
 
 // ---------------------------------------------------------------------------
