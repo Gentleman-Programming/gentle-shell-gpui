@@ -6,7 +6,7 @@
 //! when it can't be.
 
 use crate::shared::button::ActionButton;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -27,7 +27,8 @@ use crate::shared::ui;
 
 /// How a document's images name a drawn diagram: `mermaid:<key>`.
 const SCHEME: &str = "mermaid:";
-/// Drawn diagrams kept per preview; a long typing session makes many.
+/// Drawn diagrams kept besides those a preview shows; a long typing session
+/// makes many.
 const KEEP: usize = 64;
 
 /// The diagram renderer, app-wide: previews and the Docs screen follow it.
@@ -176,9 +177,15 @@ enum Drawing {
     Failed(String),
 }
 
-/// The diagrams of one preview, by source and theme.
+/// The diagrams of one text (a preview), or of all of a conversation's, by
+/// source and theme.
 #[derive(Default)]
-pub struct Diagrams(Mutex<HashMap<u64, Drawing>>);
+pub struct Diagrams {
+    drawn: Mutex<HashMap<u64, Drawing>>,
+    /// Of many texts, prepared one by one: none is dropped, since any may be
+    /// in one of the others.
+    many: bool,
+}
 
 /// A diagram to draw: its key, its source, the theme and the renderer.
 pub struct Job {
@@ -199,8 +206,21 @@ pub struct Prepared {
 }
 
 impl Diagrams {
+    /// Those of a conversation, until it is [`Self::clear`]ed.
+    pub fn of_a_conversation() -> Self {
+        Self {
+            many: true,
+            ..Self::default()
+        }
+    }
+
+    /// The conversation is another.
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Drawing>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.drawn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `text` as the preview shows it: drawn diagrams as images, the others
@@ -218,10 +238,12 @@ impl Diagrams {
             return prepared;
         };
         let mut cache = self.lock();
+        let mut shown = HashSet::new();
         let mut at = 0;
         for block in blocks {
             let source = &text[block.source.clone()];
             let key = key(source, dark);
+            shown.insert(key);
             let out = &mut prepared.text;
             out.push_str(&text[at..block.range.start]);
             match cache.get(&key) {
@@ -249,9 +271,9 @@ impl Diagrams {
             at = block.range.end;
         }
         prepared.text.push_str(&text[at..]);
-        if cache.len() > KEEP {
-            // Edits leave old versions behind; keep only what is pending.
-            cache.retain(|_, d| matches!(d, Drawing::Pending));
+        if !self.many && cache.len() > KEEP {
+            // Edits leave old versions behind; keep what the text shows.
+            cache.retain(|key, d| shown.contains(key) || matches!(d, Drawing::Pending));
         }
         prepared
     }
@@ -368,7 +390,7 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Diagrams, draw};
+    use super::{Diagrams, KEEP, draw};
 
     const DOC: &str = "# Flow\n\n```mermaid\nflowchart LR\n  a[Start] --> b[End]\n```\n\nafter\n";
 
@@ -399,6 +421,52 @@ mod tests {
         assert!(diagrams.image(&uri.to_string().into()).is_some());
         // The other theme is another drawing.
         assert_eq!(diagrams.prepare(DOC, false, Some(&cli)).jobs.len(), 1);
+    }
+
+    /// A text with diagram `n`, and what drawing one gives.
+    fn doc(n: usize) -> String {
+        format!("```mermaid\nflowchart LR\n  a --> b{n}\n```\n")
+    }
+
+    fn draw_all(diagrams: &Diagrams, text: &str) -> usize {
+        let jobs = diagrams
+            .prepare(text, true, Some(&"merman-cli".into()))
+            .jobs;
+        for job in &jobs {
+            diagrams.finish(job, Ok(b"<svg/>".to_vec()));
+        }
+        jobs.len()
+    }
+
+    #[test]
+    fn many_diagrams_in_a_text_are_drawn_once() {
+        let diagrams = Diagrams::default();
+        let text: String = (0..KEEP + 6).map(doc).collect();
+        let drawn: Vec<usize> = (0..4).map(|_| draw_all(&diagrams, &text)).collect();
+        assert_eq!(drawn, [KEEP + 6, 0, 0, 0]);
+    }
+
+    #[test]
+    fn many_diagrams_of_a_conversation_are_drawn_once_and_stay() {
+        let diagrams = Diagrams::of_a_conversation();
+        let round = || -> usize { (0..KEEP + 6).map(|n| draw_all(&diagrams, &doc(n))).sum() };
+        assert_eq!([round(), round(), round()], [KEEP + 6, 0, 0]);
+        // Of the first answer too, long out of sight.
+        let first = diagrams.prepare(&doc(0), true, Some(&"merman-cli".into()));
+        let uri = first.text.split('(').nth(1).unwrap();
+        let uri = uri.split(')').next().unwrap().to_string();
+        assert!(diagrams.image(&uri.into()).is_some());
+        diagrams.clear();
+        assert_eq!(draw_all(&diagrams, &doc(0)), 1, "another conversation");
+    }
+
+    #[test]
+    fn an_edited_text_leaves_its_old_diagrams_behind() {
+        let diagrams = Diagrams::default();
+        for n in 0..KEEP * 3 {
+            assert_eq!(draw_all(&diagrams, &doc(n)), 1);
+        }
+        assert!(diagrams.lock().len() <= KEEP + 1);
     }
 
     #[test]

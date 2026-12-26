@@ -920,6 +920,7 @@ impl SessionView {
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
         self.markdown.clear();
+        self.diagrams.clear();
         self.expanded.clear();
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();
