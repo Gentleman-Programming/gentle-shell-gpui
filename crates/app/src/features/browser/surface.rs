@@ -59,6 +59,9 @@ pub struct WebSurface {
     live: bool,
     /// A screen covers the window: the native view must not show over it.
     covered: bool,
+    /// Another program is in front: the native view stays hidden, across the
+    /// frames that follow, until the app comes back (#1435).
+    foreground_hidden: bool,
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
     hidden: bool,
@@ -68,6 +71,9 @@ pub struct WebSurface {
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
+    /// How many times the native view was hidden right away (see `conceal`).
+    #[cfg(test)]
+    pub(crate) conceals: Option<Rc<std::cell::Cell<usize>>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -79,6 +85,10 @@ pub struct WebSurface {
     /// Re-places the view when the window moves (Windows hosts it in a popup
     /// positioned in screen coordinates).
     _window_moves: Option<Subscription>,
+    /// Hides the view while another program is in front, and re-places it when
+    /// the app comes back: on Windows the popup keeps the rect it had while no
+    /// frame drew the card (issue #1435).
+    _activation: Option<Subscription>,
     /// Where new-window requests (`target="_blank"`) go; see
     /// [`Self::follow_popups`].
     popups: Option<super::Popups>,
@@ -110,15 +120,19 @@ impl WebSurface {
             profile: Profile::Shared,
             live: false,
             covered: false,
+            foreground_hidden: false,
             hidden: false,
             view: None,
             #[cfg(test)]
             placements: None,
+            #[cfg(test)]
+            conceals: None,
             creating: false,
             failed: None,
             _pump: None,
             _parking: None,
             _window_moves: None,
+            _activation: None,
             popups: None,
             escapes: None,
             #[cfg(target_os = "macos")]
@@ -314,8 +328,8 @@ impl WebSurface {
     pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
         if self.covered != covered {
             self.covered = covered;
-            if covered && let Some(view) = &mut self.view {
-                view.conceal();
+            if covered {
+                self.conceal();
             }
             cx.notify();
         }
@@ -325,6 +339,47 @@ impl WebSurface {
     pub(crate) fn is_covered(&self) -> bool {
         self.covered
     }
+    /// Another program came in front, or the app came back: hiding the native
+    /// view alone is not enough, the next placement would show it again.
+    pub(crate) fn set_foreground_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.foreground_hidden != hidden {
+            self.foreground_hidden = hidden;
+            if hidden {
+                self.conceal();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Hide the native view right away: the card is not drawn, so no frame
+    /// will place it invisible.
+    fn conceal(&mut self) {
+        #[cfg(test)]
+        if let Some(conceals) = &self.conceals {
+            conceals.set(conceals.get() + 1);
+        }
+        if let Some(view) = &mut self.view {
+            view.conceal();
+        }
+    }
+
+    /// The app came back to the front. On Windows the page is an owned popup
+    /// and restoring the owner window brings it back visible, even a page out
+    /// of sight whose card was never drawn: hide it again here, because no
+    /// frame will (#1435). macOS and Linux keep the view inside the window,
+    /// and on macOS concealing takes the keyboard from the page in front
+    /// (macos.rs `give_keyboard_to`), so only Windows hides it again.
+    pub(crate) fn came_to_front(&mut self, cx: &mut Context<Self>) {
+        self.set_foreground_hidden(false, cx);
+        #[cfg(target_os = "windows")]
+        if self.hidden || self.covered {
+            self.conceal();
+        }
+        if let Some(view) = &mut self.view {
+            view.invalidate();
+        }
+        cx.notify();
+    }
 
     /// Off screen: drop the native view, and the web process behind it,
     /// unless an agent drives the page (then it only hides, see
@@ -333,9 +388,7 @@ impl WebSurface {
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
         if self.live {
-            if let Some(view) = &mut self.view {
-                view.conceal();
-            }
+            self.conceal();
             self.park(cx);
         } else {
             self.view = None;
@@ -377,7 +430,13 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
-        let visible = !self.covered;
+        // Another program in front keeps it hidden even on frames the app
+        // still draws: losing activation reaches the host window only when
+        // the host held it, not when the page's popup did (#1435).
+        #[cfg(not(test))]
+        let visible = !self.covered && !self.foreground_hidden && native::app_is_in_front();
+        #[cfg(test)]
+        let visible = !self.covered && !self.foreground_hidden;
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
@@ -476,6 +535,15 @@ impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._window_moves.is_none() {
             self._window_moves = Some(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+        }
+        if self._activation.is_none() {
+            self._activation = Some(cx.observe_window_activation(window, |surface, _, cx| {
+                if native::app_is_in_front() {
+                    surface.came_to_front(cx);
+                } else {
+                    surface.set_foreground_hidden(true, cx);
+                }
+            }));
         }
         let this = cx.entity();
         let note = self.failed.clone();

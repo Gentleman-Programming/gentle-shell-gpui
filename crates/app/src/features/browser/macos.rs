@@ -19,6 +19,11 @@ pub(super) fn pump() {}
 pub(super) fn page_focused() -> bool {
     false
 }
+/// A child view never outlives its window here, so nothing is in front of
+/// another program on its own.
+pub(super) fn app_is_in_front() -> bool {
+    true
+}
 
 /// The window's content view, which the web view is added to.
 pub(super) struct Host(NonNull<std::ffi::c_void>);
@@ -214,6 +219,8 @@ impl NativeView {
         let _ = self.webview.clear_all_browsing_data();
     }
 
+    /// Nothing to forget: a child view follows its window here.
+    pub(super) fn invalidate(&mut self) {}
     /// Hide the view now; the next `place` shows it again.
     pub(super) fn conceal(&mut self) {
         self.wanted.set(None);

@@ -2266,6 +2266,75 @@ mod tests {
     }
 
     #[gpui::test]
+    fn browser_occlusion_keeps_page_hidden_while_background(cx: &mut TestAppContext) {
+        let (mut cx, panel, placements) = idle_page(cx);
+        let surface = panel.read_with(&cx, |p, _| p.surface().clone());
+        surface.update(&mut cx, |s, cx| s.set_foreground_hidden(true, cx));
+        cx.run_until_parked();
+        assert!(
+            !placements.get().1,
+            "a program in front needs an invisible placement"
+        );
+        let placed = placements.get().0;
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            placements.get().0 > placed,
+            "a frame drawn while backgrounded re-places the page"
+        );
+        assert!(
+            !placements.get().1,
+            "the page stays hidden while the app is in the background"
+        );
+        surface.update(&mut cx, |s, cx| s.came_to_front(cx));
+        cx.run_until_parked();
+        assert!(
+            placements.get().1,
+            "coming back to the app shows the page again"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn browser_hidden_page_stays_hidden_when_the_app_returns(cx: &mut TestAppContext) {
+        let (mut cx, panel, _placements) = idle_page(cx);
+        let surface = panel.read_with(&cx, |p, _| p.surface().clone());
+        let conceals = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        surface.update(&mut cx, |s, cx| {
+            s.conceals = Some(conceals.clone());
+            s.set_live(true, cx);
+            s.hide(cx);
+        });
+        let before = conceals.get();
+        surface.update(&mut cx, |s, cx| s.came_to_front(cx));
+        cx.run_until_parked();
+        assert!(
+            conceals.get() > before,
+            "a page out of sight needs hiding again when the app returns: the restored owner window shows its popup again (#1435)"
+        );
+    }
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn browser_covered_page_conceals_again_when_the_app_returns(cx: &mut TestAppContext) {
+        let (mut cx, panel, _placements) = idle_page(cx);
+        let surface = panel.read_with(&cx, |p, _| p.surface().clone());
+        let conceals = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        surface.update(&mut cx, |s, cx| {
+            s.conceals = Some(conceals.clone());
+            s.set_live(true, cx);
+            s.set_covered(true, cx);
+            s.came_to_front(cx);
+        });
+        assert!(
+            conceals.get() >= 2,
+            "a covered page needs hiding again when the app returns (#1435): conceals={}",
+            conceals.get()
+        );
+    }
+
+    #[gpui::test]
     fn browser_directional_focus(cx: &mut TestAppContext) {
         use super::super::view::tests::{isolated, workspace_window};
         use super::super::{FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, SplitAxis};
