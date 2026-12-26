@@ -489,6 +489,9 @@ impl SessionView {
     /// with Task notices on, announce only finished tasks.
     pub(crate) fn apply_todo(&mut self, tasks: Vec<TodoTask>, cx: &mut Context<Self>) {
         let changes = self.todo.apply(tasks);
+        // Now, not while the tab draws: a surface on screen would keep the
+        // old list until the frame after.
+        self.sync_genui_live(cx);
         if self.todo.drawing() {
             self.repaint_for(super::super::state::TODO_FRESH, cx);
         }

@@ -379,7 +379,12 @@ impl PanelView {
     /// Follow the spec's `live` (first version, or the agent changed it):
     /// a new source starts over, a new command is asked about again.
     pub(super) fn sync_live(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.body.as_ref().and_then(Body::live).cloned();
+        // The app's own surfaces show the todo list, whatever their kind.
+        let wanted = if self.read_only {
+            Live::parse(&json!("todo")).ok()
+        } else {
+            self.body.as_ref().and_then(Body::live).cloned()
+        };
         let allowed = self
             .live_env
             .as_ref()
@@ -608,22 +613,32 @@ impl PanelView {
                 "genui.live.pause"
             },
         );
+        // The todo board sits in a narrow side panel: there the label
+        // yields to the title and the tools.
+        let yields = self.kind == "kanban";
         Some(
             h_flex()
-                .flex_shrink_0()
+                .map(|d| {
+                    if yields {
+                        d.min_w_0().flex_shrink(10.)
+                    } else {
+                        d.flex_shrink_0()
+                    }
+                })
                 .gap_1()
                 .child(
                     h_flex()
                         .id("genui-live")
                         .debug_selector(|| "genui-live".into())
+                        .when(yields, |d| d.min_w_0())
                         .gap_1()
                         .px_1p5()
                         .rounded_md()
                         .bg(color.opacity(0.12))
                         .text_size(rems(11. / 16.))
                         .text_color(color)
-                        .child(Icon::new(IconName::Activity).xsmall())
-                        .child(state.label())
+                        .child(Icon::new(IconName::Activity).xsmall().flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(state.label()))
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                 .build(window, cx)
