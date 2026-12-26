@@ -529,11 +529,18 @@ impl Workspace {
                     &view,
                     window,
                     move |this, _, event: &ExplorerEvent, window, cx| {
+                        // The Command center's message that waited for this folder.
+                        let message = match event {
+                            ExplorerEvent::OpenAgent(_) => this.message_for_the_folder(cx),
+                            _ => None,
+                        };
                         this.close_overlay(window, cx);
                         match event {
                             ExplorerEvent::OpenAgent(folder) => {
                                 let folder = crate::features::explorer::remote_path(folder);
-                                if let Err(why) =
+                                if let Some(message) = message {
+                                    this.start_there(&fingerprint, &folder, message, window, cx);
+                                } else if let Err(why) =
                                     crate::features::remote::open_session(&fingerprint, &folder, cx)
                                 {
                                     window.push_notification(Notification::warning(why), cx);

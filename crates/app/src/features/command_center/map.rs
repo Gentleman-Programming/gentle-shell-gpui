@@ -68,9 +68,14 @@ pub(super) struct Map {
     on_agent: Option<String>,
     /// Whether it had the keyboard on the last frame.
     pub(super) had_focus: bool,
+    /// The session chosen on the last frame, and the ones chosen or left since
+    /// the pointer is on the map: each stays a card, or a pill, until it goes.
+    chosen: Option<SessionKey>,
+    passed: Vec<SessionKey>,
     /// Where the pointer was when it left the window, which goes on saying it
-    /// is there, or when the screen came back.
-    left_at: Option<Point<Pixels>>,
+    /// is there, when the screen came back, or when it chose from the menu
+    /// over the map.
+    pub(super) left_at: Option<Point<Pixels>>,
     pub(super) scroll: ScrollHandle,
     /// Blank room over the rows, so the one under the pointer can stay there.
     /// It goes when the pointer does, or the wheel turns.
@@ -146,6 +151,8 @@ impl Map {
             cursor: None,
             on_agent: None,
             had_focus: false,
+            chosen: None,
+            passed: Vec::new(),
             left_at: None,
             scroll: ScrollHandle::new(),
             lead: 0.,
@@ -549,6 +556,18 @@ impl CommandCenter {
         if let Some(Spot::Session(key)) = &pointed {
             held.push(key.clone());
         }
+        // A card that folds or comes over what the pointer is on would push
+        // the rest of the map.
+        if self.map.chosen != chosen {
+            let before = std::mem::replace(&mut self.map.chosen, chosen.clone());
+            self.map
+                .passed
+                .extend(before.into_iter().chain(chosen.clone()));
+        }
+        if pointed.is_none() {
+            self.map.passed.clear();
+        }
+        held.extend(self.map.passed.iter().cloned());
         let drawn = &self.map.drawn;
         let cursor = self.map.at_cursor(chosen.as_ref()).filter(|_| focused);
         if let Some((ix, line)) = cursor {

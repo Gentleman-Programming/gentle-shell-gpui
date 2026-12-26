@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+use gentle_core::command_center::tell_sites_apart;
 use gentle_core::remote_machines::THIS_MACHINE;
 
 use super::view::TITLE_ITEM;
@@ -93,8 +94,15 @@ impl Workspace {
             CommandCenterEvent::NewSession(text, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);
-                let space = space.as_ref().and_then(place).unwrap_or(self.current);
-                self.start_with(text, space, window, cx)
+                let at = space.as_ref().and_then(place);
+                let machine = space.as_ref().filter(|id| {
+                    let mut machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
+                    at.is_none() && machines.any(|machine| machine.saved.fingerprint == **id)
+                });
+                match machine {
+                    Some(machine) => self.ask_for_folder_there(machine, text, window, cx),
+                    None => self.start_with(text, at.unwrap_or(self.current), window, cx),
+                }
             }
             CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
             CommandCenterEvent::OpenAgents(key, id) => {
@@ -167,9 +175,118 @@ impl Workspace {
         self.push_tab_in(space, pane);
         self.schedule_save(cx);
         view.update(cx, |view, cx| {
-            view.sent_to_new(SessionKey::Pane(pane), &agent, text, window, cx)
+            view.sent_to_new(SessionKey::Pane(pane), &agent, text, None, window, cx)
         });
         cx.notify();
+    }
+
+    /// `text`, for a new session on the machine whose key is `machine`, waits
+    /// for the folder there that the explorer asks for, as the machine's **+**
+    /// in the sidebar does.
+    fn ask_for_folder_there(
+        &mut self,
+        machine: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let view = view.clone();
+        // Its tab goes in one.
+        if self.spaces.is_empty() {
+            let why = language::text(cx, "command_center.refused.no_workspace");
+            view.update(cx, |view, cx| view.refused(why, cx));
+            return;
+        }
+        self.open_remote_explorer(machine.to_owned(), None, window, cx);
+        view.update(cx, |view, cx| {
+            view.wait_for_folder(text);
+            if !matches!(self.overlay, Some((Overlay::Explorer(_), _))) {
+                view.no_folder(cx);
+            }
+        });
+    }
+
+    /// Send `text` to a new session in `folder` on the machine whose key is
+    /// `machine`, once it started there, in a tab behind the Command center.
+    pub(super) fn start_there(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let view = view.clone();
+        let answer = match remote::start_there(machine, folder, cx) {
+            Ok(answer) => answer,
+            Err(why) => {
+                view.update(cx, |view, cx| {
+                    // It dropped while the user chose the folder.
+                    if why == remote::NOT_CONNECTED {
+                        view.refused(language::text(cx, "command_center.refused.away"), cx);
+                    } else {
+                        view.not_started_there(machine, text, Some(why), window, cx)
+                    }
+                });
+                return;
+            }
+        };
+        view.update(cx, |view, cx| view.starts_there(machine, &text, cx));
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = answer.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let given = match started {
+                    Ok(Ok(session)) => this.give_to_new(&machine, &session, &text, window, cx),
+                    Ok(Err(why)) => Err(Some(why)),
+                    // The connection ended first.
+                    Err(_) => Err(None),
+                };
+                view.update(cx, |view, cx| match given {
+                    Ok((pane, agent)) => {
+                        let key = SessionKey::Pane(pane);
+                        view.sent_to_new(key, &agent, &text, Some(&machine), window, cx)
+                    }
+                    Err(why) => view.not_started_there(&machine, text, why, window, cx),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Give `text` to `session`, which `machine` just started, in its tab: the
+    /// one the user opened meanwhile, or a new one behind what is shown.
+    fn give_to_new(
+        &mut self,
+        machine: &str,
+        session: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(PaneId, Entity<SessionView>), Option<String>> {
+        let refused = |why: &'static str, cx: &App| Some(language::text(cx, why));
+        let Some(at) = all_sessions::session_ref(machine, session, cx) else {
+            return Err(refused("command_center.closed", cx));
+        };
+        if self.remote_session_pane(machine, session, cx).is_none() {
+            self.open_relay_session_behind(at, window, cx);
+        }
+        let pane = self.remote_session_pane(machine, session, cx);
+        let agent = pane.and_then(|pane| Some((pane, self.pane_agent(pane, cx)?)));
+        let Some((pane, agent)) = agent else {
+            return Err(refused("command_center.refused.no_workspace", cx));
+        };
+        match agent.update(cx, |agent, cx| agent.send_message(text, window, cx)) {
+            Ok(_) => Ok((pane, agent)),
+            Err(why) => Err(Some(command_center::refusal(why, cx))),
+        }
     }
 
     /// Tell the screen which sessions there are.
@@ -228,6 +345,9 @@ impl Workspace {
             };
             now.extend(at.filter(|(machine, _)| names.contains(machine)));
         }
+        let others = machines.iter().filter(|m| !m.is_this_computer());
+        let mut others: Vec<_> = others.map(all_sessions::machine_site).collect();
+        tell_sites_apart(others.iter_mut().collect());
         view.update(cx, |view, cx| {
             for (tab, session) in gone {
                 view.rekey(&tab, session, cx);
@@ -241,7 +361,8 @@ impl Workspace {
                     view.rekey(&by(name), by(&machine), cx);
                 }
             }
-            view.sync(sessions, agents, served, spaces, self.current, cx)
+            let spaces = (spaces, self.current);
+            view.sync(sessions, agents, served, spaces, others, cx)
         });
     }
 

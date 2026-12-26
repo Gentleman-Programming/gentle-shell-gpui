@@ -23,6 +23,7 @@ use super::{
     Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place, Recipient,
     Standing, Talk,
 };
+use crate::features::remote;
 use crate::features::session::command_center::{
     Did, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion, SessionSubagent,
     SubagentState, checkbox_box, checkbox_option,
@@ -550,7 +551,7 @@ impl CommandCenter {
     fn render_target(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = match (self.recipient(), self.new_in()) {
             (Some(to), _) => self.whose(&to),
-            (None, Some(site)) => new_in_words(site, cx),
+            (None, Some(site)) => self.new_in_words(site, cx),
             (None, None) => language::text(cx, "command_center.new_session"),
         };
         let view = cx.entity().downgrade();
@@ -591,6 +592,8 @@ impl CommandCenter {
                         .checked(chosen)
                         .on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| {
+                                // It was on the menu, not on the map under it.
+                                this.map.left_at = Some(window.mouse_position());
                                 match &new_in {
                                     Some(id) => this.choose_new_in(id.clone(), window, cx),
                                     None => this.choose_to(to.clone(), window, cx),
@@ -604,7 +607,7 @@ impl CommandCenter {
     }
 
     /// Who can get what is written: a new session in the shown workspace, in
-    /// each of the others, and the open ones.
+    /// each of the others and on each machine in reach, and the open ones.
     fn choices(&self, cx: &App) -> Vec<Choice> {
         let now = self.recipient();
         let chosen =
@@ -614,7 +617,7 @@ impl CommandCenter {
             chosen: chosen(None) && into == Some(&site.id),
             to: None,
             new_in: (!shown).then(|| site.id.clone()),
-            name: new_in_words(site, cx),
+            name: self.new_in_words(site, cx),
             selector: match shown {
                 true => "command-center-target-new".into(),
                 false => format!("command-center-target-new-{ix}"),
@@ -633,6 +636,12 @@ impl CommandCenter {
         let others = self.workspaces.iter().enumerate();
         let others = others.filter(|(ix, _)| *ix != self.workspace);
         choices.extend(others.map(|(ix, site)| new(false, ix, site)));
+        let machines = self.machines.iter().enumerate();
+        let machines = machines.filter(|(_, site)| !remote::out_of_reach(&site.id, cx));
+        choices.extend(machines.map(|(ix, site)| Choice {
+            selector: format!("command-center-target-new-on-{ix}"),
+            ..new(false, ix, site)
+        }));
         for (ix, entry) in self.sessions.iter().enumerate() {
             let to = Recipient {
                 talk: self.talk(&entry.key, cx),
@@ -665,6 +674,16 @@ impl CommandCenter {
             }
         }
         choices
+    }
+
+    /// A new session in the workspace, or on the machine, `site`, in words.
+    fn new_in_words(&self, site: &Site, cx: &App) -> String {
+        let machine = self.machines.iter().any(|machine| machine.id == site.id);
+        let says = match machine {
+            true => "command_center.new_session_on",
+            false => "command_center.new_session_in",
+        };
+        language::text(cx, says).replace("{}", &site.name)
     }
 
     /// What came of the last message or answer.
@@ -1814,11 +1833,6 @@ struct Choice {
     name: String,
     selector: String,
     chosen: bool,
-}
-
-/// A new session in the workspace `site`, in words.
-fn new_in_words(site: &Site, cx: &App) -> String {
-    language::text(cx, "command_center.new_session_in").replace("{}", &site.name)
 }
 
 /// `size` in px at 100 %.

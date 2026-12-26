@@ -56,8 +56,8 @@ const COUNTS_EVERY: Duration = Duration::from_secs(60);
 
 /// What it asks of the window.
 pub enum CommandCenterEvent {
-    /// Send this to a new session of that workspace, by its [`Site`]'s id, or
-    /// of the shown one. The window answers with
+    /// Send this to a new session of that workspace or that machine, by its
+    /// [`Site`]'s id, or of the shown workspace. The window answers with
     /// [`CommandCenter::sent_to_new`] or [`CommandCenter::not_started`].
     NewSession(String, Option<String>),
     /// Show a session in its tab.
@@ -87,8 +87,14 @@ pub struct CommandCenter {
     /// The open workspaces, and the one shown.
     workspaces: Vec<Site>,
     workspace: usize,
-    /// The one a new session goes to, by its id, when it isn't the one shown.
+    /// The other machines this computer knows, in reach or not.
+    machines: Vec<Site>,
+    /// Where a new session goes, by its id, when it isn't the workspace shown:
+    /// another one, or a machine.
     new_in: Option<String>,
+    /// The machine that starts a session, and the message for it, which stays
+    /// in the field until then.
+    starting: Option<(String, String)>,
     for_you: ForYou<SessionKey>,
     /// The session being read, which is also the one talked to; none is a
     /// new session, with the list in the panel.
@@ -260,6 +266,8 @@ struct Said {
 /// What was sent and didn't arrive.
 struct Returned {
     to: Option<Recipient>,
+    /// The machine a new session was for.
+    new_in: Option<String>,
     text: String,
     why: String,
 }
@@ -287,6 +295,8 @@ struct OwnWords {
 struct OnTheWay {
     /// Who it was written to; none for a new session.
     to: Option<Recipient>,
+    /// The machine that one was started on, if not this computer.
+    new_in: Option<String>,
     key: SessionKey,
     /// As the user wrote it.
     text: String,
@@ -367,7 +377,9 @@ impl CommandCenter {
             told: None,
             workspaces: Vec::new(),
             workspace: 0,
+            machines: Vec::new(),
             new_in: None,
+            starting: None,
             for_you: ForYou::default(),
             chosen: None,
             message,
@@ -414,15 +426,15 @@ impl CommandCenter {
     }
 
     /// Take the open `sessions`, the `agents` of those with a built tab, what
-    /// the server calls those `served` for the others, and the `workspaces`
-    /// with the shown one. The choice and the text stay.
+    /// the server calls those `served` for the others, the `workspaces` with
+    /// the shown one, and the other `machines`. The choice and the text stay.
     pub fn sync(
         &mut self,
         sessions: Vec<SessionEntry<SessionKey>>,
         agents: HashMap<SessionKey, WeakEntity<SessionView>>,
         served: HashMap<SessionKey, String>,
-        workspaces: Vec<Site>,
-        shown: usize,
+        (workspaces, shown): (Vec<Site>, usize),
+        machines: Vec<Site>,
         cx: &mut Context<Self>,
     ) {
         self.sessions = sessions;
@@ -435,7 +447,11 @@ impl CommandCenter {
         });
         self.workspaces = workspaces;
         self.workspace = shown;
-        let there = |id: &mut String| self.workspaces.iter().all(|site| site.id != *id);
+        self.machines = machines;
+        let there = |id: &mut String| {
+            let mut sites = self.workspaces.iter().chain(&self.machines);
+            sites.all(|site| site.id != *id)
+        };
         self.new_in.take_if(there);
         self.follow_opened(cx);
         let put_off = self.for_you.put_off().map(|key| self.talk(key, cx));
@@ -486,11 +502,12 @@ impl CommandCenter {
         talks
     }
 
-    /// The workspace a new session goes to; none while there is none.
+    /// The workspace, or the machine, a new session goes to; none while there
+    /// is none.
     fn new_in(&self) -> Option<&Site> {
         let chosen = self.new_in.as_ref();
-        let mut workspaces = self.workspaces.iter();
-        let chosen = chosen.and_then(|id| workspaces.find(|site| site.id == *id));
+        let mut sites = self.workspaces.iter().chain(&self.machines);
+        let chosen = chosen.and_then(|id| sites.find(|site| site.id == *id));
         chosen.or(self.workspaces.get(self.workspace))
     }
 
@@ -731,7 +748,11 @@ impl CommandCenter {
     fn passes(&self, note: &Note) -> bool {
         let to = note.to.as_ref().or(note.open.as_ref());
         let undone = note.later.is_some();
-        !note.refused && !undone && !self.on_the_way.iter().any(|way| Some(&way.key) == to)
+        let starting = self.starting.is_some();
+        !note.refused
+            && !undone
+            && !starting
+            && !self.on_the_way.iter().any(|way| Some(&way.key) == to)
     }
 
     /// What time changes on screen: what was sent isn't news for long, and the
@@ -1061,7 +1082,8 @@ impl CommandCenter {
         cx.notify();
     }
 
-    /// Start a new session in the workspace `id` with what is written.
+    /// Start a new session in the workspace, or on the machine, `id` with what
+    /// is written.
     fn choose_new_in(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.choose_to(None, window, cx);
         self.new_in = Some(id);
@@ -1249,7 +1271,19 @@ impl CommandCenter {
             return;
         }
         let Some(Recipient { talk, .. }) = self.recipient() else {
-            cx.emit(CommandCenterEvent::NewSession(text, self.new_in.clone()));
+            let new_in = self.new_in.clone();
+            if let Some(machine) = &new_in {
+                if remote::out_of_reach(machine, cx) {
+                    self.refused(language::text(cx, "command_center.refused.away"), cx);
+                    return;
+                }
+                let starting = self.starting.as_ref();
+                if starting.is_some_and(|(on, what)| on == machine && *what == text) {
+                    self.starts_there(machine, &text, cx);
+                    return;
+                }
+            }
+            cx.emit(CommandCenterEvent::NewSession(text, new_in));
             return;
         };
         let why = match self.place(&talk, cx) {
@@ -1382,6 +1416,7 @@ impl CommandCenter {
         });
         self.on_the_way.push(OnTheWay {
             to,
+            new_in: None,
             key,
             text: text.to_string(),
             agent: agent.downgrade(),
@@ -1410,6 +1445,7 @@ impl CommandCenter {
     fn come_back(
         &mut self,
         to: Option<Recipient>,
+        new_in: Option<String>,
         text: String,
         why: String,
         window: &mut Window,
@@ -1417,12 +1453,18 @@ impl CommandCenter {
     ) {
         let now = self.recipient();
         let here = now.as_ref().map(Recipient::id) == to.as_ref().map(Recipient::id);
+        let here = here && (new_in.is_none() || new_in == self.new_in);
         if here && !self.written(cx) {
             self.message
                 .update(cx, |input, cx| input.set_value(text, window, cx));
             self.note = Some(Note::refused(why));
         } else {
-            self.returned.push(Returned { to, text, why });
+            self.returned.push(Returned {
+                to,
+                new_in,
+                text,
+                why,
+            });
         }
         cx.notify();
     }
@@ -1433,12 +1475,14 @@ impl CommandCenter {
         if !self.pressed() || ix >= self.returned.len() {
             return;
         }
-        let Returned { to, mut text, .. } = self.returned.remove(ix);
+        let back = self.returned.remove(ix);
+        let (to, mut text) = (back.to, back.text);
         let there = to
             .as_ref()
             .is_none_or(|to| self.place(&to.talk, cx) == Place::Here);
         if there {
             self.choose_to(to, window, cx);
+            self.new_in = back.new_in;
         }
         self.message.update(cx, |input, cx| {
             if !input.value().trim().is_empty() {
@@ -1472,7 +1516,7 @@ impl CommandCenter {
                 false => "command_center.refused.closed",
             };
             let why = language::text(cx, why);
-            self.come_back(message.to, message.text, why, window, cx);
+            self.come_back(message.to, message.new_in, message.text, why, window, cx);
         }
     }
 
@@ -1495,20 +1539,78 @@ impl CommandCenter {
         }
     }
 
-    /// `text`, for a new session, went to `key`, in the shown workspace.
+    /// Nothing was sent, and why.
+    pub fn refused(&mut self, why: String, cx: &mut Context<Self>) {
+        self.note = Some(Note::refused(why));
+        cx.notify();
+    }
+
+    /// The name of `machine`, one of the others.
+    fn name_there<'a>(&'a self, machine: &'a str) -> &'a str {
+        let mut machines = self.machines.iter();
+        let found = machines.find(|site| site.id == machine);
+        found.map_or(machine, |site| site.name.as_str())
+    }
+
+    /// `machine` starts a session for `text`.
+    pub fn starts_there(&mut self, machine: &str, text: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.starting_on");
+        self.note = Some(Note::said(says.replace("{}", self.name_there(machine))));
+        self.starting = Some((machine.to_string(), text.to_string()));
+        cx.notify();
+    }
+
+    /// `machine` started no session for `text`, and `why`: it isn't known when
+    /// its connection ended first.
+    pub fn not_started_there(
+        &mut self,
+        machine: &str,
+        text: String,
+        why: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.starting = None;
+        let says = match why {
+            Some(_) => "command_center.refused.there",
+            None => "command_center.refused.unknown",
+        };
+        let says = language::text(cx, says)
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", &why.unwrap_or_default(), 1);
+        if self.message.read(cx).value().trim() == text {
+            self.refused(says, cx);
+        } else {
+            let new_in = Some(machine.to_string());
+            self.come_back(None, new_in, text, says, window, cx);
+        }
+    }
+
+    /// `text`, for a new session, went to `key`, in the shown workspace or on
+    /// the machine `on`.
     pub fn sent_to_new(
         &mut self,
         key: SessionKey,
         agent: &Entity<SessionView>,
         text: &str,
+        on: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.starting = None;
         self.follow_message(None, key.clone(), agent, text, cx);
+        if let Some(way) = self.on_the_way.last_mut() {
+            way.new_in = on.map(str::to_string);
+        }
         self.clear(text, window, cx);
-        let workspace = self.new_in().map(|site| site.name.clone());
-        let said = language::text(cx, "command_center.sent_new")
-            .replace("{}", &workspace.unwrap_or_default());
+        let (says, place) = match on {
+            Some(machine) => ("command_center.sent_new_on", self.name_there(machine)),
+            None => {
+                let workspace = self.new_in().map(|site| site.name.as_str());
+                ("command_center.sent_new", workspace.unwrap_or_default())
+            }
+        };
+        let said = language::text(cx, says).replace("{}", place);
         self.fading = None;
         self.note = Some(Note {
             open: Some(key),
@@ -1783,7 +1885,7 @@ impl CommandCenter {
                     talk,
                     subagent: None,
                 };
-                self.come_back(Some(to), text, why, window, cx);
+                self.come_back(Some(to), None, text, why, window, cx);
             }
             // The user may be on another one by now.
             _ => {
@@ -1930,7 +2032,7 @@ impl CommandCenter {
             talk: words.talk,
             subagent: None,
         };
-        self.come_back(Some(to), words.text, why, window, cx);
+        self.come_back(Some(to), None, words.text, why, window, cx);
     }
 
     fn reads(&self, talk: &Talk, question: &SessionQuestion) -> bool {
@@ -2002,7 +2104,7 @@ fn own_words_row(question: &SessionQuestion) -> Option<&str> {
 }
 
 /// Why a session didn't take a message.
-fn refusal(why: NotTaken, cx: &App) -> String {
+pub(crate) fn refusal(why: NotTaken, cx: &App) -> String {
     language::text(
         cx,
         match why {
