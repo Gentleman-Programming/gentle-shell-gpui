@@ -1403,6 +1403,8 @@ mod host_role {
                     break;
                 }
                 assert_ne!(message["type"], "machines", "unexpected refresh");
+                assert_ne!(message["type"], "put_machines", "unexpected write");
+                assert_ne!(message["type"], "first_host_resolve", "unexpected retry");
                 assert_ne!(message["type"], "first_host_apply", "promotion resent");
             }
             assert!(Instant::now() < deadline, "marker not received");
@@ -2280,6 +2282,370 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_newer_publication_survives_non_host_receipt(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-first-host-newer-non-host");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        let apply = sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(resolve["key"], apply["key"]);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let newer = Saved::over_ssh(&remote_machines::SshAddress::parse("me@newer").unwrap());
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(
+                key,
+                &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]}),
+                &source,
+                cx,
+            );
+        });
+        assert_eq!(saved(&scratch), vec![far.clone()]);
+        assert_eq!(host(cx).as_deref(), Some(key));
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        assert_eq!(
+            saved(&scratch),
+            vec![far.clone()],
+            "stale receipt replaced newer list"
+        );
+        assert_eq!(
+            host(cx).as_deref(),
+            Some(key),
+            "stale receipt revoked newer host authority"
+        );
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(
+                key,
+                &json!({"type":"machines", "host":false, "hostMoved":null, "machines":[]}),
+                &source,
+                cx,
+            );
+        });
+        assert_eq!(host(cx).as_deref(), Some(key), "queued list revoked host");
+        let confirmation = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(confirmation["key"], resolve["key"]);
+        assert_ne!(confirmation["id"], resolve["id"]);
+        cx.update(|cx| rename_machine(&far.fingerprint, "Far edited", cx))
+            .unwrap();
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        assert_eq!(host(cx).as_deref(), Some(key));
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":confirmation["id"], "key":confirmation["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far, newer]}}), cx);
+        });
+        let mut edited = far.clone();
+        edited.name = "Far edited".into();
+        assert_eq!(saved(&scratch), vec![edited.clone()]);
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(super::super::super::machines::retry_first_host);
+        let retry = recovery_message(&peer, "first_host_resolve", cx);
+        assert_ne!(retry["id"], confirmation["id"]);
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":retry["id"], "key":retry["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far, newer]}}), cx);
+        });
+        assert_eq!(
+            saved(&scratch),
+            vec![edited.clone(), newer.clone()],
+            "subsequent host publication was not accepted"
+        );
+        let put = recovery_message(&peer, "put_machines", cx);
+        assert_eq!(put["machines"], json!([edited, newer]));
+        assert_no_recovery_requests(&source, &peer, cx);
+        assert_eq!(host(cx).as_deref(), Some(key));
+        // Confirmation first, then a newer ordinary publication.
+        let latest = Saved::over_ssh(&remote_machines::SshAddress::parse("me@latest").unwrap());
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[edited, newer, latest]}), &source, cx);
+        });
+        assert_eq!(saved(&scratch), vec![edited, newer, latest]);
+        assert_no_recovery_requests(&source, &peer, cx);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_conflict_host_publication_during_confirmation_stays_guarded(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("windows-confirmation-racing-publication");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let newer = Saved::over_ssh(&remote_machines::SshAddress::parse("me@newer").unwrap());
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]}), &source, cx);
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        let confirmation = recovery_message(&peer, "first_host_resolve", cx);
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far, newer]}), &source, cx);
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":confirmation["id"], "key":confirmation["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far]}}), cx);
+        });
+        assert_eq!(host(cx).as_deref(), Some(key));
+        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        cx.update(|cx| rename_machine(&far.fingerprint, "edited", cx))
+            .unwrap();
+        assert_no_recovery_requests(&source, &peer, cx);
+        let stale = json!({"type":"first_host_result", "id":confirmation["id"], "key":confirmation["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far]}});
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &stale, cx)
+        });
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(super::super::super::machines::retry_first_host);
+        let retry = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(retry["key"], confirmation["key"]);
+        assert_ne!(retry["id"], confirmation["id"]);
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &stale, cx);
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":retry["id"], "key":retry["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far, newer]}}), cx);
+        });
+        let mut edited = far;
+        edited.name = "edited".into();
+        assert_eq!(saved(&scratch), vec![edited.clone(), newer.clone()]);
+        assert_eq!(
+            recovery_message(&peer, "put_machines", cx)["machines"],
+            json!([edited, newer])
+        );
+        assert_no_recovery_requests(&source, &peer, cx);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_nonhost_publication_during_confirmation_guards_demotion(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("windows-confirmation-racing-demotion");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]}), &source, cx);
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        let confirmation = recovery_message(&peer, "first_host_resolve", cx);
+        let stale = json!({"type":"first_host_result", "id":confirmation["id"], "key":confirmation["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far]}});
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(
+                key,
+                &json!({"type":"machines", "host":false, "hostMoved":null, "machines":[]}),
+                &source,
+                cx,
+            );
+            super::super::super::machines::test_first_host_result(key, &source, &stale, cx);
+        });
+        cx.update(|cx| rename_machine(&far.fingerprint, "edited", cx))
+            .unwrap();
+        let mut edited = far.clone();
+        edited.name = "edited".into();
+        assert_eq!(saved(&scratch), vec![edited.clone()]);
+        assert_eq!(host(cx).as_deref(), Some(key));
+        assert_eq!(
+            std::fs::read_to_string(scratch.0.join("remote/machines-host")).unwrap(),
+            key
+        );
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(super::super::super::machines::retry_first_host);
+        let retry = recovery_message(&peer, "first_host_resolve", cx);
+        assert_ne!(retry["id"], confirmation["id"]);
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &stale, cx);
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":retry["id"], "key":retry["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        assert_eq!(host(cx), None);
+        assert!(!scratch.0.join("remote/machines-host").exists());
+        assert!(!scratch.0.join("remote/machines-shared.json").exists());
+        assert_eq!(saved(&scratch), vec![edited]);
+        assert_no_recovery_requests(&source, &peer, cx);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_confirmation_stop_reconnect_rejects_obsolete_source(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("windows-confirmation-stop-reconnect");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        let old = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]}), &old, cx);
+            super::super::super::machines::test_first_host_result(key, &old, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        let confirmation = recovery_message(&peer, "first_host_resolve", cx);
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        recovery_message(&peer, "machines", cx);
+        cx.update(|cx| rename_machine(&far.fingerprint, "edited", cx))
+            .unwrap();
+        assert_no_recovery_requests(&old, &peer, cx);
+        let (connection, current) = recovery_peer();
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let fresh = recovery_message(&current, "first_host_resolve", cx);
+        recovery_message(&current, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        for id in [&confirmation["id"], &fresh["id"]] {
+            cx.update(|cx| super::super::super::machines::test_route_from(key, &json!({"type":"first_host_result", "id":id, "key":fresh["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), &old, cx));
+        }
+        let mut edited = far.clone();
+        edited.name = "edited".into();
+        assert_eq!(saved(&scratch), vec![edited.clone()]);
+        assert_eq!(host(cx).as_deref(), Some(key));
+        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        assert_no_recovery_requests(&source, &current, cx);
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":fresh["id"], "key":fresh["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far]}}), cx));
+        assert_eq!(saved(&scratch), vec![edited.clone()]);
+        assert_eq!(
+            recovery_message(&current, "put_machines", cx)["machines"],
+            json!([edited])
+        );
+        assert_no_recovery_requests(&source, &current, cx);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_conflict_confirmed_host_failed_save_retries_on_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("windows-first-host-conflict-save-retry");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        let apply = sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(resolve["key"], apply["key"]);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let publication =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]});
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx));
+        let confirmation = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(confirmation["key"], resolve["key"]);
+        assert_ne!(confirmation["id"], resolve["id"]);
+        let blocked = scratch
+            .0
+            .join("remote")
+            .join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":confirmation["id"], "key":confirmation["key"], "outcome":"applied", "role":publication}), cx)
+        });
+        assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(|cx| rename_machine(&far.fingerprint, "edited", cx))
+            .unwrap();
+        recovery_message(&peer, "machines", cx);
+        assert_eq!(host(cx).as_deref(), Some(key));
+        std::fs::remove_dir(&blocked).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_applied_non_host_snapshot_settles_attempt(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-first-host-applied-non-host");
         start(&scratch, cx);
@@ -2313,18 +2679,29 @@ mod host_role {
             super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[]}), &source, cx);
             super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
         });
-        assert_eq!(host(cx), None);
+        assert_eq!(host(cx).as_deref(), Some(key));
         assert_eq!(add_error(cx), None);
+        let confirmation = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(confirmation["key"], resolve["key"]);
+        assert_ne!(confirmation["id"], resolve["id"]);
+        assert_no_recovery_requests(&source, &peer, cx);
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        assert_eq!(host(cx).as_deref(), Some(key));
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":confirmation["id"], "key":confirmation["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        assert_eq!(host(cx), None);
         cx.update(|cx| make_host(key, cx))
-            .expect("non-host snapshot must settle attempt");
+            .expect("confirmed non-host must allow a new attempt");
         let incoming = peer.incoming();
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let next = loop {
             if let Ok(message) = incoming.try_recv() {
-                assert_ne!(message["type"], "machines", "non-host refreshed");
+                assert_ne!(message["type"], "machines", "unexpected refresh");
                 if message["type"] == "first_host_apply" {
-                    assert_ne!(message["key"], apply["key"]);
-                    break;
+                    break message;
                 }
             }
             assert!(
@@ -2332,7 +2709,8 @@ mod host_role {
                 "no new promotion after settlement"
             );
             tick(cx);
-        }
+        };
+        assert_ne!(next["key"], apply["key"]);
         assert_eq!(host(cx), None);
         assert!(saved(&scratch).is_empty());
     }

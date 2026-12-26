@@ -201,6 +201,8 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Wait for the local host's ordinary list before sharing local changes.
     first_host_awaiting_publication: bool,
+    /// A conflicting receipt needs one fresh role publication before writes.
+    first_host_role_uncertain: bool,
     /// Numbers `open` requests.
     opens: u64,
     /// The machines removed here and not added again since, in this run or
@@ -219,6 +221,7 @@ struct FirstHostAttempt {
     connection: Weak<Connection>,
     phase: FirstHostPhase,
     observed_host_publication: bool,
+    confirmation_overtaken: bool,
     stopped: bool,
 }
 
@@ -254,6 +257,7 @@ impl Machines {
             making: None,
             first_host: None,
             first_host_awaiting_publication: false,
+            first_host_role_uncertain: false,
             opens: 0,
             forgotten: Vec::new(),
             _adding: Task::ready(()),
@@ -436,6 +440,7 @@ impl Machines {
         attempt.id = format!("host-{}", self.opens);
         attempt.connection = Arc::downgrade(connection);
         attempt.phase = FirstHostPhase::Resolve;
+        attempt.confirmation_overtaken = false;
         let _ = send_first_host_resolve(
             connection,
             &wire::first_host_resolve(&attempt.id, &attempt.key),
@@ -2247,6 +2252,17 @@ fn route_from(fingerprint: &str, message: &Value, source: Option<&Weak<Connectio
             if source.is_some_and(|source| !is_current_connection(fingerprint, source, cx)) {
                 return;
             }
+            if fingerprint == remote_machines::THIS_MACHINE
+                && cx.global::<Remote>().machines.first_host_role_uncertain
+            {
+                if let Some(source) = source
+                    && let Some(attempt) = cx.global_mut::<Remote>().machines.first_host.as_mut()
+                    && std::ptr::eq(source.as_ptr(), attempt.connection.as_ptr())
+                {
+                    attempt.confirmation_overtaken = true;
+                }
+                return;
+            }
             let release = list.host
                 && fingerprint == remote_machines::THIS_MACHINE
                 && source.is_some_and(|source| is_current_connection(fingerprint, source, cx));
@@ -2401,6 +2417,9 @@ fn receive_first_host_result(
     if wire::parse_first_host_result(message, &attempt.id, &attempt.key)
         == Some(wire::FirstHostOutcome::Cancelled)
     {
+        if machines.first_host_role_uncertain {
+            return;
+        }
         machines.first_host = None;
         machines.clear_pending_add_notice();
         if machines.host.as_deref() != Some(fingerprint) {
@@ -2417,6 +2436,11 @@ fn receive_first_host_result(
         .iter()
         .any(|entry| serde_json::from_value::<Saved>(entry.clone()).is_err())
     {
+        return;
+    }
+    if machines.first_host_role_uncertain && attempt.confirmation_overtaken {
+        // Neither snapshot carries an ordering: only a fresh, quiet confirmation
+        // can safely release the guard. Do not automatically retry.
         return;
     }
     let observed_host_publication = attempt.observed_host_publication;
@@ -2440,10 +2464,21 @@ fn receive_first_host_result(
         return;
     }
     let was_host = role.host;
-    // A receipt may predate an observed publication; don't replace it with the
-    // receipt. Non-host snapshots still carry a role change that must be applied.
-    if !was_host || (!stopped && !observed_host_publication) {
-        heard_list(fingerprint, role, false, cx);
+    let confirming = machines.first_host_role_uncertain;
+    if !confirming && !was_host && observed_host_publication {
+        machines.first_host_role_uncertain = true;
+        machines.first_host_awaiting_publication = true;
+        machines.clear_pending_add_notice();
+        if let Some(connection) = machines.host_connection() {
+            machines.resolve_first_host(&connection);
+        }
+        cx.refresh_windows();
+        return;
+    }
+    machines.first_host_role_uncertain = false;
+    // A confirmation is correlated to the request, unlike an ordinary list.
+    if confirming || !was_host || (!stopped && !observed_host_publication) {
+        heard_list(fingerprint, role, confirming, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
     if !was_host {
@@ -2452,6 +2487,7 @@ fn receive_first_host_result(
     machines.first_host = None;
     machines.clear_pending_add_notice();
     if was_host
+        && !confirming
         && machines.host.as_deref() == Some(fingerprint)
         && let Some(connection) = machines.host_connection()
     {
@@ -2544,6 +2580,9 @@ fn this_machine_at(cx: &App) -> Option<String> {
 /// the host now (none when it isn't one of this computer's).
 fn heard_list(from: &str, list: MachineList, release: bool, cx: &mut App) {
     if list.host {
+        if release {
+            cx.global_mut::<Remote>().machines.first_host_role_uncertain = false;
+        }
         let machines = list
             .machines
             .into_iter()
@@ -2563,6 +2602,8 @@ fn heard_list(from: &str, list: MachineList, release: bool, cx: &mut App) {
         .map(|machine| machine.fingerprint.clone())
         .filter(|moved| moved != from);
     machines.set_host(moved);
+    machines.first_host_role_uncertain = false;
+    machines.first_host_awaiting_publication = false;
     if let Some(connection) = machines.host_connection() {
         let _ = connection.send(&wire::machines());
     }
@@ -2704,7 +2745,9 @@ fn share(list: &[Saved], cx: &App) {
         if remote.machines.first_host_awaiting_publication
             && remote.machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)
         {
-            let _ = connection.send(&wire::machines());
+            if !remote.machines.first_host_role_uncertain {
+                let _ = connection.send(&wire::machines());
+            }
         } else {
             let _ = connection.send(&wire::put_machines(&entries(list)));
         }
@@ -2842,6 +2885,7 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             connection: Arc::downgrade(&connection),
             phase: FirstHostPhase::Apply,
             observed_host_publication: false,
+            confirmation_overtaken: false,
             stopped: false,
         });
         // A send failure can still mean the server received the request.
