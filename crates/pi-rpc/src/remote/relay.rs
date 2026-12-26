@@ -162,6 +162,29 @@
 //!   [`LOGIN_HELPERS_LIMIT`] per client, one per `id`; one that hears
 //!   nothing from its client for [`LOGIN_IDLE_MS`] is stopped, and so is
 //!   every one of a client whose connection closes.
+//! - To a server whose `hello` says `"tcp": true`
+//!   ([`super::plain::runs_tcp`]), from the same clients `exec` is for,
+//!   refused alike: byte streams to its machine's loopback ports, what the
+//!   host's preview gateway opens on another machine.
+//!   `{"type":"tcp_open","id":"…","port":5173}` connects to `127.0.0.1`
+//!   (else `::1`) on `port` and nowhere else, never port 0 nor the server's
+//!   own phone access and preview gateway ports ([`TCP_OWN_PORT`]),
+//!   answered `tcp_opened` with its `stream` id once it connected, or
+//!   `error` with the `id`; other messages go on meanwhile. At most
+//!   [`TCP_STREAMS_LIMIT`] per connection, those still connecting included. `{"type":"tcp_data","stream":"…","data":"…"}`
+//!   carries at most [`TCP_CHUNK`] bytes, base64, both ways.
+//!   `{"type":"tcp_ack","stream":"…","bytes":65536}`, both ways too,
+//!   says how many more of the stream's bytes its sender took (the port
+//!   read them, or the client's reader did): each direction of a stream
+//!   sends at most [`TCP_WINDOW`] bytes not acknowledged yet, and each side
+//!   acknowledges what it took once it is [`TCP_ACK_STEP`] or more, so a
+//!   slow port or reader holds back its own stream only. Data beyond the
+//!   window ends the stream ([`TCP_OVERRUN`]), and so does acknowledging
+//!   more than the stream sent ([`TCP_OVERACK`]).
+//!   `{"type":"tcp_close","stream":"…"}` closes it. Each of these accepts
+//!   no other field. Every stream of a client closes when its connection
+//!   does. `{"type":"previews","id":"…"}` asks what the machine serves
+//!   for previews, answered `previews_result`.
 //! - To a server, from a client on its own machine only, its pairing host
 //!   (paired devices, a phone's way in): `{"type":"host"}` asks how it
 //!   stands and `{"type":"host","enabled":true,"address":"0.0.0.0","port":47470}`
@@ -179,7 +202,9 @@
 //!   endpoint for the phone, on loopback, behind `tailscale serve`) and
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
 //!   optional, kept across restarts; answered `hosting`, whose `web` is
-//!   [`WebStatus`].
+//!   [`WebStatus`], with how the preview gateway beside it stands
+//!   (`gateway`: `{"port","on","error"}`, [`GatewayStatus`]; left out by
+//!   servers from before it).
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -290,6 +315,38 @@
 //!   a line longer than [`LOGIN_LINE_LIMIT`] isn't relayed);
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
+//! - `{"type":"tcp_opened","id":"…","stream":"…","deviceHub":false}`:
+//!   `tcp_open` `id` connected; `deviceHub` says whether that port is the
+//!   one that machine's desktop app last started its device hub on, by its
+//!   record, whether or not the hub is ready: the host's preview gateway
+//!   sends nothing before it knows, since the hub does far more than show a
+//!   device. `null` when it can't tell (the record is there but can't be
+//!   read): the gateway refuses that port then. The field is required and
+//!   is `true`, `false` or `null`; without it the answer is malformed.
+//!   `tcp_data` (`stream`, base64 `data` of at most
+//!   [`TCP_CHUNK`] bytes) is what the port sent, [`TCP_WINDOW`] bytes
+//!   ahead of the client's `tcp_ack` at most; `tcp_ack` (`stream`,
+//!   `bytes`) is how much more of what the client sent the port took;
+//!   `{"type":"tcp_closed","stream":"…","reason":"…"}` once it ended
+//!   (`tcp_close`, the port closed it, or it failed, the client broke its
+//!   window included), after which nothing more of it comes: a clean end
+//!   ([`TCP_CLOSED`], [`TCP_PORT_CLOSED`], [`TCP_PORT_CLOSED_EARLY`]: what
+//!   came is all the port sent) or a failure, any other reason
+//!   ([`tcp_closed_cleanly`]). Read with [`parse_tcp_reply`].
+//! - `{"type":"previews_result","id":"…","entry":{"servers":[{"port":5173,"title":"Vite App","process":"node","pid":12,"name":"web-app","folder":"/Users/me/web","project":"/Users/me/web","command":"vite"}],"devices":{"port":51576,"booted":[{"id":"…","name":"…","platform":"ios"}],"read":true,"error":null},"error":null}}`:
+//!   the machine's HTTP servers on loopback, each with its package's (or
+//!   folder's) `name`, its process's `folder`, the root of the `project` it
+//!   is in and a short `command`, the desktop app's device hub there with
+//!   its running devices, and why listing failed, as phone access lists
+//!   this machine's own (`title`, `process`, `pid`, `name`, `folder`,
+//!   `project`, `command`, `devices` and both `error`s may be `null`; a
+//!   server from before `name`, `folder`, `project` and `command` leaves
+//!   them out, read as `null`; `devices`' `read` is `false` until that
+//!   machine first asked its hub, which isn't that nothing runs on it, and
+//!   without it is `true`; its `error` may come with devices, when only some
+//!   couldn't be listed; a running device that isn't as the phone reads it
+//!   is left out, alone).
+//!   Read with [`parse_previews_answer`].
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed. An `attach`
 //!   refused because its backend stopped may also carry the same optional
@@ -363,6 +420,61 @@ pub const LOGIN_LINE_LIMIT: usize = 1024 * 1024;
 /// The longest answer (`response`'s `value`: a key, a code, a URL) a client
 /// may give a sign-in helper.
 pub const LOGIN_VALUE_LIMIT: usize = 64 * 1024;
+
+/// The most bytes one `tcp_data` carries, before base64.
+pub const TCP_CHUNK: usize = 16 * 1024;
+
+/// The most TCP streams (`tcp_open`) one client may have open on a server
+/// at once.
+pub const TCP_STREAMS_LIMIT: usize = 32;
+
+/// The most bytes of a TCP stream one side sends the other before the
+/// other acknowledges them (`tcp_ack`), each direction on its own.
+pub const TCP_WINDOW: usize = 1024 * 1024;
+
+/// How many bytes of a TCP stream a side takes before it acknowledges
+/// them: at most [`TCP_WINDOW`] less [`TCP_CHUNK`], so a sender waiting
+/// for room is always told once what it sent was taken.
+pub const TCP_ACK_STEP: usize = 64 * 1024;
+
+/// Why a TCP stream ended (`tcp_closed`'s reason, or its reader's error)
+/// when more of its data came than its window allows.
+pub const TCP_OVERRUN: &str = "more data came than the stream's window allows";
+
+/// Why a TCP stream ended when the other side acknowledged more of it than
+/// it sent.
+pub const TCP_OVERACK: &str = "more bytes were acknowledged than the stream sent";
+
+/// Why a TCP stream ended (`tcp_closed`'s reason) when its port closed
+/// it: a clean end ([`tcp_closed_cleanly`]).
+pub const TCP_PORT_CLOSED: &str = "the port closed the connection";
+
+/// Why a TCP stream ended when its port closed it after it stopped taking
+/// what it was sent (a write to it failed, as when a port answers before
+/// reading a whole request and closes): what it sent is all there, what it
+/// wasn't sent was dropped. A clean end too ([`tcp_closed_cleanly`]).
+pub const TCP_PORT_CLOSED_EARLY: &str =
+    "the port closed the connection before taking all it was sent";
+
+/// Why a TCP stream ended when its client closed it (`tcp_close`).
+pub const TCP_CLOSED: &str = "closed";
+
+/// Whether a `tcp_closed` `reason` is a clean end of the stream (its port
+/// closed it, [`TCP_PORT_CLOSED`] or [`TCP_PORT_CLOSED_EARLY`], or its
+/// client did, [`TCP_CLOSED`]): what came before it is all the port sent.
+/// Any other reason is a failure, after which more may have been coming.
+pub fn tcp_closed_cleanly(reason: &str) -> bool {
+    [TCP_PORT_CLOSED, TCP_PORT_CLOSED_EARLY, TCP_CLOSED].contains(&reason)
+}
+
+/// A server's refusal (`error`'s `message`) of a `tcp_open` to one of its
+/// own ports, phone access's or the preview gateway's: a client tells it
+/// from other refusals by this text.
+pub const TCP_OWN_PORT: &str =
+    "that port is this server's own (phone access or the preview gateway)";
+
+/// The most servers a `previews_result` lists.
+const PREVIEW_SERVERS_LIMIT: usize = 4096;
 
 /// How long a server waits for its Engram to answer an `engram` read.
 pub const ENGRAM_TIMEOUT_MS: u64 = 8_000;
@@ -725,6 +837,31 @@ pub enum DeviceMessage {
     },
     /// Stop sign-in helper `id`.
     LoginClose {
+        id: String,
+    },
+    /// Open a TCP stream to `port` (1 to 65535) on the server's machine's
+    /// loopback.
+    TcpOpen {
+        id: String,
+        port: u16,
+    },
+    /// Bytes for `stream`, decoded: at most [`TCP_CHUNK`].
+    TcpData {
+        stream: String,
+        data: Vec<u8>,
+    },
+    /// The client took `bytes` (1 to [`TCP_WINDOW`]) more of what `stream`
+    /// sent it.
+    TcpAck {
+        stream: String,
+        bytes: usize,
+    },
+    /// Close `stream`.
+    TcpClose {
+        stream: String,
+    },
+    /// What the server's machine serves for previews.
+    Previews {
         id: String,
     },
 }
@@ -1342,6 +1479,188 @@ pub fn parse_fs_read_answer(message: &Value) -> Option<Result<FsFile, String>> {
     })
 }
 
+/// `tcp_open`, to a server: connect to `port` on its machine's loopback,
+/// answered under `id`.
+pub fn tcp_open(id: &str, port: u16) -> Value {
+    json!({"type": "tcp_open", "id": id, "port": port})
+}
+
+/// `tcp_opened`: `tcp_open` `id` connected, as `stream`; `device_hub`,
+/// whether its port is that machine's device hub's, none when it can't tell.
+pub fn tcp_opened(id: &str, stream: &str, device_hub: Option<bool>) -> Value {
+    json!({"type": "tcp_opened", "id": id, "stream": stream, "deviceHub": device_hub})
+}
+
+/// `tcp_data`: `data` (at most [`TCP_CHUNK`] bytes) for or from `stream`.
+pub fn tcp_data(stream: &str, data: &[u8]) -> Value {
+    json!({"type": "tcp_data", "stream": stream, "data": BASE64.encode(data)})
+}
+
+/// `tcp_ack`, both ways: `bytes` (1 to [`TCP_WINDOW`]) more of what
+/// `stream` sent were taken.
+pub fn tcp_ack(stream: &str, bytes: usize) -> Value {
+    json!({"type": "tcp_ack", "stream": stream, "bytes": bytes})
+}
+
+/// `tcp_close`, to a server: close `stream`.
+pub fn tcp_close(stream: &str) -> Value {
+    json!({"type": "tcp_close", "stream": stream})
+}
+
+/// `tcp_closed`: `stream` ended, for `reason`.
+pub fn tcp_closed(stream: &str, reason: &str) -> Value {
+    json!({"type": "tcp_closed", "stream": stream, "reason": reason})
+}
+
+/// What a server said of a TCP stream ([`parse_tcp_reply`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TcpReply {
+    /// `tcp_open` `id` connected, as `stream`; whether its port is that
+    /// machine's device hub's, none when that machine can't tell.
+    Opened {
+        id: String,
+        stream: String,
+        device_hub: Option<bool>,
+    },
+    /// What the port sent.
+    Data { stream: String, data: Vec<u8> },
+    /// The port took `bytes` more of what was sent it.
+    Acked { stream: String, bytes: usize },
+    /// It ended; nothing more of it comes.
+    Closed { stream: String, reason: String },
+}
+
+/// What `message` says of a TCP stream; `None` when it is about something
+/// else, or malformed (`tcp_opened` without a `deviceHub` of `true`, `false`
+/// or `null`, `tcp_data` that isn't base64 of at most
+/// [`TCP_CHUNK`] bytes, `tcp_ack` as [`DeviceMessage::parse`] refuses it).
+/// A refused `tcp_open` is an `error` with its `id`.
+pub fn parse_tcp_reply(message: &Value) -> Option<TcpReply> {
+    let text = |field: &str| message[field].as_str().map(str::to_string);
+    Some(match message["type"].as_str()? {
+        "tcp_opened" => TcpReply::Opened {
+            id: text("id")?,
+            stream: text("stream")?,
+            device_hub: match message.get("deviceHub")? {
+                Value::Null => None,
+                Value::Bool(hub) => Some(*hub),
+                _ => return None,
+            },
+        },
+        "tcp_data" => TcpReply::Data {
+            stream: text("stream")?,
+            data: tcp_chunk(&message["data"])?,
+        },
+        "tcp_ack" => {
+            let (stream, bytes) = tcp_ack_fields(message).ok()?;
+            TcpReply::Acked { stream, bytes }
+        }
+        "tcp_closed" => TcpReply::Closed {
+            stream: text("stream")?,
+            reason: text("reason").unwrap_or_default(),
+        },
+        _ => return None,
+    })
+}
+
+/// `previews`, to a server: what its machine serves for previews,
+/// answered under `id`.
+pub fn previews(id: &str) -> Value {
+    json!({"type": "previews", "id": id})
+}
+
+/// `previews_result`: `entry`'s `servers`, `devices` and `error` (its
+/// machine as phone access lists it), for `previews` `id`.
+pub fn previews_result(id: &str, entry: &Value) -> Value {
+    json!({"type": "previews_result", "id": id, "entry": {
+        "servers": entry["servers"], "devices": entry["devices"], "error": entry["error"]}})
+}
+
+/// What `message` says of a `previews` request, when it is a
+/// `previews_result` or an `error`: the machine's `servers`, `devices` and
+/// `error`, with nothing else, or why there are none.
+pub fn parse_previews_answer(message: &Value) -> Option<Result<Value, String>> {
+    Some(match message["type"].as_str()? {
+        "previews_result" => preview_entry(&message["entry"]).ok_or_else(|| MALFORMED.to_string()),
+        "error" => Err(refusal(message)),
+        _ => return None,
+    })
+}
+
+/// `entry`'s `servers` (each its `port`, `title`, `process`, `pid`, `name`,
+/// `folder`, `project` and `command`), `devices` and `error`, when each is as the
+/// phone reads it.
+fn preview_entry(entry: &Value) -> Option<Value> {
+    let port = |value: &Value| {
+        value
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+    };
+    let text_or_null = |value: &Value| match value {
+        Value::Null => Some(Value::Null),
+        Value::String(text) => Some(json!(text)),
+        _ => None,
+    };
+    let servers = entry["servers"]
+        .as_array()
+        .filter(|servers| servers.len() <= PREVIEW_SERVERS_LIMIT)?
+        .iter()
+        .map(|server| {
+            Some(json!({
+                "port": port(&server["port"])?,
+                "title": text_or_null(&server["title"])?,
+                "process": text_or_null(&server["process"])?,
+                "pid": match &server["pid"] {
+                    Value::Null => Value::Null,
+                    pid => json!(pid.as_u64().and_then(|pid| u32::try_from(pid).ok())?),
+                },
+                "name": text_or_null(&server["name"])?,
+                "folder": text_or_null(&server["folder"])?,
+                "project": text_or_null(&server["project"])?,
+                "command": text_or_null(&server["command"])?,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let devices = match &entry["devices"] {
+        Value::Null => Value::Null,
+        devices => {
+            // The running devices the hub lists there, as phone access pins
+            // them: each with its `id`, `name` and `platform`; one that
+            // isn't is left out alone.
+            let booted = match &devices["booted"] {
+                Value::Null => Vec::new(),
+                booted => booted
+                    .as_array()?
+                    .iter()
+                    .filter_map(|device| {
+                        let field = |name: &str| device[name].as_str().map(str::to_string);
+                        let platform = field("platform")
+                            .filter(|platform| platform == "ios" || platform == "android")?;
+                        Some(json!({"id": field("id")?, "name": field("name")?,
+                            "platform": platform}))
+                    })
+                    .collect(),
+            };
+            json!({
+                "port": port(&devices["port"])?,
+                "booted": booted,
+                // A server that doesn't say so read them before it answered.
+                "read": match &devices["read"] {
+                    Value::Null => true,
+                    read => read.as_bool()?,
+                },
+                "error": text_or_null(&devices["error"])?,
+            })
+        }
+    };
+    Some(json!({
+        "servers": servers,
+        "devices": devices,
+        "error": text_or_null(&entry["error"])?,
+    }))
+}
+
 /// Why an answer couldn't be read.
 const MALFORMED: &str = "the server's answer was malformed";
 
@@ -1780,18 +2099,55 @@ pub struct TailnetStatus {
 /// Phone access, as `hosting`'s `web` says it: switched on or off, on
 /// which loopback port, and why it doesn't serve although it is on (this
 /// machine isn't the host, the port is taken); while it serves, the secret
-/// path `prefix` `tailscale serve` forwards to (told only to local clients).
+/// path `prefix` `tailscale serve` forwards to (told only to local clients);
+/// and its preview gateway (`gateway`), which a server from before it
+/// leaves out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStatus {
     pub on: bool,
     pub port: u16,
     pub error: Option<String>,
     pub prefix: String,
+    pub gateway: Option<GatewayStatus>,
+}
+
+/// The preview gateway beside phone access, as `web`'s `gateway` says it:
+/// on which loopback port, whether it serves, and why it doesn't although
+/// phone access serves (its port taken, or the same as phone access's).
+/// It serves only while phone access does: otherwise off, with no error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayStatus {
+    pub port: u16,
+    pub on: bool,
+    pub error: Option<String>,
+}
+
+impl GatewayStatus {
+    pub fn to_json(&self) -> Value {
+        json!({"port": self.port, "on": self.on, "error": self.error})
+    }
+
+    /// `web`'s `gateway`; `None` when it isn't one.
+    fn parse(gateway: &Value) -> Option<Self> {
+        Some(Self {
+            port: gateway["port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port > 0)?,
+            on: gateway["on"].as_bool()?,
+            error: gateway["error"].as_str().map(str::to_string),
+        })
+    }
 }
 
 impl WebStatus {
     pub fn to_json(&self) -> Value {
-        json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix})
+        let mut web =
+            json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix});
+        if let Some(gateway) = &self.gateway {
+            web["gateway"] = gateway.to_json();
+        }
+        web
     }
 
     /// A `hosting` message's `web`; `None` from a server without it.
@@ -1804,6 +2160,7 @@ impl WebStatus {
                 .and_then(|port| u16::try_from(port).ok())?,
             error: web["error"].as_str().map(str::to_string),
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
+            gateway: GatewayStatus::parse(&web["gateway"]),
         })
     }
 }
@@ -2337,6 +2694,40 @@ impl DeviceMessage {
             "login_close" => Self::LoginClose {
                 id: id(message, "id")?,
             },
+            "tcp_open" => {
+                let request_id = id(message, "id")?;
+                let port = message["port"]
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port > 0)
+                    .ok_or("port must be a number from 1 to 65535")?;
+                only_fields(message, 3, "tcp_open accepts only type, id and port")?;
+                Self::TcpOpen {
+                    id: request_id,
+                    port,
+                }
+            }
+            "tcp_data" => {
+                let stream = id(message, "stream")?;
+                let data = tcp_chunk(&message["data"])
+                    .ok_or("data must be base64 of at most 16384 bytes")?;
+                only_fields(message, 3, "tcp_data accepts only type, stream and data")?;
+                Self::TcpData { stream, data }
+            }
+            "tcp_ack" => {
+                let (stream, bytes) = tcp_ack_fields(message)?;
+                Self::TcpAck { stream, bytes }
+            }
+            "tcp_close" => {
+                let stream = id(message, "stream")?;
+                only_fields(message, 2, "tcp_close accepts only type and stream")?;
+                Self::TcpClose { stream }
+            }
+            "previews" => {
+                let request_id = id(message, "id")?;
+                only_fields(message, 2, "previews accepts only type and id")?;
+                Self::Previews { id: request_id }
+            }
             other => return Err(format!("unknown message type {other:?}")),
         })
     }
@@ -2348,6 +2739,46 @@ fn id(message: &Value, field: &str) -> Result<String, String> {
         Some(id) if !id.is_empty() && id.len() <= ID_LIMIT => Ok(id.to_string()),
         _ => Err(format!("{field} must be text of 1 to {ID_LIMIT} bytes")),
     }
+}
+
+/// Whether `message` has `count` fields (its own, checked by the caller,
+/// and `type`): `why` when it has others.
+fn only_fields(message: &Value, count: usize, why: &str) -> Result<(), String> {
+    if message
+        .as_object()
+        .is_some_and(|fields| fields.len() == count)
+    {
+        Ok(())
+    } else {
+        Err(why.to_string())
+    }
+}
+
+/// A `tcp_ack`'s `stream` and `bytes` (1 to [`TCP_WINDOW`]), its only
+/// fields.
+fn tcp_ack_fields(message: &Value) -> Result<(String, usize), String> {
+    let stream = id(message, "stream")?;
+    let bytes = message["bytes"]
+        .as_u64()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .filter(|bytes| (1..=TCP_WINDOW).contains(bytes))
+        .ok_or(format!(
+            "bytes must be a whole number from 1 to {TCP_WINDOW}"
+        ))?;
+    only_fields(message, 3, "tcp_ack accepts only type, stream and bytes")?;
+    Ok((stream, bytes))
+}
+
+/// `data` as one `tcp_data`'s bytes: base64 of at most [`TCP_CHUNK`].
+fn tcp_chunk(data: &Value) -> Option<Vec<u8>> {
+    let text = data.as_str()?;
+    if text.len() > TCP_CHUNK.div_ceil(3) * 4 {
+        return None;
+    }
+    BASE64
+        .decode(text)
+        .ok()
+        .filter(|data| data.len() <= TCP_CHUNK)
 }
 
 fn terminal_dimension(message: &Value, field: &str) -> Result<u16, String> {
@@ -3538,6 +3969,14 @@ pub fn error_with_details(
             error[field] = text.clone();
         }
     }
+    // A stream's data or close refused: which stream, never its data.
+    if matches!(
+        message["type"].as_str(),
+        Some("tcp_data" | "tcp_ack" | "tcp_close")
+    ) && let Ok(stream) = id(message, "stream")
+    {
+        error["stream"] = json!(stream);
+    }
     add_stop_details(&mut error, exit_code, stderr);
     error
 }
@@ -3704,10 +4143,62 @@ mod tests {
             port: 47472,
             error: Some("this machine isn't the host".into()),
             prefix: "ab".repeat(32),
+            gateway: None,
         };
         let hosting = json!({"type": "hosting", "web": status.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(status));
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
+    }
+
+    #[test]
+    fn phone_access_says_how_its_preview_gateway_stands_and_older_servers_leave_it_out() {
+        let serving = WebStatus {
+            on: true,
+            port: 47472,
+            error: None,
+            prefix: "ab".repeat(32),
+            gateway: Some(GatewayStatus {
+                port: 47473,
+                on: true,
+                error: None,
+            }),
+        };
+        assert_eq!(
+            serving.to_json()["gateway"],
+            json!({"port": 47473, "on": true, "error": null})
+        );
+        let hosting = json!({"type": "hosting", "web": serving.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
+        let taken = WebStatus {
+            gateway: Some(GatewayStatus {
+                port: 47473,
+                on: false,
+                error: Some("could not listen on 127.0.0.1 port 47473".into()),
+            }),
+            ..serving.clone()
+        };
+        let hosting = json!({"type": "hosting", "web": taken.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(taken));
+        // A server from before the gateway says nothing of it.
+        let older = WebStatus {
+            gateway: None,
+            ..serving
+        };
+        assert!(older.to_json().get("gateway").is_none());
+        let mut hosting = json!({"type": "hosting", "web": older.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(older.clone()));
+        // Nor does one whose gateway part isn't one.
+        for bad in [
+            json!(null),
+            json!("47473"),
+            json!({"on": true}),
+            json!({"port": 0, "on": true}),
+            json!({"port": 70000, "on": true}),
+            json!({"port": 47473, "on": "yes"}),
+        ] {
+            hosting["web"]["gateway"] = bad.clone();
+            assert_eq!(WebStatus::parse(&hosting), Some(older.clone()), "{bad}");
+        }
     }
 
     #[test]
@@ -4981,6 +5472,383 @@ mod tests {
             };
             assert_eq!(parsed.path(), path);
         }
+    }
+
+    /// The TCP stream requests read back as built; a port is 1 to 65535, a
+    /// piece of data at most [`TCP_CHUNK`] bytes of base64, and a field the
+    /// server doesn't read (a host to dial) refuses the whole request,
+    /// without repeating the data.
+    #[test]
+    fn tcp_requests_round_trip_and_refuse_what_the_server_does_not_read() {
+        assert_eq!(
+            tcp_open("o1", 5173),
+            json!({"type": "tcp_open", "id": "o1", "port": 5173})
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&tcp_open("o1", 5173)),
+            Ok(DeviceMessage::TcpOpen { id, port: 5173 }) if id == "o1"
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&tcp_open("o1", 65535)),
+            Ok(DeviceMessage::TcpOpen { port: 65535, .. })
+        ));
+        let data: Vec<u8> = (0..TCP_CHUNK).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            tcp_data("s1", b"hi"),
+            json!({"type": "tcp_data", "stream": "s1", "data": "aGk="})
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&tcp_data("s1", &data)),
+            Ok(DeviceMessage::TcpData { stream, data: read }) if stream == "s1" && read == data
+        ));
+        assert_eq!(
+            tcp_close("s1"),
+            json!({"type": "tcp_close", "stream": "s1"})
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&tcp_close("s1")),
+            Ok(DeviceMessage::TcpClose { stream }) if stream == "s1"
+        ));
+        assert_eq!(previews("p1"), json!({"type": "previews", "id": "p1"}));
+        assert!(matches!(
+            DeviceMessage::parse(&previews("p1")),
+            Ok(DeviceMessage::Previews { id }) if id == "p1"
+        ));
+
+        let too_long = BASE64.encode(vec![7u8; TCP_CHUNK + 1]);
+        for (message, why) in [
+            (
+                json!({"type": "tcp_open", "id": "o1", "port": 0}),
+                "port must be a number from 1 to 65535",
+            ),
+            (
+                json!({"type": "tcp_open", "id": "o1", "port": 65536}),
+                "port must be a number from 1 to 65535",
+            ),
+            (
+                json!({"type": "tcp_open", "id": "o1", "port": "5173"}),
+                "port must be a number from 1 to 65535",
+            ),
+            (
+                json!({"type": "tcp_open", "id": "o1"}),
+                "port must be a number from 1 to 65535",
+            ),
+            (
+                json!({"type": "tcp_open", "port": 5173}),
+                "id must be text of 1 to 256 bytes",
+            ),
+            (
+                json!({"type": "tcp_open", "id": "o1", "port": 5173, "host": "10.0.0.1"}),
+                "tcp_open accepts only type, id and port",
+            ),
+            (
+                json!({"type": "tcp_data", "stream": "s1", "data": too_long}),
+                "data must be base64 of at most 16384 bytes",
+            ),
+            (
+                json!({"type": "tcp_data", "stream": "s1", "data": "not base64!"}),
+                "data must be base64 of at most 16384 bytes",
+            ),
+            (
+                json!({"type": "tcp_data", "stream": "s1", "data": [1, 2]}),
+                "data must be base64 of at most 16384 bytes",
+            ),
+            (
+                json!({"type": "tcp_data", "stream": "", "data": "aGk="}),
+                "stream must be text of 1 to 256 bytes",
+            ),
+            (
+                json!({"type": "tcp_data", "stream": "s1", "data": "aGk=", "port": 22}),
+                "tcp_data accepts only type, stream and data",
+            ),
+            (
+                json!({"type": "tcp_close", "stream": "s1", "reason": "x"}),
+                "tcp_close accepts only type and stream",
+            ),
+            (
+                json!({"type": "previews", "id": "p1", "machine": "other"}),
+                "previews accepts only type and id",
+            ),
+        ] {
+            assert_eq!(
+                DeviceMessage::parse(&message).err().as_deref(),
+                Some(why),
+                "{message}"
+            );
+        }
+        // A refusal names the stream it is about, never the data.
+        let refused = json!({"type": "tcp_data", "stream": "s1", "data": "secret!"});
+        assert_eq!(
+            error(&refused, "data must be base64 of at most 16384 bytes"),
+            json!({"type": "error", "stream": "s1",
+                "message": "data must be base64 of at most 16384 bytes"})
+        );
+        assert_eq!(
+            error(&tcp_open("o1", 22), "no"),
+            json!({"type": "error", "id": "o1", "message": "no"})
+        );
+    }
+
+    /// What a server says of a TCP stream reads back as sent; data that
+    /// isn't base64 or is over [`TCP_CHUNK`] is no stream's data.
+    #[test]
+    fn tcp_replies_round_trip() {
+        // Whether its port is the device hub's: yes, no, or it can't tell.
+        for hub in [Some(true), Some(false), None] {
+            assert_eq!(
+                tcp_opened("o1", "s1", hub),
+                json!({"type": "tcp_opened", "id": "o1", "stream": "s1", "deviceHub": hub})
+            );
+            assert_eq!(
+                parse_tcp_reply(&tcp_opened("o1", "s1", hub)),
+                Some(TcpReply::Opened {
+                    id: "o1".into(),
+                    stream: "s1".into(),
+                    device_hub: hub
+                })
+            );
+        }
+        assert_eq!(
+            parse_tcp_reply(&tcp_data("s1", b"bytes")),
+            Some(TcpReply::Data {
+                stream: "s1".into(),
+                data: b"bytes".to_vec()
+            })
+        );
+        assert_eq!(
+            tcp_closed("s1", "the port closed the connection"),
+            json!({"type": "tcp_closed", "stream": "s1",
+                "reason": "the port closed the connection"})
+        );
+        assert_eq!(
+            parse_tcp_reply(&tcp_closed("s1", "closed")),
+            Some(TcpReply::Closed {
+                stream: "s1".into(),
+                reason: "closed".into()
+            })
+        );
+        for other in [
+            json!({"type": "tcp_data", "stream": "s1", "data": BASE64.encode(vec![0u8; TCP_CHUNK + 1])}),
+            json!({"type": "tcp_data", "stream": "s1", "data": "%%"}),
+            json!({"type": "tcp_opened", "id": "o1", "deviceHub": false}),
+            json!({"type": "tcp_opened", "id": "o1", "stream": "s1"}),
+            json!({"type": "tcp_opened", "id": "o1", "stream": "s1", "deviceHub": "false"}),
+            json!({"type": "tcp_opened", "id": "o1", "stream": "s1", "deviceHub": 0}),
+            json!({"type": "tcp_closed", "reason": "x"}),
+            json!({"type": "sessions", "sessions": []}),
+        ] {
+            assert_eq!(parse_tcp_reply(&other), None, "{other}");
+        }
+    }
+
+    /// An acknowledgement reads back as built, both ways: `bytes` a whole
+    /// number from 1 to [`TCP_WINDOW`], no other field; a refusal names
+    /// its stream; one a client couldn't send is no server's reply either.
+    #[test]
+    fn tcp_acks_round_trip_and_refuse_what_is_not_one() {
+        assert_eq!(
+            tcp_ack("s1", 4096),
+            json!({"type": "tcp_ack", "stream": "s1", "bytes": 4096})
+        );
+        for bytes in [1, 4096, TCP_WINDOW] {
+            assert!(matches!(
+                DeviceMessage::parse(&tcp_ack("s1", bytes)),
+                Ok(DeviceMessage::TcpAck { stream, bytes: read }) if stream == "s1" && read == bytes
+            ));
+            assert_eq!(
+                parse_tcp_reply(&tcp_ack("s1", bytes)),
+                Some(TcpReply::Acked {
+                    stream: "s1".into(),
+                    bytes
+                })
+            );
+        }
+        let bytes = "bytes must be a whole number from 1 to 1048576";
+        for (message, why) in [
+            (
+                json!({"type": "tcp_ack", "stream": "s1", "bytes": 0}),
+                bytes,
+            ),
+            (
+                json!({"type": "tcp_ack", "stream": "s1", "bytes": TCP_WINDOW + 1}),
+                bytes,
+            ),
+            (
+                json!({"type": "tcp_ack", "stream": "s1", "bytes": -1}),
+                bytes,
+            ),
+            (
+                json!({"type": "tcp_ack", "stream": "s1", "bytes": 1.5}),
+                bytes,
+            ),
+            (
+                json!({"type": "tcp_ack", "stream": "s1", "bytes": "1"}),
+                bytes,
+            ),
+            (json!({"type": "tcp_ack", "stream": "s1"}), bytes),
+            (
+                json!({"type": "tcp_ack", "bytes": 1}),
+                "stream must be text of 1 to 256 bytes",
+            ),
+            (
+                json!({"type": "tcp_ack", "stream": "s1", "bytes": 1, "port": 22}),
+                "tcp_ack accepts only type, stream and bytes",
+            ),
+        ] {
+            assert_eq!(
+                DeviceMessage::parse(&message).err().as_deref(),
+                Some(why),
+                "{message}"
+            );
+            assert_eq!(parse_tcp_reply(&message), None, "{message}");
+        }
+        assert_eq!(
+            error(
+                &json!({"type": "tcp_ack", "stream": "s1", "bytes": 0}),
+                bytes
+            ),
+            json!({"type": "error", "stream": "s1", "message": bytes})
+        );
+        // A side acknowledges before the other could wait on bytes it took.
+        const { assert!(TCP_ACK_STEP <= TCP_WINDOW - TCP_CHUNK) };
+    }
+
+    /// A server's previews answer carries its machine's servers, devices and
+    /// error only, each as the phone reads it; what isn't is malformed.
+    #[test]
+    fn previews_answers_carry_only_what_the_phone_reads() {
+        let entry = json!({"machine": "this", "name": "box",
+            "servers": [{"port": 5173, "title": "Vite App", "process": "node", "pid": 12,
+                    "name": "web-app", "folder": "/Users/me/urbanmate/apps/web",
+                    "project": "/Users/me/urbanmate", "command": "vite"},
+                {"port": 3000, "title": null, "process": null, "pid": null,
+                    "name": null, "folder": null, "project": null, "command": null}],
+            "devices": {"port": 51576, "booted": [
+                {"id": "F0641277-D996", "name": "QA iPhone", "platform": "ios"},
+                {"id": "emulator-5554", "name": "Pixel", "platform": "android"}],
+                "read": true, "error": null},
+            "error": null});
+        let answer = previews_result("p1", &entry);
+        assert_eq!(
+            answer,
+            json!({"type": "previews_result", "id": "p1", "entry": {
+                "servers": entry["servers"], "devices": entry["devices"], "error": null}})
+        );
+        assert_eq!(
+            parse_previews_answer(&answer),
+            Some(Ok(json!({"servers": entry["servers"],
+                "devices": entry["devices"], "error": null})))
+        );
+        // A hub that couldn't list its devices, or only some, says why; one
+        // not read yet says so, and a server that doesn't read it at once.
+        let pixel = json!({"id": "emulator-5554", "name": "Pixel", "platform": "android"});
+        for (sent, read) in [
+            (
+                json!({"port": 51576, "booted": [], "read": true, "error": "unreadable"}),
+                true,
+            ),
+            (
+                json!({"port": 51576, "booted": [pixel], "read": true, "error": "no simctl"}),
+                true,
+            ),
+            (
+                json!({"port": 51576, "booted": [], "read": false, "error": null}),
+                false,
+            ),
+            (json!({"port": 51576, "booted": [], "error": null}), true),
+        ] {
+            let mut expected = sent.clone();
+            expected["read"] = json!(read);
+            let answer = json!({"servers": [], "devices": sent, "error": null});
+            assert_eq!(
+                parse_previews_answer(&previews_result("p1", &answer))
+                    .unwrap()
+                    .unwrap()["devices"],
+                expected
+            );
+        }
+        let failed = previews_result(
+            "p1",
+            &json!({"servers": [], "devices": null, "error": "lsof failed"}),
+        );
+        assert_eq!(
+            parse_previews_answer(&failed),
+            Some(Ok(
+                json!({"servers": [], "devices": null, "error": "lsof failed"})
+            ))
+        );
+        // A server from before servers were named, or said their project: its
+        // fields are null.
+        let unnamed = previews_result(
+            "p1",
+            &json!({"servers": [{"port": 80, "title": null, "process": "node", "pid": 7}],
+                "devices": null, "error": null}),
+        );
+        assert_eq!(
+            parse_previews_answer(&unnamed).unwrap().unwrap()["servers"],
+            json!([{"port": 80, "title": null, "process": "node", "pid": 7,
+                "name": null, "folder": null, "project": null, "command": null}])
+        );
+        for malformed in [
+            json!({"type": "previews_result", "id": "p1"}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [{"port": 0}],
+                "devices": null, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [{"port": 80, "title": 3}],
+                "devices": null, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [{"port": 80, "name": 3}],
+                "devices": null, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [{"port": 80, "folder": ["/x"]}],
+                "devices": null, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [{"port": 80, "project": 3}],
+                "devices": null, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [{"port": 80, "command": {}}],
+                "devices": null, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [],
+                "devices": {"port": "1"}, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [],
+                "devices": {"port": 51576, "booted": {}, "error": null}, "error": null}}),
+            json!({"type": "previews_result", "id": "p1", "entry": {"servers": [],
+                "devices": {"port": 51576, "booted": [], "read": "no", "error": null},
+                "error": null}}),
+        ] {
+            assert_eq!(
+                parse_previews_answer(&malformed),
+                Some(Err(MALFORMED.to_string())),
+                "{malformed}"
+            );
+        }
+        assert_eq!(
+            parse_previews_answer(&json!({"type": "error", "id": "p1", "message": "no"})),
+            Some(Err("no".to_string()))
+        );
+        assert_eq!(parse_previews_answer(&json!({"type": "sessions"})), None);
+    }
+
+    /// A running device that isn't as the phone reads it (an `id` or
+    /// `name` that isn't text, a platform that is neither `ios` nor
+    /// `android`, not an object) is left out alone: the machine's servers
+    /// and its other devices still come.
+    #[test]
+    fn a_bad_device_is_left_out_alone() {
+        let good = json!({"id": "F0641277-D996", "name": "QA iPhone", "platform": "ios"});
+        let server = json!({"port": 5173, "title": null, "process": null, "pid": null,
+            "name": null, "folder": null, "project": null, "command": null});
+        let answer = previews_result(
+            "p1",
+            &json!({"servers": [server], "devices": {"port": 51576, "booted": [
+                    {"id": 7, "name": "x", "platform": "ios"},
+                    good,
+                    {"id": "a", "name": null, "platform": "android"},
+                    {"id": "b", "name": "b", "platform": "windows"},
+                    "emulator-5554"],
+                "error": null}, "error": null}),
+        );
+        assert_eq!(
+            parse_previews_answer(&answer),
+            Some(Ok(json!({"servers": [server],
+                "devices": {"port": 51576, "booted": [good], "read": true, "error": null},
+                "error": null})))
+        );
     }
 
     #[test]

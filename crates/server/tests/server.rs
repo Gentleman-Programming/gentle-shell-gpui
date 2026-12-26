@@ -5133,14 +5133,15 @@ fn the_app_reaches_the_server_through_ssh_and_says_why_when_it_cant() {
 }
 
 /// A stand-in `tailscale` CLI in `scratch` that puts this machine's
-/// tailnet address on loopback, answering `status` with `status.json` and
-/// `whois` with `whois.json` ([`tailnet_status`], [`tailnet_caller`]).
+/// tailnet address on loopback, answering `status` with `status.json`,
+/// `whois` with `whois.json` ([`tailnet_status`], [`tailnet_caller`]) and
+/// `serve status` with `serve.json` (failing without one).
 fn stand_in_tailscale(scratch: &Scratch) -> PathBuf {
     let tailscale = scratch.0.join("tailscale");
     std::fs::write(
         &tailscale,
         format!(
-            "#!/bin/sh\ncase \"$1\" in status) cat '{dir}/status.json' ;; whois) cat '{dir}/whois.json' ;; esac\n",
+            "#!/bin/sh\ncase \"$1\" in status) cat '{dir}/status.json' ;; whois) cat '{dir}/whois.json' ;; serve) cat '{dir}/serve.json' 2>/dev/null ;; esac\n",
             dir = scratch.0.display()
         ),
     )
@@ -6888,10 +6889,11 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "theme": true,
+        "engram": true, "files": true, "login": true, "tcp": true, "theme": true,
         "terminalSessions": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
+    assert!(plain::runs_tcp(&hello));
     assert!(plain::runs_login(&hello));
     assert!(plain::runs_engram(&hello));
     assert!(plain::runs_files(&hello));
@@ -10002,10 +10004,11 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     assert!(status().starts_with("not running"));
 
     // Switched on, but this machine isn't the host.
-    let port = free_port();
+    let (port, gateway) = (free_port(), free_port());
     let started = scratch
         .command("start")
         .arg(format!("--web={port}"))
+        .arg(format!("--web-gateway={gateway}"))
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");
@@ -10019,22 +10022,184 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         status()
     );
 
-    // The host serves it: the command with the prefix, then the address.
+    // The host serves it: the command with the prefix, then the address,
+    // then the preview gateway's command, on the suggested HTTPS port.
     let client = scratch.client();
     client.send(&relay::make_host(&[])).unwrap();
     let prefix = web_of(&client).prefix;
     assert_eq!(prefix.len(), 64);
+    let phone_lines = format!(
+        "Run this once on this machine:\n  \
+         tailscale serve --bg http://127.0.0.1:{port}/{prefix}\n\
+         Then open https://box.tail1234.ts.net/ on your phone, on the same tailnet, \
+         signed in to Tailscale as this machine's owner.\n"
+    );
+    let suggested = format!(
+        "For previews (the web pages and simulators your projects start), run this once \
+         too:\n  \
+         tailscale serve --bg --https=8444 http://127.0.0.1:{gateway}\n"
+    );
+    std::fs::write(scratch.0.join("serve.json"), "{}").unwrap();
+    let url = phone_url();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!("{phone_lines}{suggested}")
+    );
+    // What Serve publishes can't be read: why, and no command, which could
+    // replace whatever uses its port. Its command fails, or prints no JSON.
+    let serve = scratch.0.join("serve.json");
+    let itself = scratch.0.join("status.json");
+    let unknown = |why: &str| {
+        format!(
+            "Previews are not available: what Tailscale Serve publishes on this machine can't be \
+             read ({why}), so neither their address nor a free HTTPS port for them is known. \
+             Check Tailscale (`tailscale status`, `tailscale serve status`), then run \
+             `gentle-shell-server phone-url` again.\n"
+        )
+    };
+    let said_by = |url: std::process::Output| {
+        assert!(url.status.success(), "{url:?}");
+        String::from_utf8_lossy(&url.stdout).into_owned()
+    };
+    std::fs::remove_file(&serve).unwrap();
+    let failing = "tailscale serve failed; see the server's log";
+    assert_eq!(
+        said_by(phone_url()),
+        format!("{phone_lines}{}", unknown(failing))
+    );
+    std::fs::write(&serve, "not JSON").unwrap();
+    let no_json = "tailscale serve did not print JSON: expected ident at line 1 column 2";
+    assert_eq!(
+        said_by(phone_url()),
+        format!("{phone_lines}{}", unknown(no_json))
+    );
+    // No machine name (MagicDNS off): the port still comes from what Serve
+    // publishes, and without that, no command either.
+    let named = std::fs::read(&itself).unwrap();
+    let mut nameless: Value = serde_json::from_slice(&named).unwrap();
+    nameless["Self"]["DNSName"] = json!("");
+    std::fs::write(&itself, nameless.to_string()).unwrap();
+    let nameless_lines = phone_lines.replace(
+        "https://box.tail1234.ts.net/",
+        "this machine's tailnet address (https://<machine>.<tailnet>.ts.net/)",
+    );
+    assert_eq!(
+        said_by(phone_url()),
+        format!("{nameless_lines}{}", unknown(no_json))
+    );
+    let elsewhere = json!({
+        "TCP": {"8444": {"HTTPS": true}},
+        "Web": {"old.tail1234.ts.net:8444":
+            {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}
+    });
+    std::fs::write(&serve, elsewhere.to_string()).unwrap();
+    assert_eq!(
+        said_by(phone_url()),
+        format!(
+            "{nameless_lines}{}",
+            suggested.replace("--https=8444", "--https=8445")
+        )
+    );
+    // Nor when Tailscale says nothing of itself, its CLI given by its path
+    // or by its name on the PATH, or isn't there.
+    std::fs::write(&serve, "{}").unwrap();
+    std::fs::remove_file(&itself).unwrap();
+    let silent = format!(
+        "{nameless_lines}{}",
+        unknown("tailscale status failed; see the server's log")
+    );
+    assert_eq!(said_by(phone_url()), silent);
+    let by = |program: &std::path::Path| {
+        said_by(
+            scratch
+                .command("phone-url")
+                .env("PATH", format!("{}:/usr/bin:/bin", scratch.0.display()))
+                .env("GENTLE_SHELL_TAILSCALE", program)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(by("tailscale".as_ref()), silent);
+    let nowhere = by(&scratch.0.join("nowhere"));
+    assert!(
+        nowhere.starts_with(&format!("{nameless_lines}Previews are not available: "))
+            && !nowhere.contains("--https="),
+        "{nowhere}"
+    );
+    std::fs::write(&itself, named).unwrap();
+    // On HTTPS port 443 alone, which phone access's command takes over: to
+    // publish on another port, so that both stay.
+    let on_443 = json!({
+        "TCP": {"443": {"HTTPS": true}},
+        "Web": {"box.tail1234.ts.net:443":
+            {"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{gateway}")}}}}
+    });
+    std::fs::write(&serve, on_443.to_string()).unwrap();
+    assert_eq!(said_by(phone_url()), format!("{phone_lines}{suggested}"));
+    // Once `tailscale serve` publishes the gateway: where previews open.
+    let published = json!({
+        "TCP": {"443": {"HTTPS": true}, "9443": {"HTTPS": true}},
+        "Web": {
+            "box.tail1234.ts.net:443":
+                {"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{port}/{prefix}")}}},
+            "box.tail1234.ts.net:9443":
+                {"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{gateway}")}}}
+        }
+    });
+    std::fs::write(scratch.0.join("serve.json"), published.to_string()).unwrap();
     let url = phone_url();
     assert!(url.status.success(), "{url:?}");
     assert_eq!(
         String::from_utf8_lossy(&url.stdout),
         format!(
-            "Run this once on this machine:\n  \
-             tailscale serve --bg http://127.0.0.1:{port}/{prefix}\n\
-             Then open https://box.tail1234.ts.net/ on your phone, on the same tailnet, \
-             signed in to Tailscale as this machine's owner.\n"
+            "{phone_lines}\
+             Previews open at https://box.tail1234.ts.net:9443 through the preview gateway.\n"
         )
     );
+    // Its suggested HTTPS port serving something else: the next one free,
+    // so the command replaces no other route.
+    let mut taken = published.clone();
+    taken["TCP"]["8444"] = json!({"HTTPS": true});
+    taken["TCP"]["8445"] = json!({"TCPForward": "127.0.0.1:22"});
+    let web = taken["Web"].as_object_mut().unwrap();
+    web.remove("box.tail1234.ts.net:9443");
+    web.insert(
+        "box.tail1234.ts.net:8444".into(),
+        json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}),
+    );
+    std::fs::write(scratch.0.join("serve.json"), taken.to_string()).unwrap();
+    let url = phone_url();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "{phone_lines}\
+             For previews (the web pages and simulators your projects start), run this once \
+             too:\n  \
+             tailscale serve --bg --https=8446 http://127.0.0.1:{gateway}\n"
+        )
+    );
+    // A route to the gateway that isn't its alone: said, with no command,
+    // since publishing it again would leave the rest there.
+    let mut shared = published.clone();
+    shared["Web"]["box.tail1234.ts.net:9443"]["Handlers"]["/api"] =
+        json!({"Proxy": "http://127.0.0.1:3000"});
+    std::fs::write(scratch.0.join("serve.json"), shared.to_string()).unwrap();
+    let url = phone_url();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "{phone_lines}\
+             Previews are not available: Tailscale Serve reaches the preview gateway by a route \
+             that isn't its alone over private HTTPS (another path on its port, plain HTTP, \
+             Funnel or a foreground `tailscale serve`), or its configuration can't be read. \
+             Look for it in `tailscale serve status`, turn it off (`tailscale serve \
+             --https=<port> off`), then run `gentle-shell-server phone-url` again.\n"
+        )
+    );
+    std::fs::remove_file(scratch.0.join("serve.json")).unwrap();
     let said = status();
     assert!(
         said.contains(
@@ -10148,11 +10313,18 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
     start(&[format!("--web={port}"), "--web-local".into()]);
     let client = scratch.client();
     client.send(&relay::web(None)).unwrap();
+    // Its preview gateway doesn't serve either, on its default port.
+    let resting = Some(relay::GatewayStatus {
+        port: 47473,
+        on: false,
+        error: None,
+    });
     let off = relay::WebStatus {
         on: true,
         port,
         error: Some("this machine isn't the host: make it the host to serve phone access".into()),
         prefix: String::new(),
+        gateway: resting.clone(),
     };
     assert_eq!(web_of(&client), off);
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
@@ -10191,7 +10363,8 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
             on: false,
             port,
             error: None,
-            prefix: String::new()
+            prefix: String::new(),
+            gateway: resting,
         }
     );
     use std::os::unix::fs::PermissionsExt as _;
