@@ -4913,9 +4913,10 @@ impl Forwarder {
     }
 
     /// Records before the `get_messages` answer are in it, except the
-    /// questions, which go in the snapshot; those after it wait until the
-    /// `get_state` answer completes the snapshot, then follow it. A wake that
-    /// ends with no snapshot forwards them all instead.
+    /// questions, which go in the snapshot, and, on a wake, the other UI
+    /// requests, which follow it; those after it wait until the `get_state`
+    /// answer completes the snapshot, then follow it. A wake that ends with
+    /// no snapshot forwards them all instead.
     fn join(&self, messages: &str, state: &str, refresh: u64) -> Result<(), End> {
         let mut questions: Vec<Value> = Vec::new();
         let mut conversation = None;
@@ -4927,11 +4928,17 @@ impl Forwarder {
         // already shows a conversation and waits on the request that woke
         // the agent: an agent that never answers the reads is waited on as
         // long as for its conversation file, not until the backlog fills.
+        // The wait counts from its first record: until then it is starting,
+        // and nothing is held back.
         let woke = refresh != self.tag;
-        let deadline = woke.then(|| Instant::now() + FILE_DEADLINE);
+        let mut deadline = None;
         loop {
             let mut record = match deadline {
-                None => self.next()?,
+                None => {
+                    let record = self.next()?;
+                    deadline = woke.then(|| Instant::now() + FILE_DEADLINE);
+                    record
+                }
                 Some(deadline) => match self.next_until(deadline)? {
                     Some(record) => record,
                     None => return self.follow_unread(early, held, "unanswered"),
@@ -4987,7 +4994,13 @@ impl Forwarder {
                     } else {
                         self.deliver(&self.with_earlier(snapshot))?;
                     }
-                    early.retain(|record| record["type"] == "response");
+                    // The snapshot has the questions, but not the statuses,
+                    // widgets, titles and notices.
+                    early.retain(|record| match record["type"].as_str() {
+                        Some("response") => true,
+                        Some("extension_ui_request") => !is_question(record),
+                        _ => false,
+                    });
                     for record in early.into_iter().chain(held) {
                         self.forward(record)?;
                     }

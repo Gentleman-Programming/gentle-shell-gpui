@@ -38,7 +38,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
 /// can't be read in time. `get_messages` gets no answer while its folder holds
-/// `stall-messages`. Each start appends
+/// `stall-messages`. A `startup` file in its folder is sourced before it reads
+/// any command. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
 /// server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
@@ -59,6 +60,7 @@ fi
 if [ -f log-sleep ]; then
   trap 'printf "healthy\n" >> ../project/state-probes; exit 0' TERM
 fi
+if [ -f startup ]; then . ./startup; fi
 while IFS= read -r line; do
   case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -12811,6 +12813,129 @@ fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
         ["agent_start", "r2", "extension_ui_request", "q3", "p4"]
     );
     assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// What a woken agent says while it starts reaches every client still
+/// attached, once: its question in the snapshot (as a record for the bridge,
+/// which has none) and its status after it (#1173).
+#[test]
+fn a_wake_gives_every_attached_client_what_the_agent_said_starting() {
+    let scratch = Scratch::new("hib-start");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    let request = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    request("p1", json!({"type": "prompt", "message": "hi"}));
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    let mut phone = Events::open(
+        (port, web.prefix.as_str()),
+        &format!("/api/session?machine=this&session={session}"),
+    );
+    phone.next_of("snapshot");
+    let mut bridge = Bridge::start(&scratch, &session);
+    // Answered: it is attached.
+    bridge.send(r#"{"type":"get_state","id":"b1"}"#);
+    assert_eq!(bridge.next()["id"], "b1");
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(
+        cwd.join("startup"),
+        r#"sleep 1
+printf '%s\n' '{"type":"extension_ui_request","id":"s1","method":"setStatus","statusKey":"k","statusText":"ready"}'
+printf '%s\n' '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?","message":"Sure?"}'
+"#,
+    )
+    .unwrap();
+
+    request("p2", json!({"type": "prompt", "message": "again"}));
+    // Its `agent_start` is the last record each one is read up to.
+    request("r3", json!({"type": "run"}));
+    let of_snapshot = |snapshot: &Value| {
+        let questions = snapshot["questions"].as_array().unwrap();
+        let ids: Vec<_> = questions.iter().map(|q| q["id"].clone()).collect();
+        json!({ "snapshot": ids })
+    };
+    let of_record = |record: &Value| match record["type"].as_str() {
+        Some("extension_ui_request") => record["id"].clone(),
+        _ => record["type"].clone(),
+    };
+    let expected = [
+        json!({"snapshot": ["q1"]}),
+        json!("s1"),
+        json!("agent_start"),
+    ];
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("agent_start")) {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no record");
+        match message["type"].as_str() {
+            Some("snapshot") => seen.push(of_snapshot(&message)),
+            Some("event") => seen.push(of_record(&message["record"])),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, expected, "the relay client");
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("agent_start")) {
+        match phone.next() {
+            (name, data) if name == "snapshot" => seen.push(of_snapshot(&data)),
+            (name, data) if name == "record" => seen.push(of_record(&data)),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, expected, "the phone");
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("agent_start")) {
+        seen.push(of_record(&bridge.next()));
+    }
+    assert_eq!(seen, ["q1", "s1", "agent_start"], "the bridge");
+}
+
+/// An agent slow to start still gives its snapshot: the wait for it counts
+/// from the agent's first record, not from the wake (#1173).
+#[test]
+fn a_wake_whose_agent_is_slow_to_start_still_sends_its_snapshot() {
+    let scratch = Scratch::new("hib-slow");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    let prompt = |id: &str| {
+        let command = json!({"type": "prompt", "message": id});
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    prompt("p1");
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("startup"), "sleep 6\n").unwrap();
+
+    prompt("p2");
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("response")) {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        if message["type"] == "snapshot" || message["type"] == "response" {
+            seen.push(message["type"].clone());
+        }
+    }
+    assert_eq!(seen, ["snapshot", "response"]);
 }
 
 /// An attach whose `get_state` fails still shows the conversation its
