@@ -125,6 +125,22 @@ pub struct OnboardingView {
     /// The step whose install just ended, until the look that follows it
     /// lands: its row says so instead of what it was before the install.
     rechecking: Option<CheckId>,
+    /// The backend changed under the checklist: its rows still describe
+    /// the previous backend until the post-sync look for the new one
+    /// lands, so row Install and "Install everything" wait (Retry stays
+    /// available).
+    switching: bool,
+    /// The homes for the new backend are synced: Settings started the
+    /// look with [`Self::check_again_preserving_retry`], so the next look
+    /// to land may reopen the install controls. A look started before
+    /// this point may still read the previous backend's homes and must
+    /// not.
+    switch_synced: bool,
+    /// Counts backend switches, so an install that ends after one can be
+    /// told apart from the current backend's installs.
+    switches: u64,
+    /// The switch count when the running install started.
+    install_switch: u64,
     /// Held from an install's start until the look after the last queued
     /// one lands (see [`SetupHold`]).
     hold: Option<SetupHold>,
@@ -165,6 +181,10 @@ impl OnboardingView {
             checking: false,
             installing: None,
             rechecking: None,
+            switching: false,
+            switch_synced: false,
+            switches: 0,
+            install_switch: 0,
             hold: None,
             queue: VecDeque::new(),
             pending_retry: None,
@@ -269,6 +289,40 @@ impl OnboardingView {
     /// Look at the machine again.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
+    }
+
+    /// Look at the machine again without dropping a Retry's intent, as
+    /// Settings does once the new backend's homes are synced: a Retry
+    /// asked for since the switch (for the new backend) survives this
+    /// look, while one from before it was forgotten at the switch
+    /// ([`Self::forget_previous_backend`]).
+    pub fn check_again_preserving_retry(&mut self, cx: &mut Context<Self>) {
+        if self.switching {
+            // The homes are synced by now: this look may end the switch
+            // gate when it (or a newer look that supersedes it) lands.
+            self.switch_synced = true;
+        }
+        self.refresh_preserving_retry(cx);
+    }
+
+    /// Drop everything tied to the previous backend: Settings calls it
+    /// when the backend changes (and the new one was saved). The Retry
+    /// intent, the queued installs — approved against the previous
+    /// backend's rows — and a finished install's pending announcement
+    /// go, and the in-flight look is cancelled: its results belong to
+    /// the previous backend and may never land over the rows. The
+    /// `rechecking` marker stays, and [`Self::switching`] keeps row
+    /// Install and "Install everything" waiting until the new backend's
+    /// look lands; an install still in flight for the previous backend
+    /// cannot announce or refresh the new rows (`finished`).
+    pub fn forget_previous_backend(&mut self) {
+        self.pending_retry = None;
+        self.queue.clear();
+        self.announce = false;
+        self._probe = Task::ready(());
+        self.switches += 1;
+        self.switching = true;
+        self.switch_synced = false;
     }
 
     /// Gentle Shell's model registry answered which providers have

@@ -307,12 +307,12 @@ impl OnboardingView {
                         ))
                         .debug_selector(move || format!("onboarding-install-{index}"))
                         .loading(mine)
-                        .disabled(busy)
+                        .disabled(busy || (self.switching && !failed))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if failed {
                                 this.retry(id, cx);
                             } else {
-                                this.install(id, cx);
+                                this.install_row(id, cx);
                             }
                         }));
                     Some(if check.need == Need::Required {
@@ -329,7 +329,7 @@ impl OnboardingView {
                             .icon(Icon::new(IconName::SquareTerminal))
                             .label(language::text(cx, "onboarding.action.terminal"))
                             .tooltip(command.clone())
-                            .disabled(busy)
+                            .disabled(busy || self.switching)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(OnboardingEvent::Terminal(command.clone()))
                             })),
@@ -430,7 +430,7 @@ impl OnboardingView {
                             },
                         ))
                         .loading(busy)
-                        .disabled(busy || self.checking)
+                        .disabled(busy || self.checking || self.switching)
                         .on_click(cx.listener(|this, _, _, cx| this.install_all(cx))),
                 )
             })
@@ -486,7 +486,7 @@ impl OnboardingView {
                             },
                         ))
                         .loading(busy)
-                        .disabled(busy || self.checking)
+                        .disabled(busy || self.checking || self.switching)
                         .on_click(cx.listener(|this, _, _, cx| this.install_all(cx))),
                 )
             })
@@ -646,6 +646,20 @@ mod tests {
         Arc<AtomicUsize>,
         &mut VisualTestContext,
     ) {
+        open_checks_with_install(cx, initial, on_retry, false)
+    }
+
+    fn open_checks_with_install(
+        cx: &mut TestAppContext,
+        initial: Vec<Check>,
+        on_retry: Vec<Check>,
+        install_ok: bool,
+    ) -> (
+        Entity<OnboardingView>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        &mut VisualTestContext,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::shared::language::use_for_test("en", cx);
@@ -663,7 +677,11 @@ mod tests {
                 view.test_probe = Some(Arc::new(move || probe_of(on_retry.clone())));
                 view.test_install = Some(Arc::new(move |_| {
                     installs.fetch_add(1, Ordering::SeqCst);
-                    Err("still failing".into())
+                    if install_ok {
+                        Ok(())
+                    } else {
+                        Err("still failing".into())
+                    }
                 }));
                 view
             });
@@ -713,6 +731,28 @@ mod tests {
         );
         assert_eq!(status(&view, cx), Status::Ok("found".into()));
         assert!(!view.read_with(cx, |view, _| view.busy()));
+    }
+
+    #[gpui::test]
+    fn check_again_reprobes_so_the_rows_follow_the_current_backend(cx: &mut TestAppContext) {
+        let (view, installs, _announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // Settings calls this when "Where agents run" changes: the embedded
+        // checklist must look again instead of keeping the previous
+        // backend's answer while installs already target the new backend.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.check_again(cx));
+        });
+        settle(cx);
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "looking again never installs"
+        );
     }
 
     #[gpui::test]
@@ -828,6 +868,303 @@ mod tests {
         );
         assert_eq!(announced.load(Ordering::SeqCst), 0);
         assert!(!view.read_with(cx, |view, _| view.busy()));
+    }
+
+    #[gpui::test]
+    fn preserving_check_again_announces_the_recovery_a_retry_asked_for(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // Settings switches backend, homes sync in the background, and the
+        // person presses Retry on the new backend before the delayed
+        // re-check lands. That re-check must not swallow the Retry: when
+        // its look finds the row healthy, the workspace still hears the
+        // recovery the Retry asked for.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.retry(CheckId::GentleShell, cx);
+                view.check_again_preserving_retry(cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "no install on a passing re-check"
+        );
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            1,
+            "the Retry's recovery is announced once"
+        );
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+    }
+
+    #[gpui::test]
+    fn a_forgotten_retry_is_not_preserved_by_the_switch_recheck(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // A Retry asked for the previous backend is forgotten at the
+        // switch, so the delayed re-check for the new backend has no
+        // Retry to preserve and announces nothing.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.retry(CheckId::GentleShell, cx);
+                view.forget_previous_backend();
+                view.check_again_preserving_retry(cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "a retry from the previous backend announces nothing"
+        );
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+    }
+
+    #[gpui::test]
+    fn forgetting_the_previous_backend_cancels_the_in_flight_look(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // Settings switches backend while the previous backend's look is
+        // still running. Forgetting it must cancel that look: its results
+        // belong to the previous backend and may never land over the rows
+        // (or unlock actions on them) before the new backend's look does.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.retry(CheckId::GentleShell, cx);
+                view.forget_previous_backend();
+            });
+        });
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(announced.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            status(&view, cx),
+            Status::Failed("not found".into()),
+            "the previous backend's look never lands"
+        );
+    }
+
+    #[gpui::test]
+    fn forgetting_the_previous_backend_drops_queued_installs(cx: &mut TestAppContext) {
+        let missing = vec![
+            Status::Missing("not found".into()),
+            Status::Missing("not found".into()),
+        ];
+        let (view, installs, _announced, cx) = open_checks_with_install(
+            cx,
+            probe(missing.clone()).checks,
+            probe(missing).checks,
+            true,
+        );
+        // "Install everything" queues both rows against the current
+        // backend and starts the first. Switching backend must drop the
+        // queued remainder: it was approved for the previous backend and
+        // must not install against the successor's rows unactioned.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.install_all(cx);
+                view.forget_previous_backend();
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "only the already-running install finishes"
+        );
+    }
+
+    #[gpui::test]
+    fn switching_backend_blocks_installs_until_the_new_look_lands(cx: &mut TestAppContext) {
+        let missing = vec![
+            Status::Missing("not found".into()),
+            Status::Missing("not found".into()),
+        ];
+        let (view, installs, _announced, cx) = open_checks_with_install(
+            cx,
+            probe(missing.clone()).checks,
+            probe(missing.clone()).checks,
+            true,
+        );
+        // Settings saved a new backend: the rows still describe the previous
+        // one, so row Install and Install everything wait for its look.
+        cx.update(|_, cx| view.update(cx, |view, _| view.forget_previous_backend()));
+        draw(cx);
+        let row = cx
+            .debug_bounds("onboarding-install-1")
+            .expect("Install is drawn");
+        cx.simulate_click(row.center(), Modifiers::none());
+        draw(cx);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.install_everything(cx)));
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "stale rows do not install before the new backend's look"
+        );
+        // A look started before the homes sync may still read the previous
+        // backend's homes: landing it must not reopen the install controls.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.check_again(cx)));
+        settle(cx);
+        let row = cx
+            .debug_bounds("onboarding-install-1")
+            .expect("Install is drawn");
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.update(|_, cx| view.update(cx, |view, cx| view.install_everything(cx)));
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "a look before the homes sync keeps the gate closed"
+        );
+        // The homes sync is done and the delayed look for the new backend
+        // lands: the installs follow its rows again.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.check_again_preserving_retry(cx));
+        });
+        settle(cx);
+        let row = cx
+            .debug_bounds("onboarding-install-1")
+            .expect("Install is drawn");
+        cx.simulate_click(row.center(), Modifiers::none());
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "the look clears the switch gate"
+        );
+    }
+
+    #[gpui::test]
+    fn a_retry_during_a_backend_switch_keeps_its_install(cx: &mut TestAppContext) {
+        let failed = Status::Failed("still not found".into());
+        let (view, installs, announced, cx) = open(cx, vec![failed.clone()], vec![failed]);
+        // Settings saved a new backend; the rows are stale, but Retry for
+        // the backend in effect stays available and its intent survives the
+        // delayed look.
+        cx.update(|_, cx| view.update(cx, |view, _| view.forget_previous_backend()));
+        draw(cx);
+        let retry = cx
+            .debug_bounds("onboarding-install-1")
+            .expect("Retry is drawn");
+        cx.simulate_click(retry.center(), Modifiers::none());
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.check_again_preserving_retry(cx));
+        });
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "the preserved Retry still installs when the row fails"
+        );
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "a still failing row announces nothing"
+        );
+    }
+
+    #[gpui::test]
+    fn an_install_finishing_after_a_backend_switch_does_not_announce(cx: &mut TestAppContext) {
+        let missing = vec![
+            Status::Missing("not found".into()),
+            Status::Missing("not found".into()),
+        ];
+        let (view, installs, announced, cx) = open_checks_with_install(
+            cx,
+            probe(missing.clone()).checks,
+            probe(missing.clone()).checks,
+            true,
+        );
+        // An install for the previous backend is in flight when the backend
+        // changes: its result and announcement must not land on the new one.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.install(CheckId::GentleShell, cx);
+                view.forget_previous_backend();
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "the previous install finishes once"
+        );
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "a previous backend's install does not announce"
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.check_again_preserving_retry(cx));
+        });
+        settle(cx);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "the new backend's look does not announce the old install"
+        );
+    }
+
+    #[gpui::test]
+    fn a_switch_look_landing_before_the_old_install_ends_releases_the_hold(
+        cx: &mut TestAppContext,
+    ) {
+        let missing = vec![
+            Status::Missing("not found".into()),
+            Status::Missing("not found".into()),
+        ];
+        let (view, installs, announced, cx) = open_checks_with_install(
+            cx,
+            probe(missing.clone()).checks,
+            probe(missing.clone()).checks,
+            true,
+        );
+        // An install for the previous backend starts, then the backend
+        // changes.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.install(CheckId::GentleShell, cx);
+                view.forget_previous_backend();
+            });
+        });
+        // The post-sync look lands while that install is still running, so
+        // it kept the setup hold; the install then ends without a refresh.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.switch_synced = true;
+                view.apply(probe(missing.clone()), cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+        assert_eq!(announced.load(Ordering::SeqCst), 0);
+        let (hold_released, running) = view.read_with(cx, |view, cx| {
+            (
+                view.hold.is_none(),
+                crate::features::onboarding::setup_running(cx),
+            )
+        });
+        assert!(
+            hold_released,
+            "the ended install releases the hold the landed look kept"
+        );
+        assert!(
+            !running,
+            "agent backends are not left waiting on an ended install"
+        );
     }
 
     #[gpui::test]

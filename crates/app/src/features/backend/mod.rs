@@ -31,11 +31,11 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// `gentle-shell`); a tab starting meanwhile waits for those probes in
 /// flight ([`Probed`]) instead of asking again.
 ///
-/// Lock order, never the reverse: [`SYNCING`] → an [`engram`] plan's probe
-/// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
-/// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
-/// cache's kept answers and its map of per-key probe locks are only held
-/// briefly, with nothing taken inside them.
+/// Lock order, never the reverse: [`SYNCING`] → [`COMMITTING`] → an
+/// [`engram`] plan's probe → a [`SHELLS`] key's probe → a [`PATHS`] key's
+/// probe (`own_shell` asks through `run`, which reads `login_path`).
+/// [`SYNCED`], [`HOMES_OF`], each cache's kept answers and its map of
+/// per-key probe locks are only held briefly, with nothing taken inside them.
 pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
@@ -60,6 +60,12 @@ pub fn saved() -> Backend {
 
 /// Save the backend new agent tabs use (`null` for this computer).
 pub fn save(choice: &Backend) -> std::io::Result<()> {
+    // Held across the write and the in-memory swap, so a home publish
+    // that checks `saved()` first cannot race a switch (see
+    // `publish_found_home`). Separate from `SYNCING`, which is held
+    // through blocking launcher probes, so saving from a UI listener never
+    // waits behind one.
+    let _one = COMMITTING.lock().unwrap_or_else(|e| e.into_inner());
     let path = crate::shared::themes::store_path()
         .ok_or_else(|| std::io::Error::other("no data folder"))?;
     crate::shared::themes::write_key(&path, backend::KEY, choice.to_json().unwrap_or(Value::Null))?;
@@ -544,6 +550,11 @@ static SYNCED: Mutex<Option<Backend>> = Mutex::new(None);
 /// `gentle-shell --version` a second time.
 static SYNCING: Mutex<()> = Mutex::new(());
 
+/// Held briefly across a save or a home publication, so the saved choice
+/// and the homes published for it change together. Never held through a
+/// launcher probe, so a save on the UI thread does not wait for one.
+static COMMITTING: Mutex<()> = Mutex::new(());
+
 /// The backend whose agent home `pi_rpc::resolve_homes` names: the one
 /// [`use_home`] last pointed the app at, `None` for this computer's own.
 static HOMES_OF: Mutex<Option<Backend>> = Mutex::new(None);
@@ -562,6 +573,12 @@ fn sync_homes_now() {
         Backend::Local => None,
         _ => crate::features::setup::launcher_home(),
     };
+    // A save that landed while this probe ran owns the homes now: its own
+    // sync publishes them next, so this probe's answer never lands over it.
+    let _one = COMMITTING.lock().unwrap_or_else(|e| e.into_inner());
+    if choice != saved() {
+        return;
+    }
     use_home(&choice, home.as_deref());
     if let Ok(mut synced) = SYNCED.lock() {
         *synced = Some(choice);
@@ -573,9 +590,15 @@ fn sync_homes_now() {
 /// Blocking.
 pub fn ensure_homes() {
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
-    let current = SYNCED.lock().ok().and_then(|synced| synced.clone());
-    if current.as_ref() != Some(&saved()) {
+    loop {
+        let current = SYNCED.lock().ok().and_then(|synced| synced.clone());
+        if current.as_ref() == Some(&saved()) {
+            return;
+        }
         sync_homes_now();
+        // If a save landed while the probe ran, `sync_homes_now` skipped
+        // publishing for the choice it probed. Go round again so this
+        // caller still returns with the now-saved backend's homes.
     }
 }
 
@@ -619,6 +642,50 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
         *homes_of = homes.is_some().then(|| choice.clone());
     }
     pi_rpc::use_backend_homes(homes);
+}
+
+/// Publish `home`, found by a Setup look in `choice`, as the app's home:
+/// only while `choice` is still the saved backend and the home resolves
+/// to a directory this computer can read. Holding [`SYNCING`] (against a
+/// homes sync in flight) then [`COMMITTING`] across the check and the
+/// publish makes the pair atomic against [`save`], so a look for the
+/// previous backend can never publish over the new backend's homes, and
+/// an unresolvable path never retracts a synced override. Blocking.
+pub fn publish_found_home(choice: &Backend, home: &str) {
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+    let _commit = COMMITTING.lock().unwrap_or_else(|e| e.into_inner());
+    if *choice == saved() {
+        if PathBuf::from(choice.host_path(home)).is_dir() {
+            use_home(choice, Some(home));
+        } else {
+            // Found but not currently readable: arm the `ensure_homes`
+            // retry instead of leaving the synced marker (and the
+            // previous override) pinned.
+            forget_synced_home_locked(choice);
+        }
+    }
+}
+
+/// Forget that the app's homes were pointed at `choice`, when it is
+/// still the saved backend: the next [`ensure_homes`] re-asks the
+/// launcher and republishes — a home that recovered, or none for one
+/// that is genuinely gone. A Setup look that found no home calls this
+/// instead of retracting the published override on what may be a
+/// transient miss; a look for a backend that is no longer saved (or
+/// whose sync was already superseded) leaves the marker alone.
+pub fn forget_synced_home(choice: &Backend) {
+    let _one = COMMITTING.lock().unwrap_or_else(|e| e.into_inner());
+    forget_synced_home_locked(choice);
+}
+
+fn forget_synced_home_locked(choice: &Backend) {
+    if *choice != saved() {
+        return;
+    }
+    let mut synced = SYNCED.lock().unwrap_or_else(|e| e.into_inner());
+    if synced.as_ref() == Some(choice) {
+        *synced = None;
+    }
 }
 
 /// Each backend's login PATH, asked once and kept.
@@ -836,6 +903,19 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn saving_a_backend_does_not_wait_for_a_homes_sync_in_flight() {
+        let _sync = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(save(&Backend::Local));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("save returns while a homes sync is in flight");
+        assert!(result.is_err(), "tests have no data folder to write");
+    }
 
     #[test]
     fn a_known_answer_does_not_wait_for_another_backends_probe() {

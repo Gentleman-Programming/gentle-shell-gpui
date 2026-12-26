@@ -10,6 +10,14 @@ use crate::features::setup::{self, CheckId, Fix};
 impl OnboardingView {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.pending_retry = None;
+        self.refresh_look(cx);
+    }
+
+    pub(super) fn refresh_preserving_retry(&mut self, cx: &mut Context<Self>) {
+        self.refresh_look(cx);
+    }
+
+    fn refresh_look(&mut self, cx: &mut Context<Self>) {
         self.checking = true;
         self.look(cx);
         cx.notify();
@@ -54,6 +62,13 @@ impl OnboardingView {
     pub(super) fn apply(&mut self, probe: Probe, cx: &mut Context<Self>) {
         self.checking = false;
         self.rechecking = None;
+        if self.switch_synced {
+            // The homes for the new backend are synced; only a look that
+            // starts after that may reopen the install controls (a look
+            // before it can still read the previous backend's homes).
+            self.switching = false;
+            self.switch_synced = false;
+        }
         self.platform = Some(probe.platform);
         self.first_run = probe.first_run;
         let mut checks = probe.checks;
@@ -120,7 +135,7 @@ impl OnboardingView {
     }
 
     pub(super) fn install_all(&mut self, cx: &mut Context<Self>) {
-        if self.busy() {
+        if self.busy() || self.switching {
             return;
         }
         let Some(checks) = &self.checks else { return };
@@ -129,12 +144,23 @@ impl OnboardingView {
         self.next_queued(cx);
     }
 
+    /// A row's Install click: waits while the rows still describe the
+    /// previous backend. Retry keeps its own path so it can run during a
+    /// switch, and `apply` starts a preserved Retry through `install`.
+    pub(super) fn install_row(&mut self, id: CheckId, cx: &mut Context<Self>) {
+        if self.switching {
+            return;
+        }
+        self.install(id, cx);
+    }
+
     /// Run `setup::install` on the background executor, streaming its output
     /// into the row, then look at the machine again.
     pub(super) fn install(&mut self, id: CheckId, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
+        self.install_switch = self.switches;
         self.installing = Some(id);
         self.log_for = Some(id);
         self.log.clear();
@@ -182,6 +208,19 @@ impl OnboardingView {
 
     fn finished(&mut self, id: CheckId, result: Result<(), String>, cx: &mut Context<Self>) {
         self.installing = None;
+        if self.install_switch != self.switches {
+            // The install belonged to the previous backend: its outcome,
+            // announcement and refresh must not land on the new backend's
+            // rows. The switch's own look re-reads them. If that look
+            // already landed while this install ran, `apply` kept the
+            // hold (the install was still set); release it now or agent
+            // backends would wait forever on an install that already ended.
+            if !self.switching {
+                self.hold = None;
+            }
+            cx.notify();
+            return;
+        }
         match result {
             Ok(()) => {
                 self.announce = true;

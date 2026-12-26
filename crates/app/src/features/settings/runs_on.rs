@@ -81,6 +81,21 @@ pub(super) struct RunsOn {
     engram_task: Task<()>,
 }
 
+#[cfg(test)]
+impl SettingsView {
+    pub(crate) fn choose_runs_on_for_test(&mut self, choice: Backend, cx: &mut Context<Self>) {
+        self.choose_runs_on(choice, cx);
+    }
+
+    pub(crate) fn runs_on_shown_kind_for_test(&self) -> &'static str {
+        self.runs_on.kind.label_key()
+    }
+
+    pub(crate) fn runs_on_effective_choice_for_test(&self) -> Backend {
+        self.runs_on.choice.clone()
+    }
+}
+
 impl RunsOn {
     pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         let choice = backend::saved();
@@ -258,8 +273,20 @@ impl SettingsView {
         }
         if let Err(err) = backend::save(&choice) {
             eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
+            // The saved backend did not change: restore the option shown
+            // and keep the effective choice, its pending homes task and
+            // any Retry (or the Setup look that switch owes) untouched.
+            self.runs_on.kind = Kind::of(&self.runs_on.choice);
+            cx.notify();
+            return;
         }
-        self.runs_on.choice = choice;
+        self.runs_on.choice = choice.clone();
+        // A Retry asked for the previous backend belongs to it: forget
+        // it now that the new backend is actually saved, so the delayed
+        // re-check below (which preserves Retry intent) only carries
+        // requests made for the backend now in effect.
+        self.setup
+            .update(cx, |setup, _| setup.forget_previous_backend());
         self.runs_on.found = None;
         self.check_runs_on(cx);
         // The update card follows the new environment at once, without a
@@ -271,7 +298,30 @@ impl SettingsView {
             cx.background_executor()
                 .spawn(async { backend::sync_homes() })
                 .await;
-            let _ = this.update(cx, |this, cx| this.reload(cx));
+            let _ = this.update(cx, |this, cx| {
+                // Only if this switch is still the saved one: a newer
+                // switch supersedes this homes task, and neither its
+                // reload nor its Setup look may land behind it.
+                if this.runs_on.choice == choice {
+                    // The Setup checklist embedded in Settings was probed
+                    // for the previous backend. Look again for the new
+                    // one, now that `sync_homes` has pointed the app at
+                    // its homes: looking first can read the previous
+                    // backend's homes (the provider check reads its
+                    // `auth.json`/`models.json` there), and nothing after
+                    // this re-runs the look, so its rows would keep
+                    // showing the old machine (e.g. "This computer", with
+                    // the local Windows install found or missing) while
+                    // Retry/install already act on the newly saved
+                    // backend — pressing Retry would then install on the
+                    // other machine than the one on screen. A Retry
+                    // pressed since the switch, while homes synced,
+                    // survives this look.
+                    this.setup
+                        .update(cx, |setup, cx| setup.check_again_preserving_retry(cx));
+                    this.reload(cx);
+                }
+            });
         });
         cx.notify();
     }
