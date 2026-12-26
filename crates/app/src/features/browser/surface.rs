@@ -71,6 +71,9 @@ pub struct WebSurface {
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
+    /// How many times the native view was hidden right away (see `conceal`).
+    #[cfg(test)]
+    pub(crate) conceals: Option<Rc<std::cell::Cell<usize>>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -122,6 +125,8 @@ impl WebSurface {
             view: None,
             #[cfg(test)]
             placements: None,
+            #[cfg(test)]
+            conceals: None,
             creating: false,
             failed: None,
             _pump: None,
@@ -323,8 +328,8 @@ impl WebSurface {
     pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
         if self.covered != covered {
             self.covered = covered;
-            if covered && let Some(view) = &mut self.view {
-                view.conceal();
+            if covered {
+                self.conceal();
             }
             cx.notify();
         }
@@ -339,11 +344,38 @@ impl WebSurface {
     pub(crate) fn set_foreground_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if self.foreground_hidden != hidden {
             self.foreground_hidden = hidden;
-            if hidden && let Some(view) = &mut self.view {
-                view.conceal();
+            if hidden {
+                self.conceal();
             }
             cx.notify();
         }
+    }
+
+    /// Hide the native view right away: the card is not drawn, so no frame
+    /// will place it invisible.
+    fn conceal(&mut self) {
+        #[cfg(test)]
+        if let Some(conceals) = &self.conceals {
+            conceals.set(conceals.get() + 1);
+        }
+        if let Some(view) = &mut self.view {
+            view.conceal();
+        }
+    }
+
+    /// The app came back to the front. On Windows the page is an owned popup
+    /// and restoring the owner window brings it back visible, even a page out
+    /// of sight whose card was never drawn: hide it again here, because no
+    /// frame will (#1435).
+    pub(crate) fn came_to_front(&mut self, cx: &mut Context<Self>) {
+        self.set_foreground_hidden(false, cx);
+        if self.hidden || self.covered {
+            self.conceal();
+        }
+        if let Some(view) = &mut self.view {
+            view.invalidate();
+        }
+        cx.notify();
     }
 
     /// Off screen: drop the native view, and the web process behind it,
@@ -353,9 +385,7 @@ impl WebSurface {
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
         if self.live {
-            if let Some(view) = &mut self.view {
-                view.conceal();
-            }
+            self.conceal();
             self.park(cx);
         } else {
             self.view = None;
@@ -506,11 +536,7 @@ impl Render for WebSurface {
         if self._activation.is_none() {
             self._activation = Some(cx.observe_window_activation(window, |surface, _, cx| {
                 if native::app_is_in_front() {
-                    surface.set_foreground_hidden(false, cx);
-                    if let Some(view) = &mut surface.view {
-                        view.invalidate();
-                    }
-                    cx.notify();
+                    surface.came_to_front(cx);
                 } else {
                     surface.set_foreground_hidden(true, cx);
                 }
