@@ -514,7 +514,7 @@ impl SettingsView {
         .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
     }
 
-    /// Open on Remote access (the title bar's Host chip, the sidebar).
+    /// Open on Remote access (the title bar's Listening chip, the sidebar).
     pub(crate) fn show_remote_access(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(super::navigation::SettingsPage::RemoteAccess, cx);
     }
@@ -1515,6 +1515,10 @@ impl SettingsView {
         )
     }
 
+    /// Where "Host" is said here, it is the machine that keeps the list of
+    /// machines and serves the phone ("Make host"); whether this one listens
+    /// for paired devices is another thing, with its own switch and words.
+    ///
     /// One machine: its name (or the field renaming it), where it is, how
     /// its connection stands and whether it is the host, then Make host,
     /// Rename and Remove, which never yield. A Windows machine says why it
@@ -1529,22 +1533,7 @@ impl SettingsView {
     ) -> Div {
         let fingerprint = saved.fingerprint.clone();
         let renaming = self.remote.renaming.as_deref() == Some(fingerprint.as_str());
-        let (label, color, reason) = match connection {
-            remote::MachineState::Connecting => {
-                ("settings.remote.machines.connecting", ui::muted(), None)
-            }
-            remote::MachineState::Connected => {
-                ("settings.remote.machines.connected", ui::success(), None)
-            }
-            remote::MachineState::Unreachable(why) => (
-                "settings.remote.machines.unreachable",
-                ui::warning(),
-                Some(why),
-            ),
-            remote::MachineState::Refused(why) => {
-                ("settings.remote.machines.refused", ui::danger(), Some(why))
-            }
-        };
+        let (label, color, reason) = connection_tag(saved, connection);
         let label = language::text(cx, label);
         let connected = matches!(connection, remote::MachineState::Connected);
         let (make_host, windows) = host.row_elements(ix, &fingerprint, connected, cx);
@@ -1650,6 +1639,34 @@ impl SettingsView {
                         )
                     }),
             )
+    }
+}
+
+/// The tag of a machine's row that says how its connection stands: its
+/// catalog key, its color and, when it has one, the reason.
+fn connection_tag<'a>(
+    saved: &remote::SavedMachine,
+    connection: &'a remote::MachineState,
+) -> (&'static str, gpui_kit::Hsla, Option<&'a String>) {
+    match connection {
+        remote::MachineState::Connecting => {
+            ("settings.remote.machines.connecting", ui::muted(), None)
+        }
+        // This machine's own server, which nobody has to connect to.
+        remote::MachineState::Connected if saved.is_this_machine() => {
+            ("settings.remote.machines.running", ui::success(), None)
+        }
+        remote::MachineState::Connected => {
+            ("settings.remote.machines.connected", ui::success(), None)
+        }
+        remote::MachineState::Unreachable(why) => (
+            "settings.remote.machines.unreachable",
+            ui::warning(),
+            Some(why),
+        ),
+        remote::MachineState::Refused(why) => {
+            ("settings.remote.machines.refused", ui::danger(), Some(why))
+        }
     }
 }
 

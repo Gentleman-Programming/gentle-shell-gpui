@@ -13,7 +13,7 @@
 //! channels it notifies through besides Web Push ([`set_ntfy`],
 //! [`test_notify`]). The server keeps
 //! listening after the app quits, so a paired device reaches the agents
-//! running here. The title bar shows a Host chip while it listens.
+//! running here. The title bar shows a Listening chip while it listens.
 //!
 //! The other way round, this computer reaches machines it paired with
 //! (`machines.rs`): each is added from its pairing link, saved next to this
