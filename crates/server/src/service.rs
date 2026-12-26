@@ -296,8 +296,10 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         bail!("phone access is not serving: {error}");
     }
     // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
+    // Name-only read: printing the setup instructions must not wait
+    // for `status()`'s owner-login `whois` enrichment.
     let open = crate::tailnet::Tailscale::find()
-        .and_then(|tailscale| tailscale.status())
+        .and_then(|tailscale| tailscale.status_for_name())
         .ok()
         .and_then(|status| status.name)
         .map_or_else(

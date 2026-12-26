@@ -134,6 +134,11 @@ struct Seen {
     sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
+    /// The yes/no question each listed session waited on when it listed
+    /// them, by session id: read from the same list, so a snapshot that
+    /// says `waiting` also says which question, and no later read can
+    /// substitute a replacement the snapshot never saw.
+    confirm_questions: HashMap<String, String>,
 }
 
 impl Seen {
@@ -144,6 +149,7 @@ impl Seen {
             os: None,
             sessions_known: false,
             sessions: Vec::new(),
+            confirm_questions: HashMap::new(),
         }
     }
 
@@ -155,9 +161,13 @@ impl Seen {
         }
     }
 
-    fn listed(&mut self, sessions: Vec<SessionInfo>) {
+    fn listed(&mut self, sessions: Vec<SessionInfo>, confirm_questions: Vec<(String, String)>) {
         self.sessions_known = true;
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
+        self.confirm_questions = confirm_questions
+            .into_iter()
+            .filter(|(id, _)| self.sessions.iter().any(|s| &s.id == id))
+            .collect();
     }
 
     /// Its connection is gone, or reaching it failed: what it said last
@@ -193,6 +203,9 @@ impl Seen {
                 });
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
+                }
+                if let Some(question) = self.confirm_questions.get(&session.id) {
+                    entry["confirmQuestion"] = json!(question);
                 }
                 entry
             })
@@ -1318,10 +1331,10 @@ fn notify(hub: &Weak<Hub>) {
 /// Take `message` from `link`'s server: its sessions, or an answer.
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "sessions" {
-        link.seen
-            .lock()
-            .unwrap()
-            .listed(wire::parse_sessions(message));
+        link.seen.lock().unwrap().listed(
+            wire::parse_sessions(message),
+            wire::parse_confirm_questions(message),
+        );
         notify(hub);
         return;
     }
@@ -1452,7 +1465,8 @@ fn desktop_answer(record: &Value) -> Option<(String, Value)> {
 /// This machine's name: its Tailscale machine name, else what `hostname`
 /// says, without its domain.
 fn host_name() -> String {
-    let status = crate::tailnet::Tailscale::find().and_then(|tailscale| tailscale.status());
+    let status =
+        crate::tailnet::Tailscale::find().and_then(|tailscale| tailscale.status_for_name());
     named(
         status.as_ref().ok().and_then(|status| status.machine()),
         || {
@@ -1531,7 +1545,7 @@ mod tests {
         assert_eq!(entry(&seen)["sessionsKnown"], false);
         assert_eq!(entry(&seen)["sessions"], json!([]));
 
-        seen.listed(vec![]);
+        seen.listed(vec![], vec![]);
         assert_eq!(entry(&seen)["sessionsKnown"], true);
         assert_eq!(entry(&seen)["sessions"], json!([]));
         seen.connected(1_500, Some("linux".into()));
@@ -1544,7 +1558,7 @@ mod tests {
         assert_eq!(entry(&seen)["status"], "connected");
         assert_eq!(entry(&seen)["sessionsKnown"], false);
         assert_eq!(entry(&seen)["sessions"], json!([]));
-        seen.listed(vec![]);
+        seen.listed(vec![], vec![]);
         assert_eq!(entry(&seen)["sessionsKnown"], true);
         assert_eq!(entry(&seen)["sessions"], json!([]));
     }
@@ -1559,14 +1573,17 @@ mod tests {
         );
 
         seen.connected(1_000, Some("linux".into()));
-        seen.listed(vec![
-            session("a", Activity::Working),
-            session("b", Activity::Waiting),
-            SessionInfo {
-                closed: true,
-                ..session("c", Activity::Idle)
-            },
-        ]);
+        seen.listed(
+            vec![
+                session("a", Activity::Working),
+                session("b", Activity::Waiting),
+                SessionInfo {
+                    closed: true,
+                    ..session("c", Activity::Idle)
+                },
+            ],
+            vec![],
+        );
         let entry = seen.to_json("ssh://me@box", "box", false);
         assert_eq!(entry["status"], "connected");
         assert_eq!(entry["os"], "linux");
@@ -1607,13 +1624,17 @@ mod tests {
     fn the_phone_feed_only_marks_hibernated_sessions() {
         let mut seen = Seen::new();
         seen.connected(1_000, None);
-        seen.listed(wire::parse_sessions(&json!({
+        let listed = json!({
             "type": "sessions",
             "sessions": [
                 {"id": "asleep", "title": "Asleep", "state": "idle", "hibernated": true},
                 {"id": "awake", "title": "Awake", "state": "idle"},
             ],
-        })));
+        });
+        seen.listed(
+            wire::parse_sessions(&listed),
+            wire::parse_confirm_questions(&listed),
+        );
 
         let entry = seen.to_json(THIS, "studio", true);
         let sessions = entry["sessions"].as_array().unwrap();
@@ -1624,6 +1645,27 @@ mod tests {
         assert_eq!(sessions[1]["id"], "awake");
         assert_eq!(sessions[1]["state"], "idle");
         assert_eq!(sessions[1].get("hibernated"), None);
+    }
+
+    #[test]
+    fn a_listed_confirm_question_is_carried_on_the_machine_snapshot() {
+        // The identity the host lists with the waiting session must
+        // survive onto the snapshot push reads, so a notification can
+        // carry the question seen at the transition, that one alone.
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        let listed = json!({
+            "type": "sessions",
+            "sessions": [
+                {"id": "s1", "title": "S", "state": "waiting", "confirmQuestion": "q1"},
+            ],
+        });
+        seen.listed(
+            wire::parse_sessions(&listed),
+            wire::parse_confirm_questions(&listed),
+        );
+        let entry = seen.to_json(THIS, "studio", true);
+        assert_eq!(entry["sessions"][0]["confirmQuestion"], json!("q1"));
     }
 
     #[test]
@@ -1774,5 +1816,67 @@ mod tests {
         );
         assert_eq!(Target::of(&entry("10.0.0.2", 47470, "SHA256:abc")), None);
         assert_eq!(Target::of(&entry("", 0, THIS_MACHINE)), None);
+    }
+
+    #[test]
+    fn verifier_probe_seen_list_replaces_questions_atomically_and_filters_closed() {
+        // Pins the hub-side Seen::listed snapshot semantics (authored
+        // equivalent probe, parent option B; verifier scratch
+        // unavailable): a later list replaces sessions+questions
+        // together, an old snapshot keeps q1, closed-session and
+        // orphan question ids are filtered, and an empty list clears.
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        seen.listed(
+            vec![
+                session("s1", Activity::Waiting),
+                SessionInfo {
+                    closed: true,
+                    ..session("gone", Activity::Idle)
+                },
+            ],
+            vec![
+                ("s1".into(), "q1".into()),
+                ("gone".into(), "q-closed".into()),
+                ("orphan".into(), "q-orphan".into()),
+            ],
+        );
+        let old = seen.to_json(THIS, "studio", true);
+        let old_sessions = old["sessions"].as_array().unwrap();
+        assert_eq!(old_sessions.len(), 1, "closed session filtered out");
+        assert_eq!(old_sessions[0]["id"], json!("s1"));
+        assert_eq!(old_sessions[0]["confirmQuestion"], json!("q1"));
+        assert!(
+            seen.confirm_questions.iter().all(|(id, _)| id == "s1"),
+            "orphan and closed-session question ids filtered: {:?}",
+            seen.confirm_questions
+        );
+        // A later list replaces sessions and questions together.
+        seen.listed(
+            vec![
+                session("s1", Activity::Waiting),
+                session("s2", Activity::Waiting),
+            ],
+            vec![("s1".into(), "q2".into()), ("s2".into(), "q2s".into())],
+        );
+        // The old snapshot is a value: it still keeps q1.
+        assert_eq!(old["sessions"][0]["confirmQuestion"], json!("q1"));
+        let entry = seen.to_json(THIS, "studio", true);
+        let sessions = entry["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["confirmQuestion"], json!("q2"));
+        assert_eq!(sessions[1]["id"], json!("s2"));
+        assert_eq!(sessions[1]["confirmQuestion"], json!("q2s"));
+        assert!(
+            sessions.iter().all(|s| s["confirmQuestion"] != json!("q1")),
+            "no stale q1 survives the replacing list: {sessions:?}"
+        );
+        // An empty list clears both sessions and questions.
+        seen.listed(vec![], vec![]);
+        let cleared = seen.to_json(THIS, "studio", true);
+        assert_eq!(cleared["sessions"], json!([]));
+        assert_eq!(cleared["sessionsKnown"], json!(true));
+        assert!(seen.sessions.is_empty());
+        assert!(seen.confirm_questions.is_empty());
     }
 }

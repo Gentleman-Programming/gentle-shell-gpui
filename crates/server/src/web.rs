@@ -89,7 +89,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -350,6 +350,7 @@ impl Bound {
             local,
             prefix: self.prefix.clone(),
             machine: Mutex::default(),
+            machine_done: Condvar::new(),
             push,
         });
         let open = Arc::new(AtomicUsize::new(0));
@@ -426,8 +427,10 @@ struct Auth {
     /// `--web-local`: requests without `Tailscale-User-Login` too.
     local: bool,
     prefix: String,
-    /// What Tailscale says of this machine, and when it was read.
-    machine: Mutex<Option<(Instant, Machine)>>,
+    /// What Tailscale says of this machine, and reads of it in flight.
+    machine: Mutex<MachineState>,
+    /// Signalled when the in-flight machine read completes.
+    machine_done: Condvar,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
 }
@@ -435,39 +438,201 @@ struct Auth {
 /// This machine as Tailscale says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Machine {
-    /// Its owner's login; empty for a tagged machine.
+    /// Its owner's login; empty for a tagged machine, and for an untagged
+    /// one whose login Tailscale did not report (see Auth::machine).
     owner: String,
+    /// Tailscale named an owner id for this machine: it is untagged, even
+    /// when `owner` above is empty; a tagged machine has no owner id.
+    has_owner: bool,
     /// Its MagicDNS name, without the trailing dot.
     name: Option<String>,
 }
 
+/// The machine cache under its lock: the last resolved read, the read
+/// in flight (if any), and the most recently completed flight's result.
+#[derive(Default)]
+struct MachineState {
+    /// A resolved read within [`MACHINE_FOR`]; unresolved-login reads
+    /// are never kept here (see `machine_at`).
+    cached: Option<(Instant, Machine)>,
+    /// A read is running outside the lock right now.
+    in_flight: bool,
+    /// Completed flights so far; waiters wake when this advances past
+    /// the generation they joined.
+    generation: u64,
+    /// The in-flight flight's own result slot, replaced on every new
+    /// flight. Waiters clone it at join time and read it after waking,
+    /// so a later flight completing first can never substitute its
+    /// result for the flight they joined.
+    flight_slot: Option<FlightSlot>,
+    /// Callers that entered the wait for a flight, this build only:
+    /// incremented under the lock at wait entry so tests can confirm
+    /// callers are waiting (not merely started) before releasing a
+    /// blocked provider. Unused outside `cfg(test)`.
+    #[cfg(test)]
+    waiters: usize,
+    /// Test-only hold for woken waiters: when set, each waiter that
+    /// left its flight's wait pauses here (counted in `held_waiters`)
+    /// until `release_held_waiters`, so a test can complete a later
+    /// flight before the waiter reads its own slot. Default off.
+    #[cfg(test)]
+    hold_joined_waiters: bool,
+    #[cfg(test)]
+    held_waiters: usize,
+    #[cfg(test)]
+    release_held_waiters: bool,
+}
+
+/// One flight's shared result: filled exactly once, by the flight's
+/// completion, and read by every waiter that joined that flight.
+type FlightSlot = Arc<Mutex<Option<Result<Machine, String>>>>;
+
+/// Completes the in-flight machine read on drop if the reader panics
+/// (unwinding past `machine_at`): clears `in_flight`, advances the
+/// generation, records a failed flight, and wakes the waiters, so no
+/// admission waits forever on a flight that will never finish.
+struct FlightGuard<'a> {
+    auth: &'a Auth,
+    now: Instant,
+    done: bool,
+    slot: FlightSlot,
+}
+
+impl FlightGuard<'_> {
+    fn complete(&mut self, result: Result<Machine, String>) {
+        self.done = true;
+        self.auth.finish_flight(self.now, result, &self.slot);
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.auth.finish_flight(
+                self.now,
+                Err("reading this machine from Tailscale panicked".to_string()),
+                &self.slot,
+            );
+        }
+    }
+}
+
 impl Auth {
     fn machine(&self) -> Result<Machine, String> {
-        self.machine_at(Instant::now(), || {
+        self.machine_at(Instant::now, || {
             let status = Tailscale::find()
                 .and_then(|tailscale| tailscale.status())
                 .map_err(|error| format!("{error:#}"))?;
             Ok(Machine {
                 owner: status.owner_login,
+                has_owner: status.owner.is_some(),
                 name: status.name,
             })
         })
     }
 
-    /// What was read within [`MACHINE_FOR`] of `now`, else what `read` says.
+    /// What was read within [`MACHINE_FOR`] of the clock read under
+    /// the machine lock, else what `read` says. The clock is read
+    /// after the lock is taken (and re-read after each wait), so a
+    /// stall before lock acquisition cannot make an entry that
+    /// expired during the stall look fresh.
+    /// Concurrent misses share one flight: the first caller runs `read`
+    /// outside the lock while later callers wait for that flight and
+    /// take its result — resolved, unresolved, or failed — instead of
+    /// each running `status` (and its `whois` fallback) in turn. A read
+    /// that names an owner id but no login is returned for this request
+    /// (admission still refuses) but not kept in the cache: a later,
+    /// independent request retries instead of serving the unresolved
+    /// login for [`MACHINE_FOR`]. A panicking read completes its flight
+    /// as a failure (`FlightGuard`) instead of stranding its waiters.
     fn machine_at(
         &self,
-        now: Instant,
+        clock: impl Fn() -> Instant,
         read: impl FnOnce() -> Result<Machine, String>,
     ) -> Result<Machine, String> {
-        if let Some((at, machine)) = self.machine.lock().unwrap().as_ref()
-            && now.saturating_duration_since(*at) < MACHINE_FOR
-        {
-            return Ok(machine.clone());
+        let mut state = self.machine.lock().unwrap();
+        let mut now;
+        loop {
+            now = clock();
+            if let Some((at, machine)) = state.cached.as_ref()
+                && now.saturating_duration_since(*at) < MACHINE_FOR
+            {
+                return Ok(machine.clone());
+            }
+            if state.in_flight {
+                let generation = state.generation;
+                // Retain the joined flight's own slot before waiting:
+                // a later flight replaces `state.flight_slot`, never
+                // this one, so the result read below is always the
+                // joined flight's.
+                let slot = state.flight_slot.clone();
+                #[cfg(test)]
+                let mut counted = false;
+                while state.in_flight && state.generation == generation {
+                    #[cfg(test)]
+                    if !counted {
+                        state.waiters += 1;
+                        counted = true;
+                    }
+                    state = self.machine_done.wait(state).unwrap();
+                }
+                #[cfg(test)]
+                if state.hold_joined_waiters && !state.release_held_waiters {
+                    state.held_waiters += 1;
+                    while !state.release_held_waiters {
+                        state = self.machine_done.wait(state).unwrap();
+                    }
+                }
+                if let Some(result) = slot.as_ref().and_then(|slot| {
+                    slot.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                }) {
+                    return result;
+                }
+                continue;
+            }
+            break;
         }
-        let machine = read()?;
-        *self.machine.lock().unwrap() = Some((now, machine.clone()));
-        Ok(machine)
+        let slot: FlightSlot = Arc::new(Mutex::new(None));
+        state.in_flight = true;
+        state.flight_slot = Some(Arc::clone(&slot));
+        drop(state);
+        let mut flight = FlightGuard {
+            auth: self,
+            now,
+            done: false,
+            slot,
+        };
+        let result = read();
+        flight.complete(result.clone());
+        result
+    }
+
+    /// Record a finished flight and wake its waiters. Poison-tolerant:
+    /// a panicking reader must never leave `in_flight` set.
+    fn finish_flight(&self, now: Instant, result: Result<Machine, String>, slot: &FlightSlot) {
+        let mut state = self
+            .machine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fill this flight's slot before waking anyone (still under the
+        // machine lock, so no waiter can observe the generation advance
+        // before its result is in its own slot).
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+        state.in_flight = false;
+        state.generation += 1;
+        if let Some(current) = state.flight_slot.as_ref()
+            && Arc::ptr_eq(current, slot)
+        {
+            state.flight_slot = None;
+        }
+        if let Ok(machine) = &result
+            && !(machine.has_owner && machine.owner.is_empty())
+        {
+            state.cached = Some((now, machine.clone()));
+        }
+        self.machine_done.notify_all();
     }
 }
 
@@ -509,27 +674,50 @@ fn admit(
         return Err("phone access answers only on this machine".into());
     }
     let name = host.map(host_name).unwrap_or_default();
+    // The Host check's lookup, kept for the owner check below: an
+    // unresolved-owner read is not cached across requests, so
+    // re-reading here would repeat `status`+`whois` (two CLI
+    // budgets) within this one admission. A later request still
+    // retries (nothing is kept across requests by this).
+    let mut looked_up = None;
     let named = match name.as_str() {
         "127.0.0.1" | "localhost" | "::1" => true,
         "" => false,
-        name => machine().is_ok_and(|machine| {
-            machine
-                .name
-                .is_some_and(|own| own.eq_ignore_ascii_case(name))
-        }),
+        name => {
+            let found = machine();
+            let named = found.as_ref().is_ok_and(|machine| {
+                machine
+                    .name
+                    .as_ref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(name))
+            });
+            looked_up = Some(found);
+            named
+        }
     };
     if !named {
         return Err("phone access answers only as this machine or its own tailnet name".into());
     }
     match login {
         Some(login) => {
-            let owner = machine()?.owner;
-            if owner.is_empty() {
-                Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
-            } else if owner == login {
-                Ok(())
+            let machine = match looked_up {
+                Some(found) => found?,
+                None => machine()?,
+            };
+            if !machine.owner.is_empty() {
+                if machine.owner == login {
+                    Ok(())
+                } else {
+                    Err(format!("{login} is not this machine's owner in Tailscale"))
+                }
+            } else if machine.has_owner {
+                // Untagged, but Tailscale reported no owner login (an
+                // empty `User` with `--peers=false`, even after the
+                // `whois` fallback in `Tailscale::status`): refused, but
+                // not as a tagged machine, and never let in on unknown.
+                Err("Tailscale did not report this machine's owner; update Tailscale".into())
             } else {
-                Err(format!("{login} is not this machine's owner in Tailscale"))
+                Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
             }
         }
         None if local => Ok(()),
@@ -1506,9 +1694,10 @@ fn send(
 mod tests {
     use super::*;
 
-    fn machine(owner: &str) -> Result<Machine, String> {
+    fn machine(owner: &str, has_owner: bool) -> Result<Machine, String> {
         Ok(Machine {
             owner: owner.into(),
+            has_owner,
             name: Some("box.tail1.ts.net".into()),
         })
     }
@@ -1516,7 +1705,7 @@ mod tests {
     #[test]
     fn only_this_machine_named_as_itself_or_its_own_tailnet_name_gets_in() {
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-        let owner = || machine("me@example.com");
+        let owner = || machine("me@example.com", true);
         let local = Some("127.0.0.1:47472");
         // The owner through tailscale serve.
         assert!(
@@ -1565,8 +1754,66 @@ mod tests {
         let unknown = || Err("tailscale is not running".to_string());
         assert!(admit(loopback, local, Some("me@example.com"), false, unknown).is_err());
         assert!(admit(loopback, Some("box.tail1.ts.net"), None, true, unknown).is_err());
-        let tagged = || machine("");
+        let tagged = || machine("", false);
         assert!(admit(loopback, local, Some(""), false, tagged).is_err());
+        assert_eq!(
+            admit(loopback, local, Some("me@example.com"), false, tagged),
+            Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
+        );
+        // Untagged, but no owner login was reported: still refused,
+        // never let in on unknown, and not with the tagged message.
+        let untagged = || machine("", true);
+        assert_eq!(
+            admit(loopback, local, Some("me@example.com"), false, untagged),
+            Err("Tailscale did not report this machine's owner; update Tailscale".into())
+        );
+        assert_eq!(
+            admit(loopback, local, Some(""), false, untagged),
+            Err("Tailscale did not report this machine's owner; update Tailscale".into())
+        );
+    }
+
+    #[test]
+    fn one_admission_looks_the_machine_up_once_not_twice() {
+        // The Host check and the owner check share one admission: an
+        // unresolved-owner read is not cached across requests, so
+        // looking it up again here would repeat `status`+`whois` (two
+        // CLI budgets) inside a single request.
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let unresolved = || {
+            calls.set(calls.get() + 1);
+            machine("", true)
+        };
+        assert_eq!(
+            admit(
+                loopback,
+                Some("box.tail1.ts.net"),
+                Some("me@example.com"),
+                false,
+                unresolved
+            ),
+            Err("Tailscale did not report this machine's owner; update Tailscale".into())
+        );
+        assert_eq!(calls.get(), 1, "one admission, one machine lookup");
+        // Preserve: a loopback Host skips the name lookup, so the
+        // single lookup is the owner check's.
+        let calls = std::cell::Cell::new(0);
+        let owner = || {
+            calls.set(calls.get() + 1);
+            machine("me@example.com", true)
+        };
+        assert!(
+            admit(
+                loopback,
+                Some("127.0.0.1:47472"),
+                Some("me@example.com"),
+                false,
+                owner
+            )
+            .is_ok()
+        );
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
@@ -1575,6 +1822,7 @@ mod tests {
             local: false,
             prefix: String::new(),
             machine: Mutex::default(),
+            machine_done: Condvar::new(),
             push: None,
         };
         let start = Instant::now();
@@ -1583,20 +1831,439 @@ mod tests {
             let reads = &reads;
             move || {
                 reads.set(reads.get() + 1);
-                machine(owner)
+                machine(owner, true)
             }
         };
-        assert_eq!(auth.machine_at(start, read("a@x")).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, read("a@x")).unwrap().owner, "a@x");
         let later = start + MACHINE_FOR - Duration::from_secs(1);
-        assert_eq!(auth.machine_at(later, read("b@x")).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| later, read("b@x")).unwrap().owner, "a@x");
         assert_eq!(reads.get(), 1);
         let stale = start + MACHINE_FOR;
-        assert_eq!(auth.machine_at(stale, read("b@x")).unwrap().owner, "b@x");
+        assert_eq!(auth.machine_at(|| stale, read("b@x")).unwrap().owner, "b@x");
         assert_eq!(reads.get(), 2);
         // A failed read keeps nothing.
         let failed = stale + MACHINE_FOR;
-        assert!(auth.machine_at(failed, || Err("down".to_string())).is_err());
-        assert_eq!(auth.machine_at(failed, read("c@x")).unwrap().owner, "c@x");
+        assert!(
+            auth.machine_at(|| failed, || Err("down".to_string()))
+                .is_err()
+        );
+        assert_eq!(
+            auth.machine_at(|| failed, read("c@x")).unwrap().owner,
+            "c@x"
+        );
+    }
+
+    #[test]
+    fn the_cache_age_clock_is_read_after_the_machine_lock_is_taken() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        // Seed the cache at `start`.
+        assert_eq!(
+            auth.machine_at(|| start, || machine("a@x", true))
+                .unwrap()
+                .owner,
+            "a@x"
+        );
+        // Hold the machine lock: a caller must wait for it before its
+        // clock is read, so the clock cannot report an instant from
+        // before a stall. The bounded negative wait is deterministic
+        // for a correct caller — with the lock held it cannot signal.
+        let held = auth.machine.lock().unwrap();
+        let (clock_tx, clock_rx) = std::sync::mpsc::channel();
+        let expired = start + MACHINE_FOR;
+        let caller = {
+            let auth = Arc::clone(&auth);
+            std::thread::spawn(move || {
+                auth.machine_at(
+                    move || {
+                        let _ = clock_tx.send(());
+                        expired
+                    },
+                    || machine("b@x", true),
+                )
+            })
+        };
+        assert!(
+            matches!(
+                clock_rx.recv_timeout(Duration::from_millis(200)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the clock was read before the machine lock was taken"
+        );
+        drop(held);
+        // After the lock, the expired clock reading re-reads instead
+        // of serving the entry cached at `start`.
+        assert_eq!(caller.join().unwrap().unwrap().owner, "b@x");
+    }
+
+    #[test]
+    fn an_unresolved_owner_login_is_read_again_next_time_not_kept() {
+        let auth = Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        };
+        let start = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        // Untagged (has_owner) but the login was not resolved: returned
+        // for this request (admission still refuses, fail-closed) but
+        // not kept, so the next request retries within the deadline.
+        let unresolved = || {
+            reads.set(reads.get() + 1);
+            machine("", true)
+        };
+        assert_eq!(auth.machine_at(|| start, unresolved).unwrap().owner, "");
+        assert_eq!(auth.machine_at(|| start, unresolved).unwrap().owner, "");
+        assert_eq!(reads.get(), 2);
+        let resolved = || {
+            reads.set(reads.get() + 1);
+            machine("a@x", true)
+        };
+        assert_eq!(auth.machine_at(|| start, resolved).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, resolved).unwrap().owner, "a@x");
+        assert_eq!(reads.get(), 3);
+    }
+
+    /// Release latch for the flight tests: the flight's provider blocks
+    /// on it until the test has observed (inside `machine_at`, via the
+    /// `waiters` count taken under the machine lock at wait entry)
+    /// that every expected caller is waiting on the flight, then opens
+    /// it. A caller descheduled before entering `machine_at` is never
+    /// counted, so the provider cannot complete before all expected
+    /// callers are waiting — no residual pre-entry window, no sleeps.
+    struct ReleaseLatch {
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl ReleaseLatch {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn wait_open(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.cv.wait(open).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Until `expected` callers are counted waiting on `auth`'s flight
+    /// (bounded: fails the test instead of hanging it).
+    fn await_waiting(auth: &Auth, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while auth.machine.lock().unwrap().waiters < expected {
+            assert!(
+                Instant::now() < deadline,
+                "callers never joined the flight wait"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn concurrent_machine_reads_run_the_read_once() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let latch = ReleaseLatch::new();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                let reads = Arc::clone(&reads);
+                let latch = Arc::clone(&latch);
+                std::thread::spawn(move || {
+                    auth.machine_at(
+                        || start,
+                        move || {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            machine("a@x", true)
+                        },
+                    )
+                    .unwrap()
+                    .owner
+                })
+            })
+            .collect();
+        await_waiting(&auth, 7);
+        latch.release();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "a@x");
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_unresolved_machine_reads_run_once_then_a_later_call_retries() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let latch = ReleaseLatch::new();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                let reads = Arc::clone(&reads);
+                let latch = Arc::clone(&latch);
+                std::thread::spawn(move || {
+                    auth.machine_at(
+                        || start,
+                        move || {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            machine("", true)
+                        },
+                    )
+                    .unwrap()
+                    .owner
+                })
+            })
+            .collect();
+        await_waiting(&auth, 7);
+        latch.release();
+        // Every waiter of the flight shares its unresolved result; the
+        // provider ran once, not once per waiter (each holding a slot).
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "");
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A later, independent call still retries (no 5-minute keeping
+        // of the unresolved login) and its resolved result then caches.
+        let later = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            machine("a@x", true)
+        };
+        assert_eq!(auth.machine_at(|| start, later).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(|| start, later).unwrap().owner, "a@x");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_failed_machine_reads_run_once_then_a_later_call_retries() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let latch = ReleaseLatch::new();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                let reads = Arc::clone(&reads);
+                let latch = Arc::clone(&latch);
+                std::thread::spawn(move || {
+                    auth.machine_at(
+                        || start,
+                        move || {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            Err("down".to_string())
+                        },
+                    )
+                })
+            })
+            .collect();
+        await_waiting(&auth, 7);
+        latch.release();
+        for handle in handles {
+            assert!(handle.join().unwrap().is_err());
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let later = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            machine("a@x", true)
+        };
+        assert_eq!(auth.machine_at(|| start, later).unwrap().owner, "a@x");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_waiter_gets_the_flight_it_joined_not_a_later_one() {
+        // Flight N fails (nothing cached). Its waiters are held after
+        // waking — before they read their slot — while this test
+        // completes flight N+1, so every N waiter certainly still
+        // receives flight N's failure, never the later flight's
+        // result. The hold makes that ordering deterministic instead
+        // of depending on which thread reacquires the lock first.
+        for round in 0..50 {
+            let auth = Arc::new(Auth {
+                local: false,
+                prefix: String::new(),
+                machine: Mutex::default(),
+                machine_done: Condvar::new(),
+                push: None,
+            });
+            auth.machine.lock().unwrap().hold_joined_waiters = true;
+            let start = Instant::now();
+            let latch = ReleaseLatch::new();
+            let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let provider = {
+                let auth = Arc::clone(&auth);
+                let latch = Arc::clone(&latch);
+                let entered = Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    auth.machine_at(
+                        || start,
+                        move || -> Result<Machine, String> {
+                            entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            latch.wait_open();
+                            Err("flight-n".to_string())
+                        },
+                    )
+                })
+            };
+            // Confirm (bounded) the designated provider entered its
+            // read before spawning the waiters: starting the thread
+            // first does not prove it owns the flight. If a waiter
+            // ran first and cached `waiter-provider@x`, `await_waiting`
+            // could never observe eight waiters (same pattern as the
+            // panic test below).
+            let entered_deadline = Instant::now() + Duration::from_secs(10);
+            while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < entered_deadline,
+                    "round {round}: the provider never entered its read"
+                );
+                std::thread::yield_now();
+            }
+            let waiters: Vec<_> = (0..8)
+                .map(|_| {
+                    let auth = Arc::clone(&auth);
+                    std::thread::spawn(move || {
+                        auth.machine_at(|| start, || machine("waiter-provider@x", true))
+                    })
+                })
+                .collect();
+            await_waiting(&auth, 8);
+            latch.release();
+            assert_eq!(provider.join().unwrap(), Err("flight-n".to_string()));
+            // Wait (bounded) until every waiter is held before its
+            // slot read, then complete flight N+1 while they are held.
+            let held_deadline = Instant::now() + Duration::from_secs(10);
+            while auth.machine.lock().unwrap().held_waiters < 8 {
+                assert!(
+                    Instant::now() < held_deadline,
+                    "round {round}: waiters never reached the hold"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                auth.machine_at(|| start, || machine("later@x", true))
+                    .unwrap()
+                    .owner,
+                "later@x"
+            );
+            auth.machine.lock().unwrap().release_held_waiters = true;
+            auth.machine_done.notify_all();
+            for waiter in waiters {
+                assert_eq!(
+                    waiter.join().unwrap(),
+                    Err("flight-n".to_string()),
+                    "round {round}: waiter received a later flight's result"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_machine_read_fails_its_waiters_instead_of_hanging_them() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let latch = ReleaseLatch::new();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leader = {
+            let auth = Arc::clone(&auth);
+            let latch = Arc::clone(&latch);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                auth.machine_at(
+                    || start,
+                    move || -> Result<Machine, String> {
+                        entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        latch.wait_open();
+                        panic!("the provider exploded");
+                    },
+                )
+            })
+        };
+        // Confirm (bounded) that the designated thread entered the
+        // provider closure — only the flight's provider runs it, so
+        // `entered > 0` proves it owns the flight and is blocked on
+        // the latch — before spawning the callers. Spawning them first
+        // let one become the provider, cache `"a@x"`, and leave the
+        // designated thread returning the cache with `entered` at 0:
+        // the unbounded spin that used to follow then hung forever.
+        let entered_deadline = Instant::now() + Duration::from_secs(10);
+        while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < entered_deadline,
+                "the panic provider never entered its read"
+            );
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let auth = Arc::clone(&auth);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.machine_at(|| start, || machine("a@x", true)));
+            });
+        }
+        drop(tx);
+        await_waiting(&auth, 3);
+        latch.release();
+        for _ in 0..3 {
+            let result = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a waiter hung past the panicked flight");
+            assert!(
+                result.is_err(),
+                "waiter got {result:?}, not the flight failure"
+            );
+        }
+        assert!(leader.join().is_err());
+        // The flight was cleared on unwind: a later call retries.
+        let retry = || machine("a@x", true);
+        assert_eq!(auth.machine_at(|| start, retry).unwrap().owner, "a@x");
     }
 
     fn request(headers: &[(&str, &str)]) -> Request {
