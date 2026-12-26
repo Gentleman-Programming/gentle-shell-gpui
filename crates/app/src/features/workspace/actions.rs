@@ -649,7 +649,23 @@ impl Workspace {
         }
     }
 
+    /// Show or hide the right tool. One that was on before it was shown over
+    /// the panes, for lack of room, only goes from there: it is back once
+    /// there is room.
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let motion = &mut self.files_sidebar_motion;
+        if self.sidebar_visible && motion.asked() && !motion.turned_on {
+            motion.settled_at = motion.requested_at;
+            motion.suspended = true;
+            self.refocus_after_sidebar_hide(window, cx);
+            cx.notify();
+        } else {
+            self.switch_sidebar(window, cx);
+        }
+    }
+
+    /// Turn the right tool on or off: the saved preference.
+    pub(super) fn switch_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hiding = self.sidebar_visible;
         self.files_sidebar_motion
             .retarget(self.sidebar_visible, cx.reduce_motion());
@@ -657,6 +673,7 @@ impl Workspace {
         if self.sidebar_visible {
             self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         }
+        self.files_sidebar_motion.turned_on = self.sidebar_visible;
         self.files_sidebar_motion.suspended = false;
         if hiding {
             // Hiding the panel must not leave focus on an element that is no

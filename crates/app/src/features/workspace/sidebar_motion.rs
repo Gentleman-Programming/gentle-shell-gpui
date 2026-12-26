@@ -10,6 +10,11 @@ pub(super) struct SidebarMotion {
     pub(super) revision: u64,
     pub(super) requested_at: Option<Instant>,
     pub(super) suspended: bool,
+    /// The request the panel was last docked for, or that was closed over
+    /// the panes: with no room to dock it, only a later one floats.
+    pub(super) settled_at: Option<Instant>,
+    /// Turned on, and not docked since: closing it turns it off again.
+    pub(super) turned_on: bool,
     pub(super) active_drag: std::rc::Weak<std::cell::Cell<u64>>,
 }
 
@@ -19,6 +24,11 @@ impl SidebarMotion {
         let now = Instant::now();
         let from = self.fraction(was_open, now);
         self.slide = (!reduce_motion).then(|| (now, SidebarSlide::new(from, !was_open)));
+    }
+
+    /// Asked for since it was last docked or closed.
+    pub(super) fn asked(&self) -> bool {
+        self.requested_at != self.settled_at
     }
 
     fn allocation(&self, width: f32, fraction: f32) -> f32 {
@@ -93,6 +103,7 @@ impl Workspace {
             self.sidebar_compact,
             responsive::DockRequests {
                 right_at: self.files_sidebar_motion.requested_at,
+                right_floats: self.files_sidebar_motion.asked(),
                 manual_float_at: self.latest_manual_float(cx),
                 browser: if self.home.is_some() {
                     responsive::DockRequest::default()
