@@ -1,12 +1,14 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/restart, api/workspaces/create,
+// api/workspaces/rename, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
+import * as rules from './profiles.js';
 
 // Absent when the unit tests import the pure helpers below; they give their
 // own with `useShell`.
@@ -45,6 +47,13 @@ function clip(text, max) {
 
 function firstLine(text, max = 120) {
   return clip(String(text || '').trim().split('\n')[0] || '', max);
+}
+
+// A file's size as the desktop's cards show it: "12 B", "2.0 KB", "3.0 MB".
+function sizeText(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = (bytes / 1024).toFixed(1);
+  return kb < 1024 ? `${kb} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function plural(n, one, many = `${one}s`) {
@@ -127,8 +136,10 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  openShown: false, // the Open group, folded until asked
-  filter: null, // the machine the Inbox shows, or all
+  openShown: true, // the Inbox's Open group can be folded
+  filter: null, // the machine the session views show, or all
+  unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
+  profileEdits: new Map(), // `${machine}\n${profile}` -> its edits (`editOf`) and what came of them, kept until the page closes
   latest: new Map(), // `${machine}\n${session}` -> {lead, code} seen in its records
 };
 
@@ -148,9 +159,14 @@ function findSession(machineId, sessionId) {
   return { machine, session };
 }
 
+// How long a stream gets to open: the host answers one as soon as it is asked.
+const OPEN_WITHIN = 10000;
+
 // One EventSource with automatic reconnection. The browser retries on its
 // own after a dropped connection; when it gives up (an HTTP error), retry
-// with backoff, and right away when the phone comes back online or to the
+// with backoff. A retry can also hang for good, as those a phone was in when
+// it was locked do: one that doesn't open in time gives way to a new one, and
+// so does any that isn't open when the phone comes back online or to the
 // foreground.
 // `onLink(up, refusals)` counts the refusals since the stream last opened.
 function stream(url, handlers, onLink) {
@@ -164,7 +180,9 @@ function stream(url, handlers, onLink) {
     if (stopped) return;
     source?.close();
     source = new EventSource(url);
+    timer = setTimeout(revive, OPEN_WITHIN);
     source.addEventListener('open', () => {
+      clearTimeout(timer);
       retry = 0;
       refusals = 0;
       onLink(true, 0);
@@ -173,8 +191,9 @@ function stream(url, handlers, onLink) {
       const refused = source.readyState === EventSource.CLOSED;
       if (refused) refusals++;
       onLink(false, refusals);
-      if (refused && !stopped) {
-        timer = setTimeout(open, Math.min(15000, 1000 * 2 ** retry++));
+      clearTimeout(timer);
+      if (!stopped) {
+        timer = setTimeout(revive, refused ? Math.min(15000, 1000 * 2 ** retry++) : OPEN_WITHIN);
       }
     });
     for (const [name, handle] of Object.entries(handlers)) {
@@ -190,11 +209,12 @@ function stream(url, handlers, onLink) {
     }
   };
   const revive = () => {
-    if (!stopped && (!source || source.readyState === EventSource.CLOSED)) open();
+    if (!stopped && source?.readyState !== EventSource.OPEN) open();
   };
   open();
   return {
     revive,
+    reopen: open,
     close() {
       stopped = true;
       clearTimeout(timer);
@@ -217,6 +237,8 @@ function forgetStaleLatest(before, after) {
 }
 
 let events = null; // the host's machines stream, opened by boot()
+// A reopened stream is not a fresh host listing yet. Never write from its cached machine list.
+let workspaceCreationHost = null;
 function openEvents() {
   return stream(
     'api/events',
@@ -224,15 +246,31 @@ function openEvents() {
       machines(list) {
         if (!Array.isArray(list)) return;
         forgetStaleLatest(state.machines, list);
+        for (const machine of list) {
+          for (const session of machine?.sessions || []) {
+            const agent = workspaceAgentKey(machine.id, session.id);
+            listedAgents.add(agent);
+            pendingWorkspaceAgents.delete(agent);
+          }
+          // A machine lists a session before it answers its open: one that a
+          // later complete list leaves out was closed.
+          if (!sessionsKnown(machine, false)) continue;
+          for (const [agent, pending] of pendingWorkspaceAgents) {
+            if (pending.machine === machine.id) pendingWorkspaceAgents.delete(agent);
+          }
+        }
         state.machines = list;
+        workspaceCreationHost = list.find((m) => m?.host === true && m.status === 'connected') || null;
         state.linked = true;
         state.tried = true;
+        refreshWorkspaceReturnAgent();
         showBanner();
         view?.machines?.(list);
       },
     },
     (up) => {
       const changed = state.linked !== up;
+      if (!up) workspaceCreationHost = null;
       state.linked = up;
       state.tried = true;
       showBanner();
@@ -283,8 +321,10 @@ async function request(url, body) {
     // An empty or non-JSON body; the status says the rest.
   }
   if (!response.ok || data?.success === false || data?.error || data?.type === 'error') {
-    const error = new Error(data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
+    // An extension's refusal is an object, the host's a text.
+    const error = new Error(data?.error?.message || data?.error?.code || data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
     error.status = response.status;
+    error.code = data?.error?.code;
     error.refused = response.ok && typeof data?.error === 'string';
     throw error;
   }
@@ -298,13 +338,21 @@ async function desktop(machine, session, method, params = {}) {
   if (answer?.ok === false) throw new Error(answer.error?.message || answer.error?.code || `${method} failed`);
   return answer?.data ?? null;
 }
+// Whether a request that failed was answered, by the extension or the host: a
+// lost answer doesn't say whether what it asked for happened.
+const wasAnswered = (error) => (error.code
+  ? error.code !== 'internal_error'
+  : Boolean(error.refused) || (error.status >= 400 && ![502, 504].includes(error.status)));
 
 // A bottom sheet over the screen (full screen with `full`), closed by its
 // button, the backdrop or Escape. The page behind is inert and Tab stays in
-// the sheet. It answers its close function.
+// the sheet. It answers its close function; `onClose` runs once it is gone,
+// however it was closed. `turn` shows another page in the same sheet, with a
+// way `back` ({label, go}) and its own footer; `hold` puts the focus on the
+// title when what had it was redrawn away.
 let sheetOpen = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false, footer = null } = {}) {
+export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', lang = null, onClose = null } = {}) {
   sheetOpen?.();
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
@@ -312,11 +360,13 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   const app = document.querySelector('.app');
   const behind = [...(app.children || [])].filter((el) => !el.inert);
   const close = () => {
+    if (sheetOpen !== close) return;
     back.remove();
     document.removeEventListener('keydown', onKey);
     for (const el of behind) el.inert = false;
     if (sheetOpen === close) sheetOpen = null;
     opener?.focus?.();
+    onClose?.();
   };
   const onKey = (event) => {
     if (event.key === 'Escape') {
@@ -336,10 +386,24 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   };
   const opener = document.activeElement;
   const heading = h('h2', { tabindex: '-1' }, title);
-  const shell = h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+  const closer = h('button', { class: 'iconbtn', type: 'button', 'aria-label': closeLabel, onclick: close }, icon('x'));
+  const header = h('header', {}, heading, closer);
+  const shell = h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, lang },
     h('span', { class: 'grab', 'aria-hidden': 'true' }),
-    h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x'))),
+    header,
     body);
+  const turn = (name, page, { back: to = null, footer: foot = null } = {}) => {
+    heading.textContent = name;
+    shell.setAttribute('aria-label', name);
+    header.replaceChildren(...[to && h('button', { class: 'iconbtn', type: 'button', 'aria-label': to.label, onclick: to.go }, icon('back')), heading, closer].filter(Boolean));
+    body.replaceChildren();
+    append(body, page);
+    body.scrollTop = 0;
+    footer?.remove();
+    footer = foot;
+    if (footer) shell.append(footer);
+    heading.focus();
+  };
   // A sheet with a footer keeps its one action out of the scroll, as the
   // screen's own footer does.
   if (footer) shell.append(footer);
@@ -352,7 +416,31 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   app.append(back);
   heading.focus();
   sheetOpen = close;
-  return { close, body };
+  const hold = () => {
+    if (!back.contains(document.activeElement)) heading.focus();
+  };
+  return { close, body, turn, hold };
+}
+
+function confirmSessionClose(machine, name, confirm, closeLabel) {
+  const error = h('p', { class: 'err', role: 'alert' });
+  const go = h('button', { class: 'btn danger', type: 'button', onclick: async () => {
+    if (go.disabled || !sheet.body.isConnected) return;
+    go.disabled = true;
+    error.textContent = '';
+    try {
+      await confirm();
+    } catch (err) {
+      error.textContent = err.message;
+      go.disabled = false;
+    }
+  } }, ui('close_confirm'));
+  const sheet = openSheet(ui('close_title'), [
+    h('p', { class: 'msg' }, ui('close_body', { name, machine: machine?.name || ui('its_machine') })),
+    h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')), go),
+    error,
+  ], { closeLabel });
+  return sheet;
 }
 
 // The magnifier a search row shows: the page's sprite has no search icon.
@@ -365,9 +453,13 @@ function magnifier() {
 // as they go, and the count says how many are left in words. `groups` is
 // [{label, rows}] where a row is {text, node}: a group keeps its header while
 // one of its rows is shown, and a query that matches nothing is its own state.
-function searchable({ search, noun, headline, every, groups }) {
+function searchable({ search, noun, headline, every, groups, say = {
+  clear: 'Clear the search',
+  asked: (text) => `Nothing here is called “${text}”.`,
+  count: (shown, total, text) => (text ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`),
+} }) {
   const input = h('input', { type: 'search', placeholder: search, 'aria-label': search, autocomplete: 'off' });
-  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Clear the search', hidden: true, onclick: reset }, icon('x'));
+  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': say.clear, hidden: true, onclick: reset }, icon('x'));
   const count = h('p', { class: 'count', role: 'status', 'aria-live': 'polite' });
   const asked = h('p', {});
   const empty = h('div', { class: 'no-match', hidden: true }, h('h3', {}, headline), asked,
@@ -394,8 +486,8 @@ function searchable({ search, noun, headline, every, groups }) {
     }
     empty.hidden = !(needle && !shown);
     clear.hidden = !text;
-    asked.textContent = `Nothing here is called “${text}”.`;
-    count.textContent = needle ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`;
+    asked.textContent = say.asked(text);
+    count.textContent = say.count(shown, total, text);
   }
 
   function reset() {
@@ -420,13 +512,6 @@ function searchable({ search, noun, headline, every, groups }) {
 const IMAGE_SIDE = 1600;
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 async function readImage(file) {
-  if (!IMAGE_TYPES.has(file.type)) throw new Error(`${file.name || 'That file'} isn't a PNG, JPEG, WebP or GIF image.`);
-  const dataUrl = (blob) => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Couldn’t read the image.'));
-    reader.readAsDataURL(blob);
-  });
   let blob = file;
   let type = file.type;
   try {
@@ -444,8 +529,57 @@ async function readImage(file) {
   } catch {
     // A format the browser can't draw (an animated GIF): sent as it is.
   }
-  const url = await dataUrl(blob);
+  const url = await dataUrl(blob, 'Couldn’t read the image.');
   return { type: 'image', mimeType: type, data: url.slice(url.indexOf(',') + 1), url };
+}
+
+// `blob` as a data URL, or an error saying `problem`.
+function dataUrl(blob, problem) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(problem));
+    reader.readAsDataURL(blob);
+  });
+}
+
+// The most the files of one message add up to, in bytes; images don't count.
+const FILES_LIMIT = 15 * 1024 * 1024;
+const tooMuch = (files) => files.reduce((sum, { size }) => sum + size, 0) > FILES_LIMIT;
+
+// A message's block naming its files by path, one per line, as the desktop
+// writes and reads it (`gentle_core::attachments`).
+const FILES_HEADER = 'Attached files:';
+
+// `text` with `paths` in its block, after those it names already.
+function withFiles(text, paths) {
+  const before = splitFiles(text);
+  const block = [FILES_HEADER, ...[...before.files, ...paths].map((path) => `- ${path}`)].join('\n');
+  return before.text ? `${before.text}\n\n${block}` : block;
+}
+
+// What Pi writes after the text of a message for each image it resized.
+const IMAGE_NOTE = /^\[Image: original [1-9]\d*x[1-9]\d*, displayed at [1-9]\d*x[1-9]\d*\. Multiply coordinates by \d+\.\d{2} to map to original image\.\]$/;
+
+// A message's text without its files' block, and the paths the block names.
+// Only a block of its own at the end is one, but for the notes of its `images`.
+function splitFiles(text, images = 0) {
+  let lines = String(text).trimEnd().split('\n').map((line) => line.replace(/\r$/, ''));
+  for (let left = images; left > 0 && IMAGE_NOTE.test(lines.at(-1)); left--) {
+    lines = lines.slice(0, -1).join('\n').trimEnd().split('\n');
+  }
+  let at = lines.length;
+  while (at > 0 && lines[at - 1].startsWith('- ') && lines[at - 1].length > 2) at--;
+  if (at === lines.length || lines[at - 1] !== FILES_HEADER || (at > 1 && lines[at - 2])) return { text, files: [] };
+  return { text: lines.slice(0, Math.max(at - 2, 0)).join('\n').trimEnd(), files: lines.slice(at).map((line) => line.slice(2)) };
+}
+
+// Several messages' texts as one, a blank line apart, their files in one block.
+function joined(texts) {
+  const parts = texts.filter((text) => text.trim()).map((text) => splitFiles(text));
+  const text = parts.map((part) => part.text).filter(Boolean).join('\n\n');
+  const files = parts.flatMap((part) => part.files);
+  return files.length ? withFiles(text, files) : text;
 }
 
 // Whether a subagent or a background process is still going.
@@ -457,9 +591,544 @@ const money = (n) => (typeof n === 'number' && Number.isFinite(n) ? `$${n.toFixe
 const count = (n) => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '—');
 
 // ---------------------------------------------------------------------------
+// Profiles: the library of the session's machine, one of them by job, and its
+// unsaved edits. The rules are profiles.js; Gentle Shell there reads, saves and
+// applies them.
+
+const isEdited = (edit) => rules.changeCount(edit.base, edit.draft) > 0;
+const unsavedProfiles = (machineId) => [...state.profileEdits.values()].filter((edit) => edit.machine === machineId && isEdited(edit));
+const sentence = (text) => (/[.!?…]$/.test(text) ? text : `${text}.`);
+const told = (text, tone = '') => ({ lines: [{ text, tone }] });
+const NOTE_TONES = { warning: 'warn', error: 'bad' };
+
+// What the open Profiles sheet shows, null while none is open. A save or an apply
+// may end after its sheet was closed and another opened: it is told here.
+let library = null; // {machine, session, store, using, show}
+// How many saves and applies were done: a read one of them overtook may be older
+// than it, so it is made again.
+let landed = 0;
+async function latest(read) {
+  for (;;) {
+    const before = landed;
+    const got = await read();
+    if (before === landed) return got;
+  }
+}
+
+function profilesSheet({ machine, session, ask, readModels, readProfile, applied, edited, closed }) {
+  const place = { machine: machine.name || ui('its_machine') };
+  const title = ui('profiles_on', place);
+  const loading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('profiles_loading', place));
+  const sheet = openSheet(title, null, { full: true, closeLabel: ui('workspace_dismiss'), lang: botLang, onClose: () => {
+    library = null;
+    closed();
+  } });
+  // `store` is null until it is read; `using` is the session's profile.
+  const view = { machine: machine.id, session, store: null, using: null, show };
+  library = view;
+  const readStore = async () => {
+    const answer = await ask('get_config', { store: 'profiles' });
+    if (!['ok', 'missing'].includes(answer?.status)) throw new Error(ui('profiles_unreadable'));
+    return rules.readProfiles(answer);
+  };
+  // The open sheet, when it shows this machine's profiles.
+  const showing = () => (library?.machine === machine.id ? library : null);
+  const tell = (outcome) => {
+    const open = showing();
+    if (open) open.show(outcome);
+    else edited();
+  };
+  const names = () => view.store.profiles.map(([name]) => name);
+  // What editing needs, null for what can't be read: the models, the agents,
+  // and whether this Gentle Shell saves a profile. `save_profile` with nothing
+  // to save writes nothing; one that has it says the parameters are invalid.
+  let details;
+
+  async function load() {
+    refill(sheet.body, loading());
+    sheet.hold();
+    let store;
+    let using;
+    try {
+      [store, using] = await latest(() => Promise.all([readStore(), readProfile()]));
+    } catch (error) {
+      refill(sheet.body, [h('p', { class: 'err' }, ui('profiles_failed', { ...place, error: error.message })),
+        h('button', { class: 'btn sec', type: 'button', onclick: load }, ui('profiles_read_again'))]);
+      sheet.hold();
+      return;
+    }
+    if (library !== view) return;
+    Object.assign(view, { store, using });
+    details = Promise.all([
+      readModels().catch(() => null),
+      ask('list_agent_definitions').then((data) => data.agents.map((agent) => agent.name)).catch(() => null),
+      names().length ? ask('save_profile', { profile: names()[0], draft: {}, base: {} }).then(() => true, (error) => error.code !== 'unsupported_method') : true,
+    ]);
+    showList();
+  }
+
+  // -- the list
+
+  let shown = null; // the edit on screen, null while the list is
+  let redraw = null; // draws its page again, null until it is drawn
+  let maker = null;
+  let scrolled = 0; // how far down the list was when a profile opened
+  const folds = new Map();
+  const input = h('input', { type: 'search', placeholder: ui('profiles_search'), 'aria-label': ui('profiles_search'), autocomplete: 'off', oninput: drawList });
+  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('profiles_search_clear'), onclick: () => {
+    input.value = '';
+    drawList();
+    input.focus();
+  } }, icon('x'));
+  const chips = h('div', { class: 'flt', role: 'group', 'aria-label': ui('profiles_makers') });
+  const count = h('p', { class: 'count', role: 'status' });
+  const rows = h('div', { class: 'part' });
+
+  const profileRow = ([name, config]) => {
+    const edit = state.profileEdits.get(key(machine.id, name));
+    const tags = [name === view.using && 'session', name === view.store.active && 'default', edit && isEdited(edit) && 'unsaved'].filter(Boolean);
+    const { entry } = rules.jobRoute(config, [rules.ORCHESTRATOR]);
+    return h('li', {}, h('button', { class: `opt compact${name === view.using ? ' on' : ''}`, type: 'button', 'data-key': `profile ${name}`, onclick: () => openProfile(name) },
+      h('span', { class: 'ol' }, h('b', {}, name, tags.map((tag) => h('span', { class: 'tag' }, ui(`profiles_tag_${tag}`)))),
+        h('span', { class: 'd mono' }, entry.model ? [rules.shortModel(entry.model), entry.thinking].filter(Boolean).join(' · ') : ui('profiles_untouched'))),
+      icon('chev', 'go')));
+  };
+
+  // Searching, or with a maker chosen, every match shows: there is nothing to fold.
+  const searching = () => Boolean(input.value.trim() || maker);
+  function groupHead({ word, count: members, open, folds: canFold }) {
+    const text = word ?? ui(canFold ? 'profiles_others' : 'profiles_all');
+    if (!canFold) return h('h3', { class: 'eyebrow' }, text);
+    if (searching()) return h('h3', { class: 'shead' }, h('span', { class: 'eyebrow' }, text), h('span', { class: 'count' }, members));
+    return h('button', { class: 'shead', type: 'button', 'aria-expanded': String(open), 'data-key': `group ${word}`, onclick: () => {
+      folds.set(word, open);
+      drawList();
+    } }, h('span', { class: 'eyebrow' }, text), h('span', { class: 'count' }, members), icon('chev', 'tw'));
+  }
+
+  function drawList() {
+    const total = view.store.profiles.length;
+    const drawn = [];
+    // A profile deleted there takes no edits: say so instead of losing them.
+    for (const edit of unsavedProfiles(machine.id).filter(({ profile }) => !view.store.saved(profile))) {
+      drawn.push(h('div', { class: 'notice bad' }, h('span', {}, ui('profiles_gone', { ...place, profile: edit.profile })),
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+          state.profileEdits.delete(key(machine.id, edit.profile));
+          edited();
+          drawList();
+          sheet.hold();
+        } }, ui('profiles_discard'))));
+    }
+    let matches = 0;
+    let list = null;
+    for (const row of rules.libraryRows(view.store.profiles, { query: input.value, maker, used: rules.inUse(names(), view.using, view.store.active), folds })) {
+      if (row.profile == null) {
+        list = h('ul', { class: 'opts' });
+        drawn.push(row.inUse ? h('h3', { class: 'eyebrow' }, ui('profiles_in_use')) : groupHead(row.group), !row.group || row.group.open ? list : null);
+      } else {
+        matches += 1;
+        list.append(profileRow(view.store.profiles[row.profile]));
+      }
+    }
+    if (!total) drawn.push(h('p', { class: 'hint' }, ui('profiles_empty', place)));
+    else if (!matches && !list) {
+      drawn.push(h('div', { class: 'no-match' }, h('h3', {}, ui('profiles_no_match')), h('p', {}, ui('profiles_no_match_hint')),
+        h('button', { class: 'btn', type: 'button', onclick: () => {
+          input.value = '';
+          maker = null;
+          drawList();
+          input.focus();
+        } }, ui('profiles_show_all', { n: total }))));
+    }
+    refill(rows, drawn);
+    const known = rules.makers(view.store.profiles);
+    refill(chips, known.map(([name, n]) => h('button', { class: 'fb', type: 'button', 'aria-pressed': String(name === maker), 'data-key': `maker ${name}`, onclick: () => {
+      maker = name === maker ? null : name;
+      drawList();
+    } }, h('span', {}, `${name} ${n}`))));
+    chips.hidden = known.length < 2; // one maker leaves nothing to filter
+    clear.hidden = !input.value;
+    count.hidden = !matches || !searching();
+    count.textContent = ui('profiles_matches', { n: matches, total });
+  }
+
+  function showList(from) {
+    shown = null;
+    redraw = null;
+    drawList();
+    sheet.turn(title, [view.store.profiles.length ? [h('div', { class: 'find', role: 'search' }, h('label', {}, magnifier(), input), clear), chips, count] : null, rows]);
+    if (!from) return;
+    sheet.body.scrollTop = scrolled;
+    focusOn(`profile ${from}`);
+  }
+  // Where the reader came from, once they go back to it.
+  const focusOn = (name) => [...sheet.body.querySelectorAll('[data-key]')].find((el) => el.dataset.key === name)?.focus({ preventScroll: true });
+
+  // -- one profile
+
+  // What came of saving or applying, unless it is about another session.
+  const noteOf = ({ note }) => (note && (!note.session || note.session === session) ? note : null);
+
+  // The edits of a profile, on top of what is saved now; or none yet. Those a
+  // request is still about are kept, and so is an outcome nobody read.
+  function editOf(name) {
+    const saved = view.store.saved(name);
+    const left = state.profileEdits.get(key(machine.id, name));
+    if (left?.saving) return left; // its answer says what is saved
+    const wasEdited = left && isEdited(left);
+    if (left && (wasEdited || left.reading || left.applying.size || (left.note && !left.note.read))) {
+      const moved = rules.changeCount(left.base, saved) > 0;
+      left.draft = rules.rebase(left.base, left.draft, saved);
+      left.base = saved;
+      if (wasEdited && !isEdited(left)) left.note = told(ui('profiles_read_same', { profile: name }));
+      else if (wasEdited && moved) left.note = told(ui('profiles_moved', { profile: name }), 'warn');
+      else if (wasEdited) left.note ??= told(ui('profiles_restored', { profile: name }));
+      return left;
+    }
+    // `applying` holds the sessions it is being applied to.
+    const edit = { machine: machine.id, profile: name, base: saved, draft: saved, note: null, saving: false, reading: false, applying: new Set() };
+    state.profileEdits.set(key(machine.id, name), edit);
+    return edit;
+  }
+
+  // Draws what the sheet shows again; `outcome` is the edit something came of,
+  // said at the top of its profile.
+  function show(outcome) {
+    edited();
+    if (!view.store) return;
+    if (!shown) drawList();
+    else if (!view.store.saved(shown.profile)) showList();
+    else redraw?.(outcome === shown);
+    sheet.hold();
+  }
+
+  async function openProfile(name) {
+    scrolled = sheet.body.scrollTop;
+    const edit = editOf(name);
+    shown = edit;
+    redraw = null;
+    const back = { label: ui('profiles_back_list'), go: () => showList(name) };
+    sheet.turn(name, loading(), { back });
+    const [models, reported, editable] = await details;
+    if (shown !== edit) return;
+    const agents = rules.agentJobs(rules.assignmentNames(reported ?? Object.keys(edit.base.config).filter((agent) => agent !== rules.ORCHESTRATOR)));
+    const everyone = agents.flatMap(([, keys]) => keys);
+    const levels = (model) => rules.supportedLevels(models || [], model);
+    const offers = (model) => rules.offersFast(models || [], model);
+    const change = (next) => {
+      edit.draft = { ...edit.draft, ...next };
+      edit.note = null;
+      edited();
+    };
+
+    const inheritedModel = (agent) => ui(agent === rules.ORCHESTRATOR ? 'profiles_untouched' : rules.isReviewRole(agent) ? 'profiles_pi_default' : 'profiles_inherit');
+    // The effort a model runs `level` as.
+    const effortText = (model, level) => {
+      const takes = levels(model);
+      return takes && !takes.includes(level) ? `${level} → ${rules.clampLevel(level, takes)}` : level;
+    };
+    // A route in one line; `agent` says how it inherits.
+    const routeText = ({ model, thinking, tier }, agent) => [
+      model ? rules.shortModel(model) : inheritedModel(agent),
+      thinking ? effortText(model, thinking) : model ? ui('profiles_inherit_effort') : '',
+      tier === 'fast' ? ui('profiles_fast') : '',
+    ].filter(Boolean).join(' · ');
+    const allText = () => {
+      const { config } = edit.draft;
+      const model = rules.sharedModel(config, everyone);
+      const thinking = rules.sharedThinking(config, everyone);
+      return [
+        model === rules.MIXED ? ui('profiles_mixed_models') : model ? rules.shortModel(model) : ui('profiles_inherit'),
+        thinking === rules.MIXED ? ui('profiles_mixed_effort') : thinking || ui('profiles_inherit_effort'),
+        rules.fastState(config, everyone, offers) ? ui('profiles_fast') : '',
+      ].filter(Boolean).join(' · ');
+    };
+    const routeRow = ({ id, name: label, many, value, note, go }) => h('li', {}, h(editable ? 'button' : 'div', { class: 'opt compact', type: editable ? 'button' : null, 'data-key': id, onclick: editable ? go : null },
+      h('span', { class: 'ol' }, h('b', {}, label, many ? h('span', { class: 'count' }, many) : null), h('span', { class: 'd mono' }, value), note ? h('span', { class: 'd' }, note) : null),
+      editable ? icon('chev', 'go') : null));
+    const switchRow = (symbol, label, note, on, flip) => h('div', { class: 'sgroup' }, h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(on), 'data-key': label, onclick: flip },
+      h('span', { class: 'ci' }, icon(symbol)), h('b', {}, label), h('span', { class: 'd' }, note), h('span', { class: `toggle${on ? ' on' : ''}`, 'aria-hidden': 'true' })));
+
+    // -- a job, one agent or all of them: effort, Fast and model
+
+    function openRoute({ id, name: label, hint, keys, all, inside, back: from }) {
+      const agent = keys.length > 1 ? null : keys[0];
+      const page = { id, name: label, hint, keys, all, inside, back: from };
+      const now = () => {
+        const { config } = edit.draft;
+        return all ? { model: rules.sharedModel(config, keys), thinking: rules.sharedThinking(config, keys) } : rules.jobRoute(config, keys).entry;
+      };
+      const choices = h('div', { class: 'part' });
+      const marks = [];
+      const drawRoute = () => {
+        drawChoices();
+        for (const mark of marks) mark();
+      };
+      const set = (config) => {
+        change({ config });
+        drawRoute();
+      };
+
+      function drawChoices() {
+        const { config } = edit.draft;
+        const { model, thinking } = now();
+        const drawn = [];
+        if (keys.some((name) => rules.takesEffort(config, name))) {
+          const some = keys.map((name) => levels(rules.jobRoute(config, [name]).entry.model));
+          const offered = rules.THINKING_LEVELS.filter((level) => some.some((takes) => !takes || takes.includes(level)));
+          const takes = model === rules.MIXED ? null : levels(model);
+          const level = takes && thinking && thinking !== rules.MIXED ? rules.clampLevel(thinking, takes) : thinking ?? null;
+          const choice = (value, text) => h('button', { type: 'button', 'aria-pressed': String(value === level), 'data-key': `effort ${value}`, onclick: () => set(rules.setThinking(edit.draft.config, keys, value, levels)) }, text);
+          drawn.push(h('h3', { class: 'eyebrow' }, [ui('profiles_effort'), thinking === rules.MIXED ? ui('profiles_mixed_effort') : ''].filter(Boolean).join(' · ')),
+            h('div', { class: 'levels', role: 'group', 'aria-label': ui('profiles_effort') },
+              choice(null, ui(rules.isReviewRole(agent) ? 'profiles_pi_default' : 'profiles_inherit')), offered.map((value) => choice(value, value))));
+        } else {
+          drawn.push(h('p', { class: 'hint' }, ui('profiles_follows_model')));
+        }
+        const fast = rules.fastState(config, keys, offers);
+        if (fast !== null) {
+          drawn.push(switchRow('gauge', ui('profiles_fast'), (all ? ui('profiles_fast_all') : '') + ui('profiles_fast_hint'), fast,
+            () => set(rules.setFast(edit.draft.config, edit.base.config, keys, !fast, offers))));
+        }
+        if (!all && !inside && (keys.length > 1 || id === 'other')) {
+          drawn.push(h('h3', { class: 'eyebrow' }, ui('profiles_one_agent')), h('ul', { class: 'opts' }, keys.map((name) => routeRow({
+            id: name, name, value: routeText(rules.jobRoute(config, [name]).entry, name),
+            go: () => openRoute({ id: name, name, hint: ui('profiles_agent_hint', { job: label }), keys: [name], inside: true, back: { label: ui('profiles_back_to', { name: label }), go: () => {
+              openRoute(page);
+              focusOn(name);
+            } } }),
+          }))));
+        }
+        refill(choices, drawn);
+      }
+
+      const modelRow = (route, text, detail) => {
+        const check = h('span', { class: 'go' }, icon('check'));
+        const button = h('button', { type: 'button', onclick: () => set(rules.setModel(edit.draft.config, keys, route, levels)) },
+          h('span', { class: 'ol' }, h('b', {}, text), detail ? h('span', { class: 'd mono' }, detail) : null), check);
+        const mark = () => {
+          const on = (now().model ?? null) === route;
+          button.className = `opt compact${on ? ' on' : ''}`;
+          button.setAttribute('aria-pressed', String(on));
+          check.hidden = !on;
+        };
+        mark();
+        marks.push(mark);
+        return { text: [text, route].filter(Boolean).join(' '), node: h('li', {}, button) };
+      };
+      const catalog = (models || []).map((model) => ({ ...model, route: `${model.provider}/${model.id}` })).filter((model) => rules.isRoute(model.route));
+      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))];
+      const nameOf = (route) => catalog.find((model) => model.route === route)?.name || rules.shortModel(route);
+      const groups = [
+        { rows: [modelRow(null, all ? ui('profiles_inherit') : inheritedModel(agent))] },
+        { label: ui('profiles_models_here'), rows: here.map((route) => modelRow(route, nameOf(route), route)) },
+        ...[...new Set(catalog.map((model) => model.provider))].map((provider) => ({
+          label: PROVIDER_NAMES[provider] || provider,
+          rows: catalog.filter((model) => model.provider === provider && !here.includes(model.route)).map((model) => modelRow(model.route, model.name || model.id, model.route)),
+        })),
+      ].filter((group) => group.rows.length);
+      drawChoices();
+      redraw = drawRoute;
+      sheet.turn(label, [
+        h('p', { class: 'line' }, hint),
+        choices,
+        h('h3', { class: 'eyebrow' }, ui('profiles_model')),
+        models ? null : h('p', { class: 'line warn' }, ui('profiles_models_failed', place)),
+        searchable({
+          search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups,
+          say: {
+            clear: ui('profiles_search_clear'),
+            asked: (text) => ui('profiles_no_model_asked', { text }),
+            count: (n, total, text) => ui(text ? 'profiles_models_matches' : 'profiles_models_count', { n, total, text }),
+          },
+        }),
+      ], { back: from });
+    }
+
+    // -- the profile
+
+    const main = h('div', { class: 'part' });
+    const foot = h('div', { class: 'foot' });
+    const showProfile = (from) => {
+      redraw = (outcome) => {
+        draw();
+        if (outcome) sheet.body.scrollTop = 0;
+      };
+      draw();
+      sheet.turn(name, main, { back, footer: foot });
+      if (from) {
+        sheet.body.scrollTop = under;
+        focusOn(from);
+      }
+    };
+    let under = 0; // how far down the profile was when a job opened
+    const openJob = (page) => {
+      under = sheet.body.scrollTop;
+      openRoute({ ...page, back: { label: ui('profiles_back_to', { name }), go: () => showProfile(page.id) } });
+    };
+
+    function draw() {
+      const { config, orchestratorMode: mode, controlledEngineering: controlled } = edit.draft;
+      const note = noteOf(edit);
+      if (note) note.read = true;
+      const uses = [name === view.using && ui('profiles_used_session'), name === view.store.active && ui('profiles_used_default')].filter(Boolean);
+      const modes = { organic: 'organic', 'full-delegation': 'full' };
+      refill(main, [
+        h('p', { class: 'line' }, [ui('profiles_place', place), ...(uses.length ? uses : [ui('profiles_unused')])].join(' · ')),
+        h('div', { class: 'part told', role: 'status', hidden: !note }, note?.lines.map(({ text, tone }) => h('p', { class: `line ${tone}`.trim() }, text)),
+          note?.again ? h('button', { class: 'btn sec small', type: 'button', disabled: edit.reading, onclick: () => readAgain(edit) }, ui('profiles_read_again')) : null),
+        editable ? null : h('p', { class: 'line warn' }, ui('profiles_update', place)),
+        reported ? null : h('p', { class: 'line warn' }, ui('profiles_agents_failed', place)),
+        h('ul', { class: 'opts' }, routeRow({ id: 'all', name: ui('profiles_all_agents'), value: allText(),
+          go: () => openJob({ id: 'all', name: ui('profiles_all_agents'), hint: ui('profiles_all_agents_hint'), keys: everyone, all: true }) })),
+        h('h3', { class: 'eyebrow' }, ui('profiles_by_job')),
+        h('ul', { class: 'opts' }, agents.map(([job, keys]) => {
+          const { entry, differ } = rules.jobRoute(config, keys);
+          const label = ui(`profiles_job_${job}`);
+          return routeRow({ id: job, name: label, many: keys.length > 1 ? ui('profiles_agents', { n: keys.length }) : null, value: routeText(entry, keys.length > 1 ? null : keys[0]),
+            note: differ ? ui(differ === 1 ? 'profiles_differ_one' : 'profiles_differ', { n: differ }) : null,
+            go: () => openJob({ id: job, name: label, hint: ui(`profiles_job_${job}_hint`), keys }) });
+        })),
+        h('h3', { class: 'eyebrow' }, ui('profiles_mode')),
+        editable ? h('div', { class: 'levels', role: 'group', 'aria-label': ui('profiles_mode') }, Object.entries(modes).map(([value, text]) => h('button', {
+          type: 'button', 'aria-pressed': String(value === mode), 'data-key': value, onclick: () => {
+            change({ orchestratorMode: value });
+            draw();
+          },
+        }, ui(`profiles_mode_${text}`)))) : h('p', { class: 'line' }, ui(`profiles_mode_${modes[mode]}`)),
+        h('p', { class: 'hint' }, ui(`profiles_mode_${modes[mode]}_hint`)),
+        editable ? switchRow('check', ui('profiles_controlled'), ui('profiles_controlled_hint'), controlled, () => {
+          change({ controlledEngineering: !controlled });
+          draw();
+        }) : h('p', { class: 'line' }, ui(controlled ? 'profiles_controlled_on' : 'profiles_controlled_off')),
+      ]);
+      const changes = rules.changeCount(edit.base, edit.draft);
+      const applying = edit.applying.has(session);
+      const waits = edit.saving || edit.reading; // what is saved is about to be known
+      const button = (id, kind, text, disabled, onclick) => h('button', { class: `btn ${kind}`, type: 'button', 'data-key': `do ${id}`, disabled, onclick }, text);
+      refill(foot, h('div', { class: 'acts' }, changes || edit.saving ? [
+        button('discard', 'sec', ui('profiles_discard'), waits, () => {
+          change(edit.base);
+          draw();
+          sheet.hold();
+        }),
+        button('save', 'primary', ui(edit.saving ? 'profiles_saving' : changes === 1 ? 'profiles_save_one' : 'profiles_save', { n: changes }), waits, () => save(edit)),
+      ] : button('apply', name === view.using ? 'sec' : 'primary', ui(applying ? 'profiles_applying' : name === view.using ? 'profiles_use_again' : 'profiles_use'), applying || waits, () => apply(edit))));
+    }
+
+    showProfile();
+  }
+
+  // -- saving and applying: once each time it is asked for, whatever comes back
+
+  async function save(edit) {
+    const { profile, base, draft } = edit;
+    edit.saving = true;
+    edit.note = null;
+    tell();
+    let result = null;
+    let error = null;
+    try {
+      result = await ask('save_profile', { profile, draft, base });
+    } catch (failure) {
+      error = failure;
+    }
+    edit.saving = false;
+    const notes = (result?.notes || []).map(({ text }) => text).join(' ');
+    if (result?.status === 'saved') {
+      edit.base = draft; // what was edited meanwhile is still to be saved
+      landed += 1;
+      showing()?.store?.put(profile, draft);
+      const more = notes.replace(`Saved "${profile}".`, '').trim();
+      // Refreshing the global routing asks for an approval only the computer gives.
+      edit.note = result.confirmation ? told(ui('profiles_saved_default', { ...place, profile }), 'warn') : told([ui('profiles_saved', { profile }), more].filter(Boolean).join(' '));
+    } else if (result?.status === 'stale') {
+      await readAgain(edit, { left: 'profiles_stale', unread: 'profiles_stale_unread' });
+    } else if (result?.status === 'not_saved') {
+      edit.note = told(ui('profiles_not_saved', { profile, why: sentence(notes || ui('profiles_no_reason')) }), 'bad');
+    } else if (error?.code === 'profile_apply_busy') {
+      edit.note = told(ui('profiles_busy_save'), 'bad');
+    } else if (error && wasAnswered(error)) {
+      edit.note = told(ui('profiles_not_saved', { profile, why: sentence(error.message) }), 'bad');
+    } else {
+      edit.note = { ...told(ui('profiles_lost_save', { profile }), 'bad'), again: true };
+    }
+    tell(edit);
+  }
+
+  // Read what is saved now and put the edits on top; `left` says what to tell
+  // when some remain, `unread` when it can't be read.
+  async function readAgain(edit, { left = 'profiles_read_left', unread = null } = {}) {
+    const { profile } = edit;
+    edit.reading = true;
+    tell();
+    try {
+      const store = await latest(readStore);
+      const open = showing();
+      if (open?.store) open.store = store;
+      const saved = store.saved(profile);
+      if (!saved) return; // the list says so
+      edit.draft = rules.rebase(edit.base, edit.draft, saved);
+      edit.base = saved;
+      edit.note = isEdited(edit) ? told(ui(left, { profile }), 'warn') : told(ui('profiles_read_same', { profile }));
+    } catch (error) {
+      edit.note = { lines: [unread && { text: ui(unread, { profile }), tone: 'bad' }, { text: ui('profiles_read_failed', { error: error.message }), tone: 'bad' }].filter(Boolean), again: true };
+    } finally {
+      edit.reading = false;
+      tell(edit);
+    }
+  }
+
+  async function apply(edit) {
+    const { profile } = edit;
+    // The session's profile, wherever it shows now.
+    const uses = (name) => {
+      const open = showing();
+      if (open?.session === session) open.using = name;
+    };
+    edit.applying.add(session);
+    edit.note = null;
+    tell();
+    let note;
+    try {
+      const result = await ask('apply_profile', { profile, mode: 'session' });
+      const notes = (result?.notes || []).map(({ level, text }) => ({ text, tone: NOTE_TONES[level] || '' }));
+      if (result?.status === 'applied') {
+        landed += 1;
+        uses(profile);
+        applied(profile);
+        note = { lines: [{ text: ui('profiles_using', { ...place, profile }), tone: '' }, ...notes] };
+      } else if (result?.status === 'not_applied') {
+        note = { lines: [{ text: ui('profiles_not_applied', { profile }), tone: 'bad' }, ...notes] };
+      } else if (result?.status === 'confirmation_required') {
+        // The host takes no confirmation from the phone.
+        const { title: asks, message } = result.confirmation || {};
+        note = { lines: [{ text: ui('profiles_confirm_apply', { ...place, profile }), tone: 'bad' },
+          ...[asks, message].filter(Boolean).flatMap((text) => text.split('\n')).filter((text) => text.trim()).map((text) => ({ text, tone: '' }))] };
+      } else {
+        throw new Error();
+      }
+    } catch (error) {
+      if (error.code === 'profile_apply_busy') note = told(ui('profiles_busy_apply'), 'bad');
+      else if (error.code === 'unknown_profile') note = told(ui('profiles_gone_apply', { ...place, profile }), 'bad');
+      else if (wasAnswered(error)) note = told(ui('profiles_not_applied_why', { profile, error: error.message }), 'bad');
+      else {
+        note = told(ui('profiles_lost_apply', { profile }), 'bad');
+        uses(await readProfile());
+      }
+    }
+    edit.applying.delete(session);
+    edit.note = { ...note, session };
+    tell(edit);
+  }
+
+  load();
+}
+
+// ---------------------------------------------------------------------------
 // Router
 
-let view = null; // the current screen: {machines?, revive?, streamDown?, leave?}
+let view = null; // the current screen: {machines?, revive?, streamDown?, leave?}, and a conversation's {machine, session, usesProfile, readProfile, drawBar}
 let firstRoute = true;
 
 // The hash's path segments; a malformed escape leads to the inbox.
@@ -471,12 +1140,36 @@ export function routeParts(hash) {
   }
 }
 
-function route() {
+const workspaceRoute = (parts) => parts[0] === 'spaces' && ['saved', 'folder'].includes(parts[1]) &&
+  (parts.length === 4 || parts.length === 5) && parts[3].startsWith('@');
+
+function route(acknowledgedWorkspace) {
+  if (workspaceReturnAgent && location.hash !== workspaceReturnAgent.backHref &&
+    location.hash !== sessionHref(workspaceReturnAgent.machine, workspaceReturnAgent.session.id)) workspaceReturnAgent = null;
+  const parts = routeParts(location.hash);
+  const workspace = workspaceRoute(parts);
+  const workspacePath = workspace && workspaceHref(parts[1], parts[2], parts[3].slice(1));
+  if (workspace && view?.workspacePath?.() === workspacePath) {
+    view.restore(parts[4]);
+    showBanner();
+    return;
+  }
   view?.leave?.();
   view = null;
-  const parts = routeParts(location.hash);
-  if (parts[0] === 's' && parts.length === 3) view = conversation(parts[1], parts[2]);
-  else if (parts[0] === 'machines') view = machinesScreen();
+  let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
+  if (workspace) {
+    view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4], acknowledgedWorkspace);
+    lang = botLang;
+  } else if (parts[0] === 's' && parts.length === 3) {
+    const origin = history.state?.workspaceReturn;
+    const back = routeParts(origin?.backHref);
+    const fromWorkspace = origin?.conversationUrl === sessionHref(parts[1], parts[2]) &&
+      workspaceRoute(back) && back[4] === parts[2];
+    view = conversation(parts[1], parts[2], fromWorkspace
+      ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back'),
+        closeHref: workspaceHref(back[1], back[2], back[3].slice(1)) }
+      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
+  } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
     view.machines(state.machines);
@@ -485,15 +1178,18 @@ function route() {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
-  else view = inbox();
-  screen.setAttribute('lang', parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en');
+  else {
+    view = inbox(parts[0] === 'spaces' && parts.length === 1);
+    lang = botLang;
+  }
+  screen.setAttribute('lang', lang);
   showBanner();
-  if (!firstRoute) screen.querySelector('h1')?.focus();
+  if (!view.focusReturn?.() && !firstRoute) screen.querySelector('h1')?.focus();
   firstRoute = false;
 }
 
-function backLink() {
-  return h('a', { class: 'back', href: '#/', 'aria-label': 'Back to Inbox' }, icon('back'));
+function backLink(href = '#/', label = 'Back to Inbox') {
+  return h('a', { class: 'back', href, 'aria-label': label }, icon('back'));
 }
 
 function navbar(title) {
@@ -510,22 +1206,35 @@ function refill(region, children) {
   if (keep) [...region.querySelectorAll('[data-key]')].find((el) => el.dataset.key === keep)?.focus();
 }
 
+// The arrows in a radiogroup of `.opt` buttons: move to the next one and choose it.
+function radioKeys(event) {
+  const radios = [...event.currentTarget.querySelectorAll('[role=radio]:not(:disabled)')];
+  const at = radios.indexOf(document.activeElement);
+  if (at < 0) return;
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const next = radios[(at + step + radios.length) % radios.length];
+  next.focus();
+  next.click();
+}
+
 function every(ms, fn) {
   const id = setInterval(fn, ms);
   return () => clearInterval(id);
 }
 
 // ---------------------------------------------------------------------------
-// 1 · Inbox by state
+// 1 · Inbox by state and Spaces by machine and folder
 
 const GROUPS = [
-  { id: 'need', states: ['waiting'], icon: 'error' },
-  { id: 'error', states: ['error'], icon: 'error' },
-  { id: 'working', states: ['working'], icon: 'mark' },
+  { id: 'need', states: ['waiting'] },
+  { id: 'error', states: ['error'] },
+  { id: 'working', states: ['working'] },
   // A machine that does not answer: its sessions, dimmed and still.
-  { id: 'offline', states: [], icon: 'off' },
+  { id: 'offline', states: [] },
   // Idle but still open: ready for a message, not over.
-  { id: 'open', states: ['idle'], icon: 'inbox', collapsible: true },
+  { id: 'open', states: ['idle'] },
 ];
 
 // The inbox group of a session state; an unknown state counts as open.
@@ -534,13 +1243,9 @@ export function groupOf(sessionState) {
 }
 
 const sinceOf = (session) => (validTime(session.since) ? session.since : 0);
-
-const STATE_WORDS = {
-  waiting: 'Waiting for you',
-  working: 'Working…',
-  idle: 'Open · ready for a message',
-  error: 'Stopped with an error',
-};
+const sessionGroup = ({ machine, session }) => machine.status === 'unreachable' ? 'offline' : groupOf(session.state);
+const sessionTitle = (session) => session.title?.trim() || basename(session.cwd) || ui('untitled_session');
+const sessionCount = (n) => ui(n === 1 ? 'session_count_one' : 'session_count_many', { n });
 
 // A state as one pill, always a word as well as a mark. A group with no word
 // of its own (a bot's resting assignment) draws no pill.
@@ -550,132 +1255,970 @@ export function stateTag(group) {
   return h('span', { class: `st ${group}` }, h('span', { 'aria-hidden': 'true', class: 'mk' }, stateMark(group)), ui(TAGS[group]));
 }
 
-export function inbox() {
-  const badge = h('span', { class: 'ct', hidden: true });
-  const inboxLink = h('a', { class: 'tab', href: '#/', 'aria-current': 'page' }, ui('nav_inbox'), badge);
-  const sub = h('span', { class: 'sub' });
-  const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
-  const list = h('div', { class: 'scroll' });
-  screen.replaceChildren(
-    h('header', { class: 'topbar' },
-      h('h1', { tabindex: '-1' }, ui('nav_inbox'), sub),
-      h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
-    h('nav', { class: 'seg', 'aria-label': ui('sections') }, inboxLink, sectionLinks(botTexts)),
-    filters,
-    h('main', { 'aria-label': 'Sessions by state' }, list),
-  );
+// An uncertain write is not safe to repeat. Keep that outcome even across navigation.
+let workspaceCreation = null;
 
-  const draw = () => {
-    const stale = isStale();
-    if (!state.machines) {
-      badge.hidden = true;
+export function inbox(spaces = false) {
+  const sections = sessionMenu(spaces);
+  const sub = h('p', { class: 'session-summary', role: 'status' });
+  const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
+  let catalog = null;
+  let left = false;
+  let creation;
+  const createNote = spaces && h('p', { class: 'session-summary', id: 'spaces-create-status', role: 'status' });
+  const createLabel = spaces && ui('workspace_create');
+  const create = spaces && h('button', { class: 'iconbtn spaces-create', type: 'button', 'aria-haspopup': 'dialog',
+    'aria-label': createLabel, title: createLabel, 'aria-describedby': 'spaces-create-status', onclick: () => {
+      if (!workspaceCreationHost || workspaceCreation || creation?.body.isConnected) return;
+      const from = location.hash;
+      creation = workspaceCreationSheet(() => catalog, (result) => {
+        if (result && !left && location.hash === from) {
+          history.pushState(null, '', workspaceHref('saved', result.name, result.root));
+          route(result);
+        } else if (!left) {
+          syncCreation();
+        } else {
+          view?.workspaceCreationChanged?.();
+        }
+      });
+    },
+  }, icon('plus'));
+  function syncCreation() {
+    create.disabled = !workspaceCreationHost || Boolean(workspaceCreation);
+    const message = workspaceCreation || (!workspaceCreationHost ? 'workspace_create_offline' : null);
+    const text = message ? ui(message) : '';
+    if (createNote.textContent !== text) createNote.textContent = text;
+    creation?.refresh();
+  }
+  const searchLabel = ui(spaces ? 'search_spaces' : 'search_inbox');
+  const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
+  const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
+  const list = h('div', {});
+  const heading = h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox'));
+  screen.replaceChildren(h('main', { class: 'session-page' },
+    h('header', { class: 'topbar' },
+      h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
+      h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
+    h('div', { class: 'scroll session-scroll' },
+      h('div', { class: 'session-hero' },
+        h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
+        spaces ? h('div', { class: 'spaces-heading' }, heading, create) : heading,
+        sub, catalogNote, createNote),
+      h('label', { class: 'session-search' }, magnifier(), search), filters, list),
+    sections.nav));
+
+  const noMachines = () => h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
+    h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint')));
+
+  function draw() {
+    sections.updateBadge();
+    if (!state.machines && !spaces) {
       filters.hidden = true;
       sub.textContent = '';
-      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading sessions…'));
+      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
       return;
     }
-    if (state.filter && !state.machines.some((m) => m.id === state.filter)) state.filter = null;
-    const everything = [];
-    for (const machine of state.machines) for (const session of machine.sessions || []) everything.push({ machine, session });
-    const need = everything.filter((x) => x.session.state === 'waiting').length;
-    const working = everything.filter((x) => x.session.state === 'working').length;
-    badge.hidden = need === 0;
-    badge.textContent = String(need);
-    inboxLink.setAttribute('aria-label', need ? `${ui('nav_inbox')}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : ui('nav_inbox'));
-    sub.textContent = [need ? ui(need === 1 ? 'need_one' : 'need_many', { n: need }) : '', working ? ui('working_n', { n: working }) : ''].filter(Boolean).join(' · ');
+    const listed = state.machines || [];
+    const selected = listed.find((m) => m.id === state.filter);
+    if (!selected) state.filter = null;
+    const machines = selected ? [selected] : listed;
+    const everything = listed.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
+    const all = selected ? everything.filter((x) => x.machine === selected) : everything;
 
-    // One machine, or all of them.
-    filters.hidden = state.machines.length < 2;
+    filters.hidden = listed.length < 2;
     refill(filters, [
-      filterButton(null, ui('filter_all'), null),
-      ...state.machines.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on')),
+      filterButton(null, ui('filter_all'), null, draw),
+      ...listed.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
     ]);
-    const all = state.filter ? everything.filter((x) => x.machine.id === state.filter) : everything;
+    const stale = isStale();
+    all.sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
+    if (spaces) {
+      syncCreation();
+      const query = search.value?.trim().toLowerCase() || '';
+      const showCatalog = !selected || selected.host === true;
+      const saved = showCatalog ? catalog?.workspaces || [] : [];
+      const catalogStatus = showCatalog && (catalog ? catalog.notice : 'loading_spaces');
+      const projects = spaceGroups(machines, all, saved, query);
+      const n = projects.reduce((total, { folders }) => total + folders.length, 0);
+      // Saved labels can share a root. Count each session once per machine, including filtered results.
+      const sessions = projects.reduce((total, { folders }) =>
+        total + new Set(folders.flatMap((folder) => folder.items.map(({ session }) => session.id))).size, 0);
+      const unknown = !state.machines || machines.some((machine) => !sessionsKnown(machine, stale)) || (saved.length && !machines.some((machine) => machine.host === true));
+      const text = [n || !catalogStatus ? ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }) : null,
+        sessions || !unknown ? sessionCount(sessions) : null].filter(Boolean).join(' · ');
+      if (sub.textContent !== text) sub.textContent = text;
+      const note = catalogStatus ? ui(catalogStatus) : '';
+      catalogNote.hidden = !note;
+      if (catalogNote.textContent !== note) catalogNote.textContent = note;
 
-    if (state.machines.length === 0) {
-      refill(list, h('div', { class: 'empty' },
-        h('span', { class: 'tile' }, icon('server')),
-        h('h2', {}, 'No machines yet'),
-        h('p', {}, 'Add machines in Gentle Shell on a computer, in Settings › Remote access, then make one of them the host.')));
+      refill(list, projects.length ? projects.map(({ machine, folders }) => {
+        const labels = new Map();
+        for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
+        return h('section', { class: 'space-machine' },
+          h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
+          folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1)));
+      }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
+        : catalogStatus ? null : !listed.length ? noMachines()
+        : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
       return;
     }
-    const groupFor = (x) => (x.machine.status === 'unreachable' ? 'offline' : groupOf(x.session.state));
-    const sections = [];
-    const active = all.filter((x) => ['need', 'error', 'working'].includes(groupFor(x))).length;
-    if (active === 0) {
-      sections.push(h('div', { class: 'empty' },
-        h('span', { class: 'tile' }, icon('inbox')),
-        h('h2', {}, 'Nothing needs you'),
-        h('p', {}, 'Sessions that ask for you, work or finish on any machine show up here.')));
+
+    const query = search.value?.trim().toLocaleLowerCase() || '';
+    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
+      .some((text) => text?.toLocaleLowerCase().includes(query)));
+    const text = [sessionCount(matches.length), machines.length === 1 ? machines[0].name : machines.length ? ui('all_machines') : null]
+      .filter(Boolean).join(' · ');
+    if (sub.textContent !== text) sub.textContent = text;
+    if (!listed.length) {
+      refill(list, noMachines());
+    } else if (query && !matches.length) {
+      refill(list, h('p', { class: 'session-empty' }, ui('no_matching_sessions')));
+    } else {
+      const sections = [];
+      if (!query && !all.some((x) => ['need', 'error', 'working'].includes(sessionGroup(x)))) {
+        sections.push(h('p', { class: 'session-empty' }, ui('nothing_needs_you')));
+      }
+      for (const { id } of GROUPS) {
+        const items = matches.filter((x) => sessionGroup(x) === id);
+        if (!items.length) continue;
+        const label = h('span', { class: `eyebrow ${id}` }, ui(`group_${id}`));
+        const title = [h('i', { class: 'session-dot', 'aria-hidden': 'true' }), label, h('span', { class: 'count' }, String(items.length))];
+        const cards = h('ul', { class: 'cards session-rows', id: `group-${id}` }, items.map((x) => h('li', {}, sessionRow(x, stale))));
+        if (id === 'open' && !query) {
+          cards.hidden = !state.openShown;
+          sections.push(h('h2', {}, h('button', {
+            class: 'shead open', type: 'button', 'aria-expanded': String(state.openShown), 'aria-controls': 'group-open', 'data-key': 'group-open',
+            onclick: () => { state.openShown = !state.openShown; draw(); },
+          }, title, icon('chev', 'tw'))), cards);
+        } else {
+          sections.push(h('h2', { class: `shead ${id}` }, title), cards);
+        }
+      }
+      refill(list, sections);
     }
-    for (const group of GROUPS) {
-      const items = all
-        .filter((x) => groupFor(x) === group.id)
-        .sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
-      if (!items.length) continue;
-      const id = `group-${group.id}`;
-      const label = h('span', { class: `eyebrow ${group.id}` }, ui(`group_${group.id}`));
-      const count = h('span', { class: 'count' }, String(items.length));
-      const cards = h('ul', { class: 'cards', id }, items.map((x) => h('li', {}, card(x, stale))));
-      if (group.collapsible) {
-        cards.hidden = !state.openShown;
-        sections.push(h('h2', {}, h('button', {
-          class: `shead ${group.id}`, 'aria-expanded': String(state.openShown), 'aria-controls': id, 'data-key': id,
-          onclick: () => {
-            state.openShown = !state.openShown;
-            draw();
-          },
-        }, icon(group.icon, 'm'), label, count, icon('chev', 'tw'))), cards);
-      } else {
-        sections.push(h('h2', { class: `shead ${group.id}` }, icon(group.icon, 'm'), label, count), cards);
+  }
+  search.addEventListener('input', draw);
+  draw();
+  if (spaces) readWorkspaces().then((result) => {
+    if (left) return;
+    catalog = result;
+    draw();
+  });
+  const stopTick = every(30000, draw);
+  return { machines: draw, workspaceCreationChanged: spaces ? syncCreation : undefined,
+    leave() { left = true; creation?.close(); stopTick(); } };
+}
+
+function workspaceCreationSheet(catalog, changed) {
+  // Without the desktop app there is no focused folder for a name alone.
+  const folderOnly = () => catalog()?.owner === 'server';
+  const inputLabel = ui('workspace_create_name');
+  const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel,
+    'aria-describedby': 'workspace-create-context', oninput: () => { failure.textContent = ''; refresh(); } });
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_create_submit'));
+  const browseButton = h('button', { class: 'btn sec', type: 'button', onclick: () => browse('') }, icon('folder'), ui('workspace_create_browse'));
+  const form = h('form', { class: 'gform', onsubmit: (event) => {
+    event.preventDefault();
+    const problem = nameProblem();
+    if (problem) return showFailure(problem);
+    return create({ name: input.value.trim() });
+  } }, h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input),
+    h('p', { class: 'session-summary', id: 'workspace-create-context' }, ui('workspace_create_context')), submit, browseButton);
+
+  const heading = h('h3', { class: 'eyebrow', tabindex: '-1' });
+  const folderPath = h('bdi', { class: 'workspace-browser-path' });
+  const folderStatus = h('p', { class: 'session-summary', role: 'status' });
+  const folders = h('ul', { class: 'opts', 'aria-label': ui('workspace_create_browse') });
+  const up = h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+    const parent = parentPath(listing?.path);
+    if (parent) return browse(parent);
+  } }, icon('up'), ui('workspace_folder_up'));
+  const retry = h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(target) }, ui('workspace_folder_retry'));
+  const useFolder = h('button', { class: 'btn primary', type: 'button', onclick: () => {
+    if (listing && source === workspaceCreationHost?.id) return create({ root: listing.path });
+  } }, ui('workspace_folder_use'));
+  const nameBack = h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+    ++browseId;
+    source = listing = null;
+    reading = false;
+    failure.textContent = '';
+    pane.replaceChildren(form);
+    refresh();
+    input.focus();
+  } }, icon('back'), ui('workspace_folder_back'));
+  const browser = h('div', { class: 'workspace-browser' }, nameBack, heading,
+    h('p', { class: 'session-summary' }, ui('workspace_folder_context')),
+    h('div', { class: 'workspace-browser-location' }, folderPath, up),
+    folderStatus, folders, retry);
+  const pane = h('div', {}, form);
+  const failure = h('p', { class: 'err', role: 'alert' });
+  const status = h('p', { class: 'session-summary', role: 'status', hidden: true });
+  const footer = h('div', { class: 'foot', hidden: true }, failure, status, useFolder);
+  const sheet = openSheet(ui('workspace_create'), pane, { footer, closeLabel: ui('workspace_dismiss') });
+  let source = null;
+  let target = '';
+  let listing = null;
+  let browseId = 0;
+  let reading = false;
+  let readFailed = false;
+  refresh();
+  if (!pane.contains(browser)) input.focus();
+
+  function nameProblem() {
+    const name = input.value.trim();
+    if (!name || /\p{Cc}/u.test(name)) return 'workspace_create_invalid_name';
+    // Match Desktop's eq_ignore_ascii_case, rather than folding Unicode names.
+    const fold = (value) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    return (catalog()?.workspaces || []).some((row) => fold(row.name) === fold(name)) ? 'workspace_create_duplicate' : null;
+  }
+
+  function showFailure(message) {
+    const text = ui(message);
+    if (failure.textContent !== text) failure.textContent = text;
+    footer.hidden = false;
+  }
+
+  function refresh() {
+    if (!sheet.body.isConnected) return;
+    const host = workspaceCreationHost;
+    const locked = Boolean(workspaceCreation);
+    nameBack.hidden = folderOnly();
+    if (folderOnly() && host && !locked && !pane.contains(browser)) {
+      browse('');
+      return;
+    }
+    if (source && source !== host?.id) {
+      // Don't offer a folder from before a disconnect or host change.
+      ++browseId;
+      source = listing = null;
+      reading = readFailed = false;
+      folders.replaceChildren();
+    }
+    const browsing = pane.contains(browser);
+    input.disabled = nameBack.disabled = locked;
+    const problem = nameProblem();
+    submit.disabled = !host || locked || Boolean(problem);
+    browseButton.disabled = !host || locked;
+    for (const row of folders.querySelectorAll('button')) row.disabled = !host || locked;
+    up.disabled = !host || locked || !parentPath(listing?.path);
+    retry.hidden = !readFailed && Boolean(source);
+    retry.disabled = !host || locked;
+    useFolder.hidden = !browsing;
+    useFolder.disabled = !host || locked || !listing;
+    folderPath.textContent = listing?.path || target;
+    const message = reading ? ui('workspace_folder_loading') : readFailed ? ui('workspace_folder_failed')
+      : listing && !folders.children.length ? ui('workspace_folder_empty') : '';
+    if (folderStatus.textContent !== message) folderStatus.textContent = message;
+    const note = workspaceCreation === 'workspace_creating' ? workspaceCreation : !host ? 'workspace_create_offline' : null;
+    const text = note ? ui(note) : '';
+    if (status.textContent !== text) status.textContent = text;
+    status.hidden = !text;
+    footer.hidden = !browsing && !text && !failure.textContent;
+    if (problem === 'workspace_create_duplicate' && !locked && !browsing) showFailure(problem);
+  }
+
+  async function browse(path) {
+    const host = workspaceCreationHost;
+    if (!host || workspaceCreation || !sheet.body.isConnected) return;
+    const id = ++browseId;
+    source = host.id;
+    target = path;
+    listing = null;
+    reading = true;
+    readFailed = false;
+    failure.textContent = '';
+    if (!pane.contains(browser)) pane.replaceChildren(browser);
+    heading.textContent = ui('workspace_folder_host', { machine: host.name });
+    heading.focus();
+    folders.replaceChildren();
+    refresh();
+    try {
+      const data = await request(`api/browse?machine=${encodeURIComponent(host.id)}&path=${encodeURIComponent(path)}`);
+      if (id !== browseId || !sheet.body.isConnected) return;
+      if (typeof data?.path !== 'string' || !data.path.trim() || !Array.isArray(data.entries)) throw new Error();
+      listing = data;
+      const dirs = data.entries.filter((entry) => entry?.dir === true && typeof entry.name === 'string' && entry.name)
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      append(folders, dirs.map(({ name }) => h('li', {}, h('button', { class: 'opt compact', type: 'button',
+        onclick: () => browse(joinPath(data.path, name)),
+      }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, name)), icon('chev', 'go')))));
+    } catch {
+      if (id !== browseId || !sheet.body.isConnected) return;
+      readFailed = true;
+    }
+    reading = false;
+    refresh();
+  }
+
+  async function create(body) {
+    if (!sheet.body.isConnected || !workspaceCreationHost || workspaceCreation) return;
+    workspaceCreation = 'workspace_creating';
+    failure.textContent = '';
+    changed();
+    let result;
+    try {
+      const data = await request('api/workspaces/create', body);
+      if (typeof data?.name !== 'string' || !data.name.trim() || typeof data.root !== 'string' || !data.root.trim()) throw new Error();
+      result = { name: data.name, root: data.root };
+    } catch (error) {
+      const message = [400, 422].includes(error.status) ? folderOnly() ? 'workspace_folder_invalid' : 'workspace_create_invalid'
+        : error.status === 409 ? 'workspace_create_conflict'
+          : ownCatalogFailed(error) ? 'workspace_save_failed'
+            : [401, 403, 404, 405, 501, 503].includes(error.status) ? 'workspace_create_unavailable' : 'workspace_create_unknown';
+      workspaceCreation = message === 'workspace_create_unknown' ? message : null;
+      showFailure(message);
+      changed();
+      return;
+    }
+    workspaceCreation = null;
+    sheet.close();
+    changed(result);
+  }
+
+  return { ...sheet, refresh };
+}
+
+const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple']);
+// The folder sessions of a saved workspace report: its root may be a symlink.
+const workspaceCwd = (row) => typeof row?.cwd === 'string' ? row.cwd : row?.root;
+// Keep in sync with `OWN_UNAVAILABLE` in `src/web/workspaces.rs`.
+const OWN_CATALOG_FAILED = 'the server keeps the workspaces here and could not read or save them';
+// The host's own workspaces failed: it has no Desktop to check.
+const ownCatalogFailed = (error) => error.status === 503 && error.message === OWN_CATALOG_FAILED;
+async function readWorkspaces() {
+  const data = await request('api/workspaces').catch((error) => (ownCatalogFailed(error) ? { owner: 'server' } : null));
+  if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable', owner: data?.owner };
+  const workspaces = data.workspaces.filter((row) => typeof row?.root === 'string' && row.root.trim() &&
+    typeof row.name === 'string' && row.name.trim() && SPACE_COLORS.has(row.color));
+  const notice = workspaces.length === data.workspaces.length ? null : workspaces.length ? 'spaces_partial' : 'spaces_unavailable';
+  return { workspaces, notice, owner: data.owner };
+}
+
+// A connected machine can have an empty placeholder before its first list.
+// Older servers don't mark readiness, but a nonempty live list is evidence.
+const sessionsKnown = (machine, stale) => !stale && machine?.status === 'connected' && Array.isArray(machine.sessions) &&
+  (machine.sessionsKnown === true || (machine.sessionsKnown === undefined && machine.sessions.length > 0));
+
+function spaceGroups(machines, sessions, saved, query) {
+  const host = machines.find((machine) => machine.host === true) || null;
+  const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
+  if (saved.length && !host) perMachine.set(null, new Map());
+  const savedPerRoot = new Map();
+  for (const row of saved) savedPerRoot.set(workspaceCwd(row), (savedPerRoot.get(workspaceCwd(row)) || 0) + 1);
+  // Only exact working directories belong to a saved row. Descendants can
+  // already be workspaces of their own, and another machine can share a path.
+  for (const item of sessions) {
+    const folders = perMachine.get(item.machine);
+    const root = item.session.cwd || '';
+    if (!folders.has(root)) folders.set(root, { root, name: basename(root) || ui('no_session_folder'), items: [] });
+    folders.get(root).items.push(item);
+  }
+  const matches = (text) => text?.toLowerCase().includes(query);
+  return [...perMachine].flatMap(([machine, byRoot]) => {
+    const folders = machine === host ? saved.map((row) => ({
+      root: row.root, name: row.name, color: row.color, items: byRoot.get(workspaceCwd(row))?.items || [],
+      shared: savedPerRoot.get(workspaceCwd(row)) > 1,
+    })) : [];
+    for (const folder of byRoot.values()) {
+      if (machine !== host || !savedPerRoot.has(folder.root)) folders.push(folder);
+    }
+    const visible = folders.flatMap((folder) => {
+      if (!query || matches(folder.name) || matches(folder.root)) return [folder];
+      const items = folder.items.filter(({ session }) => matches(sessionTitle(session)));
+      return items.length ? [{ ...folder, items }] : [];
+    });
+    return visible.length ? [{ machine, folders: visible }] : [];
+  });
+}
+
+// The root marker keeps even a session without a reported cwd addressable.
+function workspaceHref(kind, id, root, session) {
+  return `#/spaces/${kind}/${encodeURIComponent(id)}/@${encodeURIComponent(root)}${session ? `/${encodeURIComponent(session)}` : ''}`;
+}
+
+function spaceFolder(machine, { root, name, color, items, shared }, stale, duplicate) {
+  const n = items.length;
+  const known = n > 0 || sessionsKnown(machine, stale);
+  const label = !known ? ui('space_sessions_unknown') : shared
+    ? ui(n === 1 ? 'folder_session_count_one' : 'folder_session_count_many', { n }) : sessionCount(n);
+  const href = color ? workspaceHref('saved', name, root) : workspaceHref('folder', machine.id, root);
+  return h('a', { class: 'space-row', href, 'data-key': href },
+    h('span', { class: 'project-icon', 'data-color': color, 'aria-hidden': 'true' },
+      name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() || '·'),
+    h('span', { class: 'session-copy' }, h('strong', { title: root || null }, name),
+      (shared || duplicate) && root && h('small', { class: 'space-path' }, root)),
+    h('span', { class: 'space-count', role: 'img', 'aria-label': label, title: label }, known ? n : '—'),
+    icon('chev', 'm'));
+}
+
+// Open acknowledgements can arrive before the machine feed. Keep them across
+// a trip to the conversation, but let the feed take over as soon as it knows one.
+const pendingWorkspaceAgents = new Map();
+// Every session the feed has listed, even if it is gone by now: an id is never reused.
+const listedAgents = new Set();
+const workspaceAgentKey = (machine, session) => JSON.stringify([machine, session]);
+
+// Keep the last row opened in a conversation for restorative Back. A complete
+// feed can invalidate it even while the workspace is unmounted.
+let workspaceReturnAgent = null;
+const workspaceAgentSummary = ({ id, title, cwd, state, since }) => ({ id, title, cwd, state, since });
+
+function refreshWorkspaceReturnAgent() {
+  const agent = workspaceReturnAgent;
+  if (!agent) return;
+  const { machine, session } = findSession(agent.machine, agent.session.id);
+  if (session && (session.cwd || '') === (agent.session.cwd || '')) agent.session = workspaceAgentSummary(session);
+  else if (session || sessionsKnown(machine, false)) workspaceReturnAgent = null;
+}
+
+// Keep the existing local labels across the workspace UI change.
+const workspaceLabelKey = (machine, session) => `gentle-shell-tab:${workspaceAgentKey(machine, session)}`;
+
+function workspaceAgentLabel(machine, session) {
+  try {
+    return globalThis.localStorage?.getItem(workspaceLabelKey(machine, session)) || '';
+  } catch {
+    return '';
+  }
+}
+
+function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
+  const saved = kind === 'saved';
+  const href = (session) => workspaceHref(kind, id, root, session);
+  const folderName = basename(root) || ui('no_session_folder');
+  const findMachine = () => state.machines?.find((m) => saved ? m.host === true : m.id === id);
+  let catalog = null;
+  let left = false;
+  let seenFolder = false;
+  let opening = false;
+  let renaming = false;
+  let renameUnknown = false;
+  let renderedRows = new Map();
+  let statusSignature = '';
+  let focusRequested = requested;
+  let rememberedMachine;
+  const remembered = new Map();
+  let agents = new Map();
+  let menu = null;
+  let closing = null;
+  const stopRequested = new Set();
+  const sections = sessionMenu(true);
+  const title = h('h1', { tabindex: '-1' });
+  const note = h('p', { class: 'session-summary workspace-notice', role: 'status', hidden: true });
+  const error = h('p', { class: 'err workspace-notice', role: 'alert' });
+  const status = h('p', { class: 'session-summary workspace-status', role: 'status', hidden: true });
+  const list = h('ul', { class: 'workspace-agents', role: 'list', 'aria-label': ui('workspace_agents') });
+  const add = menuButton('workspace_add_agent', 'plus', showPicker, 'workspace-add', true);
+  const groupSurface = h('div', { class: 'workspace-agent-group' }, list, add);
+  const options = menuButton('workspace_options', 'more', (opener) => showMenu(opener, canRename, [
+    { text: ui('workspace_rename'), action: renameForm },
+  ]));
+  const detail = h('main', { class: 'workspace-detail' },
+    h('header', { class: 'navbar' }, backLink('#/spaces', ui('back_to_spaces')), title, options),
+    note, error, h('div', { class: 'scroll workspace-body' }, status, groupSurface), sections.nav);
+  screen.replaceChildren(detail);
+
+  const savedRow = () => saved && catalog?.workspaces.find((row) => row.root === root && row.name === id);
+  const cwd = () => workspaceCwd(savedRow()) ?? root;
+  // Only the just-created view can use the acknowledgement while it lacks a complete catalog.
+  const confirmedRow = () => saved && acknowledgedWorkspace?.name === id && acknowledgedWorkspace.root === root ? acknowledgedWorkspace : null;
+  const online = (m) => !isStale() && m?.status === 'connected';
+  const canRename = () => online(findMachine()) && savedRow() && !renaming && !renameUnknown;
+  const canAdd = (m) => root && online(m) && (saved ? savedRow() || confirmedRow()
+    : seenFolder || (m.host === true && catalog?.workspaces.filter((row) => row.root === root).length > 1));
+  const label = (machine, session) => workspaceAgentLabel(machine, session.id) || sessionTitle(session);
+
+  function sameTarget(target) {
+    if (left || findMachine()?.id !== target.machine || !agents.has(target.session.id)) return false;
+    const parts = routeParts(location.hash);
+    return workspaceRoute(parts) && href(requested) === workspaceHref(parts[1], parts[2], parts[3].slice(1), parts[4]);
+  }
+
+  function canStop(target) {
+    const { machine, session } = findSession(target.machine, target.session.id);
+    return sameTarget(target) && online(machine) && session && (session.cwd || '') === cwd();
+  }
+
+  function focusReturn() {
+    if (!focusRequested) return false;
+    const link = [...list.querySelectorAll('.workspace-agent')].find((row) => row.getAttribute('aria-current') === 'true');
+    if (!link) return false;
+    focusRequested = null;
+    link.focus();
+    return true;
+  }
+
+  function draw(restoreFocus = true) {
+    sections.updateBadge();
+    const stale = isStale();
+    const machine = findMachine();
+    const row = savedRow();
+    const confirmed = row || confirmedRow();
+    const available = Boolean(machine && (!saved || confirmed));
+    const known = sessionsKnown(machine, stale);
+    const reported = available ? machine.sessions || [] : [];
+
+    // An incomplete feed cannot establish removal, but a reported change of
+    // directory can. Only the same machine's observed rows can be remembered.
+    if (known || rememberedMachine !== machine?.id) remembered.clear();
+    rememberedMachine = machine?.id;
+    for (const session of reported) {
+      if ((session.cwd || '') === cwd()) remembered.set(session.id, session);
+      else remembered.delete(session.id);
+    }
+    if (!saved && remembered.size) seenFolder = true;
+    if (available && workspaceReturnAgent?.backHref === href(requested)) {
+      const agent = workspaceReturnAgent;
+      workspaceReturnAgent = null;
+      if (agent.machine === machine.id && !known && !reported.some((session) => session.id === requested)) {
+        remembered.set(agent.session.id, agent.session);
       }
     }
-    refill(list, sections);
+    agents = new Map(available ? remembered : []);
+    if (available) {
+      for (const agent of pendingWorkspaceAgents.values()) {
+        if (agent.machine === machine.id && agent.root === root) agents.set(agent.session.id, agent.session);
+      }
+      if (requested && !agents.has(requested) && (known || reported.some((session) => session.id === requested))) {
+        if (location.hash === href(requested)) history.replaceState(null, '', href());
+        requested = focusRequested = null;
+      }
+    }
+
+    const name = saved ? row?.name || id : folderName;
+    if (title.textContent !== name) title.textContent = name;
+    title.title = root ? `${name} · ${root}` : name;
+    document.title = `${name} · Gentle Shell`;
+    options.hidden = !row || machine?.host !== true;
+    options.disabled = !canRename();
+    add.hidden = !available || !root;
+    add.disabled = opening || !canAdd(machine);
+
+    const notice = saved || machine?.host === true ? catalog?.notice : null;
+    note.hidden = !notice || !available;
+    if (notice && note.textContent !== ui(notice)) note.textContent = ui(notice);
+    const loadingCatalog = saved && !confirmed && !catalog;
+    const loading = loadingCatalog || (!state.machines && !stale);
+    const message = loading ? (loadingCatalog ? 'loading_spaces' : 'loading_sessions')
+      : !available ? 'workspace_unavailable'
+        : !known ? (agents.size ? 'workspace_agents_partial' : 'workspace_agents_unavailable')
+          : !agents.size ? 'workspace_empty' : null;
+    status.hidden = !message;
+    const statusText = message ? ui(message) : '';
+    const statusDetail = !available && !loading && notice ? ui(notice) : '';
+    const statusKey = JSON.stringify([statusText, statusDetail, loading]);
+    if (statusSignature !== statusKey) {
+      statusSignature = statusKey;
+      status.className = loading ? 'loading workspace-status' : 'session-summary workspace-status';
+      status.replaceChildren();
+      append(status, [loading && icon('spin', 'spin'), statusText, statusDetail && h('small', {}, statusDetail)]);
+    }
+
+    const rows = new Map();
+    for (const session of [...agents.values()].sort((a, b) => sinceOf(b) - sinceOf(a))) {
+      const key = workspaceAgentKey(machine.id, session.id);
+      const group = stale ? 'offline' : sessionGroup({ machine, session });
+      const row = { name: label(machine.id, session), group, pending: pendingWorkspaceAgents.has(key), stopping: stopRequested.has(key) };
+      const signature = JSON.stringify([requested === session.id, row]);
+      const previous = renderedRows.get(key);
+      rows.set(key, previous?.signature === signature ? previous : { signature, node: agentRow(machine.id, { session, ...row }) });
+    }
+
+    // Menus and sheets hold the actual opener, so unrelated updates must not detach it.
+    const focused = document.activeElement;
+    const focusKey = list.contains(focused) && focused.getAttribute('data-key');
+    for (const [key, previous] of renderedRows) {
+      if (rows.get(key) !== previous) previous.node.remove();
+    }
+    let index = 0;
+    for (const { node } of rows.values()) {
+      const before = list.children[index++] || null;
+      if (node !== before) list.insertBefore(node, before);
+    }
+    list.hidden = !rows.size;
+    groupSurface.hidden = list.hidden && add.hidden;
+    renderedRows = rows;
+    if (focusKey && (document.activeElement !== focused || !focused.isConnected)) {
+      [...list.querySelectorAll('[data-key]')].find((el) => el.getAttribute('data-key') === focusKey)?.focus();
+    }
+    if (restoreFocus) focusReturn();
+    if (menu && (!menu.opener.isConnected || menu.opener.hidden || !menu.valid())) menu.close();
+    if (closing && (!closing.sheet.body.isConnected || !canStop(closing.target))) {
+      if (closing.sheet.body.isConnected) closing.sheet.close();
+      closing = null;
+    }
+  }
+
+  function agentRow(machine, { session, name, group, pending, stopping }) {
+    const target = { machine, session };
+    const conversationUrl = sessionHref(machine, session.id);
+    const descriptionId = `agent-status-${encodeURIComponent(session.id)}`;
+    return h('li', { class: 'workspace-agent-row' },
+      h('a', { class: 'workspace-agent', href: conversationUrl, 'data-key': `open:${session.id}`,
+        'aria-current': requested === session.id ? 'true' : null, 'aria-label': ui('workspace_open_agent', { name }),
+        'aria-describedby': descriptionId,
+        onclick: (event) => {
+          if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !event.currentTarget.isConnected || !sameTarget(target)) return;
+          event.preventDefault();
+          const backHref = href(session.id);
+          workspaceReturnAgent = { backHref, machine, session: workspaceAgentSummary(agents.get(session.id)) };
+          history.replaceState(null, '', backHref);
+          history.pushState({ workspaceReturn: { conversationUrl, backHref } }, '', conversationUrl);
+          route();
+        },
+      }, h('span', { class: 'agent-tile', 'aria-hidden': 'true' }, icon('bot')),
+      h('span', { class: 'session-copy' }, h('strong', { class: 'agent-name' }, name),
+        h('span', { class: 'agent-status', id: descriptionId },
+          pending ? h('small', {}, ui('workspace_agent_pending')) : stateTag(group),
+          stopping && h('small', { role: 'status' }, ui('workspace_stop_requested')))),
+      icon('chev', 'm agent-open')),
+      menuButton('workspace_agent_actions', 'more', (opener) => showAgentMenu(opener, target), 'iconbtn', false, { name, key: session.id }));
+  }
+
+  function menuButton(name, glyph, show, className = 'iconbtn', text = false, vars) {
+    const label = ui(name, vars);
+    const control = h('button', { class: className, type: 'button', 'aria-label': label, title: label,
+      'data-key': vars ? `${name}:${vars.key}` : name, 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+      onclick: () => show(control),
+      onkeydown: (event) => {
+        if (event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        if (menu?.opener !== control) show(control);
+      },
+    }, icon(glyph), text && label);
+    return control;
+  }
+
+  function showMenu(opener, valid, choices) {
+    if (menu?.opener === opener) {
+      menu.close();
+      return;
+    }
+    menu?.close(false);
+    if (!opener.isConnected || opener.disabled || !valid()) return;
+    const popup = h('div', { id: 'workspace-menu', class: 'workspace-menu', role: 'menu', 'aria-label': opener.getAttribute('aria-label') });
+    const rows = choices.map(({ text, action, note, danger, glyph }) => h('button', {
+      type: 'button', role: 'menuitem', tabindex: '-1', 'aria-disabled': !action ? 'true' : null,
+      class: glyph ? 'workspace-picker-item' : danger ? 'workspace-danger' : null, onclick: () => {
+        if (!action || !popup.isConnected || !valid()) return;
+        close();
+        return action();
+      },
+    }, glyph && icon(glyph), h('span', {}, text, note && h('small', {}, note))));
+    const place = () => {
+      const anchor = opener.getBoundingClientRect();
+      const bounds = detail.getBoundingClientRect();
+      const gap = 6;
+      const left = bounds.left + gap;
+      const right = bounds.right - gap;
+      const top = bounds.top + gap;
+      const bottom = bounds.bottom - gap;
+      popup.style.maxWidth = `${Math.max(0, right - left)}px`;
+      popup.style.maxHeight = '';
+      const rect = popup.getBoundingClientRect();
+      const below = bottom - anchor.bottom - gap;
+      const above = anchor.top - top - gap;
+      const flip = rect.height > below && above > below;
+      popup.style.maxHeight = `${Math.max(0, flip ? above : below)}px`;
+      popup.style.left = `${Math.max(left, Math.min(anchor.left, right - rect.width))}px`;
+      popup.style.top = flip ? '' : `${anchor.bottom + gap}px`;
+      popup.style.bottom = flip ? `${window.innerHeight - anchor.top + gap}px` : '';
+    };
+    const outside = (event) => {
+      if (!popup.contains(event.target) && !opener.contains(event.target)) close(event.type !== 'focusin');
+    };
+    const scrolled = (event) => {
+      if (!popup.contains(event.target)) close(false);
+    };
+    function close(restore = true) {
+      popup.remove();
+      menu = null;
+      opener.setAttribute('aria-expanded', 'false');
+      opener.removeAttribute('aria-controls');
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('scroll', scrolled, true);
+      window.removeEventListener('resize', place);
+      if (restore && opener.isConnected && !opener.disabled && !opener.hidden) opener.focus({ preventScroll: true });
+    }
+    popup.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape') event.preventDefault();
+        close();
+        return;
+      }
+      const at = rows.indexOf(document.activeElement);
+      const next = { ArrowDown: (at + 1) % rows.length, ArrowUp: (at + rows.length - 1) % rows.length,
+        Home: 0, End: rows.length - 1 }[event.key];
+      if (typeof next !== 'number') return;
+      event.preventDefault();
+      rows[next].focus();
+    });
+    menu = { opener, valid, close };
+    append(popup, rows);
+    detail.append(popup);
+    opener.setAttribute('aria-expanded', 'true');
+    opener.setAttribute('aria-controls', popup.getAttribute('id'));
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('scroll', scrolled, true);
+    window.addEventListener('resize', place);
+    place();
+    rows[0].focus();
+  }
+
+  function showPicker(opener) {
+    showMenu(opener, () => !opening && canAdd(findMachine()), [
+      { text: ui('workspace_picker_agent'), glyph: 'bot', action: addAgent },
+      { text: ui('workspace_picker_terminal'), glyph: 'square-terminal', note: ui('workspace_terminal_unavailable') },
+    ]);
+  }
+
+  async function addAgent() {
+    const machine = findMachine();
+    if (left || opening || !canAdd(machine)) return;
+    opening = true;
+    error.textContent = '';
+    draw();
+    try {
+      const data = await request('api/open', { machine: machine.id, cwd: root });
+      if (typeof data?.session !== 'string' || !data.session) throw new Error();
+      // The feed can beat this response too; don't shadow its row, nor bring back one it removed.
+      const agent = workspaceAgentKey(machine.id, data.session);
+      if (!listedAgents.has(agent)) pendingWorkspaceAgents.set(agent,
+        { machine: machine.id, root, session: { id: data.session, title: ui('workspace_new_agent'), cwd: root } });
+      if (left || findMachine()?.id !== machine.id) return;
+      history.pushState(null, '', href(data.session));
+      route();
+    } catch {
+      if (!left) error.textContent = ui('workspace_add_failed');
+    } finally {
+      opening = false;
+      if (!left) draw();
+    }
+  }
+
+  function showAgentMenu(opener, target) {
+    const identifiable = Boolean(canStop(target));
+    const canAsk = () => canStop(target) && !stopRequested.has(workspaceAgentKey(target.machine, target.session.id));
+    showMenu(opener, () => sameTarget(target) && identifiable === Boolean(canStop(target)), [
+      { text: ui('workspace_rename_agent'), action: () => renameAgent(target) },
+      { text: ui('workspace_stop_agent'), danger: true, action: canAsk() ? () => stopAgent(target, canAsk) : null },
+    ]);
+  }
+
+  function renameAgent(target) {
+    const inputLabel = ui('workspace_agent_label');
+    const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel });
+    input.value = label(target.machine, target.session);
+    const save = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_save'));
+    const failure = h('p', { class: 'err', role: 'alert' });
+    const sheet = openSheet(ui('workspace_rename_agent'), h('form', { class: 'gform', onsubmit: submit },
+      h('p', { class: 'session-summary' }, ui('workspace_agent_label_scope')),
+      h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input), failure, save),
+      { closeLabel: ui('workspace_dismiss') });
+    input.focus();
+
+    function submit(event) {
+      event.preventDefault();
+      if (!sheet.body.isConnected || !sameTarget(target)) return;
+      const name = input.value.trim();
+      const storageKey = workspaceLabelKey(target.machine, target.session.id);
+      try {
+        if (name) globalThis.localStorage.setItem(storageKey, name);
+        else globalThis.localStorage.removeItem(storageKey);
+      } catch {
+        failure.textContent = ui('workspace_agent_label_failed');
+        return;
+      }
+      sheet.close();
+      draw();
+    }
+  }
+
+  function stopAgent(target, canAsk) {
+    if (!canAsk()) return;
+    const { machine, session } = findSession(target.machine, target.session.id);
+    const agentKey = workspaceAgentKey(target.machine, target.session.id);
+    const sheet = confirmSessionClose(machine, label(target.machine, session), async () => {
+      if (!canAsk()) return;
+      stopRequested.add(agentKey);
+      try {
+        const response = await request('api/close', { machine: target.machine, session: target.session.id });
+        if (response?.ok !== true) throw new Error();
+      } catch {
+        stopRequested.delete(agentKey);
+        throw new Error(ui('workspace_stop_failed'));
+      }
+      sheet.close();
+      if (!left) draw();
+    }, ui('workspace_dismiss'));
+    closing = { sheet, target };
+  }
+
+  function renameForm() {
+    if (!canRename()) return;
+    const inputLabel = ui('workspace_new_name');
+    const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel });
+    input.value = id;
+    const save = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_save'));
+    const failure = h('p', { class: 'err', role: 'alert' });
+    const sheet = openSheet(ui('workspace_rename'), h('form', { class: 'gform', onsubmit: submit },
+      h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input), failure, save), { closeLabel: ui('workspace_dismiss') });
+    input.focus();
+
+    async function submit(event) {
+      event.preventDefault();
+      if (left || renaming || renameUnknown || !sheet.body.isConnected) return;
+      const row = savedRow();
+      const newName = input.value.trim();
+      if (!newName) {
+        failure.textContent = ui('workspace_rename_invalid');
+        return;
+      }
+      if (!row || !online(findMachine())) {
+        failure.textContent = ui('workspace_rename_unavailable');
+        return;
+      }
+      if (newName === row.name) {
+        sheet.close();
+        return;
+      }
+      renaming = save.disabled = input.disabled = true;
+      failure.textContent = '';
+      error.textContent = '';
+      options.disabled = true;
+      try {
+        const answer = await request('api/workspaces/rename', { name: row.name, root: row.root, newName });
+        if (answer?.ok !== true) throw new Error();
+        if (left) return;
+        const refreshed = await readWorkspaces();
+        if (left) return;
+        // The rename was confirmed; a failed read must not discard its row or deep link.
+        catalog = refreshed.notice === 'spaces_unavailable' ? {
+          ...refreshed, owner: catalog.owner,
+          workspaces: catalog.workspaces.map((known) => known === row ? { ...row, name: newName } : known),
+        } : refreshed;
+        id = newName;
+        history.replaceState(null, '', href(requested));
+        if (sheet.body.isConnected) sheet.close();
+      } catch (err) {
+        if (left) return;
+        const status = err.status;
+        const message = [400, 422].includes(status) ? 'workspace_rename_invalid'
+          : status === 409 ? 'workspace_rename_conflict'
+            : ownCatalogFailed(err) ? 'workspace_save_failed'
+              : [404, 405, 501, 503].includes(status) ? 'workspace_rename_unavailable' : 'workspace_rename_unknown';
+        renameUnknown = message === 'workspace_rename_unknown';
+        failure.textContent = ui(message);
+        if (!sheet.body.isConnected || renameUnknown) error.textContent = ui(message);
+      } finally {
+        renaming = false;
+        save.disabled = input.disabled = renameUnknown;
+        if (!left) draw();
+      }
+    }
+  }
+
+  draw(false);
+  // An inferred remote folder has no entries in the host's catalog.
+  const machine = findMachine();
+  if (saved || !machine || machine.host === true) readWorkspaces().then((result) => {
+    if (left) return;
+    catalog = result;
+    if (!result.notice || savedRow()) acknowledgedWorkspace = null;
+    draw();
+  });
+  return {
+    workspacePath: () => href(),
+    focusReturn,
+    restore(session) {
+      if (requested === session) return;
+      menu?.close(false);
+      if (closing?.sheet.body.isConnected) closing.sheet.close();
+      closing = null;
+      requested = focusRequested = session;
+      draw();
+    },
+    machines: () => draw(),
+    leave() {
+      left = true;
+      menu?.close(false);
+      sheetOpen?.();
+      document.title = 'Gentle Shell';
+    },
   };
-  draw();
-  const stopTick = every(30000, draw);
-  return { machines: draw, leave: stopTick };
 }
 
 // One machine of the filter, or all (`id` null).
-function filterButton(id, label, link) {
+function filterButton(id, label, link, draw) {
   return h('button', {
     class: 'fb', type: 'button', 'aria-pressed': String(state.filter === id), 'data-key': `filter-${id ?? 'all'}`,
     onclick: () => {
       state.filter = id;
-      view?.machines?.(state.machines);
+      draw();
     },
   }, h('span', { class: link === 'off' ? 'off' : '' }, link === 'on' ? h('i', { class: 'dot' }) : link === 'off' ? icon('off', 'm') : null, label));
 }
 
-// The sections after Inbox, as text tabs; Bots needs the catalog's text.
+function sectionLink(href, glyph, label, attrs, badge) {
+  return h('a', { class: 'tab', href, ...attrs }, h('span', { class: 'tab-icon' }, icon(glyph), badge),
+    h('span', { class: 'tab-label' }, label));
+}
+
+function sessionMenu(spaces) {
+  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
+  const inboxLabel = ui('nav_inbox');
+  const inboxLink = sectionLink('#/', 'inbox', inboxLabel, { 'aria-current': spaces ? null : 'page' }, badge);
+  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
+    sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': spaces ? 'page' : null }), sectionLinks(botTexts));
+  return { nav, updateBadge() {
+    const need = (state.machines || []).reduce((n, machine) =>
+      n + (machine.sessions || []).filter((session) => session.state === 'waiting').length, 0);
+    badge.hidden = need === 0;
+    badge.textContent = String(need);
+    inboxLink.setAttribute('aria-label', need ? `${inboxLabel}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : inboxLabel);
+  } };
+}
+
+// The sections after Spaces; Bots needs the catalog's text.
 export function sectionLinks(texts) {
   return [
-    texts && h('a', { class: 'tab', href: '#/all-bots' }, texts['bots.title']),
-    h('a', { class: 'tab', href: '#/machines', 'aria-label': ui('machines_label') }, ui('nav_machines')),
-    h('a', { class: 'tab', href: '#/stats', 'aria-label': ui('stats_label') }, ui('nav_stats')),
-    h('a', { class: 'tab', href: '#/settings' }, ui('nav_settings')),
+    texts && sectionLink('#/all-bots', 'agents', texts['bots.title']),
+    sectionLink('#/machines', 'server', ui('nav_machines'), { 'aria-label': ui('machines_label') }),
+    sectionLink('#/stats', 'chart', ui('nav_stats'), { 'aria-label': ui('stats_label') }),
+    sectionLink('#/settings', 'gear', ui('nav_settings')),
   ].filter(Boolean);
 }
 
-function card({ machine, session }, stale = false) {
+const INBOX_MARKS = { need: 'bell', error: 'error', working: 'spin', offline: 'off', open: 'check' };
+
+function sessionRow({ machine, session }, stale) {
   const off = machine.status === 'unreachable';
-  const group = off ? 'offline' : groupOf(session.state);
-  const title = session.title?.trim() || basename(session.cwd) || 'Untitled session';
+  const group = sessionGroup({ machine, session });
   const asleep = session.hibernated === true;
-  // Working and Asleep are no longer current when the host goes quiet.
+  // Keep the group, but neither working nor asleep is current when the host goes quiet.
   const shown = stale && (group === 'working' || asleep) ? 'offline' : group;
+  const showAsleep = asleep && shown !== 'offline';
+  const last = shown === 'offline' ? lastSeen(machine) : '';
   const line = actionLine(machine, session);
-  return h('a', { class: `card ${group}${off ? ' off' : ''}`, href: sessionHref(machine.id, session.id), 'data-key': key(machine.id, session.id) },
-    h('span', { class: 'ct' }, title),
-    !session.since || off ? null
-      : validTime(session.since) ? h('time', { class: 'tm time', datetime: new Date(session.since).toISOString() }, ago(session.since))
-        : h('span', { class: 'tm time' }, UNKNOWN_TIME),
-    h('span', { class: 'ca' }, off ? [lastSeen(machine), lastSeen(machine) ? ' · ' : '', line] : line),
-    h('span', { class: 'chips' },
-      session.cwd ? h('span', { class: 'chip', title: session.cwd }, icon('folder'), basename(session.cwd)) : null,
-      h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machine.name),
-      asleep && shown !== 'offline' ? h('span', { class: 'st' }, ui('tag_asleep')) : stateTag(shown)));
+  const age = validTime(session.since) ? ago(session.since) : null;
+  const href = sessionHref(machine.id, session.id);
+  return h('a', { class: `card session-row ${shown}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id) },
+    h('span', { class: `inbox-state ${shown}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[shown], shown === 'working' ? 'spin' : '')),
+    h('span', { class: 'session-copy' },
+      h('strong', { class: 'ct' }, sessionTitle(session)),
+      shown === group && h('span', { class: showAsleep ? 'st' : 'sr' }, ui(showAsleep ? 'tag_asleep' : TAGS[shown])),
+      session.cwd && h('small', { class: 'session-context', title: session.cwd }, icon('folder', 'm'), basename(session.cwd) || session.cwd),
+      h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machine.name),
+      (line || last || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
+        shown !== group && h('small', {}, ui(TAGS[shown])),
+        last && h('small', {}, last),
+        line && h('span', { class: 'ca' }, line),
+        session.since && !off && (age
+          ? h('time', { class: 'time', datetime: new Date(session.since).toISOString() }, age === 'now' ? ui('time_now') : age)
+          : h('span', { class: 'time' }, ui('time_unknown'))))),
+    icon('chev', 'm'));
 }
 
 function stateMark(group, off) {
@@ -690,8 +2233,9 @@ function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
-  if (session.state === 'idle' && session.restored) return 'Restored after a restart';
-  return STATE_WORDS[session.state] || session.state || '';
+  if (session.state === 'idle' && session.restored) return ui('session_restored');
+  if (session.state === 'error' && machine.status === 'unreachable') return ui('ended_error');
+  return '';
 }
 
 // ---------------------------------------------------------------------------
@@ -770,9 +2314,21 @@ function imagesOf(content) {
     .map((b) => (present(b.data) ? { mimeType: b.mimeType, data: b.data } : { mimeType: b.mimeType, ref: b.ref }));
 }
 
-function blocksOf(content) {
+export function blocksOf(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }];
-  return (Array.isArray(content) ? content : []).map((b) => ({ type: b?.type, text: b?.text || '' }));
+  return (Array.isArray(content) ? content : []).map((b) => (b?.type === 'thinking' ? thoughtOf(b.thinking) : { type: b?.type, text: b?.text || '' }));
+}
+
+// The most characters of one thought the phone keeps.
+const THOUGHT_LIMIT = 16_000;
+
+// `done` once it is written whole, though its message goes on; `cut` once it
+// passed the limit.
+function thoughtOf(text, done = false) {
+  const whole = String(text || '');
+  // Never half of a character that takes two places.
+  const cut = whole.length > THOUGHT_LIMIT;
+  return { type: 'thinking', done, cut, text: cut ? `${whole.slice(0, THOUGHT_LIMIT).replace(/[\uD800-\uDBFF]$/, '')}…` : whole };
 }
 
 function diffCounts(diff) {
@@ -867,43 +2423,6 @@ function unifiedDiff(text) {
   return diffBlock(rows.slice(0, 3000));
 }
 
-// The profiles `get_config` answers: their names, the active one, and a
-// short line for each (its orchestrator's model and effort).
-export function profileList(answer) {
-  // `get_config` answers the store's document as `value`.
-  const doc = [answer?.value, answer?.data, answer?.document, answer]
-    .find((d) => d && typeof d === 'object' && d.profiles && typeof d.profiles === 'object') || {};
-  const profiles = doc.profiles || {};
-  const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b));
-  const active = typeof doc.active === 'string' ? doc.active : null;
-  const summary = (name) => {
-    const p = profiles[name] || {};
-    const agents = Object.keys(p).length;
-    const o = p.orchestrator;
-    const main = o && typeof o === 'object'
-      ? [o.model, o.thinking].filter((x) => typeof x === 'string' && x).join(' · ')
-      : 'keeps the session’s model';
-    return [main, agents ? plural(agents, 'agent') : ''].filter(Boolean).join(' · ');
-  };
-  return { names, active, summary };
-}
-
-// Whose profiles the Profiles sheet shows: always those of the session's
-// own machine, whose Gentle Shell answers, named when it isn't the host the
-// phone talks to; and why it can't show them, naming that machine.
-export function profilesOf(machine) {
-  const there = machine && !machine.host ? machine.name : null;
-  return {
-    title: there ? `Profiles on ${there}` : 'Profiles',
-    loading: there ? `Loading ${there}’s profiles…` : 'Loading profiles…',
-    using: (name) => (there ? `Using “${name}” in this session on ${there}.` : `Using “${name}” in this session.`),
-    failed: (message) => (there ? `${there} can’t show its profiles here: ${message}` : message),
-    empty: there
-      ? `No profiles on ${there} yet. Make them in Gentle Shell there.`
-      : 'No profiles yet. Make them in Gentle Shell on a computer.',
-  };
-}
-
 function diffList(rows, label) {
   return h('ul', { class: 'diff', 'aria-label': label },
     rows.map((r) => h('li', { class: r.kind }, h('span', { class: 'ln' }, r.num), h('span', { class: 'sg' }, r.sign), h('span', {}, r.text))));
@@ -958,17 +2477,77 @@ function toolRow(item, expanded, reveal, fetchImage) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage), detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage, item.held), detail);
   show(expanded.has(key));
   return row;
+}
+
+// Whether conversations show the thoughts: chosen in Settings, for this phone
+// alone. Kept only when they are hidden; without storage, until the page goes.
+const THOUGHTS_KEY = 'gentle-shell.thoughts';
+let thoughtsHidden = null; // null: not read yet
+
+function thoughtsShown() {
+  if (thoughtsHidden == null) {
+    try {
+      thoughtsHidden = globalThis.localStorage?.getItem(THOUGHTS_KEY) === 'hidden';
+    } catch {
+      thoughtsHidden = false;
+    }
+  }
+  return !thoughtsHidden;
+}
+
+export function showThoughts(shown) {
+  thoughtsHidden = !shown;
+  try {
+    if (shown) globalThis.localStorage?.removeItem(THOUGHTS_KEY);
+    else globalThis.localStorage?.setItem(THOUGHTS_KEY, 'hidden');
+  } catch {
+    // Storage refused: it lasts until the page is loaded again.
+  }
+}
+
+// What the agent thinks, or says between its tools (providers send both as a
+// thought): whole while it is being written (`live`), then its first lines,
+// and a tap shows the rest.
+function thoughtRow(text, key, live, expanded, reveal) {
+  const button = h('button', {
+    class: 'thought', type: 'button', 'data-key': `thought-${key}`,
+    onclick: () => {
+      if (live) return;
+      const open = !expanded.delete(key);
+      if (open) expanded.add(key);
+      show(open);
+      if (open) reveal?.(button);
+    },
+  },
+  h('span', { class: 'eyebrow' }, ui(live ? 'thinking' : 'thought')),
+  h('span', { class: 'thought-text' }, text));
+  const show = (open) => button.setAttribute('aria-expanded', String(open));
+  show(live || expanded.has(key));
+  return button;
+}
+
+// A thought keeps the keyboard's focus when its message is drawn again: which
+// one has it in `region`, and back to it there.
+function focusedThought(region) {
+  const focused = document.activeElement;
+  return focused && region.contains(focused) ? focused.getAttribute('data-key') : null;
+}
+
+function focusThought(region, key) {
+  if (key) [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key)?.focus({ preventScroll: true });
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
 // One sent by reference is fetched with `fetchImage` once (every draw waits
 // on the same fetch) and kept on the image.
-function imageStrip(images, fetchImage) {
+// `held` ones take the same room before they load as after: above the reader,
+// growing would move what they read.
+function imageStrip(images, fetchImage, held = false) {
   if (!images?.length) return null;
-  return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
+  return h('ul', { class: held ? 'shots held' : 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
     const name = `Image ${i + 1}`;
     const thumb = h('img', { alt: name });
     const show = () => thumb.setAttribute('src', `data:${img.mimeType};base64,${img.data}`);
@@ -992,6 +2571,13 @@ function imageStrip(images, fetchImage) {
       class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`, onclick: open,
     }, thumb));
   }));
+}
+
+// The names of the files a message was sent with; a tap shows one's whole path.
+function sentFiles(paths) {
+  return paths.length ? h('ul', { class: 'sent-files', 'aria-label': ui('sent_files') }, paths.map((path) => h('li', {},
+    h('button', { class: 'sent-file', type: 'button', title: path, onclick: () => openSheet(basename(path), h('p', { class: 'file-path' }, path)) },
+      icon('file'), h('span', {}, basename(path)))))) : null;
 }
 
 // How the desktop shows an extension's message (`customType`, `details`):
@@ -1091,14 +2677,29 @@ export function todoProgress(tasks) {
 // `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with.
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
-    case 'user':
-      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage)));
+    case 'user': {
+      const { text, files } = splitFiles(item.text, item.images?.length);
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, text), sentFiles(files), imageStrip(item.images, ctx.fetchImage, item.held)));
+    }
     case 'assistant': {
-      const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
-      if (!text && !item.error) return h('span', { hidden: true });
-      return h('div', { class: 'say' }, h('div', { class: 'md' },
-        text ? markdown(text) : null,
-        item.error ? h('p', { class: 'fail' }, item.error) : null));
+      // Thoughts and text in the order they were written, the text between two
+      // thoughts as one.
+      const parts = [];
+      let texts = [];
+      const say = (error) => {
+        const text = texts.join('\n\n').trim();
+        texts = [];
+        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
+      };
+      const shown = thoughtsShown();
+      item.blocks.forEach((b, i) => {
+        if (b.type === 'text') texts.push(b.text);
+        if (b.type !== 'thinking' || !shown || !b.text.trim()) return;
+        say();
+        parts.push(thoughtRow(b.text.trim(), `${item.id}-${i}`, item.streaming && !b.done && i === item.blocks.length - 1, expanded, ctx.reveal));
+      });
+      say(item.error);
+      return parts.length ? h('div', { class: 'say' }, parts) : h('span', { hidden: true });
     }
     case 'tool':
       if (item.surface && ctx.surfaces?.get(item.surface)) {
@@ -1139,6 +2740,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     working: false,
     startedAt: null,
     loaded: false,
+    start: '', // the snapshot's conversation, and where it starts (`historyBefore`)
     ended: null,
     model: null,
     queue: [],
@@ -1147,6 +2749,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     surfaces: new Map(), // id -> {snap, owner}: the latest of each surface, drawn at its first call
     todo: null, // the agent's plan, its latest `todo` call
     state: null, // what the snapshot said of the agent: model, thinking level
+    before: null, // where to read what was said before the first item; null when nothing was
+    page: null, // the page of it asked for: {error}, set once it failed
+    older: [], // the items of pages that came, not drawn yet
+    prepended: 0, // how many of `items` came in pages
+    results: new Map(), // tool results whose call is in an earlier page, by call
   };
 
   function push(item) {
@@ -1207,10 +2814,18 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return verb ? { lead: verb, code: subject } : { lead: toolTitle(name), code: subject };
   }
 
-  // Its place in the history names it, the same in every snapshot.
+  // Its place in the history names it, the same in every snapshot, counted
+  // from the snapshot's first item: those of earlier pages are below 0.
   function customItem(m) {
-    return { kind: 'custom', id: `custom-${c.items.length}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+    return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
+
+  // The agent's messages are named too, for the thoughts the reader opens in
+  // them: by the snapshot's conversation and where it starts, so another one
+  // gives other names, and their place among themselves, which a notice only this
+  // page shows doesn't move. Those of earlier pages are below 0.
+  const says = (items) => items.filter((item) => item.kind === 'assistant').length;
+  const sayId = (n = says(c.items.slice(c.prepended))) => `say-${c.start}-${n}`;
 
   function userText(message) {
     const text = textOf(message.content);
@@ -1232,8 +2847,92 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.questions.set(req.id, q || { req, busy: false, error: '', done: false });
   }
 
+  // The items `messages` make, the first of them at place `at` of the
+  // history. A result whose call isn't here waits in `c.results` for the page
+  // that has it. A call with no result yet is running if `streaming`.
+  function itemsOf(messages, streaming, at) {
+    const items = [];
+    const results = new Map(c.results);
+    for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
+    const shown = new Set();
+    for (const m of messages) {
+      switch (m?.role) {
+        case 'user': {
+          const text = userText(m);
+          if (text != null) items.push({ kind: 'user', text, images: imagesOf(m.content) });
+          break;
+        }
+        case 'assistant': {
+          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          for (const block of Array.isArray(m.content) ? m.content : []) {
+            if (block?.type !== 'toolCall') continue;
+            const result = results.get(block.id);
+            shown.add(block.id);
+            items.push({
+              kind: 'tool', id: block.id, name: block.name, args: block.arguments || {},
+              status: result ? (result.isError ? 'failed' : 'done') : streaming ? 'running' : 'failed',
+              output: result ? textOf(result.content) : '',
+              images: result ? imagesOf(result.content) : [],
+              details: result?.details || null,
+            });
+          }
+          break;
+        }
+        case 'bashExecution':
+          items.push({ kind: 'shell', command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
+          break;
+        case 'custom':
+          if (m.display !== false && textOf(m.content).trim()) items.push(customItem(m));
+          break;
+        default:
+          break;
+      }
+    }
+    for (const id of shown) results.delete(id);
+    c.results = results;
+    const first = at ?? -items.length - c.prepended;
+    items.forEach((item, i) => {
+      if (item.kind === 'shell' || item.kind === 'custom') item.id = `${item.kind}-${first + i}`;
+    });
+    let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
+    for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
+    return items;
+  }
+
+  // Put `page` ({messages, historyBefore}), what was said right before the
+  // first item, ahead of it. What the session has now stays: the plan, each
+  // surface's latest state and where it is drawn, the latest action.
+  function prepend(page) {
+    const items = itemsOf(Array.isArray(page?.messages) ? page.messages : [], false);
+    const { surfaces, todo } = c;
+    c.surfaces = new Map();
+    for (const item of items) {
+      item.held = true;
+      if (item.kind !== 'tool') continue;
+      if (!c.tools.has(item.id)) c.tools.set(item.id, item);
+      noteTool(item);
+    }
+    for (const [id, known] of surfaces) {
+      delete c.surfaces.get(id)?.owner.surface;
+      c.surfaces.set(id, known);
+    }
+    c.todo = todo;
+    c.items.unshift(...items);
+    c.older.unshift(...items);
+    c.prepended += items.length;
+    if (c.streamIx != null) c.streamIx += items.length;
+    c.before = page?.historyBefore || null;
+    c.page = null;
+  }
+
   function loadSnapshot(snap) {
     c.items = [];
+    c.start = `${snap?.state?.sessionFile || ''}-${snap?.historyBefore || ''}`;
+    c.before = snap?.historyBefore || null;
+    c.page = null;
+    c.older = [];
+    c.prepended = 0;
+    c.results = new Map();
     c.tools.clear();
     c.streamIx = null;
     c.reset = true;
@@ -1243,44 +2942,18 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
-    const results = new Map();
-    for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
-    for (const m of messages) {
-      switch (m?.role) {
-        case 'user': {
-          const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
-          break;
-        }
-        case 'assistant': {
-          push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
-          for (const block of Array.isArray(m.content) ? m.content : []) {
-            if (block?.type !== 'toolCall') continue;
-            const result = results.get(block.id);
-            const tool = push({
-              kind: 'tool', id: block.id, name: block.name, args: block.arguments || {},
-              status: result ? (result.isError ? 'failed' : 'done') : streaming ? 'running' : 'failed',
-              output: result ? textOf(result.content) : '',
-              images: result ? imagesOf(result.content) : [],
-              details: result?.details || null,
-            });
-            c.tools.set(block.id, tool);
-            noteTool(tool);
-          }
-          break;
-        }
-        case 'bashExecution':
-          // Its place in the history names it, the same in every snapshot.
-          push({ kind: 'shell', id: `shell-${c.items.length}`, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
-          break;
-        case 'custom':
-          if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
-          break;
-        default:
-          break;
-      }
+    for (const item of itemsOf(messages, streaming, 0)) {
+      push(item);
+      if (item.kind !== 'tool') continue;
+      c.tools.set(item.id, item);
+      noteTool(item);
     }
     c.working = streaming;
+    // The host says how many wait, not which: none left is all it can tell.
+    if (snap?.state?.pendingMessageCount === 0) {
+      c.queue = [];
+      c.queuedPhotos = false;
+    }
     const entry = session();
     c.startedAt = c.working ? (entry?.state === 'working' && validTime(entry.since) && entry.since) || Date.now() : null;
     c.model = snap?.state?.model?.id || null;
@@ -1341,7 +3014,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -1350,7 +3023,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const update = r.assistantMessageEvent || {};
         if (c.streamIx == null) {
           // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', blocks: [], streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         const item = c.items[c.streamIx];
@@ -1365,7 +3038,12 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
             else item.blocks[at] = { type: 'text', text: update.delta || '' };
             break;
           case 'text_end': item.blocks[at] = { type: 'text', text: update.content || block.text || '' }; break;
-          case 'thinking_start': case 'thinking_delta': case 'thinking_end': item.blocks[at] = { type: 'thinking', text: '' }; break;
+          case 'thinking_start': item.blocks[at] = thoughtOf(''); break;
+          case 'thinking_delta':
+            if (block.type !== 'thinking') item.blocks[at] = thoughtOf(update.delta);
+            else if (!block.cut) item.blocks[at] = thoughtOf(block.text + (update.delta || ''));
+            break;
+          case 'thinking_end': item.blocks[at] = thoughtOf(update.content || (block.type === 'thinking' ? block.text : ''), true); break;
           default: break;
         }
         touch(item);
@@ -1417,6 +3095,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           touch(tool);
           noteTool(tool);
           if (r.isError) remember({ lead: `${toolTitle(tool.name)} failed`, code: toolSubject(tool.name, tool.args) });
+        } else if (c.before) {
+          // Its call is in an earlier page.
+          c.results.set(r.toolCallId, { ...r.result, isError: r.isError });
         }
         break;
       }
@@ -1429,7 +3110,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         }
         break;
       case 'queue_update':
-        c.queue = [...(r.steering || []), ...(r.followUp || [])].map(String);
+        c.queue = queueOf(r);
+        if (!c.queue.length) c.queuedPhotos = false;
         break;
       case 'auto_retry_start':
         push({ kind: 'notice', tone: 'warn', text: `Retrying (${r.attempt || 0}/${r.maxAttempts || 0}): ${r.errorMessage || 'provider error'}` });
@@ -1448,37 +3130,70 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered };
+  return { c, loadSnapshot, applyRecord, answered, prepend };
 }
 
-export function conversation(machineId, sessionId) {
+// The messages waiting behind a turn, as Pi's `queue_update` and `clear_queue`
+// list them, in delivery order; `type` is the command that queues each again.
+const queueOf = (r) => [['steer', r?.steering], ['follow_up', r?.followUp]]
+  .flatMap(([type, texts]) => (Array.isArray(texts) ? texts : []).map((text) => ({ type, text: String(text) })));
+
+// Where message `at` of the queue `shown` is in what `clear_queue` `returned`,
+// or -1 once delivered. The desktop's rule (gentle-core, message_queue.rs): Pi
+// delivers from the front of each queue and adds at its end, so what returns is
+// the shown one less its first ones; an equal text left behind isn't taken for it.
+function findQueued(returned, shown, at) {
+  const same = (list) => list.map((_, i) => i).filter((i) => list[i].type === shown[at].type);
+  const was = same(shown);
+  const now = same(returned);
+  let gone = 0;
+  while (!was.slice(gone).every((i, n) => returned[now[n]]?.text === shown[i].text)) gone += 1;
+  return now[was.indexOf(at) - gone] ?? -1;
+}
+
+export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
+  const mount = screen;
+  let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, prepend } = transcriptModel({
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
   });
   Object.assign(c, {
     linked: true,
     sending: false,
+    reloading: false, // `/reload` is restarting its agent
+    switching: false, // `/resume` asked for another conversation
+    replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
     asked: null, // the questions as last drawn
+    queueDrawn: null, // and the queue
+    editing: false, // an edit took the queue out and is putting the rest back
+    stopping: false, // Stop or Send now is on its way
+    queuedPhotos: false, // a photo sent from here may be in the queue
     stick: true, // the transcript follows its end until the reader scrolls up
   });
-  const expanded = new Set(); // the tool calls the reader opened, by id
+  const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
   const collapsedTools = new Set(); // the runs of calls the reader folded, by their first
   // The composer bar: what the agent runs with, and what the session's
   // Gentle Shell extension reports (null: not asked yet; `desktop` false:
   // the session has no extension that answers).
-  const bar = { model: null, thinking: null, levels: null, percent: null, stats: null, agents: null, jobs: null, changes: null, profiles: null, profile: null };
+  const bar = { model: null, thinking: null, levels: null, percent: null, stats: null, agents: null, jobs: null, changes: null, profile: null };
   const images = []; // {type, mimeType, data, url} waiting to be sent
+  const files = []; // {name, size, blob, path} waiting too; `path` once the session's machine has it
+  let sending = []; // those of them on their way
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
-      send: (changes, summary, spec) => command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) }),
+      send: async (changes, summary, spec) => {
+        // The surface on screen may be another conversation's by now.
+        if (c.switching || c.replaced) throw new Error(ui('switching'));
+        return command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) });
+      },
       expand: (title, build) => openSheet(title, build(), { full: true }),
     }),
   };
@@ -1488,6 +3203,10 @@ export function conversation(machineId, sessionId) {
   const title = h('h1', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
+  // Above the first item while the host has earlier ones: that they load, or
+  // why they didn't.
+  const earlier = h('div', { class: 'earlier' });
+  earlier.dataset.mark = '';
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
   // The working strip: only its words are a live region; the clock ticks outside it.
@@ -1497,7 +3216,7 @@ export function conversation(machineId, sessionId) {
   const stripNow = h('span', { class: 'now' });
   const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, elapsedText, stripNow);
   const stopError = h('p', { class: 'err', role: 'alert' });
-  const queued = h('ul', { class: 'queued', 'aria-label': 'Queued messages' });
+  const queued = h('section', { class: 'queued', 'aria-label': ui('queue_label') });
   const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off', oninput: () => {
     grow();
     drawAct();
@@ -1507,12 +3226,12 @@ export function conversation(machineId, sessionId) {
       send();
     }
   } });
-  const picker = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif', multiple: true, hidden: true, onchange: (e) => {
-    addImages([...e.target.files]);
+  const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => {
+    attach([...e.target.files]);
     e.target.value = '';
   } });
-  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': 'Attach images', onclick: () => picker.click() }, icon('clip'));
-  const thumbs = h('ul', { class: 'thumbs', 'aria-label': 'Images to send' });
+  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'), onclick: () => picker.click() }, icon('clip'));
+  const thumbs = h('ul', { class: 'thumbs', 'aria-label': ui('attachments') });
   const chips = h('div', { class: 'cbar', role: 'toolbar', 'aria-label': ui('bar_label'), onscroll: edge });
   const more = h('span', { class: 'more', 'aria-hidden': 'true' });
   const todoBar = h('button', { class: 'todo-pill', type: 'button', hidden: true, onclick: showTodo });
@@ -1520,7 +3239,7 @@ export function conversation(machineId, sessionId) {
   const act = h('button', { class: 'act', type: 'submit', 'aria-label': 'Send', onclick: (e) => {
     if (act.dataset.mode === 'stop') {
       e.preventDefault();
-      stop();
+      return stop();
     }
   } }, icon('up'));
   const sendError = h('p', { class: 'err', role: 'alert' });
@@ -1531,14 +3250,132 @@ export function conversation(machineId, sessionId) {
     h('div', { class: 'ft' }, attachButton, chips, more, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
-  screen.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+  mount.replaceChildren(
+    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
-    h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+    h('main', {},
+      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // Where the reader left the transcript: at its end (c.stick) or `gap` px
+  // above it, measured while it was `height` px tall and `width` px wide.
+  // That px distance holds while only the box's height changes (the
+  // keyboard, the composer growing). A new width (turning the phone) wraps
+  // the text again, so the same distance is another line: then `anchor`
+  // keeps the place instead, the child the box's bottom edge cut (the lowest
+  // one starting above it), `into` px into its `size` px, plus `below` px
+  // when the edge fell in the space after it.
+  let gap = 0;
+  let height = 0;
+  let width = 0;
+  let anchor = null; // { el, into, size, below }
+  let seen = 0; // its content's height when gap was last measured
+  let pending = false; // gap was kept while the box was too tall to show it
+  let resizedAt = -Infinity; // when the transcript's box last changed size
+  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let dragging = false; // a finger or pointer is on it right now
+  let scrolledAt = -Infinity; // when it last scrolled
+  const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
+  // scrollHeight is never below the box, so it is the content's height only
+  // while the content is taller. While it all fits, there is no position to
+  // measure: keep the last one.
+  const scrolls = () => tx.scrollHeight > tx.clientHeight;
+  const boxed = () => tx.clientHeight === height && tx.clientWidth === width;
+  const place = () => {
+    pending = !scrolls();
+    if (pending) return;
+    gap = fromEnd();
+    seen = tx.scrollHeight;
+  };
+  // Where the box's top edge is on screen: children's boxes are measured from it.
+  const origin = () => tx.getBoundingClientRect().top + (tx.clientTop || 0);
+  // A child's box on screen, or null while it takes no room (hidden, folded).
+  const boxOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.bottom > r.top ? r : null;
+  };
+  // The child the bottom edge cuts: a binary search by position, so a scroll
+  // reads a few boxes, not all. A child that takes no room is skipped for the
+  // next one that does.
+  const cutAt = () => {
+    const kids = tx.children;
+    const edge = origin() + tx.clientHeight;
+    let lo = 0;
+    let hi = kids.length - 1;
+    let found = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      let i = mid;
+      let r = boxOf(kids[i]);
+      while (!r && i < hi) r = boxOf(kids[++i]);
+      if (!r) hi = mid - 1;
+      else if (r.top < edge) {
+        found = { el: kids[i], into: Math.min(edge, r.bottom) - r.top, size: r.bottom - r.top, below: Math.max(0, edge - r.bottom) };
+        lo = i + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  };
+  const measure = () => {
+    width = tx.clientWidth;
+    place();
+    if (!pending) anchor = cutAt();
+  };
+  // After a new width: the anchor cut at the same share of its new height,
+  // plus the same px below it. False when it is gone or takes no room.
+  const restore = () => {
+    if (anchor?.el.parentNode !== tx) return false;
+    const r = boxOf(anchor.el);
+    if (!r) return false;
+    const top = r.top - origin() + tx.scrollTop;
+    const size = r.bottom - r.top;
+    tx.scrollTop = Math.round(top + (anchor.into * size) / anchor.size + anchor.below - tx.clientHeight);
+    place();
+    return true;
+  };
+  // What was appended since the content was last measured went below the
+  // reader: lines that arrived while it all fitted were not seen.
+  const grown = () => {
+    gap += Math.max(0, tx.scrollHeight - seen);
+    seen = tx.scrollHeight;
+    // Still kept while the box is too tall to scroll back to it.
+    pending = gap > tx.scrollHeight - tx.clientHeight;
+  };
+  // New lines below the reader. If the box changed size in the same frame, or
+  // the place was kept while it all fitted, fromEnd() is not where the reader
+  // is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
+    else if (scrolls() && (pending || !boxed())) grown();
+    else if (boxed()) measure();
+    else pending = true;
+  };
+  // Back where the reader was after the box changed size: at the end, as far
+  // above it as before, or, after a new width, on the same line of the anchor.
+  // That puts no new anchor down, so turning back returns to the first place.
+  const hold = () => {
+    const turned = tx.clientWidth !== width;
+    height = tx.clientHeight;
+    width = tx.clientWidth;
+    if (!scrolls()) pending = true;
+    else if (c.stick) seen = tx.scrollHeight;
+    else if (turned && restore()) return;
+    else grown();
+    tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
+  };
+  // Change what is above the reader without moving what they read: it stays
+  // as far from the end. If it all fitted, it stays at the end.
+  const keepPlace = (change) => {
+    const fitted = !scrolls();
+    const was = tx.scrollHeight;
+    const end = was - tx.scrollTop;
+    change();
+    const grew = tx.scrollHeight - was;
+    // Set only when it must move: iOS ends a fling whose scroll is set.
+    if (!grew) return;
+    tx.scrollTop = tx.scrollHeight - end;
+    if (fitted) measure();
+    else seen += grew;
   };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
@@ -1548,15 +3385,72 @@ export function conversation(machineId, sessionId) {
       ? top - viewport.top : Math.max(0, bottom - viewport.bottom);
     if (!delta) return;
     tx.scrollTop += delta;
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+    measure();
+    c.stick = gap < 80;
   }
-  tx.addEventListener('scroll', () => {
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+  // A scroll the reader made moves the stick; one the resize made does not:
+  // while the keyboard slides, iOS clamps and resets the transcript's scroll
+  // (to its very start, #1338), and reading that as the reader scrolling up
+  // would stop it following its end. Such a scroll puts the transcript back.
+  // A drag that began before the resize is still the reader's, and so is the
+  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // drag lasts from touchstart to touchend: the browser cancels its pointer
+  // (pointercancel) as soon as the native pan takes over, with the finger still
+  // down, so pointer events only track a mouse or a pen.
+  // A mouse can leave the transcript before release. Listen in capture phase
+  // rather than capturing the pointer, which would retarget clicks on links.
+  let dragPointer = null;
+  const release = (e) => {
+    if (dragPointer === null || e.pointerId !== dragPointer) return;
+    dragPointer = null;
+    dragging = false;
+    touchedAt = Date.now();
+  };
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', release, true);
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel']) {
+    const down = name === 'touchstart' || name === 'pointerdown';
+    const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
+    const pointer = name.startsWith('pointer');
+    tx.addEventListener(name, (e) => {
+      touchedAt = Date.now();
+      if (pointer && e?.pointerType === 'touch') return;
+      if (down) {
+        dragging = true;
+        dragPointer = pointer ? e.pointerId : null;
+      } else if (up) dragging = false;
+    }, { passive: true });
+  }
+  // Wait for a completed tap, not touchstart: a pan or long press is not
+  // a request to dismiss the keyboard. Leave controls and selections alone.
+  tx.addEventListener('click', (e) => {
+    if (document.activeElement !== input || e.defaultPrevented) return;
+    if (e.target.closest('a, button, input, textarea, select, label, summary, [role="button"], [contenteditable], [tabindex]')) return;
+    if (document.getSelection()?.isCollapsed === false) return;
+    input.blur();
   });
-  // A question card, the keyboard or a new line resizing the transcript.
+  tx.addEventListener('scroll', () => {
+    scrolledAt = Date.now();
+    const noInput = !dragging && touchedAt < resizedAt;
+    const settling = Date.now() - resizedAt < 500 && noInput;
+    if (!boxed() || settling) return hold();
+    // A late event at the clamped top is not a new reader position.
+    if (pending && tx.scrollTop === 0 && noInput) return;
+    height = tx.clientHeight;
+    measure();
+    c.stick = gap < 80;
+    nearTop();
+  });
+  // An image that loads makes its message taller, with no scroll to say so.
+  tx.addEventListener('load', () => {
+    if (!c.stick && !pending && boxed()) measure();
+  }, true);
+  // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
-    follow();
+    resizedAt = Date.now();
+    hold();
     edge();
+    nearTop();
   });
   resized.observe(tx);
 
@@ -1577,11 +3471,66 @@ export function conversation(machineId, sessionId) {
 
   const isWorking = () => (c.loaded ? c.working : meta().session?.state === 'working');
 
+  // -- earlier messages
+
+  // Within a screen of the first item, read the page before it. Nothing is
+  // read before that, nor again by itself once it failed.
+  function nearTop() {
+    if (c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
+  }
+
+  async function loadEarlier() {
+    if (left || c.ended || c.gone || c.switching || c.replaced) return;
+    // A new snapshot forgets it, and what it brings then is dropped.
+    const page = { error: null };
+    c.page = page;
+    schedule();
+    try {
+      placeEarlier(page, (await command({ type: 'get_earlier_history', before: c.before }))?.data);
+    } catch (error) {
+      page.error = error.message;
+      schedule();
+    }
+  }
+
+  // iOS drops or replays a fling whose scroll is set under it, so the page
+  // goes in once the reader's finger and its momentum rest.
+  function placeEarlier(page, data) {
+    if (left || c.page !== page) return;
+    if (dragging || (!c.stick && Date.now() - scrolledAt < 150)) {
+      setTimeout(() => placeEarlier(page, data), 150);
+      return;
+    }
+    prepend(data);
+    schedule();
+  }
+
+  // What it says, '' when it isn't there.
+  function earlierMark() {
+    if (!c.before || c.ended || c.gone) return '';
+    return c.page?.error ? `failed: ${c.page.error}` : c.page ? 'loading' : 'more';
+  }
+
+  function drawEarlier() {
+    const mark = earlierMark();
+    if (!mark) earlier.remove();
+    else if (tx.children[0] !== earlier) tx.insertBefore(earlier, tx.children[0] ?? null);
+    if (earlier.dataset.mark === mark) return;
+    earlier.dataset.mark = mark;
+    earlier.replaceChildren();
+    if (c.page?.error) {
+      append(earlier, [h('p', { class: 'err', role: 'alert' }, ui('history_failed', { error: c.page.error })),
+        h('button', { class: 'btn sec small', type: 'button', onclick: loadEarlier }, ui('history_retry'))]);
+    } else if (c.page) {
+      append(earlier, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('history_loading')));
+    }
+  }
+
   // -- view
 
   let frame = 0;
   function schedule() {
-    if (!frame) frame = requestAnimationFrame(flush);
+    if (!left && !frame) frame = requestAnimationFrame(flush);
   }
 
   // Consecutive tool calls are one tight group: their position says where its
@@ -1599,16 +3548,17 @@ export function conversation(machineId, sessionId) {
       if (run.length > 1) {
         const running = run.filter((el) => has(el, 'running')).length;
         const done = run.filter((el) => has(el, 'done')).length;
-        const id = run[0].querySelector('.tool-detail')?.id || '';
-        const shut = collapsedTools.has(id);
+        // A page can put earlier calls ahead of the one it was folded by.
+        const ids = (collapsedTools.size ? run : [run[0]]).map((el) => el.querySelector('.tool-detail')?.id || '');
+        const shut = ids.some((id) => collapsedTools.has(id));
         for (const el of run) el.classList.toggle('collapsed', shut);
         run[0].before(h('button', {
           class: 'steps', type: 'button', 'aria-expanded': String(!shut),
           onclick: () => {
-            const opened = collapsedTools.delete(id);
-            if (!opened) collapsedTools.add(id);
+            if (shut) for (const id of ids) collapsedTools.delete(id);
+            else collapsedTools.add(ids[0]);
             groupTools();
-            if (opened) reveal(run[0], run.at(-1));
+            if (shut) reveal(run[0], run.at(-1));
           },
         }, h('span', { class: 'lbl' }, ui('steps', { n: run.length }), ' ',
         h('span', { class: 'm' }, `· ${ui('steps_done', { n: done })}${running ? ` · ${ui('steps_running', { n: running })}` : ''}`)),
@@ -1622,16 +3572,29 @@ export function conversation(machineId, sessionId) {
     frame = 0;
     if (c.reset) {
       c.stick = true;
+      const focused = focusedThought(tx);
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
-      if (c.loaded && !c.items.length && !c.ended) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
+      focusThought(tx, focused);
+      if (c.loaded && !c.items.length && !c.ended && !c.before) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
       c.reset = false;
+      drawEarlier();
     } else {
+      if (c.older.length || earlier.dataset.mark !== earlierMark()) {
+        keepPlace(() => {
+          const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
+          for (const item of c.older) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
+          drawEarlier();
+          groupTools();
+        });
+      }
       tx.querySelector(':scope > .line.first')?.remove();
       for (const item of c.dirty) {
         const node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
+          const focused = focusedThought(item.el);
           item.el.replaceWith(node);
+          focusThought(node, focused);
         } else {
           tx.append(node);
         }
@@ -1639,8 +3602,11 @@ export function conversation(machineId, sessionId) {
       }
     }
     c.dirty.clear();
+    c.older = [];
+    if (c.replaced === 'loaded') c.replaced = null;
     groupTools();
     drawChrome();
+    nearTop();
   }
 
   function drawHeader() {
@@ -1698,15 +3664,20 @@ export function conversation(machineId, sessionId) {
   }
 
   function drawChrome() {
+    if (left) return;
     drawHeader();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
     const over = Boolean(c.ended) || c.gone;
     const working = isWorking() && !over;
     const waits = [...c.questions.values()].some((q) => !q.done);
-    // Working, or a question waiting: the screen says what it is about to do.
-    // Not once the session is over: the card above the composer says why.
-    strip.hidden = !working && !(waits && !over);
+    // Working, as the Inbox says it too (a subagent or a background process
+    // the agent waits on, with no turn running), or a question waiting: the
+    // screen says what it is about to do. Not once the session is over: the
+    // card above the composer says why. Nor once the host goes quiet or the
+    // machine is out of reach: the Inbox no longer says Working then.
+    const busy = working || (meta().session?.state === 'working' && !over && !off && !isStale());
+    strip.hidden = !busy && !(waits && !over);
     strip.classList.toggle('waits', waits);
     const mark = waits ? 'needs' : 'working';
     if (stripIcon.dataset.mark !== mark) {
@@ -1729,7 +3700,7 @@ export function conversation(machineId, sessionId) {
       c.asked = asked;
       refill(asks, [...c.questions.values()].map(askCard));
     }
-    refill(queued, c.queue.map((text) => h('li', {}, `Queued · ${firstLine(text, 120)}`)));
+    drawQueue(working && !off);
     drawTodo();
     drawBar();
 
@@ -1742,10 +3713,33 @@ export function conversation(machineId, sessionId) {
     follow();
   }
 
+  // Redrawn only when it changes: a tap isn't lost while records stream in.
+  function drawQueue(live) {
+    const can = live && !c.stopping && !c.editing && !c.sending;
+    const drawn = JSON.stringify([c.queue, can, c.queuedPhotos]);
+    if (drawn === c.queueDrawn) return;
+    c.queueDrawn = drawn;
+    const shown = c.queue; // what a tap edits, though records move the queue before the next draw
+    const n = shown.length;
+    refill(queued, n ? [
+      h('div', { class: 'qhead' }, h('span', {}, ui('queue_count', { n })),
+        can ? h('button', { class: 'ghost', type: 'button', 'data-key': 'queue-send', onclick: () => stop(true) }, icon('up'), ui('queue_send_now')) : null),
+      can && c.queuedPhotos ? h('p', { class: 'hint' }, ui('queue_photos')) : null,
+      h('ul', {}, shown.map(({ text }, at) => {
+        const sent = splitFiles(text);
+        const says = firstLine(sent.text || sent.files.map(basename).join(', '), 120);
+        const line = h('span', { class: 'qt' }, says);
+        return h('li', {}, can
+          ? h('button', { type: 'button', 'data-key': `queue-${at}`, 'aria-label': ui('queue_edit_label', { text: says }), onclick: () => editQueued(shown, at) }, line, h('span', { class: 'qe' }, ui('queue_edit')))
+          : line);
+      })),
+    ] : []);
+  }
+
   function drawAct() {
     const { machine } = meta();
     const blocked = Boolean(c.ended) || c.gone || machine?.status === 'unreachable';
-    const empty = !input.value.trim() && !images.length;
+    const empty = !input.value.trim() && !images.length && !files.length;
     const working = isWorking() && !blocked;
     // Approve and Deny are the screen's one primary while a question waits.
     const waits = [...c.questions.values()].some((q) => !q.done);
@@ -1754,12 +3748,13 @@ export function conversation(machineId, sessionId) {
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' && (blocked || c.sending);
+    act.disabled = mode === 'send' ? blocked || c.sending || c.switching || Boolean(c.replaced) || c.editing || c.stopping : c.stopping || c.editing;
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
   }
 
   function tick() {
+    takeUnsent();
     elapsedText.textContent = isWorking() && c.startedAt ? elapsed(Date.now() - c.startedAt) : '';
   }
 
@@ -1831,36 +3826,306 @@ export function conversation(machineId, sessionId) {
 
   async function send() {
     const text = input.value.trim();
-    if ((!text && !images.length) || c.sending || input.disabled) return;
-    const steer = isWorking();
+    const attached = images.length > 0 || files.length > 0;
+    if ((!text && !attached) || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
+    // Alone, as on the desktop; with anything more it is a message.
+    if (!attached && text === '/resume') return showResume();
+    if (!attached && text === '/reload') return reload();
+    // Those of a send that failed and those added meanwhile.
+    if (tooMuch(files)) {
+      sendError.textContent = ui('files_limit', { name: files.at(-1).name });
+      return;
+    }
     c.sending = true;
+    c.sendingText = text;
     sendError.textContent = '';
     drawChrome();
     const sent = images.slice();
-    const cmd = { type: steer ? 'steer' : 'prompt', message: text };
-    if (sent.length) cmd.images = sent.map(({ type, mimeType, data }) => ({ type, mimeType, data }));
+    sending = files.slice();
+    drawThumbs();
     try {
-      await command(cmd);
+      for (const file of sending) {
+        if (!files.includes(file)) continue;
+        try {
+          file.path ??= await saveFile(file);
+        } catch (error) {
+          if (files.includes(file)) throw error; // removed meanwhile, it isn't missed
+        }
+      }
+      sending = sending.filter((file) => files.includes(file)); // one may have been removed meanwhile
+      if (text || sent.length || sending.length) {
+        // Asked once they are saved: the turn may have ended, or begun, while
+        // they were.
+        const steer = !left && isWorking();
+        const cmd = { type: steer ? 'steer' : 'prompt', message: sending.length ? withFiles(text, sending.map(({ path }) => path)) : text };
+        // Nobody tells a page that left whether a turn runs: Pi decides.
+        if (left) cmd.streamingBehavior = 'steer';
+        if (sent.length) cmd.images = sent.map(({ type, mimeType, data }) => ({ type, mimeType, data }));
+        await command(cmd);
+        if (steer && sent.length) c.queuedPhotos = true;
+      }
       if (input.value.trim() === text) input.value = '';
       images.splice(0, images.length, ...images.filter((x) => !sent.includes(x)));
-      drawThumbs();
+      files.splice(0, files.length, ...files.filter((x) => !sending.includes(x)));
       grow();
     } catch (error) {
       sendError.textContent = error.message;
+      if (left) keepUnsent(text, sending.filter((file) => files.includes(file)));
     }
+    sending = [];
+    drawThumbs();
     c.sending = false;
+    c.sendingText = null;
     drawChrome();
   }
 
-  async function stop() {
-    act.disabled = true;
-    stopError.textContent = '';
+  // Keep `file` on the session's machine for its agent: its path there.
+  async function saveFile({ name, size, blob }) {
+    const url = size ? await dataUrl(blob, ui('file_unreadable', { name })) : ''; // an empty one has no data to cut out
     try {
-      await request('api/command', { machine: machineId, session: sessionId, command: { type: 'abort' } });
+      return (await command({ type: 'save_file', name, data: url.slice(url.indexOf(',') + 1) })).data.path;
     } catch (error) {
-      stopError.textContent = `Couldn't stop it: ${error.message}`;
+      // A server from before it hands the command to the agent.
+      if (/^unknown command\b/i.test(error.message)) throw new Error(ui('files_unsupported', { machine: meta().machine?.name || ui('its_machine') }));
+      throw error;
     }
+  }
+
+  // Put `texts` in the composer ahead of the draft, a blank line apart. With
+  // the screen left, they wait for the session's next one.
+  function putAhead(texts) {
+    if (left) {
+      const id = key(machineId, sessionId);
+      if (texts.length) state.unsent.set(id, [...(state.unsent.get(id) || []), ...texts]);
+      return;
+    }
+    input.value = joined([...texts, input.value]);
+    grow();
+  }
+
+  // Keep `text` for the session's next screen, with those of its `attached`
+  // files its machine has already.
+  function keepUnsent(text, attached) {
+    const paths = attached.filter(({ path }) => path).map(({ path }) => path);
+    if (text.trim() || paths.length) putAhead([paths.length ? withFiles(text, paths) : text]);
+  }
+
+  // What this session's last screen was left with, unsent. It may still arrive
+  // while this one is open: Pi refuses a text after the other was left.
+  function takeUnsent() {
+    const id = key(machineId, sessionId);
+    const texts = state.unsent.get(id);
+    if (left || !texts || c.sending) return; // the text on its way is still in the composer
+    state.unsent.delete(id);
+    putAhead(texts);
     drawAct();
+  }
+
+  // Take every queued message out: Pi can't take one, and gives texts only.
+  const clearQueue = async () => queueOf((await command({ type: 'clear_queue' }))?.data);
+
+  // Queue `messages` again in their order; the texts refused are returned.
+  async function requeue(messages) {
+    const refused = [];
+    for (const { type, text } of messages) {
+      try {
+        await command({ type, message: text });
+      } catch (error) {
+        refused.push(text);
+        stopError.textContent = error.message;
+      }
+    }
+    return refused;
+  }
+
+  // Edit message `at` of the queue `shown` without stopping the turn, as the desktop
+  // does: it goes to the composer and the others are queued again. Once the
+  // turn is over nothing is sent unasked, so they all wait in the composer.
+  async function editQueued(shown, at) {
+    if (c.editing || c.stopping || c.sending || c.switching || c.replaced) return;
+    const before = c.queue;
+    c.editing = true;
+    c.queue = [];
+    stopError.textContent = '';
+    drawChrome();
+    try {
+      const returned = await clearQueue();
+      const found = findQueued(returned, shown, at);
+      const others = returned.filter((_, i) => i !== found);
+      if (left) {
+        putAhead(await requeue(returned)); // no composer left to edit it in
+        return;
+      }
+      if (found < 0) stopError.textContent = ui('queue_gone');
+      const edited = found < 0 ? [] : [returned[found].text];
+      if (isWorking()) {
+        putAhead(edited);
+        putAhead(await requeue(others));
+      } else putAhead([...edited, ...others.map(({ text }) => text)]);
+      if (edited.length) input.focus();
+    } catch (error) {
+      if (!c.queue.length && isWorking()) c.queue = before;
+      stopError.textContent = error.message;
+    }
+    c.editing = false;
+    drawChrome();
+  }
+
+  // Stop the turn. What was queued for it comes out first, or Pi would go on
+  // with it, and waits in the composer; `sendQueued` (Send now) sends it as a
+  // new prompt instead, once the turn has stopped.
+  async function stop(sendQueued = false) {
+    if (c.stopping || c.editing || c.sending) return;
+    c.stopping = true;
+    stopError.textContent = '';
+    drawChrome();
+    // A queue that can't be taken out stays: Pi goes on with it, nothing is lost.
+    const messages = await clearQueue().catch((error) => {
+      if (sendQueued) stopError.textContent = error.message;
+      return [];
+    });
+    const texts = messages.map(({ text }) => text);
+    let kept = texts;
+    let stopped = false;
+    try {
+      await command({ type: 'abort' });
+      stopped = true;
+      if (sendQueued && texts.length) {
+        await command({ type: 'prompt', message: joined(texts) });
+        kept = [];
+      }
+    } catch (error) {
+      stopError.textContent = stopped ? error.message : `Couldn't stop it: ${error.message}`;
+    }
+    putAhead(left && kept.length ? await requeue(messages) : kept);
+    c.stopping = false;
+    drawChrome();
+  }
+
+  // Clear the composer of the command it ran, unless it was edited since.
+  function ran(name) {
+    if (input.value.trim() === name) input.value = '';
+    grow();
+  }
+
+  // `/reload`: the session's agent starts again as it was. Its old stream ends
+  // on the way, which is not the session's end.
+  async function reload() {
+    sendError.textContent = '';
+    if (isWorking()) {
+      sendError.textContent = ui('busy');
+      return;
+    }
+    c.sending = true;
+    c.sendingText = '/reload';
+    c.reloading = true;
+    drawChrome();
+    try {
+      await request('api/restart', { machine: machineId, session: sessionId });
+      ran('/reload');
+      live.reopen();
+    } catch (error) {
+      sendError.textContent = ui('reload_failed', { error: error.message });
+    }
+    c.sending = false;
+    c.sendingText = null;
+    c.reloading = false;
+    drawChrome();
+  }
+
+  // `/resume`: the past conversations of the session's folder, newest first,
+  // as its Gentle Shell lists them; the one chosen replaces this one.
+  async function showResume() {
+    sendError.textContent = '';
+    const sheet = openSheet(ui('resume_title'), []);
+    const list = h('ul', { class: 'opts' });
+    const note = h('p', { class: 'loading', role: 'status' });
+    const problem = h('p', { class: 'err', role: 'alert' });
+    const older = h('button', { class: 'btn sec', type: 'button', hidden: true, onclick: () => load() }, ui('resume_older'));
+    append(sheet.body, [problem, list, note, older]);
+    // Above the list, and in view however far down the reader is.
+    const fail = (text) => {
+      problem.textContent = text;
+      problem.scrollIntoView?.({ block: 'nearest' });
+    };
+    let cursor = null;
+    const entries = [];
+    // Only a fresh snapshot shows the conversation the session has now, and
+    // nothing is sent to it before it is drawn.
+    const replaced = () => {
+      c.replaced = 'waiting';
+      live.reopen();
+    };
+
+    async function choose(entry) {
+      if (c.switching) return;
+      problem.textContent = '';
+      if (!entry.current) {
+        if (isWorking()) {
+          fail(ui('busy'));
+          return;
+        }
+        c.switching = true;
+        drawChrome();
+        try {
+          const result = await ask('switch_session', { scope: 'project', id: entry.id });
+          if (result?.cancelled) {
+            fail(ui('resume_cancelled'));
+            return;
+          }
+          if (result?.changed) {
+            expanded.clear();
+            replaced();
+          }
+        } catch (error) {
+          fail(ui('resume_failed', { error: error.message }));
+          // Not refused but unanswered: it may have switched all the same, so
+          // none of them is known to be the current one.
+          if (error.status !== 200) {
+            expanded.clear();
+            replaced();
+            for (const known of entries) known.current = false;
+            list.replaceChildren(...entries.map(row));
+          }
+          return;
+        } finally {
+          c.switching = false;
+          drawChrome();
+        }
+      }
+      ran('/resume');
+      drawChrome();
+      sheet.close();
+    }
+
+    const row = (entry) => h('li', {}, h('button', {
+      class: `opt compact${entry.current ? ' on' : ''}`, type: 'button', 'aria-current': entry.current ? 'true' : null,
+      onclick: () => choose(entry),
+    }, h('span', { class: 'ol' }, h('b', {}, entry.name || entry.firstMessage),
+      h('span', { class: 'd' }, [entry.current ? ui('resume_current') : '', ago(entry.modified),
+        entry.messageCount != null ? ui('resume_messages', { n: entry.messageCount }) : ''].filter(Boolean).join(' · '))),
+    entry.current ? icon('check', 'go') : null));
+
+    async function load() {
+      older.hidden = true;
+      problem.textContent = '';
+      note.hidden = false;
+      note.replaceChildren(icon('spin', 'spin'), ui('resume_loading'));
+      try {
+        const page = await ask('list_sessions', cursor ? { scope: 'project', cursor } : { scope: 'project' });
+        cursor = page?.nextCursor || null;
+        const found = page?.sessions || [];
+        entries.push(...found);
+        list.append(...found.map(row));
+        note.hidden = list.childNodes.length > 0;
+        note.replaceChildren(ui('resume_empty'));
+      } catch (error) {
+        note.hidden = true;
+        fail(ui('resume_list_failed', { error: error.message }));
+      }
+      older.hidden = !cursor;
+    }
+    await load();
   }
 
   // -- closing
@@ -1868,24 +4133,12 @@ export function conversation(machineId, sessionId) {
   function askClose() {
     const { machine, session } = meta();
     const name = session?.title?.trim() || basename(session?.cwd) || ui('this_session');
-    const error = h('p', { class: 'err', role: 'alert' });
-    const go = h('button', { class: 'btn danger', type: 'button', onclick: async () => {
-      go.disabled = true;
-      error.textContent = '';
-      try {
-        await request('api/close', { machine: machineId, session: sessionId });
-        sheet.close();
-        location.hash = '#/';
-      } catch (err) {
-        error.textContent = err.message;
-        go.disabled = false;
-      }
-    } }, ui('close_confirm'));
-    const sheet = openSheet(ui('close_title'), [
-      h('p', { class: 'msg' }, ui('close_body', { name, machine: machine?.name || ui('its_machine') })),
-      h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')), go),
-      error,
-    ]);
+    const sheet = confirmSessionClose(machine, name, async () => {
+      await request('api/close', { machine: machineId, session: sessionId });
+      if (left) return;
+      sheet.close();
+      location.hash = closeHref;
+    });
   }
 
   // The header's one quiet button: where this session is, and the way to close it.
@@ -1906,37 +4159,52 @@ export function conversation(machineId, sessionId) {
     ]);
   }
 
-  // -- images
+  // -- images and files
 
-  async function addImages(files) {
+  // An image travels in the message; any other file is saved on Send.
+  async function attach(picked) {
     sendError.textContent = '';
-    for (const file of files) {
+    const problems = [];
+    for (const blob of picked) {
+      if (!IMAGE_TYPES.has(blob.type)) {
+        const file = { name: blob.name || 'file', size: blob.size, blob };
+        if (tooMuch([...files.filter((x) => !sending.includes(x)), file])) problems.push(ui('files_limit', { name: file.name }));
+        else files.push(file);
+        continue;
+      }
       try {
-        images.push(await readImage(file));
+        images.push(await readImage(blob));
       } catch (error) {
-        sendError.textContent = error.message;
+        problems.push(error.message);
       }
     }
+    if (problems.length) sendError.textContent = problems.join(' ');
     drawThumbs();
   }
 
   function paste(e) {
-    const files = [...(e.clipboardData?.items || [])].filter((x) => x.kind === 'file' && x.type.startsWith('image/')).map((x) => x.getAsFile()).filter(Boolean);
-    if (!files.length) return;
+    const pasted = [...(e.clipboardData?.items || [])].filter((x) => x.kind === 'file').map((x) => x.getAsFile()).filter(Boolean);
+    if (!pasted.length) return;
     // Text copied with an image (a page, a sheet) still pastes as text.
     if (!e.clipboardData.getData('text/plain')) e.preventDefault();
-    addImages(files);
+    attach(pasted);
   }
 
   function drawThumbs() {
-    refill(thumbs, images.map((img, i) => h('li', {},
+    refill(thumbs, [...images.map((img, i) => h('li', {},
       h('img', { src: img.url, alt: `Image ${i + 1}` }),
       h('button', { class: 'x', type: 'button', 'aria-label': `Remove image ${i + 1}`, onclick: () => {
         images.splice(i, 1);
         drawThumbs();
-      } }, icon('x')))));
-    thumbs.hidden = !images.length;
-    // A photo is something to send: Send, not Stop, while the agent works.
+      } }, icon('x')))), ...files.map((file) => h('li', { class: 'doc' },
+      icon('file'),
+      h('span', { class: 'dn' }, h('b', { title: file.name }, file.name), h('span', {}, sending.includes(file) ? ui('file_sending') : sizeText(file.size))),
+      h('button', { class: 'x', type: 'button', 'aria-label': ui('file_remove', { name: file.name }), onclick: () => {
+        files.splice(files.indexOf(file), 1);
+        drawThumbs();
+      } }, icon('x'))))]);
+    thumbs.hidden = !images.length && !files.length;
+    // A photo or a file is something to send: Send, not Stop, while the agent works.
     drawAct();
   }
 
@@ -1968,6 +4236,7 @@ export function conversation(machineId, sessionId) {
       h('span', { class: 'pill' }, icon(iconName), h('span', {}, text)));
   }
 
+  let profileChip = null;
   function drawBar() {
     const model = bar.model || c.state?.model;
     const thinking = bar.thinking ?? c.state?.thinkingLevel;
@@ -1976,7 +4245,9 @@ export function conversation(machineId, sessionId) {
     if (thinking) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
     items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
     {
-      items.push(chip('profile', bar.profile || 'Profile', 'Profiles', showProfiles));
+      const unsaved = unsavedProfiles(machineId).length > 0;
+      profileChip = chip('profile', bar.profile || ui('profiles_chip'), ui(unsaved ? 'profiles_chip_unsaved' : 'profiles_title'), showProfiles, unsaved ? 'warn' : '');
+      items.push(profileChip);
       const running = (bar.agents || []).filter(isLiveAgent).length;
       items.push(chip('agents', bar.agents ? `${running || bar.agents.length}` : '…', `Subagents: ${bar.agents ? bar.agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
       const jobsRunning = (bar.jobs || []).filter(isLiveJob).length;
@@ -2021,13 +4292,17 @@ export function conversation(machineId, sessionId) {
     if (jobs !== undefined) bar.jobs = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
     const changes = await read('get_changes');
     if (changes !== undefined) bar.changes = changes || { files: [], roots: [] };
-    const profiles = await read('get_config', { store: 'profiles' });
-    if (profiles !== undefined) {
-      bar.profiles = profileList(profiles);
-      bar.profile = bar.profiles.active || bar.profile;
-    }
+    await readProfile(); // it draws the bar
     desktopBusy = false;
+  }
+
+  // The profile this session uses, never the default for new ones. One that
+  // can't be read keeps the last known.
+  async function readProfile() {
+    const binding = await latest(() => ask('get_profile_binding').catch(() => null));
+    if (binding) bar.profile = binding.profile || null;
     drawBar();
+    return bar.profile;
   }
 
   function refreshAll() {
@@ -2130,53 +4405,27 @@ export function conversation(machineId, sessionId) {
     ]);
   }
 
-  async function showProfiles() {
-    const of = profilesOf(meta().machine);
-    const sheet = openSheet(of.title, h('p', { class: 'loading' }, icon('spin', 'spin'), of.loading));
-    const failed = (error) => h('p', { class: 'err' }, of.failed(error.message));
-    try {
-      const list = profileList(await ask('get_config', { store: 'profiles' }));
-      bar.profiles = list;
-      const apply = async (name, confirmation) => {
-        const result = await ask('apply_profile', confirmation ? { profile: name, mode: 'session', confirmation } : { profile: name, mode: 'session' });
-        const confirm = result?.status === 'confirmation_required' ? result.confirmation : null;
-        if (confirm?.token && !confirmation) {
-          refill(sheet.body, [
-            h('p', { class: 'msg' }, h('b', {}, confirm.title || 'Apply this profile?'), h('br', {}), confirm.message || ''),
-            h('div', { class: 'acts' },
-              h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, 'Cancel'),
-              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(failed(error))) }, 'Apply')),
-          ]);
-          return;
-        }
-        // `applied` or `not_applied`, with the notes that say why.
-        const applied = result?.status !== 'not_applied';
-        if (applied) bar.profile = name;
-        const notes = result?.notes || [];
-        refill(sheet.body, [
-          h('p', { class: 'msg' }, applied ? of.using(name) : `“${name}” was not applied.`),
-          notes.map((n) => h('p', { class: `line ${n.level === 'warning' ? 'warn' : ''}` }, n.text)),
-        ]);
-        refreshAgent();
-        drawBar();
-      };
-      const row = (name) => ({
-        // The search reads the name and the summary the row already shows.
-        text: `${name} ${list.summary(name)}`,
-        node: h('li', {}, h('button', {
-          class: `opt compact${name === list.active ? ' on' : ''}`, type: 'button',
-          onclick: () => apply(name).catch((error) => sheet.body.append(failed(error))),
-        }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null)),
-      });
-      refill(sheet.body, list.names.length
-        ? searchable({
-          search: 'Search profiles', noun: 'profiles', headline: 'No profile matches', every: 'Show every profile',
-          groups: [{ rows: list.names.map(row) }],
-        })
-        : h('p', { class: 'hint' }, of.empty));
-    } catch (error) {
-      refill(sheet.body, failed(error));
-    }
+  function usesProfile(name) {
+    bar.profile = name;
+    refreshAgent();
+  }
+
+  function showProfiles() {
+    // This session may have been left meanwhile, and entered again; its unsaved
+    // edits show in every session of the machine.
+    const onScreen = (its) => (its ? view : { usesProfile, readProfile, drawBar });
+    const again = () => onScreen(view?.session === key(machineId, sessionId));
+    profilesSheet({
+      machine: meta().machine || { id: machineId },
+      session: sessionId,
+      ask,
+      readModels: async () => (await command({ type: 'get_available_models' })).data.models,
+      readProfile: () => again().readProfile(),
+      applied: (name) => again().usesProfile(name),
+      edited: () => onScreen(view?.machine === machineId).drawBar(),
+      // The bar drew its chips again meanwhile.
+      closed: () => profileChip?.focus(),
+    });
   }
 
   async function showAgents() {
@@ -2303,6 +4552,7 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        if (c.replaced) c.replaced = 'loaded';
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -2319,8 +4569,11 @@ export function conversation(machineId, sessionId) {
         drawChrome();
       },
       ended(data) {
+        // The browser reconnects by itself if the restart then fails.
+        if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
+        c.replaced = null;
         live.close();
         c.linked = true;
         showBanner();
@@ -2350,6 +4603,7 @@ export function conversation(machineId, sessionId) {
     if (session || (machine && machine.status !== 'connected')) return;
     live.close();
     c.linked = true;
+    c.replaced = null;
     showBanner();
     if (c.loaded) {
       c.ended = true;
@@ -2359,13 +4613,14 @@ export function conversation(machineId, sessionId) {
         h('span', { class: 'tile' }, icon('inbox')),
         h('h2', {}, 'This session isn’t there'),
         h('p', {}, `It ended, or it was closed on ${machine?.name || 'its machine'}.`),
-        h('a', { class: 'btn', href: '#/' }, icon('back'), 'Back to Inbox')));
+        h('a', { class: 'btn', href: backHref }, icon('back'), backLabel)));
     }
     drawChrome();
   }
 
   drawChrome();
   drawThumbs();
+  takeUnsent();
   const stopTick = every(1000, tick);
   // While the agent works, its subagents and processes change on their own.
   const stopPoll = every(20000, () => {
@@ -2378,12 +4633,22 @@ export function conversation(machineId, sessionId) {
     },
     revive: () => live.revive(),
     streamDown: () => !c.linked,
+    machine: machineId,
+    session: key(machineId, sessionId),
+    usesProfile,
+    readProfile,
+    drawBar,
     leave() {
+      left = true;
+      // Not the text on its way: it comes back only if it is refused.
+      keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
       live.close();
       stopTick();
       stopPoll();
       sheetOpen?.();
       resized.disconnect();
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
       cancelAnimationFrame(frame);
       document.title = 'Gentle Shell';
     },
@@ -2491,18 +4756,6 @@ function machinesScreen() {
     }
     pick.opening = false;
     drawFoot();
-  }
-
-  function radioKeys(event) {
-    const radios = [...machineList.querySelectorAll('[role=radio]:not(:disabled)')];
-    const at = radios.indexOf(document.activeElement);
-    if (at < 0) return;
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const next = radios[(at + step + radios.length) % radios.length];
-    next.focus();
-    next.click();
   }
 
   function drawMachines() {
@@ -3698,14 +5951,65 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Settings: the host and its machines; notifications come later
+// Settings: the host and its machines, this phone's theme and notifications
 
-function settingsScreen() {
+// The sheet that makes or edits this phone's one custom theme, shown live on
+// the page. Whatever closes it, the page goes back to the theme applied.
+function themeEditor(onClose) {
+  const look = globalThis.gentleTheme;
+  const existing = look.custom();
+  const shown = getComputedStyle(document.documentElement);
+  const vars = existing ? { ...existing.vars }
+    : Object.fromEntries(look.roles.map((role) => [role, shown.getPropertyValue(`--${role}`).trim().toLowerCase()]));
+  const name = h('input', { type: 'text', autocomplete: 'off' });
+  name.value = existing?.name ?? '';
+  // Light as gentle-core tells it (`luminance`, crates/core/src/theme.rs).
+  const light = () => {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(vars.bg.slice(at, at + 2), 16) / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
+  };
+  const theme = () => ({ name: name.value.trim() || ui('theme_unnamed'), light: light(), vars: { ...vars } });
+  const color = (role) => {
+    const input = h('input', { type: 'color', oninput: () => {
+      vars[role] = input.value;
+      look.preview(theme());
+    } });
+    input.value = vars[role];
+    return h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui(`theme_color_${role}`)), input);
+  };
+  function save() {
+    const made = theme();
+    look.setCustom(made);
+    look.choose('custom', made);
+    sheet.close();
+  }
+  function remove() {
+    look.setCustom(null);
+    if (look.choice()?.kind === 'custom') look.choose(null);
+    sheet.close();
+  }
+  const sheet = openSheet(ui(existing ? 'theme_edit' : 'theme_make'), h('div', { class: 'gform' },
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('theme_name')), name),
+    h('div', { class: 'theme-colors' }, look.roles.map(color)),
+    existing ? h('button', { class: 'btn warn', type: 'button', onclick: remove }, ui('theme_delete')) : null), {
+    footer: h('div', { class: 'foot' }, h('div', { class: 'acts' },
+      h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('theme_cancel')),
+      h('button', { class: 'btn primary', type: 'button', onclick: save }, ui('theme_save')))),
+    onClose() {
+      look.preview(null);
+      onClose();
+    },
+  });
+  look.preview(theme());
+  return sheet;
+}
+
+export function settingsScreen() {
   const body = h('div', { class: 'scroll split' });
   screen.replaceChildren(navbar('Settings'), h('main', {}, body));
   const draw = () => {
     if (!state.machines) {
-      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'));
+      refill(body, [h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'), lookSection()]);
       return;
     }
     const row = (machine) => {
@@ -3723,9 +6027,120 @@ function settingsScreen() {
           ? state.machines.map(row)
           : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.')),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
+      lookSection(),
+      h('div', {}, h('h2', { class: 'label eyebrow' }, ui('conversation')), h('div', { class: 'sgroup' }, thoughts)),
       h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
     ]);
   };
+  // The thoughts, shown or hidden in this phone's conversations.
+  const shownMark = h('span', { 'aria-hidden': 'true' });
+  const thoughts = h('button', { class: 'srow', type: 'button', role: 'switch', onclick: () => {
+    showThoughts(!thoughtsShown());
+    drawThoughts();
+  } },
+  h('span', { class: 'ci' }, icon('brain')),
+  h('b', {}, ui('thoughts')),
+  h('span', { class: 'd' }, ui('thoughts_note')),
+  shownMark);
+  const drawThoughts = () => {
+    thoughts.setAttribute('aria-checked', String(thoughtsShown()));
+    shownMark.setAttribute('class', `toggle${thoughtsShown() ? ' on' : ''}`);
+  };
+  drawThoughts();
+  // This phone's theme: the host's, another machine's, one of the presets the
+  // host answers, or the reader's own. An older shell still cached has no `gentleTheme`.
+  const look = globalThis.gentleTheme;
+  const looks = h('div', { class: 'looks' });
+  const lookSection = () => (look ? h('div', {}, h('h2', { class: 'label eyebrow', id: 'theme-of' }, ui('theme')), looks) : null);
+  const presets = { list: null, animated: [], error: '' };
+  const worn = { list: null, error: '' }; // each machine's `{id, name, theme}`
+  let editor = null;
+  async function readPresets() {
+    try {
+      const { themes, animated = [] } = await request('api/themes');
+      [presets.list, presets.animated] = [themes, animated].map((list) => list.map(look.clean).filter(Boolean));
+    } catch (error) {
+      presets.error = error.message;
+    }
+    drawLooks();
+  }
+  let asking = 0; // the last request; an answer to any other comes too late
+  async function readWorn() {
+    const asked = ++asking;
+    try {
+      const { machines } = await request('api/machine-themes');
+      if (asked !== asking) return;
+      worn.list = machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
+      worn.error = '';
+      // The one followed, as it is now.
+      const followed = worn.list.find((m) => m.id === look.choice()?.id);
+      if (followed) look.choose('machine', followed.theme, followed);
+    } catch (error) {
+      if (asked !== asking) return;
+      worn.error = error.message;
+    }
+    drawLooks();
+  }
+  const connected = () => new Set((state.machines || []).filter((m) => m.status === 'connected').map((m) => m.id));
+  let answering = connected();
+  function machineRows(choice, row) {
+    const away = (id) => (state.machines && state.machines.find((m) => m.id === id)?.status !== 'connected')
+      || Boolean(worn.list && !worn.list.some((m) => m.id === id));
+    const followed = choice?.kind === 'machine' ? { id: choice.id, name: choice.machine, theme: choice } : null;
+    const list = (worn.list || []).filter((m) => m.id === followed?.id || !away(m.id)).map((m) => (m.id === followed?.id ? followed : m));
+    // The one followed stays listed while it can't be asked.
+    if (followed && !list.includes(followed)) list.push(followed);
+    return list.map((m) => row('machine', m.theme, ui('theme_machine', { machine: m.name }),
+      ui(away(m.id) ? 'theme_machine_away' : 'theme_host_named', { theme: m.theme.name }), m));
+  }
+  function drawLooks() {
+    // The editor gives the focus back to its button here, and draws on closing.
+    if (editor) return;
+    const choice = look.choice();
+    const host = look.host();
+    const custom = look.custom();
+    const list = [...(presets.list || [])];
+    const animated = [...presets.animated];
+    // The one applied stays listed when the host can't be read.
+    if (choice?.kind === 'preset' && ![...list, ...animated].some((theme) => theme.name === choice.name)) (choice.scene ? animated : list).push(choice);
+    const row = (kind, theme, name, note, machine) => {
+      const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name) && machine?.id === choice?.id;
+      return h('li', {}, h('button', {
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), tabindex: checked ? '0' : '-1', 'data-key': `theme-${kind}-${machine?.id ?? (kind === 'preset' ? name : '')}`,
+        onclick: () => {
+          look.choose(kind, theme, machine);
+          drawLooks();
+        },
+      },
+      theme
+        ? h('span', { class: 'oi swatch', 'aria-hidden': 'true', style: `background:${theme.vars.bg}` },
+          h('span', { style: `background:${theme.vars.petal}` }), h('span', { style: `background:${theme.vars.fg}` }))
+        : h('span', { class: 'oi' }, icon('desk')),
+      h('span', { class: 'ol' }, h('b', {}, name), note ? h('span', {}, note) : null),
+      h('span', { class: 'radio' })));
+    };
+    const hostNote = !host ? ui('theme_host_hint') : ui(host.app === false ? 'theme_host_no_app' : 'theme_host_named', { theme: host.name });
+    const failed = presets.error || worn.error;
+    refill(looks, [
+      h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'theme-of', onkeydown: radioKeys },
+        row(null, host, ui('theme_host'), hostNote),
+        machineRows(choice, row),
+        list.map((theme) => row('preset', theme, theme.name)),
+        custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null,
+        animated.length ? h('li', { role: 'group', 'aria-labelledby': 'theme-animated' },
+          h('h3', { class: 'label eyebrow', id: 'theme-animated' }, ui('theme_animated')),
+          h('ul', { class: 'opts' }, animated.map((theme) => row('preset', theme, theme.name)))) : null),
+      failed ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: failed }))
+        : presets.list && worn.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
+      h('button', { class: 'btn sec small', type: 'button', 'data-key': 'theme-edit', onclick: () => {
+        editor = themeEditor(() => {
+          editor = null;
+          drawLooks();
+        });
+      } }, ui(custom ? 'theme_edit' : 'theme_make')),
+      h('p', { class: 'hint' }, ui('theme_note')),
+    ]);
+  }
   // Notifications on this phone: the host pushes a session's title and
   // state when it needs you, stops with an error or finishes.
   const notes = h('div', { class: 'sgroup' });
@@ -3777,7 +6192,28 @@ function settingsScreen() {
   }
   draw();
   readPush();
-  return { machines: draw };
+  if (look) {
+    drawLooks();
+    readPresets();
+    readWorn();
+    look.refreshed = drawLooks;
+  }
+  return {
+    machines() {
+      draw();
+      if (!look) return;
+      drawLooks();
+      // One that connects now has its theme to say.
+      const before = answering;
+      answering = connected();
+      if ([...answering].some((id) => !before.has(id))) readWorn();
+    },
+    leave() {
+      asking++;
+      if (look) look.refreshed = null;
+      editor?.close();
+    },
+  };
 }
 
 // The base64url `key` as the bytes `subscribe` takes.
@@ -3835,15 +6271,351 @@ async function pushTest() {
   return 'The push service took it: it should arrive in a few seconds.';
 }
 
+// iOS ignores interactive-widget=resizes-content. Fit the page, including its
+// sheets, to the visible area without mistaking pinch zoom for a keyboard.
+//
+// Elsewhere the keyboard is a visual viewport much shorter than the tallest
+// one seen at this width. A Home Screen app on iOS shrinks the whole layout
+// with the keyboard (innerHeight too), so iOS compares with the page's height
+// while nothing editable has focus, kept per width (one per orientation).
+// After a rotation WebKit can report the keyboard as just its accessory bar
+// (852 -> 784 on an iPhone 15 Pro while the keyboard covers ~396 px) until
+// the app is relaunched. An iPhone Home Screen app then reuses the visible
+// height it really measured at this width, remembered across launches. A
+// hardware keyboard's bar after a rotation looks the same and is fitted too.
+//
+// On its side that app reports its keyboard as such a bar (440 -> 372 on an
+// iPhone 17 Pro Max) or not at all, while only ~150 px stay visible above it:
+// nothing it reports places the composer there. While a field is being edited
+// with a finger on its side and no keyboard is fitted, html.blind puts the
+// composer at the top instead (app.css). Never upright, where the remembered
+// keyboard fits; leaving the field or turning upright brings everything back.
+//
+// A screenshot in an iPhone Home Screen app hides the keyboard but leaves its
+// accessory bar on the page, the field still focused. No reading names it, but
+// the order does: the window loses the focus as the screenshot's preview opens,
+// and once it has it back the page is taller than when it lost it, however far
+// off the readings are. (The attach menu takes the window's focus too, but there
+// the keyboard goes while it is still away, and leaves no bar.)
+// Nothing removes that bar on its own: WebKit only reloads the keyboard's views
+// for a focus made while the page is being touched. So upright the page is
+// fitted above it (ACCESSORY_BAR; on its side html.blind already has the composer
+// at the top), and the first finger on the page takes it away (mend). As it
+// lifts, the focus goes to a hidden field with inputmode "none", so the bar goes
+// and no keyboard comes up; MEND_WAIT later, the tap's own click over, that field
+// is taken out and the page is whole again. Nothing moves until then, so the tap
+// lands where it was aimed. A finger on a field is left alone: its own tap brings
+// the keyboard back. Safari tabs, iPads and other browsers get none of this.
+//
+// On any phone on its side the keyboard leaves ~110-250 px in sight (the fitted
+// height, or the page itself where it shrinks: Android's resizes-content, a
+// Home Screen app), and the header, the working strip and the task pill would
+// take most of it. While a field is being edited with a finger there, and
+// html.blind is not already moving the composer, html.short hides those three
+// (app.css); the composer stays at the bottom above the keyboard and no height
+// changes. Leaving the field, even pinch-zoomed, brings them back: html.short
+// follows focusin and focusout in every browser, since a field can be left
+// with no resize (an Android keyboard already hidden with Back).
+//
+// Under html.short, a visible height under TIGHT_VIEW (Android Chrome on its
+// side keeps only ~66 px above its keyboard, its address bar included) also
+// sets html.tight: the composer is one row, the message and Send, with attach,
+// the bar of options and the images out of the way (app.css). It goes with
+// html.short, so leaving the field brings them back, and is never set while
+// pinch-zoomed.
+const KEYBOARD_KEY = 'gentle-shell.keyboard';
+// Set once the phone turned: WebKit's readings stay off until the app is opened
+// anew, page reloads included, which is as long as sessionStorage lives.
+const ROTATED_KEY = 'gentle-shell.keyboard-rotated';
+// The visible height under which html.short applies: every phone on its side
+// with its keyboard is under it (~110-250 px), while upright phones with their
+// keyboard (an iPhone SE's Safari ~340 px, an iPhone 15 Pro ~456 px) and
+// tablets on their side with theirs (~350 px and up) stay over it.
+const SHORT_VIEW = 300;
+// The visible height under which html.tight applies: the full composer is
+// about 108 px, so under 170 px it leaves the transcript less than two lines.
+const TIGHT_VIEW = 170;
+// The keyboard's accessory bar: the inset iOS itself reports for it (852 -> 784
+// on an iPhone 15 Pro; 956 -> 888 upright and 440 -> 372 on its side on an
+// iPhone 17 Pro Max).
+const ACCESSORY_BAR = 68;
+// How long the page stays put after the touch that takes the bar away, in ms:
+// enough for that tap's click.
+const MEND_WAIT = 350;
+// A field being typed in, which on a touch screen brings up the keyboard.
+function editingField(field) {
+  return Boolean(field?.isContentEditable || (!field?.readOnly &&
+    (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
+      !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type)))));
+}
+export function fitKeyboard(win = globalThis.window) {
+  const vv = win?.visualViewport;
+  if (!vv) return;
+  const doc = win.document;
+  const root = doc.documentElement;
+  // WebKit exposes standalone as a boolean in both Safari and Home Screen apps.
+  const ios = typeof win.navigator?.standalone === 'boolean';
+  const home = ios && win.navigator.standalone;
+  const phone = home && /iPhone/.test(win.navigator.userAgent ?? '');
+  if (home) root.classList.toggle('ios-home', true);
+  let width = win.innerWidth;
+  let tallest = 0;
+  let rotated = false;
+  let fitted = false; // the last fit was above a keyboard
+  // Tapping a button takes the focus from the field before iOS delivers the
+  // click: dropping the layout then moves the button from under the finger,
+  // and the tap only closes the keyboard. Keep the fit until the click lands.
+  let holding = 0;
+  const HOLD_MS = 250;
+  let above = 0; // the height of the last fit
+  let blinded = false; // html.blind is applied
+  let away = false; // the window lost the focus while a field was edited
+  let before = 0; // the visible height then (0: nothing to compare with)
+  let gone = false; // the keyboard went meanwhile, the field still being edited
+  let bar = false; // and left its bar behind
+  let mended = null; // ends the removal of the bar under way (null: none is)
+  const zoomed = () => Boolean(vv.scale && Math.abs(vv.scale - 1) > 0.01);
+  // html.short and html.tight; pinch-zoomed they are only ever cleared.
+  const shorten = () => {
+    const visible = fitted ? above : win.innerHeight || 0;
+    const short = !blinded && editingField(doc.activeElement) &&
+      win.matchMedia?.('(pointer: coarse)')?.matches === true && visible > 0 && visible < SHORT_VIEW;
+    if (short && zoomed()) return;
+    root.classList.toggle('short', short);
+    root.classList.toggle('tight', short && visible < TIGHT_VIEW);
+  };
+  const onField = (event) => Boolean(event?.target?.closest?.(TAP_FIELD));
+  // Takes away the bar a screenshot left, at the end of a touch (see above).
+  const mend = (event) => {
+    if (mended || !gone) return;
+    if (onField(event)) {
+      // Its keyboard is coming. After a turn it can read the same as its bar
+      // alone: with nothing to compare with, only this tap tells.
+      win.setTimeout(() => {
+        if (vv.height <= before + 2 || !before) gone = false;
+        fit();
+      }, MEND_WAIT);
+      return;
+    }
+    if (!bar) return;
+    gone = false;
+    before = 0;
+    const asked = doc.activeElement?.closest?.('.asks');
+    const helper = doc.createElement('input');
+    helper.setAttribute('inputmode', 'none');
+    helper.setAttribute('tabindex', '-1');
+    helper.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
+    const end = () => {
+      if (mended !== end) return;
+      // Still under way while the focus leaves: no wait for another click.
+      helper.blur();
+      helper.remove();
+      asked?.classList.remove('answering');
+      mended = null;
+      fit();
+    };
+    mended = end;
+    doc.body.append(helper);
+    // The question being answered loses the focus, not its place under the tap.
+    asked?.classList.add('answering');
+    helper.focus({ preventScroll: true });
+    win.setTimeout(end, MEND_WAIT);
+  };
+  const full = new Map(); // width -> the page's height with nothing editable focused
+  let saved = {}; // width -> { full, height } of a keyboard really measured
+  if (phone) {
+    try {
+      saved = JSON.parse(win.localStorage?.getItem(KEYBOARD_KEY) ?? '{}') ?? {};
+    } catch {
+      saved = {};
+    }
+    try {
+      rotated = win.sessionStorage?.getItem(ROTATED_KEY) === '1';
+    } catch {
+      // Storage refused: known only until the page is loaded again.
+    }
+    // Loaded again, the page itself can read a bar short of its real height.
+    if (rotated) for (const [at, entry] of Object.entries(saved)) full.set(Number(at), entry.full);
+  }
+  const remember = (entry) => {
+    if (saved[width]?.full === entry.full && saved[width]?.height === entry.height) return;
+    saved = { ...saved, [width]: entry };
+    try {
+      win.localStorage?.setItem(KEYBOARD_KEY, JSON.stringify(saved));
+    } catch {
+      // Storage refused (private mode): remembered for this launch only.
+    }
+  };
+  const fit = (event) => {
+    if (mended) return;
+    const editing = editingField(doc.activeElement);
+    // On its side: an installed iPhone's layout shrinks with the keyboard but
+    // stays wider than tall (956x372).
+    const blind = phone && editing && win.innerWidth > win.innerHeight &&
+      win.matchMedia?.('(pointer: coarse)')?.matches === true;
+    if (event?.type === 'focusout') {
+      before = 0;
+      gone = false;
+    }
+    if (zoomed()) {
+      // Pinch-zoomed nothing is fitted, but the field left or the phone turned
+      // upright, the header comes back.
+      if (!blind) {
+        root.classList.toggle('blind', false);
+        blinded = false;
+      }
+      shorten();
+      return;
+    }
+    if (win.innerWidth !== width) {
+      width = win.innerWidth;
+      tallest = 0;
+      before = 0;
+    }
+    if (before && !gone && vv.height > before + 2) {
+      gone = true;
+      bar = !away;
+    }
+    if (editing && holding) {
+      win.clearTimeout(holding);
+      holding = 0;
+    }
+    if (!editing && fitted && event?.type === 'focusout' && !holding && win.setTimeout) {
+      holding = win.setTimeout(() => {
+        holding = 0;
+        fit();
+      }, HOLD_MS);
+    }
+    let height = 0;
+    if (!ios) {
+      tallest = Math.max(tallest, vv.height);
+      // During zoom-out a stale, oversized viewport can arrive at scale 1.
+      if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
+      if (tallest - vv.height > 150) height = vv.height;
+    } else if (!editing) {
+      // innerHeight, which pinch zoom never changes. Not while the keyboard is
+      // still up (focus passing between fields goes through the body), when a
+      // Home Screen app's innerHeight reads the shrunken page.
+      // Only ever taller: at a given width that page never shrinks, but a
+      // turn can report a half-updated one (393 wide and 393 tall).
+      if (win.innerHeight && !fitted) full.set(width, Math.max(full.get(width) ?? 0, win.innerHeight));
+    } else {
+      // Rotated with the keyboard open, or hidden by an iPad's keyboard key
+      // with the field still focused, the page may never have been seen
+      // unfocused at this width: its own height is the floor (an iPad's page
+      // keeps it with the keyboard up).
+      const page = Math.max(full.get(width) ?? 0, win.innerHeight || 0);
+      const drop = page - vv.height;
+      const entry = saved[width];
+      if (drop > 150) {
+        gone = false;
+        height = vv.height;
+        // Once rotated, WebKit's numbers can be off by a bar until relaunch:
+        // only learn from before, and never fit taller than that.
+        if (phone && !rotated) remember({ full: page, height });
+        else if (phone && entry?.full === page) height = Math.min(height, entry.height);
+      } else if (gone) {
+        if (bar && win.innerWidth <= win.innerHeight) height = page - ACCESSORY_BAR;
+      } else if (phone && rotated && drop >= 44 && entry?.full === page &&
+                 entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
+        height = entry.height;
+      }
+    }
+    if (!(holding && !editing)) {
+      fitted = height > 0;
+      above = height;
+      blinded = blind && !fitted;
+      root.classList.toggle('keyboard', fitted);
+      root.classList.toggle('blind', blinded);
+      shorten();
+      if (height) root.style.setProperty('--vvh', `${height}px`);
+      else root.style.removeProperty('--vvh');
+    }
+    // The page itself never scrolls: only the lists inside it do. iOS still
+    // scrolls it to show a focused field, sometimes after the keyboard settled.
+    if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  if (ios) {
+    for (const name of ['focusin', 'focusout', 'visibilitychange']) doc.addEventListener(name, fit);
+    for (const name of ['pageshow', 'resize', 'scroll']) win.addEventListener(name, fit);
+    win.addEventListener('orientationchange', () => {
+      rotated = true;
+      try {
+        if (phone) win.sessionStorage?.setItem(ROTATED_KEY, '1');
+      } catch {
+        // As above.
+      }
+      fit();
+    });
+    if (phone) {
+      doc.addEventListener('touchend', mend, { capture: true, passive: true });
+      doc.addEventListener('touchstart', (event) => {
+        // Touched with nothing gone: the window came back with its keyboard.
+        if (!gone) before = 0;
+        // A finger on a field is about to type: over at once.
+        if (onField(event)) mended?.();
+      }, { capture: true, passive: true });
+      win.addEventListener('blur', () => {
+        if (mended || gone || !editingField(doc.activeElement)) return;
+        away = true;
+        before = vv.height;
+      });
+      win.addEventListener('focus', () => { away = false; });
+      // Another app in front: iOS brings the keyboard back by itself.
+      doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'hidden') before = 0; });
+    }
+  } else {
+    // Elsewhere only html.short follows the focus: the fit itself stays on the
+    // visual viewport's own events.
+    for (const name of ['focusin', 'focusout']) doc.addEventListener?.(name, shorten);
+  }
+  fit();
+}
+
+// Tapping a control while typing leaves the keyboard up. On a touch screen the
+// browser moves the focus to it on mousedown, which closes the keyboard: Send
+// would end the typing. The field keeps the focus instead and the click still
+// runs; a control that moves the focus itself does so in its click. A mouse, a
+// tap on another field and a tap with nothing being edited are the browser's as
+// before. A pointer of unknown type ('' or none, as taps injected by automation
+// and assistive tools arrive on Android Chrome, or no pointerdown seen yet) is a
+// finger only where the primary pointer is coarse; touch and pen are fingers on
+// any screen.
+const TAP_CONTROL = 'button, [role="button"], [role="option"], [role="menuitem"], [role="tab"], a[href], summary, label';
+const TAP_FIELD = 'input, textarea, select, [contenteditable]';
+export function keepFieldOnTap(doc = globalThis.document) {
+  if (!doc?.addEventListener) return;
+  let pointer = '';
+  doc.addEventListener('pointerdown', (e) => {
+    pointer = e.pointerType ?? '';
+  }, true);
+  const finger = () => pointer === 'touch' || pointer === 'pen' ||
+    (pointer === '' && doc.defaultView?.matchMedia?.('(pointer: coarse)')?.matches === true);
+  doc.addEventListener('mousedown', (e) => {
+    if (!finger()) return;
+    if (!editingField(doc.activeElement)) return;
+    const target = e.target;
+    if (typeof target?.closest !== 'function' || !target.closest(TAP_CONTROL) || target.closest(TAP_FIELD)) return;
+    e.preventDefault();
+  }, true);
+}
+
 // ---------------------------------------------------------------------------
 
 function boot() {
+  fitKeyboard();
+  keepFieldOnTap();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') reviveAll();
   });
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', () => route());
+  window.addEventListener('beforeunload', (event) => {
+    if ([...state.profileEdits.values()].some(isEdited)) event.preventDefault();
+  });
   route();
   if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
