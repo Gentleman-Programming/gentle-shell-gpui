@@ -2288,6 +2288,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
     #[gpui::test]
     fn browser_hidden_page_stays_hidden_when_the_app_returns(cx: &mut TestAppContext) {
         let (mut cx, panel, _placements) = idle_page(cx);
@@ -2306,6 +2307,7 @@ mod tests {
             "a page out of sight needs hiding again when the app returns: the restored owner window shows its popup again (#1435)"
         );
     }
+    #[cfg(target_os = "windows")]
     #[gpui::test]
     fn browser_covered_page_conceals_again_when_the_app_returns(cx: &mut TestAppContext) {
         let (mut cx, panel, _placements) = idle_page(cx);

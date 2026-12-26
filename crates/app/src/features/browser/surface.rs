@@ -366,9 +366,12 @@ impl WebSurface {
     /// The app came back to the front. On Windows the page is an owned popup
     /// and restoring the owner window brings it back visible, even a page out
     /// of sight whose card was never drawn: hide it again here, because no
-    /// frame will (#1435).
+    /// frame will (#1435). macOS and Linux keep the view inside the window,
+    /// and on macOS concealing takes the keyboard from the page in front
+    /// (macos.rs `give_keyboard_to`), so only Windows hides it again.
     pub(crate) fn came_to_front(&mut self, cx: &mut Context<Self>) {
         self.set_foreground_hidden(false, cx);
+        #[cfg(target_os = "windows")]
         if self.hidden || self.covered {
             self.conceal();
         }
