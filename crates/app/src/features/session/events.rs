@@ -11,7 +11,7 @@ use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::Value;
 
 use super::state::desktop;
-use super::state::{BackendStatus, Dialog, TurnActivity};
+use super::state::{BackendStatus, Dialog, ModelInfo, TurnActivity};
 use super::{SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
@@ -25,6 +25,23 @@ use gentle_core::web;
 const GIT_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 /// Stderr lines kept for an exited backend.
 const STDERR_LINES: usize = 40;
+
+/// The model an assistant message says it comes from, as far as it says.
+#[derive(PartialEq)]
+pub(super) struct AnsweringModel {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+impl AnsweringModel {
+    /// Nothing the message says tells it apart from `current`.
+    fn is(&self, current: &ModelInfo) -> bool {
+        self.provider
+            .as_ref()
+            .is_none_or(|provider| *provider == current.provider)
+            && self.model.as_ref().is_none_or(|model| *model == current.id)
+    }
+}
 
 impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
@@ -100,17 +117,29 @@ impl SessionView {
     /// Pi emits no event when the session's model changes (an extension
     /// fallback calling `setModel` only records it in the session); the next
     /// assistant message names the model that answered. Another one means
-    /// the model chip's state is stale, so `get_state` is read again.
-    fn message_from_another_model(&self, message: &Value) -> bool {
+    /// the model chip's state is stale, so `get_state` is read again: once,
+    /// however many messages name that model before the answer. Whatever the
+    /// answer says, a later message from another model reads it again.
+    fn follow_answering_model(&mut self, message: &Value, cx: &mut Context<Self>) {
         let Some(current) = self.models.current.as_ref() else {
-            return false;
+            return;
         };
-        message["provider"]
-            .as_str()
-            .is_some_and(|provider| provider != current.provider)
-            || message["model"]
-                .as_str()
-                .is_some_and(|model| model != current.id)
+        let answering = AnsweringModel {
+            provider: message["provider"].as_str().map(str::to_string),
+            model: message["model"].as_str().map(str::to_string),
+        };
+        if answering.is(current) {
+            self.model_reread_for = None;
+            return;
+        }
+        let in_flight = self
+            .model_reread_for
+            .as_ref()
+            .is_some_and(|(model, read)| *model == answering && read.strong_count() > 0);
+        if !in_flight {
+            let read = self.refresh_model(cx);
+            self.model_reread_for = Some((answering, read));
+        }
     }
 
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,11 +233,8 @@ impl SessionView {
             Some("thinking_level_changed") => {
                 self.models.thinking = event["level"].as_str().unwrap_or("off").to_string();
             }
-            Some("message_start" | "message_end")
-                if event["message"]["role"] == "assistant"
-                    && self.message_from_another_model(&event["message"]) =>
-            {
-                self.refresh_model(cx);
+            Some("message_start" | "message_end") if event["message"]["role"] == "assistant" => {
+                self.follow_answering_model(&event["message"], cx);
             }
             Some("bash_execution_update") => {
                 if let (Some(index), Some(delta)) = (self.active_shell, event["delta"].as_str()) {

@@ -46,6 +46,8 @@ mod view;
 mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
+mod tests;
+#[cfg(test)]
 mod view_tests;
 
 pub use agents::{AgentsPanel, AgentsTab};
@@ -329,6 +331,10 @@ pub struct SessionView {
     todo: state::TodoIsland,
     git: state::GitStatus,
     models: state::Models,
+    /// The provider and model of the assistant message that last had the
+    /// model read again ([`Self::follow_answering_model`]), and that read,
+    /// alive while it is in flight ([`Self::refresh_model`]).
+    model_reread_for: Option<(events::AnsweringModel, std::rc::Weak<()>)>,
     usage: state::Usage,
     commands: Vec<(String, String)>,
     /// The prompts sent from this tab, for ↑/↓ in the composer.
@@ -650,6 +656,7 @@ impl SessionView {
             prompt_history: Default::default(),
             skill_dirs: Vec::new(),
             skill_sources: HashMap::new(),
+            model_reread_for: None,
             session_name: None,
             session_file: None,
             fork_pending: false,
@@ -1644,20 +1651,6 @@ pub(in crate::features::session) fn from_desktop_mode(
         }
         pi_rpc::desktop_rpc::PermissionMode::SuperYolo => {
             gentle_core::gentle_state::PermissionMode::SuperYolo
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use gentle_core::gentle_state::PermissionMode;
-
-    use super::{from_desktop_mode, to_desktop_mode};
-
-    #[test]
-    fn desktop_permission_modes_round_trip() {
-        for mode in PermissionMode::ALL {
-            assert_eq!(from_desktop_mode(to_desktop_mode(mode)), mode);
         }
     }
 }

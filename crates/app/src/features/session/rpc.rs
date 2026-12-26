@@ -2,6 +2,7 @@
 //! state it reads back, and the commands the UI and window run.
 
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1149,6 +1150,7 @@ impl SessionView {
             self.identity.identified(id);
         }
         self.models.current = ModelInfo::parse(&state["model"]);
+        self.model_reread_for = None;
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
         self.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
@@ -1338,9 +1340,14 @@ impl SessionView {
     }
 
     /// Re-read the model, thinking level and default after a profile apply
-    /// or a model or thinking-level command.
-    pub(super) fn refresh_model(&mut self, cx: &mut Context<Self>) {
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+    /// or a model or thinking-level command. What it returns is alive while
+    /// the `get_state` is in flight: its callback owns the other end, dropped
+    /// once it is answered, fails or is discarded with its backend.
+    pub(super) fn refresh_model(&mut self, cx: &mut Context<Self>) -> Weak<()> {
+        let read = Rc::new(());
+        let in_flight = Rc::downgrade(&read);
+        self.request(json!({"type": "get_state"}), cx, move |this, result, _| {
+            let _read = read;
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {
                 this.models.current = ModelInfo::parse(&state["model"]);
@@ -1350,6 +1357,7 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
+        in_flight
     }
 
     fn refresh_model_default(&mut self, cx: &mut Context<Self>) {
@@ -1482,6 +1490,7 @@ impl SessionView {
         self.request(command, cx, move |this, result, cx| {
             if this.report(result).is_some() {
                 this.models.current = Some(model);
+                this.model_reread_for = None;
                 this.models.provisional = Provisional::Off;
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);

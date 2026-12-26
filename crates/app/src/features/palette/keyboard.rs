@@ -95,7 +95,7 @@ impl PaletteView {
         self.set_category(CATEGORIES[next], window, cx);
     }
 
-    pub(super) fn start_rename(
+    pub(in crate::features) fn start_rename(
         &mut self,
         index: usize,
         window: &mut Window,
