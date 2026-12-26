@@ -11,7 +11,7 @@
 //!
 //! What a machine removed from the list, or one with a new address, leaves to
 //! undo is owed ([`Owed`]): kept in the file until the server it is asked of
-//! says it did it ([`settle`]).
+//! says it did it ([`settle`]). So is turning one off that reached neither.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -829,7 +829,15 @@ pub(crate) fn turn_off(there: &str, cx: &mut App) {
     let there = there.to_string();
     cx.spawn(async move |cx| {
         let undone = undo(&there, cx).await;
-        cx.update(|cx| end(&there, undone.err(), cx));
+        cx.update(|cx| {
+            // Neither said it did it, for both went away: once they are back
+            // a link that is on in both says nothing of this ([`mend`]).
+            let on = |halves| matches!(halves, (Half::On, Half::On));
+            if undone.is_ok() && halves(&there, cx).is_some_and(on) {
+                owe(&there, address(&there, cx), address(THIS_MACHINE, cx), cx);
+            }
+            end(&there, undone.err(), cx)
+        });
     })
     .detach();
 }

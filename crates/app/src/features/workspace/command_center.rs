@@ -500,9 +500,13 @@ impl Workspace {
             let at = match &entry.key {
                 SessionKey::Detached { machine, session } => {
                     let tabs = self.panes.iter().filter(|(_, pane)| {
-                        let at = pane.session.as_ref().map(|agent| agent.read(cx));
-                        let at = at.and_then(|agent| agent.remote_session());
-                        at.is_some_and(|at| names.contains(&at.machine) && at.session == *session)
+                        let agent = pane.session.as_ref().map(|agent| agent.read(cx));
+                        agent.is_some_and(|agent| {
+                            let at = agent.remote_session();
+                            let at = at.filter(|at| names.contains(&at.machine));
+                            let at = at.map(|at| at.session.as_str());
+                            agent.served().or(at) == Some(session)
+                        })
                     });
                     let ours = names.contains(machine);
                     let tabs = tabs.filter(|_| ours).map(|(id, _)| SessionKey::Pane(*id));

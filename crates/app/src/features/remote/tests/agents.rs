@@ -377,6 +377,39 @@ fn off_while_the_other_is_away_closes_this_side_and_the_other_once_back(cx: &mut
     assert!(two.there.borrow().state.links.is_empty());
 }
 
+/// This computer goes too before its server confirmed anything: neither was
+/// told, so both still are, once they are back.
+#[gpui::test]
+fn off_that_reached_nobody_is_asked_again_once_both_are_back(cx: &mut TestAppContext) {
+    for sent in [false, true] {
+        let two = Two::new(&format!("nobody-{sent}"), cx);
+        two.turn_on(cx);
+        two.settles(Link::On, cx);
+        two.there.borrow().leave(cx);
+        two.here.borrow_mut().mute = Some("stop");
+        cx.update(|cx| turn_agents_off(&two.key, cx));
+        if sent {
+            two.until("asked", cx, |_| two.here.borrow().stops() == 1);
+        }
+        two.here.borrow().leave(cx);
+        cx.run_until_parked();
+        assert_eq!(two.here.borrow().stops(), usize::from(sent));
+        assert!(
+            !matches!(
+                two.row(cx),
+                Some(AgentsRow::Known { link: Link::On, .. }) | None
+            ),
+            "{sent}: still to be turned off"
+        );
+        two.here.borrow_mut().mute = None;
+        two.here.borrow_mut().connect(&hello(), cx);
+        two.there.borrow_mut().connect(&hello(), cx);
+        two.settles(Link::Off, cx);
+        assert!(two.here.borrow().state.links.is_empty(), "{sent}");
+        assert!(two.there.borrow().state.links.is_empty(), "{sent}");
+    }
+}
+
 #[gpui::test]
 fn a_try_that_failed_while_it_was_away_does_not_keep_the_other_side_on(cx: &mut TestAppContext) {
     let two = Two::new("away-try", cx);

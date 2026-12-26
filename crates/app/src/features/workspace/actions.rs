@@ -692,7 +692,11 @@ impl Workspace {
     /// When the right sidebar closes, move focus out of it (if it was inside
     /// any view the sidebar shows) to the active pane. The container's own
     /// focus handle covers every focusable child, present and future.
-    fn refocus_after_sidebar_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refocus_after_sidebar_hide(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.right_sidebar_focus.contains_focused(window, cx) {
             self.focus_active(window, cx);
         }

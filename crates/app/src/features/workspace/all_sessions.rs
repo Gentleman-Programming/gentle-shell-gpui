@@ -98,9 +98,14 @@ impl Workspace {
         let reached = |found: &Found| match found {
             Found::Built { agent, .. } => {
                 let agent = agent.read(cx);
-                let cut = agent
-                    .remote_session()
-                    .is_some_and(|at| ours(&at.machine) && remote::out_of_reach(&at.machine, cx));
+                let at = agent.remote_session().map(|at| at.machine.as_str());
+                let at = agent.served().map(|_| THIS_MACHINE).or(at);
+                // Its own address, not whichever this computer is reached by.
+                let cut = machines.iter().any(|machine| {
+                    Some(machine.saved.fingerprint.as_str()) == at
+                        && machine.is_this_computer()
+                        && machine.state != remote::MachineState::Connected
+                });
                 match agent.out_of_reach(cx) {
                     false => 3,
                     true if !cut => 2,

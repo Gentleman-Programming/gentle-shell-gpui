@@ -329,9 +329,11 @@ impl SessionView {
 
     /// `command` is what follows the first `!`.
     fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
-        let Some((command, exclude)) = shell_command(command) else {
+        let typed = command;
+        let Some((command, exclude)) = shell_command(typed) else {
             return;
         };
+        let outside = std::mem::take(&mut self.from_outside).then(|| format!("!{typed}"));
         let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
@@ -339,6 +341,10 @@ impl SessionView {
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
             move |this, result, cx| {
+                if let Some(text) = outside {
+                    let refused = this.refusal(&result);
+                    cx.emit(SessionEvent::Settled { text, refused });
+                }
                 this.active_shell = None;
                 match result {
                     Ok(data) => this.live_transcript().finish_shell(

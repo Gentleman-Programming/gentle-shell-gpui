@@ -181,9 +181,9 @@ impl SessionView {
             })
     }
 
-    /// Why the agent didn't take a prompt, by its `result`. None too when it
+    /// Why the agent didn't take a prompt or a `!command`, by its `result`. None too when it
     /// went before it answered: it may have had it.
-    fn refusal(&self, result: &Result<Value>) -> Option<String> {
+    pub(super) fn refusal(&self, result: &Result<Value>) -> Option<String> {
         let error = result.as_ref().err()?;
         let unknown =
             self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";

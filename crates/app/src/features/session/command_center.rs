@@ -682,7 +682,8 @@ impl SessionView {
     /// Reading it looks at one message ([`Self::sync_last_said`] finds it).
     pub(crate) fn last_said(&self) -> Option<&str> {
         let transcript = self.history.live().unwrap_or(&self.transcript);
-        said(transcript.items.get(self.said_at?)?)
+        let at = self.said_at.and_then(|ix| transcript.items.get(ix));
+        at.and_then(said).or_else(|| self.history.last_said())
     }
 
     /// Bring [`Self::last_said`] up to date with what changed in the
@@ -801,7 +802,7 @@ pub(crate) fn listed_failure(info: &SessionInfo, cx: &App) -> String {
 }
 
 /// What an assistant message says: its last text that isn't blank.
-fn said(item: &Item) -> Option<&str> {
+pub(super) fn said(item: &Item) -> Option<&str> {
     let Item::Assistant { blocks, .. } = item else {
         return None;
     };

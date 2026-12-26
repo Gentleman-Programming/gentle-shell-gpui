@@ -88,6 +88,35 @@ fn what_failed_and_what_finished_have_their_place(cx: &mut TestAppContext) {
     assert!(!home.unseen(12));
 }
 
+/// Finished with its panel out of sight, it isn't seen until the panel is in
+/// sight again: the smallest window, at 150 % and with the line of the latest
+/// message, has room for the map alone.
+#[gpui::test]
+fn a_panel_out_of_sight_is_not_read(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 30);
+    home.unfold();
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.keys("enter");
+    home.resized(720., 480., 1.5);
+    assert!(home.shows("command-center-latest"));
+    home.turn(ONE, "stop");
+    assert!(!home.unseen(11), "in sight");
+    for (down, seen) in [(-200., true), (-9000., false)] {
+        home.wheel("command-center", down);
+        let (page, panel) = (
+            home.bounds("command-center"),
+            home.bounds("command-center-panel"),
+        );
+        assert_eq!(panel.bottom() > page.top(), seen, "{panel:?} in {page:?}");
+        home.turn(ONE, "stop");
+        assert_eq!(!home.unseen(11), seen, "{panel:?} in {page:?}");
+    }
+    assert_eq!(home.talks_to(), "One");
+    home.wheel("command-center", 9000.);
+    assert!(!home.unseen(11), "in sight again");
+}
+
 /// S14: a long list of them is short until the user asks for the rest.
 #[gpui::test]
 fn a_long_list_of_failures_is_short(cx: &mut TestAppContext) {

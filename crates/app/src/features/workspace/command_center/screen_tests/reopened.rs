@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use gpui_kit::{AppContext as _, WindowOptions};
-use pi_rpc::remote::relay::Activity;
+use pi_rpc::remote::relay::{self, Activity};
 
 use super::super::super::all_sessions::tests::{listed, serve};
 use super::super::super::view::tests::isolated;
@@ -45,8 +45,8 @@ impl Home {
         self.cx.executor().advance_clock(Duration::from_secs(1));
         self.cx.run_until_parked();
         let file = crate::shared::data_dir::app().unwrap();
-        let file = std::fs::read_to_string(file.join("workspaces.json"));
-        let mut file: Value = serde_json::from_str(&file.unwrap_or_default()).unwrap_or_default();
+        let file = std::fs::read_to_string(file.join("workspaces.json")).unwrap();
+        let mut file: Value = serde_json::from_str(&file).unwrap();
         file.get_mut("command_center")
             .map_or(Value::Null, Value::take)
     }
@@ -202,7 +202,10 @@ fn what_was_sent_or_emptied_is_not_kept(cx: &mut TestAppContext) {
             home.keys("backspace");
         } else {
             home.keys("enter");
-            home.settles();
+            match how {
+                "sent" => home.settles(),
+                _ => home.has_read(ONE, "go on"),
+            }
         }
         assert_eq!(home.saved(), Value::Null, "{how}");
         let mut home = home.reopens(None);
@@ -327,6 +330,59 @@ fn one_on_another_machine_waits_for_it(cx: &mut TestAppContext) {
         ("fix the build".into(), to)
     );
     home.nothing_opened();
+}
+
+/// A message that waits for its session to start on another machine is the
+/// user's until that one has it: closed meanwhile, the app has it again, to be
+/// sent by the user or not. What was written since for another session, with
+/// the same words, is kept as that one's.
+#[gpui::test]
+fn one_that_waits_for_its_session_to_start_is_kept(cx: &mut TestAppContext) {
+    in_its_own_app!("one_that_waits_for_its_session_to_start_is_kept");
+    let on_box = "New session on box, in a folder you choose";
+    let mut home = Home::saving(cx);
+    let served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let machine = served.1.fingerprint.clone();
+    let end = home.answers(&machine, None, &[]);
+    let open = home.sends_there(&end, "deploy");
+    assert!(home.saved().to_string().contains("deploy"));
+    home.target("command-center-target-0");
+    home.keys(SELECT_ALL);
+    home.types("deploy");
+    let kept = home.saved().to_string();
+    assert_eq!(kept.matches("deploy").count(), 2, "{kept}");
+
+    let mut home = home.reopens(None);
+    home.nothing_opened();
+    assert!(home.asked_all(&end, "open", 0).is_empty(), "sent by itself");
+    assert_eq!(
+        (home.message(), home.talks_to()),
+        ("deploy".into(), "One".into())
+    );
+    home.says("before it said whether the session started");
+    home.keys(SELECT_ALL);
+    home.keys("backspace");
+    home.click("command-center-put-back");
+    home.redraw();
+    assert_eq!(
+        (home.message(), home.talks_to()),
+        ("deploy".into(), on_box.into())
+    );
+    home.nothing_opened();
+    drop(open);
+
+    // Given to its session, it isn't any more: it may have arrived.
+    let mut home = Home::saving(cx);
+    let served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let end = home.answers(&served.1.fingerprint, None, &[]);
+    let open = home.sends_there(&end, "deploy");
+    assert!(home.saved().to_string().contains("deploy"));
+    let new = listed("new", Activity::Idle, Some("/srv/app"));
+    end.send(&relay::sessions(&[new])).unwrap();
+    end.send(&relay::opened(open["id"].as_str().unwrap(), "new"))
+        .unwrap();
+    home.comes_to_say("Sent to a new session on box");
+    assert_eq!(home.saved(), Value::Null);
 }
 
 /// Opened in a folder, the app shows a tab and not the Command center: the

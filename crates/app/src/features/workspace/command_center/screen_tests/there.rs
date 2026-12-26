@@ -48,7 +48,7 @@ impl Home {
     }
 
     /// `text`, sent to a new session on the box, in /srv/app: the request.
-    fn sends_there(&mut self, end: &Connection, text: &str) -> Value {
+    pub(super) fn sends_there(&mut self, end: &Connection, text: &str) -> Value {
         self.types(text);
         self.target(ON_BOX);
         self.redraw();
@@ -181,8 +181,16 @@ fn a_message_refused_there_comes_back(cx: &mut TestAppContext) {
     home.quiet_about("Sent to");
     assert!(!home.shows("command-center-latest"));
     // Its tab keeps saying why, also attached again to the empty session.
-    end.send(&snapshot).unwrap();
-    home.asked_all(&end, "request", 0);
+    // Its name tells when it is.
+    let state = json!({"sessionId": "s9", "sessionName": "Again"});
+    end.send(&relay::snapshot("new", json!([]), state, Vec::new()))
+        .unwrap();
+    home.until("it is attached again", |home| {
+        home.workspace.read_with(&home.cx, |ws, cx| {
+            let mut panes = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+            panes.any(|agent| agent.read(cx).named_title().as_deref() == Some("Again"))
+        })
+    });
     let why = home.workspace.read_with(&home.cx, |ws, cx| {
         let mut panes = ws.panes.values().filter_map(|pane| pane.session.as_ref());
         panes.any(|agent| agent.read(cx).notices().contains(&NO_KEY.to_string()))
@@ -297,6 +305,47 @@ fn two_starts_there_end_each_on_its_own(cx: &mut TestAppContext) {
     end.send(&no).unwrap();
     home.comes_to_say("couldn't start on box");
     assert!(asks_for_a_folder(&mut home), "it can be sent again");
+}
+
+/// What is written for another session while one starts there is that one's,
+/// also with the same words. The text left from what was sent goes with it,
+/// whoever is chosen meanwhile.
+#[gpui::test]
+fn a_start_there_takes_only_its_own_text(cx: &mut TestAppContext) {
+    for again in [true, false] {
+        let (mut home, _served, end) = Home::with_box(cx);
+        let open = home.sends_there(&end, "deploy");
+        home.target("command-center-target-0");
+        if again {
+            home.keys(SELECT_ALL);
+            home.types("deploy");
+        }
+        let new = listed("new", Activity::Idle, Some("/srv/app"));
+        end.send(&relay::sessions(&[other(), new])).unwrap();
+        end.send(&relay::opened(open["id"].as_str().unwrap(), "new"))
+            .unwrap();
+        home.comes_to_say("Sent to a new session on box");
+        let left = if again { "deploy" } else { "" };
+        assert_eq!(home.message(), left);
+        assert_eq!(home.talks_to(), "One");
+        assert!(home.sent(ONE, 0).is_empty());
+
+        // The same when it doesn't start.
+        home.keys(SELECT_ALL);
+        home.keys("backspace");
+        let open = home.sends_there(&end, "again");
+        home.target("command-center-target-0");
+        if again {
+            home.keys(SELECT_ALL);
+            home.types("again");
+        }
+        let no = json!({"type": "error", "id": open["id"], "message": "no room"});
+        end.send(&no).unwrap();
+        home.comes_to_say("couldn't start on box");
+        assert_eq!(home.message(), "again");
+        let back = home.heard_of("command-center-put-back").len();
+        assert_eq!(back, usize::from(again));
+    }
 }
 
 /// A session that started there without getting the message isn't told as one

@@ -10,11 +10,12 @@ pub(super) const NO_KEY: &str =
 pub(super) const TOLD: &str = "Its agent didn't take your message, which is still here. \
     No API key found for the selected model. Use /login to sign in to a provider.";
 
-/// Writes down what it reads, as [`Home::back`]'s, and answers each message:
+/// Writes down what it reads, as [`Home::back`]'s, and answers each message
+/// and `!command`:
 /// the ones that have what `$1.no` says are refused with `$2`, and while
 /// `$1.hold` is there it answers none. One that says "exit" ends it.
 const ANSWERS: &str = r#"while IFS= read -r l; do printf '%s\n' "$l" >> "$1"
-case "$l" in *'"type":"prompt"'*) ;; *) continue ;; esac
+case "$l" in *'"type":"prompt"'*|*'"type":"bash"'*) ;; *) continue ;; esac
 id=$(printf '%s' "$l" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 while [ -e "$1.hold" ]; do sleep 0.01; done
 no=$(cat "$1.no" 2>/dev/null || echo 'nothing at all')
@@ -63,9 +64,40 @@ impl Home {
         }
     }
 
-    /// Time for an answer that changes nothing on screen to come.
+    /// Until each message sent from here was answered, or never will be.
+    #[track_caller]
     pub(super) fn settles(&mut self) {
-        for _ in 0..60 {
+        self.until("every message was answered", |home| {
+            home.workspace.read_with(&home.cx, |ws, cx| {
+                let (view, _) = ws.command_center.as_ref().unwrap();
+                view.read(cx).all_settled()
+            })
+        });
+    }
+
+    /// Until `n`'s backend, which may be held, was given `text`.
+    #[track_caller]
+    pub(super) fn has_read(&mut self, n: usize, text: &str) {
+        self.until("it was given the message", |home| {
+            std::fs::read_to_string(home.log(n)).is_ok_and(|log| log.contains(text))
+        });
+    }
+
+    /// Until `n`'s tab says why its agent refused a message.
+    #[track_caller]
+    fn refused_there(&mut self, n: usize) {
+        self.until("its tab said why", |home| {
+            home.agents[n].read_with(&home.cx, |agent, _| !agent.notices().is_empty())
+        });
+    }
+
+    /// Draw the window until `holds`.
+    #[track_caller]
+    pub(super) fn until(&mut self, what: &str, holds: impl Fn(&mut Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        self.redraw();
+        while !holds(self) {
+            assert!(Instant::now() < deadline, "never: {what}");
             std::thread::sleep(Duration::from_millis(5));
             self.redraw();
         }
@@ -132,6 +164,22 @@ fn a_session_that_refuses_gives_the_message_back(cx: &mut TestAppContext) {
     home.quiet_about("Sent to One");
 }
 
+/// So does a `!command` that wasn't run.
+#[gpui::test]
+fn a_command_that_is_refused_comes_back(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.answering(ONE, "deploy it");
+    home.target("command-center-target-0");
+    home.types("!deploy it");
+    home.keys("enter");
+    home.comes_to_say(TOLD);
+    assert_eq!(
+        (home.message(), home.talks_to()),
+        ("!deploy it".into(), "One".into())
+    );
+    home.quiet_about("Sent to One");
+}
+
 /// Of several messages on their way to one agent only the refused one comes
 /// back, says whose it is, and leaves alone what the user is writing.
 #[gpui::test]
@@ -176,6 +224,51 @@ fn only_the_refused_one_comes_back_and_the_draft_stays(cx: &mut TestAppContext) 
     assert_eq!(home.tabs(), 4);
 }
 
+/// Its session closed since: put back, it is still for that one, and sent it
+/// goes to nobody, not to the one that was chosen.
+#[gpui::test]
+fn put_back_with_its_session_closed_it_is_for_no_other(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.answering(ONE, "go on");
+    home.holds(ONE, true);
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.keys("enter");
+    home.target("command-center-target-1");
+    home.types("something else");
+    home.holds(ONE, false);
+    home.comes_to_say(&format!("One: {TOLD} go on"));
+    home.agents.remove(ONE);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(0, window, cx);
+        ws.show_command_center(window, cx);
+    });
+    assert_eq!(home.talks_to(), "Two");
+    home.keys(SELECT_ALL);
+    home.keys("backspace");
+    home.click("command-center-put-back");
+    home.redraw();
+    assert_eq!(
+        (home.message(), home.talks_to()),
+        ("go on".into(), "One".into())
+    );
+    home.says("This session closed");
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.message(), "go on");
+    assert_eq!(home.tabs(), 2);
+    // Its log is still named by its first place.
+    let log = home.dir.0.join("1.jsonl");
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    assert!(!log.contains("go on"), "{log}");
+    // For another one, once the user says so.
+    home.target("command-center-target-0");
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.message(), "");
+    home.says("Sent to Two");
+}
+
 /// Taken, it still says that it was sent and nothing comes back. Neither does
 /// the same text refused later in the session's own tab, nor the one of a
 /// `!command` or a command of the app, which are no messages.
@@ -196,7 +289,7 @@ fn what_was_taken_does_not_come_back(cx: &mut TestAppContext) {
     home.types("go on");
     home.keys("enter");
     assert_eq!(home.sent(ONE, 2), [json!("go on"), json!("go on")]);
-    home.settles();
+    home.refused_there(ONE);
     home.back_home();
     home.quiet_about("didn't take your message");
     home.says("Sent to One");
@@ -216,11 +309,7 @@ fn what_was_not_answered_does_not_come_back(cx: &mut TestAppContext) {
             home.holds(ONE, true);
             home.types("go on");
             home.keys("enter");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !std::fs::read_to_string(home.log(ONE)).is_ok_and(|log| log.contains("go on")) {
-                assert!(Instant::now() < deadline, "it never got it");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            home.has_read(ONE, "go on");
             home.agents.remove(ONE);
             act(&home.workspace, &mut home.cx, |ws, window, cx| {
                 ws.close_tab_now(0, window, cx);
@@ -251,12 +340,7 @@ fn a_refusal_takes_no_keyboard(cx: &mut TestAppContext) {
     home.at_tab(12);
     home.types("hel");
     home.holds(new, false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while home.agents[new].read_with(&home.cx, |agent, _| agent.notices().is_empty()) {
-        assert!(Instant::now() < deadline, "it never refused it");
-        std::thread::sleep(Duration::from_millis(5));
-        home.redraw();
-    }
+    home.refused_there(new);
     home.types("lo");
     let composer = home.agents[TWO].read_with(&home.cx, |agent, cx| {
         agent.composer().read(cx).value().to_string()

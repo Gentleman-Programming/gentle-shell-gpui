@@ -138,7 +138,7 @@ impl Workspace {
         }
         if self.home.is_some() {
             let (view, _) = self.command_center.as_ref()?;
-            return match view.read(cx).reading(cx)? {
+            return match view.read(cx).reading(window, cx)? {
                 SessionKey::Pane(pane) => Some(pane),
                 _ => None,
             };
@@ -2907,6 +2907,7 @@ done"#;
                         title: "Pane".into(),
                         running,
                         needs_you,
+                        asked: needs_you,
                         done_unseen,
                         seen_run: 0,
                         todo: None,
@@ -4323,6 +4324,7 @@ exec /bin/cat >/dev/null
                             title: "Terminal".into(),
                             running: false,
                             needs_you: false,
+                            asked: false,
                             done_unseen: false,
                             seen_run: 0,
                             todo: None,

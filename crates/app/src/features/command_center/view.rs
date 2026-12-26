@@ -377,6 +377,15 @@ impl CommandCenter {
         .size_full()
     }
 
+    /// Whether some of the panel is in sight: in the only column the map comes
+    /// right after it, and may be all there is to see.
+    pub(super) fn panel_in_sight(&self, window: &Window) -> bool {
+        self.map_at.get().is_none_or(|map| {
+            let bottom = map.top() - rems(GAP / 16.).to_pixels(window.rem_size());
+            bottom + self.page.offset().y > self.page.bounds().top()
+        })
+    }
+
     /// The field and who gets what is written, under the question of the day
     /// when there is nothing else to look at. The line under them has always
     /// its room: it says what was sent, else what the sessions do.

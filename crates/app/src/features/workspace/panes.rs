@@ -221,6 +221,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
             done_unseen: false,
             seen_run,
             todo: None,
@@ -301,21 +302,21 @@ impl Workspace {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
-                let (file, conversation, away) = {
+                let (file, conversation) = {
                     let session = session.read(cx);
-                    let away = session.out_of_reach(cx);
-                    (session.session_file(), session.conversation(), away)
+                    (session.session_file(), session.conversation())
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
                 };
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
-                let waited = pane.needs_you;
+                let waited = pane.asked;
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
                 pane.conversation = conversation;
-                // Answered (here or from a paired device): its notices are moot.
-                let answered = waited && !pane.needs_you && !away;
+                // Answered (here or from a paired device, also while it was out
+                // of reach): its notices are moot.
+                let answered = waited && !pane.asked;
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);
@@ -553,6 +554,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
             done_unseen: false,
             seen_run: 0,
             todo: None,
@@ -639,6 +641,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
             done_unseen: false,
             seen_run: 0,
             todo: None,

@@ -749,7 +749,7 @@ fn a_session_read_from_outside_stays_asleep_until_a_message(cx: &mut TestAppCont
         view.send_message("good morning", window, cx)
     });
     assert_eq!(taken, Ok(Taken::Now));
-    played.settle(&view, cx);
+    hears(&played.host, &mut played.sent, "request", cx);
     let sent = played.sent_of("request");
     assert_eq!(sent[0]["command"]["type"], "prompt");
     assert_eq!(sent[0]["command"]["message"], "good morning");

@@ -1518,6 +1518,32 @@ mod narrow_window_tests {
         assert_eq!(at(700., &workspace, &mut cx), Shown::No);
     }
 
+    /// The keyboard was in it: the pane has it, not what isn't drawn any more.
+    #[gpui_kit::test]
+    fn a_tool_that_yields_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let files = ws.sidebar.clone().unwrap();
+            files.update(cx, |files, cx| files.focus_files(window, cx));
+        });
+        let held = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            act(workspace, cx, |ws, window, cx| {
+                let agent = ws.active_session().unwrap();
+                let pane = agent.read(cx).keyboard_target(cx);
+                let files = ws.right_sidebar_focus.contains_focused(window, cx);
+                (files, pane.is_focused(window))
+            })
+        };
+        assert_eq!(held(&workspace, &mut cx), (true, false));
+        assert_eq!(at(700., &workspace, &mut cx), Shown::No);
+        assert_eq!(held(&workspace, &mut cx), (false, true));
+        assert!(saved(&workspace, &mut cx), "the preference stays");
+        // It takes nothing from the pane when it comes back.
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        assert_eq!(held(&workspace, &mut cx), (false, true));
+    }
+
     #[gpui_kit::test]
     fn a_tool_asked_for_with_no_room_shows_until_it_is_closed(cx: &mut TestAppContext) {
         type Ask = fn(&mut Workspace, &mut super::Window, &mut super::Context<Workspace>);

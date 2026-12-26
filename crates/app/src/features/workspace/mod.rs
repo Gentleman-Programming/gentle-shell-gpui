@@ -229,6 +229,8 @@ struct Pane {
     running: bool,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// The same as last known, also while its session is out of reach.
+    asked: bool,
     /// The agent's last finished run is of the conversation shown and isn't
     /// `seen_run` (issue #586), as of the last [`Pane::sync_mark`].
     done_unseen: bool,
@@ -275,11 +277,11 @@ impl Pane {
         let title = (self.item.title)(cx);
         let (running, needs_you, todo) = self.session.as_ref().map_or((false, false, None), |s| {
             let s = s.read(cx);
-            (
-                s.is_running(),
-                s.needs_you() && !s.out_of_reach(cx),
-                s.todo_brief(cx),
-            )
+            let reached = !s.out_of_reach(cx);
+            if reached {
+                self.asked = s.needs_you();
+            }
+            (s.is_running(), s.needs_you() && reached, s.todo_brief(cx))
         });
         let changed = title != self.title
             || running != self.running

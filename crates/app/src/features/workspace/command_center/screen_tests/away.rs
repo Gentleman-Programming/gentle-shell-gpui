@@ -357,6 +357,86 @@ fn a_tab_whose_address_is_cut_gives_way(cx: &mut TestAppContext) {
     home.quiet_about("This session closed");
 }
 
+/// So does the tab this computer's own server runs, once that connection is
+/// cut and the other address lists its session.
+#[gpui::test]
+fn a_tab_of_this_computers_server_gives_way_too(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let far = || [listed("far", Activity::Waiting, Some("/srv/app"))];
+    let served = serve(far().into(), far().into(), &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let tab = home.agents[ONE].clone();
+    home.cx
+        .update(|_, cx| tab.update(cx, |tab, _| tab.follow_served(Some("far".into()))));
+    home.ask(ONE, "yes", confirm());
+    let _ends = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &far()));
+    home.says("\"3 sessions\"");
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+    home.click("command-center-row-1");
+    home.click("command-center-message");
+    home.types("go on");
+
+    home.feed(ONE, [event(json!({"type": pi_rpc::remote::RECONNECTING}))]);
+    home.redraw();
+    assert_eq!(
+        home.counts(),
+        "Command center",
+        "its own server lists it still: it attaches again"
+    );
+    home.drops(THIS_MACHINE);
+    home.says("\"3 sessions\"");
+    assert_eq!(home.counts(), "Command center · 1 session needs you");
+    assert_eq!(home.message(), "go on");
+    home.quiet_about("This session closed");
+    home.quiet_about("out of reach");
+
+    let _end = home.answers(THIS_MACHINE, Some("run"), &far());
+    home.attached(ONE, "s1", "One", false);
+    home.redraw();
+    home.says("\"3 sessions\"");
+    assert_eq!(
+        (home.message(), home.talks_to()),
+        ("go on".into(), "One".into())
+    );
+    home.quiet_about("This session closed");
+}
+
+/// The notice of a question answered elsewhere while its session was out of
+/// reach goes once it is back; of one still asked, it stays.
+#[gpui::test]
+fn a_question_answered_while_away_leaves_no_notice(cx: &mut TestAppContext) {
+    for still in [false, true] {
+        let mut home = Home::pair(cx);
+        home.at_tab(12);
+        home.ask(ONE, "yes", confirm());
+        let failed: UiRequest = serde_json::from_value(json!({"id": "n", "method": "notify",
+            "message": "Push?", "notifyType": "error"}))
+        .unwrap();
+        home.feed(ONE, [Incoming::Ui(failed)]);
+        let unread = |home: &Home| {
+            home.workspace
+                .read_with(&home.cx, |ws, cx| ws.notices.read(cx).unread())
+        };
+        assert_eq!(unread(&home), 1);
+        home.feed(ONE, [event(json!({"type": pi_rpc::remote::RECONNECTING}))]);
+        // The title poll.
+        act(&home.workspace, &mut home.cx, |ws, _, cx| {
+            ws.refresh_titles(cx)
+        });
+        assert_eq!(unread(&home), 1, "nothing is known of it");
+        let back = event(json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+            "state": {"sessionId": "s1", "sessionName": "One", "isStreaming": false}}));
+        let question = UiRequest {
+            id: "yes".into(),
+            timeout: None,
+            method: confirm(),
+        };
+        let question = still.then_some(Incoming::Ui(question));
+        home.feed(ONE, std::iter::once(back).chain(question));
+        assert_eq!(unread(&home), usize::from(still));
+    }
+}
+
 /// While only its other address is connected, this computer's sessions stay,
 /// with what was being written to them, and are written to through it.
 #[gpui::test]

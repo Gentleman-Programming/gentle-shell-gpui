@@ -773,6 +773,43 @@ fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext)
     }
 }
 
+/// Scrolled up until the newest page is let go, the session still said what it
+/// last said, and not what the older pages on screen have.
+#[gpui::test]
+fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let text = format!("answer {}", page["historyPage"]["start"]);
+            page["messages"] = json!([{"role": "assistant",
+                "content": [{"type": "text", "text": text}]}]);
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut detached = 0;
+    for up in [true, true, true, true, false, false] {
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.last_said(), Some("answer 4"));
+            detached += usize::from(v.history.is_detached());
+        });
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    assert!(detached > 0, "the newest page was never let go");
+    view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
+}
+
 #[gpui::test]
 fn paged_history_rejected_shell_is_local(cx: &mut TestAppContext) {
     use gentle_core::transcript::Item;

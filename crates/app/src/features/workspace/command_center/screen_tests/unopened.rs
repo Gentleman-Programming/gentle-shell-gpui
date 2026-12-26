@@ -209,11 +209,21 @@ impl Home {
     }
 
     /// The machine lists `info`, read with nothing drawn.
+    #[track_caller]
     fn lists(&mut self, server: &Connection, info: SessionInfo) {
+        let read = |home: &mut Self| -> u64 {
+            home.cx.run_until_parked();
+            home.cx.update(|_, cx| {
+                let machines = remote::get(cx).unwrap().machines().iter();
+                machines.map(|machine| machine.sessions_listed()).sum()
+            })
+        };
+        let before = read(self);
         server.send(&relay::sessions(&[info])).unwrap();
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(5));
-            self.cx.run_until_parked();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read(self) == before {
+            assert!(Instant::now() < deadline, "the list was never read");
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -297,6 +307,45 @@ fn own_words_follow_a_session_to_its_new_tab(cx: &mut TestAppContext) {
     assert!(again.is_empty(), "answered twice");
     assert_eq!(home.message(), "");
     home.quiet_about("didn't ask for your words");
+}
+
+/// Two sessions may ask with the same id: what is told of one's question is
+/// never shown for the other's, known already or still on its way.
+#[gpui::test]
+fn what_is_told_of_a_question_is_of_its_session_alone(cx: &mut TestAppContext) {
+    let two = || ["far", "farther"].map(|id| asks(id, choice("q1")));
+    let (mut home, served) = Home::reopened(cx, two().into());
+    let server = home.answers(&served.1.fingerprint, None, &two());
+    let tells = |details: &Value, risk: &str| {
+        let told = json!({"type": "response", "command": "get_session_details", "success": true,
+            "data": {"question": {"id": "q1", "number": 1, "of": 1, "context": {"risk": risk}}}});
+        let (session, id) = (&details["session"], &details["id"]);
+        relay::response(session.as_str().unwrap(), id.as_str().unwrap(), told)
+    };
+    home.click("command-center-row-1");
+    home.redraw();
+    let first = home.asked(&server, "request");
+    home.told(&server, &tells(&first, "It restarts"), "It restarts");
+
+    home.click("command-center-see-all");
+    home.redraw();
+    home.click("command-center-row-2");
+    home.redraw();
+    home.quiet_about("It restarts");
+    let second = home.asked(&server, "request");
+    assert_ne!(first["session"], second["session"]);
+
+    // The answer about this one comes with the other on screen again.
+    home.click("command-center-see-all");
+    home.redraw();
+    home.click("command-center-row-1");
+    home.redraw();
+    let again = home.asked(&server, "request");
+    assert_eq!(again["session"], first["session"]);
+    server.send(&tells(&second, "It costs money")).unwrap();
+    home.told(&server, &tells(&again, "It restarts"), "It restarts");
+    home.quiet_about("It costs money");
+    home.nothing_opened();
 }
 
 /// When they can't go on in that tab, for its run ended, they come back with
