@@ -299,7 +299,8 @@ fn a_refusal_stays_in_the_list_and_says_why(cx: &mut TestAppContext) {
         &view,
         cx,
         &|message: &Value| shell.answer(message),
-        |_, cx| drawn(cx, "profile-switch-status"),
+        // "Applying…" is there from Enter on, maybe before the request arrives.
+        |played, cx| !applies(played).is_empty() && drawn(cx, "profile-switch-status"),
     );
     cx.run_until_parked();
     assert_eq!(applies(&played).len(), 1, "never retried");
