@@ -66,8 +66,11 @@
 //!   widget record that answers it reaches only this attachment, with its
 //!   `requestId` back as sent. Another client's answers never reach it.
 //! - `{"type":"answer","session":"…","id":"…","confirmed":true}` (or
-//!   `"value":"…"`, or `"cancelled":true`): answers the attached session's
-//!   question `id`. The first answer wins, from any client.
+//!   `"value":"…"`, or `"cancelled":true`): answers the session's question
+//!   `id`, answered `resolved` once its agent was given it. The first answer
+//!   wins, from any client. A server whose `hello` says
+//!   `"answerListed": true` ([`super::plain::answers_listed`]) takes it from
+//!   one that isn't attached too; any other refuses it.
 //! - `{"type":"open","id":"…","cwd":"…"}`: start a session in the host's
 //!   folder `cwd`; the host answers `opened` with the device's `id`. The
 //!   host (`gentle-shell-server`) starts an agent there. A client on its
@@ -208,11 +211,11 @@
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
 //!   and `closed` while one closed with `undo` waits to stop.
-//!   For the phone's Command center it adds, all of it bounded and optional,
-//!   and read by `gentle-shell-server` (`hub/center.rs`), not here:
-//!   `question` (`id`, `method`, `title`, `message`, `options`, when it was
-//!   `asked`, and `cut` when it is longer than this says), the one it waits
-//!   on; `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
+//!   For the Command center it adds, all of it bounded and optional:
+//!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
+//!   when it was `asked`, and `cut` when it is longer than this says), the one
+//!   it waits on. For the phone's, and read by `gentle-shell-server`
+//!   (`hub/center.rs`), not here: `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
 //!   way as `now`, and `rev`, which changes each time it is written), while it
 //!   works or waits; `failed`, why its last turn failed, while it is idle;
 //!   `subagents` (up to three `shown`, each with `id`, `name`, `agent`,
@@ -326,6 +329,9 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub mod listing;
+mod question;
+
+pub use question::Question;
 
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
@@ -2715,6 +2721,9 @@ pub struct SessionInfo {
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
+    /// What it waits on, which a client answers without attaching when the
+    /// server takes that ([`super::plain::answers_listed`]).
+    pub question: Option<Question>,
 }
 
 impl SessionInfo {
@@ -2731,6 +2740,7 @@ impl SessionInfo {
             closed: false,
             hibernated: false,
             session_file: None,
+            question: None,
         }
     }
 
@@ -2759,6 +2769,9 @@ impl SessionInfo {
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
+        }
+        if let Some(question) = &self.question {
+            entry["question"] = question.to_json();
         }
         entry
     }
@@ -2790,6 +2803,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
+                question: Question::parse(&entry["question"]),
             })
         })
         .collect()
@@ -4657,8 +4671,13 @@ mod tests {
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                question: Question::parse(
+                    &json!({"id": "q", "method": "select", "title": "Which?",
+                    "options": ["A", "B"], "asked": 7}),
+                ),
             },
         ];
+        assert!(list[1].question.is_some());
         assert_eq!(parse_sessions(&sessions(&list)), list);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},

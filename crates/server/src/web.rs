@@ -1462,7 +1462,7 @@ fn open_stream(stream: &mut TcpStream) -> std::io::Result<()> {
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
           Connection: close\r\n\r\n",
     )?;
-    stream.flush()
+    keep_alive(stream)
 }
 
 /// One Server-Sent Event: `name` with `data` as one line of JSON.
@@ -1471,9 +1471,10 @@ fn event(stream: &mut TcpStream, name: &str, data: &Value) -> std::io::Result<()
     stream.flush()
 }
 
+/// Says that the stream is alive: an event, as a page never sees a comment,
+/// and a dead connection looks open to it.
 fn keep_alive(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(b": keep-alive\n\n")?;
-    stream.flush()
+    event(stream, "alive", &json!({}))
 }
 
 /// Answer with `body` as JSON, never cached.

@@ -7093,6 +7093,36 @@ test('unlocking the phone reopens the host’s stream when it was left reconnect
   assert.equal(hosts()[0].readyState, 2);
 });
 
+// A phone that slept or changed network keeps a connection that looks open and
+// brings nothing: only the host's silence tells.
+test('an open stream whose host goes silent gives way to a new one', (t) => {
+  const { view, streams } = streamsOf(t);
+  streams()[0].fire('alive', {});
+  t.mock.timers.tick(20000);
+  streams()[0].fire('record', {});
+  t.mock.timers.tick(20000);
+  assert.equal(streams().length, 1, 'anything it says shows that it is there');
+  t.mock.timers.tick(5000);
+  assert.equal(streams().length, 2);
+  assert.equal(streams()[0].readyState, 2, 'the dead one is closed');
+  streams()[1].fire('alive', {});
+  view.leave();
+  t.mock.timers.tick(60000);
+  assert.equal(streams().length, 2);
+});
+
+test('back in the foreground, the page asks the host again though its stream looks open', async (t) => {
+  const { sources } = await phoneViews(t, 'en-x-dead');
+  const hosts = () => sources.filter((s) => s.url === 'api/events');
+  document.visibilityState = 'hidden';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 1, 'hidden, it opens nothing');
+  document.visibilityState = 'visible';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 2);
+  assert.equal(hosts()[0].readyState, 2);
+});
+
 test('a session left while its stream reconnects opens no other', (t) => {
   const { view, streams } = streamsOf(t);
   drop(streams()[0], 0);

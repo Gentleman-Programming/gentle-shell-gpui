@@ -220,6 +220,11 @@ impl Seen {
                     entry["hibernated"] = json!(true);
                 }
                 if self.sessions_known
+                    && let Some(question) = &session.question
+                {
+                    entry["question"] = center::for_phone(question);
+                }
+                if self.sessions_known
                     && let Some(listed) = self.center.get(&session.id)
                 {
                     listed.add_to(&mut entry, activity);
@@ -271,6 +276,7 @@ struct Peer {
     bot_activations: bool,
     bot_delete: bool,
     theme: bool,
+    answers_listed: bool,
 }
 
 /// One machine the hub keeps connected.
@@ -1166,7 +1172,9 @@ impl Hub {
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s
-    /// `value`, `confirmed` or `cancelled`.
+    /// `value`, `confirmed` or `cancelled`. The one its list says goes over the
+    /// link: attaching would wait for the whole conversation first. A server
+    /// too old to take that is attached to.
     pub fn answer(
         &self,
         machine: &str,
@@ -1174,14 +1182,26 @@ impl Hub {
         id: &str,
         answer: &Value,
     ) -> Result<(), Failure> {
-        let viewer = self.viewer(machine, session)?;
         let mut message = json!({"type": "answer", "session": session, "id": id});
         for field in ["value", "confirmed", "cancelled"] {
             if let Some(given) = answer.get(field) {
                 message[field] = given.clone();
             }
         }
-        let reply = viewer.ask(id, &message)?;
+        let link = self.link(machine)?;
+        let listed = link.seen.lock().unwrap().sessions.iter().any(|listed| {
+            let question = listed.question.as_ref().filter(|_| listed.id == session);
+            question.is_some_and(|question| question.id == id)
+        });
+        let takes = {
+            let peer = link.connection.lock().unwrap();
+            peer.as_ref().is_some_and(|peer| peer.answers_listed)
+        };
+        let reply = if listed && takes {
+            link.ask(id, &message)?
+        } else {
+            self.viewer(machine, session)?.ask(id, &message)?
+        };
         match reply["type"].as_str() {
             Some("resolved") => Ok(()),
             _ => Err(refusal(&reply)),
@@ -1368,6 +1388,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_activations: hello["botActivations"] == true,
                     bot_delete: wire::supports_bot_delete(&hello),
                     theme: wire::supports_theme(&hello),
+                    answers_listed: plain::answers_listed(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
                     link.connection.lock().unwrap().take();

@@ -167,13 +167,16 @@ function findSession(machineId, sessionId) {
 
 // How long a stream gets to open: the host answers one as soon as it is asked.
 const OPEN_WITHIN = 10000;
+// How long an open one may say nothing: the host says `alive` every 15 s.
+const SILENT = 25000;
 
 // One EventSource with automatic reconnection. The browser retries on its
 // own after a dropped connection; when it gives up (an HTTP error), retry
 // with backoff. A retry can also hang for good, as those a phone was in when
 // it was locked do: one that doesn't open in time gives way to a new one, and
 // so does any that isn't open when the phone comes back online or to the
-// foreground.
+// foreground. A connection can also die without a word, and looks open for
+// good: one that goes silent gives way too.
 // `onLink(up, refusals)` counts the refusals since the stream last opened.
 function stream(url, handlers, onLink) {
   let source = null;
@@ -181,10 +184,12 @@ function stream(url, handlers, onLink) {
   let retry = 0;
   let refusals = 0;
   let stopped = false;
+  let heard = 0; // when it last said something, once the host said `alive`
   const open = () => {
     clearTimeout(timer);
     if (stopped) return;
     source?.close();
+    heard = 0;
     source = new EventSource(url);
     timer = setTimeout(revive, OPEN_WITHIN);
     source.addEventListener('open', () => {
@@ -202,8 +207,16 @@ function stream(url, handlers, onLink) {
         timer = setTimeout(revive, refused ? Math.min(15000, 1000 * 2 ** retry++) : OPEN_WITHIN);
       }
     });
+    const hears = () => {
+      if (stopped) return;
+      heard = Date.now();
+      clearTimeout(timer);
+      timer = setTimeout(open, SILENT);
+    };
+    source.addEventListener('alive', hears);
     for (const [name, handle] of Object.entries(handlers)) {
       source.addEventListener(name, (event) => {
+        if (heard) hears();
         let data;
         try {
           data = JSON.parse(event.data);
@@ -215,7 +228,9 @@ function stream(url, handlers, onLink) {
     }
   };
   const revive = () => {
-    if (!stopped && source?.readyState !== EventSource.OPEN) open();
+    // Asleep, its timer slept too.
+    const silent = heard && Date.now() - heard > SILENT;
+    if (!stopped && (silent || source?.readyState !== EventSource.OPEN)) open();
   };
   open();
   return {
@@ -7416,7 +7431,11 @@ function boot() {
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') reviveAll();
+    if (document.visibilityState !== 'visible') return;
+    // Its connection may have died meanwhile and still look open: ask again
+    // for who needs the user.
+    events?.reopen();
+    view?.revive?.();
   });
   window.addEventListener('hashchange', () => route());
   window.addEventListener('beforeunload', (event) => {
