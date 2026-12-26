@@ -23,9 +23,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId,
-    RegisterClassW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    IsWindowVisible, RegisterClassW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -245,8 +245,14 @@ impl NativeView {
         let width = ((bounds.size.width.as_f32() * scale).round() as i32).max(1);
         let height = ((bounds.size.height.as_f32() * scale).round() as i32).max(1);
         let key = (origin.x, origin.y, width, height, visible);
+        // Another page's popup losing activation hides every popup out of
+        // band (#1435), so the cached key can claim a hidden window is
+        // shown; a visible placement checks the window really is.
         if self.placed == Some(key) {
-            return;
+            let shown = !visible || unsafe { IsWindowVisible(self.popup).as_bool() };
+            if shown {
+                return;
+            }
         }
         let show = if visible {
             SWP_SHOWWINDOW
