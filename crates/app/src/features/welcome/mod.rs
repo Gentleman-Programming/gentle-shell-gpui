@@ -76,6 +76,12 @@ impl WelcomeView {
         &self.focus
     }
 
+    /// The install sequence it shows.
+    #[cfg(test)]
+    pub(crate) fn setup(&self) -> &Entity<OnboardingView> {
+        &self.setup
+    }
+
     /// An install or the entrance is running: the screen stays until it ends.
     pub fn busy(&self, cx: &App) -> bool {
         self.finale.is_some() || self.setup.read(cx).busy()
@@ -119,7 +125,8 @@ impl WelcomeView {
         cx.notify();
     }
 
-    fn check_again(&mut self, cx: &mut Context<Self>) {
+    /// Look at the machine again; the steps stay as they are until it lands.
+    pub fn check_again(&mut self, cx: &mut Context<Self>) {
         self.setup.update(cx, |setup, cx| setup.check_again(cx));
     }
 }

@@ -1502,8 +1502,10 @@ impl Workspace {
             |this, _, event: &ProvidersEvent, window, cx| match event {
                 ProvidersEvent::Close => {
                     this.close_overlay(window, cx);
-                    // Signed in from the welcome screen: back to its sequence.
+                    // Signed in from the welcome screen: back to its sequence,
+                    // whose last look is from before the sign-in.
                     if let Some(view) = this.resume_welcome.take() {
+                        view.update(cx, |view, cx| view.check_again(cx));
                         this.attach_welcome(view, window, cx);
                     }
                 }
@@ -1709,6 +1711,113 @@ mod tests {
             assert!(matches!(ws.overlay, Some((Overlay::Sessions(_), _))));
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The welcome screen with only the provider sign-in left, taken to
+    /// Providers by its "Sign in" and back by closing it, with `later` as what
+    /// the machine has by then. Checks it comes back as it was left, without
+    /// the "looking" state, and returns its sequence once every look landed.
+    fn back_from_providers(
+        cx: &mut TestAppContext,
+        later: crate::features::setup::Status,
+    ) -> (
+        Entity<crate::features::onboarding::OnboardingView>,
+        VisualTestContext,
+    ) {
+        use crate::features::onboarding::{OnboardingEvent, Probe};
+        use crate::features::providers::ProvidersEvent;
+        use crate::features::setup::{Check, CheckId, Fix, Need, Status};
+
+        fn probe(provider: Status) -> Probe {
+            let check = |id, status, fix| Check {
+                id,
+                title: "setup.check.provider.title",
+                summary: "setup.check.provider.summary",
+                need: Need::Required,
+                status,
+                fix,
+            };
+            let fix = match provider {
+                Status::Ok(_) => Fix::None,
+                _ => Fix::SignIn,
+            };
+            Probe {
+                platform: "test".into(),
+                first_run: true,
+                checks: vec![
+                    check(CheckId::GentleShell, Status::Ok("1".into()), Fix::None),
+                    check(CheckId::Provider, provider, fix),
+                ],
+            }
+        }
+
+        let space = Space::new("A".into(), std::env::temp_dir());
+        let (workspace, mut cx) =
+            super::super::render::tests::drawn_workspaces(cx, vec![space], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let missing = Status::Missing("No provider signed in".into());
+                ws.open_welcome(Some(probe(missing)), window, cx)
+            })
+        });
+        let shown = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, _| match &ws.overlay {
+                Some((Overlay::Welcome(view), _)) => view.clone(),
+                _ => panic!("the welcome screen isn't shown"),
+            })
+        };
+        let welcome = shown(&cx);
+        let setup = welcome.read_with(&cx, |view, _| view.setup().clone());
+        setup.update(&mut cx, |setup, _| {
+            setup.fake_looks(move || probe(later.clone()))
+        });
+        cx.run_until_parked();
+        setup.read_with(&cx, |setup, _| assert!(setup.needs_sign_in()));
+
+        // Nothing parks until Providers closes, and it's only borrowed, so it
+        // goes with its helper before that starts.
+        setup.update(&mut cx, |_, cx| cx.emit(OnboardingEvent::SignIn));
+        workspace.update(&mut cx, |ws, cx| match &ws.overlay {
+            Some((Overlay::Providers(view), _)) => {
+                view.update(cx, |_, cx| cx.emit(ProvidersEvent::Close))
+            }
+            _ => panic!("the Sign in screen isn't shown"),
+        });
+
+        assert_eq!(shown(&cx), welcome, "the same screen comes back");
+        setup.read_with(&cx, |setup, _| {
+            assert!(!setup.looking(), "its steps stay while it looks again");
+            assert!(setup.ready(), "Continue stays available");
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&cx), welcome);
+        (setup, cx)
+    }
+
+    /// #1728: a provider signed in from the welcome screen shows as signed in
+    /// once Providers closes.
+    #[gpui::test]
+    fn the_welcome_screen_sees_a_sign_in_made_in_providers(cx: &mut TestAppContext) {
+        let signed_in = crate::features::setup::Status::Ok("Signed in: anthropic".into());
+        let (setup, cx) = back_from_providers(cx, signed_in);
+        setup.read_with(&cx, |setup, _| {
+            assert!(
+                !setup.needs_sign_in(),
+                "the provider step still says that no provider is signed in"
+            );
+            assert!(setup.ready() && !setup.checking());
+        });
+    }
+
+    /// Closing Providers without signing in leaves the welcome as it was.
+    #[gpui::test]
+    fn the_welcome_screen_still_asks_to_sign_in_without_one(cx: &mut TestAppContext) {
+        let missing = crate::features::setup::Status::Missing("No provider signed in".into());
+        let (setup, cx) = back_from_providers(cx, missing);
+        setup.read_with(&cx, |setup, _| {
+            assert!(setup.needs_sign_in());
+            assert!(setup.ready() && !setup.checking());
+        });
     }
 
     /// Issue #1393: Architecture Docs reads this computer's workspace, so a
