@@ -273,6 +273,24 @@ impl Store {
         self.save(&list)
     }
 
+    /// Drop every subscription: the list goes empty in memory and in the
+    /// file, which is replaced with an empty one, atomically and owner
+    /// only. When the saved owner changes, the phones enrolled for the old
+    /// one hear no more. A save that cannot land changes nothing: the list
+    /// stays as it was and the error says so — the revocation counts only
+    /// once it is durable, so a restart can never reload what it could not
+    /// drop.
+    pub fn clear(&self) -> Result<()> {
+        let mut list = self.list.lock().unwrap();
+        let before = list.clone();
+        list.clear();
+        if let Err(error) = self.save(&list) {
+            *list = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn save(&self, list: &[Subscription]) -> Result<()> {
         let value = Value::Array(list.iter().map(Subscription::to_value).collect());
         crate::saved::write_private(&self.file, &value.to_string())
@@ -581,6 +599,71 @@ mod tests {
         let mut gone = machines("waiting");
         gone[0]["status"] = json!("unreachable");
         assert_eq!(changes(&at("working"), &states(&gone)), vec![]);
+    }
+
+    #[test]
+    fn clearing_drops_every_subscription_in_memory_and_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("gss-push-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::load(&dir);
+        let phone = |n: u8| Subscription {
+            endpoint: format!("https://push.invalid/send/{n}"),
+            p256dh: vec![4u8; 65],
+            auth: vec![7u8; 16],
+        };
+        store.add(phone(1)).unwrap();
+        store.add(phone(2)).unwrap();
+        assert_eq!(store.list().len(), 2);
+        assert!(store.has("https://push.invalid/send/1"));
+        store.clear().unwrap();
+        assert!(store.list().is_empty());
+        assert!(!store.has("https://push.invalid/send/1"));
+        // The file is empty too, and a store loaded from it has none.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("web-push.json")).unwrap(),
+            "[]"
+        );
+        assert!(Store::load(&dir).list().is_empty());
+        // And it takes new subscriptions again.
+        store.add(phone(3)).unwrap();
+        assert_eq!(Store::load(&dir).list().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clearing_that_cannot_be_persisted_leaves_the_store_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("gss-push-clear-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::load(&dir);
+        store
+            .add(Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // atomic replace of the file cannot land.
+        let file = dir.join("web-push.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(
+            store.clear().is_err(),
+            "a clearing that cannot be saved is not a clearing"
+        );
+        assert_eq!(
+            store.list().len(),
+            1,
+            "nothing changes until the clearing is durable"
+        );
+        // Once the file can be written again, the clearing lands.
+        std::fs::remove_dir(&file).unwrap();
+        store.clear().unwrap();
+        assert!(store.list().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
