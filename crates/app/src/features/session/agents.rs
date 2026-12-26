@@ -972,7 +972,7 @@ impl SessionView {
     }
 
     /// The subagent the Agents window is on, while it shows.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn agents_window_shows(&self) -> Option<String> {
         let on_jobs = self.agents_panel.tab == AgentsTab::Jobs;
         let shows = self.agents_panel.open && !on_jobs;
