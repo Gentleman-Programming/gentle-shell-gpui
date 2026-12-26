@@ -105,11 +105,29 @@ fn answer(status: u16, body: Option<Value>, words: &Words) -> Result<Value, Stri
     Ok(json)
 }
 
+/// The folder as the Engram that answers reads it spells it. One on this
+/// computer, as the backend that runs its agents reads it: where agents run
+/// in a WSL distro, `\\wsl.localhost\<distro>\home\a` is `/home/a`, and the
+/// distro's Engram resolves that, not the share. One on another machine is
+/// already a path there, as its server listed it.
+fn cwd_as_read(folder: &Folder) -> String {
+    if folder.is_remote() {
+        folder.to_string_lossy().into_owned()
+    } else {
+        crate::features::backend::there(folder, folder)
+    }
+}
+
 /// The project Engram assigns to `folder` (`GET /project/current`); `None`
 /// when it assigns none, and why not when it couldn't be asked.
 pub(super) fn current_project(folder: &Folder, words: &Words) -> Result<Option<String>, String> {
-    let cwd = folder.to_string_lossy().into_owned();
-    let json = get(folder, &EngramRead::Project { cwd }, words)?;
+    let json = get(
+        folder,
+        &EngramRead::Project {
+            cwd: cwd_as_read(folder),
+        },
+        words,
+    )?;
     Ok(json["project"]
         .as_str()
         .filter(|p| !p.is_empty())
@@ -356,5 +374,96 @@ mod tests {
                 .is_err(),
             "the proxy was asked"
         );
+    }
+
+    /// The value of `name` in a request line's query, percent-decoded: the
+    /// path as Engram reads it, whatever the relay's encoding leaves as is.
+    fn query(first: &str, name: &str) -> String {
+        let value = first
+            .split_whitespace()
+            .nth(1)
+            .and_then(|target| target.split_once('?'))
+            .and_then(|(_, query)| {
+                query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix(name))
+                    .map(|value| value.strip_prefix('=').unwrap_or(value))
+            })
+            .unwrap_or_default();
+        let mut decoded = Vec::new();
+        let mut rest = value.as_bytes();
+        while let Some(at) = rest.iter().position(|byte| *byte == b'%') {
+            decoded.extend_from_slice(&rest[..at]);
+            let byte = rest
+                .get(at + 1..at + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match byte {
+                Some(byte) => {
+                    decoded.push(byte);
+                    rest = &rest[at + 3..];
+                }
+                None => {
+                    decoded.push(b'%');
+                    rest = &rest[at + 1..];
+                }
+            }
+        }
+        decoded.extend_from_slice(rest);
+        String::from_utf8_lossy(&decoded).into_owned()
+    }
+
+    /// Engram is asked for the folder as the backend that runs its agents
+    /// spells it: a WSL share this computer opens (`\\wsl.localhost\…`, also
+    /// as Windows canonicalizes it) is the distro's path, the one the
+    /// distro's Engram resolves; a folder of this computer is itself.
+    #[test]
+    fn the_project_is_asked_for_the_folder_as_its_backend_spells_it() {
+        const TEST: &str = "features::memory::client::tests::the_project_is_asked_for_the_folder_as_its_backend_spells_it";
+        if std::env::var_os(CHILD).is_some() {
+            let local = Folder::here(std::env::temp_dir());
+            super::current_project(&local, &words()).unwrap();
+            for share in [
+                r"\\wsl.localhost\Ubuntu\home\me\a",
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\me\b",
+            ] {
+                let folder = Folder::here(std::path::PathBuf::from(share));
+                assert_eq!(
+                    super::current_project(&folder, &words()),
+                    Ok(Some("shop".to_string()))
+                );
+            }
+            return;
+        }
+        let (engram, heard) = listening();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("ENGRAM_URL", format!("http://127.0.0.1:{engram}"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut asked: Vec<String> = (0..3)
+            .map(|_| {
+                let (first, _) = heard
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                assert!(first.starts_with("GET /project/current?"), "{first}");
+                query(&first, "cwd")
+            })
+            .collect();
+        asked.sort();
+        let mut expected = vec![
+            "/home/me/a".to_string(),
+            "/home/me/b".to_string(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(asked, expected);
     }
 }
