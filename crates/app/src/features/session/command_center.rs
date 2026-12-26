@@ -260,7 +260,7 @@ pub(crate) enum NotTaken {
     OneWaits,
     /// Its machine is out of reach.
     Away,
-    /// Its agent stopped or couldn't start.
+    /// Its agent stopped or couldn't start, or the session closed.
     Stopped,
 }
 
@@ -536,7 +536,7 @@ impl SessionView {
             BackendStatus::Failed(_) | BackendStatus::FolderMissing => {
                 Some("session.view.try_again")
             }
-            BackendStatus::Starting | BackendStatus::Ready(_) => None,
+            BackendStatus::Starting | BackendStatus::Ready(_) | BackendStatus::Closed => None,
         }
     }
 
@@ -749,7 +749,8 @@ impl SessionView {
                 }
                 BackendStatus::Failed(_)
                 | BackendStatus::Exited(_)
-                | BackendStatus::FolderMissing => return Err(NotTaken::Stopped),
+                | BackendStatus::FolderMissing
+                | BackendStatus::Closed => return Err(NotTaken::Stopped),
             };
         if !waits {
             self.run_from_outside(text.to_string(), cx);

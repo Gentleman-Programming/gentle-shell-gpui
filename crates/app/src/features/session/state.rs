@@ -28,6 +28,10 @@ pub(super) enum BackendStatus {
     /// `pending_session` for the folder to come back.
     FolderMissing,
     Exited(Option<i32>),
+    /// The session was closed on purpose, by this window's sidebar or by
+    /// another client: an expected end, not a failure, with nothing to
+    /// restart.
+    Closed,
 }
 
 /// What a tab talks to once its backend is up: its own process, or a

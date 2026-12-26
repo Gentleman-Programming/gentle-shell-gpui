@@ -58,8 +58,11 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut closed = false;
         for incoming in batch {
+            let was_closed = matches!(self.backend.status, BackendStatus::Closed);
             self.handle(incoming, window, cx);
+            closed |= !was_closed && matches!(self.backend.status, BackendStatus::Closed);
             if self.backend.restart_pending
                 && !self.transcript.running
                 && self.extension.dialogs.is_empty()
@@ -71,6 +74,11 @@ impl SessionView {
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
+        // Said once the batch is applied: the workspace lets this tab go,
+        // which drops the view still running this update.
+        if closed {
+            cx.emit(SessionEvent::Closed);
+        }
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -89,20 +97,25 @@ impl SessionView {
                 }
                 self.backend.stderr.push_back(line);
             }
-            Incoming::Exited(code) => {
-                self.backend.status = BackendStatus::Exited(code);
-                self.identity.backend_gone();
-                self.activity.launches.clear();
-                self.usage.compacting = false;
-                self.transcript.interrupt();
-                self.extension.dialogs.clear();
-                self.extension.asked_before.clear();
-                // Nothing the dead backend said or numbered applies any more.
-                self.desktop.reset();
-                self.permission.reset(self.desktop.session());
-                self.set_model_default(None, cx);
-            }
+            Incoming::Exited(code) => self.backend_gone(BackendStatus::Exited(code), cx),
         }
+    }
+
+    /// Its backend is gone for good: the tab stops what it was showing and
+    /// lets go of it, whatever ended it. A session a client closed reads as
+    /// closed; one whose agent exited, with its exit code.
+    fn backend_gone(&mut self, status: BackendStatus, cx: &mut Context<Self>) {
+        self.backend.status = status;
+        self.identity.backend_gone();
+        self.activity.launches.clear();
+        self.usage.compacting = false;
+        self.transcript.interrupt();
+        self.extension.dialogs.clear();
+        self.extension.asked_before.clear();
+        // Nothing the dead backend said or numbered applies any more.
+        self.desktop.reset();
+        self.permission.reset(self.desktop.session());
+        self.set_model_default(None, cx);
     }
 
     /// Pi emits no event when the session's model changes (an extension
@@ -208,6 +221,9 @@ impl SessionView {
                 self.waking = None;
                 self.wake_asked = false;
             }
+            // A session closed on purpose ends here: no failure card, and
+            // nothing to attach to again.
+            Some(pi_rpc::remote::CLOSED) => self.backend_gone(BackendStatus::Closed, cx),
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }

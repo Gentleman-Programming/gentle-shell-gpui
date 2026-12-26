@@ -1251,6 +1251,7 @@ impl Workspace {
                 .gap_3()
                 .text_sm()
                 .text_color(ui::muted())
+                .debug_selector(|| "workspace-empty".into())
                 .child(language::text(cx, "workspace.empty.no_agents"))
                 .child(
                     ActionButton::new("empty-new-tab")
@@ -1258,6 +1259,7 @@ impl Workspace {
                         .small()
                         .icon(Icon::new(IconName::Plus))
                         .label(language::text(cx, "workspace.empty.open_agent"))
+                        .debug_selector(|| "empty-open-agent".into())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.on_new_tab(&NewTab, window, cx)),
                         ),
