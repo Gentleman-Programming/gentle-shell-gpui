@@ -161,7 +161,7 @@ fn ours() -> Vec<SessionInfo> {
 impl Home {
     /// The server of `machine` answers, in its run `instance`, and lists
     /// `sessions`: its end of the connection.
-    fn answers(
+    pub(super) fn answers(
         &mut self,
         machine: &str,
         instance: Option<&str>,
@@ -172,6 +172,7 @@ impl Home {
         let server = Connection::plain(Stream::Unix(server), "app".into()).unwrap();
         let mut hello = plain::hello();
         hello["instance"] = json!(instance);
+        hello["answerListed"] = json!(true);
         self.cx
             .update(|_, cx| remote::reconnect(machine, Some(app), &hello, cx));
         server.send(&relay::sessions(sessions)).unwrap();
@@ -190,7 +191,7 @@ impl Home {
     }
 
     /// The connection to `machine` ends.
-    fn drops(&mut self, machine: &str) {
+    pub(super) fn drops(&mut self, machine: &str) {
         self.cx.update(|_, cx| {
             remote::reconnect(machine, None, &plain::hello(), cx);
             remote::set_machine_state(machine, MachineState::Connecting, cx);

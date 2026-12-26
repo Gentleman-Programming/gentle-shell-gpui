@@ -14,7 +14,7 @@ use gentle_core::transcript::{Block, Dirty, Item};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
-use pi_rpc::remote::relay::SessionInfo;
+use pi_rpc::remote::relay::{Question, SessionInfo};
 use serde_json::Value;
 
 use super::events::{content_text, tool_output};
@@ -72,6 +72,38 @@ pub(crate) enum QuestionKind {
     OpenSession,
 }
 
+impl SessionQuestion {
+    /// The question the list of its machine says a session with no tab built
+    /// waits on. One that is cut there is read in its tab.
+    pub(crate) fn listed(asked: &Question) -> Self {
+        Self {
+            id: asked.id.clone(),
+            title: asked.title.clone(),
+            kind: match asked.method.as_str() {
+                _ if asked.cut => QuestionKind::OpenSession,
+                "select" => QuestionKind::list(&asked.options),
+                "confirm" => QuestionKind::Confirm {
+                    message: asked.message.clone(),
+                },
+                "input" => QuestionKind::Write { placeholder: None },
+                _ => QuestionKind::OpenSession,
+            },
+            asked_at: asked.asked.unwrap_or_default(),
+            since: asked.asked,
+        }
+    }
+}
+
+impl QuestionKind {
+    fn list(options: &[String]) -> Self {
+        if options.iter().any(|o| checkbox_option(o).is_some()) {
+            Self::Several(options.to_vec())
+        } else {
+            Self::Choose(options.to_vec())
+        }
+    }
+}
+
 /// What a session told about a question, to answer it knowing more.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct QuestionContext {
@@ -83,6 +115,43 @@ pub(crate) struct QuestionContext {
     pub(crate) several: bool,
     /// What the agent said about it.
     pub(crate) about: SessionQuestionContext,
+}
+
+impl QuestionContext {
+    /// The same of a `question` that is only listed, from the `details` its
+    /// server gives of the session.
+    pub(crate) fn listed(question: &SessionQuestion, details: &Value) -> Self {
+        let told = &details["question"];
+        let told = (told["id"] == question.id.as_str()).then_some(told);
+        let option = |marked, label: &str| QuestionOption {
+            label: label.into(),
+            description: told
+                .and_then(|told| told["descriptions"][label].as_str())
+                .filter(|means| !means.is_empty())
+                .map(str::to_string),
+            preview: None,
+            marked,
+        };
+        let options = match &question.kind {
+            QuestionKind::Choose(options) => options.iter().map(|o| option(false, o)).collect(),
+            QuestionKind::Several(options) => {
+                let rows = options.iter().filter_map(|o| checkbox_option(o));
+                rows.map(|(marked, label)| option(marked, label)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let place = |name: &str| told?[name].as_u64()?.try_into().ok();
+        Self {
+            step: place("number")
+                .zip(place("of"))
+                .filter(|(_, total)| *total > 1),
+            options,
+            several: false,
+            about: told
+                .and_then(|told| serde_json::from_value(told["context"].clone()).ok())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,14 +293,7 @@ impl SessionView {
             });
         };
         let (title, kind) = match &dialog.method {
-            UiMethod::Select { title, options } => {
-                let kind = if options.iter().any(|o| checkbox_option(o).is_some()) {
-                    QuestionKind::Several(options.clone())
-                } else {
-                    QuestionKind::Choose(options.clone())
-                };
-                (title, kind)
-            }
+            UiMethod::Select { title, options } => (title, QuestionKind::list(options)),
             UiMethod::Confirm { title, message } => (
                 title,
                 QuestionKind::Confirm {

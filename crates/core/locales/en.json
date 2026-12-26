@@ -2988,6 +2988,7 @@
   "command_center.go_on": "Continue",
   "command_center.not_sent": "That question is gone or changed. Nothing was sent.",
   "command_center.not_delivered": "Its agent couldn't take the answer. Nothing was sent.",
+  "command_center.unconfirmed": "Its machine was lost before it said whether the answer arrived. If the question is still there, answer it again.",
   "command_center.last_said": "What it last said",
   "command_center.said.more": "Show all of it",
   "command_center.said.less": "Show less",

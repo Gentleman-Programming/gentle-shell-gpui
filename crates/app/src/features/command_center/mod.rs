@@ -26,11 +26,14 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
+use pi_rpc::remote::relay;
+use serde_json::{Value, json};
 
 use crate::features::remote;
 use crate::features::session::SessionView;
 use crate::features::session::command_center::{
-    NotTaken, QuestionKind, SessionQuestion, SessionSubagent, Taken, checkbox_option,
+    NotTaken, QuestionContext, QuestionKind, SessionQuestion, SessionSubagent, Taken,
+    checkbox_option,
 };
 use crate::features::workspace::SessionKey;
 use crate::shared::language;
@@ -72,6 +75,15 @@ pub struct CommandCenter {
     /// The agents of those whose tab is built. Weak: a closed tab's agent
     /// must stop.
     agents: HashMap<SessionKey, WeakEntity<SessionView>>,
+    /// What this computer's server calls the sessions of the tabs not built
+    /// yet.
+    served: HashMap<SessionKey, String>,
+    /// The listed questions answered here, by machine and session: their
+    /// server hasn't taken them out of its list yet.
+    given: HashMap<(String, String), String>,
+    /// The listed question being read, by its id, and what its server told of
+    /// it once asked.
+    told: Option<(String, Value)>,
     /// The open workspaces, and the one shown.
     workspaces: Vec<Site>,
     workspace: usize,
@@ -266,7 +278,8 @@ struct OwnWords {
     /// The sessions behind it when the list was answered: the next one to
     /// open is one of them.
     behind: Vec<SessionKey>,
-    _agent: Subscription,
+    /// None when no tab has its session: what its server lists is followed.
+    _agent: Option<Subscription>,
 }
 
 /// A message that waits for the agent of its session. Until it has it, it is
@@ -349,6 +362,9 @@ impl CommandCenter {
         Self {
             sessions: Vec::new(),
             agents: HashMap::new(),
+            served: HashMap::new(),
+            given: HashMap::new(),
+            told: None,
             workspaces: Vec::new(),
             workspace: 0,
             new_in: None,
@@ -397,18 +413,26 @@ impl CommandCenter {
         }
     }
 
-    /// Take the open `sessions`, the `agents` of those with a built tab, and
-    /// the `workspaces` with the shown one. The choice and the text stay.
+    /// Take the open `sessions`, the `agents` of those with a built tab, what
+    /// the server calls those `served` for the others, and the `workspaces`
+    /// with the shown one. The choice and the text stay.
     pub fn sync(
         &mut self,
         sessions: Vec<SessionEntry<SessionKey>>,
         agents: HashMap<SessionKey, WeakEntity<SessionView>>,
+        served: HashMap<SessionKey, String>,
         workspaces: Vec<Site>,
         shown: usize,
         cx: &mut Context<Self>,
     ) {
         self.sessions = sessions;
         self.agents = agents;
+        self.served = served;
+        self.given.retain(|(machine, session), id| {
+            let listed = remote::listed_session(machine, session, cx);
+            let question = listed.and_then(|listed| listed.question.as_ref());
+            question.is_some_and(|question| question.id == *id)
+        });
         self.workspaces = workspaces;
         self.workspace = shown;
         let there = |id: &mut String| self.workspaces.iter().all(|site| site.id != *id);
@@ -438,7 +462,9 @@ impl CommandCenter {
             }
         }
         let mut own_words = std::mem::take(&mut self.own_words);
-        own_words.retain(|words| self.place(&words.talk, cx) == Place::Here);
+        // Without an agent to tell it, `follow_own_words` gives them back.
+        own_words
+            .retain(|words| words._agent.is_none() || self.place(&words.talk, cx) == Place::Here);
         self.own_words = own_words;
         self.read_agent(true, cx);
     }
@@ -778,9 +804,99 @@ impl CommandCenter {
         self.sessions.iter().find(|entry| entry.key == *key)
     }
 
-    /// What the session `key` asks now, read from its tab.
+    /// What the session `key` asks now, read from its tab; with none built,
+    /// what its machine lists, which starts and opens nothing.
     fn asks(&self, key: &SessionKey, cx: &App) -> Option<SessionQuestion> {
-        self.agent(key)?.read(cx).question()
+        if let Some(agent) = self.agent(key) {
+            return agent.read(cx).question();
+        }
+        let at = self.listed_at(key)?;
+        let question = remote::listed_session(&at.0, &at.1, cx)?
+            .question
+            .as_ref()?;
+        let given = self.given.get(&at) == Some(&question.id);
+        (!given).then(|| SessionQuestion::listed(question))
+    }
+
+    /// The machine and the id by which the session `key`, with no tab built,
+    /// is listed.
+    fn listed_at(&self, key: &SessionKey) -> Option<(String, String)> {
+        match key {
+            SessionKey::Pane(_) => None,
+            SessionKey::Saved { .. } => Some((THIS_MACHINE.into(), self.served.get(key)?.clone())),
+            SessionKey::Detached { machine, session } => Some((machine.clone(), session.clone())),
+        }
+    }
+
+    /// What the session `key` told about its `question`.
+    fn question_context(
+        &self,
+        key: &SessionKey,
+        question: &SessionQuestion,
+        cx: &App,
+    ) -> QuestionContext {
+        match (self.agent(key), &self.told) {
+            (Some(agent), _) => agent.read(cx).question_context(question),
+            (None, Some((id, told))) if *id == question.id => {
+                QuestionContext::listed(question, told)
+            }
+            (None, _) => QuestionContext::listed(question, &Value::Null),
+        }
+    }
+
+    /// Ask, once, what is known of the listed question being read: its server
+    /// has it, and neither asks nor wakes its agent.
+    fn read_told(&mut self, cx: &mut Context<Self>) {
+        let Some((talk, question)) = self.read() else {
+            return;
+        };
+        let known = self.told.as_ref().is_some_and(|(id, _)| *id == question.id);
+        if known || self.agent(&talk.key).is_some() {
+            return;
+        }
+        let Some((machine, session)) = self.listed_at(&talk.key) else {
+            return;
+        };
+        self.told = Some((question.id.clone(), Value::Null));
+        let id = format!("details-{}", question.id);
+        let command = json!({"type": "get_session_details"});
+        let asked = relay::request(&session, &id, command);
+        let Some(told) = remote::ask_session(&machine, &session, &id, &asked, cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(mut reply) = told.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some((id, told)) = &mut this.told
+                    && *id == question.id
+                {
+                    *told = reply["record"]["data"].take();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the session `key` is at work or waits for an answer, and the
+    /// questionnaire it is on, when its tab says it.
+    fn run(&self, key: &SessionKey, cx: &App) -> (bool, Option<String>) {
+        match self.agent(key) {
+            Some(agent) => {
+                let agent = agent.read(cx);
+                match agent.stopped() {
+                    true => (false, None),
+                    false => (agent.is_running(), agent.on_a_questionnaire()),
+                }
+            }
+            None => {
+                let state = self.entry(key).map(|entry| entry.state);
+                let runs = matches!(state, Some(SessionState::NeedsYou | SessionState::Working));
+                (runs, None)
+            }
+        }
     }
 
     /// What is asked now in the conversation `talk`.
@@ -818,10 +934,15 @@ impl CommandCenter {
         }
     }
 
-    /// Whether the session `key`, which has its tab, is out of reach.
+    /// Whether the session `key` is out of reach.
     fn unreached(&self, key: &SessionKey, cx: &App) -> bool {
-        let agent = self.agent(key);
-        agent.is_some_and(|agent| agent.read(cx).out_of_reach(cx))
+        match self.agent(key) {
+            Some(agent) => agent.read(cx).out_of_reach(cx),
+            None => {
+                let at = self.listed_at(key);
+                at.is_some_and(|(machine, _)| remote::out_of_reach(&machine, cx))
+            }
+        }
     }
 
     /// Whether the user's words for the list `id` of `talk` are on their way.
@@ -1155,14 +1276,17 @@ impl CommandCenter {
         let here = self
             .target()
             .filter(|talk| self.place(talk, cx) == Place::Here);
-        let Some(agent) = here.and_then(|talk| self.agent(&talk.key)) else {
+        let Some(talk) = here else {
             return;
         };
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = None;
         }
         self.focus_message(window, cx);
-        self.give(&agent, &text, window, cx);
+        match self.agent(&talk.key) {
+            Some(agent) => self.give(&agent, &text, window, cx),
+            None => cx.emit(CommandCenterEvent::OpenBehind(talk.key, text)),
+        }
         cx.notify();
     }
 
@@ -1474,24 +1598,17 @@ impl CommandCenter {
     /// Whether the session of `talk` asks something else after `question` in
     /// the same go.
     fn asks_more(&self, talk: &Talk, question: &SessionQuestion, cx: &App) -> bool {
-        let agent = self.agent(&talk.key);
-        let step = agent.and_then(|agent| agent.read(cx).question_context(question).step);
+        let step = self.question_context(&talk.key, question, cx).step;
         step.is_some_and(|(at, of)| at < of)
     }
 
     /// `question` of `talk`, which is being read, was answered: the next one
     /// takes its place when it comes.
     fn wait_for_more(&mut self, talk: &Talk, question: &SessionQuestion, cx: &App) {
-        let Some(agent) = self.agent(&talk.key) else {
-            return;
-        };
-        let agent = agent.read(cx);
+        let (ran, listed) = self.run(&talk.key, cx);
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = Some(question.clone());
-            chosen.answered = Some(Answered {
-                ran: agent.is_running(),
-                listed: agent.on_a_questionnaire(),
-            });
+            chosen.answered = Some(Answered { ran, listed });
         }
     }
 
@@ -1506,12 +1623,7 @@ impl CommandCenter {
         };
         let asks = self.asks_in(&talk, cx);
         let here = self.place(&talk, cx) == Place::Here;
-        let agent = self.agent(&talk.key).filter(|_| here);
-        let up = agent.filter(|agent| !agent.read(cx).stopped());
-        let (running, listed) = up.map_or((false, None), |agent| {
-            let agent = agent.read(cx);
-            (agent.is_running(), agent.on_a_questionnaire())
-        });
+        let (running, listed) = self.run(&talk.key, cx);
         let Some(chosen) = &mut self.chosen else {
             return;
         };
@@ -1571,12 +1683,13 @@ impl CommandCenter {
             return false;
         }
         let here = self.place(talk, cx) == Place::Here;
-        let agent = self.agent(&talk.key).filter(|_| here);
-        let delivered = agent.is_some_and(|agent| {
-            agent.update(cx, |agent, cx| {
-                agent.answer_question(&question.id, answer, window, cx)
-            })
-        });
+        let delivered = here
+            && match self.agent(&talk.key) {
+                Some(agent) => agent.update(cx, |agent, cx| {
+                    agent.answer_question(&question.id, answer, window, cx)
+                }),
+                None => self.answer_listed(talk, question, answer, window, cx),
+            };
         if !delivered {
             let still = self
                 .asks_in(talk, cx)
@@ -1589,6 +1702,95 @@ impl CommandCenter {
             self.note = Some(Note::refused(language::text(cx, why)));
         }
         delivered
+    }
+
+    /// Send `answer` to the listed `question` of `talk`, by its id, to its
+    /// machine's server: whether it went. Only the server knows whether the
+    /// agent got it, and says so ([`Self::not_answered`]).
+    fn answer_listed(
+        &mut self,
+        talk: &Talk,
+        question: &SessionQuestion,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let asks = self.asks(&talk.key, cx);
+        let Some(at) = self
+            .listed_at(&talk.key)
+            .filter(|_| asks.is_some_and(|asks| asks.id == question.id))
+        else {
+            return false;
+        };
+        let message = relay::answer_to(&at.1, &question.id, &answer);
+        let Some(reply) = remote::ask_session(&at.0, &at.1, &question.id, &message, cx) else {
+            return false;
+        };
+        self.given.insert(at.clone(), question.id.clone());
+        let (talk, question) = (talk.clone(), question.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = reply.recv().await.ok();
+            if reply.as_ref().is_some_and(|it| it["type"] == "resolved") {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.given.remove(&at);
+                this.not_answered(talk, question, answer, reply.is_some(), window, cx);
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// The `answer` sent to the listed `question` of `talk` didn't get there:
+    /// its server `refused` it, or was lost before it said anything. What the
+    /// user wrote comes back.
+    fn not_answered(
+        &mut self,
+        talk: Talk,
+        question: SessionQuestion,
+        answer: UiAnswer,
+        refused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asks = self.asks_in(&talk, cx);
+        let still = asks.as_ref().is_some_and(|asks| asks.id == question.id);
+        let why = match (refused, still) {
+            (false, _) => "command_center.unconfirmed",
+            (true, true) => "command_center.not_delivered",
+            (true, false) => "command_center.not_sent",
+        };
+        let why = language::text(cx, why);
+        // It said that it went.
+        self.note = None;
+        if let Some(chosen) = &mut self.chosen
+            && chosen.to.talk == talk
+            && chosen.answered.take().is_some()
+        {
+            chosen.reading = asks;
+        }
+        cx.notify();
+        let mut own_words = self.own_words.iter();
+        if let Some(at) = own_words.position(|words| words.talk == talk) {
+            let words = self.own_words.remove(at);
+            self.words_failed(words, why, window, cx);
+            return;
+        }
+        match (question.kind, answer) {
+            (QuestionKind::Write { .. }, UiAnswer::Value(text)) => {
+                let to = Recipient {
+                    talk,
+                    subagent: None,
+                };
+                self.come_back(Some(to), text, why, window, cx);
+            }
+            // The user may be on another one by now.
+            _ => {
+                let said = format!("{} · {why}", self.title(&talk));
+                self.note = Some(Note::refused(said));
+            }
+        }
     }
 
     /// The question of `talk` was answered with `words`: the note says so.
@@ -1647,15 +1849,14 @@ impl CommandCenter {
             self.go_to_next(next, window, cx);
             return;
         }
-        let Some(agent) = self.agent(&talk.key) else {
-            return;
-        };
         let of = talk.clone();
         self.own_words.push(OwnWords {
-            ran: agent.read(cx).is_running(),
+            ran: self.run(&talk.key, cx).0,
             behind: self.for_you.after(&talk.key).cloned().collect(),
-            _agent: cx.observe_in(&agent, window, move |this, _, window, cx| {
-                this.pass_own_words(&of, window, cx)
+            _agent: self.agent(&talk.key).map(|agent| {
+                cx.observe_in(&agent, window, move |this, _, window, cx| {
+                    this.pass_own_words(&of, window, cx)
+                })
             }),
             talk: talk.clone(),
             list: question,
@@ -1672,12 +1873,18 @@ impl CommandCenter {
         let Some(at) = self.own_words.iter().position(|w| w.talk == *talk) else {
             return;
         };
-        let agent = self.agents.get(&talk.key).and_then(WeakEntity::upgrade);
-        let (asks, running, gone) = agent.map_or((None, false, true), |agent| {
-            let agent = agent.read(cx);
-            let gone = agent.stopped() || agent.conversation_shown() != talk.conversation;
-            (agent.question(), agent.is_running(), gone)
-        });
+        let (asks, running, gone) = match self.agent(&talk.key) {
+            Some(agent) => {
+                let agent = agent.read(cx);
+                let gone = agent.stopped() || agent.conversation_shown() != talk.conversation;
+                (agent.question(), agent.is_running(), gone)
+            }
+            None => {
+                let there = self.place(talk, cx) == Place::Here && !self.unreached(&talk.key, cx);
+                let running = self.run(&talk.key, cx).0;
+                (self.asks(&talk.key, cx), running, !there)
+            }
+        };
         let words = &mut self.own_words[at];
         let over = gone || (words.ran && !running);
         words.ran |= running;
@@ -1699,6 +1906,16 @@ impl CommandCenter {
         };
         let words = self.own_words.remove(at);
         self.words_failed(words, language::text(cx, why), window, cx);
+    }
+
+    /// [`Self::pass_own_words`] for the sessions with no agent here to tell
+    /// when.
+    fn follow_own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.own_words.iter().filter(|w| w._agent.is_none());
+        let listed: Vec<_> = listed.map(|words| words.talk.clone()).collect();
+        for talk in listed {
+            self.pass_own_words(&talk, window, cx);
+        }
     }
 
     /// The `words` weren't passed on, and `why`.

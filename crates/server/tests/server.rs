@@ -37,7 +37,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. Each start appends
+/// can't be read in time. `get_messages` gets no answer while its folder holds
+/// `stall-messages`. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
 /// server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
@@ -67,6 +68,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*)
       command=get_messages
+      if [ -f stall-messages ]; then continue; fi
       if [ -f pages ]; then
         printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":' "$id"
         cat pages
@@ -5622,6 +5624,72 @@ fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() 
     assert_eq!(asking(None)["sessions"][0]["state"], "idle");
 }
 
+/// A question is answered while its agent has yet to send the conversation,
+/// as a long one takes: the phone hears that it arrived then, not after it.
+#[test]
+fn phone_access_delivers_an_answer_without_waiting_for_the_conversation() {
+    let scratch = Scratch::new("webfast");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    let mut events = Events::open(port, "/api/events");
+    let ask = json!({"type": "ask", "tag": "q1"});
+    client.send(&relay::request(&session, "a", ask)).unwrap();
+    next(&client, "response");
+    while events.next_of("machines")[0]["sessions"][0]["question"]["id"] != "q1" {}
+    std::fs::write(scratch.project().join("project/stall-messages"), "").unwrap();
+    let body = json!({"machine": "this", "session": session, "id": "q1", "confirmed": true});
+    assert_eq!(
+        http(port, "POST", "/api/answer", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
+    assert_eq!(next(&client, "resolved")["id"], "q1");
+}
+
+/// A client that only follows the list answers the question it names, once and
+/// no other, and is told; everything else still needs the session attached.
+#[test]
+fn a_listed_question_is_answered_without_attaching() {
+    let scratch = Scratch::new("ansfar");
+    let owner = scratch.client();
+    let (session, _) = open_attached(&scratch, &owner);
+    for id in ["q1", "q2"] {
+        let ask = json!({"type": "ask", "tag": id});
+        owner.send(&relay::request(&session, id, ask)).unwrap();
+        next(&owner, "response");
+    }
+    let client = scratch.client();
+    let yes = |id: &str| relay::answer_to(&session, id, &pi_rpc::UiAnswer::Confirmed(true));
+    let refused = |message: &Value| {
+        client.send(message).unwrap();
+        next(&client, "error")["message"].clone()
+    };
+    let wrong = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Value("x".into()));
+    assert_eq!(refused(&wrong), "that answer does not fit the question");
+    client.send(&yes("q1")).unwrap();
+    assert_eq!(next(&client, "resolved")["id"], "q1");
+    assert_eq!(next(&owner, "resolved")["id"], "q1");
+    let over = "that question was already answered, or it expired";
+    assert_eq!(refused(&yes("q1")), over);
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = listed_where(&client, |listed| {
+        listed["sessions"][0]["question"]["id"] == "q2"
+    });
+    assert_eq!(listed["sessions"][0]["state"], "waiting");
+    let prompt = json!({"type": "prompt", "message": "hi"});
+    assert_eq!(
+        refused(&relay::request(&session, "p", prompt)),
+        "this client is not attached to that session"
+    );
+    client.send(&yes("q2")).unwrap();
+    assert_eq!(next(&client, "resolved")["id"], "q2");
+    // Asleep, an answer to nothing wakes nobody.
+    quiet();
+    hibernated(&owner, &session);
+    assert_eq!(refused(&yes("q2")), over);
+    assert_eq!(agent_pids(&scratch).len(), 1);
+}
+
 /// A session on the phone whose agent says what `emit` is given.
 struct Told {
     scratch: Scratch,
@@ -6437,6 +6505,18 @@ fn phone_access_says_when_the_restarted_agent_does_not_start() {
 /// ssh whose server's `hello` adds `says` and which runs `restarts`, a shell
 /// command, when asked to restart it (its request in `$line`, its id in `$id`).
 fn restart_over_ssh(scratch: &Scratch, says: &str, restarts: &str) -> (u16, Value) {
+    let does = format!(r#"*'"type":"restart"'*) {restarts} ;;"#);
+    let (_client, port, prefix) = host_over_ssh(scratch, says, r#""state":"idle""#, &does);
+    let port = (port, prefix.as_str());
+    listed_idle(port, 1);
+    let body = json!({"machine": "ssh://me@old", "session": "s1"});
+    http(port, "POST", "/api/restart", None, Some(&body))
+}
+
+/// A phone's host whose other machine, reached over ssh, has a server whose
+/// `hello` adds `says`, lists the session `s1` with `is`, and `does` what a
+/// shell `case` says of each other message.
+fn host_over_ssh(scratch: &Scratch, says: &str, is: &str, does: &str) -> (Connection, u16, String) {
     let bin = scratch.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
@@ -6449,10 +6529,10 @@ while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"hello"'*) printf '%s\n' '{{"type":"hello","version":1,{says}}}' ;;
-    *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work","state":"idle"}}]}}' ;;
-    *'"type":"attach"'*) printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
+    *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work",{is}}}]}}' ;;
+    *'"type":"attach"'*) attached=yes; printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
     *'"type":"browse"'*) printf '{{"type":"folder","id":"%s","path":"/","entries":[]}}\n' "$id" ;;
-    *'"type":"restart"'*) {restarts} ;;
+    {does}
   esac
 done
 "#
@@ -6472,13 +6552,31 @@ done
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let old = json!({"name": "old", "host": "me@old", "port": 22, "fingerprint": "ssh://me@old"});
-    let (_client, port, prefix) = phone_host(scratch, &[old], |start| {
+    phone_host(scratch, &[old], |start| {
         start.env("PATH", &path).env("SHELL", &shell);
-    });
+    })
+}
+
+/// A machine whose server lists the question but takes its answer only from
+/// a client attached to the session, as before, still gets it.
+#[test]
+fn phone_access_answers_on_an_older_server_by_attaching() {
+    let scratch = Scratch::new("webansold");
+    let question = r#""state":"waiting","question":{"id":"q1","method":"confirm","title":"Go?"}"#;
+    // Each connection has a process of its own: only the one that attached
+    // may answer.
+    let does = r#"*'"type":"answer"'*)
+      if [ -n "$attached" ]; then printf '{"type":"resolved","session":"s1","id":"q1"}\n'
+      else printf '{"type":"error","session":"s1","id":"q1","message":"this client is not attached to that session"}\n'; fi ;;"#;
+    let (_client, port, prefix) = host_over_ssh(&scratch, r#""closeUndo":true"#, question, does);
     let port = (port, prefix.as_str());
-    listed_idle(port, 1);
-    let body = json!({"machine": "ssh://me@old", "session": "s1"});
-    http(port, "POST", "/api/restart", None, Some(&body))
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[1]["sessions"][0]["question"]["id"] != "q1" {}
+    let body = json!({"machine": "ssh://me@old", "session": "s1", "id": "q1", "confirmed": true});
+    assert_eq!(
+        http(port, "POST", "/api/answer", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
 }
 
 /// Another client closes the session just before its restart: that `detached`
@@ -7755,7 +7853,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "theme": true,
+        "answerListed": true, "engram": true, "files": true, "login": true, "theme": true,
         "terminalSessions": true, "intercom": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
@@ -8380,6 +8478,8 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
 
     // This machine, the host, with its session.
     let mut events = Events::open(port, "/api/events");
+    // What a page needs to tell a silent connection from a dead one.
+    assert_eq!(events.next().0, "alive");
     let this = loop {
         let machines = events.next_of("machines");
         let this = machines[0].clone();

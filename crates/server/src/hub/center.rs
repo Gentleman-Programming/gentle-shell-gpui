@@ -8,147 +8,34 @@ use gentle_core::command_center::{
     Folds, ForYou, SessionEntry, SessionState, Site, own_words, session_state, tell_apart,
 };
 use gentle_core::paths;
-use pi_rpc::remote::relay::Activity;
-use pi_rpc::{UiMethod, UiRequest};
+use pi_rpc::remote::relay::{Activity, Question};
 use serde_json::{Value, json};
 
 use super::{THIS, agents, details};
 
-/// The letters of a question the list carries, its options included: it goes
-/// to every client on each change of any session.
-const QUESTION_LETTERS: usize = 1200;
-
-/// The options it carries at most, and the longest id: an answer names it, so
-/// it is never cut.
-const OPTIONS_MOST: usize = 40;
-const ID_MOST: usize = 256;
-
 /// How the options of a list that is asked again after each choice begin.
 const TOGGLES: [&str; 5] = ["[x] ", "[X] ", "[ ] ", "☑ ", "☐ "];
 
-/// The question a session waits on, as its machine's list says it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Question {
-    id: String,
-    method: String,
-    title: String,
-    message: String,
-    options: Vec<String>,
-    /// When it arrived there (Unix ms).
-    asked: Option<u64>,
-    /// It is longer than this says: it can't be answered from here.
-    cut: bool,
-}
-
-impl Question {
-    /// The dialog `request`, which arrived at `asked`; none for what isn't
-    /// one.
-    pub fn of(request: &UiRequest, asked: u64) -> Option<Self> {
-        let (method, title, message, options) = match &request.method {
-            UiMethod::Select { title, options } => ("select", title, "", options.as_slice()),
-            UiMethod::Confirm { title, message } => ("confirm", title, message.as_str(), &[][..]),
-            UiMethod::Input { title, .. } => ("input", title, "", &[][..]),
-            UiMethod::Editor { title, .. } => ("editor", title, "", &[][..]),
-            _ => return None,
-        };
-        Self {
-            id: request.id.clone(),
-            method: method.into(),
-            title: title.clone(),
-            message: message.into(),
-            options: options.to_vec(),
-            asked: Some(asked),
-            cut: false,
-        }
-        .fit()
+/// `question` for the phone, with whether it can be answered `here`, without
+/// its conversation, and the option that asks for the user's `own` words.
+pub fn for_phone(question: &Question) -> Value {
+    let rounds = |option: &String| TOGGLES.iter().any(|toggle| option.starts_with(toggle));
+    let here = match question.method.as_str() {
+        "select" => !question.options.is_empty() && !question.options.iter().any(rounds),
+        "editor" => false,
+        _ => true,
+    };
+    let mut value = question.to_json();
+    value["here"] = json!(here && !question.cut);
+    if let Some(own) = own_words(&question.options) {
+        value["own"] = json!(own);
     }
-
-    /// The one an entry of a machine's list carries. That machine may run any
-    /// version, so it is checked and cut again; none when it isn't whole.
-    fn parse(value: &Value) -> Option<Self> {
-        let text = |field: &str| value[field].as_str().unwrap_or_default().to_string();
-        let options = value["options"].as_array().into_iter().flatten();
-        let method = text("method");
-        if !["select", "confirm", "input", "editor"].contains(&method.as_str()) {
-            return None;
-        }
-        Self {
-            id: text("id"),
-            method,
-            title: text("title"),
-            message: text("message"),
-            options: options
-                .map(|option| option.as_str().map(str::to_string))
-                .collect::<Option<_>>()?,
-            asked: value["asked"].as_u64(),
-            cut: value["cut"] == true,
-        }
-        .fit()
-    }
-
-    fn fit(mut self) -> Option<Self> {
-        if self.id.is_empty() || self.id.len() > ID_MOST {
-            return None;
-        }
-        let mut left = QUESTION_LETTERS;
-        let mut over = self.options.len() > OPTIONS_MOST;
-        for text in [&mut self.title, &mut self.message]
-            .into_iter()
-            .chain(&mut self.options)
-        {
-            if let Some((end, _)) = text.char_indices().nth(left) {
-                text.truncate(end);
-                text.push('…');
-                over = true;
-            }
-            left = left.saturating_sub(text.chars().count());
-        }
-        if over {
-            // Part of a list would pass for all of it.
-            self.options.clear();
-            self.cut = true;
-        }
-        Some(self)
-    }
-
-    /// What a server's list says to its clients.
-    pub fn to_json(&self) -> Value {
-        let mut value = json!({"id": self.id, "method": self.method, "title": self.title,
-            "asked": self.asked});
-        if !self.message.is_empty() {
-            value["message"] = json!(self.message);
-        }
-        if !self.options.is_empty() {
-            value["options"] = json!(self.options);
-        }
-        if self.cut {
-            value["cut"] = json!(true);
-        }
-        value
-    }
-
-    /// The same for the phone, with whether it can be answered `here`, without
-    /// its conversation, and the option that asks for the user's `own` words.
-    pub fn for_phone(&self) -> Value {
-        let rounds = |option: &String| TOGGLES.iter().any(|toggle| option.starts_with(toggle));
-        let here = match self.method.as_str() {
-            "select" => !self.options.is_empty() && !self.options.iter().any(rounds),
-            "editor" => false,
-            _ => true,
-        };
-        let mut value = self.to_json();
-        value["here"] = json!(here && !self.cut);
-        if let Some(own) = own_words(&self.options) {
-            value["own"] = json!(own);
-        }
-        value
-    }
+    value
 }
 
 /// What a machine's list says of a session for the Command center.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
-    question: Option<Question>,
     todo: Option<Value>,
     subagents: Option<Value>,
     failed: Option<String>,
@@ -157,9 +44,6 @@ pub struct Listed {
 impl Listed {
     /// Adds it to the phone's `entry` of a session doing `activity`.
     pub fn add_to(&self, entry: &mut Value, activity: Activity) {
-        if let Some(question) = &self.question {
-            entry["question"] = question.for_phone();
-        }
         let at_work = matches!(activity, Activity::Working | Activity::Waiting);
         if let Some(todo) = self.todo.as_ref().filter(|_| at_work) {
             entry["todo"] = todo.clone();
@@ -182,7 +66,6 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
     sessions
         .filter_map(|entry| {
             let listed = Listed {
-                question: Question::parse(&entry["question"]),
                 todo: details::checked_summary(&entry["todo"]),
                 subagents: agents::checked_list(&entry["subagents"]),
                 failed: details::checked_failure(&entry["failed"]),
@@ -441,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_question_is_answered_here_only_when_all_of_it_is_and_in_one_go() {
-        let here = |value: Value| asks(value).for_phone()["here"] == true;
+        let here = |value: Value| for_phone(&asks(value))["here"] == true;
         let select = |options: Value| json!({"id": "q", "method": "select", "title": "Which?", "options": options});
         assert!(here(select(json!(["A", "B"]))));
         assert!(here(
@@ -458,36 +341,9 @@ mod tests {
             assert!(!here(select(json!([toggle, "Done"]))), "{toggle}");
         }
         for row in gentle_core::command_center::OWN_WORDS {
-            let own = asks(select(json!(["A", row]))).for_phone();
+            let own = for_phone(&asks(select(json!(["A", row]))));
             assert_eq!((&own["here"], &own["own"]), (&json!(true), &json!(row)));
         }
-        assert_eq!(asks(select(json!(["A"]))).for_phone().get("own"), None);
-    }
-
-    #[test]
-    fn a_question_from_any_machine_is_cut_to_size_and_says_so() {
-        let long = "é".repeat(QUESTION_LETTERS);
-        let whole = asks(json!({"id": "q", "method": "confirm", "title": "", "message": long}));
-        assert!(!whole.cut, "exactly as long as it may be");
-        assert_eq!(Question::parse(&whole.to_json()), Some(whole));
-
-        let cut = asks(json!({"id": "q", "method": "select", "title": long, "options": ["A"]}));
-        assert!(cut.cut && cut.options.is_empty(), "no part of a list");
-        assert_eq!(cut.for_phone()["here"], false);
-        let more = asks(json!({"id": "q", "method": "input", "title": format!("{long}é")}));
-        assert_eq!(more.title, format!("{long}…"));
-        let many = vec!["A"; OPTIONS_MOST + 1];
-        assert!(asks(json!({"id": "q", "method": "select", "options": many})).cut);
-
-        for bad in [
-            json!(null),
-            json!("q"),
-            json!({"method": "confirm", "title": "no id"}),
-            json!({"id": "x".repeat(ID_MOST + 1), "method": "confirm"}),
-            json!({"id": "q", "method": "notify"}),
-            json!({"id": "q", "method": "select", "options": ["A", 1]}),
-        ] {
-            assert_eq!(Question::parse(&bad), None, "{bad}");
-        }
+        assert_eq!(for_phone(&asks(select(json!(["A"])))).get("own"), None);
     }
 }

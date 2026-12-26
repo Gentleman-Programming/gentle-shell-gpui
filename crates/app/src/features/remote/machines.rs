@@ -114,6 +114,9 @@ pub struct Machine {
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
+    /// Its server takes an answer to the question it lists from who isn't
+    /// attached.
+    answers_listed: bool,
     terminal_sessions: bool,
     /// Present only on a connection whose hello offers this owner setting.
     pub(crate) idle_timeout: Option<IdleTimeout>,
@@ -172,6 +175,9 @@ pub struct Machine {
     opening: Option<String>,
     /// The `browse` requests sent and not answered yet, by id.
     browsing: HashMap<String, async_channel::Sender<Browsed>>,
+    /// What waits for a session's answer without a tab that follows it, by
+    /// the session and the message's id ([`ask_session`]).
+    asked: HashMap<(String, String), async_channel::Sender<Value>>,
     /// The `open` requests a local tab sent and not answered yet, by id:
     /// the session started, or why not.
     starting: HashMap<String, async_channel::Sender<Result<String, String>>>,
@@ -850,6 +856,7 @@ impl Machine {
             sessions: Vec::new(),
             closed: Vec::new(),
             close_undo: false,
+            answers_listed: false,
             terminal_sessions: false,
             idle_timeout: None,
             bots: BotInventory::default(),
@@ -878,6 +885,7 @@ impl Machine {
             listed: false,
             opening: None,
             browsing: HashMap::new(),
+            asked: HashMap::new(),
             starting: HashMap::new(),
             open_error: None,
             agents: Default::default(),
@@ -887,8 +895,14 @@ impl Machine {
         }
     }
 
-    /// Take `sessions` as its list: the closed ones apart, never shown.
-    fn list(&mut self, sessions: Vec<SessionInfo>) {
+    /// Take `sessions` as its list: the closed ones apart, never shown. A
+    /// question its server takes no answer to from here is left to its tab.
+    fn list(&mut self, mut sessions: Vec<SessionInfo>) {
+        if !self.answers_listed {
+            sessions
+                .iter_mut()
+                .for_each(|listed| listed.question = None);
+        }
         let (closed, shown) = sessions
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
@@ -2142,6 +2156,7 @@ fn attached(
         return execs;
     };
     let close_undo = plain::closes_with_undo(hello);
+    machine.answers_listed = plain::answers_listed(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.instance = hello["instance"].as_str().map(str::to_string);
@@ -2309,6 +2324,18 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
         };
         let _ = answer.try_send(browsed);
         return;
+    }
+    // A question answered is news for the tabs that follow it too.
+    if let (Some(kind @ ("resolved" | "response" | "error")), Some(session), Some(id)) = (
+        message["type"].as_str(),
+        message["session"].as_str(),
+        message["id"].as_str(),
+    ) && let Some(answer) = machine.asked.remove(&(session.into(), id.into()))
+    {
+        let _ = answer.try_send(message.clone());
+        if kind != "resolved" {
+            return;
+        }
     }
     match message["type"].as_str() {
         Some("sessions") => {
@@ -2889,6 +2916,47 @@ pub(crate) fn this_computer(cx: &App) -> Option<&Machine> {
         .or(own)
 }
 
+/// `session` as the machine whose key is `fingerprint`, connected now, lists
+/// it.
+pub(crate) fn listed_session<'a>(
+    fingerprint: &str,
+    session: &str,
+    cx: &'a App,
+) -> Option<&'a SessionInfo> {
+    let machine = match fingerprint == remote_machines::THIS_MACHINE {
+        true => this_computer(cx)?,
+        false => {
+            let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+            machines.find(|machine| machine.saved.fingerprint == fingerprint)?
+        }
+    };
+    let mut sessions = machine.sessions.iter();
+    sessions
+        .find(|listed| listed.id == session)
+        .filter(|_| machine.state == State::Connected)
+}
+
+/// Send `message`, whose id is `id`, to the server of `session`, which isn't
+/// followed for it. What answers it comes on the receiver, which closes with
+/// none when the connection drops; `None` when it couldn't be sent.
+pub(crate) fn ask_session(
+    fingerprint: &str,
+    session: &str,
+    id: &str,
+    message: &Value,
+    cx: &mut App,
+) -> Option<async_channel::Receiver<Value>> {
+    let key = match fingerprint == remote_machines::THIS_MACHINE {
+        true => this_computer(cx)?.saved.fingerprint.clone(),
+        false => fingerprint.to_string(),
+    };
+    let machine = machine(&key, cx)?;
+    machine.connection.as_ref()?.send(message).ok()?;
+    let (answer, answered) = async_channel::bounded(1);
+    machine.asked.insert((session.into(), id.into()), answer);
+    Some(answered)
+}
+
 /// Whether the machine whose key is `fingerprint` is in the list, and out of
 /// reach. This computer isn't while it is reached by another address.
 pub fn out_of_reach(fingerprint: &str, cx: &App) -> bool {
@@ -3065,6 +3133,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     }
     // Their answers won't come: the explorers waiting on them say so.
     machine.browsing.clear();
+    machine.asked.clear();
     machine.starting.clear();
     for follower in machine.followers() {
         follower.lost();
@@ -3123,6 +3192,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         sessions: Vec::new(),
         closed: Vec::new(),
         close_undo: false,
+        answers_listed: false,
         terminal_sessions: false,
         idle_timeout: None,
         bots: BotInventory::default(),
@@ -3151,6 +3221,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         listed: false,
         opening: None,
         browsing: HashMap::new(),
+        asked: HashMap::new(),
         starting: HashMap::new(),
         open_error: None,
         agents: Default::default(),
@@ -3370,6 +3441,7 @@ pub(crate) fn serve_machine(
     let mut machine = unreached(saved, State::Connected);
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
+    machine.answers_listed = plain::answers_listed(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);

@@ -2988,6 +2988,7 @@
   "command_center.go_on": "Continuar",
   "command_center.not_sent": "Esa pregunta ya no está o cambió. No se envió nada.",
   "command_center.not_delivered": "Su agente no pudo recibir la respuesta. No se envió nada.",
+  "command_center.unconfirmed": "Se perdió la conexión con su máquina antes de confirmar la respuesta. Si la pregunta sigue ahí, respóndela de nuevo.",
   "command_center.last_said": "Lo último que dijo",
   "command_center.said.more": "Mostrar todo",
   "command_center.said.less": "Mostrar menos",

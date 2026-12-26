@@ -56,7 +56,6 @@ pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
-pub(crate) use machines::this_computer;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
@@ -72,6 +71,7 @@ pub use machines::{
     opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
     serves, session_cwd, session_folder, start_here, terminal_folder, this_machine,
 };
+pub(crate) use machines::{ask_session, listed_session, this_computer};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]

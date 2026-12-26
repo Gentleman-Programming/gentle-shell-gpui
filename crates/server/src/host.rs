@@ -54,7 +54,6 @@ use serde_json::{Map, Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
-use crate::hub::center::Question;
 use crate::hub::details::Told;
 use crate::hub::letters;
 use crate::images::{FileIndex, Images};
@@ -432,6 +431,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["server"] = json!(crate::VERSION);
     // `close` with `undo` keeps the agent that long (plain::closes_with_undo).
     hello["closeUndo"] = json!(true);
+    // A listed question is answered without attaching (plain::answers_listed).
+    hello["answerListed"] = json!(true);
     // It runs `exec` for the machine's owner (plain::runs_exec), reads its
     // Engram (plain::runs_engram) and its files (plain::runs_files) for the
     // same clients, and when it has terminals (Unix) opens them for them
@@ -776,7 +777,7 @@ impl Session {
         if let Some(question) = self
             .questions
             .first()
-            .and_then(|(q, at)| Question::of(q, *at))
+            .and_then(|(q, at)| wire::Question::of(q, *at))
         {
             extras.insert("question".into(), question.to_json());
         }
@@ -1327,6 +1328,8 @@ impl State {
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
                 session_file: s.session_file.clone(),
+                // Its extras say it.
+                question: None,
             })
             .collect();
         let mut message = wire::sessions(&list);
@@ -2934,18 +2937,22 @@ impl Server {
                 id,
                 answer,
             } => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.attachment(number, &session).is_none() {
+                        // Every client reads the question in the list, so it
+                        // answers it from there: its agent is up, or it asks
+                        // nothing, and no forwarder tells this client.
+                        let found = state.session(&session).ok_or(NO_SESSION)?;
+                        answer_question(found, &id, answer)?;
+                        found.note_activity();
+                        state.touched(&session);
+                        return Ok(Some(wire::resolved(&session, &id)));
+                    }
+                }
                 // A hibernated session starts its agent again for this, as
                 // for a prompt, and the answer is not met halfway by another
                 // hibernate.
-                let attached = {
-                    let mut state = self.state.lock().unwrap();
-                    state
-                        .client(number)
-                        .is_some_and(|client| client.attached.iter().any(|a| a.session == session))
-                };
-                if !attached {
-                    return Err(NOT_ATTACHED.into());
-                }
                 let gate = self.wake_gate(&session)?;
                 let _answering = gate.lock().unwrap();
                 // Refused before anything wakes: an answer that fits no open
@@ -4785,8 +4792,8 @@ fn ended_by(exit: Option<Option<i32>>, asked: bool) -> Option<String> {
 }
 /// Answer `session`'s open question `id`, when `answer` fits it.
 fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<(), String> {
-    let process = session.process.clone().ok_or("that session hibernated")?;
     let index = answer_fits(session, id, &answer)?;
+    let process = session.process.clone().ok_or("that session hibernated")?;
     session.questions.remove(index);
     process
         .respond_ui(id, answer)
