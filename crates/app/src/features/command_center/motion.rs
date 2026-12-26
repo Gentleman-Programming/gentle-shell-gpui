@@ -1,7 +1,6 @@
-//! What moves when the user goes somewhere (S29): an outline goes from a card
-//! to the panel as what the panel says comes in, and back to the card when it
-//! is left; the next one and the one before come from their side; and what is
-//! folded in the map comes out of its line.
+//! What moves when the user goes somewhere (S29): what the panel says comes in
+//! and goes, the next one and the one before from their side; and the map goes
+//! from where it was when something of it folds, comes or leaves.
 //!
 //! It is only drawn. What is chosen, read and answered changes at once, and
 //! the panel's options and buttons are in their place from the first frame.
@@ -11,31 +10,23 @@
 use gentle_core::command_center::{Before, Layout, Spot};
 use gpui_kit::*;
 
-use super::map::{Map, RowLine, unit};
+use super::map::Map;
 use super::{CommandCenter, Recipient};
 use crate::features::workspace::SessionKey;
-use crate::shared::ui;
 
-/// How long going to a card's panel takes, and going back, in milliseconds.
-const OPENS: u64 = 400;
-const CLOSES: u64 = 320;
-/// How long each part of the panel takes to come in, after the one over it.
+/// How long each part of the panel takes to come in, after the one over it, in
+/// milliseconds, and all of them.
 const ENTERS: u64 = 260;
 const FIRST: u64 = 40;
 const EACH: u64 = 20;
 const PARTS: usize = 5;
+const TURNS: u64 = FIRST + PARTS as u64 * EACH + ENTERS;
 /// How far they come from: up or down, and from a side; px at 100 %.
 const RISES: f32 = 14.;
 const FALLS: f32 = -10.;
 const ASIDE: f32 = 22.;
 /// The options and the buttons are never less seen than this.
 const SEEN: f32 = 0.4;
-/// The outline gets there at this part of its time, and then fades.
-const THERE: f32 = 0.8;
-/// How tall it is at most around the panel, and how far inside it, px at 100 %.
-const PANE: f32 = 150.;
-const INSIDE: f32 = 6.;
-
 /// How long unfolding takes, and folding, in milliseconds.
 const UNFOLDS: u64 = 340;
 const FOLDS: u64 = 220;
@@ -44,11 +35,6 @@ const FOLDS: u64 = 220;
 pub(super) struct Turn {
     began: u64,
     way: Way,
-    /// Where the outline came from, when that was in sight.
-    from: Option<Bounds<Pixels>>,
-    /// The card at its other end, and where it was.
-    card: Option<RowLine>,
-    card_was: Option<Bounds<Pixels>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,11 +47,35 @@ enum Way {
     },
 }
 
-/// The user folded or unfolded something of the map.
+/// Something of the map folded or unfolded, came or left.
 pub(super) struct Folding {
     before: Before<SessionKey>,
+    /// How many subagents each session had under it, and whether a line that
+    /// folds the rest.
+    under: Vec<(Spot<SessionKey>, usize, bool)>,
+    /// It was pressed, and the map wasn't drawn since.
+    pressed: bool,
     began: u64,
     long: u64,
+}
+
+/// The user unfolded the list of subagents, or folded it: from how much of the
+/// rest of it was seen.
+pub(super) struct Unfolding {
+    from: f32,
+    began: u64,
+    opens: bool,
+}
+
+impl Unfolding {
+    fn long(&self) -> u64 {
+        if self.opens { UNFOLDS } else { FOLDS }
+    }
+
+    fn at(&self, now: u64) -> f32 {
+        let to = if self.opens { 1. } else { 0. };
+        self.from + (to - self.from) * ease_out_quint()(part(now, self.began, self.long()))
+    }
 }
 
 /// How far it got at `now` of what takes `long` since `began`, 0 to 1.
@@ -73,30 +83,16 @@ fn part(now: u64, began: u64, long: u64) -> f32 {
     (now.saturating_sub(began) as f32 / long as f32).min(1.)
 }
 
-fn between(from: Bounds<Pixels>, to: Bounds<Pixels>, part: f32) -> Bounds<Pixels> {
-    let go = |from: Pixels, to: Pixels| from + (to - from) * part;
-    Bounds::new(
-        point(go(from.left(), to.left()), go(from.top(), to.top())),
-        size(
-            go(from.size.width, to.size.width),
-            go(from.size.height, to.size.height),
-        ),
-    )
-}
-
-/// The part of `at` seen in `view`.
-fn seen(at: Bounds<Pixels>, view: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
-    at.intersects(&view).then(|| at.intersect(&view))
-}
-
 impl Folding {
-    /// What was pressed.
-    pub(super) fn pressed(&self) -> &Spot<SessionKey> {
-        &self.before.pressed
-    }
-
     pub(super) fn had(&self, spot: &Spot<SessionKey>) -> bool {
         self.before.had(spot)
+    }
+
+    /// Whether that `line` under a card that was there wasn't; `folds` when it
+    /// is the one of the rest.
+    pub(super) fn new_line(&self, spot: &Spot<SessionKey>, line: usize, folds: bool) -> bool {
+        let had = self.under.iter().find(|(was, ..)| was == spot);
+        had.is_some_and(|(_, agents, rest)| if folds { !rest } else { line >= *agents })
     }
 
     pub(super) fn at(&self, now: u64) -> f32 {
@@ -114,16 +110,18 @@ impl CommandCenter {
     pub(super) fn follow_motion(&mut self, window: &Window, cx: &App) {
         let (now, calm) = (self.now(cx), cx.reduce_motion());
         let over = |began, long| calm || part(now, began, long) >= 1.;
-        self.turn.take_if(|turn| over(turn.began, OPENS));
+        self.turn.take_if(|turn| over(turn.began, TURNS));
         let folding = &mut self.map.folding;
         folding.take_if(|folding| over(folding.began, folding.long));
-        if self.turn.is_some() || self.map.folding.is_some() {
+        let unfolding = &mut self.unfolding;
+        unfolding.take_if(|unfolding| over(unfolding.began, unfolding.long()));
+        if self.turn.is_some() || self.map.folding.is_some() || self.unfolding.is_some() {
             window.request_animation_frame();
         }
     }
 
     /// The user went from `was` to who is chosen now.
-    pub(super) fn turn(&mut self, was: Option<Recipient>, window: &Window, cx: &App) {
+    pub(super) fn turn(&mut self, was: Option<Recipient>, cx: &App) {
         let now = self.recipient();
         if was.as_ref().map(Recipient::id) == now.as_ref().map(Recipient::id) {
             return;
@@ -153,87 +151,10 @@ impl CommandCenter {
                     .is_some_and(|(to, from)| to < from),
             },
         };
-        let card = now.as_ref().or(was.as_ref()).map(|to| {
-            let line = to.subagent.as_ref();
-            let line = line.map(|subagent| self.line_of(&to.talk.key, &subagent.id, cx));
-            // One that isn't on its card yet: the card.
-            (Spot::Session(to.talk.key.clone()), line.flatten())
-        });
-        let card_was = card.as_ref().and_then(|card| self.card_at(card, window));
-        let from = self.outline(window, cx).map(|(at, _)| at);
-        let from = from.or_else(|| match way {
-            Way::Closes => self.pane(window),
-            _ => card_was,
-        });
         self.turn = Some(Turn {
             began: self.now(cx),
             way,
-            from,
-            card,
-            card_was,
         });
-    }
-
-    /// Where the top of the panel is seen on the window.
-    fn pane(&self, window: &Window) -> Option<Bounds<Pixels>> {
-        let unit = unit(window);
-        let mut pane = self.panel_at.get()?;
-        pane.size.height = pane.size.height.min(unit * PANE);
-        let pane = pane.inset(unit * INSIDE);
-        (pane.size.width > px(0.) && pane.size.height > px(0.)).then_some(pane)
-    }
-
-    /// Where a card, or that line under it, is seen on the window.
-    fn card_at(&self, card: &RowLine, window: &Window) -> Option<Bounds<Pixels>> {
-        let at = self.map.on_window(card, window)?;
-        // In the only column, what is over the map hides it too.
-        match self.map_at.get() {
-            Some(_) => seen(at, self.page.bounds()),
-            None => Some(at),
-        }
-    }
-
-    /// The outline on its way between a card and the panel, and how strong it
-    /// is.
-    fn outline(&self, window: &Window, cx: &App) -> Option<(Bounds<Pixels>, f32)> {
-        let turn = self.turn.as_ref()?;
-        let closes = turn.way == Way::Closes;
-        let went = part(
-            self.now(cx),
-            turn.began,
-            if closes { CLOSES } else { OPENS },
-        );
-        if went >= 1. {
-            return None;
-        }
-        let card = turn.card.as_ref();
-        let card = card.and_then(|card| self.card_at(card, window));
-        let (from, to) = match closes {
-            true => (turn.from?, card.or(turn.card_was)?),
-            false => (turn.from.or(card)?, self.pane(window)?),
-        };
-        let at = between(from, to, ease_out_quint()((went / THERE).min(1.)));
-        let fades = ((went - THERE) / (1. - THERE)).max(0.);
-        Some((at, 1. - fades))
-    }
-
-    pub(super) fn render_outline(&self, window: &Window, cx: &App) -> Option<Div> {
-        let (at, strong) = self.outline(window, cx)?;
-        let at = at - self.origin.get();
-        let outline = div().debug_selector(|| "command-center-outline".into());
-        Some(
-            outline
-                .absolute()
-                .left(at.left())
-                .top(at.top())
-                .w(at.size.width)
-                .h(at.size.height)
-                .rounded_lg()
-                .border_2()
-                .border_color(ui::petal())
-                .bg(ui::petal().opacity(0.07))
-                .opacity(strong),
-        )
     }
 
     /// The `n`th part of the panel, words alone, coming in.
@@ -263,28 +184,55 @@ impl CommandCenter {
         held.opacity(SEEN + (1. - SEEN) * went)
     }
 
+    /// The list of subagents unfolds, or folds, from where it is.
+    pub(super) fn toggle_list(&mut self, cx: &App) {
+        let from = self.rest_seen(cx);
+        self.all_subagents = !self.all_subagents;
+        self.unfolding = Some(Unfolding {
+            from,
+            began: self.now(cx),
+            opens: self.all_subagents,
+        });
+    }
+
+    /// How much of the list of subagents past the first ones is seen, from 0
+    /// to 1.
+    pub(super) fn rest_seen(&self, cx: &App) -> f32 {
+        match &self.unfolding {
+            Some(unfolding) if !cx.reduce_motion() => unfolding.at(self.now(cx)),
+            _ if self.all_subagents => 1.,
+            _ => 0.,
+        }
+    }
+
     /// `pressed` is about to unfold, or to fold: the map goes from where it
     /// is now.
     pub(super) fn folds(&mut self, pressed: Spot<SessionKey>, unfolds: bool, cx: &App) {
-        let before = self.map.before(pressed);
-        self.map.folding = (!cx.reduce_motion()).then(|| Folding {
-            before,
-            began: self.now(cx),
-            long: if unfolds { UNFOLDS } else { FOLDS },
-        });
+        let long = if unfolds { UNFOLDS } else { FOLDS };
+        let now = self.now(cx);
+        if !cx.reduce_motion() {
+            self.map.goes_from_here(Some(pressed), long, now);
+        }
     }
 }
 
 impl Map {
-    /// Where a card, or that line under it, is seen on the window.
-    fn on_window(&self, card: &RowLine, window: &Window) -> Option<Bounds<Pixels>> {
-        let (place, unit) = (self.place_of(card)?, unit(window));
-        let view = self.scroll.bounds();
-        let at = point(place.left, place.top + self.lead).map(|at| at * unit);
-        let long = size(place.width, place.height).map(|side| side * unit);
-        seen(
-            Bounds::new(view.origin + self.scroll.offset() + at, long),
-            view,
-        )
+    /// Something of the map changed since it was last drawn: it goes from
+    /// there, unless it is what the user just pressed.
+    pub(super) fn changed(&mut self, now: u64) {
+        let pressed = self.folding.as_mut();
+        if !pressed.is_some_and(|folding| std::mem::take(&mut folding.pressed)) {
+            self.goes_from_here(None, UNFOLDS, now);
+        }
+    }
+
+    fn goes_from_here(&mut self, pressed: Option<Spot<SessionKey>>, long: u64, now: u64) {
+        self.folding = Some(Folding {
+            pressed: pressed.is_some(),
+            before: self.before(pressed),
+            under: self.under(),
+            began: now,
+            long,
+        });
     }
 }

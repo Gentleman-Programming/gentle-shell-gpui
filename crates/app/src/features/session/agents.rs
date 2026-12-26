@@ -955,15 +955,29 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl SessionView {
-    pub(super) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
+    /// Open the Agents window, on the subagent `select` if any.
+    pub(crate) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
         self.agents_panel.open = true;
         if select.is_some() {
             self.agents_panel.selected = select;
+            // Its jobs show no subagent.
+            if self.agents_panel.tab == AgentsTab::Jobs {
+                self.agents_panel.tab = AgentsTab::Agents;
+            }
         }
         self.run_agents_ticker(cx);
         self.sync_subagent_thread(cx);
         cx.emit(super::SessionEvent::AgentsPanelChanged);
         cx.notify();
+    }
+
+    /// The subagent the Agents window is on, while it shows.
+    #[cfg(test)]
+    pub(crate) fn agents_window_shows(&self) -> Option<String> {
+        let on_jobs = self.agents_panel.tab == AgentsTab::Jobs;
+        let shows = self.agents_panel.open && !on_jobs;
+        let helper = self.selected_helper().filter(|_| shows)?;
+        Some(helper.id().to_string())
     }
 
     /// Whether the Agents window or the docked panel shows this session.

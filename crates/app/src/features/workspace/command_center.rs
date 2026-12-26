@@ -97,6 +97,15 @@ impl Workspace {
                 self.start_with(text, space, window, cx)
             }
             CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
+            CommandCenterEvent::OpenAgents(key, id) => {
+                // The window shows over its tab only.
+                self.open_by_key(key, window, cx);
+                if let SessionKey::Pane(pane) = key
+                    && let Some(agent) = self.pane_agent(*pane, cx)
+                {
+                    agent.update(cx, |agent, cx| agent.open_agents(Some(id.clone()), cx));
+                }
+            }
             CommandCenterEvent::OpenBehind(key, text) => {
                 self.open_behind(key, window, cx);
                 self.sync_command_center(cx);

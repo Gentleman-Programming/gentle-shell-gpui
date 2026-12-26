@@ -293,7 +293,6 @@ fn a_light_goes_with_what_a_session_tells_its_subagent(cx: &mut TestAppContext) 
     home.redraw();
     let from = home.bounds("command-center-light-0").center();
     let card = home.bounds("command-center-card-2");
-    let agent = home.bounds("command-center-agent-2-0");
     assert!(
         (from.y - card.bottom()).abs() <= px(1.),
         "{from:?} {card:?}"
@@ -301,12 +300,13 @@ fn a_light_goes_with_what_a_session_tells_its_subagent(cx: &mut TestAppContext) 
     assert!(home.frames() > 0);
     home.after(300);
     let there = home.bounds("command-center-light-0").center();
+    let agent = home.bounds("command-center-agent-2-0");
     assert!(there.y > from.y && there.y <= agent.center().y + px(1.));
     assert!(!home.shows("command-center-told-0"));
     home.after(130);
     assert!(!home.shows("command-center-light-0"));
     let shines = home.bounds("command-center-shine-0");
-    assert_eq!(shines, agent);
+    assert_eq!(shines, home.bounds("command-center-agent-2-0"));
     assert!(home.shows("command-center-told-0"));
     assert_eq!(home.latest(), "Three to Explore: Look at the parser");
     home.after(230);
@@ -481,4 +481,113 @@ fn a_quiet_map_asks_for_no_frames(cx: &mut TestAppContext) {
     );
     home.after(100);
     assert_eq!(home.bounds("command-center-pill-30"), at);
+}
+
+/// S42: the note grows out of who gets the message as the light arrives, is
+/// read as long as before, and only then leaves, little by little.
+#[gpui::test]
+fn a_note_comes_in_and_goes_out(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    home.works(ONE);
+    home.works(TWO);
+    home.moving();
+    let note = "command-center-told-0";
+    home.writes("Take the memory code", "s2", "m");
+    home.after(430);
+    let (card, comes) = (home.bounds("command-center-card-1"), home.bounds(note));
+    assert!(comes.bottom() <= card.top());
+    home.after(60);
+    let grows = home.bounds(note);
+    assert!(grows.size.height > comes.size.height);
+    assert_eq!(grows.bottom(), comes.bottom(), "out of the card");
+    home.after(200);
+    let whole = home.bounds(note);
+    assert!(whole.size.height > grows.size.height);
+    assert_eq!(home.frames(), 0, "to be read");
+    // SHOWN after it left.
+    home.after(2000);
+    assert_eq!((home.bounds(note), home.frames()), (whole, 0));
+    home.after(100);
+    assert!(home.frames() > 0, "it goes");
+    let goes = home.bounds(note);
+    assert!(goes.size.height < whole.size.height && goes.bottom() == whole.bottom());
+    home.after(230);
+    assert!(!home.shows(note));
+    assert_eq!(home.frames(), 0);
+}
+
+/// S42: another message for the same one changes what the note says, which
+/// neither goes nor comes again, even when its time was over on the way.
+#[gpui::test]
+fn a_note_that_is_replaced_does_not_blink(cx: &mut TestAppContext) {
+    for wait in [700, 2500] {
+        let mut home = Home::pair(cx);
+        home.works(ONE);
+        home.works(TWO);
+        home.moving();
+        home.writes("First", "s2", "m1");
+        home.after(wait);
+        let note = home.bounds("command-center-told-0");
+        home.writes("Second", "s2", "m2");
+        for _ in 0..18 {
+            home.after(40);
+            assert_eq!(home.bounds("command-center-told-0"), note, "{wait}");
+            assert!(!home.shows("command-center-told-1"), "{wait}");
+        }
+        home.after(1900);
+        assert!(home.shows("command-center-told-0"), "{wait}: to be read");
+        home.after(400);
+        assert!(!home.shows("command-center-told-0"), "{wait}");
+        assert_eq!(home.frames(), 0);
+    }
+}
+
+/// S42: what a message brings makes its room little by little: the cards of
+/// who wrote it and who got it, and the line under the map. The arrow it
+/// takes the place of leaves as the new one comes. With reduced motion all
+/// of it is there at once.
+#[gpui::test]
+fn what_a_message_brings_does_not_jump(cx: &mut TestAppContext) {
+    for calm in [true, false] {
+        let mut home = Home::pair(cx);
+        if !calm {
+            home.moving();
+        }
+        let parts = ["command-center-box-0", "command-center-map-rows"];
+        let tall = |home: &mut Home| parts.map(|part| home.bounds(part).size.height);
+        home.point_at("command-center-message");
+        let before = tall(&mut home);
+        home.writes("The memory code is yours", "s2", "m1");
+        let at_first = tall(&mut home);
+        assert_eq!(home.frames() == 0, calm);
+        home.after(60);
+        let going = tall(&mut home);
+        home.after(5000);
+        let after = tall(&mut home);
+        assert!(after[0] > before[0] && after[1] < before[1]);
+        if calm {
+            assert_eq!((at_first, going), (after, after));
+        } else {
+            assert_eq!(at_first, before);
+            assert!(before[0] < going[0] && going[0] < after[0]);
+            assert!(before[1] > going[1] && going[1] > after[1]);
+        }
+        let gone = "command-center-arrow-gone";
+        assert!(!home.shows(gone));
+        let about = json!({"messageId": "m2", "senderSessionId": "s2",
+            "recipientSessionId": "s1", "message": "Thanks"});
+        home.calls(
+            TWO,
+            "orchestrator_send_message",
+            json!({"message": "Thanks"}),
+        );
+        home.gets(TWO, "orchestrator_send_message", about);
+        home.redraw();
+        assert_eq!(home.shows(gone), !calm);
+        assert!(home.shows("command-center-arrow-0"));
+        home.after(230);
+        assert!(!home.shows(gone) && home.shows("command-center-arrow-0"));
+        home.after(5000);
+        assert_eq!(home.frames(), 0);
+    }
 }

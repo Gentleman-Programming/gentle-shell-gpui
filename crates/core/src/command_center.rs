@@ -911,16 +911,16 @@ pub fn lay_out<'a, K: Clone>(
     map
 }
 
-/// Where the map had everything when the user folded or unfolded something:
-/// it goes from there to where it goes now.
+/// Where the map had everything when something of it changed, or the user
+/// folded or unfolded it: it goes from there to where it goes now.
 #[derive(Debug)]
 pub struct Before<K> {
     /// Each thing, its place and how far under it what hangs from it went.
     pub items: Vec<(Spot<K>, Place, f32)>,
     pub boxes: Vec<Place>,
     pub height: f32,
-    /// What was pressed: what wasn't there comes out of it.
-    pub pressed: Spot<K>,
+    /// What was pressed, if anything: what wasn't there comes out of it.
+    pub pressed: Option<Spot<K>>,
 }
 
 impl<K: PartialEq> Before<K> {
@@ -933,11 +933,14 @@ impl<K: PartialEq> Before<K> {
     pub fn on_the_way(&self, map: &mut Layout<K>, part: f32) {
         let go = |to: &mut f32, from: f32| *to = from + (*to - from) * part;
         let at = |spot: &Spot<K>| self.items.iter().find(|(was, ..)| was == spot);
-        let out_of = at(&self.pressed).map(|(_, place, _)| place.top);
+        let out_of = self.pressed.as_ref().and_then(at);
+        let out_of = out_of.map(|(_, place, _)| place.top);
         for item in &mut map.items {
             if let Some((_, place, hangs)) = at(&item.spot) {
                 go(&mut item.place.left, place.left);
                 go(&mut item.place.top, place.top);
+                go(&mut item.place.width, place.width);
+                go(&mut item.place.height, place.height);
                 go(&mut item.hangs, *hangs);
             } else if let Some(top) = out_of {
                 go(&mut item.place.top, top);
@@ -979,6 +982,14 @@ pub fn subagents_shown(matter: &[bool], every: bool) -> Vec<usize> {
         shown.sort_unstable();
     }
     shown
+}
+
+/// The order a list tells a session's subagents in, launched as they come:
+/// the ones at work or waiting (`active`), and then the last launched.
+pub fn subagents_listed(active: &[bool]) -> Vec<usize> {
+    let mut listed: Vec<usize> = (0..active.len()).rev().collect();
+    listed.sort_by_key(|&ix| !active[ix]);
+    listed
 }
 
 /// How many lines `count` subagents take, the one that shows the rest or
@@ -1464,8 +1475,9 @@ pub struct Message<K> {
     pub text: String,
 }
 
-/// How long a light travels, how long who gets it shines, and how long what
-/// it says stays from when it leaves, in milliseconds.
+/// How long a light travels, how long who gets it shines and what the traffic
+/// brings takes to come in or to go, and how long what a light says is read
+/// from when it leaves, in milliseconds.
 pub const TRAVEL: u64 = 420;
 pub const ARRIVAL: u64 = 220;
 pub const SHOWN: u64 = 2700;
@@ -1507,6 +1519,11 @@ impl<K: PartialEq> Message<K> {
     }
 }
 
+/// How much of what began at `since` came in, or went, at `now`, from 0 to 1.
+fn passed(since: u64, now: u64) -> f32 {
+    (now.saturating_sub(since) as f32 / ARRIVAL as f32).min(1.)
+}
+
 /// A message that goes, or arrived and is being read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Light<K> {
@@ -1515,6 +1532,11 @@ pub struct Light<K> {
     pub count: usize,
     /// When it left, or since when it waits.
     since: u64,
+    /// When its note comes in: as it arrives, or before, when it takes the
+    /// place of another one that is there.
+    comes: u64,
+    /// When its note was read, and begins to go.
+    read: u64,
 }
 
 impl<K> Light<K> {
@@ -1530,8 +1552,46 @@ impl<K> Light<K> {
         (over < ARRIVAL).then_some(1. - over as f32 / ARRIVAL as f32)
     }
 
+    /// How much of its note came in at `now`, from 0 to 1; none until it
+    /// arrives.
+    pub fn comes(&self, now: u64) -> Option<f32> {
+        (now >= self.arrives()).then(|| passed(self.comes, now))
+    }
+
+    /// How much of its note went, from 0 to 1, once it was read.
+    pub fn goes(&self, now: u64) -> f32 {
+        passed(self.read, now)
+    }
+
+    fn arrives(&self) -> u64 {
+        self.since + TRAVEL
+    }
+
+    /// Whether it goes, or who got it shines: nothing else goes on its line.
     fn moves(&self, now: u64) -> bool {
-        now < self.since + TRAVEL + ARRIVAL
+        now < self.arrives() + ARRIVAL
+    }
+
+    fn over(&self, now: u64) -> bool {
+        now >= self.read + ARRIVAL
+    }
+}
+
+/// What joins two sessions that wrote to each other: the last message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tie<K> {
+    pub message: Message<K>,
+    /// When it came, going that way, or when it went.
+    since: u64,
+    /// When the two were joined: with it, the ways of the others stay.
+    joined: u64,
+}
+
+impl<K> Tie<K> {
+    /// How much of it came in at `now`, from 0 to 1; of one that
+    /// [went](Traffic::gone), how much is gone.
+    pub fn passed(&self, now: u64) -> f32 {
+        passed(self.since, now)
     }
 }
 
@@ -1540,9 +1600,14 @@ impl<K> Light<K> {
 pub struct Traffic<K> {
     /// What the last message said, also the one no light took.
     pub latest: Option<Message<K>>,
+    /// The one it took the place of, and when.
+    before: Option<Message<K>>,
+    told: u64,
     /// The last one between each two sessions, of the last [`PAIRS`] that
     /// wrote to each other; one may not be on the map.
-    pub between: Vec<Message<K>>,
+    pub between: Vec<Tie<K>>,
+    /// The ones that go away.
+    pub gone: Vec<Tie<K>>,
     known: Vec<String>,
     /// The messages between two machines that only one end told, by their id.
     halves: Vec<(String, Message<K>)>,
@@ -1554,7 +1619,10 @@ impl<K> Default for Traffic<K> {
     fn default() -> Self {
         Self {
             latest: None,
+            before: None,
+            told: 0,
             between: Vec::new(),
+            gone: Vec::new(),
             known: Vec::new(),
             halves: Vec::new(),
             lights: Vec::new(),
@@ -1578,10 +1646,23 @@ impl<K: Clone + PartialEq> Traffic<K> {
             let old = self.known.len().saturating_sub(REMEMBERED);
             self.known.drain(..old);
         }
-        self.latest = Some(message.clone());
+        self.before = self.latest.replace(message.clone());
+        self.told = now;
         if message.between_sessions() {
-            self.between.retain(|before| !before.along(&message));
-            self.between.push(message.clone());
+            let mut before = self.between.iter();
+            let before = before.position(|tie| tie.message.along(&message));
+            let before = before.map(|ix| self.between.remove(ix));
+            let mut tie = Tie {
+                message: message.clone(),
+                since: now,
+                joined: before.as_ref().map_or(now, |before| before.joined),
+            };
+            match before {
+                Some(before) if message.after(&before.message) => tie.since = before.since,
+                Some(before) => self.goes_away(before, now),
+                None => {}
+            }
+            self.between.push(tie);
         }
         if !seen {
             self.forget(now);
@@ -1608,9 +1689,21 @@ impl<K: Clone + PartialEq> Traffic<K> {
                 message,
                 count: 1,
                 since: now,
+                comes: now,
+                read: now,
             }),
         }
         self.forget(now);
+    }
+
+    fn goes_away(&mut self, tie: Tie<K>, now: u64) {
+        self.gone.push(Tie { since: now, ..tie });
+    }
+
+    /// What the last message took the place of, if anything, and how much it
+    /// came in at `now`, from 0 to 1.
+    pub fn told(&self, now: u64) -> (Option<&Message<K>>, f32) {
+        (self.before.as_ref(), passed(self.told, now))
     }
 
     /// One end, on the map, told a message between two machines, whose other
@@ -1634,7 +1727,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             return;
         }
         let (_, before) = self.halves.remove(ix);
-        self.between.retain(|told| *told != before);
+        self.between.retain(|tie| tie.message != before);
         let (from, to) = if wrote(&end) {
             (end, before)
         } else {
@@ -1654,22 +1747,42 @@ impl<K: Clone + PartialEq> Traffic<K> {
         // One end just told takes nobody's place: its other end may make it a
         // message of a pair that is tied.
         let last = self.between.last();
-        let half = last.is_some_and(|last| self.halves.iter().any(|(_, half)| half == last));
+        let half = last.is_some_and(|last| {
+            let mut halves = self.halves.iter();
+            halves.any(|(_, half)| *half == last.message)
+        });
         let most = PAIRS + usize::from(half);
         let mut over = self.between.len().saturating_sub(most);
         let going = self.lights.iter().filter(|light| light.moves(now));
         let going: Vec<_> = going.chain(&self.waiting).collect();
-        self.between.retain(|told| {
-            let goes = over > 0 && !going.iter().any(|light| light.message.along(told));
+        let gone = self.between.extract_if(.., |tie| {
+            let along = |light: &&Light<K>| light.message.along(&tie.message);
+            let goes = over > 0 && !going.iter().any(along);
             over -= usize::from(goes);
-            !goes
+            goes
         });
+        let gone: Vec<_> = gone.collect();
+        for tie in gone {
+            self.goes_away(tie, now);
+        }
+        self.gone.retain(|tie| tie.passed(now) < 1.);
     }
 
     /// The ones whose turn came leave, when the map has who writes and who
     /// gets them (`found`), and the ones read go.
     pub fn step(&mut self, now: u64, found: impl Fn(&Message<K>) -> bool) {
-        self.lights.retain(|light| now < light.since + SHOWN);
+        // Who got one reads the last one that arrived.
+        let mut got: Vec<Party<K>> = Vec::new();
+        self.lights.reverse();
+        self.lights.retain(|light| {
+            let to = &light.message.to;
+            let stays = !light.over(now) && !got.contains(to);
+            if light.arrives() <= now {
+                got.push(to.clone());
+            }
+            stays
+        });
+        self.lights.reverse();
         self.waiting.retain(|light| now < light.since + WAITS);
         let mut waiting: Vec<Light<K>> = Vec::new();
         for light in std::mem::take(&mut self.waiting) {
@@ -1677,11 +1790,19 @@ impl<K: Clone + PartialEq> Traffic<K> {
             let taken = |other: &Light<K>| other.message.along(&light.message);
             let turn = going().count() < AT_ONCE && !going().chain(&waiting).any(taken);
             if turn && found(&light.message) {
-                // Who gets it reads the last one.
-                self.lights
-                    .retain(|before| before.moves(now) || before.message.to != light.message.to);
+                let arrives = now + TRAVEL;
+                let mut comes = arrives;
+                let before = self.lights.iter_mut();
+                let before = before.filter(|before| before.message.to == light.message.to);
+                // The note that is there waits for it, and only changes.
+                for before in before.filter(|before| before.read > now) {
+                    before.read = before.read.max(arrives);
+                    comes = before.comes;
+                }
                 self.lights.push(Light {
                     since: now,
+                    comes,
+                    read: now + SHOWN,
                     ..light
                 });
             } else {
@@ -1690,6 +1811,14 @@ impl<K: Clone + PartialEq> Traffic<K> {
         }
         self.waiting = waiting;
         self.forget(now);
+    }
+
+    /// What joins the sessions that wrote to each other, the first ones joined
+    /// first.
+    pub fn ties(&self) -> Vec<&Tie<K>> {
+        let mut ties: Vec<_> = self.between.iter().collect();
+        ties.sort_by_key(|tie| tie.joined);
+        ties
     }
 
     /// The lights that go or were just read.
@@ -1705,12 +1834,19 @@ impl<K: Clone + PartialEq> Traffic<K> {
 
     /// Whether something moves at `now`.
     pub fn moves(&self, now: u64) -> bool {
-        self.lights.iter().any(|light| light.moves(now))
+        let mut lights = self.lights.iter();
+        let mut ties = self.between.iter().chain(&self.gone);
+        lights.any(|light| light.moves(now) || (light.read <= now && !light.over(now)))
+            || ties.any(|tie| tie.passed(now) < 1.)
+            || (self.latest.is_some() && self.told(now).1 < 1.)
     }
 
     /// In how long something changes by itself, but for what moves.
     pub fn next(&self, now: u64) -> Option<u64> {
-        let read = self.lights.iter().map(|light| light.since + SHOWN);
+        let read = self.lights.iter().map(|light| match light.read > now {
+            true => light.read,
+            false => light.read + ARRIVAL,
+        });
         let waits = self.waiting.iter().map(|light| light.since + WAITS);
         // The turn of the ones that wait comes as those that go arrive.
         let going = self.lights.iter().filter(|light| light.moves(now));
@@ -3138,9 +3274,13 @@ mod tests {
         traffic.step(640, all);
         assert_eq!(
             going(&traffic),
-            [line("2", "three", 2)],
-            "it takes the place of what 2 read"
+            [line("2", "one", 1), line("2", "three", 2)],
+            "what 2 reads stays until the next one arrives"
         );
+        traffic.step(1059, all);
+        assert_eq!(going(&traffic).len(), 2);
+        traffic.step(1060, all);
+        assert_eq!(going(&traffic), [line("2", "three", 2)]);
         traffic.step(1280, all);
         assert_eq!(
             going(&traffic),
@@ -3150,8 +3290,11 @@ mod tests {
         // What it says is read a while, with nothing moving, and goes.
         assert_eq!(traffic.next(1920), Some(640 + SHOWN - 1920));
         traffic.step(640 + SHOWN, all);
+        assert_eq!(going(&traffic).len(), 2, "it leaves little by little");
+        assert!(traffic.moves(640 + SHOWN));
+        traffic.step(640 + SHOWN + ARRIVAL, all);
         assert_eq!(going(&traffic), [line("1", "back", 1)]);
-        traffic.step(1280 + SHOWN, all);
+        traffic.step(1280 + SHOWN + ARRIVAL, all);
         assert_eq!((going(&traffic).len(), traffic.next(9000)), (0, None));
 
         for to in 1..=6 {
@@ -3161,6 +3304,69 @@ mod tests {
         assert_eq!(going(&traffic).len(), 4);
         traffic.step(9640, all);
         assert_eq!(going(&traffic).len(), 6);
+    }
+
+    /// S42: a note comes in as its light arrives, is read all its time, and
+    /// goes. The next one for the same takes its place as it is.
+    #[test]
+    fn a_note_comes_in_is_read_and_goes() {
+        let all = |_: &Message<u32>| true;
+        let mut traffic = Traffic::default();
+        traffic.tell(message(1, 2, "one"), None, true, 0);
+        traffic.step(0, all);
+        let one = traffic.lights()[0].clone();
+        assert_eq!((one.comes(TRAVEL - 1), one.comes(TRAVEL)), (None, Some(0.)));
+        let half = ARRIVAL / 2;
+        assert_eq!(one.comes(TRAVEL + half), Some(0.5));
+        assert_eq!((one.goes(SHOWN), one.goes(SHOWN + half)), (0., 0.5));
+        assert!(traffic.moves(TRAVEL + ARRIVAL - 1) && !traffic.moves(TRAVEL + ARRIVAL));
+        assert!(!traffic.moves(SHOWN - 1) && traffic.moves(SHOWN));
+
+        // Another one leaves just before that one was read.
+        traffic.tell(message(3, 2, "two"), None, true, SHOWN - 10);
+        traffic.step(SHOWN - 10, all);
+        let arrives = SHOWN - 10 + TRAVEL;
+        traffic.step(arrives - 1, all);
+        let [one, two] = traffic.lights() else {
+            panic!("both");
+        };
+        assert_eq!((one.goes(arrives - 1), two.comes(arrives - 1)), (0., None));
+        // The frame may come later.
+        traffic.step(arrives + 30, all);
+        assert_eq!(going(&traffic), [("2".into(), "two".into(), 1)]);
+        let two = &traffic.lights()[0];
+        assert_eq!((two.comes(arrives), two.goes(arrives)), (Some(1.), 0.));
+        assert_eq!(two.goes(SHOWN - 10 + SHOWN), 0., "read all its time");
+
+        // One that is already going goes, and the next comes in anew.
+        let leaves = SHOWN - 10 + SHOWN + 10;
+        traffic.tell(message(3, 2, "three"), None, true, leaves);
+        traffic.step(leaves, all);
+        assert!(traffic.lights()[0].goes(leaves + half) > 0.5);
+        traffic.step(leaves + TRAVEL, all);
+        assert_eq!(traffic.lights()[0].comes(leaves + TRAVEL), Some(0.));
+    }
+
+    /// S42: an arrow comes in, stays as it is when the same one writes again
+    /// and goes as the one back comes; so does the last message.
+    #[test]
+    fn an_arrow_comes_in_and_goes() {
+        let mut traffic = Traffic::default();
+        let half = ARRIVAL / 2;
+        traffic.tell(message(1, 2, "one"), None, false, 1000);
+        assert_eq!(traffic.between[0].passed(1000 + half), 0.5);
+        assert_eq!(traffic.told(1000 + half), (None, 0.5));
+        traffic.tell(message(1, 2, "two"), None, false, 2000);
+        assert_eq!(traffic.between[0].passed(2000), 1.);
+        assert!(traffic.gone.is_empty());
+        assert_eq!(traffic.told(2000), (Some(&message(1, 2, "one")), 0.));
+        assert!(traffic.moves(2000) && !traffic.moves(2000 + ARRIVAL));
+        traffic.tell(message(2, 1, "back"), None, false, 3000);
+        let [now, gone] = [&traffic.between, &traffic.gone].map(|ties| &ties[0]);
+        assert_eq!((now.passed(3000), gone.passed(3000 + half)), (0., 0.5));
+        assert_eq!(gone.message.text, "two");
+        traffic.step(3000 + ARRIVAL, |_| true);
+        assert!(traffic.gone.is_empty() && traffic.between.len() == 1);
     }
 
     /// S35: one end alone lights nothing and unties nobody, and both are one
@@ -3189,7 +3395,11 @@ mod tests {
         traffic.step(WAITS, |_| true);
         assert_eq!(going(&traffic), [("7".into(), "now".into(), 1)]);
         assert_eq!(traffic.latest, Some(message(1, 7, "now")));
-        let tied: Vec<_> = traffic.between.iter().map(|told| told.to.clone()).collect();
+        let tied: Vec<_> = traffic
+            .between
+            .iter()
+            .map(|tie| tie.message.to.clone())
+            .collect();
         assert_eq!(tied, [2, 3, 4, 5, 6, 7].map(Party::Session));
     }
 
@@ -3198,7 +3408,7 @@ mod tests {
     #[test]
     fn the_oldest_arrow_leaves_first() {
         let pairs = |traffic: &Traffic<u32>| -> Vec<_> {
-            let texts = traffic.between.iter().map(|told| told.text.clone());
+            let texts = traffic.between.iter().map(|tie| tie.message.text.clone());
             texts.collect()
         };
         let mut traffic = Traffic::default();
@@ -3253,7 +3463,7 @@ mod tests {
             items,
             boxes,
             height,
-            pressed: line.clone(),
+            pressed: Some(line.clone()),
         };
         assert!(before.had(&Spot::Session(3)) && !before.had(&Spot::Session(2)));
         folds.toggle(&None);
@@ -3333,7 +3543,11 @@ mod tests {
         traffic.unseen();
         traffic.tell(message(2, 1, "Thanks"), None, false, 6000);
         traffic.tell(message(0, 3, "You"), None, false, 6000);
-        let between: Vec<_> = traffic.between.iter().map(|one| &one.text[..]).collect();
+        let between: Vec<_> = traffic
+            .between
+            .iter()
+            .map(|tie| &tie.message.text[..])
+            .collect();
         assert_eq!(between, ["Thanks"]);
         traffic.step(6000, |_| true);
         assert!(traffic.lights().is_empty() && traffic.next(6000).is_none());

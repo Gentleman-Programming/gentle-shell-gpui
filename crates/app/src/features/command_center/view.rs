@@ -3,8 +3,8 @@
 //! (`gentle_core::command_center::panel_beside`).
 
 use gentle_core::command_center::{
-    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside, totals,
-    waited, without_marks,
+    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside,
+    subagents_listed, totals, waited, without_marks,
 };
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
@@ -63,6 +63,9 @@ const GAP: f32 = 16.;
 
 /// The tasks of a long list shown around the one under way.
 const TASKS_MOST: usize = 7;
+
+/// The subagents of a long list shown at first.
+const SUBAGENTS_MOST: usize = 5;
 
 /// The most letters of a subagent's task in that menu.
 const MENU_TASK_MOST: usize = 40;
@@ -230,8 +233,8 @@ impl Render for CommandCenter {
                                 .vertical_scrollbar(&self.panel_scroll),
                         ),
                 )
-                .children(latest)
-                .children(self.render_outline(window, cx));
+                // It has the room over it.
+                .children(latest.map(|latest| div().flex_none().mt(rems(-1.)).child(latest)));
         }
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
@@ -262,8 +265,7 @@ impl Render for CommandCenter {
                     )
                     .vertical_scrollbar(&self.page),
             )
-            .children(latest.map(|latest| div().flex_none().px_4().py_2().child(latest)))
-            .children(self.render_outline(window, cx))
+            .children(latest.map(|latest| div().flex_none().px_4().child(latest)))
     }
 }
 
@@ -281,11 +283,9 @@ impl CommandCenter {
     /// the sidebars or the interface size reach the layout.
     fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let size = self.size.clone();
-        let origin = self.origin.clone();
         let view = cx.entity().downgrade();
         canvas(
             move |bounds, window, cx| {
-                origin.set(bounds.origin);
                 let (measured, was) = (at_100(bounds.size, window), size.get());
                 let changed = |a: f32, b: f32| (a - b).abs() >= 0.5;
                 if changed(measured.width, was.width) || changed(measured.height, was.height) {
@@ -731,26 +731,15 @@ impl CommandCenter {
             Some(_) => self.render_context(cx),
             None => self.render_list(cx),
         };
-        let at = self.panel_at.clone();
-        let measure = canvas(
-            move |bounds, window, _| {
-                let view = window.content_mask().bounds;
-                let seen = bounds.intersects(&view).then(|| bounds.intersect(&view));
-                at.set(seen);
-            },
-            |_, _, _, _| {},
-        );
         v_flex()
             .id("command-center-panel")
             .debug_selector(|| "command-center-panel".into())
             .role(Role::Group)
             .aria_label(language::text(cx, "command_center.context"))
             .track_focus(&self.panel_focus)
-            .relative()
             .w_full()
             .min_w_0()
             .gap_3()
-            .child(measure.absolute().top_0().left_0().size_full())
             .child(body)
     }
 
@@ -1071,7 +1060,7 @@ impl CommandCenter {
                         })),
                 )
             });
-        let state = self.render_state(&agent, said, cx);
+        let state = self.render_state(&talk, &agent, said, cx);
         panel
             .children(about)
             .children(answers.map(|answers| self.settles(answers, cx)))
@@ -1130,6 +1119,18 @@ impl CommandCenter {
                 .child(status("command-center-unlisted", gone))
                 .child(self.render_goes(to, cx));
         };
+        // Its session has its tab here.
+        let (key, id) = (to.talk.key.clone(), subagent.id.clone());
+        let open = language::text(cx, "session.activity.open_agents");
+        let open = button("command-center-open-agents", open)
+            .icon(Icon::new(IconName::Users))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pressed() {
+                    cx.emit(CommandCenterEvent::OpenAgents(key.clone(), id.clone()));
+                }
+            }));
+        let actions = self.part(Part::Actions, h_flex(), cx);
+        panel = panel.child(self.settles(actions, cx).child(open));
         let says = |id: &'static str, words: String| {
             text(id, Role::Paragraph, cut(&words))
                 .text_sm()
@@ -1307,15 +1308,16 @@ impl CommandCenter {
     /// What `agent`'s session is at: what it last `said`, its tasks and its
     /// subagents.
     fn render_state(
-        &self,
+        &mut self,
+        talk: &Talk,
         agent: &Entity<SessionView>,
         said: Option<Div>,
         cx: &mut Context<Self>,
     ) -> Div {
         let tasks = self.render_tasks(agent, cx);
-        let agent = agent.read(cx);
-        let subagents = agent.subagents();
-        let quiet_now = said.is_none() && tasks.is_none() && subagents.is_empty();
+        let subagents = agent.read(cx).subagents();
+        let subagents = (!subagents.is_empty()).then(|| self.render_agents(talk, subagents, cx));
+        let quiet_now = said.is_none() && tasks.is_none() && subagents.is_none();
         let section =
             |id: &'static str, title: &'static str| section(id, language::text(cx, title));
         v_flex()
@@ -1326,39 +1328,111 @@ impl CommandCenter {
                 section("command-center-said-title", "command_center.last_said").child(said)
             }))
             .children(tasks)
-            .when(!subagents.is_empty(), |state| {
-                let rows = subagents.into_iter().enumerate().map(|(ix, subagent)| {
-                    let words = subagent_words(&subagent, cx);
-                    h_flex()
-                        .id(("command-center-subagent", ix))
-                        .role(Role::ListItem)
-                        .aria_label(words.heard)
-                        .min_w_0()
-                        .gap_2()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(words.name))
-                                .children(words.more.map(|more| {
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(ui::muted())
-                                        .child(more)
-                                })),
-                        )
-                        .child(ui::chip(words.state, words.color).flex_none())
-                });
-                state.child(
-                    section("command-center-subagents", "command_center.subagents")
-                        .children(rows.collect::<Vec<_>>()),
-                )
-            })
+            .children(subagents)
             .when(quiet_now, |state| {
                 let nothing = language::text(cx, "command_center.nothing_yet");
                 state.child(quiet("command-center-nothing", nothing))
             })
+    }
+
+    /// The `subagents` of the session of `talk`: the ones at work or waiting
+    /// and the last launched, or all of them. Each one shows what it is about.
+    fn render_agents(
+        &mut self,
+        talk: &Talk,
+        subagents: Vec<SessionSubagent>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use SubagentState::{Running, Waiting};
+        let active = subagents.iter();
+        let active: Vec<_> = active
+            .map(|subagent| matches!(subagent.state, Running | Waiting))
+            .collect();
+        let seen = self.rest_seen(cx);
+        let folding = self.unfolding.is_some() && !cx.reduce_motion();
+        let shown = match self.all_subagents || folding {
+            true => subagents.len(),
+            false => SUBAGENTS_MOST,
+        };
+        let listed = subagents_listed(&active).into_iter().take(shown);
+        let rows = listed.enumerate().map(|(ix, at)| {
+            let subagent = subagents[at].clone();
+            let focus = self.agent_focus.entry(subagent.id.clone());
+            let focus = focus.or_insert_with(|| cx.focus_handle()).clone();
+            let words = subagent_words(&subagent, cx);
+            // By the subagent: a press ends on the one it began on.
+            let id = SharedString::from(format!("command-center-subagent-{}", subagent.id));
+            let to = Recipient {
+                talk: talk.clone(),
+                subagent: Some(subagent),
+            };
+            let row = choice(id, words.heard)
+                .debug_selector(move || format!("command-center-subagent-{ix}"));
+            self.follows(row, &focus, cx)
+                .track_focus(&focus.tab_index(0).tab_stop(true))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(words.name))
+                        .children(words.more.map(|more| {
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(more)
+                        })),
+                )
+                .child(ui::chip(words.state, words.color).flex_none())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.pressed() {
+                        this.choose_to(Some(to.clone()), window, cx);
+                    }
+                }))
+                .test_support()
+        });
+        let mut rows: Vec<_> = rows.collect();
+        let rest = rows.split_off(rows.len().min(SUBAGENTS_MOST));
+        let title = language::text(cx, "command_center.subagents");
+        let list = section("command-center-subagents", title).children(rows);
+        if subagents.len() <= SUBAGENTS_MOST {
+            return list;
+        }
+        let label = match self.all_subagents {
+            true => language::text(cx, "command_center.map.fewer"),
+            false => language::text(cx, "command_center.tasks.more")
+                .replace("{}", &(subagents.len() - SUBAGENTS_MOST).to_string()),
+        };
+        // The same button, which keeps the keyboard.
+        let toggle = button("command-center-subagents-more", label);
+        let toggle = toggle
+            .xsmall()
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.pressed() {
+                    this.toggle_list(cx);
+                    cx.notify();
+                }
+            }));
+        // They come out from under the first ones, and what is under them makes
+        // room; the gap of the list goes with them.
+        let tall = self.rest_tall.clone();
+        let measure = canvas(
+            move |bounds, window, _| tall.set(at_100(bounds.size, window).height),
+            |_, _, _, _| {},
+        );
+        let rest = (!rest.is_empty()).then(|| {
+            let rows = v_flex().relative().flex_none().gap_1().pt_1();
+            let rows = rows.child(measure.absolute().top_0().left_0().size_full());
+            let rest = v_flex().mt(rems(-0.25)).child(rows.children(rest));
+            rest.when(folding, |rest| {
+                rest.overflow_hidden()
+                    .h(rems(self.rest_tall.get() * seen / 16.))
+                    .opacity(seen)
+            })
+        });
+        list.children(rest)
+            .child(self.part(Part::Subagents, h_flex(), cx).child(toggle))
     }
 
     /// The tasks of `agent`'s session, in the order of its list: around the

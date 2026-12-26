@@ -35,7 +35,7 @@ use crate::features::session::command_center::{
 use crate::features::workspace::SessionKey;
 use crate::shared::language;
 use map::Map;
-use motion::Turn;
+use motion::{Turn, Unfolding};
 
 pub use view::needs_you_text;
 
@@ -59,6 +59,8 @@ pub enum CommandCenterEvent {
     NewSession(String, Option<String>),
     /// Show a session in its tab.
     Open(SessionKey),
+    /// Show a session in its tab, with its Agents window on that subagent.
+    OpenAgents(SessionKey, String),
     /// Give a session with no tab open its own, behind this screen, and this
     /// message, which [`CommandCenter::send_opened`] sends.
     OpenBehind(SessionKey, String),
@@ -111,13 +113,20 @@ pub struct CommandCenter {
     all_about: bool,
     /// The panel shows every task of a long list.
     all_tasks: bool,
+    /// And every subagent; the ones past the first take this height, px at
+    /// 100 %, once their list unfolds.
+    all_subagents: bool,
+    unfolding: Option<Unfolding>,
+    rest_tall: Rc<Cell<f32>>,
     /// The lists of news whose every session shows, not only the first ones.
     all_news: Vec<SessionState>,
     panel_focus: FocusHandle,
     /// The options of a question that have a number.
     option_focus: [FocusHandle; KEYS],
     /// The parts of the panel that hold its buttons ([`Part`]).
-    part_focus: [FocusHandle; 3],
+    part_focus: [FocusHandle; 4],
+    /// The rows of the subagents listed, by their id.
+    agent_focus: HashMap<String, FocusHandle>,
     /// What has the keyboard, once it was brought in sight.
     in_sight: Rc<RefCell<Option<FocusHandle>>>,
     /// The scroll of the panel, when it is beside the map.
@@ -141,9 +150,6 @@ pub struct CommandCenter {
     lighting: Option<Task<()>>,
     /// The way to what is chosen, while it is drawn.
     turn: Option<Turn>,
-    /// Where the screen starts on the window, and what is seen of the panel.
-    origin: Rc<Cell<Point<Pixels>>>,
-    panel_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The scroll of the only column, when there is no room for two.
     page: ScrollHandle,
     /// Where it was when the user left the list for a session.
@@ -228,6 +234,7 @@ enum Part {
     /// What ends a list of several.
     Ends,
     Actions,
+    Subagents,
 }
 
 struct Said {
@@ -363,10 +370,14 @@ impl CommandCenter {
             all_said: false,
             all_about: false,
             all_tasks: false,
+            all_subagents: false,
+            unfolding: None,
+            rest_tall: Rc::default(),
             all_news: Vec::new(),
             panel_focus: cx.focus_handle(),
             option_focus: std::array::from_fn(|_| cx.focus_handle()),
             part_focus: std::array::from_fn(|_| cx.focus_handle()),
+            agent_focus: HashMap::new(),
             in_sight: Rc::default(),
             panel_scroll: ScrollHandle::new(),
             came_from: None,
@@ -380,8 +391,6 @@ impl CommandCenter {
             shows: false,
             lighting: None,
             turn: None,
-            origin: Rc::default(),
-            panel_at: Rc::default(),
             page: ScrollHandle::new(),
             back: None,
             map_at: Rc::default(),
@@ -899,6 +908,13 @@ impl CommandCenter {
             self.name(&to.talk, cx);
         }
         let was = self.recipient();
+        // Back from one of its subagents, its list is as it was.
+        let same = to.as_ref().map(|to| &to.talk) == was.as_ref().map(|was| &was.talk);
+        if !same {
+            self.all_subagents = false;
+            self.unfolding = None;
+            self.agent_focus.clear();
+        }
         self.chosen = to.map(|to| Chosen {
             reading: self.to_read(&to.talk, cx),
             answered: None,
@@ -912,7 +928,7 @@ impl CommandCenter {
         self.all_tasks = false;
         self.reveal_chosen(cx);
         self.read_agent(true, cx);
-        self.turn(was, window, cx);
+        self.turn(was, cx);
         if self.chosen.is_some() {
             // The panel is over the map there.
             self.page.set_offset(Point::default());
@@ -1403,7 +1419,7 @@ impl CommandCenter {
             chosen.answered = None;
             chosen.to.subagent = None;
         }
-        self.turn(was, window, cx);
+        self.turn(was, cx);
         self.read_agent(true, cx);
         match self.answering() {
             Some(_) => self.focus_message(window, cx),

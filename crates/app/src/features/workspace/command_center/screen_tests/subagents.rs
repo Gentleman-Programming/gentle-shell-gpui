@@ -251,3 +251,170 @@ fn subagents_hang_from_their_session(cx: &mut TestAppContext) {
     home.activate("command-center-card-2");
     assert_eq!(home.talks_to(), "Three");
 }
+
+/// Twelve, launched in the order of their number: the first two are at work.
+fn twelve(home: &mut Home) {
+    let ids: Vec<String> = (0..12).map(|n| format!("s{n}")).collect();
+    let agents = ids.iter().enumerate();
+    let agents: Vec<_> = agents
+        .map(|(n, id)| {
+            let status = ["waiting", "running"].get(n).unwrap_or(&"completed");
+            (id.as_str(), id.as_str(), *status)
+        })
+        .collect();
+    home.subagents(THREE, &agents);
+}
+
+impl Home {
+    /// The subagents the panel lists, by name.
+    fn listed_agents(&mut self) -> Vec<String> {
+        let rows = self.labels("command-center-subagent-").into_iter();
+        rows.map(|row| row.split(',').next().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// S40: a long list shows five, the ones at work or waiting before the last
+/// launched, and all when asked to. Another session folds it again.
+#[gpui::test]
+fn a_long_list_of_subagents_shows_five(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.cx.simulate_resize(size(px(1500.), px(2000.)));
+    home.works(ONE);
+    twelve(&mut home);
+    home.target("command-center-target-2");
+    home.redraw();
+    let few = [
+        "Explore 1",
+        "Explore 10",
+        "Explore 11",
+        "Explore 12",
+        "Explore 2",
+    ];
+    assert_eq!(home.listed_agents(), few);
+    for (row, name) in [
+        ("command-center-subagent-0", "Explore 2"),
+        ("command-center-subagent-1", "Explore 1"),
+        ("command-center-subagent-2", "Explore 12"),
+    ] {
+        home.click(row);
+        home.redraw();
+        assert_eq!(home.talks_to(), format!("Three ↳ {name}"));
+        home.click("command-center-see-session");
+        home.redraw();
+    }
+    home.says("7 more");
+    home.click("command-center-subagents-more");
+    home.redraw();
+    assert_eq!(home.listed_agents().len(), 12);
+    home.click("command-center-subagents-more");
+    home.redraw();
+    assert_eq!(home.listed_agents(), few);
+    // By the keys, which stay on the button.
+    home.click("command-center-message");
+    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab enter");
+    home.redraw();
+    assert_eq!(home.listed_agents().len(), 12);
+    home.keys("space");
+    home.redraw();
+    assert_eq!(home.listed_agents(), few);
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.listed_agents().len(), 12);
+    home.click("command-center-card-0");
+    home.redraw();
+    assert_eq!(home.talks_to(), "One");
+    home.click("command-center-card-2");
+    home.redraw();
+    assert_eq!(home.talks_to(), "Three");
+    assert_eq!(home.listed_agents(), few);
+
+    home.subagents(TWO, &[("a", "One", "running"), ("b", "Two", "completed")]);
+    home.click("command-center-card-1");
+    home.redraw();
+    assert_eq!(home.listed_agents().len(), 2);
+    assert!(!home.shows("command-center-subagents-more"));
+}
+
+/// S40: a row is a click, Enter or Space away from what its card in the map
+/// shows, in sight when Tab gets to it, and going back leaves the list as it
+/// was.
+#[gpui::test]
+fn a_row_of_the_list_shows_its_subagent(cx: &mut TestAppContext) {
+    for press in [None, Some("enter"), Some("space")] {
+        let mut home = Home::new(cx);
+        home.cx.simulate_resize(size(px(1500.), px(500.)));
+        twelve(&mut home);
+        home.target("command-center-target-2");
+        home.redraw();
+        home.click("command-center-open");
+        home.back_home();
+        home.redraw();
+        match press {
+            None => {
+                home.wheel("command-center-panel", -2000.);
+                home.click("command-center-subagents-more");
+                home.redraw();
+                home.wheel("command-center-panel", -2000.);
+                home.click("command-center-subagent-11");
+            }
+            Some(press) => {
+                // From the field: its menu, Send, the search, the map, then
+                // the panel's way back and Open session.
+                home.keys("tab tab tab tab tab tab tab");
+                home.redraw();
+                let screen = home.bounds("command-center");
+                let row = home.bounds("command-center-subagent-0");
+                assert!(row.bottom() <= screen.bottom(), "{row:?} in {screen:?}");
+                home.keys(press);
+            }
+        }
+        home.redraw();
+        let name = press.map_or("Explore 3", |_| "Explore 2");
+        assert_eq!(home.talks_to(), format!("Three ↳ {name}"));
+        assert!(home.chosen_agent()[0].starts_with(name));
+        home.says("Subagent of Three");
+        home.click("command-center-see-session");
+        home.redraw();
+        assert_eq!(home.talks_to(), "Three");
+        let rows = press.map_or(12, |_| 5);
+        assert_eq!(home.listed_agents().len(), rows, "{press:?}");
+    }
+}
+
+/// S40: from a subagent, its session's Agents window opens on it, in its tab,
+/// where it is seen, whatever that window last showed.
+#[gpui::test]
+fn the_agents_window_opens_on_the_subagent(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    twelve(&mut home);
+    let agent = home.agents[THREE].clone();
+    act(&home.workspace, &mut home.cx, |_, _, cx| {
+        agent.update(cx, |agent, cx| {
+            agent.open_agents_panel(crate::features::session::AgentsTab::Jobs, cx);
+            agent.close_agents_panel(cx);
+        })
+    });
+    home.target("command-center-target-2-6");
+    home.redraw();
+    assert!(!home.shows("agents-overlay"));
+    home.click("command-center-open-agents");
+    act(&home.workspace, &mut home.cx, |_, _, _| ());
+    assert!(!at_home(&home.workspace, &mut home.cx));
+    let shown = home
+        .workspace
+        .read_with(&home.cx, |ws, _| ws.active_session());
+    assert_eq!(shown.as_ref(), Some(&home.agents[THREE]));
+    assert!(home.shows("agents-overlay"));
+    assert!(home.shows("agents-detail"), "not its jobs");
+    let on = agent.read_with(&home.cx, |agent, _| agent.agents_window_shows());
+    assert_eq!(on.as_deref(), Some("s6"));
+
+    // One its session no longer lists isn't there either.
+    home.back_home();
+    let ids: Vec<String> = (20..75).map(|n| format!("s{n}")).collect();
+    let agents = ids.iter().map(|id| (id.as_str(), "Other", "completed"));
+    home.subagents(THREE, &agents.collect::<Vec<_>>());
+    home.says("Three no longer lists this subagent");
+    assert!(!home.shows("command-center-open-agents"));
+}

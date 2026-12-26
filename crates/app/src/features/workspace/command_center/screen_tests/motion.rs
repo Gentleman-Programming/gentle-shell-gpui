@@ -1,32 +1,17 @@
-//! S29: an outline ties a card to its panel, the panel comes in and goes, and
-//! what is folded comes out of its line. It is only drawn: everything answers
+//! S29: what the panel says comes in and goes, and what is folded comes out of
+//! its line. It is only drawn: everything answers
 //! from the first frame, as with nothing moving.
-
-use gpui_kit::{Bounds, Pixels};
 
 use super::*;
 
-const OUTLINE: &str = "command-center-outline";
 const HEAD: &str = "command-center-head";
 const OPTION: &str = "command-center-option-0";
 
-/// Whether `one` is where `other` is, or right inside it.
-#[track_caller]
-fn at(one: Bounds<Pixels>, other: Bounds<Pixels>) {
-    let near = |one: Pixels, other: Pixels| (one - other).abs() <= px(8.);
-    assert!(
-        near(one.left(), other.left())
-            && near(one.top(), other.top())
-            && near(one.right(), other.right()),
-        "{one:?} isn't at {other:?}"
-    );
-}
-
-/// The outline goes from the card to the panel, whose words come in while its
-/// options are already in their place; closing goes back to the card. Then
+/// The words of the panel come in while its options are already in their
+/// place, and nothing travels between it and the card, either way. Then
 /// nothing asks for a frame.
 #[gpui::test]
-fn an_outline_ties_the_card_to_its_panel(cx: &mut TestAppContext) {
+fn the_panel_comes_in_and_nothing_travels(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.moving();
@@ -34,49 +19,24 @@ fn an_outline_ties_the_card_to_its_panel(cx: &mut TestAppContext) {
     let card = home.bounds("command-center-card-0");
     home.click("command-center-card-0");
     home.redraw();
-    at(home.bounds(OUTLINE), card);
     assert!(home.frames() > 0);
     let (option, head) = (home.bounds(OPTION), home.bounds(HEAD));
-    home.after(60);
-    let going = home.bounds(OUTLINE);
-    let panel = home.bounds("command-center-panel");
-    assert!(card.left() < going.left() && going.left() < panel.left());
-    home.after(270);
-    at(home.bounds(OUTLINE), panel);
-    home.after(80);
-    assert!(!home.shows(OUTLINE));
+    for _ in 0..4 {
+        home.after(60);
+        assert!(!home.shows("command-center-outline"));
+        assert_eq!(home.bounds("command-center-card-0"), card);
+    }
+    home.after(170);
     assert_eq!(home.frames(), 0, "and nothing moves");
     assert_eq!(home.bounds(OPTION), option, "it never moved");
     assert!(head.top() > home.bounds(HEAD).top(), "it rose");
 
     home.keys("escape");
-    home.redraw();
-    at(home.bounds(OUTLINE), panel);
-    home.after(260);
-    at(
-        home.bounds(OUTLINE),
-        home.cx.debug_bounds("command-center-card-0").unwrap(),
-    );
-    home.after(150);
-    assert!(!home.shows(OUTLINE));
-    assert_eq!(home.frames(), 0);
-}
-
-/// Something else to do on the way starts from where it is, at once.
-#[gpui::test]
-fn what_moves_turns_back_from_where_it_is(cx: &mut TestAppContext) {
-    let mut home = Home::new(cx);
-    home.ask(ONE, "o", select(&["Here", "There"]));
-    home.moving();
-    home.click("command-center-card-0");
     home.after(60);
-    let going = home.bounds(OUTLINE);
-    home.keys("escape");
-    home.redraw();
     assert!(!home.shows(OPTION), "closed at once");
-    assert_eq!(home.bounds(OUTLINE), going);
-    home.after(60);
-    assert!(home.bounds(OUTLINE).left() < going.left());
+    assert!(!home.shows("command-center-outline"));
+    home.after(350);
+    assert_eq!(home.frames(), 0);
 }
 
 /// The next one comes from the right and the one before from the left; an
@@ -127,7 +87,7 @@ fn a_press_answers_what_it_began_on_as_it_moves(cx: &mut TestAppContext) {
     });
     home.keys("escape 2");
     home.after(50);
-    assert!(home.shows(OUTLINE));
+    assert!(home.frames() > 0);
     home.cx.simulate_event(gpui_kit::MouseUpEvent {
         button,
         position,
@@ -240,6 +200,40 @@ fn more_subagents_come_out_of_their_line(cx: &mut TestAppContext) {
     assert_eq!(home.frames(), 0);
 }
 
+/// And the rest of the list of subagents, whose button makes room for them
+/// little by little, back too.
+#[gpui::test]
+fn the_list_of_subagents_unfolds(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.cx.simulate_resize(size(px(1500.), px(2000.)));
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    home.subagents(ONE, &ids.map(|id| (id, "Look", "running")));
+    home.click("command-center-card-0");
+    home.moving();
+    let more = "command-center-subagents-more";
+    let first = home.bounds("command-center-subagent-0");
+    let top = |home: &mut Home| home.bounds(more).top();
+    let folded = top(&mut home);
+    home.click(more);
+    home.redraw();
+    assert_eq!(top(&mut home), folded);
+    home.after(40);
+    let going = top(&mut home);
+    home.after(400);
+    let whole = top(&mut home);
+    assert!(folded < going && going < whole);
+    assert_eq!(home.frames(), 0);
+    assert!(home.bounds("command-center-subagent-7").bottom() <= whole);
+    home.click(more);
+    home.after(40);
+    let going = top(&mut home);
+    assert!(folded < going && going < whole);
+    home.after(250);
+    assert_eq!((top(&mut home), home.frames()), (folded, 0));
+    assert!(!home.shows("command-center-subagent-5"));
+    assert_eq!(home.bounds("command-center-subagent-0"), first);
+}
+
 /// With reduced motion the same changes, with nothing on the way and no frame
 /// asked for.
 #[gpui::test]
@@ -250,7 +244,6 @@ fn with_reduced_motion_it_is_there_at_once(cx: &mut TestAppContext) {
     home.frames();
     home.click("command-center-card-0");
     home.redraw();
-    assert!(!home.shows(OUTLINE));
     assert_eq!(home.frames(), 0);
     let (head, option) = (home.bounds(HEAD), home.bounds(OPTION));
     home.after(500);
