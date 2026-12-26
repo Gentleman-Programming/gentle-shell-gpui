@@ -34,6 +34,7 @@ mod composer;
 mod dialogs;
 mod editor_keys;
 mod effort;
+mod find;
 mod history_picker;
 mod links;
 mod live;
@@ -56,6 +57,7 @@ mod voice;
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
 pub(crate) use dialogs::{checkbox_box, checkbox_option};
+pub(super) use find::Find;
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -313,6 +315,7 @@ impl SessionView {
             let from = dirty.from.min(self.transcript.items.len());
             self.segment_plans.get_mut().retain(|&(ix, _), _| ix < from);
             self.sync_markdown(from, cx);
+            self.refresh_find(from, dirty.reset, cx);
             self.track_live(from);
             self.list.prepare(&self.transcript.items, from);
             self.sync_tool_paths(from, dirty.reset, cx);
@@ -1515,7 +1518,7 @@ impl SessionView {
                             }
                         }
                         Block::Thinking(text) if show_thinking && !text.trim().is_empty() => {
-                            let live = *streaming && block_ix + 1 == blocks.len();
+                            let live = thought_live(blocks, *streaming, block_ix);
                             thinking_live |= live;
                             after_thought = true;
                             column =
@@ -1723,6 +1726,12 @@ impl SessionView {
         !self.live.answer_done.is_empty()
     }
 
+    /// Whether thought `block_ix` of item `ix` shows its text: live ones read
+    /// along, finished ones fold away, and a click flips either.
+    fn thought_open(&self, ix: usize, block_ix: usize, live: bool) -> bool {
+        live != self.expanded.contains(&fold_key(ix, block_ix, THINKING))
+    }
+
     fn render_thinking(
         &self,
         ix: usize,
@@ -1732,8 +1741,7 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> Div {
         let key = fold_key(ix, block_ix, THINKING);
-        // Live thoughts read along; finished ones fold away. A click flips either.
-        let open = live != self.expanded.contains(&key);
+        let open = self.thought_open(ix, block_ix, live);
         let elapsed = self.live.thinking.get(&(ix, block_ix)).map(Span::elapsed);
         let star = div()
             .text_color(if live { ui::info() } else { ui::faint() })
@@ -1795,7 +1803,7 @@ impl SessionView {
                 }
                 .map(|cell| cell.get_or_init(|| text.trim().to_string().into()).clone())
                 .unwrap_or_else(|| text.trim().to_string().into());
-                this.child(thought_text(shown))
+                this.child(thought_body().child(self.found_in_thought(ix, block_ix, shown, cx)))
             })
     }
 
@@ -2870,6 +2878,8 @@ impl Render for SessionView {
         // A tab starts its backend once shown.
         self.ensure_started(window, cx);
         self.sync_view(cx);
+        // Find's highlights, on answers laid out since.
+        self.paint_find(cx);
         // An `@` reference searches this tab's folder: its files are read once
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
@@ -2962,6 +2972,32 @@ impl Render for SessionView {
                     .then(|| self.render_todo_line())
                     .flatten(),
                 |main, line| main.child(line),
+            )
+            // The find bar (⌘F), atop the conversation at its reading width.
+            .when_some(
+                self.find
+                    .as_ref()
+                    .filter(|find| find.open && !surface_open)
+                    .map(|find| find.bar.clone()),
+                |main, bar| {
+                    main.child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .px(composer_gutter(narrow))
+                            .pt_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when_some(
+                                        super::chat_width::cap(COMPOSER_MAX, cx),
+                                        |d, max| d.max_w(max),
+                                    )
+                                    .child(bar),
+                            ),
+                    )
+                },
             )
             .when_some(
                 (todo_look == TodoStyle::Island && !surface_open)
@@ -3187,6 +3223,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::find_in_view))
             .on_action(cx.listener(Self::on_toggle_voice))
             .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::delete_to_line_end))
@@ -4266,16 +4303,25 @@ fn code_preview(code: &str, language: Option<&str>) -> Option<(String, usize)> {
     ))
 }
 
+/// Whether block `ix` of an answer's `blocks` is the thought being written.
+fn thought_live(blocks: &[Block], streaming: bool, ix: usize) -> bool {
+    streaming && ix + 1 == blocks.len()
+}
+
 /// A thought's text as the conversation shows it: plain, set in under its
 /// header, italic and muted.
 pub(super) fn thought_text(text: SharedString) -> Div {
+    thought_body().child(text)
+}
+
+/// Where a thought's text goes; see [`thought_text`].
+fn thought_body() -> Div {
     div()
         .ml(rems(5. / 16.))
         .pl_3()
         .text_size(rems(13. / 16.))
         .italic()
         .text_color(ui::muted())
-        .child(text)
 }
 
 /// Along the top of a fenced block in an answer, after Tern's: its

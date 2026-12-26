@@ -46,6 +46,10 @@ fn shared_pump(cx: &App) -> Rc<Task<()>> {
     })
 }
 
+/// What stands for the page in tests: its answer to a script.
+#[cfg(test)]
+type TestPage = Box<dyn Fn(&str) -> String>;
+
 pub struct WebSurface {
     url: String,
     /// Runs before the page's own scripts, on every load.
@@ -84,8 +88,17 @@ pub struct WebSurface {
     popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// Where the page's loads go; see [`Self::follow_loads`].
+    loads: Option<super::Loads>,
+    /// Stands for the page a headless window can't run: answers each script.
+    #[cfg(test)]
+    pub(super) page: Option<TestPage>,
     #[cfg(target_os = "macos")]
     pub(super) pane_leader: super::PaneLeaderSlot,
+    /// Where the find chord pressed in the page goes; see
+    /// [`Self::relay_find`].
+    #[cfg(target_os = "macos")]
+    finds: Option<super::Finds>,
 }
 
 /// The size a page out of sight is laid out at (an agent's parked page).
@@ -121,8 +134,13 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            loads: None,
+            #[cfg(test)]
+            page: None,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
+            #[cfg(target_os = "macos")]
+            finds: None,
         }
     }
 
@@ -150,13 +168,37 @@ impl WebSurface {
         self.escapes = Some(escapes);
     }
 
+    /// Tell `loads` whenever the page is another document (a link followed in
+    /// it, a reload, a view built again) and whenever one finished loading.
+    /// Takes effect on the next native view.
+    pub(super) fn follow_loads(&mut self, loads: super::Loads) {
+        self.loads = Some(loads);
+    }
+
+    /// What the native view does as the page loads, for tests (a headless
+    /// window has no native view).
+    #[cfg(test)]
+    pub(super) fn report_load(&self, event: wry::PageLoadEvent) {
+        if let Some(loads) = &self.loads {
+            let _ = loads.try_send(event);
+        }
+    }
+
+    /// Send the find chord pressed in the page to `finds` (the browser card
+    /// opens its find bar): the page keeps the keyboard, and GPUI's focus is
+    /// elsewhere meanwhile. Takes effect on the next native view.
+    #[cfg(target_os = "macos")]
+    pub(super) fn relay_find(&mut self, finds: super::Finds) {
+        self.finds = Some(finds);
+    }
+
     /// Bind (or rebind) the page's pane leader: the live native view, if
     /// any, watches the page now; later views do when they are built.
     #[cfg(target_os = "macos")]
     pub(super) fn set_pane_leader(&mut self, leader: super::PaneLeader) {
         *self.pane_leader.borrow_mut() = Some(leader);
         if let Some(view) = self.view.as_mut() {
-            view.watch_pane_leader(self.pane_leader.clone());
+            view.watch_keys(self.pane_leader.clone(), self.finds.clone());
         }
     }
 
@@ -229,6 +271,11 @@ impl WebSurface {
 
     /// Run `script`; `done` gets its value as JSON. False when no view runs.
     pub fn evaluate_with(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
+        #[cfg(test)]
+        if let Some(page) = &self.page {
+            done(page(script));
+            return true;
+        }
         match &self.view {
             Some(view) => {
                 view.evaluate_with(script, done);
@@ -417,6 +464,7 @@ impl WebSurface {
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            loads: self.loads.clone(),
         };
         let background = page_background();
         let handle = window.window_handle();
@@ -441,8 +489,8 @@ impl WebSurface {
                     match view {
                         Ok(mut view) => {
                             #[cfg(target_os = "macos")]
-                            if surface.pane_leader.borrow().is_some() {
-                                view.watch_pane_leader(surface.pane_leader.clone());
+                            if surface.pane_leader.borrow().is_some() || surface.finds.is_some() {
+                                view.watch_keys(surface.pane_leader.clone(), surface.finds.clone());
                             }
                             // The page moved on while the view was starting.
                             if surface.url != url

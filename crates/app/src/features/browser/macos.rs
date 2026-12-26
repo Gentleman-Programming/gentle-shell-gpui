@@ -118,10 +118,15 @@ impl NativeView {
     }
 
     /// Watch the page for the surface's leader binding (read at each key,
-    /// so a rebind needs no new monitor).
-    pub(super) fn watch_pane_leader(&mut self, leader: super::PaneLeaderSlot) {
+    /// so a rebind needs no new monitor) and, when `finds` is set, the find
+    /// chord.
+    pub(super) fn watch_keys(
+        &mut self,
+        leader: super::PaneLeaderSlot,
+        finds: Option<super::Finds>,
+    ) {
         if self._leader.is_none() {
-            self._leader = LeaderMonitor::install(&self.webview, self.host, leader);
+            self._leader = LeaderMonitor::install(&self.webview, self.host, leader, finds);
         }
     }
 
@@ -269,6 +274,7 @@ impl LeaderMonitor {
         webview: &wry::WebView,
         host: NonNull<std::ffi::c_void>,
         leader: super::PaneLeaderSlot,
+        finds: Option<super::Finds>,
     ) -> Option<Self> {
         use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
         use wry::WebViewExtMacOS as _;
@@ -278,8 +284,11 @@ impl LeaderMonitor {
             // SAFETY: AppKit lends the event for this synchronous callback.
             let event = unsafe { ptr.as_ref() };
             // The binding as it is now; the borrow ends before any callback.
-            let leader = leader.borrow().clone();
-            if let Some(leader) = leader
+            let leader = leader
+                .borrow()
+                .clone()
+                .filter(|leader| leader.prefix.borrow().is_some());
+            if (leader.is_some() || finds.is_some())
                 && let Some(window) = view.window()
                 && window.isKeyWindow()
                 && event
@@ -288,7 +297,6 @@ impl LeaderMonitor {
                     .is_some_and(|w| std::ptr::eq(w, &*window))
                 && !view.isHiddenOrHasHiddenAncestor()
                 && page_is_responder(&view, &window)
-                && leader.prefix.borrow().is_some()
             {
                 let flags = event.modifierFlags();
                 let modifiers = gpui_kit::Modifiers {
@@ -298,16 +306,20 @@ impl LeaderMonitor {
                     platform: flags.contains(Flags::Command),
                     function: flags.contains(Flags::Function),
                 };
-                if let Some(chars) = event.charactersIgnoringModifiers()
-                    && leader.pressed(
-                        modifiers,
-                        &chars.to_string(),
-                        event.isARepeat(),
-                        composing(&window),
-                    )
-                {
-                    give_keyboard_to(host);
-                    return std::ptr::null_mut();
+                if let Some(chars) = event.charactersIgnoringModifiers() {
+                    let chars = chars.to_string();
+                    let composing = composing(&window);
+                    let taken = leader.as_ref().is_some_and(|leader| {
+                        leader.pressed(modifiers, &chars, event.isARepeat(), composing)
+                    }) || finds.as_ref().is_some_and(|finds| {
+                        // One already waiting does the same.
+                        super::native_find_stroke(modifiers, &chars, composing)
+                            && (finds.try_send(()).is_ok() || finds.is_full())
+                    });
+                    if taken {
+                        give_keyboard_to(host);
+                        return std::ptr::null_mut();
+                    }
                 }
             }
             ptr.as_ptr()
