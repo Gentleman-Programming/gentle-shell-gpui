@@ -360,7 +360,7 @@ impl Workspace {
                         ))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(pane) = pane {
-                                this.reveal_pane(pane, window, cx);
+                                this.reveal_or_reattach(pane, window, cx);
                             } else if let Some(tab_index) = this
                                 .spaces
                                 .get(space)

@@ -155,7 +155,7 @@ impl Workspace {
             .tabs
             .iter()
             .filter(|tab| {
-                self.tab_machine(&tab.state, cx).is_none()
+                !self.listed_under_machine(&tab.state, cx)
                     && !self.tab_lists_under_machine(&tab.state, cx)
             })
             .count()

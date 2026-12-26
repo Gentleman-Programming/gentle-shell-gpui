@@ -41,11 +41,15 @@ pub(super) struct MachineList {
 }
 
 impl MachineList {
-    /// The rows `found` matches: a session by its title or folder, a shell
-    /// by its title, or by its folder or id while it has none.
-    pub fn matching(mut self, found: impl Fn(&str) -> bool) -> Self {
-        self.sessions
-            .retain(|info| found(&info.title) || info.cwd.as_deref().is_some_and(&found));
+    /// The rows a search keeps: the sessions `shown` keeps
+    /// ([`Workspace::session_row_shown`]), a shell `found` matches by its
+    /// title, or by its folder or id while it has none.
+    pub fn matching(
+        mut self,
+        found: impl Fn(&str) -> bool,
+        shown: impl Fn(&ListedSession) -> bool,
+    ) -> Self {
+        self.sessions.retain(|info| shown(info));
         self.open.retain(|(_, title)| found(title));
         self.detached
             .retain(|info| found(&info.cwd) || found(&info.terminal));
@@ -742,8 +746,15 @@ impl Workspace {
             .collect();
         let found =
             |text: &str| query.is_empty() || machine_found || text.to_lowercase().contains(query);
+        let shown: Vec<String> = listing
+            .sessions
+            .iter()
+            .filter(|session| self.session_row_shown(saved, session, query, cx))
+            .map(|session| session.id.clone())
+            .collect();
+        let shown = |session: &ListedSession| shown.contains(&session.id);
         if spaces.is_empty() {
-            return (Vec::new(), listing.matching(found));
+            return (Vec::new(), listing.matching(found, shown));
         }
         let machine = saved.fingerprint.as_str();
         let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
@@ -781,7 +792,7 @@ impl Workspace {
                 let inside = if found(&space.name) {
                     inside
                 } else {
-                    Some(inside.matching(found)).filter(|inside| !inside.is_empty())?
+                    Some(inside.matching(found, shown)).filter(|inside| !inside.is_empty())?
                 };
                 // While searching, a workspace shows what matches in it,
                 // folded or not; its saved fold comes back after.
@@ -794,7 +805,58 @@ impl Workspace {
                 Some(self.machine_space_row(ix, w, saved, space, inside, state, cx))
             })
             .collect();
-        (rows, flat.matching(found))
+        (rows, flat.matching(found, shown))
+    }
+
+    /// Whether the Machines section draws the row of `machine`'s listed
+    /// `session` while searching for `query` (lowercase; empty: no
+    /// search). One condition per thing its row is found by: the machine's
+    /// name, its title or folder, a pane of the split tab nested under it,
+    /// or the name of the machine's workspace it lists in.
+    pub(super) fn session_row_shown(
+        &self,
+        machine: &SavedMachine,
+        session: &ListedSession,
+        query: &str,
+        cx: &App,
+    ) -> bool {
+        let found = |text: &str| query.is_empty() || text.to_lowercase().contains(query);
+        found(&machine.name)
+            || found(&session.title)
+            || session.cwd.as_deref().is_some_and(found)
+            || self
+                .split_session_tab(&machine.fingerprint, &session.id, cx)
+                .is_some_and(|(space, index)| {
+                    self.spaces[space].tabs[index]
+                        .leaves()
+                        .into_iter()
+                        .any(|pane| found(&self.pane_title(pane)))
+                })
+            || self
+                .machine_space_name(&machine.fingerprint, session, cx)
+                .is_some_and(|name| found(&name))
+    }
+
+    /// The name of `machine`'s workspace `session` lists in, if one holds it.
+    fn machine_space_name(
+        &self,
+        machine: &str,
+        session: &ListedSession,
+        cx: &App,
+    ) -> Option<String> {
+        let spaces: Vec<SavedMachineWorkspace> = self
+            .machine_spaces
+            .list
+            .iter()
+            .filter(|space| space.machine == machine)
+            .cloned()
+            .collect();
+        let placed =
+            self.place_in_machine_spaces(machine, &spaces, std::slice::from_ref(session), cx);
+        match placed[..] {
+            [Placement::Workspace(index)] => Some(spaces[index].name.clone()),
+            _ => None,
+        }
     }
 
     /// Where each of `machine`'s `sessions` lists among its workspaces
@@ -1102,13 +1164,16 @@ impl Workspace {
             } = inside;
             for (n, session) in sessions.into_iter().enumerate() {
                 let at = session.at(saved);
-                guide = guide.child(self.remote_session_row(
-                    format!("{ix}-w{w}-{n}"),
-                    at,
-                    session.status,
-                    None,
-                    cx,
-                ));
+                let split = self.split_session_rows(&at.machine, &at.session, cx);
+                guide = guide
+                    .child(self.remote_session_row(
+                        format!("{ix}-w{w}-{n}"),
+                        at,
+                        session.status,
+                        None,
+                        cx,
+                    ))
+                    .children(split);
             }
             let mut shells: Vec<AnyElement> = Vec::new();
             for (pane, title) in open_shells {
