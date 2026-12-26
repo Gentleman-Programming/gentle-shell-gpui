@@ -9,7 +9,7 @@ use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -1865,37 +1865,6 @@ impl Notice {
     }
 }
 
-/// The file as text with its size, or the reason it cannot be previewed;
-/// `asked` reads it past its soft size limit.
-fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
-    let unreadable = |e: std::io::Error| {
-        Notice::new(
-            IconName::CircleAlert,
-            "files.viewer.notice.unreadable",
-            Detail::Text(e.to_string()),
-        )
-    };
-    let mut file = open_without_waiting(path).map_err(unreadable)?;
-    // PR #1310, round 3: the kind is read off the opened handle, so a file
-    // that became a named pipe between a link's check and this read is
-    // refused here, and never waited for.
-    let meta = file.metadata().map_err(unreadable)?;
-    if meta.is_dir() {
-        return Err(Notice::new(
-            IconName::FolderOpen,
-            "files.viewer.notice.folder",
-            Detail::Text(path.display().to_string()),
-        ));
-    }
-    if !meta.is_file() {
-        return Err(unreadable(std::io::Error::other("not a regular file")));
-    }
-    fits(meta.len(), preview::FILE, asked)?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut bytes).map_err(unreadable)?;
-    text_of(bytes)
-}
-
 /// The file opened for reading, waiting for no writer: a named pipe's
 /// open would block the UI thread until a writer comes.
 #[cfg(unix)]
@@ -1911,6 +1880,81 @@ fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(not(unix))]
 fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
+}
+
+/// Open `path` once and hand back the handle only if the object
+/// actually opened is a regular file. Judging by pathname first and
+/// opening again leaves a window in which the target can be swapped
+/// (a regular file replaced by a FIFO, whose open/read would block
+/// forever); on Unix the open itself is non-blocking ([`open_without_waiting`])
+/// so even it cannot wait, and the handle's own metadata decides. Off
+/// Unix a plain open is used and the handle check still rejects
+/// whatever a swap put there, short of an open that itself waits.
+fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    let file = open_without_waiting(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// The file as text with its size, or the reason it cannot be previewed;
+/// `asked` reads it past its soft size limit. The bytes come from the
+/// one vetted handle ([`open_regular_file`]): a swap after this
+/// function starts can name a new object at the pathname, but the
+/// read still comes from the regular file that was opened.
+fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
+    let unreadable = |e: std::io::Error| {
+        Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.unreadable",
+            Detail::Text(e.to_string()),
+        )
+    };
+    // The folder notice is decided before opening, as before; the
+    // handle check below is what the read itself relies on. PR #1310,
+    // round 3: that check is off the opened handle, so a file that
+    // became a named pipe between a link's check and this read is
+    // refused there, and never waited for.
+    if std::fs::metadata(path).map_err(unreadable)?.is_dir() {
+        return Err(Notice::new(
+            IconName::FolderOpen,
+            "files.viewer.notice.folder",
+            Detail::Text(path.display().to_string()),
+        ));
+    }
+    let mut file = open_regular_file(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    fits(meta.len(), preview::FILE, asked)?;
+    let bytes = read_bounded(&mut file, preview::FILE, asked)?;
+    text_of(bytes)
+}
+
+/// Read `reader` to its end, at most the hard limit plus one byte,
+/// or the size-limit notice when what was read does not fit `limits`
+/// (`asked` past the soft one). The metadata check in [`read_text`]
+/// alone does not bound this read: a file that grows after that
+/// check, or reports a length smaller than the data it yields,
+/// could otherwise load unbounded bytes. Reading one past the hard
+/// limit is what tells the refusal from a file exactly at it.
+fn read_bounded<R: io::Read>(reader: R, limits: Limits, asked: bool) -> Result<Vec<u8>, Notice> {
+    let unreadable = |e: std::io::Error| {
+        Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.unreadable",
+            Detail::Text(e.to_string()),
+        )
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(limits.hard.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    fits(bytes.len() as u64, limits, asked)?;
+    Ok(bytes)
 }
 
 /// A file of `len` bytes loads within `limits` (past the soft one only
@@ -2593,8 +2637,9 @@ mod tests {
 
     use super::{
         EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        local_target, looks_binary, offline_image, open_regular_file, outside_write, parse_patch,
+        percent_decode, read_bounded, read_text, rope_lines, save_rope, scroll_share, status_key,
+        untracked_patch,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2706,6 +2751,43 @@ Binary files a/logo.png and b/logo.png differ
         }
     }
 
+    /// The read itself is bounded, not only the metadata before it: a
+    /// source that yields more than its reported size (a file grown
+    /// after the check, or one reporting less than it yields) is read
+    /// at most to the hard limit plus one byte, and the too-large
+    /// notice carries that capped count rather than the full length.
+    #[test]
+    fn bounded_read_refuses_bytes_past_the_hard_limit_without_taking_them_all() {
+        use gentle_core::preview::Limits;
+        use std::io::Cursor;
+
+        let limits = Limits { soft: 4, hard: 8 };
+        let notice = read_bounded(Cursor::new(vec![b'a'; 1024]), limits, true).unwrap_err();
+        assert!(!notice.load_anyway, "{notice:?}");
+        assert_eq!(notice.size, Some(limits.hard + 1), "{notice:?}");
+        // Past the soft limit unasked stays the load-anyway notice, at
+        // the size actually read.
+        let limits = Limits { soft: 4, hard: 64 };
+        let notice = read_bounded(Cursor::new(vec![b'a'; 10]), limits, false).unwrap_err();
+        assert!(notice.load_anyway, "{notice:?}");
+        assert_eq!(notice.size, Some(10), "{notice:?}");
+        // Within the limits the bytes come back whole.
+        assert_eq!(
+            read_bounded(Cursor::new(vec![b'a'; 4]), limits, false).unwrap(),
+            vec![b'a'; 4]
+        );
+    }
+
+    /// Unix `custom_flags` takes an `i32`: the flag constant must be
+    /// that type or Unix builds do not compile. Source-only on a
+    /// Windows host; runs on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn o_nonblock_matches_the_unix_custom_flags_argument_type() {
+        let flag: i32 = super::O_NONBLOCK;
+        assert!(flag > 0);
+    }
+
     #[test]
     fn large_files_load_once_asked_up_to_the_hard_limit() {
         use gentle_core::preview::FILE;
@@ -2726,6 +2808,56 @@ Binary files a/logo.png and b/logo.png differ
             .unwrap();
         let notice = read_text(&huge, true).unwrap_err();
         assert!(!notice.load_anyway, "{notice:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The viewer judges the object it opened, not the pathname before
+    /// it: a regular file opens and reads back, a directory (or a
+    /// link to one) is refused.
+    #[test]
+    fn open_regular_file_accepts_only_regular_files() {
+        use std::io::Read as _;
+
+        let dir = temp_dir("open-regular");
+        let file = dir.join("note.md");
+        fs::write(&file, "hello").unwrap();
+        let mut opened = open_regular_file(&file).expect("a regular file opens");
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello");
+        assert!(
+            open_regular_file(&dir).is_err(),
+            "a directory is not a regular file"
+        );
+        #[cfg(unix)]
+        {
+            let sub = dir.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            std::os::unix::fs::symlink(&file, dir.join("link.md")).unwrap();
+            std::os::unix::fs::symlink(&sub, dir.join("linkdir.md")).unwrap();
+            assert!(open_regular_file(&dir.join("link.md")).is_ok());
+            assert!(open_regular_file(&dir.join("linkdir.md")).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A FIFO present at open time is refused instead of blocking the
+    /// read: the open is non-blocking and the handle's own type
+    /// decides. Source-only on a Windows host; runs on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_a_fifo_without_blocking() {
+        let dir = temp_dir("open-fifo");
+        let pipe = dir.join("pipe.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(
+            matches!(made, Ok(s) if s.success()),
+            "mkfifo worked: {made:?}"
+        );
+        assert!(
+            open_regular_file(&pipe).is_err(),
+            "a FIFO is not a regular file and must not be read"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
