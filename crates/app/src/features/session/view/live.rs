@@ -65,6 +65,9 @@ pub(in crate::features::session) struct Live {
     pub(super) stamp: Option<LabelStamp>,
     /// A click on the rail (or the jump-down button) gliding the list.
     pub(super) glide: Option<super::rail::Glide>,
+    /// A keyboard jump to the start or the end that waits for a page of
+    /// the conversation to load, and lands once its rows are in.
+    pub(in crate::features::session) jump: Option<super::Jump>,
     /// The rail's last `(offset, thumb top)`, so the thumb only moves the
     /// way the pane did.
     pub(super) rail_thumb: Option<(f32, f32)>,

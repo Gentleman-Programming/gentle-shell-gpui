@@ -727,6 +727,15 @@ crate::app::shortcuts::define_shortcuts! {
     // leader: shift makes it another chord.
     ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
+    // Chords for the conversation, while the composer has the keyboard (the
+    // handlers keep the keys for any other focus). Ctrl+Home / Ctrl+End take
+    // the place of the text field's own caret moves; Ctrl+T, of a new tab.
+    ("Agents", "Scroll to the start of the conversation", "ctrl-home", session::ScrollToStart, Some(session::CONTEXT)),
+    ("Agents", "Scroll to the end of the conversation", "ctrl-end", session::ScrollToEnd, Some(session::CONTEXT)),
+    ("Agents", "Previous prompt", "ctrl-shift-up", session::PreviousPrompt, Some(session::CONTEXT)),
+    ("Agents", "Next prompt", "ctrl-shift-down", session::NextPrompt, Some(session::CONTEXT)),
+    ("Agents", "Expand or collapse thinking", "ctrl-t", session::ToggleThinking, Some(session::CONTEXT)),
+    ("Agents", "Edit the first queued message", "alt-up", session::EditQueued, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
     ("Agents", "New session (new tab)", command("cmd-n", "ctrl-n"), NewTab, Some(session::CONTEXT)),
@@ -1856,7 +1865,20 @@ mod tests {
             ("ctrl-n", "ctrl-t")
         };
         assert_eq!(resolve(cx, new_session), [NewTab.name()]);
-        assert_eq!(resolve(cx, new_tab), [NewTab.name()]);
+        let mut tab = resolve(cx, new_tab);
+        if cfg!(target_os = "macos") {
+            assert_eq!(tab, [NewTab.name()]);
+        } else {
+            // Ctrl+T also folds thinking while the composer has the keyboard
+            // (`session::ToggleThinking`); for any other focus the tab opens.
+            let mut expected = vec![
+                NewTab.name().to_string(),
+                session::ToggleThinking.name().to_string(),
+            ];
+            expected.sort();
+            tab.sort();
+            assert_eq!(tab, expected);
+        }
     }
 
     #[cfg(target_os = "macos")]

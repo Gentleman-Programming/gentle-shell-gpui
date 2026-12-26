@@ -220,6 +220,7 @@ pub(super) struct History {
     detached: Option<Transcript>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
+    pending_edge: bool,
 }
 
 impl History {
@@ -288,6 +289,7 @@ impl History {
         self.epoch = self.epoch.wrapping_add(1);
         self.status = None;
         self.retry = None;
+        self.pending_edge = false;
         self.epoch
     }
 
@@ -628,7 +630,18 @@ impl SessionView {
         }
     }
 
-    pub(super) fn history_scroll(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
+    pub(super) fn history_page_pending(&self) -> bool {
+        self.history.pending_edge && !self.reconnecting && self.active_shell.is_none()
+    }
+
+    /// Scroll at an edge: ask for the page beyond it. Whether one was asked
+    /// for (a keyboard jump then waits for it).
+    pub(super) fn history_scroll(
+        &mut self,
+        top: bool,
+        bottom: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let failed = self.history.retry.as_ref().map(|(side, _)| *side);
         if self.history.refreshing
             || (self.history.status.is_some() && failed.is_none())
@@ -636,27 +649,24 @@ impl SessionView {
             || self.reconnecting
             || self.active_shell.is_some()
         {
-            return;
+            return false;
         }
         if top && failed != Some(Side::Before) && self.fetch_edge(Side::Before, cx) {
-            return;
+            return true;
         }
-        if bottom && failed != Some(Side::After) {
-            self.fetch_edge(Side::After, cx);
-        }
+        bottom && failed != Some(Side::After) && self.fetch_edge(Side::After, cx)
     }
 
     fn fetch_edge(&mut self, side: Side, cx: &mut Context<Self>) -> bool {
         let Some(fetch) = self.history.edge(side).and_then(|page| page.request(side)) else {
             return false;
         };
-        self.fetch_history(side, fetch, cx);
-        true
+        self.fetch_history(side, fetch, cx)
     }
 
-    fn fetch_history(&mut self, side: Side, fetch: Fetch, cx: &mut Context<Self>) {
+    fn fetch_history(&mut self, side: Side, fetch: Fetch, cx: &mut Context<Self>) -> bool {
         if !matches!(self.link(), Some(Link::Remote(_))) {
-            return;
+            return false;
         }
         let command = match &fetch {
             Fetch::Page(cursor) => json!({"type":"get_history_page","cursor":cursor}),
@@ -670,12 +680,14 @@ impl SessionView {
         } else {
             self.history.invalidate()
         };
+        self.history.pending_edge = !checkpoint;
         self.history.status = Some(language::text(cx, "session.history.loading").into());
         cx.notify();
         self.request(command, cx, move |this, result, cx| {
             if !this.history.current(epoch) {
                 return;
             }
+            this.history.pending_edge = false;
             this.history.status = None;
             let page = result
                 .ok()
@@ -689,6 +701,7 @@ impl SessionView {
                     Fetch::Chunk(page, offset) => page.clone().fill(&data, *offset),
                 });
             if checkpoint {
+                this.live.jump = None;
                 this.history.finish_refresh(epoch);
                 if let Fetch::Chunk(candidate, _) = &fetch
                     && !this.history.stale_checkpoint(Some(candidate))
@@ -706,6 +719,7 @@ impl SessionView {
             let Some(page) = page else {
                 this.history.status = Some(language::text(cx, "session.history.retry").into());
                 this.history.retry = Some((side, fetch));
+                this.live.jump = None;
                 return;
             };
             if matches!(fetch, Fetch::Page(_))
@@ -722,7 +736,18 @@ impl SessionView {
             }
             this.history_capture_anchor();
             let delta = this.history.project(side, page, &mut this.transcript);
+            let jump = this.live.jump;
             this.history_restore_anchor(delta, cx);
+            if let Some(jump) = jump
+                && this.history_scroll(
+                    jump == super::view::Jump::Start,
+                    jump == super::view::Jump::End,
+                    cx,
+                )
+            {
+                this.live.jump = Some(jump);
+                return;
+            }
             if this.history.refresh_on_return
                 && this.history.detached.is_none()
                 && !this.transcript.running
@@ -730,5 +755,6 @@ impl SessionView {
                 this.bound_live_history(cx);
             }
         });
+        true
     }
 }

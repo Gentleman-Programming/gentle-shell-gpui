@@ -744,6 +744,578 @@ fn paged_history_rejected_shell_is_local(cx: &mut TestAppContext) {
     view.read_with(cx,|v,_|assert!(matches!(&v.transcript.items[..],[Item::Shell{exit_code:Some(1),..},Item::CommandOutput{command,notices}] if command=="blocked" && notices[0].1.contains("rejected"))));
 }
 
+fn history_jump_during_initial_fragment(cx: &mut TestAppContext, key: &str) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pending = RefCell::new(None);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!([{"role":"user","content":"…","historyRef":"r","historyBytes":6,"historyLast":4}]);
+            replies[0]["historyPage"] =
+                json!({"generation":"a","total":1,"start":0,"before":null,"after":null});
+        } else if message["command"]["type"] == "get_history_chunk" {
+            replies[0]["record"]["data"] = match message["command"]["offset"].as_u64().unwrap() {
+                0 => json!({"start":0,"text":"ab","previous":null,"next":2}),
+                2 => json!({"start":2,"text":"cd","previous":0,"next":4}),
+                4 => json!({"start":4,"text":"ef","previous":2,"next":null}),
+                _ => panic!("unexpected offset"),
+            };
+        }
+        replies
+    };
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_chunk" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    history_key(&view, cx, key);
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let offsets: Vec<_> = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_chunk")
+        .map(|m| m["command"]["offset"].as_u64().unwrap())
+        .collect();
+    if key == "ctrl-home" {
+        assert_eq!(offsets, [4, 2, 0]);
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "ab"));
+            assert_eq!(v.list.state().logical_scroll_top().item_ix, 0);
+        });
+    } else {
+        assert_eq!(offsets, [4]);
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.last(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "ef"));
+            assert!(v.list.state().is_following_tail());
+        });
+    }
+}
+
+#[gpui::test]
+fn history_jump_initial_fragment_home(cx: &mut TestAppContext) {
+    history_jump_during_initial_fragment(cx, "ctrl-home");
+}
+
+#[gpui::test]
+fn history_jump_initial_fragment_end(cx: &mut TestAppContext) {
+    history_jump_during_initial_fragment(cx, "ctrl-end");
+}
+
+fn history_key(view: &Entity<SessionView>, cx: &mut VisualTestContext, key: &str) {
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    let key = cx
+        .update(|_, cx| gpui_kit::Keystroke::parse_with_os(key, cx.platform_info().os))
+        .unwrap();
+    cx.update(|window, cx| window.dispatch_keystroke(key, cx));
+}
+
+#[gpui::test]
+fn history_jump_home_crosses_all_pages(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    history_key(&view, cx, "ctrl-home");
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "0"));
+        assert_eq!(v.list.state().logical_scroll_top().item_ix, 0);
+    });
+}
+
+#[gpui::test]
+fn history_jump_end_crosses_all_pages(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    for _ in 0..4 {
+        view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    history_key(&view, cx, "ctrl-end");
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.last(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "4"));
+        assert!(v.list.state().is_following_tail());
+    });
+}
+
+#[gpui::test]
+fn history_jump_stops_after_another_navigation(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let pending = RefCell::new(None);
+    history_key(&view, cx, "ctrl-home");
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_page" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    history_key(&view, cx, "ctrl-shift-down");
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let pages = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_page")
+        .count();
+    assert_eq!(pages, 1, "navigation cancels further page requests");
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "3"));
+    });
+}
+
+#[gpui::test]
+fn history_jump_stops_after_a_wheel_scroll(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let pending = RefCell::new(None);
+    history_key(&view, cx, "ctrl-home");
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_page" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    let position = view.read_with(cx, |v, _| v.list.state().viewport_bounds().center());
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-6.))),
+        ..Default::default()
+    });
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let pages = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_page")
+        .count();
+    assert_eq!(pages, 1);
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "3"));
+    });
+}
+
+#[gpui::test]
+fn history_jump_failure_does_not_resume_on_retry(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    history_key(&view, cx, "ctrl-home");
+    played.play(&view, cx, &studio, |cx| {
+        view.read_with(cx, |v, _| {
+            v.history_status().as_deref() == Some("Couldn’t load messages. Click to retry.")
+        })
+    });
+    view.update(cx, |v, cx| v.history_retry(cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let pages = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_page")
+        .count();
+    assert_eq!(pages, 2);
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "3"));
+    });
+}
+
+#[gpui::test]
+fn history_jump_discards_a_reply_after_disconnect(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let pending = RefCell::new(None);
+    history_key(&view, cx, "ctrl-home");
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_page" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    played.session.lost();
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.reconnecting)
+    });
+    let (tab, host) = Played::pair();
+    played.session.attach(Arc::new(tab));
+    played.host = host.incoming();
+    played._host = host;
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| !v.reconnecting)
+    });
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |_| true);
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.as_slice(), [gentle_core::transcript::Item::User { text, .. }] if text == "4"));
+    });
+    let pages = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_page")
+        .count();
+    assert_eq!(pages, 1);
+}
+
+fn history_jump_retarget(cx: &mut TestAppContext, first: &str, second: &str) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let steps: &[bool] = match (first, second) {
+        ("ctrl-home", "ctrl-home") => &[],
+        ("ctrl-end", "ctrl-end") => &[true, true, true, true],
+        _ => &[true, true, true, true, false],
+    };
+    for &before in steps {
+        view.update(cx, |v, cx| v.history_scroll(before, !before, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    let pending = RefCell::new(None);
+    history_key(&view, cx, first);
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_page" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    history_key(&view, cx, second);
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        if second == "ctrl-home" {
+            assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "0"));
+            assert_eq!(v.list.state().logical_scroll_top().item_ix, 0);
+        } else {
+            assert!(matches!(v.transcript.items.last(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "4"));
+            assert!(v.list.state().is_following_tail());
+        }
+    });
+}
+
+#[gpui::test]
+fn history_jump_repeated_home_while_loading(cx: &mut TestAppContext) {
+    history_jump_retarget(cx, "ctrl-home", "ctrl-home");
+}
+
+#[gpui::test]
+fn history_jump_repeated_end_while_loading(cx: &mut TestAppContext) {
+    history_jump_retarget(cx, "ctrl-end", "ctrl-end");
+}
+
+#[gpui::test]
+fn history_jump_home_then_end_while_loading(cx: &mut TestAppContext) {
+    history_jump_retarget(cx, "ctrl-home", "ctrl-end");
+}
+
+#[gpui::test]
+fn history_jump_end_then_home_while_loading(cx: &mut TestAppContext) {
+    history_jump_retarget(cx, "ctrl-end", "ctrl-home");
+}
+
+#[gpui::test]
+fn history_jump_crosses_all_fragments_in_both_directions(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let newest = json!({"messages":[{"role":"user","content":"latest"}],"historyPage":{"generation":"a","total":2,"start":1,"before":"older","after":null}});
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]
+                .as_object_mut()
+                .unwrap()
+                .extend(newest.as_object().unwrap().clone());
+        } else if message["command"]["type"] == "get_history_page" {
+            replies[0]["record"]["data"] = if message["command"]["cursor"] == "older" {
+                json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":6,"historyLast":4}],"historyPage":{"generation":"a","total":2,"start":0,"before":null,"after":"newer"}})
+            } else {
+                newest.clone()
+            };
+        } else if message["command"]["type"] == "get_history_chunk" {
+            replies[0]["record"]["data"] = match message["command"]["offset"].as_u64().unwrap() {
+                0 => json!({"start":0,"text":"ab","previous":null,"next":2}),
+                2 => json!({"start":2,"text":"cd","previous":0,"next":4}),
+                4 => json!({"start":4,"text":"ef","previous":2,"next":null}),
+                _ => panic!("unexpected offset"),
+            };
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    history_key(&view, cx, "ctrl-home");
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "ab"));
+        assert_eq!(v.list.state().logical_scroll_top().item_ix, 0);
+    });
+    history_key(&view, cx, "ctrl-end");
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.last(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "latest"));
+        assert!(v.list.state().is_following_tail());
+    });
+    let offsets: Vec<_> = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_chunk")
+        .map(|m| m["command"]["offset"].as_u64().unwrap())
+        .collect();
+    assert_eq!(offsets, [4, 2, 0]);
+}
+
+fn history_jump_during_other_paging(cx: &mut TestAppContext, cancelled: bool, key: &str) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let steps: &[bool] = if key == "ctrl-home" {
+        &[]
+    } else {
+        &[true, true, true, true, false]
+    };
+    for &before in steps {
+        view.update(cx, |v, cx| v.history_scroll(before, !before, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    let pending = RefCell::new(None);
+    if cancelled {
+        history_key(&view, cx, "ctrl-home");
+    } else {
+        let position = view.read_with(cx, |v, _| v.list.state().viewport_bounds().center());
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(6.),
+            )),
+            ..Default::default()
+        });
+    }
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_page" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    if cancelled {
+        history_key(&view, cx, "ctrl-shift-down");
+    }
+    history_key(&view, cx, key);
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        if key == "ctrl-home" {
+            assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "0"));
+            assert_eq!(v.list.state().logical_scroll_top().item_ix, 0);
+        } else {
+            assert!(matches!(v.transcript.items.last(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "4"));
+            assert!(v.list.state().is_following_tail());
+        }
+    });
+}
+
+#[gpui::test]
+fn history_jump_home_during_scroll_paging(cx: &mut TestAppContext) {
+    history_jump_during_other_paging(cx, false, "ctrl-home");
+}
+
+#[gpui::test]
+fn history_jump_end_during_scroll_paging(cx: &mut TestAppContext) {
+    history_jump_during_other_paging(cx, false, "ctrl-end");
+}
+
+#[gpui::test]
+fn history_jump_home_after_cancelled_paging(cx: &mut TestAppContext) {
+    history_jump_during_other_paging(cx, true, "ctrl-home");
+}
+
+#[gpui::test]
+fn history_jump_end_after_cancelled_paging(cx: &mut TestAppContext) {
+    history_jump_during_other_paging(cx, true, "ctrl-end");
+}
+
+fn history_queued_jump_interrupted(cx: &mut TestAppContext, disconnect: bool) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let position = view.read_with(cx, |v, _| v.list.state().viewport_bounds().center());
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(6.))),
+        ..Default::default()
+    });
+    let pending = RefCell::new(None);
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_page" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    history_key(&view, cx, "ctrl-home");
+    if disconnect {
+        played.session.lost();
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.reconnecting)
+        });
+        let (tab, host) = Played::pair();
+        played.session.attach(Arc::new(tab));
+        played.host = host.incoming();
+        played._host = host;
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| !v.reconnecting)
+        });
+        played
+            .session
+            .deliver(&pending.borrow_mut().take().unwrap());
+        played.play(&view, cx, &answer, |_| true);
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.as_slice(), [gentle_core::transcript::Item::User { text, .. }] if text == "4"));
+        });
+    } else {
+        let mut reply = pending.borrow_mut().take().unwrap();
+        reply["record"]["data"] = json!({});
+        played.session.deliver(&reply);
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| {
+                v.history_status().as_deref() == Some("Couldn’t load messages. Click to retry.")
+            })
+        });
+        view.update(cx, |v, cx| v.history_retry(cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "3"));
+        });
+    }
+    let pages = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_page")
+        .count();
+    assert_eq!(pages, if disconnect { 1 } else { 2 });
+}
+
+#[gpui::test]
+fn history_jump_queued_during_scroll_stops_on_failure(cx: &mut TestAppContext) {
+    history_queued_jump_interrupted(cx, false);
+}
+
+#[gpui::test]
+fn history_jump_queued_during_scroll_stops_on_reconnect(cx: &mut TestAppContext) {
+    history_queued_jump_interrupted(cx, true);
+}
+
 fn five_pages() -> impl Fn(&Value) -> Vec<Value> {
     let page = |i: u64| {
         json!({
@@ -919,6 +1491,53 @@ fn checkpoint_waits_for_fragment(cx: &mut TestAppContext) {
 #[gpui::test]
 fn checkpoint_keeps_late_agent_notices(cx: &mut TestAppContext) {
     checkpoint_fragment(cx, 2);
+}
+
+#[gpui::test]
+fn checkpoint_fragment_cancels_jump(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let rows = (0..53).map(|i| {
+            Incoming::Event(
+                json!({"type":"message_start","message":{"role":"user","content":i.to_string()}}),
+            )
+        });
+        v.handle_batch(rows, window, cx);
+        v.bound_live_history(cx);
+    });
+    let pending = RefCell::new(None);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["command"] = json!("get_messages");
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":2,"historyLast":0}],"historyPage":{"generation":"a","total":53,"start":52,"before":"older","after":null}});
+        } else if message["command"]["type"] == "get_history_chunk" {
+            replies[0]["record"]["data"] =
+                json!({"text":"52","start":0,"previous":null,"next":null});
+            *pending.borrow_mut() = Some(replies.remove(0));
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |_| pending.borrow().is_some());
+    history_key(&view, cx, "ctrl-home");
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &studio, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    assert!(
+        !played
+            .sent
+            .iter()
+            .any(|m| m["command"]["type"] == "get_history_page")
+    );
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.as_slice(), [gentle_core::transcript::Item::User { text, .. }] if text == "52"));
+    });
 }
 
 fn checkpoint_fragment(cx: &mut TestAppContext, first: usize) {

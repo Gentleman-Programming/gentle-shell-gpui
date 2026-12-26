@@ -910,7 +910,23 @@ pub fn edit(
         }
         Edit::Change(keys) => {
             let kept = |d: &DefaultKey| same_keys(&d.keys, keys) && d.context == context;
-            for d in defaults.iter().filter(|d| d.action == action && !kept(d)) {
+            // A global default another action also binds in a context (ctrl-t:
+            // a new tab, and in the composer the thinking blocks) stays as it is:
+            // a global null would take the other action down with it, and GPUI
+            // already prefers the deeper binding there.
+            let shared = |d: &DefaultKey| {
+                d.context.is_none()
+                    && defaults.iter().any(|other| {
+                        other.context.is_some()
+                            && other.action != action
+                            && same_keys(&other.keys, &d.keys)
+                            && !parsed.bindings.iter().any(|entry| takes(entry, other))
+                    })
+            };
+            for d in defaults
+                .iter()
+                .filter(|d| d.action == action && !kept(d) && !shared(d))
+            {
                 unbind(&d.keys, &d.context, &mut add);
             }
             if !defaults.iter().any(|d| d.action == action && kept(d)) {
@@ -931,6 +947,132 @@ pub fn edit(
         });
     }
     Ok(splice_bindings(text, &remove, &add))
+}
+
+/// The file's text with `leader` set to `new_leader`, which must be one
+/// keystroke with a modifier. Each entry whose keys start with the leader the
+/// file had (its own, else the default), spelled as that key, is rewritten
+/// with the new one so it keeps following the leader; one written with the
+/// word `leader` already does. Everything else keeps every byte. A file that
+/// is not a keymap is refused like [`edit`].
+pub fn edit_leader(text: &str, new_leader: &str) -> Result<String, String> {
+    let refuse = |reason: String| format!("keymap.json: {reason}; nothing was changed");
+    let new_leader = leader_ok(&Value::String(new_leader.to_string())).map_err(refuse)?;
+    let quote = Value::String(new_leader.clone()).to_string();
+    if text.trim().is_empty() {
+        return Ok(format!("{{\n  \"leader\": {quote}\n}}\n"));
+    }
+    let root = read_root(text).map_err(|e| refuse(e.message()))?;
+    if !matches!(
+        root.get("bindings"),
+        None | Some(Value::Null | Value::Array(_))
+    ) {
+        return Err(refuse("bindings: expected an array".into()));
+    }
+    let old = match root.get("leader") {
+        Some(Value::String(leader)) => Some(leader.clone()),
+        Some(Value::Null) => None,
+        None => Some(DEFAULT_LEADER.into()),
+        _ => None,
+    };
+    let scan = Scan {
+        bytes: text.as_bytes(),
+    };
+    let b = scan.bytes;
+    let open = scan.skip(0);
+    let mut i = scan.skip(open + 1);
+    let mut leader_at: Option<(usize, usize)> = None;
+    let mut first_member: Option<usize> = None;
+    let mut bindings: Option<(usize, usize)> = None;
+    while i < b.len() && b[i] == b'"' {
+        let key_end = scan.string_end(i);
+        let name: Option<String> = serde_json::from_slice(&b[i..key_end]).ok();
+        let value = scan.skip(scan.skip(key_end) + 1);
+        let value_end = scan.value_end(value);
+        match name.as_deref() {
+            Some("leader") => leader_at = Some((value, value_end)),
+            Some("bindings") if b[value] == b'[' => bindings = Some((value, value_end)),
+            _ => {}
+        }
+        first_member.get_or_insert(i);
+        let next = scan.skip(value_end);
+        i = if b.get(next) == Some(&b',') {
+            scan.skip(next + 1)
+        } else {
+            next
+        };
+    }
+    let mut ops: Vec<Op> = Vec::new();
+    match leader_at {
+        Some((value, value_end)) => {
+            ops.push(Op::Delete(value, value_end));
+            ops.push(Op::Insert(value, quote));
+        }
+        None => match first_member {
+            Some(key) => ops.push(Op::Insert(
+                open + 1,
+                if scan.starts_line(key) {
+                    format!("\n{}\"leader\": {quote},", scan.indent(key))
+                } else {
+                    format!(" \"leader\": {quote},")
+                },
+            )),
+            None => ops.push(Op::Insert(open + 1, format!("\n  \"leader\": {quote}\n"))),
+        },
+    }
+    if let Some(old) = old
+        && let Some((value, value_end)) = bindings
+    {
+        let mut i = scan.skip(value + 1);
+        while i < value_end - 1 {
+            let end = scan.value_end(i);
+            if let Some((at, at_end)) = member_span(&scan, i, end, "keys") {
+                let keys: String = serde_json::from_slice(&b[at..at_end]).unwrap_or_default();
+                let mut strokes = keys.split_whitespace();
+                if strokes.next().is_some_and(|first| same_keys(first, &old))
+                    && let Some(second) = strokes.next()
+                {
+                    let rest = std::iter::once(second)
+                        .chain(strokes)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let keys = format!("{new_leader} {rest}");
+                    ops.push(Op::Delete(at, at_end));
+                    ops.push(Op::Insert(at, Value::String(keys).to_string()));
+                }
+            }
+            let after = scan.skip(end);
+            i = if b.get(after) == Some(&b',') {
+                scan.skip(after + 1)
+            } else {
+                after
+            };
+        }
+    }
+    Ok(apply(text, ops))
+}
+
+/// In the object spanning `start..end`, the value of the member `name`: where
+/// it starts and ends.
+fn member_span(scan: &Scan<'_>, start: usize, end: usize, name: &str) -> Option<(usize, usize)> {
+    let b = scan.bytes;
+    let mut i = scan.skip(scan.skip(start) + 1);
+    while i < end && b[i] == b'"' {
+        let key_end = scan.string_end(i);
+        let key: Option<String> = serde_json::from_slice(&b[i..key_end]).ok();
+        let value = scan.skip(scan.skip(key_end) + 1);
+        let value_end = scan.value_end(value);
+        if key.as_deref() == Some(name) && b.get(value) == Some(&b'"') {
+            return Some((value, value_end));
+        }
+        let next = scan.skip(value_end);
+        i = if b.get(next) == Some(&b',') {
+            scan.skip(next + 1)
+        } else {
+            next
+        };
+    }
+    None
 }
 
 /// One `bindings` entry as the file writes it; keys that start with the
@@ -1332,6 +1474,78 @@ fn describe_bound<'a>(bound: impl Iterator<Item = &'a DefaultKey>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_rebinding_preserves_contextual_defaults_and_reset() {
+        let defaults = vec![
+            DefaultKey {
+                keys: "ctrl-t".into(),
+                action: "gentle::NewTab".into(),
+                context: None,
+            },
+            DefaultKey {
+                keys: "ctrl-t".into(),
+                action: "session::ToggleThinking".into(),
+                context: Some("GentleSession".into()),
+            },
+        ];
+        let actions = defaults
+            .iter()
+            .map(|d| d.action.clone())
+            .collect::<Vec<_>>();
+        let file = edit(
+            "",
+            "gentle::NewTab",
+            &Edit::Change("ctrl-l".into()),
+            &defaults,
+        )
+        .unwrap();
+        let parsed = parse(&file);
+        let shown = rows(&actions, &defaults, &parsed.bindings);
+        let thinking = shown
+            .iter()
+            .find(|r| r.action == "session::ToggleThinking")
+            .unwrap();
+        assert!(thinking.keys.iter().any(|k| k.keys == "ctrl-t"));
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "gentle::NewTab")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-l"),
+            "the new keys run the action"
+        );
+        assert!(
+            parsed.bindings.iter().all(|b| b.action.is_some()),
+            "a default another action shares in a context is not nulled: {file}"
+        );
+        assert!(parse(&file).errors.is_empty(), "{file}");
+        let reset = edit(&file, "gentle::NewTab", &Edit::Reset, &defaults).unwrap();
+        let shown = rows(&actions, &defaults, &parse(&reset).bindings);
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "gentle::NewTab")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-t")
+        );
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "session::ToggleThinking")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-t")
+        );
+        let deliberate = parse(r#"{"bindings":[{"keys":"ctrl-t","action":null}]}"#);
+        let shown = rows(&actions, &defaults, &deliberate.bindings);
+        assert!(shown.iter().all(|r| r.keys.is_empty()));
+    }
 
     fn b(index: usize, keys: &str, action: Option<&str>, context: Option<&str>) -> Binding {
         Binding {
@@ -2317,6 +2531,82 @@ mod tests {
         );
         assert_eq!(capture_next(Some("ctrl-space f"), "g", leader), "g");
         assert_eq!(capture_next(Some("ctrl-space"), "f", None), "f");
+    }
+
+    /// Changing the leader: the `leader` value, and each entry that spells
+    /// the old leader literally, which follows the new one. An entry written
+    /// with the word `leader`, one bound to the old leader alone, and every
+    /// other byte keep theirs.
+    #[test]
+    fn edit_leader_follows_the_entries_spelled_with_the_old_one() {
+        let file = USER_FILE.replace(
+            "    { \"keys\": \"cmd-shift-b\", \"action\": null }",
+            "    { \"keys\": \"ctrl-a x\", \"action\": \"gentle::ClosePane\" },\n\
+             { \"keys\": \"leader y\", \"action\": \"gentle::NewTab\" },\n\
+             { \"keys\": \"ctrl-a\", \"action\": \"gentle::NewTab\" },\n\
+             { \"keys\": \"cmd-shift-b\", \"action\": null }",
+        );
+        let out = edit_leader(&file, "ctrl-tab").unwrap();
+        let want = file
+            .replace("\"ctrl-a\", // mine", "\"ctrl-tab\", // mine")
+            .replace("\"ctrl-a x\"", "\"ctrl-tab x\"");
+        assert_eq!(out, want);
+        let k = parse(&out);
+        assert!(k.errors.is_empty(), "{:?}", k.errors);
+        assert_eq!(k.leader.as_deref(), Some("ctrl-tab"));
+        assert_eq!(
+            entries(&out)[2..5],
+            [
+                e("ctrl-tab x", Some("gentle::ClosePane"), None),
+                e("ctrl-tab y", Some("gentle::NewTab"), None),
+                e("ctrl-a", Some("gentle::NewTab"), None),
+            ]
+        );
+    }
+
+    /// A file with no `leader` follows the default one, so its entries
+    /// spelled with that follow the new leader too; the member comes first,
+    /// as the template writes it.
+    #[test]
+    fn edit_leader_adds_the_member_and_follows_the_default() {
+        let out = edit_leader(
+            "{\n  \"bindings\": [\n    { \"keys\": \"ctrl-space f\", \"action\": \"gentle::FocusFiles\" }\n  ]\n}\n",
+            "ctrl-tab",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "{\n  \"leader\": \"ctrl-tab\",\n  \"bindings\": [\n    { \"keys\": \"ctrl-tab f\", \"action\": \"gentle::FocusFiles\" }\n  ]\n}\n"
+        );
+        assert_eq!(
+            edit_leader("{ \"bindings\": null }", "ctrl-tab").unwrap(),
+            "{ \"leader\": \"ctrl-tab\", \"bindings\": null }"
+        );
+        assert_eq!(
+            edit_leader("{}", "ctrl-tab").unwrap(),
+            "{\n  \"leader\": \"ctrl-tab\"\n}"
+        );
+    }
+
+    /// A leader that is not one, or a file that is not a keymap, changes
+    /// nothing; a `null` leader has no entries to follow.
+    #[test]
+    fn edit_leader_refuses_what_it_cannot_write() {
+        let refuse = edit_leader(USER_FILE, "a").unwrap_err();
+        assert!(
+            refuse.starts_with("keymap.json: needs a modifier"),
+            "{refuse}"
+        );
+        assert!(refuse.ends_with("nothing was changed"));
+        assert!(edit_leader("{ not json", "ctrl-tab").is_err());
+        assert_eq!(
+            edit_leader(
+                "{ \"leader\": null, \"bindings\": [{ \"keys\": \"ctrl-a x\", \"action\": \"gentle::NewTab\" }] }",
+                "ctrl-tab"
+            )
+            .unwrap(),
+            "{ \"leader\": \"ctrl-tab\", \"bindings\": [{ \"keys\": \"ctrl-a x\", \"action\": \"gentle::NewTab\" }] }"
+        );
     }
 
     /// A leader that is also a key of its own says what it replaces and how

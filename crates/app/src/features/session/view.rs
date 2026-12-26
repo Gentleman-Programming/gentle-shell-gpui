@@ -73,6 +73,16 @@ thread_local! {
 // Keys into `SessionView::expanded`: one per foldable region.
 const OUTPUT: usize = 0;
 const INPUT: usize = 1;
+/// Where a keyboard jump waits for a page of the conversation: the page's
+/// rows are laid out again with the viewport kept in place, then the jump
+/// lands, then continues until the requested end of history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+pub(in crate::features::session) enum Jump {
+    Start,
+    End,
+}
+
 const THINKING: usize = 2;
 /// The whole step: a finished tool (or helper) row folds to its quiet line.
 const STEP: usize = 3;
@@ -271,7 +281,14 @@ impl SessionView {
             .into_iter()
             .filter_map(|(ix, block, part)| retained(ix).map(|ix| (ix, block, part)))
             .collect();
-        if let Some(mut top) = self.list.history_anchor.take() {
+        // A keyboard jump that waited for this page lands here; otherwise
+        // the viewport keeps the row it showed. The anchor goes either way,
+        // or the next render would reset the list to it.
+        let anchor = self.list.history_anchor.take();
+        let jump = self.live.jump.take();
+        if let Some(mut top) = anchor
+            && jump.is_none()
+        {
             if let Some(ix) = retained(top.item_ix - 1) {
                 top.item_ix = ix + 1;
             } else {
@@ -279,6 +296,15 @@ impl SessionView {
                 top.offset_in_item = px(0.);
             }
             self.list.state().scroll_to(top);
+        }
+        // Row 0 is the list's header, above the first line.
+        if jump == Some(Jump::Start) {
+            self.list.state().scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        } else if jump == Some(Jump::End) {
+            self.list.scroll_to_end();
         }
         cx.notify();
     }
@@ -1042,6 +1068,65 @@ impl SessionView {
             self.list.set_step_collapsed(ix, collapsed);
         }
         self.list.remeasure_items(ix..ix + 1);
+        cx.notify();
+    }
+
+    /// Ctrl+T: every thinking block opens if any is folded, else they all
+    /// fold. The blocks a click toggles one at a time, together.
+    pub(super) fn toggle_thinking(
+        &mut self,
+        _: &super::ToggleThinking,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::transcript::{Block, Item};
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        // Each thought with whether it is live, as its row decides: shown
+        // when it has text, live while it streams at the end of a streaming
+        // answer. A live thought reads along and a finished one folds, so one
+        // is open when its liveness and its key disagree (see the block's row).
+        let blocks: Vec<(usize, usize, bool)> = self
+            .transcript
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                Item::Assistant {
+                    blocks, streaming, ..
+                } => Some((ix, blocks, *streaming)),
+                _ => None,
+            })
+            .flat_map(|(ix, blocks, streaming)| {
+                blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(block_ix, block)| match block {
+                        Block::Thinking(text) if !text.trim().is_empty() => {
+                            Some((ix, block_ix, streaming && block_ix + 1 == blocks.len()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        let Some(&(first, _, _)) = blocks.first() else {
+            return;
+        };
+        let last = blocks[blocks.len() - 1].0;
+        let open_all = blocks.iter().any(|&(ix, block_ix, live)| {
+            live == self.expanded.contains(&fold_key(ix, block_ix, THINKING))
+        });
+        for (ix, block_ix, live) in blocks {
+            let key = fold_key(ix, block_ix, THINKING);
+            if live != open_all {
+                self.expanded.insert(key);
+            } else {
+                self.expanded.remove(&key);
+            }
+        }
+        self.list.remeasure_items(first..last + 1);
         cx.notify();
     }
 
@@ -3188,6 +3273,12 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::delete_to_line_end))
             .on_action(cx.listener(Self::clear_composer))
+            .on_action(cx.listener(Self::scroll_to_start))
+            .on_action(cx.listener(Self::scroll_to_end))
+            .on_action(cx.listener(Self::previous_prompt))
+            .on_action(cx.listener(Self::next_prompt))
+            .on_action(cx.listener(Self::toggle_thinking))
+            .on_action(cx.listener(Self::edit_queued_first))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))

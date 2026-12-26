@@ -28,7 +28,7 @@ fn history_edges(offset: f32, max: f32, viewport: f32, dy: f32) -> (bool, bool) 
 
 /// Where a glide goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Target {
+pub(super) enum Target {
     /// A list row, brought to the top of the pane.
     Row(usize),
     /// The latest output.
@@ -85,7 +85,8 @@ impl SessionView {
         self.start_glide(Target::Row(ix + 1), cx);
     }
 
-    fn start_glide(&mut self, target: Target, cx: &mut Context<Self>) {
+    pub(super) fn start_glide(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.live.jump = None;
         self.live.glide = Some(Glide {
             target,
             started: Instant::now(),
@@ -97,6 +98,7 @@ impl SessionView {
     /// shows until shortly after the last one.
     pub(super) fn on_user_scroll(&mut self, cx: &mut Context<Self>) {
         self.live.glide = None;
+        self.live.jump = None;
         self.live.rail_scrolling = true;
         self.live.rail_hide = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(THUMB_LINGER).await;
@@ -191,6 +193,7 @@ impl SessionView {
 
     /// The thumb was grabbed at `mouse_y`.
     fn start_rail_drag(&mut self, mouse_y: f32, thumb_top: f32, cx: &mut Context<Self>) {
+        self.live.jump = None;
         self.live.glide = None;
         self.live.rail_hide = None;
         self.live.rail_scrolling = true;
