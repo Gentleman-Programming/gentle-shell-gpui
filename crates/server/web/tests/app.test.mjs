@@ -2680,11 +2680,46 @@ test('a card’s one line of text is plain words, not markdown', () => {
   assert.equal(app.plainLine(''), '');
 });
 
+// The history of a browser's tab, with what each entry keeps. Going through it
+// is asynchronous, as there, and tells `fire` what a page hears.
+function tabHistory(fire, start) {
+  const entries = [{ hash: start, state: null }];
+  let at = 0;
+  const push = (hash, state) => {
+    entries.splice(++at);
+    entries.push({ hash, state });
+  };
+  const copy = (state) => (state == null ? null : structuredClone(state));
+  const location = {
+    get hash() { return entries[at].hash; },
+    set hash(hash) { if (hash !== entries[at].hash) push(hash, null); },
+    replace(hash) { entries[at] = { hash, state: null }; },
+  };
+  const history = {
+    entries,
+    get state() { return entries[at].state; },
+    pushState(state, _title, href = entries[at].hash) { push(href, copy(state)); },
+    replaceState(state, _title, href = entries[at].hash) { entries[at] = { hash: href, state: copy(state) }; },
+    back() { this.go(-1); },
+    go(steps) {
+      setImmediate(() => {
+        const to = at + steps;
+        assert.ok(to >= 0, 'Back never leaves the app');
+        const from = entries[at].hash;
+        at = to;
+        fire('popstate');
+        if (entries[at].hash !== from) fire('hashchange');
+      });
+    },
+  };
+  return { location, history };
+}
+
 // Boot the real hash router against the same DOM and stream fakes as the other screens.
 async function phoneViews(t, language, request = (path) => {
   if (path === 'api/workspaces') return answer({ workspaces: [] });
   return assert.fail(`unexpected request: ${path}`);
-}) {
+}, at = '') {
   const env = page(t, [], request);
   // Nothing closes a booted page's streams: open, they wait for nothing.
   t.after(() => env.sources.forEach((s) => { if (s.readyState === 1) s.fire('open', {}); }));
@@ -2705,11 +2740,8 @@ async function phoneViews(t, language, request = (path) => {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
     else delete globalThis.localStorage;
   });
-  globalThis.history = {
-    state: null,
-    pushState(state, _unused, href) { this.state = state; location.hash = href; },
-    replaceState(state, _unused, href) { this.state = state; location.hash = href; },
-  };
+  const tab = tabHistory((name) => listeners[name]?.(), at);
+  Object.assign(globalThis, tab);
   const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
   document.getElementById = (id) => ({ screen: env.root, banner: env.bar,
     'bot-text': { textContent: JSON.stringify({ en: botCatalog, es: spanish }) } })[id];
@@ -2723,15 +2755,20 @@ async function phoneViews(t, language, request = (path) => {
   await import(`../app.js?phone-views=${language}`);
   function go(href) {
     assert.ok(href?.startsWith('#/'));
-    history.state = null;
     location.hash = href;
     listeners.hashchange();
   }
-  return { ...env, go, async follow(link) {
+  // The phone's own Back: its gesture or its button.
+  async function back() {
+    history.back();
+    await nextTurn();
+  }
+  return { ...env, go, back, async follow(link) {
     assert.ok(link, 'a visible link leads to the destination');
     let prevented = false;
     await link.fire('click', { button: 0, preventDefault() { prevented = true; } });
     if (!prevented) go(link.getAttribute('href'));
+    else await nextTurn();
   } };
 }
 
@@ -3000,11 +3037,12 @@ test('phone views: every workspace row opens its canonical conversation and Back
   assert.equal(sources.length, 3, 'only explicit Open starts a viewer');
   await follow(back());
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
+  // Opened from Spaces itself, that is where it goes back to.
   go('#/s/m/b');
-  assert.equal(back().getAttribute('href'), '#/');
-  assert.equal(back().getAttribute('aria-label'), 'Back to the Command center');
+  assert.equal(back().getAttribute('href'), '#/spaces');
+  assert.equal(back().getAttribute('aria-label'), 'Back to Spaces');
   await follow(back());
-  assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
   assert.equal(sources[0].readyState, 1);
   assert.deepEqual(writes, []);
 });
@@ -3033,8 +3071,8 @@ test('phone views: closing from a conversation returns to the workspace root eve
   assert.equal(location.hash, '#/s/m/b', 'stay in the conversation until the close is acknowledged');
   finish(answer({ ok: true }));
   await confirmed;
+  await nextTurn();
   assert.equal(location.hash, workspace);
-  go(location.hash);
   assert.deepEqual(agentNames(root), ['Approve design']);
   assert.equal(currentAgent(root), undefined);
   assert.equal(sources.length, 2);
@@ -4300,7 +4338,9 @@ test('standalone conversation Details still confirms a close and returns to the 
   assert.deepEqual(writes, []);
   await buttonNamed(appEl, 'Close session').click();
   assert.deepEqual(writes, [['api/close', 'POST', { machine: 'm', session: 'a' }]]);
-  assert.equal(location.hash, '#/');
+  await nextTurn();
+  assert.equal(location.hash, '');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
 });
 
 test('an ended or failed session that sent no conversation stops loading and offers a new session in its folder', async (t) => {
@@ -9065,7 +9105,8 @@ test('Command center: back from a session opened there leads there, with what wa
   assert.equal(back.getAttribute('href'), '#/');
   await follow(back);
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
-  await classed(root, 'center-row')[0].click();
+  // On the card it was opened from.
+  assert.equal(textOf(byTag(classed(root, 'center-panel')[0], 'H2')[0]), 'Talk w');
   assert.equal(field().value, 'half a thought');
 });
 
@@ -9562,4 +9603,267 @@ test('Command center: a session starts in the folder chosen, and with no place f
   await c.tap('Send');
   assert.deepEqual(c.posts, [['api/open', { machine: 'far', cwd: '/w/y' }],
     ['api/command', { machine: 'far', session: 'fresh', command: { type: 'prompt', message: 'build it', streamingBehavior: 'steer' } }]]);
+});
+
+// A session's card, as its details say it.
+const card = { asked: 'Fix the build', said: 'One line is **missing**.', model: 'big-1', effort: 'high',
+  steps: [{ text: 'Read src/a.rs', state: 'done' }, { text: 'Bash make', state: 'failed' }], context: { tokens: 4150, window: 200000 } };
+const parts = (panel) => all(panel).filter((n) => n.tagName === 'H3').map((n) => n.childNodes[0].textContent);
+
+test('Command center: a session’s card says what it was asked, did and said, its to-do, its subagents and what it runs on', async (t) => {
+  const crew = [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'finished', task: 'Task w1' }];
+  const c = centerOf(t, [boxed([doing('w', 'working', { state: 'working', todo: plan, subagents: { shown: crew, more: 0, rev: 1 } }), asks('a', 1, { id: 'q' }),
+    doing('i', 'idle'), doing('z', 'asleep', { hibernated: true }), doing('f', 'failed', { failed: '529 overloaded' })])]);
+  for (const id of ['w', 'a', 'i', 'z', 'f']) c.details[id] = { ...card, todo: tasks, subagents: crew };
+  await c.tap('1 idle · 1 asleep');
+  for (const id of ['w', 'i', 'z']) {
+    await c.tap(c.row(id));
+    assert.deepEqual(parts(c.panel()), ['What it was last asked', 'What it did lately', 'What it last said', 'Its to-do', 'Its subagents'], id);
+    for (const text of ['Fix the build', 'Read src/a.rs', 'Bash make', 'One line is missing.', 'Worker 1', 'big-1 · high', '4,150 / 200,000 · 2%']) {
+      assert.ok(textOf(c.panel()).includes(text), `${id}: ${text}`);
+    }
+  }
+  await c.tap(c.queue()[0]);
+  const order = textOf(c.panel());
+  assert.ok(order.indexOf('Which for a?') < order.indexOf('Fix the build'), 'what it needs comes first');
+  await c.tap(classed(c.root, 'center-failed')[0]);
+  assert.match(textOf(c.panel()), /529 overloaded.*Fix the build/);
+  // One out of reach is as it was listed, with nothing read as if it were now.
+  c.feed(boxed([doing('w', 'unknown', { state: 'idle' })], { status: 'unreachable' }));
+  await c.tap(c.row('w') || '1 sessions from before');
+  if (c.row('w') && c.panel().hidden) await c.tap(c.row('w'));
+  assert.doesNotMatch(textOf(c.panel()), /Fix the build/);
+});
+
+test('Command center: a card says what isn’t known of a session, and an older server’s says no more than it did', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  c.details.w = {};
+  await c.tap(c.row('w'));
+  assert.match(textOf(c.panel()), /What it did isn’t known here\./);
+  assert.deepEqual(parts(c.panel()), ['Its to-do']);
+  assert.equal(classed(c.panel(), 'kvs').length, 0);
+});
+
+test('Command center: a session at rest shows the to-do it left, and one of another list never counts as this one', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  c.details.w = { todo: tasks };
+  await c.tap(c.row('w'));
+  const lines = () => byTag(classed(c.panel(), 'plan')[0] ?? c.panel(), 'LI').map((line) => classed(line, 'pt')[0]?.textContent);
+  assert.equal(lines()[0], 'Find it');
+  // The list moved on: until its own tasks come, the old ones aren't its.
+  let give;
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise((done) => { give = done; }) : fetched(path, options));
+  c.feed(boxed([doing('w', 'working', { todo: { done: 0, doing: 0, blocked: 0, total: 1, rev: 9 } })]));
+  assert.match(textOf(c.panel()), /0 of 1/);
+  assert.equal(classed(c.panel(), 'plan').length, 0);
+  give(answer({ todo: [{ title: 'New one', status: 'pending' }] }));
+  await settled();
+  assert.deepEqual(lines(), ['New one']);
+  globalThis.fetch = fetched;
+  c.details.w = { todo: [{ title: 'New one', status: 'done' }] };
+  c.feed(boxed([doing('w', 'idle')]));
+  await settled();
+  assert.match(textOf(c.panel()), /Its to-do1 of 1/);
+});
+
+test('Command center: a long text shows its first lines, and all of it when asked', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working')])]);
+  c.details.w = { ...card, asked: 'word '.repeat(300) };
+  await c.tap(c.row('w'));
+  assert.equal(classed(c.panel(), 'clamped').length, 1);
+  await c.tap('Show all of it');
+  assert.equal(classed(c.panel(), 'clamped').length, 0);
+  await c.tap('Show less');
+  assert.equal(classed(c.panel(), 'clamped').length, 1);
+  assert.match(rule('.center-panel .clamped'), /overflow: hidden/);
+});
+
+test('Command center: a subagent’s card says what it runs on, spent and took, only what is known; and one of a session asleep opens', async (t) => {
+  const one = { id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'finished' };
+  const c = centerOf(t, [boxed([doing('z', 'asleep', { hibernated: true })])]);
+  c.details.z = { subagents: [one] };
+  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing', model: 'lab/big-1 · high', tokens: 34210, cost: 0.27, elapsed: 65000, turns: 3, toolCalls: 7 } };
+  await c.tap('1 asleep');
+  await c.tap(c.row('z'));
+  await c.tap(classed(c.panel(), 'subagent')[0]);
+  const rows = () => classed(c.panel(), 'kv').map((row) => row.childNodes.map(textOf).join(': '));
+  assert.deepEqual(rows(), ['Model: lab/big-1 · high', 'Tokens: 34,210', 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
+  assert.match(textOf(c.panel()), /What it did isn’t known here/);
+  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing' } };
+  await c.tap(buttonNamed(c.panel(), 'Back to Talk z') || 'See Talk z');
+  await c.tap(classed(c.panel(), 'subagent')[0]);
+  assert.deepEqual(rows(), []);
+});
+
+test('Command center: a long word breaks inside its card, which is one column no wider than the page', () => {
+  for (const box of ['.center-panel:not([hidden])', '.ask']) {
+    assert.match(rule(box), /grid-template-columns: minmax\(0, 1fr\)/, box);
+    assert.match(rule(box), /overflow-wrap: anywhere/, box);
+  }
+});
+
+// -- Back
+
+const headingOf = (root) => textOf(byTag(root, 'H1')[0]);
+const cardOf = (root) => { const panel = classed(root, 'center-panel')[0]; return panel && !panel.hidden ? textOf(byTag(panel, 'H2')[0]) : null; };
+const arrow = (root) => ofClass(root, 'back')[0];
+
+for (const [how, step] of [['its own arrow', async (v) => {
+  const inCard = classed(v.root, 'center-back')[0];
+  if (inCard && cardOf(v.root)) await inCard.click();
+  else await v.follow(arrow(v.root));
+  await nextTurn();
+}], ['the browser’s Back', (v) => v.back()]]) {
+  test(`Back, by ${how}, goes from a conversation to its subagent’s card, its session’s and the list, with everything as it was`, async (t) => {
+    const v = await phoneViews(t, `en-x-back-${how.length}`, (path) => (path.startsWith('api/session-details?') ? answer({}) : assert.fail(path)));
+    const { root, sources } = v;
+    const crew = { shown: [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'running' }], more: 0, rev: 1 };
+    sources[0].fire('machines', [boxed([doing('w', 'working', { subagents: crew }), doing('i', 'idle')])]);
+    await buttonNamed(root, '1 idle').click();
+    await searchSessions(root, 'Talk');
+    const scroll = () => classed(root, 'scroll')[0];
+    scroll().scrollTop = 120;
+    await classed(root, 'center-row')[0].click();
+    const field = () => byTag(root, 'TEXTAREA')[0];
+    field().value = 'half a thought';
+    await field().fire('input');
+    await classed(classed(root, 'center-panel')[0], 'subagent')[0].click();
+    assert.equal(cardOf(root), 'Worker 1');
+    await step(v);
+    assert.deepEqual([cardOf(root), field().value], ['Talk w', 'half a thought']);
+    scroll().scrollTop = 40;
+    await v.follow(byTag(classed(root, 'center-panel')[0], 'A').find((a) => textOf(a) === 'Open session'));
+    assert.equal(location.hash, '#/s/m/w');
+    await step(v);
+    assert.deepEqual([headingOf(root), cardOf(root), field().value, scroll().scrollTop], ['Command center', 'Talk w', 'half a thought', 40]);
+    await step(v);
+    assert.deepEqual([headingOf(root), cardOf(root), scroll().scrollTop], ['Command center', null, 120]);
+    assert.equal(byTag(root, 'INPUT').find((el) => el.getAttribute('type') === 'search').value, 'Talk');
+  });
+}
+
+test('a card has its way back above it, 44 px, in the phone’s language; its × and another card leave no step behind', async (t) => {
+  const v = await phoneViews(t, 'es-x-back-card', (path) => (path.startsWith('api/session-details?') ? answer({}) : assert.fail(path)));
+  const { root, sources } = v;
+  const crew = { shown: [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'running' }], more: 0, rev: 1 };
+  sources[0].fire('machines', [boxed([doing('w', 'working', { subagents: crew }), doing('v', 'working')])]);
+  const depth = history.entries.length;
+  const panel = classed(root, 'center-panel')[0];
+  await classed(root, 'center-row')[0].click();
+  assert.equal(panel.childNodes[0].getAttribute('data-key'), 'back');
+  assert.equal(textOf(panel.childNodes[0]), 'Volver al Centro de mando');
+  assert.match(rule('.ghost'), /min-height: 44px/);
+  await classed(panel, 'subagent')[0].click();
+  assert.equal(textOf(panel.childNodes[0]), 'Volver a Talk w');
+  await classed(root, 'center-row')[1].click();
+  await nextTurn();
+  assert.equal(cardOf(root), 'Talk v', 'another card takes the place of both');
+  await v.back();
+  assert.equal(cardOf(root), null);
+  await classed(root, 'center-row')[0].click();
+  await classed(panel, 'subagent')[0].click();
+  await all(classed(root, 'center-to')[0]).find((n) => n.getAttribute?.('data-key') === 'close').click();
+  await nextTurn();
+  assert.equal(cardOf(root), null);
+  assert.equal(headingOf(root), 'Centro de mando');
+  await classed(root, 'center-row')[0].click();
+  assert.equal(history.entries.length, depth + 1, 'closed, they are no step to go back over');
+});
+
+for (const [hash, above, title] of [['#/s/m/w', 'Back to the Command center', 'Command center'], ['#/spaces/folder/m/@%2Fw%2Fw', 'Back to Spaces', 'Spaces'],
+  ['#/machines', 'Back to the Command center', 'Command center'], ['#/settings', 'Back to the Command center', 'Command center']]) {
+  test(`${hash}, opened directly, goes back to the screen above it, by its arrow and by the browser’s Back`, async (t) => {
+    for (const how of ['arrow', 'browser']) {
+      const v = await phoneViews(t, `en-x-direct-${encodeURIComponent(hash)}-${how}`, (path) => (path === 'api/workspaces' ? answer({ workspaces: [] }) : answer({})), hash);
+      v.sources[0].fire('machines', [boxed([doing('w', 'working')])]);
+      assert.equal(location.hash, hash);
+      assert.equal(arrow(v.root).getAttribute('aria-label'), above);
+      if (how === 'arrow') await v.follow(arrow(v.root));
+      else await v.back();
+      assert.equal(headingOf(v.root), title);
+    }
+  });
+}
+
+test('Back leads to the screen each one was opened from, and never between two of them', async (t) => {
+  const v = await phoneViews(t, 'en-x-origin', (path) => (path === 'api/workspaces' ? answer({ workspaces: [] }) : answer({})));
+  const { root, sources } = v;
+  sources[0].fire('machines', [boxed([doing('w', 'working'), doing('i', 'idle')])]);
+  await v.follow(linkByHref(root, '#/spaces'));
+  await searchSessions(root, 'w');
+  await v.follow(linkByHref(root, '#/machines'));
+  assert.equal(arrow(root).getAttribute('aria-label'), 'Back to Spaces', 'New session, from Spaces');
+  await v.follow(arrow(root));
+  assert.equal(headingOf(root), 'Spaces');
+  assert.equal(byTag(root, 'INPUT').find((el) => el.getAttribute('type') === 'search').value, 'w');
+  // A notification of another session, while one is being read.
+  await v.follow(linkByHref(root, '#/'));
+  v.go('#/s/m/w');
+  v.go('#/s/m/i');
+  assert.equal(arrow(root).getAttribute('aria-label'), 'Back to Talk w');
+  const seen = [];
+  for (let n = 0; n < 4; n += 1) {
+    await v.back();
+    seen.push(headingOf(root));
+  }
+  assert.deepEqual(seen, ['Talk w', 'Command center', 'Spaces', 'Command center']);
+});
+
+// -- a text on its way, and one written for a folder still to choose
+
+test('Command center: a text on its way goes once though the screen is left, and what is written after it stays', async (t) => {
+  let give;
+  const c = centerOf(t, [boxed([doing('w', 'working')])], () => new Promise((done) => { give = done; }));
+  await c.tap(c.row('w'));
+  await c.write('go on');
+  await c.down();
+  buttonNamed(c.root, 'Send').click(); // it waits for its answer
+  await settled();
+  assert.equal(c.posts.length, 1);
+  c.view.leave();
+  const again = app.center();
+  c.leaves.push(() => again.leave());
+  await c.row('w').click();
+  const send = () => byTag(classed(c.root, 'center-box-input')[0], 'BUTTON').at(-1);
+  assert.equal(c.field().value, 'go on');
+  assert.equal(send().disabled, true, 'it is still on its way');
+  send().click();
+  await c.write('go on, and test');
+  give(answer({ ok: true, success: true }));
+  await settled();
+  assert.equal(c.posts.length, 1);
+  assert.equal(c.said(), 'Sent.');
+  assert.equal(c.field().value, 'go on, and test');
+  assert.equal(send().disabled, false);
+});
+
+test('Command center: what was written for a new session waits, unsent, in the one started in another folder', async (t) => {
+  const posts = [];
+  const v = await phoneViews(t, 'en-x-other-folder', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path.startsWith('api/browse?')) return answer({ path: '/w', entries: [] });
+    if (options?.method === 'POST') posts.push(path);
+    return answer({ session: 'w' });
+  });
+  const { root, appEl, sources } = v;
+  sources[0].fire('machines', [boxed([doing('w', 'working')])]);
+  const field = () => byTag(root, 'TEXTAREA')[0];
+  field().value = 'a new idea';
+  await field().fire('input');
+  await classed(root, 'center-pick')[0].click();
+  await nextTurn();
+  await v.follow(byTag(appEl, 'A').find((a) => textOf(a) === 'Another folder'));
+  assert.equal(headingOf(root), 'Machines');
+  await nextTurn();
+  if (!byTag(root, 'BUTTON').some((b) => /\/w|w$/.test(textOf(b)) && hasClass(b, 'primary') && !b.disabled)) {
+    await byTag(root, 'BUTTON').find((b) => /studio/.test(textOf(b))).click();
+    await nextTurn();
+  }
+  await byTag(root, 'BUTTON').find((b) => hasClass(b, 'primary')).click();
+  await nextTurn();
+  v.go(location.hash);
+  assert.equal(location.hash, '#/s/m/w');
+  assert.equal(field().value, 'a new idea');
+  assert.deepEqual(posts, ['api/open'], 'nothing was sent');
 });

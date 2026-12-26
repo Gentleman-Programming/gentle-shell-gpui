@@ -19,7 +19,7 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// what `session_intercom` asked them to `asked` and keep their alias in
 /// `alias-<pid>`; `by-hand` makes an agent start already reachable. Files
 /// named `old`, `slow-help`, `fail-serve`, `dies`, `theirs`, `stuck`, `check`,
-/// `slow-on` and `old-agent` change how it answers.
+/// `slow-on`, `fail-off` and `old-agent` change how it answers.
 const STAND_IN: &str = r#"#!/bin/sh
 folder=${PWD%/project}; folder=${folder##*/}
 cd "$GS_HOME"
@@ -99,7 +99,8 @@ while IFS= read -r line; do
           else
             said "$alias" > "alias-$$"; said "on $alias" >> asked; said "$alias" > "called-$folder"
           fi ;;
-        *'\"action\":\"off\"'*) rm -f "alias-$$"; said off >> asked ;;
+        *'\"action\":\"off\"'*) if [ -f fail-off ]; then rm fail-off; ok=false; error=internal
+          else rm -f "alias-$$"; said off >> asked; fi ;;
       esac
       [ -f old-agent ] && { ok=false; error=unsupported_method; }
       on=false; [ -s "alias-$$" ] && on=true
@@ -795,6 +796,45 @@ fn an_agent_that_answers_too_late_is_still_known_as_its_own() {
     std::thread::sleep(Duration::from_secs(7));
     done(&on_a, Ask::Stop { address: b.address });
     until("turned off", || a.read("asked").ends_with("off\n"));
+}
+
+/// An agent that fails to turn itself off is asked again, and the intercom
+/// stops after it.
+#[test]
+fn a_session_that_could_not_be_turned_off_is_asked_again() {
+    let (a, b) = two("off");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("reached", || a.read("asked") == "on project\n");
+    a.put("fail-off", "");
+    done(&on_a, Ask::Stop { address: b.address });
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// An off that couldn't be saved is saved by the next one: a restart would
+/// bring the link back otherwise.
+#[test]
+fn an_off_that_could_not_be_saved_is_saved_by_the_next() {
+    let (a, b) = two("unsaved");
+    // A person's intercom, which isn't stopped, so nothing else saves it.
+    let _theirs = Theirs::start(&a, 47484);
+    let (on_a, on_b) = (a.client(), b.client());
+    turn_on((&a, &on_a), (&b, &on_b));
+    let file = a.dir.join("state/intercom.json");
+    let on = std::fs::read_to_string(&file).unwrap();
+    // Nothing takes the place of a folder.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let stop = || ask(&on_a, Ask::Stop { address: b.address });
+    let failed = intercom::failure(&stop()).map(|(code, _)| code.to_string());
+    assert_eq!(failed.as_deref(), Some("broken"));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, on).unwrap();
+    assert_eq!(State::parse(&stop()).unwrap().links, []);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["machines"], json!([]));
 }
 
 #[test]

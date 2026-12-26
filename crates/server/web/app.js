@@ -620,6 +620,7 @@ const isLiveJob = (j) => /run/i.test(String(j?.status || ''));
 
 const percentText = (p) => (typeof p === 'number' && Number.isFinite(p) ? `${Math.round(p)}%` : '—');
 const money = (n) => (typeof n === 'number' && Number.isFinite(n) ? `$${n.toFixed(n < 1 ? 3 : 2)}` : '');
+const number = (n) => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '');
 const count = (n) => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '—');
 
 // ---------------------------------------------------------------------------
@@ -1162,6 +1163,42 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
 
 let view = null; // the current screen: {machines?, revive?, streamDown?, leave?}, and a conversation's {machine, session, usesProfile, readProfile, drawBar}
 let firstRoute = true;
+// Back is the browser's own, so its button, its gesture and the arrow of a
+// screen lead to the same place. Each entry of its history carries an `id`,
+// and `from`, the address it was opened from. `here` is the one on screen.
+let here = null; // {id, href}
+let entryId = Date.now(); // never one from before a reload
+const kept = new Map(); // what each entry's screen was left with, by its id
+
+// The screen above the one at `parts`, for one opened directly: none for the
+// Command center and Spaces, which have no way back.
+function above(parts) {
+  if (workspaceRoute(parts)) return '#/spaces';
+  if (parts[0] === 'bots' && parts.length === 3) return '#/all-bots';
+  return parts[0] === 's' || ['machines', 'bots', 'all-bots', 'settings', 'stats'].includes(parts[0]) ? '#/' : null;
+}
+
+// Mark the entry on screen the first time it is. One opened directly (a
+// notification, a link) gets the screen above it behind.
+function markEntry(parts) {
+  if (!history.state?.id) {
+    let from = here?.href;
+    if (!from && above(parts)) {
+      const href = location.hash;
+      from = above(parts);
+      history.replaceState({ id: ++entryId }, '', from);
+      history.pushState(null, '', href);
+    }
+    history.replaceState({ ...history.state, id: ++entryId, from }, '', location.hash);
+  }
+  here = { id: history.state.id, href: location.hash || '#/' };
+}
+
+// Give the entry on screen another address: it is still the same one.
+function moveEntry(href) {
+  history.replaceState(history.state, '', href);
+  if (here) here.href = href;
+}
 
 // The hash's path segments; a malformed escape leads to the Command center.
 export function routeParts(hash) {
@@ -1179,6 +1216,9 @@ function route(acknowledgedWorkspace) {
   if (workspaceReturnAgent && location.hash !== workspaceReturnAgent.backHref &&
     location.hash !== sessionHref(workspaceReturnAgent.machine, workspaceReturnAgent.session.id)) workspaceReturnAgent = null;
   const parts = routeParts(location.hash);
+  if (view && here) kept.set(here.id, { ...view.keep?.(), scroll: screen.querySelector('.scroll')?.scrollTop });
+  markEntry(parts);
+  const was = kept.get(here.id);
   const workspace = workspaceRoute(parts);
   const workspacePath = workspace && workspaceHref(parts[1], parts[2], parts[3].slice(1));
   if (workspace && view?.workspacePath?.() === workspacePath) {
@@ -1193,14 +1233,7 @@ function route(acknowledgedWorkspace) {
     view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4], acknowledgedWorkspace);
     lang = botLang;
   } else if (parts[0] === 's' && parts.length === 3) {
-    const origin = history.state?.workspaceReturn;
-    const back = routeParts(origin?.backHref);
-    const fromWorkspace = origin?.conversationUrl === sessionHref(parts[1], parts[2]) &&
-      workspaceRoute(back) && back[4] === parts[2];
-    view = conversation(parts[1], parts[2], fromWorkspace
-      ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back'),
-        closeHref: workspaceHref(back[1], back[2], back[3].slice(1)) }
-      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
+    view = conversation(parts[1], parts[2]);
   } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
@@ -1212,17 +1245,44 @@ function route(acknowledgedWorkspace) {
   else if (parts[0] === 'stats') view = statsScreen();
   else {
     // Any other address, `#/inbox` and `#/center` too: the Command center.
-    view = parts[0] === 'spaces' && parts.length === 1 ? spacesScreen() : center();
+    view = parts[0] === 'spaces' && parts.length === 1 ? spacesScreen(was) : center(was);
     lang = botLang;
   }
   screen.setAttribute('lang', lang);
   showBanner();
   if (!view.focusReturn?.() && !firstRoute) screen.querySelector('h1')?.focus();
   firstRoute = false;
+  const scroll = was?.scroll && screen.querySelector('.scroll');
+  if (scroll) scroll.scrollTop = was.scroll;
 }
 
-function backLink(href = '#/', label = ui('back_to_center')) {
-  return h('a', { class: 'back', href, 'aria-label': label }, icon('back'));
+// Where Back leads from the screen on `location`, and what it is called.
+function origin(at = routeParts(globalThis.location?.hash)) {
+  const href = globalThis.history?.state?.from || above(at) || '#/';
+  const parts = routeParts(href);
+  const name = { machines: ui('nav_machines'), stats: ui('nav_stats'), settings: ui('nav_settings') }[parts[0]];
+  const label = workspaceRoute(parts) ? ui('workspace_back') : parts[0] === 'spaces' ? ui('back_to_spaces')
+    : parts[0] === 's' ? ui('profiles_back_to', { name: sessionName(parts[1], parts[2]) })
+      : ['bots', 'all-bots'].includes(parts[0]) ? (words || botTexts)?.['phone.bots.back'] : name ? ui('profiles_back_to', { name }) : ui('back_to_center');
+  return { href, label };
+}
+const sessionName = (machine, id) => {
+  const { session } = findSession(machine, id);
+  return session ? sessionTitle(session) : ui('this_session');
+};
+
+// Leave this screen for the one it was opened from.
+function goBack() {
+  if (history.state?.from) history.back();
+  else location.hash = origin().href;
+}
+
+function backLink({ href, label } = origin(), ...text) {
+  return h('a', { class: text.length ? 'btn' : 'back', href, 'aria-label': text.length ? null : label, onclick: (event) => {
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !globalThis.history?.state?.from) return;
+    event.preventDefault();
+    history.back();
+  } }, icon('back'), text);
 }
 
 function navbar(title) {
@@ -1280,7 +1340,7 @@ export function stateTag(group) {
 // An uncertain write is not safe to repeat. Keep that outcome even across navigation.
 let workspaceCreation = null;
 
-export function spacesScreen() {
+export function spacesScreen(was) {
   const sections = sessionMenu('#/spaces');
   const sub = h('p', { class: 'session-summary', role: 'status' });
   const catalogNote = h('p', { class: 'session-summary', role: 'status', hidden: true });
@@ -1314,6 +1374,7 @@ export function spacesScreen() {
   }
   const searchLabel = ui('search_spaces');
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
+  search.value = was?.search || '';
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
   const list = h('div', {});
   const heading = h('h1', { tabindex: '-1' }, ui('nav_spaces'));
@@ -1378,7 +1439,7 @@ export function spacesScreen() {
     draw();
   });
   const stopTick = every(30000, draw);
-  return { machines: draw, workspaceCreationChanged: syncCreation,
+  return { machines: draw, workspaceCreationChanged: syncCreation, keep: () => ({ search: search.value }),
     leave() { left = true; creation?.close(); stopTick(); } };
 }
 
@@ -1687,7 +1748,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
     { text: ui('workspace_rename'), action: renameForm },
   ]));
   const detail = h('main', { class: 'workspace-detail' },
-    h('header', { class: 'navbar' }, backLink('#/spaces', ui('back_to_spaces')), title, options),
+    h('header', { class: 'navbar' }, backLink(), title, options),
     note, error, h('div', { class: 'scroll workspace-body' }, status, groupSurface), sections.nav);
   screen.replaceChildren(detail);
 
@@ -1753,7 +1814,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
         if (agent.machine === machine.id && agent.root === root) agents.set(agent.session.id, agent.session);
       }
       if (requested && !agents.has(requested) && (known || reported.some((session) => session.id === requested))) {
-        if (location.hash === href(requested)) history.replaceState(null, '', href());
+        if (location.hash === href(requested)) moveEntry(href());
         requested = focusRequested = null;
       }
     }
@@ -1835,8 +1896,8 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
           event.preventDefault();
           const backHref = href(session.id);
           workspaceReturnAgent = { backHref, machine, session: workspaceAgentSummary(agents.get(session.id)) };
-          history.replaceState(null, '', backHref);
-          history.pushState({ workspaceReturn: { conversationUrl, backHref } }, '', conversationUrl);
+          moveEntry(backHref);
+          history.pushState(null, '', conversationUrl);
           route();
         },
       }, h('span', { class: 'agent-tile', 'aria-hidden': 'true' }, icon('bot')),
@@ -2073,7 +2134,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
           workspaces: catalog.workspaces.map((known) => known === row ? { ...row, name: newName } : known),
         } : refreshed;
         id = newName;
-        history.replaceState(null, '', href(requested));
+        moveEntry(href(requested));
         if (sheet.body.isConnected) sheet.close();
       } catch (err) {
         if (left) return;
@@ -2215,6 +2276,9 @@ const CREW_MOST = 5;
 // A to-do past this many tasks has one continuous bar, and opens around the
 // task under way.
 const TODO_PARTS = 12;
+// A text longer than this shows its first lines, as in the app.
+const LONG_LETTERS = 600;
+const LONG_LINES = 12;
 // A message's light, as in the app: how long it goes, how long who gets it
 // shines and how long what it says stays from when it leaves; how many go at
 // once, and how long one waits for its turn.
@@ -2229,6 +2293,8 @@ const BACK = 1000;
 const PAIRS = 4;
 // What is written to each session, and to a new one (''), until the page closes.
 const centerDrafts = new Map();
+let centerScreen = null; // the one on screen: what is under way ends there, whichever began it
+let centerSending = false; // a text on its way, so it goes once however often the screen is left
 let centerPlace = null; // where the user chose to start sessions: {machine, root}
 
 // What goes between the sessions, their subagents and you, over the rows and
@@ -2366,22 +2432,26 @@ function centerAir(row, says) {
 }
 const rem = () => Number.parseFloat(globalThis.getComputedStyle?.(document.documentElement).fontSize) || 16;
 
-export function center() {
+export function center(was) {
   let chosen = null; // {machine, session, agent?}, whom the input writes to, `agent` a subagent's id; null for a new session
   let person = null; // the chosen subagent, as last told
   let left = false;
-  let sending = false;
   let own = null; // words for the field that the list they answer opens: {to, list, text, sent}
   const lists = new Map(); // by session, a list that takes several on its way, one round for each mark (sendList)
   let answered = null; // {id, k}: the question just answered, until the list moves on
   let press = null; // what was on screen when the press under way began
   let pressedAt = -Infinity;
-  let before = 0; // where the page was when a session was chosen
+  let before = was?.before ?? 0; // where the page was when a session was chosen
+  // The cards open one over another, a session's and its subagent's: each is
+  // an entry of the browser's history, so Back closes the last one.
+  let cards = [];
+  let going = false; // on the way back to an entry, which is asynchronous
   let picker = null;
   const questions = new Map(); // each question's sending and answered state
   let details = null; // {wanted, k, asked, of, says, over, failed, data}: what was read of the chosen one beyond the list, `asked` its question's id, `of` which to-do and subagents
-  let wholeTodo = false; // a long to-do shows every task
-  let wholeCrew = false; // a long list of subagents shows every one
+  let wholeTodo = was?.wholeTodo ?? false; // a long to-do shows every task
+  let wholeCrew = was?.wholeCrew ?? false; // a long list of subagents shows every one
+  const wholeText = new Set(was?.wholeText); // the long texts shown whole
   let latest = null; // the last message told
   let held = null; // the one written when a press on it began
   let wrote = []; // the last message of each two sessions, the latest pairs
@@ -2401,6 +2471,7 @@ export function center() {
   const failed = h('section', { class: 'center-you' });
   const searchLabel = ui('search_sessions');
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off', oninput: () => drawBoxes() });
+  search.value = was?.search || '';
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label') });
   const count = h('p', { class: 'session-summary', role: 'status' });
   const finding = h('section', { class: 'center-find', hidden: true }, h('label', { class: 'session-search' }, magnifier(), search), filters, count);
@@ -2463,20 +2534,21 @@ export function center() {
   // Its subagents, while what it says of them still holds.
   const crewOf = (session) => (!isStale() && !['unknown', 'asleep'].includes(stateOf(session)) && session.subagents) || null;
 
-  // `news`: the list came again. A read that failed is tried again once it
-  // says something new of the session, never on a timer, and one of a
-  // subagent too, as what it does isn't in the list.
+  // Read again once it starts, stops or does something new. `news`: the list
+  // came again. A read that failed is tried again once it says something new of
+  // the session, never on a timer, and one of a subagent too, as what it does
+  // isn't in the list.
   function readDetails(news) {
     const { machine, session } = findSession(chosen?.machine, chosen?.session);
     const q = questionOf(chosen);
     const crew = session && crewOf(session);
     const of = { todo: JSON.stringify((session && todoOf(session)) || null), crew: JSON.stringify(crew || null) };
-    if (!session || !online(machine) || !(chosen.agent || q || of.todo !== 'null' || crew?.more > 0)) {
+    if (!session || !online(machine)) {
       details = null;
       return;
     }
     const k = draftKey();
-    const wanted = JSON.stringify([k, of, q?.req.id]);
+    const wanted = JSON.stringify([k, of, q?.req.id, session.state, session.since]);
     const says = JSON.stringify(session);
     const last = details;
     if (last?.wanted === wanted && !(news && (last.failed || chosen.agent) && last.says !== says)) return;
@@ -2501,7 +2573,7 @@ export function center() {
         reading.failed = true;
         const kept = before?.data;
         const same = before?.of?.crew === of.crew;
-        got(kept ? { question: kept.question, dialog: kept.dialog, todo: before.of?.todo === of.todo ? kept.todo : null,
+        got(kept ? { ...kept, todo: before.of?.todo === of.todo ? kept.todo : null,
           subagents: same ? kept.subagents : null, subagent: same ? kept.subagent : null } : null);
       });
   }
@@ -2599,7 +2671,50 @@ export function center() {
 
   // -- whom the input writes to
 
-  function choose(target, { byItself = false, agent = null } = {}) {
+  // Have the browser's history say that `next` are the cards open: one more is
+  // an entry of its own, another in its place takes over the one there is, and
+  // the ones closed are gone back over.
+  function openCards(next) {
+    const past = cards.length;
+    cards = next;
+    if (going || !globalThis.history) return;
+    if (next.length > past) history.pushState({ id: ++entryId, cards }, '', location.hash);
+    else if (next.length === past) {
+      if (past) history.replaceState({ ...history.state, cards }, '', location.hash);
+    } else {
+      going = true;
+      history.go(next.length - past);
+    }
+    if (here) here.id = history.state.id;
+  }
+
+  // The browser went to another entry of this screen.
+  function back() {
+    const there = history.state.cards || [];
+    if (going) {
+      going = false;
+      const next = cards;
+      cards = there;
+      if (JSON.stringify(next) !== JSON.stringify(there)) openCards(next);
+      return;
+    }
+    cards = there;
+    showCard(cards.at(-1));
+  }
+
+  // Put on screen the card on top, or the list.
+  function showCard(card) {
+    const top = card && (({ machine, session, agent }) => ({ machine, session, ...(agent && { agent }) }))(card);
+    choose(top || null, { agent: card?.one || null, opens: false });
+  }
+
+  function choose(target, { byItself = false, agent = null, opens = true } = {}) {
+    if (opens) {
+      const card = target && { ...target, ...(target.agent && { one: agent }) };
+      // A subagent chosen in its session's card opens over it.
+      const over = target?.agent && cards[0] && !cards[0].agent && keyOf(cards[0]) === key(target.machine, target.session);
+      openCards(!card ? [] : over ? [cards[0], card] : [card]);
+    }
     own = null; // its words are still in its draft
     answered = null;
     if (!chosen) before = scroll.scrollTop;
@@ -2608,6 +2723,7 @@ export function center() {
     chosen = target;
     person = agent;
     wholeTodo = false;
+    wholeText.clear();
     input.value = centerDrafts.get(draftKey()) || '';
     if (!byItself) say('');
     draw();
@@ -2651,7 +2767,12 @@ export function center() {
           draw();
         } }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, name), pathView(root, false)), icon('chev', 'go'))))),
       ]),
-      h('a', { class: 'btn sec', href: '#/machines', onclick: () => sheet.close() }, icon('folder', 'm'), ui('center_other_folder')),
+      h('a', { class: 'btn sec', href: '#/machines', onclick: (event) => {
+        event.preventDefault();
+        sheet.close();
+        history.pushState({ carries: true }, '', '#/machines');
+        route();
+      } }, icon('folder', 'm'), ui('center_other_folder')),
     ]);
   }
 
@@ -2679,7 +2800,7 @@ export function center() {
     const k = keyOf(target);
     if ((centerDrafts.get(k) || '').trim() !== text) return;
     centerDrafts.delete(k);
-    if (k === draftKey()) input.value = '';
+    centerScreen?.sent(k);
   }
 
   // Whether the session of the subagent `target` no longer lists it.
@@ -2694,7 +2815,7 @@ export function center() {
   async function send() {
     const text = input.value.trim();
     const what = purpose();
-    if (!text || !what || sending || own) return;
+    if (!text || !what || centerSending || own) return;
     if (what === 'answer') {
       const q = questionOf(chosen);
       return q.req.marks ? sendList(chosen, q, q.req.own, text) : answerWritten(chosen, q, text);
@@ -2706,9 +2827,11 @@ export function center() {
     const about = chosen?.agent ? person : null;
     const message = about ? ui(about.task ? 'center_subagent_about_task' : 'center_subagent_about', { ...about, text }) : text;
     const title = about && sessionTitle(findSession(chosen.machine, chosen.session).session);
-    sending = true;
+    centerSending = true;
     say('');
     draw();
+    // Said on the screen there is by then, which may be another one.
+    let outcome;
     try {
       if (what === 'start') {
         const data = await request('api/open', { machine: at.machine.id, cwd: at.root });
@@ -2720,7 +2843,7 @@ export function center() {
       }
       await request('api/command', { machine: target.machine, session: target.session, command: { type: 'prompt', message, streamingBehavior: 'steer' } });
       went(target, text);
-      say(about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui(what === 'start' ? 'center_started' : 'center_sent'));
+      outcome = [about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui(what === 'start' ? 'center_started' : 'center_sent')];
     } catch (error) {
       let why = refusal(error);
       if (!chosen && target && !left) {
@@ -2735,10 +2858,10 @@ export function center() {
         }
         choose(target, { byItself: true, agent: gone ? null : about });
       }
-      say(why, true);
+      outcome = [why, true];
     }
-    sending = false;
-    if (!left) draw();
+    centerSending = false;
+    centerScreen?.ended(...outcome);
   }
 
   async function give(target, q, payload) {
@@ -2845,7 +2968,9 @@ export function center() {
     if (q || input.value.trim()) return;
     const [next] = needing();
     chosen = next ? { machine: next.machine.id, session: next.session.id } : null;
+    openCards(chosen ? [chosen] : []);
     wholeTodo = false;
+    wholeText.clear();
     input.value = centerDrafts.get(draftKey()) || '';
     say(ui('center_answered'));
   }
@@ -2870,8 +2995,8 @@ export function center() {
     const hint = { start: 'center_write_new', message: 'center_write_message', answer: 'center_write_answer' }[what] || waits;
     input.placeholder = ui(what === 'message' && chosen.agent ? 'center_subagent_write' : hint);
     input.setAttribute('aria-label', chosen ? ui('center_to', { name }) : ui('new_session'));
-    submit.textContent = ui(sending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
-    submit.disabled = !input.value.trim() || !what || sending || Boolean(own);
+    submit.textContent = ui(centerSending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
+    submit.disabled = !input.value.trim() || !what || centerSending || Boolean(own);
     show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
       ? [h('span', { class: 'center-name' }, name),
         h('button', { class: 'iconbtn', type: 'button', 'data-key': 'close', 'aria-label': ui('center_close'), onclick: () => choose(null) }, icon('x'))]
@@ -2928,29 +3053,63 @@ export function center() {
       wholeCrew && listed.slice(CREW_MOST));
   }
 
+  // A part of a card under its title.
+  const part = (title, ...body) => h('div', { class: 'subagent-part' }, h('h3', {}, title), body);
+  const words = (text) => h('p', { class: 'center-line' }, text);
+
+  // A text of any length, `name`d in its card: its first lines, or all of it.
+  function longText(name, text, node) {
+    if (text.length <= LONG_LETTERS && text.split('\n').length <= LONG_LINES) return node;
+    const whole = wholeText.has(name);
+    if (!whole) node.className += ' clamped';
+    return [node, h('button', { class: 'ghost', type: 'button', 'data-key': `more-${name}`, 'aria-expanded': String(whole), onclick: () => {
+      if (!wholeText.delete(name)) wholeText.add(name);
+      draw();
+    } }, ui(whole ? 'center_said_less' : 'center_said_more'))];
+  }
+  const askedText = (text) => longText('asked', text, h('p', { class: 'center-line said' }, text));
+  const saidText = (text) => longText('said', text, h('div', { class: 'md' }, markdown(text)));
+  const stepList = (steps) => h('ul', { class: 'subagent-steps' }, steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text.split(' ').map((word, n) => [n > 0 && ' ', h('span', { class: 'word' }, word)])),
+    state !== 'done' && h('span', {}, ui(`center_step_${state}`)))));
+
+  // What it runs on and spent: only what is known of it.
+  function figures(rows) {
+    const said = rows.filter(([, value]) => value != null && value !== '');
+    return said.length > 0 && h('div', { class: 'kvs' }, said.map(([name, value]) => h('div', { class: 'kv' }, h('span', {}, ui(`details_${name}`)), h('b', {}, value))));
+  }
+  function contextText({ tokens, window }) {
+    return window ? `${number(tokens)} / ${number(window)} · ${percentText((100 * tokens) / window)}` : number(tokens);
+  }
+
+  // The way back from a card, on top of it: to its session's, or to the list.
+  function cardBack(name) {
+    return h('button', { class: 'ghost center-back', type: 'button', 'data-key': 'back', onclick: () => choose(cards.length > 1 ? cards[0] : null) },
+      icon('back', 'm'), name ? ui('profiles_back_to', { name }) : ui('back_to_center'));
+  }
+
   // The chosen subagent: what it needs, what it was asked, what it did and
   // what came of it, and where goes what is written about it.
   function agentPanel(session, one, about) {
     const name = sessionTitle(session);
-    const part = (title, ...body) => h('div', { class: 'subagent-part' }, h('h3', {}, title), body);
-    const words = (text) => h('p', { class: 'center-line' }, text);
     let body;
     if (about) {
       const nothing = { running: 'works', waiting: 'works', finished: 'ended', failed: 'broke', stopped: 'cancelled' }[about.state];
       const needs = { answer: about.question ? 'asks' : 'waits', turn: 'queued', nothing }[about.needs];
       body = [
         part(ui('center_subagent_needs'), words(ui(`center_subagent_${needs}`, { name })), about.question && h('blockquote', {}, about.question)),
-        part(ui('center_subagent_asked', { name }), words(about.asked || ui('center_subagent_asked_unknown'))),
+        part(ui('center_subagent_asked', { name }), about.asked ? askedText(about.asked) : words(ui('center_subagent_asked_unknown'))),
         part(ui('center_subagent_did'), !about.steps ? words(ui('center_subagent_did_unknown')) : !about.steps.length ? words(ui('center_subagent_did_nothing'))
-          : [about.cut && words(ui('center_subagent_latest')), h('ul', { class: 'subagent-steps' }, about.steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text.split(' ').map((word, n) => [n > 0 && ' ', h('span', { class: 'word' }, word)])),
-            state !== 'done' && h('span', {}, ui(`center_step_${state}`)))))]),
+          : [about.cut && words(ui('center_subagent_latest')), stepList(about.steps)]),
         about.failure && part(ui('center_subagent_failure'), h('p', { class: 'center-why' }, about.failure)),
-        about.said && part(ui(about.state === 'finished' ? 'center_subagent_result' : 'center_subagent_said'), h('div', { class: 'md' }, markdown(about.said))),
+        about.said && part(ui(about.state === 'finished' ? 'center_subagent_result' : 'center_subagent_said'), saidText(about.said)),
+        figures([['model', about.model], ['tokens', number(about.tokens)], ['cost', money(about.cost)], ['time', about.elapsed != null && elapsed(about.elapsed)],
+          ['turns', number(about.turns)], ['tools', number(about.toolCalls)]].map(([k, v]) => [k, v || null])),
       ];
     } else if (details) {
       body = words(ui(details.failed ? 'center_subagent_unread' : details.data ? 'center_subagent_unlisted' : 'center_subagent_reading', { name }));
     }
     return [
+      cardBack(cards.length > 1 && name),
       h('h2', { tabindex: '-1' }, person.name),
       person.task && h('p', { class: 'subagent-task' }, person.task),
       h('p', { class: 'center-facts' }, one ? [agentState(one.state), ' · '] : '', ui('center_subagent_of', { name })),
@@ -2960,6 +3119,12 @@ export function center() {
       h('button', { class: 'btn sec', type: 'button', 'data-key': 'see', onclick: () => choose({ machine: chosen.machine, session: chosen.session }) }, ui('center_subagent_see', { name })),
     ];
   }
+
+  const countOf = (tasks) => {
+    const n = (state) => tasks.filter(({ status }) => status === state).length;
+    return { done: n('done'), doing: n('in_progress'), blocked: n('blocked'), total: tasks.length };
+  };
+  const todoPanel = (todo, tasks) => h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks));
 
   // The question `q` of the chosen session, to answer it there, or why not.
   function questionPanel(q, about, { machine, session }) {
@@ -2998,7 +3163,9 @@ export function center() {
     const age = session?.question?.asked ? ago(session.question.asked) : null;
     const line = session && (said === 'failed' ? reason(session) : actionLine(machine, session));
     const todo = session && todoOf(session);
-    const tasks = todo && details?.data?.todo;
+    // What was read holds only of the to-do the list says now, or of a session
+    // at rest, whose card has the one it left, as on the desktop.
+    const tasks = !isStale() && details?.of?.todo === JSON.stringify(todo || null) && details.data?.todo;
     const about = known(q);
     const crew = session && crewOf(session);
     // What was read of them holds under the list it was read with: another one
@@ -3006,26 +3173,38 @@ export function center() {
     const same = crew && details?.of?.crew === JSON.stringify(crew);
     const all = (same && details.data?.subagents?.length && details.data.subagents) || crew?.shown;
     // The list says its state; of one it only counts, what was read does.
-    const told = crew && chosen.agent ? details?.data?.subagent : null;
+    const rests = session && !crew && details?.of?.crew === 'null' && ['idle', 'asleep', 'failed'].includes(said);
+    const ended = rests && details.data?.subagents;
+    const told = (crew || rests) && chosen.agent ? details?.data?.subagent : null;
     const entry = crew?.shown.find(({ id }) => id === chosen.agent);
     // One it only counts keeps what was read until it is read again, unless it
     // was at work and its session no longer is.
-    const counted = crew?.more > 0 && (['needs_you', 'working'].includes(said) || !['running', 'waiting'].includes(told?.state));
+    const counted = rests || crew?.more > 0 && (['needs_you', 'working'].includes(said) || !['running', 'waiting'].includes(told?.state));
     const read = told && (same || (entry ? entry.state === told.state : counted)) ? told : null;
     const one = entry || read;
     if (one) person = one;
     const href = chosen && sessionHref(chosen.machine, chosen.session);
-    show(panel, [chosen, said, session?.title, session?.cwd, project(session), session?.error, machineName(machine), machine?.status, isStale(), age,
+    const card = !chosen?.agent && !isStale() && details?.data;
+    const nothing = card && details.over && !card.asked && !card.said && !card.steps;
+    show(panel, [cards, card, nothing, tasks, ended, [...wholeText], chosen, said, session?.title, session?.cwd, project(session), session?.error, machineName(machine), machine?.status, isStale(), age,
       state.latest.get(draftKey()), q && { ...q, draft: null }, q && unread(q), lists.has(draftKey()), wholeCrew, line, todo, tasks, about, wholeTodo, crew, all, one, read, person, details && [details.failed, Boolean(details.data)]], () => (!chosen ? [] : !session ? h('h2', { tabindex: '-1' }, ui('center_gone')) : chosen.agent ? agentPanel(session, one, read) : [
+      cardBack(),
       h('h2', { tabindex: '-1' }, sessionTitle(session)),
       h('p', { class: 'center-facts' }, h('span', { class: `center-state ${CENTER_STATES[said][0]}` }, ui(CENTER_STATES[said][1])),
-        ` · ${[project(session), machineName(machine), age && age !== 'now' && ui('center_waits', { time: age })].filter(Boolean).join(' · ')}`),
+        ` · ${[project(session), machineName(machine), age && age !== 'now' ? ui('center_waits', { time: age }) : said !== 'needs_you' && sinceText({ machine, session })].filter(Boolean).join(' · ')}`),
       session.cwd && pathView(session.cwd),
-      line && h('p', { class: 'center-line' }, line),
+      line && (['failed', 'working'].includes(said) || !card?.said) && h('p', { class: 'center-line' }, line),
       said === 'needs_you' && questionPanel(q, about, { machine, session }),
-      todo && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_todo'), h('span', {}, todoCount(todo))), todoBar(todo), tasks && todoList(tasks)),
-      crew && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')), crewPanel({ machine, session }, all, all === crew.shown || all.length > CREW_MOST ? crew.shown.length + crew.more : all.length)),
       h('a', { class: 'btn sec', href, 'data-key': 'open' }, ui('center_open')),
+      card?.asked && part(ui('center_asked'), askedText(card.asked)),
+      card?.steps && part(ui('center_subagent_did'), stepList(card.steps)),
+      card?.said && part(ui('center_subagent_said'), saidText(card.said)),
+      nothing && words(ui(details.failed ? 'center_subagent_unread' : 'center_subagent_did_unknown')),
+      details && !details.over && !details.data && !q && h('p', { class: 'center-line', role: 'status' }, ui('center_subagent_reading')),
+      (todo || tasks?.length > 0) && todoPanel(todo || countOf(tasks), tasks),
+      (crew || ended?.length > 0) && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')),
+        crew ? crewPanel({ machine, session }, all, all === crew.shown || all.length > CREW_MOST ? crew.shown.length + crew.more : all.length) : crewPanel({ machine, session }, ended, ended.length)),
+      card && figures([['model', [card.model, card.effort].filter(Boolean).join(' · ')], ['context', card.context && contextText(card.context)]]),
     ]));
     if (held && !panel.contains(document.activeElement)) panel.querySelector('h2')?.focus();
   }
@@ -3140,20 +3319,46 @@ export function center() {
     air.follow();
   }
   document.addEventListener('visibilitychange', seen);
-  input.value = centerDrafts.get('') || '';
+  centerScreen = {
+    sent(k) { if (k === draftKey()) input.value = ''; },
+    ended(text, bad) {
+      say(text, bad);
+      input.value = centerDrafts.get(draftKey()) || '';
+      draw();
+    },
+  };
+  const screenOf = centerScreen;
+  cards = globalThis.history?.state?.cards || [];
+  if (cards.length) {
+    // Back from a conversation opened in it: the card as it was.
+    const { machine, session, agent, one } = cards.at(-1);
+    chosen = { machine, session, ...(agent && { agent }) };
+    person = one || null;
+    details = was?.details || null;
+  }
+  input.value = centerDrafts.get(draftKey()) || '';
   draw();
   const stopTick = every(30000, () => {
-    // What a chosen subagent does goes on without the list saying so.
-    if (document.visibilityState === 'visible' && details && ['running', 'waiting'].includes(details.data?.subagent?.state)) details.wanted = null;
+    // What the chosen one does goes on without the list saying so.
+    const works = chosen && ['needs_you', 'working'].includes(stateOf(findSession(chosen.machine, chosen.session).session));
+    if (document.visibilityState === 'visible' && details && (chosen.agent ? ['running', 'waiting'].includes(details.data?.subagent?.state) : works)) details.wanted = null;
     draw();
   });
-  return { machines: () => draw(true), messages: heard, leave() {
-    left = true;
-    picker?.close();
-    stopTick();
-    air.clear();
-    document.removeEventListener('visibilitychange', seen);
-  } };
+  return { machines: () => draw(true), messages: heard, back,
+    keep: () => ({ before, wholeTodo, wholeCrew, wholeText: [...wholeText], search: search.value, details: details && { ...details, wanted: null } }),
+    focusReturn() {
+      if (!cards.length) return false;
+      panel.querySelector('h2')?.focus();
+      return true;
+    },
+    leave() {
+      left = true;
+      if (centerScreen === screenOf) centerScreen = null;
+      picker?.close();
+      stopTick();
+      air.clear();
+      document.removeEventListener('visibilitychange', seen);
+    } };
 }
 
 // What the agent said so that a question can be answered away from its
@@ -4146,7 +4351,7 @@ function findQueued(returned, shown, at) {
   return now[was.indexOf(at) - gone] ?? -1;
 }
 
-export function conversation(machineId, sessionId, { backHref = '#/', backLabel = ui('back_to_center'), closeHref = backHref } = {}) {
+export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
@@ -4246,7 +4451,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {},
       tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
@@ -5084,7 +5289,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       await request('api/close', { machine: machineId, session: sessionId });
       if (left) return;
       sheet.close();
-      location.hash = closeHref;
+      goBack();
     });
   }
 
@@ -5562,7 +5767,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         h('span', { class: 'tile' }, icon('inbox')),
         h('h2', {}, 'This session isn’t there'),
         h('p', {}, `It ended, or it was closed on ${machine?.name || 'its machine'}.`),
-        h('a', { class: 'btn', href: backHref }, icon('back'), backLabel)));
+        backLink(origin(), origin().label)));
     }
     drawChrome();
   }
@@ -5697,6 +5902,13 @@ function machinesScreen() {
       const data = await request('api/open', { machine: machine.id, cwd: pick.path });
       if (left) return;
       if (!data?.session) throw new Error(`${machine.name} didn't say which session it started.`);
+      // Opened to choose a folder for what the Command center has written: it
+      // waits in that session's composer, unsent.
+      const text = history.state?.carries && centerDrafts.get('');
+      if (text?.trim()) {
+        state.unsent.set(key(machine.id, data.session), [text]);
+        centerDrafts.delete('');
+      }
       location.hash = sessionHref(machine.id, data.session);
       return;
     } catch (error) {
@@ -6429,7 +6641,7 @@ export function botsScreen(root, texts, target) {
   const chips = h('span', { class: 'chips' });
   const gear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': t('settings'), onclick: openSettings }, icon('gear'));
   const header = h('header', { class: 'convhead' },
-    h('a', { class: 'back', href: '#/all-bots', 'aria-label': t('back') }, icon('back')),
+    backLink(origin(['bots', target.machine, target.bot])),
     h('div', { class: 'tw' }, title, chips), gear);
   const notice = h('div', {});
   const list = h('div', { class: 'scroll col bot-list' });
@@ -6728,7 +6940,10 @@ export function botsScreen(root, texts, target) {
     const heading = h('h1', { tabindex: '-1' }, t('settings_title'));
     // Once deleted, the Bots tab reads the machine again; nothing here depends on that read.
     // Its page replaces this bot's in the history: Back never reopens a bot the machine no longer lists.
-    const removal = t('delete') && botDeleteControl(t, () => ({ machine: machineId, botId }), () => { location.replace('#/all-bots'); });
+    const removal = t('delete') && botDeleteControl(t, () => ({ machine: machineId, botId }), () => {
+      here = null; // nor does the way back lead to a bot that is gone
+      location.replace('#/all-bots');
+    });
     root.replaceChildren(
       h('header', { class: 'navbar' }, h('button', { class: 'back', type: 'button', 'aria-label': bot.name, onclick: closeSettings }, icon('back')), heading, h('span', { class: 'pad' })),
       h('main', {}, h('div', { class: 'scroll bot-scroll' }, h('section', { class: 'bot-history' },
@@ -7566,6 +7781,12 @@ function boot() {
     view?.revive?.();
   });
   window.addEventListener('hashchange', () => route());
+  // Between entries of one screen only that screen moves.
+  window.addEventListener('popstate', () => {
+    if ((location.hash || '#/') !== here?.href || !history.state?.id) return;
+    here.id = history.state.id;
+    view?.back?.();
+  });
   window.addEventListener('beforeunload', (event) => {
     if ([...state.profileEdits.values()].some(isEdited)) event.preventDefault();
   });

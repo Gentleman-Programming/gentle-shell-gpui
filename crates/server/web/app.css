@@ -300,7 +300,9 @@ h1:focus { outline: none }
 .center-note { margin: var(--gutter) 0; font-size: var(--tab-size); overflow-wrap: anywhere }
 .center-note:not(.err) { color: var(--muted) }
 .center-note:empty { display: none }
-.center-panel:not([hidden]) { display: grid; gap: var(--gap); margin: var(--gap) 0; padding: var(--inset); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--panel-radius); min-width: 0 }
+/* What it says is anyone's: a long word (an address, a hash, a path) breaks, in
+   its buttons too, and one column no wider than the card holds all of it. */
+.center-panel:not([hidden]) { display: grid; gap: var(--gap); margin: var(--gap) 0; padding: var(--inset); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--panel-radius); min-width: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere }
 .center-panel h2 { font-size: var(--title-size); overflow-wrap: anywhere }
 .center-facts, .center-line { font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
 .center-panel .path { min-width: 0 }
@@ -352,6 +354,9 @@ h1:focus { outline: none }
 .subagent-steps li > :nth-child(2) { flex: none }
 .subagent-steps .running > :last-child { color: var(--petal) }
 .subagent-steps .failed > :last-child { color: var(--error) }
+.center-panel .clamped { max-height: 15em; overflow: hidden }
+.center-panel .said { white-space: pre-wrap }
+.center-panel .center-back { justify-self: start; min-width: 44px; max-width: 100% }
 .center-plan { display: grid; gap: var(--gutter); min-width: 0 }
 .center-plan h3 { display: flex; justify-content: space-between; gap: var(--gap); font-size: var(--tab-size) }
 .ask-about { display: grid; gap: 2px; font-size: var(--tab-size); overflow-wrap: anywhere }
@@ -686,7 +691,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
    (the keyboard up, a phone on its side): the composer stays in sight and the
    cards scroll inside themselves. */
 .asks { flex: 0 1 auto; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 max(var(--gap), calc((100% - var(--col)) / 2)); display: grid; gap: var(--gutter) }
-.ask { display: grid; gap: var(--gap); padding: var(--inset); border-radius: var(--panel-radius); background: var(--surface); border: 1px solid color-mix(in srgb, var(--warning) 42%, transparent) }
+.ask { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: var(--gap); padding: var(--inset); border-radius: var(--panel-radius); background: var(--surface); border: 1px solid color-mix(in srgb, var(--warning) 42%, transparent) }
 .ask .qh { display: flex; align-items: center; gap: 6px; font-size: var(--meta-size); font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--warning) }
 .ask .q { font-size: var(--title-size); font-weight: 650; line-height: 1.3; overflow-wrap: anywhere }
 .ask .msg { color: var(--muted); font-size: var(--tab-size); white-space: pre-wrap; overflow-wrap: anywhere }

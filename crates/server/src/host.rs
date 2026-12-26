@@ -56,6 +56,7 @@ use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
 use crate::hub::details::{Told, dialog};
 use crate::hub::letters;
+use crate::hub::recent;
 use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
@@ -1074,7 +1075,7 @@ fn run_summary(state: &State, run: Option<&Run>) -> (Value, Option<Activity>) {
     (summary, live.map(|session| session.activity))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
@@ -1110,6 +1111,7 @@ struct AgentState {
     file: Option<String>,
     name: Option<String>,
     busy: bool,
+    data: Value,
 }
 
 /// What starting a session's agent takes.
@@ -1604,13 +1606,27 @@ impl Server {
             .spawn(move || {
                 if let Some(server) = server.upgrade() {
                     server.remember_file(&id);
+                    server.ask_context(&id);
                 }
             });
     }
 
+    /// Ask session `id`'s agent how much of its context is used: what it told
+    /// before this server heard it isn't known otherwise. Its answer is heard
+    /// with the rest ([`Told::note`]).
+    fn ask_context(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(process) = state.session(id).and_then(|found| found.process.clone()) {
+            let _ = process.relay(json!({"type": "get_session_stats"}));
+        }
+    }
+
     /// [`Self::remember_file_later`], waiting for the answer here.
     fn remember_file(self: &Arc<Self>, id: &str) {
-        let Some(AgentState { file, name, .. }) = self.read_agent_state(id) else {
+        let Some(AgentState {
+            file, name, data, ..
+        }) = self.read_agent_state(id)
+        else {
             return;
         };
         let mut state = self.state.lock().unwrap();
@@ -1619,9 +1635,9 @@ impl Server {
         };
         let renamed = name.is_some_and(|name| session.rename(&name));
         let another = file.is_some() && session.session_file != file;
-        if file.is_some() {
-            session.told.file(another && session.session_file.is_some());
-        }
+        let unlisted =
+            file.is_some() && session.told.file(another && session.session_file.is_some());
+        session.told.state(&data);
         if another {
             session.session_file = file;
             self.intercom.look_again(id);
@@ -1629,7 +1645,7 @@ impl Server {
             return;
         }
         state.persist(&self.saved_path());
-        if renamed {
+        if renamed || unlisted {
             state.announce();
         }
         crate::intercom::settle(self);
@@ -1655,6 +1671,7 @@ impl Server {
                 file: response.data["sessionFile"].as_str().map(str::to_string),
                 name: response.data["sessionName"].as_str().map(str::to_string),
                 busy: response.data["isStreaming"] == true || response.data["isCompacting"] == true,
+                data: response.data,
             }),
             Err(error) => {
                 eprintln!("session {id}: could not read its conversation file: {error:#}");
@@ -2754,9 +2771,24 @@ impl Server {
                 id,
                 command,
             } if command["type"] == "get_session_details" => {
+                // Before this server heard it, only its file says: read once.
+                let file = {
+                    let mut state = self.state.lock().unwrap();
+                    let found = state.session(&session).ok_or(NO_SESSION)?;
+                    found.sync_work();
+                    let wanted = command["subagent"].is_null() && found.told.wants_past();
+                    found.session_file.clone().filter(|_| wanted)
+                };
+                let past = file.and_then(|file| Some((recent::past(&file)?, file)));
                 let mut state = self.state.lock().unwrap();
                 let found = state.session(&session).ok_or(NO_SESSION)?;
                 found.sync_work();
+                if let Some((past, file)) = past
+                    && found.told.wants_past()
+                    && found.session_file.as_ref() == Some(&file)
+                {
+                    found.told.remember(past);
+                }
                 let question = found.questions.first().and_then(|(request, _)| {
                     let title = match &request.method {
                         UiMethod::Select { title, .. }
@@ -2767,11 +2799,11 @@ impl Server {
                     };
                     Some((request.id.as_str(), title.as_str()))
                 });
-                let (at_work, awake) = (found.at_work(), found.awake());
+                let at_work = found.at_work();
                 let data = match command["subagent"].as_str() {
-                    Some(id) => found.told.subagent(id, at_work, awake),
+                    Some(id) => found.told.subagent(id, at_work),
                     None => {
-                        let mut details = found.told.details(at_work, awake, question);
+                        let mut details = found.told.details(at_work, question);
                         let asked = found.questions.first();
                         if let Some(dialog) = asked.and_then(|(request, _)| dialog(request)) {
                             details["dialog"] = dialog;
@@ -3676,7 +3708,9 @@ impl Server {
         // is never slept on, since resuming a stale one would bring back the
         // wrong conversation.
         let probe_started = Instant::now();
-        let AgentState { file, name, busy } = match self.read_agent_state(id) {
+        let AgentState {
+            file, name, busy, ..
+        } = match self.read_agent_state(id) {
             Some(remembered) => remembered,
             None => {
                 // The RPC helper reports errors without a typed timeout;

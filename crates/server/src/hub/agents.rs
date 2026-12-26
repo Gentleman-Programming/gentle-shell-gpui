@@ -3,13 +3,18 @@
 //! about. All of it comes from what its server already hears, the widget and
 //! the Desktop event Gentle Shell tells them with: nothing is asked for.
 
-use gentle_core::activity::{self, Activity, AgentTask, ThreadItem, is_active_status};
+use gentle_core::activity::{
+    self, Activity, AgentTask, Progress, ProjectedProgress, ThreadItem, helper_progress,
+    is_active_status, known_cost, model_effort,
+};
 use gentle_core::command_center::{AgentNumbers, one_line, subagents_shown};
 use gentle_core::tools;
-use pi_rpc::desktop_rpc::{DesktopRecord, WIDGET_KEY, decode_payload};
+use pi_rpc::desktop_rpc::{DesktopAgent, DesktopRecord, WIDGET_KEY, decode_payload};
 use serde_json::{Value, json};
 
 use super::details::said;
+use super::recent::checked_steps;
+use crate::host::now_ms;
 
 /// Gentle Shell's widget with its subagents.
 const WIDGET: &str = "gentle-agents";
@@ -38,9 +43,9 @@ const NEEDS: [&str; 3] = ["nothing", "turn", "answer"];
 /// What is known of the subagents of a conversation.
 #[derive(Default)]
 pub struct Agents {
-    /// The ones the Desktop event lists, each with its agent and status. Once
-    /// it came it says who there is, as in the app; until then the widget does.
-    listed: Option<Vec<[String; 3]>>,
+    /// The ones the Desktop event lists. Once it came it says who there is, as
+    /// in the app; until then the widget does.
+    listed: Option<Vec<DesktopAgent>>,
     live: Option<Activity>,
     numbers: AgentNumbers,
     /// The tasks given to `subagent_run`: by call until it says which subagent
@@ -56,6 +61,8 @@ struct Helper<'a> {
     agent: &'a str,
     status: &'a str,
     live: Option<&'a AgentTask>,
+    /// The model it runs on and what it spent: only the event says.
+    listed: Option<&'a DesktopAgent>,
 }
 
 impl Agents {
@@ -72,6 +79,7 @@ impl Agents {
                     return false;
                 };
                 told.tasks.iter_mut().for_each(trim);
+                self.keep_threads(&mut told);
                 self.stop_missing(&told);
                 self.live = Some(activity::retain_finished(self.live.take(), Some(told)));
             }
@@ -86,8 +94,7 @@ impl Agents {
                 let Ok(list) = event.agents_update() else {
                     return false;
                 };
-                let agents = list.agents.into_iter();
-                self.listed = Some(agents.map(|one| [one.id, one.agent, one.status]).collect());
+                self.listed = Some(list.agents);
             }
             Some("tool_execution_start") if record["toolName"] == "subagent_run" => {
                 let task = ["prompt", "task"]
@@ -131,6 +138,27 @@ impl Agents {
         changed
     }
 
+    /// To fit its widget, Gentle Shell empties the threads of the ones that
+    /// ended first: what was heard of one until then is still what it did.
+    fn keep_threads(&mut self, told: &mut Activity) {
+        for task in &mut told.tasks {
+            let live = self.live.iter_mut().flat_map(|live| &mut live.tasks);
+            let mut before = live.filter(|before| before.summary.id == task.summary.id);
+            if task.thread.items.is_empty()
+                && let Some(before) = before.next()
+            {
+                task.thread.dropped = before.thread.dropped;
+                task.thread.items = std::mem::take(&mut before.thread.items);
+                if !task.summary.is_active() {
+                    // How a tool under way then went isn't known.
+                    let under_way =
+                        |item: &ThreadItem| matches!(item, ThreadItem::Tool { running: true, .. });
+                    task.thread.items.retain(|item| !under_way(item));
+                }
+            }
+        }
+    }
+
     /// The ones at work that the widget no longer has were stopped: it leaves
     /// out only ended ones, until the extensions are reloaded. That cancels
     /// them after its last word, and starts with an empty list. How one ended
@@ -143,11 +171,11 @@ impl Agents {
                 continue;
             }
             let mut listed = self.listed.iter_mut().flatten();
-            let ended = listed.find(|[of, ..]| of == id).map(|[_, _, status]| {
-                if is_active_status(status) {
-                    *status = "cancelled".into();
+            let ended = listed.find(|one| one.id == *id).map(|one| {
+                if is_active_status(&one.status) {
+                    one.status = "cancelled".into();
                 }
-                status.clone()
+                one.status.clone()
             });
             task.summary.status = ended.unwrap_or_else(|| "cancelled".into());
         }
@@ -173,11 +201,12 @@ impl Agents {
         let mut helpers: Vec<Helper> = match &self.listed {
             Some(listed) => listed
                 .iter()
-                .map(|[id, agent, status]| Helper {
-                    id,
-                    agent,
-                    status,
-                    live: live.clone().find(|task| task.summary.id == *id),
+                .map(|one| Helper {
+                    id: &one.id,
+                    agent: &one.agent,
+                    status: &one.status,
+                    live: live.clone().find(|task| task.summary.id == one.id),
+                    listed: Some(one),
                 })
                 .collect(),
             None => live
@@ -186,6 +215,7 @@ impl Agents {
                     agent: &task.summary.agent,
                     status: &task.summary.status,
                     live: Some(task),
+                    listed: None,
                 })
                 .collect(),
         };
@@ -261,7 +291,12 @@ impl Agents {
             about["asked"] = json!(asked);
         }
         if let Some(live) = one.live {
-            about["steps"] = live.thread.items.iter().filter_map(step).collect();
+            let steps: Vec<Value> = live.thread.items.iter().filter_map(step).collect();
+            // It used tools that aren't here: what it did isn't known, rather
+            // than nothing.
+            if !steps.is_empty() || live.summary.tool_calls == 0 {
+                about["steps"] = steps.into();
+            }
             if live.thread.dropped > 0 {
                 about["cut"] = json!(true);
             }
@@ -276,7 +311,53 @@ impl Agents {
         if let Some(text) = text {
             about["said"] = json!(text);
         }
+        figures(&one, &mut about);
         Some(about)
+    }
+}
+
+/// Put in `about` the model, the spending, the time and the progress of
+/// `one`, each only when it is known, by the app's rules.
+fn figures(one: &Helper, about: &mut Value) {
+    let live = one.live.map(|live| &live.summary);
+    let progress = one.listed.map_or_else(
+        || Progress {
+            turns: live.map(|live| live.turns),
+            tool_calls: live.map(|live| live.tool_calls),
+            step: None,
+        },
+        |listed| {
+            let projected = ProjectedProgress {
+                active: is_active_status(one.status),
+                step: "",
+                turns: listed.turns,
+                tool_calls: listed.tool_calls,
+                active_tool: None,
+            };
+            helper_progress(projected, live)
+        },
+    );
+    let listed = one.listed;
+    let model = listed.and_then(|one| model_effort(one.model.as_deref(), one.thinking.as_deref()));
+    let cost = listed.and_then(|listed| known_cost(one.status, listed.usage.cost));
+    // The widget may leave them out, which reads as none.
+    let told = |count: Option<u64>| count.filter(|count| *count > 0).map(Value::from);
+    let known = [
+        ("model", model.map(Value::from)),
+        ("tokens", listed.map(|one| one.usage.total.into())),
+        ("cost", cost.map(Value::from)),
+        (
+            "elapsed",
+            live.and_then(|live| live.elapsed_ms(now_ms()))
+                .map(Value::from),
+        ),
+        ("turns", told(progress.turns)),
+        ("toolCalls", told(progress.tool_calls)),
+    ];
+    for (name, value) in known {
+        if let Some(value) = value {
+            about[name] = value;
+        }
     }
 }
 
@@ -423,21 +504,26 @@ pub fn checked_about(about: &Value) -> Option<Value> {
         ("asked", ASKED_LETTERS),
         ("said", SAID_LETTERS),
         ("failure", WHY_LETTERS),
+        ("model", NAME_LETTERS),
     ] {
         if let Some(text) = said(&about[name], most) {
             checked[name] = json!(text);
         }
     }
-    if let Some(steps) = about["steps"].as_array() {
-        let steps = steps.iter().take(STEPS).filter_map(|step| {
-            let state = step["state"].as_str();
-            let state = state.filter(|state| ["running", "failed", "done"].contains(state))?;
-            Some(json!({"text": said(&step["text"], STEP_LETTERS)?, "state": state}))
-        });
-        checked["steps"] = steps.collect();
+    let steps = &about["steps"];
+    if steps.is_array() {
+        checked["steps"] = checked_steps(steps).into();
         if about["cut"] == true {
             checked["cut"] = json!(true);
         }
+    }
+    for name in ["tokens", "elapsed", "turns", "toolCalls"] {
+        if let Some(count) = about[name].as_u64() {
+            checked[name] = json!(count);
+        }
+    }
+    if let Some(cost) = about["cost"].as_f64().filter(|cost| *cost >= 0.) {
+        checked["cost"] = json!(cost);
     }
     Some(checked)
 }

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::agents::{self, Agents};
 use super::letters::Letters;
+use super::recent::{self, Recent};
 
 /// The most letters of each text: the task under way and a failure go in the
 /// list, to every client on each change; the rest only for one session.
@@ -62,6 +63,10 @@ pub struct Told {
     agents_rev: u64,
     /// What it, its subagents and the user told each other since the last list.
     letters: Letters,
+    /// What it was last asked, did and said.
+    recent: Recent,
+    /// What its conversation file says of before it was heard, once read.
+    past: Option<Value>,
     /// Why its last turn failed.
     failed: Option<String>,
     /// The ask tool calls under way, by call, with what they were given.
@@ -87,6 +92,7 @@ impl Told {
                 ..Self::default()
             };
         } else {
+            self.recent.hears(record);
             self.news |= self.hears(record);
             if self.agents.hears(record) {
                 self.agents_rev += 1;
@@ -214,12 +220,32 @@ impl Told {
     /// The file of its conversation was read: `another` than the one known, or
     /// that one, or the first. Unless it said so itself, its to-do and its
     /// subagents were the other's. A change it said is over either way: it
-    /// says nothing of a later one.
-    pub fn file(&mut self, another: bool) {
-        if !std::mem::take(&mut self.moved) && another {
+    /// says nothing of a later one. Whether it forgot them.
+    pub fn file(&mut self, another: bool) -> bool {
+        let left = !std::mem::take(&mut self.moved) && another;
+        if left {
             self.todo = None;
             self.agents = Agents::default();
+            self.recent = Recent::default();
+            self.past = None;
         }
+        left
+    }
+
+    /// Its agent's answer to `get_state`.
+    pub fn state(&mut self, state: &Value) {
+        self.recent.state(state);
+    }
+
+    /// Whether its conversation file is still to be read: never the one of a
+    /// conversation it left.
+    pub fn wants_past(&self) -> bool {
+        self.past.is_none() && !self.moved
+    }
+
+    /// What [`recent::past`] read.
+    pub fn remember(&mut self, past: Value) {
+        self.past = Some(past);
     }
 
     /// What the list says of it: its to-do while it is `running`, why it
@@ -239,16 +265,18 @@ impl Told {
         listed
     }
 
-    /// All of it: its tasks while it is `running`, its subagents while it is
-    /// `awake`, and what was said about the open question, the dialog `id`
-    /// with that `title`.
-    pub fn details(&self, running: bool, awake: bool, question: Option<(&str, &str)>) -> Value {
-        let mut details = json!({});
-        if awake {
-            details["subagents"] = self.agents.all(running).into();
-        }
-        if let Some((_, tasks)) = self.todo.as_ref().filter(|_| running) {
+    /// All of it, also while it rests or sleeps, when nothing of it is at work
+    /// (`running`): what it was asked, did and said, its tasks, its subagents,
+    /// and what was said about the open question, the dialog `id` with that
+    /// `title`.
+    pub fn details(&self, running: bool, question: Option<(&str, &str)>) -> Value {
+        let mut details = Value::Object(self.recent.details(running));
+        details["subagents"] = self.agents.all(running).into();
+        if let Some((_, tasks)) = &self.todo {
             details["todo"] = tasks.clone();
+        }
+        if let Some(past) = &self.past {
+            recent::fill(&mut details, past);
         }
         if let Some((id, title)) = question
             && let Some(about) = self.about(title)
@@ -259,9 +287,9 @@ impl Told {
         checked(&details)
     }
 
-    /// What its subagent `id` is about, while it is `awake`.
-    pub fn subagent(&self, id: &str, running: bool, awake: bool) -> Value {
-        let about = self.agents.about(id, running).filter(|_| awake);
+    /// What its subagent `id` is about.
+    pub fn subagent(&self, id: &str, running: bool) -> Value {
+        let about = self.agents.about(id, running);
         about.map_or_else(|| json!({}), |about| checked(&json!({"subagent": about})))
     }
 
@@ -397,7 +425,7 @@ fn checked_dialog(dialog: &Value) -> Option<Value> {
 /// them, each text cut but its dialog's, and nothing in place of what doesn't
 /// come.
 pub fn checked(details: &Value) -> Value {
-    let mut checked = json!({});
+    let mut checked = Value::Object(recent::checked(details));
     let tasks = details["todo"].as_array().into_iter().flatten();
     let tasks: Vec<Value> = tasks
         .filter_map(|task| {

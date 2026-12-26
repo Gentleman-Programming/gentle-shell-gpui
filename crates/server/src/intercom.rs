@@ -656,7 +656,8 @@ fn undo(server: &Arc<Server>, address: IpAddr) -> Result<(), Failed> {
     if let Some(name) = machine {
         let saved = server.intercom.save();
         let forgotten = forget(server, &name);
-        if forgotten.is_ok() {
+        // Kept until it is saved too, so asking again does what is left.
+        if forgotten.is_ok() && saved.is_ok() {
             server
                 .intercom
                 .inner
@@ -1263,7 +1264,7 @@ pub(crate) fn settle(server: &Arc<Server>) {
         }
         inner.settling = true;
     }
-    apart("intercom-sessions", server, |server| {
+    let started = apart("intercom-sessions", server, |server| {
         let mut tries = 0;
         loop {
             let settled = reach(&server);
@@ -1285,6 +1286,9 @@ pub(crate) fn settle(server: &Arc<Server>) {
         let _work = server.intercom.work.lock().unwrap();
         close_unneeded(&server);
     });
+    if !started {
+        server.intercom.inner.lock().unwrap().settling = false;
+    }
 }
 
 /// Ask every session's agent to be as reachable as the links say, all at
@@ -1348,9 +1352,10 @@ fn reach(server: &Arc<Server>) -> bool {
                 Err(why) => {
                     eprintln!("intercom: session {}: {why}", session.id);
                     gone |= why == NO_DAEMON;
-                    settled &= !on;
-                    if on {
+                    // Its reach ended with the intercom.
+                    if on || why != NO_DAEMON {
                         // What it was asked before still holds: asked again.
+                        settled = false;
                         continue;
                     }
                     None
@@ -1592,12 +1597,18 @@ fn log(what: &str, done: Result<(), Failed>) {
     }
 }
 
-fn apart(name: &str, server: &Arc<Server>, work: impl FnOnce(Arc<Server>) + Send + 'static) {
+/// Do `work` on a thread of its own; whether it started.
+fn apart(
+    name: &str,
+    server: &Arc<Server>,
+    work: impl FnOnce(Arc<Server>) + Send + 'static,
+) -> bool {
     let server = server.clone();
-    if let Err(error) = std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name(name.into())
-        .spawn(move || work(server))
-    {
+        .spawn(move || work(server));
+    if let Err(error) = &started {
         eprintln!("intercom: {error}");
     }
+    started.is_ok()
 }

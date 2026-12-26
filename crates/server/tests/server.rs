@@ -5834,13 +5834,35 @@ impl Told {
     }
 }
 
+/// Its agent went to another conversation on its own: once its file says so,
+/// the list no longer shows the subagents of the one it left.
+#[test]
+fn phone_access_unlists_the_subagents_of_a_conversation_its_file_left() {
+    let mut told = Told::new("webfile");
+    let named = told.scratch.project().join("project/file-name");
+    std::fs::write(&named, "other").unwrap();
+    told.does(json!({"type": "settle"}));
+    knows_conversation(&told.scratch, "other.jsonl");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_say(json!([subagent("w1", "worker", "completed", 1, json!({}))])),
+    ]);
+    // Its file is read once the list already said it settled.
+    told.does(json!({"type": "slow-state"}));
+    told.does(json!({"type": "settle"}));
+    told.listed(|session| session["state"] == "idle" && session["subagents"].is_object());
+    told.listed(|session| session["subagents"].is_null());
+    assert_eq!(told.details(), json!({}));
+}
+
 fn todo_result(tasks: Value) -> Value {
     json!({"type": "tool_execution_end", "toolCallId": "t", "toolName": "todo", "isError": false,
         "result": {"content": [], "details": {"gentleTodo": {"tasks": tasks}}}})
 }
 
 /// The list says how far a running session's to-do is and the task it does
-/// now, cut; all of it comes only when asked, and never once it stopped.
+/// now, cut, and never once it stopped; all of it comes only when asked, at
+/// rest too, as its card on the desktop has it.
 #[test]
 fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_asked() {
     let mut told = Told::new("webtodo");
@@ -5852,9 +5874,9 @@ fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_ask
         {"id": 4, "title": "Not now", "status": "dropped"},
         {"id": 5, "title": "Guide", "status": "pending"},
     ]);
-    // Before any run nobody works on it.
+    // Before any run nobody works on it: the list doesn't say it.
     told.emit(&[todo_result(tasks.clone())]);
-    assert_eq!(told.details(), json!({}));
+    assert_eq!(told.details()["todo"][0]["title"], "Find it");
     told.emit(&[json!({"type": "agent_start"})]);
     let listed = told.listed(|session| session["state"] == "working");
     let now = format!("{}…", "x".repeat(100));
@@ -5879,7 +5901,10 @@ fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_ask
     told.does(json!({"type": "settle"}));
     let idle = told.listed(|session| session["state"] == "idle");
     assert_eq!(idle.get("todo"), None);
-    assert_eq!(told.details(), json!({}));
+    assert_eq!(
+        told.details(),
+        json!({"todo": [{"title": "Find it", "status": "done"}]})
+    );
     // Another conversation has its own.
     told.does(json!({"type": "new_session"}));
     told.does(json!({"type": "run"}));
@@ -5939,7 +5964,8 @@ fn phone_access_forgets_what_a_session_said_only_once_it_changed_conversation() 
         told.listed(|session| session["todo"]["now"] == "New");
         told.does(json!({"type": "settle"}));
         told.listed(|session| session["state"] == "idle");
-        assert_eq!(told.details(), json!({}));
+        let new = json!([{"title": "New", "status": "in_progress"}]);
+        assert_eq!(told.details(), json!({"todo": new}), "only its own");
     }
 
     // The same through `/resume`, which waits for an idle session.
@@ -6401,9 +6427,10 @@ fn phone_access_tells_each_message_once_as_it_goes() {
 }
 
 /// The ones restored with the conversation count too, as on the desktop, and
-/// of one only the list tells, what it did isn't known. Asleep, none is told.
+/// of one only the list tells, what it did isn't known. Asleep, the list tells
+/// none, and the ones that ended come when asked for.
 #[test]
-fn phone_access_numbers_restored_subagents_and_says_none_of_a_session_asleep() {
+fn phone_access_numbers_restored_subagents_and_lists_none_of_a_session_asleep() {
     let mut told = Told::new("websubsold");
     told.emit(&[
         json!({"type": "agent_start"}),
@@ -6426,7 +6453,7 @@ fn phone_access_numbers_restored_subagents_and_says_none_of_a_session_asleep() {
     assert_eq!(
         old,
         json!({"subagent": {"id": "old", "name": "Worker 1", "agent": "worker 1",
-            "state": "finished", "needs": "nothing"}})
+            "state": "finished", "needs": "nothing", "tokens": 2, "cost": 0.0}})
     );
     told.emit(&[
         subagents_update(&[
@@ -6439,11 +6466,20 @@ fn phone_access_numbers_restored_subagents_and_says_none_of_a_session_asleep() {
     quiet();
     let asleep = hibernated(&told.client, &told.session);
     assert_eq!(asleep.get("subagents"), None);
-    assert_eq!(told.details(), json!({}));
+    let ended = told.details()["subagents"].clone();
+    let states: Vec<&Value> = ended
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| &one["state"])
+        .collect();
+    assert_eq!(states, ["finished", "finished"]);
+    let (_, still) = http((told.port, told.prefix.as_str()), "GET", &path, None, None);
+    assert_eq!(still, old);
 }
 
-/// What a sleeping session last planned is nobody's work now, and asking for
-/// it starts no agent.
+/// What a sleeping session last planned is nobody's work now, so the list
+/// doesn't say it, and asking for it starts no agent.
 #[test]
 fn phone_access_asks_for_details_without_waking_a_session() {
     let mut told = Told::new("webdetails");
@@ -6457,7 +6493,10 @@ fn phone_access_asks_for_details_without_waking_a_session() {
     let asleep = hibernated(&told.client, &told.session);
     assert_eq!(asleep.get("todo"), None);
     let started = agent_pids(&told.scratch).len();
-    assert_eq!(told.details(), json!({}));
+    assert_eq!(
+        told.details(),
+        json!({"todo": [{"title": "Find it", "status": "in_progress"}]})
+    );
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(agent_pids(&told.scratch).len(), started);
     let nobody = "/api/session-details?machine=this&session=nobody";
@@ -6465,6 +6504,273 @@ fn phone_access_asks_for_details_without_waking_a_session() {
         http((told.port, told.prefix.as_str()), "GET", nobody, None, None),
         (200, json!({"error": "there is no such session"}))
     );
+}
+
+/// A turn as an agent writes it: asked, a tool that ended, one that failed,
+/// one under way, and what it said between them.
+fn a_turn() -> [Value; 5] {
+    let call = |id: &str, name: &str, args: Value| json!({"type": "toolCall", "id": id, "name": name, "arguments": args});
+    [
+        json!({"role": "user", "timestamp": 10, "content": [{"type": "text",
+            "text": "Fix the build\n\nAttached files:\n- /up/log.txt"}]}),
+        json!({"role": "assistant", "timestamp": 11, "model": "big-1", "content": [
+            {"type": "text", "text": "Looking at **it**."},
+            call("c1", "read", json!({"path": "src/a.rs"})),
+            call("c2", "bash", json!({"command": "make"}))],
+            "usage": {"input": 100, "output": 20, "cacheRead": 3000, "cacheWrite": 0}}),
+        json!({"role": "toolResult", "toolCallId": "c1", "toolName": "read", "content": [], "timestamp": 12}),
+        json!({"role": "toolResult", "toolCallId": "c2", "toolName": "bash", "content": [],
+            "isError": true, "timestamp": 13}),
+        json!({"role": "assistant", "timestamp": 14, "model": "big-1", "content": [
+            {"type": "thinking", "thinking": "hidden thought"},
+            {"type": "text", "text": "One line is missing."},
+            call("c3", "edit", json!({"path": "src/a.rs"}))],
+            "usage": {"input": 100, "output": 50, "cacheRead": 4000, "cacheWrite": 0}}),
+    ]
+}
+
+fn a_turns_steps(last: Option<&str>) -> Value {
+    let mut steps = vec![
+        json!({"text": "Read src/a.rs", "state": "done"}),
+        json!({"text": "Bash make", "state": "failed"}),
+    ];
+    steps.extend(last.map(|state| json!({"text": "Edit src/a.rs", "state": state})));
+    steps.into()
+}
+
+/// The conversation file `name` of `scratch`'s project with `entries` in it.
+fn write_conversation(scratch: &Scratch, name: &str, entries: &[Value]) {
+    let mut text = format!("{}\n", json!({"type": "session", "version": 3, "id": "s"}));
+    let mut parent = Value::Null;
+    for (n, entry) in entries.iter().enumerate() {
+        let mut entry = entry.clone();
+        if entry.get("type").is_none() {
+            entry = json!({"type": "message", "message": entry});
+        }
+        entry["id"] = json!(format!("e{n}"));
+        entry["parentId"] = parent;
+        parent = entry["id"].clone();
+        text.push_str(&format!("{entry}\n"));
+    }
+    std::fs::write(scratch.project().join("project").join(name), text).unwrap();
+}
+
+/// The card of a session has what it was asked, what it does and did, what it
+/// said, and its model and context, while it works, at rest and asleep; what
+/// it left halfway isn't told as under way once it stopped.
+#[test]
+fn phone_access_says_what_a_session_was_asked_did_and_said() {
+    let mut told = Told::new("webcard");
+    let turn = a_turn().map(|message| json!({"type": "message_end", "message": message}));
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "thinking_level_changed", "level": "high"}),
+    ]);
+    told.emit(&turn);
+    told.listed(|session| session["state"] == "working");
+    let mut card = json!({"asked": "Fix the build", "said": "One line is missing.",
+        "steps": a_turns_steps(Some("running")), "model": "big-1", "effort": "high",
+        "context": {"tokens": 4150}});
+    assert_eq!(told.details(), card);
+    // What wakes it isn't anybody's words, and a compaction starts over.
+    told.emit(&[
+        json!({"type": "message_end", "message": {"role": "user", "content": "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue."}}),
+        json!({"type": "compaction_end"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle");
+    card["steps"] = a_turns_steps(None);
+    card.as_object_mut().unwrap().remove("context");
+    assert_eq!(told.details(), card);
+    quiet();
+    hibernated(&told.client, &told.session);
+    let started = agent_pids(&told.scratch).len();
+    assert_eq!(told.details(), card);
+    assert_eq!(agent_pids(&told.scratch).len(), started);
+}
+
+/// Wait until the server knows that a session's conversation is in `file`.
+fn knows_conversation(scratch: &Scratch, file: &str) {
+    let path = state_dir(scratch).join("sessions.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains(file)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{file} was never read"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What was said before the server heard it comes from the conversation file,
+/// awake and asleep, and never from the file of the one it left.
+#[test]
+fn phone_access_reads_the_card_of_a_session_from_its_file() {
+    let scratch = Scratch::new("webcardfile");
+    let mut entries = a_turn().to_vec();
+    entries.push(
+        json!({"type": "compaction", "timestamp": 15, "summary": "All", "firstKeptEntryId": "e0"}),
+    );
+    entries.push(json!({"role": "toolResult", "toolCallId": "t", "toolName": "todo", "content": [],
+        "details": {"gentleTodo": {"tasks": [{"title": "Find it", "status": "in_progress"}]}}, "timestamp": 16}));
+    write_conversation(&scratch, "conversation.jsonl", &entries);
+    let mut told = Told::with(scratch);
+    knows_conversation(&told.scratch, "conversation.jsonl");
+    // How much was used before a compaction says nothing of now.
+    let card = json!({"asked": "Fix the build", "said": "One line is missing.",
+        "steps": a_turns_steps(None), "model": "big-1",
+        "todo": [{"title": "Find it", "status": "in_progress"}]});
+    assert_eq!(told.details(), card);
+    quiet();
+    hibernated(&told.client, &told.session);
+    let started = agent_pids(&told.scratch).len();
+    assert_eq!(told.details(), card);
+    assert_eq!(agent_pids(&told.scratch).len(), started);
+
+    // It wakes and goes to another one, which says nothing yet.
+    std::fs::write(told.scratch.project().join("project/file-name"), "second").unwrap();
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle");
+    knows_conversation(&told.scratch, "second.jsonl");
+    assert_eq!(told.details(), json!({}));
+}
+
+/// The same card of a session on another machine, whatever else its server
+/// says; one that doesn't tell it yet leaves it out.
+#[test]
+fn phone_access_says_the_card_of_a_session_on_a_connected_machine() {
+    let card = json!({"asked": "Fix the build", "said": "One line is missing.",
+        "steps": a_turns_steps(None), "model": "big-1", "effort": "high",
+        "context": {"tokens": 4150, "window": 200_000},
+        "todo": [{"title": "Find it", "status": "done"}]});
+    let mut says = card.clone();
+    says["secret"] = json!("x");
+    says["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text": "Odd", "state": "odd"}));
+    for (name, is, data, wanted) in [
+        (
+            "webcardfar",
+            r#""state":"idle""#,
+            says.clone(),
+            card.clone(),
+        ),
+        (
+            "webcardnap",
+            r#""state":"idle","hibernated":true"#,
+            says,
+            card,
+        ),
+        ("webcardold", r#""state":"idle""#, json!({}), json!({})),
+    ] {
+        let scratch = Scratch::new(name);
+        let does = format!(
+            r#"*'"get_session_details"'*) printf '{{"type":"response","session":"s1","id":"%s","record":{{"type":"response","success":true,"data":%s}}}}\n' "$id" '{data}' ;;"#
+        );
+        let (_client, port, prefix) = host_over_ssh(&scratch, r#""closeUndo":true"#, is, &does);
+        let port = (port, prefix.as_str());
+        listed_idle(port, 1);
+        let path = "/api/session-details?machine=ssh%3A%2F%2Fme%40old&session=s1";
+        assert_eq!(http(port, "GET", path, None, None), (200, wanted), "{name}");
+    }
+}
+
+/// What one runs on, spent and took comes when it is asked for, only what is
+/// known, and what it did stays known once Gentle Shell drops it to save room.
+#[test]
+fn phone_access_says_what_a_subagent_spent_and_keeps_what_it_did() {
+    let mut told = Told::new("websubsfigures");
+    let worked = |status: &str, thread: Value, more: Value| {
+        let mut one = subagent("w", "worker", status, 5, json!({"thread": thread}));
+        one["summary"]
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        one
+    };
+    let update = |status: &str, cost: f64| {
+        let line = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 1,
+            "event": "agents_update", "data": {"agents": [{"id": "w", "agent": "worker",
+                "status": status, "model": "lab/big-1", "thinking": "high", "lastStep": status,
+                "turns": 3, "toolCalls": 7, "usage": {"total": 34_000, "cost": cost}}]}});
+        json!({"type": "extension_ui_request", "id": "u", "method": "setWidget",
+            "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]})
+    };
+    let tool = |path: &str, running: bool| {
+        json!({"kind": "tool", "name": "read",
+        "args": json!({"path": path}).to_string(), "running": running, "isError": false})
+    };
+    let about = |told: &Told| {
+        let path = format!(
+            "/api/session-details?machine=this&session={}&subagent=w",
+            told.session
+        );
+        http((told.port, told.prefix.as_str()), "GET", &path, None, None).1["subagent"].clone()
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        update("running", 0.0),
+        subagents_say(json!([worked(
+            "running",
+            json!({"items": [tool("a.rs", false), tool("b.rs", true)]}),
+            json!({"startedAt": 1000})
+        )])),
+    ]);
+    told.listed(|session| session["subagents"]["shown"][0]["state"] == "running");
+    let works = about(&told);
+    assert_eq!(works["model"], "lab/big-1 · high");
+    assert_eq!(
+        (&works["tokens"], &works["turns"], &works["toolCalls"]),
+        (&json!(34_000), &json!(3), &json!(7))
+    );
+    assert_eq!(works.get("cost"), None, "not known while it works");
+    assert!(
+        works["elapsed"].as_u64().is_some_and(|ms| ms > 1_000_000),
+        "{works}"
+    );
+    told.emit(&[
+        update("completed", 0.27),
+        subagents_say(json!([worked(
+            "completed",
+            json!({"items": []}),
+            json!({"startedAt": 1000, "endedAt": 26_000, "toolCalls": 7})
+        )])),
+    ]);
+    told.listed(|session| session["subagents"]["shown"][0]["state"] == "finished");
+    let done = about(&told);
+    assert_eq!(
+        (&done["cost"], &done["elapsed"]),
+        (&json!(0.27), &json!(25_000))
+    );
+    assert_eq!(
+        done["steps"],
+        json!([{"text": "Read a.rs", "state": "done"}])
+    );
+    // It used tools nobody here heard of: that isn't nothing.
+    told.does(json!({"type": "new_session"}));
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_say(json!([worked(
+            "completed",
+            json!({"items": []}),
+            json!({"toolCalls": 7})
+        )])),
+    ]);
+    told.listed(|session| session["subagents"].is_object());
+    let unknown = about(&told);
+    assert_eq!(
+        (
+            unknown.get("steps"),
+            unknown.get("model"),
+            unknown.get("tokens")
+        ),
+        (None, None, None)
+    );
+    assert_eq!(unknown["toolCalls"], 7);
 }
 
 /// A turn that ended in an error failed, with why, cut, until one ends well;
@@ -6661,6 +6967,38 @@ fn phone_access_answers_on_an_older_server_by_attaching() {
         http(port, "POST", "/api/answer", None, Some(&body)),
         (200, json!({"ok": true}))
     );
+}
+
+/// Two sessions of a machine may ask under the same id: answered at once, each
+/// phone hears of its own.
+#[test]
+fn phone_access_keeps_apart_the_answers_to_questions_of_the_same_id() {
+    let scratch = Scratch::new("webansboth");
+    let question = r#""state":"waiting","question":{"id":"q1","method":"confirm","title":"Go?"}"#;
+    let both = format!(r#"{question}}},{{"id":"s2","title":"Other","cwd":"/work",{question}"#);
+    // It says nothing until it has both.
+    let does = r#"*'"type":"answer"'*)
+      n=$((n+1))
+      if [ $n = 2 ]; then
+        printf '{"type":"resolved","session":"s1","id":"q1"}\n'
+        printf '{"type":"error","session":"s2","id":"q1","message":"it expired"}\n'
+      fi ;;"#;
+    let (_client, port, prefix) = host_over_ssh(&scratch, r#""answerListed":true"#, &both, does);
+    let port = (port, prefix.as_str());
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[1]["sessions"][1]["question"]["id"] != "q1" {}
+    let answer = |session: &str| {
+        let body =
+            json!({"machine": "ssh://me@old", "session": session, "id": "q1", "confirmed": true});
+        http(port, "POST", "/api/answer", None, Some(&body))
+    };
+    let (one, other) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| answer("s1"));
+        let other = scope.spawn(|| answer("s2"));
+        (one.join().unwrap(), other.join().unwrap())
+    });
+    assert_eq!(one, (200, json!({"ok": true})));
+    assert_eq!(other, (200, json!({"error": "it expired"})));
 }
 
 /// Another client closes the session just before its restart: that `detached`

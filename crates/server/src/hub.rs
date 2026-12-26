@@ -41,6 +41,7 @@ pub mod agents;
 pub mod center;
 pub mod details;
 pub mod letters;
+pub mod recent;
 
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
@@ -974,10 +975,11 @@ impl Hub {
     }
 
     /// What the Command center shows of `session` on `machine` beyond the
-    /// list: its to-do, its subagents, what was said about its question and the
-    /// question whole when the list has no room for it, or what its `subagent`
-    /// is about. Asked of that machine's server without attaching, so nothing wakes; an older one
-    /// refuses.
+    /// list: what it was asked, did and said, its model and context, its to-do,
+    /// its subagents, what was said about its question and the question whole
+    /// when the list has no room for it, or what its `subagent` is about.
+    /// Asked of that machine's server without attaching, so nothing wakes; an
+    /// older one refuses, or leaves out what it doesn't tell.
     pub fn session_details(
         &self,
         machine: &str,
@@ -1205,7 +1207,7 @@ impl Hub {
             peer.as_ref().is_some_and(|peer| peer.answers_listed)
         };
         let reply = if listed && takes {
-            link.ask(id, &message)?
+            link.ask(&answer_key(session, id), &message)?
         } else {
             self.viewer(machine, session)?.ask(id, &message)?
         };
@@ -1458,10 +1460,14 @@ fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
         }
         return;
     }
-    if let Some(id) = message["id"].as_str()
-        && let Some(waiter) = link.pending.lock().unwrap().remove(id)
-    {
-        let _ = waiter.send(message.clone());
+    if let Some(id) = message["id"].as_str() {
+        let mut pending = link.pending.lock().unwrap();
+        let answered = message["session"]
+            .as_str()
+            .and_then(|session| pending.remove(&answer_key(session, id)));
+        if let Some(waiter) = answered.or_else(|| pending.remove(id)) {
+            let _ = waiter.send(message.clone());
+        }
     }
 }
 
@@ -1560,6 +1566,12 @@ fn dispatch(
         }
     }
     pending.lock().unwrap().clear();
+}
+
+/// Where the answer to `session`'s question `id` waits among a machine's
+/// pending ids: another session's question may have the same id.
+fn answer_key(session: &str, id: &str) -> String {
+    format!("answer\n{session}\n{id}")
 }
 
 /// Where a Desktop request `request` waits for its answer among the
