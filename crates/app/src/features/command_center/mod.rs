@@ -626,6 +626,13 @@ impl CommandCenter {
         for of in chosen.chain(returned).filter(|of| of.talk == *from) {
             of.talk = to.clone();
         }
+        let own_words = self.own_words.iter_mut();
+        for words in own_words.filter(|words| words.talk == *from) {
+            words.talk = to.clone();
+            // Another one tells of it now, which may be starting yet.
+            words._agent = None;
+            words.ran = false;
+        }
         if let Some(note) = &mut self.note
             && note.later.as_ref() == Some(&from.key)
         {
@@ -658,20 +665,25 @@ impl CommandCenter {
             if self.entry(&talk.key).is_some() {
                 continue;
             }
-            let tab = self.agents.iter().find(|(_, agent)| {
-                agent.upgrade().is_some_and(|agent| {
-                    let agent = agent.read(cx);
-                    let served = agent.served().map(|id| (THIS_MACHINE, id));
-                    let at = agent.remote_session();
-                    let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
-                    served.or(at) == Some((machine, session))
-                })
-            });
-            if let Some(tab) = tab.map(|(tab, _)| tab.clone()) {
-                let to = self.talk(&tab, cx);
+            if let Some(to) = self.talk_in_tab(machine, session, cx) {
                 self.move_talk(&talk, &to);
             }
         }
+    }
+
+    /// The conversation of the tab that has `session` of `machine`, if one
+    /// does.
+    fn talk_in_tab(&self, machine: &str, session: &str, cx: &App) -> Option<Talk> {
+        let (tab, _) = self.agents.iter().find(|(_, agent)| {
+            agent.upgrade().is_some_and(|agent| {
+                let agent = agent.read(cx);
+                let served = agent.served().map(|id| (THIS_MACHINE, id));
+                let at = agent.remote_session();
+                let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
+                served.or(at) == Some((machine, session))
+            })
+        })?;
+        Some(self.talk(tab, cx))
     }
 
     /// The keyboard goes to the message being written.
@@ -1918,6 +1930,8 @@ impl CommandCenter {
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.given.remove(&at);
+                // It may have got its tab meanwhile.
+                let talk = this.talk_in_tab(&at.0, &at.1, cx).unwrap_or(talk);
                 this.not_answered(talk, question, answer, reply.is_some(), window, cx);
             });
         })
@@ -2032,21 +2046,30 @@ impl CommandCenter {
             self.go_to_next(next, window, cx);
             return;
         }
-        let of = talk.clone();
         self.own_words.push(OwnWords {
             ran: self.run(&talk.key, cx).0,
             behind: self.for_you.after(&talk.key).cloned().collect(),
-            _agent: self.agent(&talk.key).map(|agent| {
-                cx.observe_in(&agent, window, move |this, _, window, cx| {
-                    this.pass_own_words(&of, window, cx)
-                })
-            }),
+            _agent: self.watch_for_words(&talk, window, cx),
             talk: talk.clone(),
             list: question,
             text,
             more,
         });
         self.pass_own_words(&talk, window, cx);
+    }
+
+    /// Have the agent of `talk`, when it has one here, tell when the user's
+    /// words may go on.
+    fn watch_for_words(
+        &self,
+        talk: &Talk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Subscription> {
+        let (agent, of) = (self.agent(&talk.key)?, talk.clone());
+        Some(cx.observe_in(&agent, window, move |this, _, window, cx| {
+            this.pass_own_words(&of, window, cx)
+        }))
     }
 
     /// Give the user's words to the question of `talk` that asks for them.
@@ -2060,7 +2083,15 @@ impl CommandCenter {
             Some(agent) => {
                 let agent = agent.read(cx);
                 let gone = agent.stopped() || agent.conversation_shown() != talk.conversation;
-                (agent.question(), agent.is_running(), gone)
+                // Between two of its dialogs the feed may still have the list
+                // on record: that is no other question.
+                let record = agent.on_a_questionnaire();
+                let list = &self.own_words[at].list;
+                let asks = agent.question().filter(|asks| {
+                    asks.kind != QuestionKind::OpenSession
+                        || (Some(&asks.id) != record.as_ref() && asks.title != list.title)
+                });
+                (asks, agent.is_running(), gone)
             }
             None => {
                 let there = self.place(talk, cx) == Place::Here && !self.unreached(&talk.key, cx);
@@ -2097,11 +2128,16 @@ impl CommandCenter {
     }
 
     /// [`Self::pass_own_words`] for the sessions with no agent here to tell
-    /// when.
+    /// when. One whose tab was built has it from then on.
     pub fn follow_own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let listed = self.own_words.iter().filter(|w| w._agent.is_none());
         let listed: Vec<_> = listed.map(|words| words.talk.clone()).collect();
         for talk in listed {
+            let agent = self.watch_for_words(&talk, window, cx);
+            let mut own_words = self.own_words.iter_mut();
+            if let Some(words) = own_words.find(|words| words.talk == talk) {
+                words._agent = agent;
+            }
             self.pass_own_words(&talk, window, cx);
         }
     }

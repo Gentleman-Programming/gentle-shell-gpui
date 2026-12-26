@@ -197,6 +197,132 @@ fn own_words_go_on_with_the_command_center_left(cx: &mut TestAppContext) {
     assert!(again.is_empty(), "answered twice");
 }
 
+impl Home {
+    /// "on the moon" was written for the list of session `id` of `machine`.
+    fn wrote_for(&mut self, server: &Connection, id: &str) {
+        self.click("command-center-row-1");
+        self.click("command-center-message");
+        self.types("on the moon");
+        self.keys("enter");
+        assert_eq!(self.asked(server, "answer")["id"], "q1");
+        server.send(&relay::resolved(id, "q1")).unwrap();
+    }
+
+    /// The machine lists `info`, read with nothing drawn.
+    fn lists(&mut self, server: &Connection, info: SessionInfo) {
+        server.send(&relay::sessions(&[info])).unwrap();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            self.cx.run_until_parked();
+        }
+    }
+
+    /// The agent of the tab shown, with a backend that writes what it reads.
+    fn shown_agent(&mut self) -> usize {
+        let agent = self
+            .workspace
+            .read_with(&self.cx, |ws, _| ws.active_session().unwrap());
+        self.agents.push(agent);
+        let n = self.agents.len() - 1;
+        self.back(n);
+        n
+    }
+}
+
+/// The words for the list of a session whose tab is then opened go on from
+/// its agent, once: while it starts, and while its feed still has that
+/// question on record, they wait.
+#[gpui::test]
+fn own_words_follow_the_tab_that_is_built(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::reopened(cx, Vec::new());
+    let server = home.answers(THIS_MACHINE, None, &[asks("s", choice("q1"))]);
+    home.wrote_for(&server, "s");
+    home.at_tab(11);
+    home.lists(&server, listed("s", Activity::Working, Some("/srv/app")));
+    let n = home.shown_agent();
+    home.lists(&server, listed("s", Activity::Working, Some("/srv/app")));
+    home.attached(n, "s1", "Eleven", true);
+    let agent = home.agents[n].clone();
+    home.cx
+        .update(|_, cx| agent.update(cx, |agent, _| agent.open_feed()));
+    home.feed(n, [Incoming::Ui(feed_asks(2, "Where to?", "t1", false))]);
+    past_the_grace(&mut home.cx);
+    home.feed(n, [event(json!({"type": "tick"}))]);
+    home.back_home();
+    home.says("Passing on your words");
+    home.at_tab(11);
+
+    home.ask(n, "q2", write("Deploy: Where to?"));
+    assert_eq!(home.sent(n, 1), [json!(["q2", "on the moon"])]);
+    home.lists(&server, listed("s", Activity::Working, Some("/srv/app")));
+    home.back_home();
+    assert_eq!(home.sent(n, 1).len(), 1);
+    assert_eq!(home.message(), "");
+    home.quiet_about("didn't ask for your words");
+    home.quiet_about("command-center-returned");
+}
+
+/// The same for a session that no tab had, on another machine.
+#[gpui::test]
+fn own_words_follow_a_session_to_its_new_tab(cx: &mut TestAppContext) {
+    let (mut home, served) = Home::reopened(cx, vec![asks("far", choice("q1"))]);
+    // Tabs follow their sessions for real.
+    home.cx
+        .update(|_, cx| cx.remove_global::<InertTestBackend>());
+    let machine = served.1.fingerprint.clone();
+    let server = home.answers(&machine, None, &[asks("far", choice("q1"))]);
+    home.wrote_for(&server, "far");
+    let key = super::super::super::SessionKey::Detached {
+        machine,
+        session: "far".into(),
+    };
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.open_by_key(&key, window, cx)
+    });
+    assert_eq!(home.asked(&server, "attach")["session"], "far");
+    home.lists(&server, listed("far", Activity::Working, Some("/srv/app")));
+    let state = json!({"sessionId": "s9", "isStreaming": true});
+    server
+        .send(&relay::snapshot("far", json!([]), state, Vec::new()))
+        .unwrap();
+    home.lists(&server, listed("far", Activity::Working, Some("/srv/app")));
+    let asks = json!({"type": "extension_ui_request", "id": "q2", "method": "input",
+        "title": "Deploy: Where to?"});
+    server.send(&relay::event("far", asks)).unwrap();
+    let answer = home.asked(&server, "answer");
+    let words = UiAnswer::Value("on the moon".into());
+    assert_eq!(answer, relay::answer_to("far", "q2", &words));
+    home.back_home();
+    let again = home.asked_all(&server, "answer", 0);
+    assert!(again.is_empty(), "answered twice");
+    assert_eq!(home.message(), "");
+    home.quiet_about("didn't ask for your words");
+}
+
+/// When they can't go on in that tab, for its run ended, they come back with
+/// the name of their session, and put back they are for it.
+#[gpui::test]
+fn own_words_that_come_back_from_a_new_tab_say_whose(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::reopened(cx, Vec::new());
+    let server = home.answers(THIS_MACHINE, None, &[asks("s", choice("q1"))]);
+    home.wrote_for(&server, "s");
+    home.click("command-center-see-all");
+    home.at_tab(11);
+    let n = home.shown_agent();
+    home.attached(n, "s1", "Eleven", true);
+    home.lists(&server, listed("s", Activity::Working, Some("/srv/app")));
+    let settled = json!({"type": "agent_settled", "aborted": false});
+    home.feed(n, [event(settled)]);
+    home.back_home();
+    home.says(": It didn't ask for your words");
+    home.quiet_about("\": It didn't ask");
+    home.click("command-center-put-back");
+    home.redraw();
+    assert_eq!(home.message(), "on the moon");
+    assert!(!home.talks_to().contains("New session"));
+    assert!(home.sent(n, 0).is_empty());
+}
+
 /// What is known of a question that didn't come, refused or not told as it
 /// should, is asked again once, when the question is listed again.
 #[gpui::test]
