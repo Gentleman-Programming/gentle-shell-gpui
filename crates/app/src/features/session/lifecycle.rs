@@ -660,16 +660,19 @@ impl SessionView {
                         }
                     };
                     let followed = this.update(cx, |this, cx| {
-                        this.served = Some(id.clone());
-                        crate::features::remote::follow(
+                        let followed = crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
                                 machine: gentle_core::remote_machines::THIS_MACHINE.into(),
                                 machine_name: "This machine".into(),
-                                session: id,
+                                session: id.clone(),
                                 title,
                             },
                             cx,
-                        )
+                        );
+                        // Refused, it is another tab's: closing this one
+                        // must not end it.
+                        this.served = followed.is_ok().then_some(id);
+                        followed
                     });
                     match followed {
                         Err(_) => return,
@@ -2095,6 +2098,109 @@ mod tests {
         };
         assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
         assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Its server may answer an open with the session another tab was just
+    /// given: refused, the second tab neither claims it nor ends it when it
+    /// closes.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_refused_a_session_open_in_another_leaves_it_alone(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+        use crate::features::remote::{
+            MachineState, SessionRef, follow, reconnect, serve_this_machine, set_machine_state,
+        };
+        use gentle_core::remote_machines::THIS_MACHINE;
+        use std::io::{BufRead as _, Write as _};
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_tab_refused_a_session_open_in_another_leaves_it_alone",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("refused");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        // A server that answers every open with the session `one`.
+        let (sent, received) = std::sync::mpsc::channel();
+        let connect = || {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let sent = sent.clone();
+            std::thread::spawn(move || {
+                let mut answers = theirs.try_clone().unwrap();
+                for line in std::io::BufReader::new(theirs).lines() {
+                    let Ok(line) = line else { break };
+                    let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let answer = match message["type"].as_str() {
+                        Some("list") => serde_json::json!({"type": "sessions", "sessions": []}),
+                        Some("open") => serde_json::json!({"type": "opened", "id": message["id"],
+                            "session": "one"}),
+                        _ => serde_json::json!({"type": "ignored"}),
+                    };
+                    writeln!(answers, "{answer}").unwrap();
+                    let _ = sent.send(message);
+                }
+            });
+            pi_rpc::remote::Connection::plain(
+                pi_rpc::remote::Stream::Unix(ours),
+                "this machine".into(),
+            )
+            .unwrap()
+        };
+        let hello = serde_json::json!({"closeUndo": true});
+        cx.update(|_, cx| {
+            serve_this_machine(connect(), Vec::new(), cx);
+            reconnect(THIS_MACHINE, Some(connect()), &hello, cx);
+            set_machine_state(THIS_MACHINE, MachineState::Connected, cx);
+        });
+        let one = SessionRef {
+            machine: THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: "one".into(),
+            title: "one".into(),
+        };
+        let first = cx.update(|_, cx| follow(&one, cx)).unwrap();
+
+        let mut claimed = Vec::new();
+        // Also one that remembers it: saved twice, by an older app.
+        for remembered in [None, Some("one".to_string())] {
+            view.update_in(cx, |view, window, cx| {
+                view.runs_on = Some(gentle_core::backend::Backend::Local);
+                view.follow_served(remembered);
+                view.backend.pending_session = Some(dir.join("one.jsonl"));
+                view.start(window, cx);
+            });
+            let refused = within(|| {
+                // It may find the server still connecting, and look again.
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(100));
+                cx.run_until_parked();
+                view.read_with(
+                    cx,
+                    |view, _| matches!(&view.backend.status, BackendStatus::Failed(why) if why.contains("already open")),
+                )
+            });
+            assert!(refused, "the second tab was not refused");
+            view.update(cx, |view, cx| view.close_agent(cx));
+            claimed.push(view.read_with(cx, |view, _| view.served().map(str::to_string)));
+        }
+        // Past anything the close sent.
+        cx.update(|_, cx| crate::features::remote::close_session(THIS_MACHINE, "last", None, cx))
+            .unwrap();
+        loop {
+            let message = received
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            if message["type"] == "close" {
+                assert_eq!(message["session"], "last", "the first tab's was closed");
+                break;
+            }
+        }
+        assert_eq!(claimed, [None, None]);
+        drop(first);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
