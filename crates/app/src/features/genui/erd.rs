@@ -595,7 +595,11 @@ impl PanelView {
             .justify_center()
             .rounded(px(5. * scale))
             .cursor_pointer()
-            .text_color(if found { ui::accent() } else { ui::faint() })
+            .text_color(if found {
+                ui::accent_icon()
+            } else {
+                ui::faint()
+            })
             .hover(|d| d.bg(ui::surface_hover()))
             .tooltip({
                 let tip: SharedString = code_ref.text().into();

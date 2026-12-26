@@ -295,7 +295,11 @@ impl Workspace {
                             (None, Some(saved)) => sidebars::saved_title(saved, cx),
                             _ => SharedString::default(),
                         };
-                        let icon_color = if active { ui::petal() } else { ui::faint() };
+                        let icon_color = if active {
+                            ui::accent_icon()
+                        } else {
+                            ui::faint()
+                        };
                         let is_tab_selected = self.is_tab_selected(self.current, tab.id);
                         let drag = TabDrag {
                             tab: tab.id,
@@ -1318,7 +1322,7 @@ pub(super) fn menu_row(
                 .border_1()
                 .border_color(ui::border_strong())
                 .bg(ui::well())
-                .text_color(ui::petal())
+                .text_color(ui::accent_icon())
                 .child(Icon::new(icon).small()),
         )
         .child(

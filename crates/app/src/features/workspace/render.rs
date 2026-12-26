@@ -1228,7 +1228,7 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Smartphone))
-                        .when(open, |b| b.text_color(ui::petal()))
+                        .when(open, |b| b.text_color(ui::accent_icon()))
                         .tooltip(language::text(cx, "workspace.devices.tooltip"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.devices.update(cx, |panel, cx| panel.toggle(cx))
