@@ -86,6 +86,9 @@ pub(super) struct Map {
     wide: f32,
     /// What folds or unfolds, comes or leaves.
     pub(super) folding: Option<Folding>,
+    /// Where the pointer was as that began, and on what: what goes by under
+    /// it on the way isn't what it is on.
+    pointed_at: Option<(Point<Pixels>, Option<Spot<SessionKey>>)>,
     /// The row to scroll to, or that line of its subagents.
     reveal: Option<RowLine>,
 }
@@ -153,6 +156,7 @@ impl Map {
             tall: 0.,
             wide: 0.,
             folding: None,
+            pointed_at: None,
             reveal: None,
         }
     }
@@ -536,7 +540,11 @@ impl CommandCenter {
         // Not yet held to what there is to scroll.
         let scrolled = offset.min(self.map.room - view).max(0.);
         let on_screen = |top: f32| top + self.map.lead - scrolled;
-        let pointed = self.map.pointed(window).cloned();
+        let pointer = window.mouse_position();
+        let moving = self.map.folding.is_some() && !self.map.wheeled;
+        let pointed = self.map.pointed_at.take();
+        let pointed = pointed.filter(|(at, _)| moving && *at == pointer);
+        let pointed = pointed.map_or_else(|| self.map.pointed(window).cloned(), |(_, on)| on);
         let mut held: Vec<SessionKey> = Vec::new();
         if let Some(Spot::Session(key)) = &pointed {
             held.push(key.clone());
@@ -603,6 +611,7 @@ impl CommandCenter {
             window.request_animation_frame();
         }
         self.map.wide = width;
+        self.map.pointed_at = Some((pointer, pointed.clone()));
         let folding = self.map.folding.as_ref();
         if let Some(folding) = folding {
             folding.place(&mut map, now);

@@ -2,6 +2,9 @@
 //! its line. It is only drawn: everything answers
 //! from the first frame, as with nothing moving.
 
+use pi_rpc::remote::relay::Activity;
+
+use super::super::super::all_sessions::tests::{listed, serve};
 use super::*;
 
 const HEAD: &str = "command-center-head";
@@ -254,4 +257,32 @@ fn with_reduced_motion_it_is_there_at_once(cx: &mut TestAppContext) {
     assert_eq!(home.frames(), 0);
     home.after(500);
     assert_eq!(home.bounds("command-center-pill-5"), pill);
+}
+
+/// Written to from its pill, a session no tab had gets its card, with the
+/// pointer still where the pill was: what goes by under it on the way doesn't
+/// push the map.
+#[gpui::test]
+fn what_goes_by_under_the_pointer_pushes_nothing(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let idle = |n: usize| listed(&format!("far {n}"), Activity::Idle, Some("/srv/app"));
+    let _served = serve((0..12).map(idle).collect(), Vec::new(), &mut home.cx);
+    for n in [ONE, TWO, THREE] {
+        home.works(n);
+    }
+    home.unfold();
+    home.moving();
+    let first = home.bounds("command-center-card-0");
+    let last = home.labels("command-center-pill").len() + 2;
+    let pill: &'static str = format!("command-center-pill-{last}").leak();
+    home.point_at(pill);
+    home.click(pill);
+    home.after(500);
+    home.keys(SELECT_ALL);
+    home.types("go on");
+    home.keys("enter");
+    for _ in 0..12 {
+        home.after(40);
+        assert_eq!(home.bounds("command-center-card-0").origin, first.origin);
+    }
 }
