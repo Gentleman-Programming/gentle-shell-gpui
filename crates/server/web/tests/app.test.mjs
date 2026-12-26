@@ -7118,7 +7118,7 @@ test('a conversation still on its way is not taken for silence', (t) => {
   streams()[0].fire('alive', {});
   t.mock.timers.tick(120000);
   assert.equal(streams().length, 1, 'cut, it would start over and never come');
-  streams()[0].fire('snapshot', { messages: [], state: {}, questions: [] });
+  streams()[0].fire('record', {});
   t.mock.timers.tick(25000);
   assert.equal(streams().length, 2);
 });
