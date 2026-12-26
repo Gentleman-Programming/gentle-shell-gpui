@@ -101,12 +101,19 @@ impl Terminals {
                     .collect();
                 Ok(Some(json!({"type":"terminals", "id":id, "terminals":list})))
             }
-            DeviceMessage::TerminalOpen { id, rows, cols, .. } => {
+            DeviceMessage::TerminalOpen {
+                id,
+                rows,
+                cols,
+                lease,
+                ..
+            } => {
                 if sessions.len() >= MAX_TERMINALS {
                     return Err("too many terminal sessions".into());
                 }
                 let mut terminal = Terminal::open(cwd.unwrap(), rows, cols)
                     .map_err(|error| format!("could not open terminal: {error}"))?;
+                terminal.lease = lease.then_some(number);
                 if let Err(error) = terminal.attach(controller(), "terminal_opened", &id) {
                     // Finish cleanup before shutdown can take the registry.
                     terminal.end();
@@ -114,6 +121,14 @@ impl Terminals {
                 }
                 sessions.push(terminal);
                 self.pump.unpark();
+                Ok(None)
+            }
+            DeviceMessage::TerminalKeep { terminal, .. } => {
+                let terminal = find(sessions, &terminal)?;
+                if terminal.lease.is_some_and(|opener| opener != number) {
+                    return Err("only the connection that opened that terminal may keep it".into());
+                }
+                terminal.lease = None;
                 Ok(None)
             }
             DeviceMessage::TerminalAttach { id, terminal } => {
@@ -161,13 +176,35 @@ impl Terminals {
         }
     }
 
+    /// Connection `number` ended: the terminals it controls keep running,
+    /// detached, but those it opened leased and never kept end, as
+    /// `terminal_close` ends them (its answer may never have been read).
     pub fn detach(&self, number: u64) {
-        if let Some(sessions) = self.sessions.lock().unwrap().as_mut() {
-            for terminal in sessions {
-                if terminal.controlled_by(number) {
-                    terminal.detach();
-                }
+        let mut state = self.sessions.lock().unwrap();
+        let Some(sessions) = state.as_mut() else {
+            return;
+        };
+        let (leased, kept): (Vec<_>, Vec<_>) = std::mem::take(sessions)
+            .into_iter()
+            .partition(|terminal| terminal.lease == Some(number));
+        *sessions = kept;
+        for terminal in sessions.iter_mut() {
+            if terminal.controlled_by(number) {
+                terminal.detach();
             }
+        }
+        let others: Vec<_> = leased
+            .iter()
+            .filter_map(|t| {
+                let other = t.controller.as_ref().filter(|c| c.number != number)?;
+                Some((other.connection.clone(), t.id.clone()))
+            })
+            .collect();
+        // Under the registry lock, as `terminal_close` ends one.
+        end_all(leased);
+        drop(state);
+        for (connection, terminal) in others {
+            tell_exit(&connection, &terminal);
         }
     }
 
@@ -206,6 +243,8 @@ struct Terminal {
     recent: VecDeque<u8>,
     pending: VecDeque<u8>,
     controller: Option<Controller>,
+    /// The connection that opened it leased (`lease`), until it keeps it.
+    lease: Option<u64>,
 }
 
 impl Terminal {
@@ -217,6 +256,7 @@ impl Terminal {
             .arg("-i")
             .current_dir(&cwd)
             .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", "GentleShell")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
@@ -243,6 +283,7 @@ impl Terminal {
             recent: VecDeque::new(),
             pending: VecDeque::new(),
             controller: None,
+            lease: None,
         })
     }
 
@@ -647,6 +688,7 @@ mod tests {
                 number: 1,
                 connection,
             }),
+            lease: None,
         };
         (terminal, client)
     }

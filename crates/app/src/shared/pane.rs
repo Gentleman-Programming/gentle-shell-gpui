@@ -112,6 +112,9 @@ pub type CommitDiffFactory = Rc<dyn Fn(&OpenCommitDiff, &mut Window, &mut App) -
 #[derive(Clone, Default)]
 pub struct PaneFactories {
     pub terminal: Option<PaneFactory>,
+    /// A terminal of this computer, wherever new tabs run (an agent of
+    /// this computer's split).
+    pub local_terminal: Option<PaneFactory>,
     pub file: Option<PaneFactory>,
     /// A file's changes against HEAD (saved and restored as a file pane).
     pub diff: Option<PaneFactory>,

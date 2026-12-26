@@ -164,7 +164,8 @@ fn terminal_sessions_survive_disconnect_and_end_on_close_exit_or_stop() {
     start
         .env("SHELL", "/bin/sh")
         .env("HOME", &state.0)
-        .env_remove("ENV");
+        .env_remove("ENV")
+        .env_remove("TERM_PROGRAM");
     let started = finish(start).expect("start returned");
     assert!(started.status.success(), "{started:?}");
     assert!(String::from_utf8_lossy(&started.stdout).starts_with("started; endpoint "));
@@ -225,11 +226,13 @@ fn terminal_sessions_survive_disconnect_and_end_on_close_exit_or_stop() {
     first
         .send(&input(
             terminal,
-            "stty size; pwd; printf 'initial-%s\\n' done\n",
+            "stty size; pwd; printf 'tp=%s\\n' \"$TERM_PROGRAM\"; printf 'initial-%s\\n' done\n",
         ))
         .unwrap();
     let initial = terminal_output_until(&first, terminal, b"initial-done\r\n");
     assert!(String::from_utf8_lossy(&initial).contains(&format!("24 80\r\n{}\r\n", cwd.display())));
+    // A shell config can tell a Gentle Shell pane apart, as a local one.
+    assert!(String::from_utf8_lossy(&initial).contains("tp=GentleShell\r\n"));
     first.send(&resize(32, 99)).unwrap();
     first
         .send(&input(terminal, "stty size; printf 'resized-%s\\n' done\n"))
@@ -302,6 +305,105 @@ fn terminal_sessions_survive_disconnect_and_end_on_close_exit_or_stop() {
         !alive(stopped_child),
         "shell was not reaped: {stopped_child}"
     );
+}
+
+/// A terminal opened for an agent's split (`"lease": true`) is ended when
+/// the connection that opened it ends before it sends `terminal_keep`, so
+/// a lost `terminal_opened` never leaves a shell running unseen; only that
+/// connection may keep it. One it kept, and one opened without a lease,
+/// outlive that connection as every terminal does.
+#[cfg(unix)]
+#[test]
+fn a_leased_terminal_ends_with_its_connection_unless_kept() {
+    use std::time::Instant;
+
+    let state = State::new("term-lease");
+    std::fs::create_dir(&state.0).unwrap();
+    let mut start = state.command("start");
+    start
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &state.0)
+        .env_remove("ENV");
+    let started = finish(start).expect("start returned");
+    assert!(started.status.success(), "{started:?}");
+
+    let (watcher, hello) = relay_client(&state);
+    assert_eq!(hello["terminalLease"], true, "{hello}");
+    let open = |client: &Connection, lease: bool| {
+        let mut open =
+            json!({"type":"terminal_open", "id":"open", "cwd":state.0, "rows":24, "cols":80});
+        if lease {
+            open["lease"] = json!(true);
+        }
+        let opened = request(client, open);
+        assert_eq!(opened["type"], "terminal_opened", "{opened}");
+        opened["terminal"].as_str().unwrap().to_string()
+    };
+    let keep = |terminal: &str| json!({"type":"terminal_keep", "id":"keep", "terminal":terminal});
+    // What attaching to `terminal` from a new connection gives once the
+    // connection that held it ended: attached, or no such terminal.
+    let after_its_connection = |terminal: &str| {
+        let until = Instant::now() + DEADLINE;
+        loop {
+            let (probe, _) = relay_client(&state);
+            let attach = json!({"type":"terminal_attach", "id":"attach", "terminal":terminal});
+            let reply = request(&probe, attach);
+            if reply["message"] != "that terminal already has a controller" {
+                return reply;
+            }
+            assert!(Instant::now() < until, "EOF did not release {terminal}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let listed = |terminal: &str| {
+        let list = request(&watcher, json!({"type":"terminal_list", "id":"list"}));
+        list["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|listed| listed["terminal"] == terminal)
+    };
+
+    // Leased and never kept: ended with its connection, even though
+    // another connection tried to keep it.
+    let (opener, _) = relay_client(&state);
+    let lost = open(&opener, true);
+    assert!(listed(&lost));
+    assert_eq!(
+        request(&watcher, keep(&lost)),
+        json!({"type":"error", "id":"keep",
+            "message":"only the connection that opened that terminal may keep it"})
+    );
+    drop(opener);
+    assert_eq!(
+        after_its_connection(&lost),
+        json!({"type":"error", "id":"attach", "message":"there is no such terminal"})
+    );
+    assert!(!listed(&lost));
+
+    // Leased, then kept: a terminal like any other.
+    let (opener, _) = relay_client(&state);
+    let kept = open(&opener, true);
+    opener.send(&keep(&kept)).unwrap();
+    opener.finish();
+    drop(opener);
+    assert_eq!(
+        after_its_connection(&kept)["type"],
+        "terminal_attached",
+        "a kept terminal ended with its connection"
+    );
+    assert!(listed(&kept));
+
+    // Never leased: as before.
+    let (opener, _) = relay_client(&state);
+    let ordinary = open(&opener, false);
+    drop(opener);
+    assert_eq!(
+        after_its_connection(&ordinary)["type"],
+        "terminal_attached",
+        "an ordinary terminal ended with its connection"
+    );
+    assert!(listed(&ordinary));
 }
 
 /// A Unix server started with `shell` as `$SHELL`, and a terminal it opened.

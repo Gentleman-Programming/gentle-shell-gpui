@@ -50,6 +50,7 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+pub(crate) mod agent_panes;
 mod badge;
 mod browser_pane;
 mod closed;
@@ -216,6 +217,10 @@ struct Pane {
     /// Which conversation its agent shows (`SessionView::conversation`), so
     /// a notice from an earlier one doesn't open this one.
     conversation: u64,
+    /// The agent session whose `gentle-pane split` opened it: the one
+    /// agent that reaches it without the person's leave. Kept in memory
+    /// only: after the app restarts it counts as the person's.
+    opened_by: Option<agent_panes::AgentKey>,
     /// What the tab bar shows for this pane, kept here so drawing the chrome
     /// never reads the views of tabs that aren't shown (reading an entity
     /// while drawing makes its every notify redraw the window). Agents

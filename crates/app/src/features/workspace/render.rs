@@ -486,6 +486,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_ask_agent))
             .on_action(cx.listener(Self::on_open_terminal_at))
             .on_action(cx.listener(Self::on_open_machine_terminal))
+            .on_action(cx.listener(Self::on_pane_request))
             .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_tab)))
             .on_action(cx.listener(Self::behind_screen(Self::on_new_canvas_tab)))
             .on_action(cx.listener(Self::behind_screen(Self::on_close_tab)))

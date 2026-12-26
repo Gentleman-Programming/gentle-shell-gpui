@@ -141,7 +141,9 @@ impl RemoteSession {
             self.emit(link, Incoming::Event(json!({"type": RECONNECTING})));
         }
         if link.following {
-            match connection.send(&wire::paged_attach(&self.session)) {
+            // Only the desktop app follows sessions this way: it pages large
+            // histories and splits panes for the session's agent.
+            match connection.send(&wire::desktop_attach(&self.session)) {
                 Ok(()) => link.connection = Some(connection),
                 Err(error) if switching_connections => {
                     self.end_locked(link, format!("Could not reattach this session: {error}."));
@@ -367,7 +369,9 @@ impl RemoteSession {
         }
         if let Some(connection) = link.disconnect()
             && connection.send(&wire::detach(&self.session)).is_ok()
-            && connection.send(&wire::paged_attach(&self.session)).is_ok()
+            && connection
+                .send(&wire::desktop_attach(&self.session))
+                .is_ok()
         {
             link.connection = Some(connection);
             link.stale = true;

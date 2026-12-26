@@ -96,6 +96,13 @@ pub fn supports_terminal_sessions(hello: &Value) -> bool {
     hello["terminalSessions"] == true
 }
 
+/// Whether the server whose `hello` this is opens a terminal leased to its
+/// connection until `terminal_keep` (`"terminalLease": true`); an older one
+/// ignores `lease` and refuses `terminal_keep`.
+pub fn supports_terminal_lease(hello: &Value) -> bool {
+    hello["terminalLease"] == true
+}
+
 /// The system the server whose `hello` this is runs on, as Rust names it
 /// (`"macos"`, `"linux"`, `"windows"`); `None` from one that doesn't say.
 pub fn server_os(hello: &Value) -> Option<&str> {

@@ -1407,8 +1407,10 @@ pub(super) mod tests {
             }
         };
         let opening = cx.update(|cx| {
+            let terminal: crate::shared::pane::PaneFactory = Rc::new(terminal);
             cx.set_global(PaneFactories {
-                terminal: Some(Rc::new(terminal)),
+                terminal: Some(terminal.clone()),
+                local_terminal: Some(terminal),
                 ..Default::default()
             });
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -1635,6 +1637,7 @@ pub(super) mod tests {
                     path: None,
                     session_file: None,
                     conversation: 0,
+                    opened_by: None,
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
