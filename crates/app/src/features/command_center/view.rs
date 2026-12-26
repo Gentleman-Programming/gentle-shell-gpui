@@ -159,7 +159,9 @@ pub(super) fn button(id: &'static str, label: String) -> ActionButton {
 impl Render for CommandCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.take_back(window, cx);
+        self.follow_own_words(window, cx);
         self.follow_answered(window, cx);
+        self.read_told(cx);
         self.note_keyboard(window, cx);
         self.follow_time(cx);
         self.follow_motion(window, cx);
@@ -1011,14 +1013,15 @@ impl CommandCenter {
         if let Some(gone) = gone {
             return panel.child(status("command-center-closed", language::text(cx, gone)));
         }
-        let Some(agent) = agent else {
+        // Nothing is known of what it needs until it opens.
+        if agent.is_none() && reading.is_none() && self.asks(&key, cx).is_none() {
             let unopened = language::text(cx, "command_center.unopened");
             return panel
                 .child(status("command-center-unopened", unopened))
                 .child(h_flex().child(self.open_button("command-center-open", key, cx)));
-        };
+        }
         let told = reading.as_ref();
-        let told = told.map(|question| agent.read(cx).question_context(question));
+        let told = told.map(|question| self.question_context(&key, question, cx));
         let told = told.unwrap_or_default();
         let step = told.step.map(|(at, of)| {
             language::text(cx, "command_center.question_step")
@@ -1029,16 +1032,16 @@ impl CommandCenter {
         let panel = panel.children(step);
         let about = self.render_about(&told.about, cx);
         let answers = self.render_answers(&talk, reading, told, cx);
-        let said = agent.read(cx).last_said().map(str::to_string);
-        let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
-        let restart = agent.read(cx).restart_label();
+        let restart = agent.as_ref().and_then(|agent| {
+            let label = agent.read(cx).restart_label()?;
+            Some((agent.clone(), label))
+        });
         let actions = self.part(Part::Actions, h_flex(), cx);
         let actions = self
             .settles(actions, cx)
             .flex_wrap()
             .gap_2()
-            .children(restart.map(|label| {
-                let agent = agent.clone();
+            .children(restart.map(|(agent, label)| {
                 button("command-center-restart", language::text(cx, label))
                     .icon(Icon::new(IconName::RotateCw))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1060,12 +1063,16 @@ impl CommandCenter {
                         })),
                 )
             });
-        let state = self.render_state(&talk, &agent, said, cx);
+        let state = agent.map(|agent| {
+            let said = agent.read(cx).last_said().map(str::to_string);
+            let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
+            self.render_state(&talk, &agent, said, cx)
+        });
         panel
             .children(about)
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
-            .child(self.settles(state, cx))
+            .children(state.map(|state| self.settles(state, cx)))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it

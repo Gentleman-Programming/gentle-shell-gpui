@@ -183,6 +183,18 @@ impl Workspace {
             _ => None,
         });
         let agents = agents.collect();
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        let unbuilt = tabs.filter_map(|tab| match &tab.state {
+            TabState::Unbuilt(saved) => Some((tab.id, saved.layout.leaves())),
+            TabState::Built { .. } => None,
+        });
+        let served = unbuilt.flat_map(|(tab, panes)| {
+            let panes = panes.into_iter().enumerate();
+            panes.filter_map(move |(leaf, pane)| {
+                Some((SessionKey::Saved { tab, leaf }, pane.served?))
+            })
+        });
+        let served = served.collect();
         let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
         let names = machines.iter().filter(|machine| machine.is_this_computer());
         let names: Vec<_> = names.map(|m| m.saved.fingerprint.clone()).collect();
@@ -229,7 +241,7 @@ impl Workspace {
                     view.rekey(&by(name), by(&machine), cx);
                 }
             }
-            view.sync(sessions, agents, spaces, self.current, cx)
+            view.sync(sessions, agents, served, spaces, self.current, cx)
         });
     }
 

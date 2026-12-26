@@ -940,12 +940,10 @@ impl CommandCenter {
     fn tell_about(&mut self, cx: &App) {
         let mut sessions = std::mem::take(&mut self.sessions);
         for entry in &mut sessions {
-            let Some(agent) = self.agent(&entry.key) else {
-                continue;
-            };
-            let agent = agent.read(cx);
-            let asks = agent.question().map(|question| question.title);
-            let agents = agent.subagents().into_iter();
+            let asks = self.asks(&entry.key, cx).map(|question| question.title);
+            let agent = self.agent(&entry.key);
+            let agents = agent.map_or_else(Vec::new, |agent| agent.read(cx).subagents());
+            let agents = agents.into_iter();
             let agents = agents.flat_map(|agent| [Some(agent.name), agent.label]);
             entry.about = asks.into_iter().chain(agents.flatten()).collect();
         }
