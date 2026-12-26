@@ -171,17 +171,31 @@ impl SessionView {
         self.desktop.take_telemetry_event()
     }
 
+    /// Whether `error` says that the connection to the session went before it
+    /// answered.
+    fn disconnected(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && error.to_string() == "the connection to the other machine was lost"
+            })
+    }
+
+    /// Why the agent didn't take a prompt, by its `result`. None too when it
+    /// went before it answered: it may have had it.
+    fn refusal(&self, result: &Result<Value>) -> Option<String> {
+        let error = result.as_ref().err()?;
+        let unknown =
+            self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
+        (!unknown).then(|| format!("{error:#}"))
+    }
+
     /// The response data, or `None` with the error shown in the conversation.
     pub(super) fn report(&mut self, result: Result<Value>) -> Option<Value> {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                let disconnected = matches!(self.link(), Some(Link::Remote(_)))
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::ConnectionAborted
-                            && error.to_string() == "the connection to the other machine was lost"
-                    });
-                if !disconnected {
+                if !self.disconnected(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
@@ -1958,7 +1972,12 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
+        let outside = std::mem::take(&mut self.from_outside).then_some(text);
         self.request(command, cx, move |this, result, cx| {
+            if let Some(text) = outside {
+                let refused = this.refusal(&result);
+                cx.emit(SessionEvent::Settled { text, refused });
+            }
             let reply = this.report(result);
             // A command that answered on its own started no conversation.
             if reply

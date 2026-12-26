@@ -347,6 +347,16 @@ impl Workspace {
                     view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
                 }
             }
+            SessionEvent::Settled { text, refused } => {
+                // A new session may not be listed there yet.
+                self.sync_command_center(cx);
+                if let Some((view, _)) = &self.command_center {
+                    let (key, why) = (SessionKey::Pane(id), refused.as_deref());
+                    view.update(cx, |view, cx| {
+                        view.settled(&key, session, text, why, window, cx)
+                    });
+                }
+            }
             SessionEvent::AgentsPanelChanged => cx.notify(),
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);

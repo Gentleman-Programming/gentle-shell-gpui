@@ -2947,6 +2947,7 @@
   "command_center.refused.busy": "It is opening another conversation or editing a queued message. Your message is still here.",
   "command_center.refused.one_waits": "Another message still waits for it to start. Yours is still here.",
   "command_center.refused.away": "Its machine is out of reach. Your message is still here.",
+  "command_center.refused.agent": "Its agent didn't take your message, which is still here. {why}",
   "command_center.refused.stopped": "Its agent isn't running. Start it again and send your message, which is still here.",
   "command_center.refused.no_tab": "Its tab couldn't open. Your message is still here.",
   "command_center.refused.no_folder": "You didn't choose a folder. Your message is still here.",

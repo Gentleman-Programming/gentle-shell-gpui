@@ -314,6 +314,19 @@ impl SessionView {
         }
     }
 
+    /// [`Self::run_text`], telling what became of it
+    /// ([`SessionEvent::Settled`]): at once when nothing went to the agent.
+    pub(super) fn run_from_outside(&mut self, text: String, cx: &mut Context<Self>) {
+        self.from_outside = true;
+        self.run_text(text.clone(), cx);
+        if std::mem::take(&mut self.from_outside) {
+            cx.emit(SessionEvent::Settled {
+                text,
+                refused: None,
+            });
+        }
+    }
+
     /// `command` is what follows the first `!`.
     fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
         let Some((command, exclude)) = shell_command(command) else {

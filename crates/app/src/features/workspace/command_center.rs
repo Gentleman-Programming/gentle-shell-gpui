@@ -314,7 +314,7 @@ impl Workspace {
     }
 
     /// Tell the screen which sessions there are.
-    fn sync_command_center(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_command_center(&self, cx: &mut Context<Self>) {
         let Some((view, _)) = &self.command_center else {
             return;
         };

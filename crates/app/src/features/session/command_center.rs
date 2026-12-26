@@ -751,7 +751,7 @@ impl SessionView {
                 | BackendStatus::FolderMissing => return Err(NotTaken::Stopped),
             };
         if !waits {
-            self.run_text(text.to_string(), cx);
+            self.run_from_outside(text.to_string(), cx);
             return Ok(Taken::Now);
         }
         self.backend.pending_prompt = Some(text.to_string());

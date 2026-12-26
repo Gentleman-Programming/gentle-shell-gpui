@@ -2947,6 +2947,7 @@
   "command_center.refused.busy": "Está abriendo otra conversación o editando un mensaje en espera. Tu mensaje sigue aquí.",
   "command_center.refused.one_waits": "Otro mensaje espera a que arranque. El tuyo sigue aquí.",
   "command_center.refused.away": "No se puede llegar a su máquina. Tu mensaje sigue aquí.",
+  "command_center.refused.agent": "Su agente no aceptó tu mensaje, que sigue aquí. {why}",
   "command_center.refused.stopped": "Su agente está detenido. Inícialo otra vez y envía tu mensaje, que sigue aquí.",
   "command_center.refused.no_tab": "No se pudo abrir su pestaña. Tu mensaje sigue aquí.",
   "command_center.refused.no_folder": "No elegiste una carpeta. Tu mensaje sigue aquí.",

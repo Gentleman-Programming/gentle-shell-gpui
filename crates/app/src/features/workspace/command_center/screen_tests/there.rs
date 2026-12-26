@@ -6,6 +6,7 @@ use pi_rpc::remote::Connection;
 use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 
 use super::super::super::all_sessions::tests::{Served, listed, serve};
+use super::refused::{NO_KEY, TOLD};
 use super::*;
 use crate::features::explorer::ExplorerEvent;
 
@@ -60,7 +61,7 @@ impl Home {
 
     /// Until a screen reader finds `text`.
     #[track_caller]
-    fn comes_to_say(&mut self, text: &str) {
+    pub(super) fn comes_to_say(&mut self, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.heard().contains(text) {
             assert!(Instant::now() < deadline, "no {text:?} in {}", self.heard());
@@ -132,6 +133,91 @@ fn a_new_session_starts_on_the_machine_chosen(cx: &mut TestAppContext) {
         })
     });
     assert!(there);
+}
+
+impl Home {
+    /// The message `text` that `end` is asked to give to the session `id`:
+    /// its request.
+    fn prompted(&mut self, end: &Connection, id: &str, text: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut asked = self.asked_all(end, "request", 1).into_iter();
+            let is_message = |asked: &Value| asked["command"]["message"] == text;
+            if let Some(asked) = asked.find(is_message) {
+                assert_eq!(asked["session"], id);
+                return asked;
+            }
+            assert!(Instant::now() < deadline, "no {text:?} came");
+        }
+    }
+}
+
+fn refuses(asked: &Value) -> Value {
+    let (session, id) = (&asked["session"], &asked["id"]);
+    let no = json!({"type": "response", "command": "prompt", "success": false, "error": NO_KEY});
+    relay::response(session.as_str().unwrap(), id.as_str().unwrap(), no)
+}
+
+/// Refused by the agent there, it is the user's again, for the session that
+/// started: sent again, it starts no other. With the connection cut before it
+/// answers nothing says that it didn't arrive.
+#[gpui::test]
+fn a_message_refused_there_comes_back(cx: &mut TestAppContext) {
+    let (mut home, served, end) = Home::with_box(cx);
+    let tabs = home.tabs();
+    let open = home.sends_there(&end, "fix the build");
+    let new = listed("new", Activity::Idle, Some("/srv/app"));
+    end.send(&relay::sessions(&[other(), new])).unwrap();
+    end.send(&relay::opened(open["id"].as_str().unwrap(), "new"))
+        .unwrap();
+    home.comes_to_say("Sent to a new session on box");
+    let snapshot = relay::snapshot("new", json!([]), json!({"sessionId": "s9"}), Vec::new());
+    end.send(&snapshot).unwrap();
+    let asked = home.prompted(&end, "new", "fix the build");
+    end.send(&refuses(&asked)).unwrap();
+    home.comes_to_say(TOLD);
+    assert_eq!(home.message(), "fix the build");
+    assert!(!home.talks_to().contains("New session"));
+    home.quiet_about("Sent to");
+    assert!(!home.shows("command-center-latest"));
+    // Its tab keeps saying why, also attached again to the empty session.
+    end.send(&snapshot).unwrap();
+    home.asked_all(&end, "request", 0);
+    let why = home.workspace.read_with(&home.cx, |ws, cx| {
+        let mut panes = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+        panes.any(|agent| agent.read(cx).notices().contains(&NO_KEY.to_string()))
+    });
+    assert!(why);
+
+    home.keys("enter");
+    let asked = home.prompted(&end, "new", "fix the build");
+    assert_eq!(asked["command"]["type"], "prompt");
+    assert!(home.asked_all(&end, "open", 0).is_empty(), "another one");
+    assert_eq!((home.tabs(), home.message()), (tabs + 1, String::new()));
+    home.loses(&served);
+    home.asked_all(&end, "request", 0);
+    assert_eq!(home.message(), "");
+    home.quiet_about("still here");
+}
+
+/// A session that was there, with no tab open until the message.
+#[gpui::test]
+fn a_session_there_that_refuses_gives_the_message_back(cx: &mut TestAppContext) {
+    let (mut home, _served, end) = Home::with_box(cx);
+    home.target("command-center-target-3");
+    home.types("go on");
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.asked_all(&end, "attach", 1)[0]["session"], "other");
+    let snapshot = relay::snapshot("other", json!([]), json!({"sessionId": "s8"}), Vec::new());
+    end.send(&snapshot).unwrap();
+    let asked = home.prompted(&end, "other", "go on");
+    home.comes_to_say("Sent to other");
+    end.send(&refuses(&asked)).unwrap();
+    home.comes_to_say(TOLD);
+    assert_eq!(home.message(), "go on");
+    assert!(home.talks_to().starts_with("other"), "{}", home.talks_to());
+    home.quiet_about("Sent to");
 }
 
 /// With no folder chosen, refused by the machine, or with its connection cut

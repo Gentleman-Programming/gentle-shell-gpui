@@ -771,7 +771,7 @@ impl SessionView {
 
     pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.backend.pending_prompt.take() {
-            self.run_text(prompt, cx);
+            self.run_from_outside(prompt, cx);
         }
     }
 

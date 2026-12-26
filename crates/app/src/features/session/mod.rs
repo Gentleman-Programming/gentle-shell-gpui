@@ -105,6 +105,14 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
+    /// It is done with the message `text` that the Command center gave it
+    /// ([`SessionView::send_message`]). `refused` is why its agent didn't take
+    /// it; none when it did, when it was no message for the agent, and when
+    /// the agent or its connection went before it answered.
+    Settled {
+        text: String,
+        refused: Option<String>,
+    },
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -255,6 +263,9 @@ pub struct SessionView {
     /// A Workspace agent on this machine's server starts with the state
     /// and conversation in its first attachment snapshot.
     awaiting_workspace_snapshot: bool,
+    /// What runs now came from outside the composer
+    /// ([`Self::run_from_outside`]), until it goes to the agent.
+    from_outside: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -621,6 +632,7 @@ impl SessionView {
             wake_attempt: 0,
             wake_asked: false,
             awaiting_workspace_snapshot: false,
+            from_outside: false,
             served: None,
             attach_served: false,
             served_file: None,

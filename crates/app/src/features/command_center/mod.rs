@@ -112,7 +112,8 @@ pub struct CommandCenter {
     own_words: Vec<OwnWords>,
     /// A first message, while the user chooses the folder it goes to.
     first: Option<String>,
-    /// The messages taken by sessions whose agent isn't up yet.
+    /// The messages taken by sessions whose agent didn't say yet whether it
+    /// takes them.
     on_the_way: Vec<OnTheWay>,
     /// What came of the last message or answer, under the field.
     note: Option<Note>,
@@ -301,8 +302,9 @@ struct OwnWords {
     _agent: Option<Subscription>,
 }
 
-/// A message that waits for the agent of its session. Until it has it, it is
-/// the user's: it comes back when it can't arrive.
+/// A message its session took. Until the agent has it, it is the user's: it
+/// comes back when it can't arrive, and when the agent refuses it. One it was
+/// given and didn't answer may have arrived, and doesn't.
 struct OnTheWay {
     /// Who it was written to; none for a new session.
     to: Option<Recipient>,
@@ -311,8 +313,11 @@ struct OnTheWay {
     key: SessionKey,
     /// As the user wrote it.
     text: String,
+    /// As its session has it, which names the subagent.
+    sends: String,
     agent: WeakEntity<SessionView>,
-    _agent: Subscription,
+    /// Tells when the agent, not up yet, gets it; none once it was given it.
+    waits: Option<Subscription>,
 }
 
 /// Something to say about what was just sent.
@@ -776,7 +781,10 @@ impl CommandCenter {
         !note.refused
             && !undone
             && !starting
-            && !self.on_the_way.iter().any(|way| Some(&way.key) == to)
+            && !self
+                .on_the_way
+                .iter()
+                .any(|way| way.waits.is_some() && Some(&way.key) == to)
     }
 
     /// What time changes on screen: what was sent isn't news for long, and the
@@ -1083,6 +1091,18 @@ impl CommandCenter {
     }
 
     fn choose_to(&mut self, to: Option<Recipient>, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_chosen(to, cx);
+        // With the pointer, to write to it. With the keys, where they are.
+        let keys = window.last_input_was_keyboard();
+        if self.chosen.is_some() && !keys {
+            self.focus_message(window, cx);
+        } else if !self.message_focused(window, cx) && !self.map.focus.is_focused(window) {
+            self.panel_focus.focus(window, cx);
+        }
+    }
+
+    /// [`Self::choose_to`], leaving the keyboard where it is.
+    fn set_chosen(&mut self, to: Option<Recipient>, cx: &mut Context<Self>) {
         if let Some(to) = &to {
             self.name(&to.talk, cx);
         }
@@ -1112,13 +1132,6 @@ impl CommandCenter {
             // The panel is over the map there.
             self.page.set_offset(Point::default());
             self.map_at.set(None);
-        }
-        // With the pointer, to write to it. With the keys, where they are.
-        let keys = window.last_input_was_keyboard();
-        if self.chosen.is_some() && !keys {
-            self.focus_message(window, cx);
-        } else if !self.message_focused(window, cx) && !self.map.focus.is_focused(window) {
-            self.panel_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -1406,12 +1419,7 @@ impl CommandCenter {
             Ok(when) => {
                 self.clear(text, window, cx);
                 let key = to.talk.key.clone();
-                match when {
-                    Taken::OnceUp => {
-                        self.follow_message(Some(to.clone()), key, agent, text, cx);
-                    }
-                    Taken::Now => self.you_said(&key, What::Message, text, cx),
-                }
+                self.follow_message(Some(to.clone()), key, agent, (text, sends), cx);
                 Note {
                     to: Some(to.talk.key.clone()),
                     ..Note::said(self.sent_text(&to, when, cx))
@@ -1435,33 +1443,97 @@ impl CommandCenter {
         }
     }
 
-    /// Wait for `agent`, of the session `key`, to get `text`.
+    /// Wait for `agent`, of the session `key`, to get `text`, which it was
+    /// sent as `sends`, and to say whether it takes it ([`Self::settled`]).
     fn follow_message(
         &mut self,
         to: Option<Recipient>,
         key: SessionKey,
         agent: &Entity<SessionView>,
-        text: &str,
+        (text, sends): (&str, &str),
         cx: &mut Context<Self>,
     ) {
-        let (written_to, at, wrote) = (to.clone(), key.clone(), text.to_string());
-        let got = cx.observe(agent, move |this, agent, cx| {
-            if !agent.read(cx).holds_message() {
-                this.on_the_way.retain(|message| message.agent != agent);
-                this.arrived(written_to.as_ref(), cx);
-                let to = written_to.as_ref().map_or(&at, |to| &to.talk.key);
-                this.you_said(to, What::Message, &wrote, cx);
-            }
-            cx.notify();
+        let waits = agent.read(cx).holds_message().then(|| {
+            cx.observe(agent, |this, agent, cx| {
+                if !agent.read(cx).holds_message() {
+                    this.given(&agent, cx);
+                }
+                cx.notify();
+            })
         });
+        if waits.is_none() {
+            let to = to.as_ref().map_or(&key, |to| &to.talk.key);
+            self.you_said(to, What::Message, text, cx);
+        }
         self.on_the_way.push(OnTheWay {
             to,
             new_in: None,
             key,
             text: text.to_string(),
+            sends: sends.trim().to_string(),
             agent: agent.downgrade(),
-            _agent: got,
+            waits,
         });
+    }
+
+    /// `agent` is up, and was given the message that waited for it.
+    fn given(&mut self, agent: &Entity<SessionView>, cx: &mut Context<Self>) {
+        let mut ways = self.on_the_way.iter_mut();
+        let waited = ways.find(|way| way.agent == *agent && way.waits.is_some());
+        let Some(way) = waited else {
+            return;
+        };
+        way.waits = None;
+        let (to, key, text) = (way.to.clone(), way.key.clone(), way.text.clone());
+        self.arrived(to.as_ref(), cx);
+        let key = to.map_or(key, |to| to.talk.key);
+        self.you_said(&key, What::Message, &text, cx);
+    }
+
+    /// The session `key`, of `agent`, is done with the message it was sent as
+    /// `sends`. With `refused`, why its agent didn't take it, it comes back,
+    /// and nothing says any more that it was sent. One for a new session is
+    /// for the one that was created: sent again, it starts no other.
+    pub fn settled(
+        &mut self,
+        key: &SessionKey,
+        agent: &Entity<SessionView>,
+        sends: &str,
+        refused: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ours = |way: &OnTheWay| way.key == *key && way.sends == sends;
+        if !self.on_the_way.iter().any(ours) {
+            return;
+        }
+        if refused.is_none() {
+            self.given(agent, cx);
+        }
+        // The last one: an agent started again never answered those before.
+        let Some(at) = self.on_the_way.iter().rposition(ours) else {
+            return;
+        };
+        let way = self.on_the_way.remove(at);
+        let Some(why) = refused else {
+            return;
+        };
+        self.unsaid(key, &way.text);
+        let of =
+            |note: &mut Note| !note.refused && note.to.as_ref().or(note.open.as_ref()) == Some(key);
+        self.note.take_if(of);
+        let new = way.to.is_none();
+        let to = way.to.unwrap_or_else(|| Recipient {
+            talk: self.talk(key, cx),
+            subagent: None,
+        });
+        self.name(&to.talk, cx);
+        if new && self.chosen.is_none() && !self.written(cx) {
+            self.set_chosen(Some(to.clone()), cx);
+        }
+        let says = language::text(cx, "command_center.refused.agent");
+        let why = says.replacen("{why}", &one_line(why, LINE_MOST), 1);
+        self.come_back(Some(to), None, way.text, why, window, cx);
     }
 
     /// The agent of `to` got the message: the note no longer says that it
@@ -1536,15 +1608,19 @@ impl CommandCenter {
     }
 
     /// Take back the messages whose session closed, or whose agent stopped,
-    /// before it got them.
+    /// before it got them. Of one it was given nothing is known any more.
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for message in std::mem::take(&mut self.on_the_way) {
             let open = self.entry(&message.key).is_some();
             let text = match message.agent.upgrade() {
-                Some(agent) if open && agent.read(cx).message_waits() => {
+                // Up, it has it or is to get it, and to answer.
+                Some(agent)
+                    if open && (agent.read(cx).message_waits() || agent.read(cx).backend_up()) =>
+                {
                     self.on_the_way.push(message);
                     continue;
                 }
+                _ if message.waits.is_none() => continue,
                 Some(agent) => agent.update(cx, |agent, _| agent.take_waiting_message()),
                 None => Some(String::new()),
             };
@@ -1691,7 +1767,7 @@ impl CommandCenter {
         if let Some(machine) = on {
             self.start_ended(machine, text);
         }
-        self.follow_message(None, key.clone(), agent, text, cx);
+        self.follow_message(None, key.clone(), agent, (text, text), cx);
         if let Some(way) = self.on_the_way.last_mut() {
             way.new_in = on.map(str::to_string);
         }

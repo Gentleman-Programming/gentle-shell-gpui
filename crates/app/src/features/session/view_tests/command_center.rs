@@ -55,6 +55,17 @@ impl SessionView {
         dialog.asked_at = crate::features::session::agents::now_ms() - minutes * 60_000;
     }
 
+    /// The notices its conversation shows.
+    #[cfg(unix)]
+    pub(crate) fn notices(&self) -> Vec<String> {
+        let items = self.transcript.items.iter();
+        let notices = items.filter_map(|item| match item {
+            Item::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        notices.collect()
+    }
+
     /// Give the tab a session feed that asks nothing yet.
     pub(crate) fn open_feed(&mut self) {
         let probe = self.desktop.ready(true).sends.remove(0);

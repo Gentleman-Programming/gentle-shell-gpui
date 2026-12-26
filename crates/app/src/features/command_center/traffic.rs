@@ -196,6 +196,15 @@ impl CommandCenter {
         self.tell(message, None, cx);
     }
 
+    /// The user's `text` didn't reach the session `key` after all: the last
+    /// message doesn't say so any more.
+    pub(super) fn unsaid(&mut self, key: &SessionKey, text: &str) {
+        let text = one_line(text, LETTER_MOST);
+        self.traffic.latest.take_if(|told| {
+            told.from == Party::You && session(&told.to) == Some(key) && told.text == text
+        });
+    }
+
     fn tell(&mut self, message: Told, id: Option<String>, cx: &mut Context<Self>) {
         let now = self.now(cx);
         self.traffic.tell(message, id, self.shows, now);
