@@ -1,5 +1,6 @@
 //! UI pieces and state shared by several features, with no feature logic of their own.
 
+pub mod alt_meta;
 pub mod assets;
 pub mod backdrop;
 pub mod banner;
@@ -20,6 +21,7 @@ pub mod pane;
 pub mod panel_borders;
 pub mod qr;
 pub mod surge;
+pub mod terminal_shortcuts;
 pub mod themes;
 pub mod ui;
 pub mod vim_keys;

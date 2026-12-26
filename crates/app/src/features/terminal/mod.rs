@@ -13,7 +13,9 @@ mod links;
 mod mouse;
 mod paste;
 
-pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
+#[cfg(test)]
+pub(crate) use keys::alt_as_meta;
+pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, set_alt_as_meta, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
@@ -122,6 +124,21 @@ impl EventListener for Listener {
             let _ = self.events.try_send(event);
         }
     }
+}
+
+/// The modes a key is encoded for.
+#[derive(Clone, Copy)]
+struct KeyModes {
+    app_cursor: bool,
+    /// The keyboard flags the program asked for. PR #1310, round 5:
+    /// `modifyOtherKeys` counts as the kitty protocol's disambiguate
+    /// flag, so a Ctrl+Shift or Alt key is not its Ctrl key's control byte.
+    keyboard: rio_vt::ansi::KeyboardModes,
+    /// The program set the kitty protocol's own disambiguate flag (not
+    /// `modifyOtherKeys` alone): Esc and Ctrl chords go out as `CSI u`.
+    disambiguate: bool,
+    /// A full-screen program owns the screen (the alternate screen).
+    alt_screen: bool,
 }
 
 /// Where the grid was last painted; shared with the paint closure so mouse
@@ -274,6 +291,9 @@ pub struct TerminalView {
     shell_due: bool,
     osc_title: Option<String>,
     exited: bool,
+    /// Every byte written to the shell, for the workspace's tests.
+    #[cfg(test)]
+    typed: RefCell<Vec<u8>>,
     geometry: Rc<RefCell<Geometry>>,
     images: Rc<RefCell<ImageStore>>,
     /// The images pasted in this pane, for the card while the pointer rests
@@ -604,9 +624,107 @@ fn mono_font() -> Font {
 
 /// Registers the terminal's key bindings from the app's defaults (like every
 /// other feature's `bind_keys`), so a keymap reload rebinds them instead of
-/// the first terminal installing them once.
-pub(crate) fn bind_keys(cx: &mut App) {
+/// the first terminal installing them once. Returns what could not be
+/// covered, one line each (see [`take_app_shortcuts`]).
+pub(crate) fn bind_keys(cx: &mut App) -> Vec<String> {
     keys::bind_keys(cx);
+    take_app_shortcuts(cx)
+}
+
+/// The program inside owns every app shortcut while a terminal has the
+/// keyboard, as in any other terminal: each binding made without a context
+/// (the leader's sequences and the floating terminal's toggle included) or
+/// for the workspace's own context is covered, for the focused terminal and
+/// for a terminal pane that owns the keys (the workspace frame has focus:
+/// `terminal_pane`), by one that runs nothing, so the key falls to
+/// [`TerminalView::on_key_down`] or to [`TerminalView::forward_key`] and goes
+/// to the shell. A `keymap.json` entry that binds those keys again is bound
+/// after these and keeps its action. Bound keys come from the keymap itself,
+/// so a later reload covers whatever it holds then. A bound key that cannot
+/// be written back as a binding string is left the app's and reported, never
+/// a crash at launch. With Shortcuts in terminal set to App first
+/// (`shared::terminal_shortcuts`) the cover is made for the chords of
+/// `gentle_core::terminal_shortcuts::TERMINAL_KEEPS` only, off macOS, and
+/// for the leader's sequences never, so every other app shortcut runs in a
+/// focused terminal and the leader starts there; with all keys on the
+/// leader's sequences are covered like every other.
+fn take_app_shortcuts(cx: &mut App) -> Vec<String> {
+    use std::rc::Rc;
+
+    use gpui_kit::{KeyBinding, KeyBindingContextPredicate, NoAction};
+
+    // A binding without a context ranks at the deepest depth of the context
+    // stack, above one bound to the terminal's context alone; one bound to the
+    // workspace's context ranks where the terminal is too (the deepest
+    // context carries both). `Terminal || terminal_pane` is true only where
+    // the terminal is the deepest context, and ranks there at that same
+    // depth; bound later, it outranks them. `&& !AnyContext` is a
+    // tautology on purpose: a compound predicate is what ranks at that depth
+    // (a bare name would rank one level up).
+    let context = Rc::new(
+        KeyBindingContextPredicate::parse(&format!(
+            "({KEY_CONTEXT} || terminal_pane) && !AnyContext"
+        ))
+        .expect("the terminal's context parses"),
+    );
+    let workspace = KeyBindingContextPredicate::parse("GentleWorkspace")
+        .expect("the workspace's context parses");
+    let covered: Vec<String> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| {
+            binding
+                .predicate()
+                .is_none_or(|predicate| *predicate == workspace)
+        })
+        .filter(|binding| !binding.action().as_any().is::<NoAction>())
+        .map(|binding| {
+            binding
+                .keystrokes()
+                .iter()
+                .map(crate::app::keystroke_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let policy = crate::shared::terminal_shortcuts::current(cx);
+    let leader = crate::app::leader(cx);
+    let covered: Vec<String> = covered
+        .into_iter()
+        .filter(|keys| {
+            gentle_core::terminal_shortcuts::covers(
+                keys,
+                policy,
+                cfg!(target_os = "macos"),
+                leader.as_deref(),
+            )
+        })
+        .collect();
+    let mut uncovered = Vec::new();
+    let nothing: Vec<KeyBinding> = covered
+        .iter()
+        .filter_map(|keys| {
+            KeyBinding::load(
+                keys,
+                Box::new(NoAction),
+                Some(context.clone()),
+                false,
+                None,
+                cx,
+            )
+            .inspect_err(|e| {
+                uncovered.push(format!(
+                    "{} ({e:?})",
+                    crate::shared::language::text(cx, "keymap.terminal_kept")
+                        .replace("{keys}", keys)
+                ));
+            })
+            .ok()
+        })
+        .collect();
+    cx.bind_keys(nothing);
+    uncovered
 }
 
 /// Starts background maintenance for terminal panes (sweeping leftover
@@ -798,6 +916,8 @@ impl TerminalView {
             shell_due: false,
             osc_title: None,
             exited: false,
+            #[cfg(test)]
+            typed: RefCell::new(Vec::new()),
             geometry: Rc::new(RefCell::new(geometry)),
             images: Rc::new(RefCell::new(ImageStore::default())),
             pasted: Rc::new(RefCell::new(Vec::new())),
@@ -1072,8 +1192,13 @@ impl TerminalView {
     /// foreground program's; then, while one is known, the pane's starting
     /// one and the shell's (S10 of PR #1310); else the shell owns the
     /// terminal, and its folder comes first, before the pane's starting one.
-    /// Each once.
+    /// Each once. PR #1613 (S12): a pane whose PTY did not launch on the
+    /// host (a backend's shell, a relay) names none, so no path of this
+    /// computer is read from what another machine printed.
     fn link_folders(&self) -> Vec<PathBuf> {
+        if !self.is_host_pty() {
+            return Vec::new();
+        }
         let starting = self.cwd.clone();
         let shell = self.shell_cwd();
         let foreground = self.foreground_folder.clone().filter(|_| !self.exited);
@@ -1206,6 +1331,8 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.typed.borrow_mut().extend_from_slice(&bytes);
         if let Some(pty) = &self.pty {
             let _ = pty.send(Msg::Input(bytes));
         } else if let Some(connection) = self
@@ -1559,22 +1686,35 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
-        let bytes = keys::key_to_bytes_with(&action.0, app_cursor, self.keys_disambiguated());
-        if let Some(bytes) = bytes {
+        let modes = self.key_modes();
+        let bytes = keys::encode(
+            &action.0,
+            modes.app_cursor,
+            modes.keyboard,
+            keys::KeyPress::Down,
+            modes.disambiguate,
+            modes.alt_screen,
+        );
+        if !bytes.is_empty() {
             self.shell_key(&bytes, cx);
         }
     }
 
-    /// PR #1310, round 5: whether the program asked for its keys told apart
-    /// (`modifyOtherKeys`, or the kitty keyboard protocol's disambiguate
-    /// flag): then a Ctrl+Shift key is not its Ctrl key's control byte.
-    fn keys_disambiguated(&self) -> bool {
+    fn key_modes(&self) -> KeyModes {
         let term = self.term.lock();
-        term.modify_other_keys().is_some()
-            || term
+        let mut keyboard = term.keyboard_mode();
+        if term.modify_other_keys().is_some() {
+            keyboard |= rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES;
+        }
+        let mode = term.mode();
+        KeyModes {
+            app_cursor: mode.contains(Mode::APP_CURSOR),
+            disambiguate: term
                 .keyboard_mode()
-                .contains(rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES)
+                .contains(rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES),
+            alt_screen: mode.contains(Mode::ALT_SCREEN),
+            keyboard,
+        }
     }
 
     /// A key the shell owns, sent once. A composition in progress keeps it,
@@ -1593,27 +1733,134 @@ impl TerminalView {
         if !interrupt {
             self.drop_first_interrupt(cx);
         }
-        // Composition in progress or plain text: the input handler delivers it.
-        if self.marked.is_some()
-            || keys::is_text_input(ks)
-            || (cfg!(windows) && keys::altgr_composes(ks, event.prefer_character_input))
+        // Composition in progress: the input handler delivers it.
+        if self.marked.is_some() {
+            return;
+        }
+        let modes = self.key_modes();
+        if self.scroll_key(ks, modes.keyboard, cx) {
+            return;
+        }
+        // Plain text, unless the program asked for every key as escape codes:
+        // the input handler delivers it (and composes dead keys and IMEs).
+        let all_keys = modes
+            .keyboard
+            .contains(rio_vt::ansi::KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+        if !all_keys
+            && (keys::is_text_input(ks)
+                || (cfg!(windows) && keys::altgr_composes(ks, event.prefer_character_input)))
         {
             return;
         }
-        let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
-        let modified = self.keys_disambiguated();
-        if let Some(bytes) = keys::key_to_bytes_with(ks, app_cursor, modified) {
-            // The interrupt always reaches the shell, the closing press too.
-            let outcome = if interrupt {
-                self.press_interrupt(event.is_held, cx)
-            } else {
-                Outcome::Interrupt
-            };
-            self.input(bytes, cx);
-            cx.stop_propagation();
-            if outcome == Outcome::Close {
-                cx.emit(TerminalEvent::CloseRequested);
-            }
+        let press = if event.is_held {
+            keys::KeyPress::Repeat
+        } else {
+            keys::KeyPress::Down
+        };
+        self.send_key(
+            keys::encode(
+                ks,
+                modes.app_cursor,
+                modes.keyboard,
+                press,
+                modes.disambiguate,
+                modes.alt_screen,
+            ),
+            interrupt,
+            event.is_held,
+            cx,
+        );
+    }
+
+    /// A scroll key (Shift+Page Up / Page Down, ⌘↑ / ⌘↓) scrolls the
+    /// scrollback while the shell owns the screen; on the alternate screen
+    /// it keeps going to the program, as the wheel sends arrows there.
+    fn scroll_key(
+        &mut self,
+        ks: &Keystroke,
+        keyboard: rio_vt::ansi::KeyboardModes,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(scroll) = keys::scroll_key(ks, keyboard) else {
+            return false;
+        };
+        let scroll = match scroll {
+            keys::ScrollKey::Top => Scroll::Top,
+            keys::ScrollKey::Bottom => Scroll::Bottom,
+            keys::ScrollKey::PageUp => Scroll::PageUp,
+            keys::ScrollKey::PageDown => Scroll::PageDown,
+        };
+        let mut term = self.term.lock();
+        if term.mode().contains(Mode::ALT_SCREEN) {
+            return false;
+        }
+        term.scroll_display(scroll);
+        drop(term);
+        cx.notify();
+        cx.stop_propagation();
+        true
+    }
+
+    /// A key pressed while the pane owns the keyboard with the workspace's
+    /// frame focused, so neither [`Self::on_key_down`] nor the input handler
+    /// sees it: encoded like one pressed here and sent, plain text included.
+    /// Dead keys and IMEs do not compose this way (the key's character as the
+    /// platform reports it goes out), and a composition in progress or an
+    /// ended shell takes nothing.
+    pub(crate) fn forward_key(&mut self, ks: &Keystroke, held: bool, cx: &mut Context<Self>) {
+        if self.exited || self.marked.is_some() {
+            return;
+        }
+        let interrupt = keys::is_interrupt(ks);
+        if !interrupt {
+            self.drop_first_interrupt(cx);
+        }
+        let modes = self.key_modes();
+        if self.scroll_key(ks, modes.keyboard, cx) {
+            return;
+        }
+        let press = if held {
+            keys::KeyPress::Repeat
+        } else {
+            keys::KeyPress::Down
+        };
+        self.send_key(
+            keys::encode(
+                ks,
+                modes.app_cursor,
+                modes.keyboard,
+                press,
+                modes.disambiguate,
+                modes.alt_screen,
+            ),
+            interrupt,
+            held,
+            cx,
+        );
+    }
+
+    /// Every byte written to the shell so far, for the workspace's tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn typed(&self) -> Vec<u8> {
+        self.typed.borrow().clone()
+    }
+
+    /// Sends a key's encoded bytes to the shell. The interrupt always reaches
+    /// it, a closing press too; a key with no bytes (a bare modifier) sends
+    /// nothing and keeps the event going.
+    fn send_key(&mut self, bytes: Vec<u8>, interrupt: bool, held: bool, cx: &mut Context<Self>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let outcome = if interrupt {
+            self.press_interrupt(held, cx)
+        } else {
+            Outcome::Interrupt
+        };
+        self.input(bytes, cx);
+        cx.stop_propagation();
+        if outcome == Outcome::Close {
+            cx.emit(TerminalEvent::CloseRequested);
         }
     }
 
@@ -1644,6 +1891,47 @@ impl TerminalView {
         outcome
     }
 
+    /// A release, and with event types a repeat too: told only to a program
+    /// that asked for them, in the `CSI u` form whatever the press was.
+    fn on_key_up(&mut self, event: &gpui_kit::KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() || self.exited {
+            return;
+        }
+        self.release_key(&event.keystroke, cx);
+    }
+
+    /// A release: told only to a program that asked for event types, in the
+    /// `CSI u` form whatever the press was.
+    fn release_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let modes = self.key_modes();
+        if !modes
+            .keyboard
+            .contains(rio_vt::ansi::KeyboardModes::REPORT_EVENT_TYPES)
+        {
+            return;
+        }
+        let bytes = keys::encode(
+            ks,
+            modes.app_cursor,
+            modes.keyboard,
+            keys::KeyPress::Release,
+            modes.disambiguate,
+            modes.alt_screen,
+        );
+        if !bytes.is_empty() {
+            self.input(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// A release forwarded from the workspace frame ([`forward_key`]).
+    pub(crate) fn forward_key_up(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        if self.marked.is_some() || self.exited {
+            return;
+        }
+        self.release_key(ks, cx);
+    }
+
     fn grid_point(&self, position: Point<Pixels>) -> (Pos, Side) {
         let (row, col, side) = self.geometry.borrow().cell_at(position);
         let offset = self.term.lock().display_offset() as i32;
@@ -1660,7 +1948,22 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
-        let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
+        let left = event.button == MouseButton::Left;
+        let mut selecting = left && (!reports || event.modifiers.shift);
+        if !selecting && reports && !event.modifiers.shift {
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            // One button's release is not another's: a new gesture reports
+            // its first move.
+            if self.mouse_report(event.button, &event.modifiers, col, row, true) {
+                self.reported_buttons
+                    .retain(|(button, ..)| *button != event.button);
+                self.reported_buttons.push((event.button, col, row));
+            } else if left {
+                // S7: the encoding cannot hold this press, so the left
+                // button is the pane's own, as the wheel is past it.
+                selecting = true;
+            }
+        }
         if selecting {
             let (point, side) = self.grid_point(event.position);
             // A plain press on a link may open it: released on the same
@@ -1686,16 +1989,6 @@ impl TerminalView {
                     term.selection = Some(Selection::new(ty, point, side));
                 }
             }
-        } else if reports && !event.modifiers.shift {
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            // One button's release is not another's: a new gesture reports
-            // its first move.
-            if self.mouse_report(event.button, &event.modifiers, col, row, true) {
-                self.reported_buttons
-                    .retain(|(button, ..)| *button != event.button);
-                self.reported_buttons.push((event.button, col, row));
-            }
-            self.reported_move = None;
         } else {
             if !reports {
                 // Nothing is the program's: no release is owed.
@@ -1705,7 +1998,7 @@ impl TerminalView {
         }
         // Only the left button starts or ends a selection: another
         // button's press leaves one in progress going.
-        if event.button == MouseButton::Left {
+        if left {
             self.selecting = selecting;
         }
         cx.notify();
@@ -1852,6 +2145,11 @@ impl TerminalView {
         let Some(span) = self.links.borrow().span(link) else {
             return;
         };
+        // S12 (PR #1613): a file of this computer is opened for a shell of
+        // this computer alone, whatever a frame's leftover link says.
+        if !matches!(span.target(), links::Target::Web(_)) && !self.is_host_pty() {
+            return;
+        }
         let line = span.line;
         match span.target() {
             links::Target::System(path) if links::system_opens(&path) => cx.open_with_system(&path),
@@ -1993,6 +2291,11 @@ impl TerminalView {
         line: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        // S12 (PR #1613): as a click: a file of this computer is opened for
+        // a shell of this computer alone.
+        if !matches!(target, links::Target::Web(_)) && !self.is_host_pty() {
+            return;
+        }
         if let (Choice::OpenLink, links::Target::Web(url)) = (choice, target) {
             if links::opens_in_browser(url) {
                 cx.open_url(url);
@@ -2200,7 +2503,8 @@ impl TerminalView {
                 self.write(report.repeat(lines.unsigned_abs() as usize));
                 return;
             }
-            // Past what the encoding holds, the wheel is the pane's own.
+            // Past what the encoding holds, or under X10 (S8), the wheel is
+            // the pane's own.
         }
         if mode.contains(Mode::ALT_SCREEN) {
             let app_cursor = mode.contains(Mode::APP_CURSOR);
@@ -3232,6 +3536,7 @@ impl Render for TerminalView {
                 this.drop_paths(paths.paths(), window, cx);
             }))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -4791,6 +5096,29 @@ mod tests {
         (host, cx, rx)
     }
 
+    /// Escape reaches the shell of a focused terminal with either policy:
+    /// the app's binding for it (`gentle::CloseOverlay`) never makes the
+    /// terminal withhold the key.
+    #[gpui::test]
+    fn escape_reaches_the_shell_whatever_the_policy(cx: &mut gpui::TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(&rx);
+        for policy in Policy::ALL {
+            cx.update(|_, cx| crate::shared::terminal_shortcuts::set(policy, cx));
+            cx.simulate_keystrokes("escape");
+            let typed = typed_bytes(&rx);
+            assert_eq!(typed.first(), Some(&0x1b), "{policy:?}: {typed:?}");
+        }
+    }
+
     /// Every byte the pane typed into its PTY.
     pub(super) fn typed_bytes(rx: &channel::Receiver<rio_vt::event::Msg>) -> Vec<u8> {
         let mut typed = Vec::new();
@@ -4800,6 +5128,151 @@ mod tests {
             }
         }
         typed
+    }
+
+    /// Shift+Page Up / Page Down scroll the scrollback: nothing reaches the
+    /// shell, where the wheel scrolls too.
+    #[gpui::test]
+    fn shift_page_keys_scroll_the_scrollback(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(&rx);
+        for keys in ["shift-pageup", "shift-pagedown"] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(
+                typed_bytes(&rx),
+                b"",
+                "{keys} must scroll, not reach the shell"
+            );
+        }
+    }
+
+    /// Every chord reaches the shell, none dropped: Alt is Meta, ⌘ and the
+    /// keys legacy encoding cannot say (F13, Ctrl with a digit) take the
+    /// `CSI u` form.
+    #[gpui::test]
+    fn every_key_reaches_the_shell(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(&rx);
+        let mut wrong = Vec::new();
+        for (keys, bytes) in [
+            ("alt-b", b"\x1bb".to_vec()),
+            ("shift-alt-b", b"\x1bB".to_vec()),
+            ("ctrl-up", b"\x1b[1;5A".to_vec()),
+            ("cmd-r", b"\x1b[114;9u".to_vec()),
+            ("f13", b"\x1b[57376;1u".to_vec()),
+            ("ctrl-1", b"\x1b[49;5u".to_vec()),
+        ] {
+            let typed = typed_bytes(&rx);
+            cx.simulate_keystrokes(keys);
+            let typed = [typed, typed_bytes(&rx)].concat();
+            if typed != bytes {
+                wrong.push(format!("{keys}: {typed:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// "Alt / Option is Meta" on, for the test's thread, until dropped
+    /// (the drop resets the thread's flag; the test's app goes with the test).
+    #[cfg(any(target_os = "macos", windows))]
+    struct AltAsMetaOn;
+
+    #[cfg(any(target_os = "macos", windows))]
+    impl AltAsMetaOn {
+        fn new(cx: &mut gpui::VisualTestContext) -> Self {
+            cx.update(|_, cx| crate::shared::alt_meta::set_for_test(true, cx));
+            Self
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    impl Drop for AltAsMetaOn {
+        fn drop(&mut self) {
+            super::set_alt_as_meta(false);
+        }
+    }
+
+    /// Focus the pane, drain what starting it typed, and return Alt+2 as
+    /// the platform reports it on a Spanish layout (`@`).
+    #[cfg(any(target_os = "macos", windows))]
+    fn focused_alt_two(
+        cx: &mut gpui::VisualTestContext,
+        host: &gpui_kit::Entity<DropHost>,
+        rx: &channel::Receiver<rio_vt::event::Msg>,
+    ) -> gpui_kit::Keystroke {
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(rx);
+        gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "2".into(),
+            key_char: Some("@".into()),
+        }
+    }
+
+    /// Configuration › Keyboard › "Alt / Option is Meta" in a focused
+    /// terminal: off, macOS text input delivers Option+2 as `@`; on, the
+    /// pane sends Meta+2 itself and nothing is typed; off again, `@`.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn alt_as_meta_changes_what_an_option_chord_sends_to_the_pty(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        let option_two = focused_alt_two(cx, &host, &rx);
+        cx.update(|window, cx| window.dispatch_keystroke(option_two.clone(), cx));
+        assert_eq!(typed_bytes(&rx), b"@", "off: Option composes");
+        {
+            let _on = AltAsMetaOn::new(cx);
+            cx.update(|window, cx| window.dispatch_keystroke(option_two.clone(), cx));
+            assert_eq!(typed_bytes(&rx), b"\x1b2", "on: Option is Meta");
+        }
+        cx.update(|window, cx| window.dispatch_keystroke(option_two, cx));
+        assert_eq!(typed_bytes(&rx), b"@", "off again: Option composes");
+    }
+
+    /// The same setting on Windows, where AltGr arrives as Ctrl+Alt with
+    /// the platform's character flag: off, the chord is text and the pane
+    /// types nothing itself; on, it is Meta of Ctrl+2.
+    #[cfg(windows)]
+    #[gpui::test]
+    fn alt_as_meta_sends_an_altgr_chord_to_the_pty_as_meta(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        focused_alt_two(cx, &host, &rx);
+        let altgr_two = gpui_kit::KeyDownEvent {
+            keystroke: gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                key: "2".into(),
+                key_char: Some("@".into()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        };
+        cx.simulate_event(altgr_two.clone());
+        assert_eq!(typed_bytes(&rx), b"", "off: AltGr is text");
+        {
+            let _on = AltAsMetaOn::new(cx);
+            cx.simulate_event(altgr_two);
+            assert_eq!(typed_bytes(&rx), b"\x1b\x00", "on: AltGr is Meta");
+        }
     }
 
     /// A row dragged from the Files panel onto a local pane types its path
@@ -6851,6 +7324,78 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// On the alternate screen the scroll keys keep going to the program,
+    /// as the wheel sends arrows there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn scroll_keys_reach_the_program_on_the_alternate_screen(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1049h");
+        assert!(
+            view.read_with(&cx, |view, _| view.modes())
+                .contains(super::Mode::ALT_SCREEN)
+        );
+        cx.update(|window, cx| {
+            let focus = view.read_with(cx, |view, _| view.focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let mut expected = vec![
+            ("shift-pageup", b"\x1b[5;2~".to_vec()),
+            ("shift-pagedown", b"\x1b[6;2~".to_vec()),
+        ];
+        if cfg!(target_os = "macos") {
+            expected.extend([
+                ("cmd-up", b"\x1b[1;9A".to_vec()),
+                ("cmd-down", b"\x1b[1;9B".to_vec()),
+            ]);
+        }
+        for (keys, bytes) in expected {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(
+                super::tests::typed_bytes(&rx),
+                bytes,
+                "{keys} on the alternate screen"
+            );
+        }
+    }
+
+    /// S3: on the alternate screen ⌘← is the program's (`CSI 1;9D`), not the
+    /// shell's line editing (the byte of Ctrl+A); on the main screen it is.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_chords_reach_the_program_on_the_alternate_screen(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        cx.update(|window, cx| {
+            let focus = view.read_with(cx, |view, _| view.focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        program_wrote(&view, &mut cx, b"\x1b[?1049h");
+        assert!(
+            view.read_with(&cx, |view, _| view.modes())
+                .contains(super::Mode::ALT_SCREEN)
+        );
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            b"\x1b[1;9D",
+            "⌘← on the alternate screen"
+        );
+        program_wrote(&view, &mut cx, b"\x1b[?1049l");
+        assert!(
+            !view
+                .read_with(&cx, |view, _| view.modes())
+                .contains(super::Mode::ALT_SCREEN)
+        );
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            [0x01],
+            "⌘← on the main screen is the shell's start of line, as Ctrl+A"
+        );
+    }
+
     /// A pane whose PTY is a channel the test reads: the exact bytes of the
     /// mouse reports. Every cell is 2 x 16 px, so the grid reaches past
     /// column 95, where the UTF-8 encoding differs from the normal one.
@@ -6960,6 +7505,23 @@ bind '"\C-v": "handed\n"'
             touch_phase: gpui::TouchPhase::default(),
             source: gpui::ScrollSource::default(),
         });
+    }
+
+    /// More rows than the screen holds, so there is a scrollback.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_scrollback(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let mut rows = String::new();
+        for n in 0..200 {
+            rows.push_str(&format!("row {n}\r\n"));
+        }
+        program_wrote(view, cx, rows.as_bytes());
+        assert!(
+            view.read_with(cx, |view, _| view.term.lock().history_size()) > 0,
+            "no scrollback to scroll"
+        );
     }
 
     /// Whether the pane's selection is missing or empty, and whether a
@@ -7136,7 +7698,7 @@ bind '"\C-v": "handed\n"'
     }
 
     /// S1: under X10 (`?9h`) the press reaches the program in the normal
-    /// encoding and the release does not.
+    /// encoding, with no modifier bits (S9), and the release does not.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn an_x10_program_hears_the_press_and_not_the_release(cx: &mut gpui::TestAppContext) {
@@ -7146,6 +7708,18 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
         assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M $\"");
         cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the release was reported"
+        );
+        let control = Modifiers::control();
+        cx.simulate_mouse_down(at, MouseButton::Left, control);
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            b"\x1b[M $\"",
+            "Ctrl changed the button byte"
+        );
+        cx.simulate_mouse_up(at, MouseButton::Left, control);
         cx.run_until_parked();
         assert!(
             super::tests::typed_bytes(&rx).is_empty(),
@@ -7154,12 +7728,14 @@ bind '"\C-v": "handed\n"'
         assert_eq!(selection(&view, &cx), (None, false));
     }
 
-    /// S2: the wheel reaches the program for every mouse-reporting mode, in
-    /// the mode's encoding: once per row, up before down.
+    /// S2, S8: the wheel reaches the program for every mouse-reporting mode
+    /// but X10, in the mode's encoding: once per row, up before down. Under
+    /// X10 no wheel button is reported, so the tick is the pane's own.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn the_wheel_reaches_the_program_in_every_mouse_mode(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, rx) = reporting_pane(cx);
+        a_scrollback(&view, &mut cx);
         let at = cell_point(&view, &cx, 3, 4);
         for (asked, up, down) in [
             (
@@ -7173,7 +7749,6 @@ bind '"\C-v": "handed\n"'
                 &b"\x1b[Ma%$"[..],
             ),
             (&b"\x1b[?1000h"[..], &b"\x1b[M`%$"[..], &b"\x1b[Ma%$"[..]),
-            (&b"\x1b[?9h"[..], &b"\x1b[M`%$"[..], &b"\x1b[Ma%$"[..]),
         ] {
             program_wrote(
                 &view,
@@ -7191,6 +7766,22 @@ bind '"\C-v": "handed\n"'
             wheel(&mut cx, at, -1.);
             assert_eq!(super::tests::typed_bytes(&rx), down, "{asked:?}");
         }
+        let offset = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().display_offset())
+        };
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1006l\x1b[?9l",
+        );
+        program_wrote(&view, &mut cx, b"\x1b[?9h");
+        assert_eq!(offset(&cx), 0);
+        wheel(&mut cx, at, 1.);
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the wheel reached an X10 program"
+        );
+        assert_eq!(offset(&cx), 1, "the wheel tick was dropped");
     }
 
     /// S3: with reports on, a plain press goes to the program and starts no
@@ -7469,12 +8060,7 @@ bind '"\C-v": "handed\n"'
     #[gpui::test]
     fn a_wheel_tick_past_the_encoding_scrolls_the_scrollback(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, rx) = reporting_pane(cx);
-        // More rows than the screen holds, so there is a scrollback.
-        let mut rows = String::new();
-        for n in 0..200 {
-            rows.push_str(&format!("row {n}\r\n"));
-        }
-        program_wrote(&view, &mut cx, rows.as_bytes());
+        a_scrollback(&view, &mut cx);
         program_wrote(&view, &mut cx, b"\x1b[?1000h");
         let offset = |cx: &gpui::VisualTestContext| {
             view.read_with(cx, |view, _| view.term.lock().display_offset())
@@ -7493,6 +8079,48 @@ bind '"\C-v": "handed\n"'
         wheel(&mut cx, within, 1.);
         assert_eq!(offset(&cx), 1);
         assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M\x60\xff#");
+    }
+
+    /// S7: a left press the encoding cannot hold is the pane's own: it
+    /// starts a selection and nothing reaches the program. SGR holds the
+    /// column, so there the press is still reported.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_left_press_past_the_encoding_selects(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h");
+        let from = cell_point(&view, &cx, 2, 223);
+        let to = cell_point(&view, &cx, 2, 230);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "a press past the encoding was reported"
+        );
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(true), true),
+            "no selection began"
+        );
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), true),
+            "the drag selected nothing"
+        );
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the local gesture reached the program"
+        );
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        program_wrote(&view, &mut cx, b"\x1b[?1006h");
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[<0;224;3M");
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[<0;224;3m");
     }
 
     /// S3: with no mouse reporting, a press selects as it always did and
@@ -8023,6 +8651,42 @@ bind '"\C-v": "handed\n"'
         let counts: Vec<usize> = (0..4).map(|_| drawn(&view, &mut cx)).collect();
         assert!(counts[0] > 0, "the pane's links are drawn");
         assert_eq!(counts, [counts[0]; 4], "as many on every repaint");
+        // S5 (PR #1613): the address the text spells under the hyperlink is
+        // no second link on the same cells: the hovered target is the
+        // hyperlink's URI, on the pointer and in the pane's links.
+        let uri = "https://example.com/docs";
+        program_wrote(
+            &view,
+            &mut cx,
+            format!("\x1b[2;1H\x1b]8;;{uri}\x07https://example.com\x1b]8;;\x07 ").as_bytes(),
+        );
+        drawn(&view, &mut cx);
+        let on_row = view.read_with(&cx, |view, _| {
+            let links = view.links.borrow();
+            (0..16)
+                .filter_map(|link| links.span(link))
+                .filter(|span| {
+                    span.parts
+                        .iter()
+                        .any(|&(row, col, count)| row == 1 && col < 23 && col + count > 4)
+                })
+                .map(|span| span.target())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            on_row,
+            [super::links::Target::Web(uri.to_string())],
+            "the hyperlink's span alone covers the address"
+        );
+        let at = cell_point(&view, &cx, 1, 12);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        drawn(&view, &mut cx);
+        let hovered = view.read_with(&cx, |view, _| {
+            super::hovered_path(&view.link_bounds.borrow(), at)
+                .and_then(|(link, _)| view.links.borrow().span(link))
+                .map(|span| span.target())
+        });
+        assert_eq!(hovered, Some(super::links::Target::Web(uri.to_string())));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -8657,6 +9321,93 @@ bind '"\C-v": "handed\n"'
         );
         assert_eq!(selection(&view, &cx), (None, false));
         assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S12 (PR #1613): a pane whose PTY did not launch on the host (a
+    /// backend's shell) makes no disk-backed link: a file of this computer
+    /// it prints is under no pointer and opens nothing. Only web and OSC 8
+    /// links remain.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_backend_pty_makes_no_disk_backed_link(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        let dir = linked_folder();
+        let file = dir.join("page.html");
+        let script = format!("printf '%s\\n' '{}'; exec sleep 30", file.display());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), script];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        let events: Told = Default::default();
+        let told = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::TerminalEvent, _| {
+                told.borrow_mut().push(event.clone())
+            })
+        });
+        let drawn = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut on_screen = false;
+        while !(on_screen || Instant::now() > deadline) {
+            on_screen = view.read_with(cx, |view, _| {
+                super::card::logical_lines(&view.term.lock().visible_rows())
+                    .iter()
+                    .any(|line| line.text.iter().collect::<String>().contains("page.html"))
+            });
+            if !on_screen {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(on_screen, "the backend's output reached the screen");
+        for _ in 0..3 {
+            drawn(cx);
+        }
+        let file = file.display().to_string();
+        view.read_with(cx, |view, _| {
+            let links = view.links.borrow();
+            let spans = (0..8)
+                .filter_map(|link| links.span(link))
+                .collect::<Vec<_>>();
+            assert!(
+                spans
+                    .iter()
+                    .all(|span| span.path.as_os_str().is_empty() && span.web.is_some()),
+                "only web links: {spans:?}"
+            );
+            assert!(
+                spans
+                    .iter()
+                    .all(|span| span.web.as_deref() != Some(file.as_str())),
+                "the printed file is no web link either"
+            );
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.link_folders().is_empty()),
+            "a backend's pane reads no folder"
+        );
+        let at = cell_point(&view, cx, 0, 4);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        drawn(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                super::hovered_path(&view.link_bounds.borrow(), at).map(|(link, _)| link)
+            }),
+            None,
+            "no link is under the pointer"
+        );
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "nothing was opened");
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

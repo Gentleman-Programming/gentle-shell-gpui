@@ -434,6 +434,7 @@ mod tests {
         let saved = |kind, cwd, path| SavedTab {
             stamps: Default::default(),
             layout: PaneTree::Leaf(SavedPane {
+                terminal_first: None,
                 kind,
                 cwd,
                 path,
@@ -608,6 +609,7 @@ mod tests {
 
     fn inert_pane(root: &std::path::Path, kind: PaneKind, cx: &mut App) -> Pane {
         Pane {
+            terminal_first: false,
             item: PaneItem {
                 kind,
                 view: cx.new(|_| Invisible).into(),
@@ -676,6 +678,7 @@ mod tests {
             ws.panes
                 .insert(3, inert_pane(&root, PaneKind::Terminal, cx));
             let saved = SavedPane {
+                terminal_first: None,
                 kind: PaneKind::Terminal,
                 cwd: root.clone(),
                 path: None,
@@ -801,6 +804,7 @@ mod tests {
 
     fn saved(kind: PaneKind, cwd: &std::path::Path) -> SavedPane {
         SavedPane {
+            terminal_first: None,
             kind,
             cwd: cwd.to_path_buf(),
             path: None,

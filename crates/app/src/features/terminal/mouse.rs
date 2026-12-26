@@ -35,7 +35,8 @@ pub(crate) fn modifiers(modifiers: &Modifiers) -> u8 {
 /// `button` at `column` and `row` (0-based cells), pressed or released, as
 /// the program's modes ask: SGR (`SGR_MOUSE`), else UTF-8 (`UTF8_MOUSE`),
 /// else the normal encoding. `button` carries [`MOTION`] for a move.
-/// None when nothing is reported: a release under `MOUSE_REPORT_X10`.
+/// None when nothing is reported: a release or a wheel under
+/// `MOUSE_REPORT_X10`, a place the encoding cannot hold.
 pub(crate) fn encode(
     mode: Mode,
     button: u8,
@@ -44,10 +45,13 @@ pub(crate) fn encode(
     row: usize,
     pressed: bool,
 ) -> Option<Vec<u8>> {
-    // X10 programs hear no release.
-    if !pressed && mode.contains(Mode::MOUSE_REPORT_X10) {
+    // X10 programs hear no release (S8), and no button but the three, a
+    // move included: no wheel. Nor any modifier bit (S9).
+    let x10 = mode.contains(Mode::MOUSE_REPORT_X10);
+    if x10 && (!pressed || button & !MOTION > 2) {
         return None;
     }
+    let modifiers = if x10 { 0 } else { modifiers };
     // The older encodings have no letter for a release: it is button 3 up.
     // SGR has one (`m`), and keeps the button, as iTerm2 does: a program
     // that reads the release's button then still knows which one it was.
@@ -63,6 +67,10 @@ pub(crate) fn encode(
     // The older encodings put each value 32 past itself.
     let (button, column, row) = (button + 32, column + 32, row + 32);
     if mode.contains(Mode::UTF8_MOUSE) {
+        // S10: xterm's UTF-8 encoding stops at 0x7ff.
+        if column > 0x7ff || row > 0x7ff {
+            return None;
+        }
         let value = |value: u32| char::from_u32(value).map(|c| c.to_string());
         let text = value(u32::from(button))? + &value(column)? + &value(row)?;
         return Some(format!("\x1b[M{text}").into_bytes());
@@ -157,6 +165,24 @@ mod tests {
         assert_eq!(encode(normal, 0, 0, 223, 0, true), None);
     }
 
+    /// S10: the UTF-8 encoding stops at 0x7ff, as xterm does: 2014 is the
+    /// last column it holds.
+    #[test]
+    fn utf8_stops_past_2014() {
+        let utf8 = Mode::MOUSE_REPORT_CLICK | Mode::UTF8_MOUSE;
+        assert_eq!(
+            encode(utf8, 0, 0, 2014, 0, true),
+            Some(b"\x1b[M \xdf\xbf!".to_vec())
+        );
+        assert_eq!(encode(utf8, 0, 0, 2015, 0, true), None);
+        assert_eq!(encode(utf8, 0, 0, 0, 2015, true), None);
+        // SGR has no such limit.
+        assert_eq!(
+            encode(Mode::SGR_MOUSE, 0, 0, 2015, 0, true),
+            Some(b"\x1b[<0;2016;1M".to_vec())
+        );
+    }
+
     #[test]
     fn a_legacy_release_is_button_3_whatever_was_pressed() {
         let normal = Mode::MOUSE_REPORT_CLICK;
@@ -176,10 +202,19 @@ mod tests {
         );
     }
 
+    /// S9: under X10 the button byte carries no modifier bits.
     #[test]
     fn x10_hears_no_release() {
         let x10 = Mode::MOUSE_REPORT_X10;
         assert_eq!(encode(x10, 0, 0, 0, 0, true), Some(b"\x1b[M !!".to_vec()));
+        assert_eq!(encode(x10, 0, 28, 0, 0, true), Some(b"\x1b[M !!".to_vec()));
+        // S8: only the three buttons, pressed: no wheel, no release.
+        assert_eq!(encode(x10, WHEEL_UP, 0, 0, 0, true), None);
+        assert_eq!(encode(x10, 2, 0, 0, 0, true), Some(b"\x1b[M\"!!".to_vec()));
+        assert_eq!(
+            encode(x10, MOTION, 0, 0, 0, true),
+            Some(b"\x1b[M@!!".to_vec())
+        );
         assert_eq!(encode(x10, 0, 0, 0, 0, false), None);
         let x10_sgr = Mode::MOUSE_REPORT_X10 | Mode::SGR_MOUSE;
         assert_eq!(

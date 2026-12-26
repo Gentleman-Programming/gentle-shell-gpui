@@ -8,6 +8,9 @@ use crate::shared::language;
 /// The keymap pop-up: a new one replaces the previous one.
 struct KeymapToast;
 
+/// The pop-up for an app shortcut taken in a terminal.
+struct ShortcutToast;
+
 impl Workspace {
     // ── Screens ─────────────────────────────────────────────────────────────
 
@@ -154,6 +157,44 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.app_notice::<KeymapToast>("workspace.keymap.title", level, messages, window, cx);
+    }
+
+    /// The first app shortcut a terminal lost to the app in this run (the
+    /// pane's all keys chip off): named, with where to turn the chip on.
+    pub(super) fn shortcut_captured(
+        &mut self,
+        keys: &str,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::transcript::NoticeLevel;
+        let name = language::text_or(cx, &gentle_core::keymap::action_text_key(action), action);
+        let message = language::text(cx, "workspace.shortcut_captured.body")
+            .replace("{keys}", keys)
+            .replace("{action}", &name);
+        self.app_notice::<ShortcutToast>(
+            "workspace.shortcut_captured.title",
+            NoticeLevel::Info,
+            &[message],
+            window,
+            cx,
+        );
+    }
+
+    /// App messages go to the notification center under `title` and, all
+    /// together, to one pop-up of the kind `T` that replaces the previous
+    /// one. Problems stay until closed so they aren't missed; a plain message
+    /// hides by itself.
+    fn app_notice<T: 'static>(
+        &mut self,
+        title: &'static str,
+        level: gentle_core::transcript::NoticeLevel,
+        messages: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gentle_core::transcript::NoticeLevel;
         if messages.is_empty() {
             return;
@@ -163,7 +204,7 @@ impl Workspace {
                 store.push(
                     level,
                     message.clone(),
-                    language::text(cx, "workspace.keymap.title").into(),
+                    language::text(cx, title).into(),
                     None,
                     std::time::Instant::now(),
                 );
@@ -176,11 +217,7 @@ impl Workspace {
             NoticeLevel::Warning => Notification::warning(text).autohide(false),
             NoticeLevel::Error => Notification::error(text).autohide(false),
         };
-        window.push_notification(
-            note.title(language::text(cx, "workspace.keymap.title"))
-                .id::<KeymapToast>(),
-            cx,
-        );
+        window.push_notification(note.title(language::text(cx, title)).id::<T>(), cx);
         cx.notify();
     }
 
@@ -2160,6 +2197,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         // A folder that's gone, so neither agent starts a backend.
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: root.join("gone"),
             path: None,
@@ -2523,6 +2561,7 @@ mod tests {
                 ));
                 workspace.update(cx, |ws, cx| {
                     let saved = super::super::SavedPane {
+                        terminal_first: None,
                         kind: super::super::PaneKind::Agent,
                         cwd: dir.0.join("gone"),
                         path: None,
@@ -2593,6 +2632,7 @@ mod tests {
                 workspace.update(cx, |ws, cx| {
                     assert!(ws.active_machine(cx).is_some(), "the remote tab");
                     let saved = super::super::SavedPane {
+                        terminal_first: None,
                         kind: super::super::PaneKind::Agent,
                         cwd: dir.0.join("gone"),
                         path: None,

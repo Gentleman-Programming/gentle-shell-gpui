@@ -155,6 +155,8 @@ pub fn run(
         crate::features::session::thinking_view::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
+        crate::shared::terminal_shortcuts::init(cx);
+        crate::shared::alt_meta::init(cx);
         crate::features::backend::init(cx);
         crate::features::terminal::init(cx);
         workspace::last_tab::init(cx);
@@ -468,6 +470,20 @@ pub fn rebind_keys(cx: &mut App) {
     bind_keys_from(user, cx);
 }
 
+/// The default keymap with the floating terminal's toggle kept inside a
+/// terminal pane, which otherwise sends every app shortcut to its shell. A
+/// `keymap.json` entry does this for the user; tests that toggle the floating
+/// terminal from a terminal bind the same entry.
+#[cfg(all(test, unix))]
+pub(crate) fn bind_keys_keeping_the_floating_terminal(cx: &mut App) {
+    bind_keys_from(
+        keymap::parse(
+            r#"{"bindings":[{"keys":"ctrl-`","action":"gentle::ToggleFloatingTerminal"}]}"#,
+        ),
+        cx,
+    );
+}
+
 /// [`bind_keys`] with the user's keymap given, so tests don't need the file.
 pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> {
     if cx.has_global::<Foreign>() {
@@ -495,7 +511,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     files::bind_keys(cx);
     workspace::sidebars::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
-    crate::features::terminal::bind_keys(cx);
+    messages.extend(crate::features::terminal::bind_keys(cx));
     // Defaults with no context: a user entry in a context never beats these.
     let globals: Vec<String> = cx
         .key_bindings()
@@ -630,7 +646,7 @@ fn user_binding(entry: &keymap::Binding, cx: &App) -> Result<KeyBinding, String>
 
 /// A `KeybindingKeystroke` as the binding string the keymap file is written
 /// in (modifiers in the keymap's order, then the key).
-fn keystroke_string(stroke: &gpui_kit::KeybindingKeystroke) -> String {
+pub(crate) fn keystroke_string(stroke: &gpui_kit::KeybindingKeystroke) -> String {
     stroke_string(stroke.inner())
 }
 
@@ -758,22 +774,11 @@ fn bind_defaults(cx: &mut App) {
     // keymap so a user binding for the same keys still wins.
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys(
-        TERMINAL_KEEPS
+        gentle_core::terminal_shortcuts::TERMINAL_KEEPS
             .iter()
             .map(|keys| KeyBinding::new(keys, NoAction, Some("Terminal"))),
     );
 }
-
-/// Global chords off macOS that a focused terminal receives instead.
-/// Ctrl+2…8 are terminal control codes and Ctrl+6 is Vim's alternate buffer,
-/// so the tab chords stay with the shell; Alt+1…9 are a shell's digit
-/// argument (readline, Emacs), so the workspace N chords stay with it too.
-#[cfg(not(target_os = "macos"))]
-const TERMINAL_KEEPS: [&str; 26] = [
-    "ctrl-t", "ctrl-w", "ctrl-b", "ctrl-k", "ctrl-o", "ctrl-q", "ctrl-[", "ctrl-]", "ctrl-1",
-    "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9", "alt-1",
-    "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
-];
 
 /// The application's menu bar, in the interface language.
 ///
@@ -1428,6 +1433,8 @@ mod tests {
                         .collect::<Vec<_>>()
                         == ["ctrl-space", "shift-b"]
                 })
+                // The terminal covers it with a no-op of the same keys.
+                .filter(|b| !b.action().as_any().is::<gpui_kit::NoAction>())
                 .count();
             let (route, pending) = keymap.bindings_for_input(
                 &compact,
@@ -1439,6 +1446,8 @@ mod tests {
             let runs: Vec<String> = route.iter().map(|b| b.action().name().into()).collect();
             (bound, runs, pending)
         });
+        // One binding, and in a focused terminal with all keys off (the
+        // default) the leader's sequence runs it there too.
         assert_eq!(
             (bound, runs, pending),
             (1, vec!["gentle::ToggleCompactSidebar".to_string()], false)
@@ -1526,6 +1535,12 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
 
         cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            )
+        });
         let messages = cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
         assert!(messages.is_empty(), "{messages:?}");
         let mac = cfg!(target_os = "macos");
@@ -1600,8 +1615,9 @@ mod tests {
                     (names, pending)
                 });
                 assert!(!pending, "{keys} waits for more keys");
-                let kept = in_terminal && !mac && keys.starts_with("alt-");
-                let want: &[String] = if kept {
+                // A focused terminal sends every app shortcut, sequences
+                // included, to its shell.
+                let want: &[String] = if in_terminal {
                     &[]
                 } else {
                     std::slice::from_ref(action)
@@ -1741,8 +1757,8 @@ mod tests {
         use gpui_kit::Action as _;
 
         use crate::features::workspace::{
-            ClosePane, FocusNextPane, FocusPrevPane, NewTab, NewTerminalTab, OpenExplorer,
-            OpenPalette, Quit, ToggleSidebar,
+            ClosePane, FocusNextPane, FocusPrevPane, NewTab, OpenExplorer, OpenPalette, Quit,
+            ToggleSidebar,
         };
 
         cx.update(gpui_kit::init);
@@ -1789,10 +1805,11 @@ mod tests {
             assert_eq!(resolve(cx, keys, &in_terminal), [action], "{keys}");
             assert_eq!(resolve(cx, keys, &elsewhere), [action], "{keys}");
         }
-        // Chords with shift stay app commands inside a terminal.
+        // A Shift chord no shell or TUI relies on stays the app's inside a
+        // terminal under App first, the default: new terminal tab.
         assert_eq!(
             resolve(cx, "ctrl-shift-t", &in_terminal),
-            [NewTerminalTab.name()]
+            ["gentle::NewTerminalTab"]
         );
         // Ctrl+1…9 are tab chords everywhere, and terminal control codes off
         // macOS, so a focused terminal receives them; Ctrl+2…8 are control

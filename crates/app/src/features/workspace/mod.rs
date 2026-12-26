@@ -233,6 +233,9 @@ struct Pane {
     seen_run: u64,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
+    /// A terminal pane's "all keys" chip: every key goes to its shell
+    /// (`shared::terminal_shortcuts`); other panes never read it.
+    terminal_first: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -297,6 +300,129 @@ impl Pane {
         }
         let done_unseen = self.seen_run != run && finished_in == session.conversation();
         std::mem::replace(&mut self.done_unseen, done_unseen) != done_unseen
+    }
+}
+
+impl Workspace {
+    /// The active pane is a terminal, and it owns every key as the shell of
+    /// any terminal does: the app's shortcuts and the leader are covered
+    /// (`terminal::take_app_shortcuts`) and a key reaching the workspace's
+    /// own frame goes to its shell ([`Self::on_root_key_down`]). Not in pane
+    /// mode, under a screen, or with the floating terminal shown; a pane that
+    /// also shows an agent session keeps the app's keys (the session wins).
+    pub(super) fn terminal_owns_keys(&self) -> bool {
+        self.tab().is_some()
+            && self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(|pane| pane.terminal_view().is_some() && pane.session.is_none())
+            && !self.pane_mode
+            && self.overlay.is_none()
+            && !self.floating_terminal_visible()
+    }
+
+    /// The focused pane's "all keys" choice ([`Pane::terminal_first`]):
+    /// Terminal first for a terminal pane whose chip is pressed, App first
+    /// for every other pane.
+    pub(super) fn terminal_pane_policy(&self) -> gentle_core::terminal_shortcuts::Policy {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        self.focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .filter(|pane| pane.terminal_view().is_some() && pane.terminal_first)
+            .map_or(Policy::AppFirst, |_| Policy::TerminalFirst)
+    }
+
+    /// The "all keys" chip's click: the focused terminal pane's choice
+    /// turned, saved with the pane, and bound at once.
+    pub(super) fn toggle_terminal_first(&mut self, cx: &mut Context<Self>) {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        let next = match self.terminal_pane_policy() {
+            Policy::TerminalFirst => Policy::AppFirst,
+            Policy::AppFirst => Policy::TerminalFirst,
+        };
+        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get_mut(&id))
+            && pane.terminal_view().is_some()
+        {
+            pane.terminal_first = next == Policy::TerminalFirst;
+            self.schedule_save(cx);
+        }
+        crate::shared::terminal_shortcuts::set(next, cx);
+    }
+
+    /// A test's choice for the focused terminal pane, as its chip makes it.
+    #[cfg(test)]
+    pub(super) fn choose_terminal_first(&mut self, on: bool, cx: &mut Context<Self>) {
+        let focused = self.focused_pane();
+        if let Some(pane) = focused.and_then(|id| self.panes.get_mut(&id)) {
+            assert!(
+                pane.terminal_view().is_some(),
+                "the focused pane is a terminal"
+            );
+            pane.terminal_first = on;
+        }
+        crate::shared::terminal_shortcuts::set(
+            if on {
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst
+            } else {
+                gentle_core::terminal_shortcuts::Policy::AppFirst
+            },
+            cx,
+        );
+    }
+
+    /// A key pressed while the workspace's frame itself has the keyboard (no
+    /// sidebar, input, pane or terminal is focused) and the active pane is a
+    /// terminal that owns the keys: the pane's shell takes it, as it would
+    /// with the pane focused.
+    pub(super) fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_owns_keys() {
+            return;
+        }
+        let frame = (self.focus.is_focused(window) || self.pane_mode_focus.is_focused(window))
+            .then(|| {
+                self.focused_pane()
+                    .and_then(|id| self.panes.get(&id))
+                    .and_then(|pane| pane.terminal_view())
+            })
+            .flatten();
+        let Some(terminal) = frame else {
+            return;
+        };
+        terminal.update(cx, |terminal, cx| {
+            terminal.forward_key(&event.keystroke, event.is_held, cx)
+        });
+    }
+
+    /// The release of a key forwarded from the frame goes on to the terminal
+    /// too, for a program that asked for event types.
+    pub(super) fn on_root_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_owns_keys() {
+            return;
+        }
+        if !(self.focus.is_focused(window) || self.pane_mode_focus.is_focused(window)) {
+            return;
+        }
+        let terminal = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| pane.terminal_view());
+        if let Some(terminal) = terminal {
+            terminal.update(cx, |terminal, cx| {
+                terminal.forward_key_up(&event.keystroke, cx)
+            });
+        }
     }
 }
 

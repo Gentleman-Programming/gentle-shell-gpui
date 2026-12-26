@@ -102,6 +102,98 @@ impl Workspace {
         )
     }
 
+    /// While a terminal pane has the keyboard: a chip in the Host chip's form
+    /// saying whether every key goes to the shell. Pressed (the accent) is
+    /// Terminal first; a click turns it on and off for that pane alone, and
+    /// the pane keeps its choice when the keyboard leaves it.
+    /// The title bar's "leader" chip, always there: on (the accent) while a
+    /// leader sequence waits for its key, off otherwise. A click starts the
+    /// sequence as the leader's key does, with the guide taking the next
+    /// key; a click while it waits cancels it.
+    fn leader_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leader.is_some() {
+            self.cancel_leader(window, cx);
+            return;
+        }
+        let Some(prefix) = crate::app::leader(cx) else {
+            return;
+        };
+        // `Keystroke::parse` takes a static string; a click is rare, so the
+        // leader's few bytes stay for the run.
+        let prefix: &'static str = Box::leak(prefix.into_boxed_str());
+        let Some(key) = Keystroke::parse(prefix).ok() else {
+            return;
+        };
+        self.start_leader(&key, window, cx);
+    }
+
+    fn render_leader_chip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let waiting = self.leader.is_some();
+        let on = waiting;
+        let configured = crate::app::leader(cx).is_some();
+        let label = language::text(cx, "workspace.leader");
+        let tip = language::text(
+            cx,
+            if waiting {
+                "workspace.leader_tip_waiting"
+            } else {
+                "workspace.leader_tip"
+            },
+        );
+        let tip: SharedString = tip.into();
+        let color = if on { ui::accent() } else { ui::info() };
+        div()
+            .id("leader-chip")
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .debug_selector(|| "leader-chip".into())
+            .flex_none()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.8))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(configured, |chip| {
+                chip.on_click(cx.listener(|this, _, window, cx| {
+                    this.leader_click(window, cx);
+                }))
+            })
+            .child(ui::chip(label, color))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_terminal_focus_chip(
+        &self,
+        terminal_has_keyboard: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        if !terminal_has_keyboard {
+            return None;
+        }
+        let on = self.terminal_pane_policy() == Policy::TerminalFirst;
+        let label = language::text(cx, "workspace.terminal_focus");
+        let tip: SharedString = language::text(cx, "workspace.terminal_focus_tip").into();
+        let color = if on { ui::accent() } else { ui::info() };
+        Some(
+            div()
+                .id("terminal-focus-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .debug_selector(|| "terminal-focus-chip".into())
+                .flex_none()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|ws, _, _, cx| ws.toggle_terminal_first(cx)))
+                .child(ui::chip(label, color))
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
     /// Something over the window holds the keyboard and the pointer: a
     /// screen, the agents panel, a dialog or sheet, a drag or a browser
     /// popover. `agents_session` is whether the agents panel is open.
@@ -285,6 +377,19 @@ impl Render for Workspace {
         {
             tab.state.set_focused(inside);
         }
+        // The title bar's "all keys" chip follows this (a terminal
+        // pane owns the keys): the bindings take that pane's choice.
+        let terminal_has_keyboard = self.terminal_owns_keys();
+        if terminal_has_keyboard {
+            crate::shared::terminal_shortcuts::focused(self.terminal_pane_policy(), cx);
+        } else if self.floating_terminal_visible() {
+            // The floating shell takes the app's shortcuts first, whatever
+            // the pane behind it chose.
+            crate::shared::terminal_shortcuts::focused(
+                gentle_core::terminal_shortcuts::Policy::AppFirst,
+                cx,
+            );
+        }
         self.sync_sidebar_cwd(cx);
         self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();
@@ -466,10 +571,13 @@ impl Render for Workspace {
             // of its own (`show_overlay`) need the root to own the keyboard: a
             // pane's own focusable elements take it in every other state, and
             // an unconditional grab here would steal focus from a pane when
-            // the pointer hits blank chrome.
-            .when(self.tab().is_none() || self.overlay.is_some(), |root| {
-                root.track_focus(&self.focus)
-            })
+            // the pointer hits blank chrome. The handle is also tracked while
+            // it already has the keyboard (a key must reach this element and
+            // its key context then), without taking the keyboard anew.
+            .when(
+                self.tab().is_none() || self.overlay.is_some() || self.focus.is_focused(window),
+                |root| root.track_focus(&self.focus),
+            )
             // A click in a web page (a device, the browser card) takes the
             // keyboard away from GPUI; any click that reaches GPUI takes it back.
             .capture_any_mouse_down(|_, window, _| {
@@ -589,9 +697,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_exit_pane_mode)))
             .key_context(if self.pane_mode {
                 "GentleWorkspace pane_mode"
+            } else if self.terminal_owns_keys() {
+                // The active pane's shell owns every key, here too: the
+                // terminal's cover of the app's shortcuts is true in it.
+                "GentleWorkspace terminal_pane"
             } else {
                 "GentleWorkspace"
             })
+            // ...and a key that reaches this frame goes to that shell.
+            .on_key_down(cx.listener(Self::on_root_key_down))
+            .on_key_up(cx.listener(Self::on_root_key_up))
             // The guide parks the keyboard on its own handle. An empty
             // workspace's root keeps tracking the workspace's handle instead:
             // the choice gives the keyboard back to it and dispatches before
@@ -726,6 +841,12 @@ impl Render for Workspace {
                                     })
                                     // First in this group, which never shrinks: the
                                     // tabs to its left yield before it does.
+                                    // All keys sits left of Shortcuts, while a
+                                    // terminal pane has the keyboard.
+                                    .children(
+                                        self.render_terminal_focus_chip(terminal_has_keyboard, cx),
+                                    )
+                                    .child(self.render_leader_chip(cx))
                                     .children(self.render_host_chip(cx))
                                     // Tern keeps pane layout in the title bar, so
                                     // panes carry no header: one menu acts on the
@@ -1337,6 +1458,7 @@ pub(super) mod tests {
                 pinned: false,
                 state: TabState::Unbuilt(SavedTab {
                     layout: PaneTree::Leaf(SavedPane {
+                        terminal_first: None,
                         kind: PaneKind::Terminal,
                         cwd: std::env::temp_dir(),
                         path: None,
@@ -1835,5 +1957,302 @@ pub(super) mod tests {
             !selected_text(&mut cx).is_empty(),
             "a drag on the text selects it"
         );
+    }
+
+    /// The title bar's "all keys" chip: shown while a terminal pane has the
+    /// keyboard and gone when it loses it, which changes nothing else; a
+    /// click turns Terminal first on for the focused pane alone, and a
+    /// second click turns it off.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_all_keys_chip_follows_the_terminal_focus(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::workspace::isolated_with_shell;
+        use gentle_core::terminal_shortcuts::Policy;
+
+        const NAME: &str =
+            "features::workspace::render::tests::the_all_keys_chip_follows_the_terminal_focus";
+        if isolated_with_shell(NAME, true) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            })
+        };
+        let policy = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| crate::shared::terminal_shortcuts::current(cx))
+        };
+        let focus_terminal = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+                let _ = window.draw(cx);
+            })
+        };
+        let focus_frame = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.focus.focus(window, cx));
+                let _ = window.draw(cx);
+            })
+        };
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx);
+            crate::app::bind_keys(cx);
+            for _ in 0..2 {
+                ws.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)
+                });
+            }
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let terminals = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ws.read(cx)
+                    .panes
+                    .values()
+                    .filter(|pane| pane.terminal_view().is_some())
+                    .count()
+            })
+        };
+        assert_eq!(terminals(&mut cx), 2, "two terminal panes are open");
+
+        // The frame's keyboard, with a terminal pane owning every
+        // key: the chip is shown, not pressed (App first).
+        focus_frame(&mut cx);
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("terminal-focus-chip").is_some());
+        // All keys sits left of Shortcuts in the title bar.
+        let all_keys = cx.debug_bounds("terminal-focus-chip").unwrap();
+        let shortcuts = cx
+            .debug_bounds("leader-chip")
+            .expect("the leader chip is always in the title bar");
+        assert!(
+            all_keys.right() <= shortcuts.left(),
+            "All keys {all_keys:?} sits left of Shortcuts {shortcuts:?}"
+        );
+
+        // A click on the chip: Terminal first, for the focused pane.
+        focus_terminal(&mut cx);
+        let chip = cx
+            .debug_bounds("terminal-focus-chip")
+            .expect("the chip while a terminal pane has the keyboard");
+        assert!(chip.size.width > px(0.) && chip.size.height > px(0.));
+        cx.simulate_click(chip.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(policy(&mut cx), Policy::TerminalFirst);
+        draw(&mut cx);
+        let keyboard_on_terminal = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.read(cx).focused_pane().is_some_and(|id| {
+                    ws.read(cx).panes[&id]
+                        .item
+                        .focus
+                        .contains_focused(window, cx)
+                })
+            })
+        };
+        assert!(
+            keyboard_on_terminal(&mut cx),
+            "the click must leave the keyboard on the terminal"
+        );
+        assert!(cx.debug_bounds("terminal-focus-chip").is_some());
+
+        // The keyboard leaves the terminals (a screen opens over the workspace):
+        // the chip goes, and the pane keeps Terminal first.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal-focus-chip").is_none());
+        assert_eq!(policy(&mut cx), Policy::TerminalFirst);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("terminal-focus-chip").is_none());
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.close_overlay(window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        // Back on the terminal: still Terminal first, and a click turns it off.
+        focus_terminal(&mut cx);
+        let chip = cx.debug_bounds("terminal-focus-chip").unwrap().center();
+        cx.simulate_click(chip, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
+
+        // The other terminal tab keeps its own choice: App first until its
+        // chip is pressed, and the first tab stays App first. The bindings
+        // follow on the frame after the tab changes.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.apply_tab_click(1, false, false, None, window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, cx| ws.read(cx).terminal_owns_keys()),
+            "the other pane owns the keys: {:?}",
+            cx.update(|_, cx| ws.read(cx).focused_pane())
+        );
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
+        draw(&mut cx);
+        let chip = cx.debug_bounds("terminal-focus-chip").unwrap().center();
+        cx.simulate_click(chip, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(policy(&mut cx), Policy::TerminalFirst);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.apply_tab_click(0, false, false, None, window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, cx| ws.read(cx).terminal_owns_keys()),
+            "the first pane owns the keys again: {:?}",
+            cx.update(|_, cx| ws.read(cx).focused_pane())
+        );
+        draw(&mut cx);
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
+    }
+
+    /// The chip's choice is saved with its pane, and leaves the saved layout
+    /// with it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_all_keys_choice_is_saved_with_its_pane(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::workspace::isolated_with_shell;
+
+        const NAME: &str =
+            "features::workspace::render::tests::the_all_keys_choice_is_saved_with_its_pane";
+        if isolated_with_shell(NAME, true) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        // The panes of the saved layout that are Terminal first.
+        let pressed = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ws.read(cx)
+                    .snapshot(cx)
+                    .workspaces
+                    .iter()
+                    .flat_map(|space| space.tabs.iter())
+                    .flat_map(|tab| tab.layout.leaves().into_iter())
+                    .filter(|pane| pane.terminal_first == Some(true))
+                    .count()
+            })
+        };
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            for _ in 0..2 {
+                ws.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)
+                });
+            }
+            ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(pressed(&mut cx), 0, "nothing to save until pressed");
+
+        let chip = cx.debug_bounds("terminal-focus-chip").unwrap().center();
+        cx.simulate_click(chip, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            pressed(&mut cx),
+            1,
+            "the pressed pane is saved Terminal first"
+        );
+
+        // Closing the pressed pane takes its saved choice with it.
+        cx.update(|window, cx| {
+            let closed = ws.read(cx).focused_pane().unwrap();
+            ws.update(cx, |ws, cx| ws.close_pane(closed, window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(pressed(&mut cx), 0, "and nothing is saved Terminal first");
+    }
+    /// The title bar's "leader" chip is always there, off. A click starts the
+    /// leader sequence as its key does: the chip turns on, the guide shows
+    /// every key that continues the leader, the next key reaches it (Esc
+    /// cancels and gives focus back), and a click while it waits cancels it
+    /// too. With no leader configured the chip starts nothing.
+    #[gpui::test]
+    fn the_leader_chip_starts_the_leader_sequence(cx: &mut TestAppContext) {
+        let space = Space::new("A workspace".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // A click needs an active window; an inactive one ends the leader on
+        // the next draw.
+        cx.update(|window, _| window.activate_window());
+        // The leader comes from the app's key bindings, as in the running app.
+        cx.update(|window, cx| {
+            crate::app::bind_keys(cx);
+            super::super::leader::watch_leader_keys(workspace.downgrade(), cx).detach();
+            workspace.update(cx, |ws, cx| ws.focus.focus(window, cx));
+            let _ = window.draw(cx);
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            })
+        };
+        let waiting =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.leader.is_some());
+        let guide = |cx: &mut VisualTestContext| cx.debug_bounds("which-key").is_some();
+        let chip_click = |cx: &mut VisualTestContext| {
+            let chip = cx
+                .debug_bounds("leader-chip")
+                .expect("the leader chip is in the title bar");
+            cx.simulate_click(chip.center(), Modifiers::none());
+            cx.run_until_parked();
+            draw(cx);
+        };
+        draw(&mut cx);
+        assert!(!waiting(&mut cx));
+        assert!(!guide(&mut cx));
+
+        chip_click(&mut cx);
+        assert!(waiting(&mut cx), "a click starts the leader");
+        assert!(guide(&mut cx), "the leader's keys are the guide's panel");
+
+        // The next key reaches the sequence: Esc cancels it.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert!(!waiting(&mut cx), "Esc reaches the started sequence");
+        assert!(!guide(&mut cx));
+        assert!(
+            cx.update(|window, cx| workspace.read(cx).focus.is_focused(window)),
+            "Esc gives focus back to where the click found it"
+        );
+
+        // A click while the sequence waits cancels it.
+        chip_click(&mut cx);
+        assert!(waiting(&mut cx));
+        chip_click(&mut cx);
+        assert!(!waiting(&mut cx), "a second click cancels the leader");
+        assert!(!guide(&mut cx));
+
+        // With the leader turned off (`null`) the chip starts nothing.
+        cx.update(|_, cx| {
+            *crate::app::native_leader_setting(cx).borrow_mut() = None;
+        });
+        chip_click(&mut cx);
+        assert!(!waiting(&mut cx), "with no leader the chip starts nothing");
+        assert!(!guide(&mut cx));
     }
 }

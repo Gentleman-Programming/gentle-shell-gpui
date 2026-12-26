@@ -5,13 +5,13 @@ use crate::shared::button::ActionButton;
 use gentle_core::keymap::{self as core_keymap, ActionRow, Edit, Source};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::layout::{Tone, actions, note, row, section, section_described, setting, switch};
 use super::{SettingsEvent, SettingsView};
-use crate::shared::{command_key, keymap, language, ui, vim_keys};
+use crate::shared::{alt_meta, command_key, keymap, language, ui, vim_keys};
 use gentle_core::command_key::{CommandKey, Desktop};
 
 /// The shortcuts list: its search, the key capture and the last save's
@@ -214,6 +214,15 @@ impl SettingsView {
             IconName::Keyboard,
             language::text(cx, "settings.keyboard.section"),
         )
+        .child(setting(
+            language::text(cx, "settings.keyboard.alt_meta"),
+            Some(language::text(cx, "settings.keyboard.alt_meta_hint").into()),
+            switch(
+                "alt-as-meta",
+                alt_meta::enabled(cx),
+                cx.listener(|_, on: &bool, _, cx| alt_meta::set_enabled(*on, cx)),
+            ),
+        ))
         // Linux only: ⌘ on a Mac, and Windows keeps Win with any letter or
         // digit for itself, so there the app's shortcuts stay on Ctrl.
         .when(
@@ -519,6 +528,64 @@ impl SettingsView {
                     .gap_1()
                     .children(keys),
             )
+            // On: the action keeps running inside a terminal (its keys are
+            // written as context-less entries). Nothing to write while no key
+            // runs it without a context (the switch can only re-bind those).
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1p5()
+                    .items_center()
+                    .when(!row.terminal_eligible, |r| {
+                        r.child(
+                            div()
+                                .debug_selector({
+                                    let action = row.action.clone();
+                                    move || format!("shortcut-in-terminal-no-keys-{action}")
+                                })
+                                .text_xs()
+                                .text_color(ui::faint())
+                                .child(language::text(
+                                    cx,
+                                    "settings.keyboard.shortcuts.in_terminal_no_keys",
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(
+                                cx,
+                                "settings.keyboard.shortcuts.in_terminal",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector({
+                                let action = row.action.clone();
+                                move || format!("shortcut-in-terminal-{action}")
+                            })
+                            .child(
+                                switch(
+                                    id("in-terminal"),
+                                    row.in_terminal,
+                                    cx.listener({
+                                        let action = row.action.clone();
+                                        move |this, on: &bool, _, cx| {
+                                            cx.stop_propagation();
+                                            this.save_keymap_edit(
+                                                &action,
+                                                Edit::InTerminal(*on),
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .disabled(!row.terminal_eligible),
+                            ),
+                    ),
+            )
             .child(
                 h_flex()
                     .flex_none()
@@ -591,6 +658,8 @@ mod capture_tests {
             return;
         }
         let (settings, mut cx) = settings_capture_window(cx);
+        // Its terminal keeps the toggle, as a `keymap.json` entry would.
+        cx.update(|_, cx| crate::app::bind_keys_keeping_the_floating_terminal(cx));
         cx.update(|window, cx| {
             settings.update(cx, |this, cx| {
                 this.show_hotkeys(cx);
@@ -715,5 +784,59 @@ mod capture_tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("floating-terminal").is_none());
+    }
+
+    /// A row bound only in a context (`session::ToggleAgents`) has no key
+    /// the switch could write: the row says to bind keys first, and a click
+    /// on its switch writes nothing.
+    #[gpui::test]
+    fn in_terminal_switch_does_nothing_on_a_row_bound_only_in_a_context(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::keyboard::capture_tests::in_terminal_switch_does_nothing_on_a_row_bound_only_in_a_context",
+            false,
+        ) {
+            return;
+        }
+        const ACTION: &str = "session::ToggleAgents";
+        const SWITCH: &str = "shortcut-in-terminal-session::ToggleAgents";
+        const NOTE: &str = "shortcut-in-terminal-no-keys-session::ToggleAgents";
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                let live = crate::app::live_keymap(cx);
+                let row = core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == ACTION)
+                    .unwrap();
+                assert!(
+                    !row.keys.is_empty() && row.keys.iter().all(|key| key.context.is_some()),
+                    "bound only in a context: {:?}",
+                    row.keys
+                );
+                assert!(!row.in_terminal);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds(SWITCH).is_some(), "the switch is drawn");
+        assert!(
+            cx.debug_bounds(NOTE).is_some(),
+            "the row says to bind keys first"
+        );
+        let at = cx.debug_bounds(SWITCH).unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                settings.read_with(cx, |this, _| this.keymap.error.is_none()),
+                "a disabled switch saves nothing: {:?}",
+                settings.read_with(cx, |this, _| this.keymap.error.clone())
+            );
+        });
+        assert!(
+            !crate::shared::keymap::path().unwrap().exists(),
+            "a disabled switch writes no keymap file"
+        );
     }
 }

@@ -1199,6 +1199,7 @@ mod tests {
     /// starts.
     fn agent_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: std::env::temp_dir().join(format!("gs-escape-gone-{}", std::process::id())),
             path: None,

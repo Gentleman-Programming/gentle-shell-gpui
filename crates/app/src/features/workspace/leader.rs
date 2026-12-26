@@ -1,9 +1,12 @@
 //! The ⌃Space leader: once the prefix is pressed it owns the sequence,
-//! whatever view had focus (terminal, composer, Files, Changes, the canvas),
-//! so a lone ⌃Space waits for the next key instead of timing out into that
-//! view. The leader wins over a key of the focused view with the same keys
-//! (text fields bind `ctrl-a`); pressing it twice runs that key's action, or
-//! in a terminal sends the leader keystroke to the shell.
+//! whatever view had focus (composer, Files, Changes, the canvas), so a lone
+//! ⌃Space waits for the next key instead of timing out into that view. The
+//! leader wins over a key of the focused view with the same keys (text
+//! fields bind `ctrl-a`); pressing it twice runs that key's action. It
+//! starts in a terminal whose pane keeps the app's shortcuts (all keys off):
+//! a sequence runs the app's command, and the leader twice sends the shell
+//! the keystroke. With all keys on every key there, the leader's included,
+//! goes to the shell.
 //! Esc cancels and gives focus back exactly as it was.
 
 use super::*;
@@ -27,10 +30,13 @@ pub(super) enum Choice {
 /// The window's keystroke interceptor: a leader pressed with no overlay open
 /// and outside pane mode starts the guide, whatever has focus. An Esc pressed
 /// while a screen is open is the screen's, whichever part of it handles it.
+/// A chord the app takes in a terminal is noted here too
+/// ([`Workspace::app_chord_in_terminal`]), where GPUI looks first.
 pub(super) fn watch_leader_keys(weak: WeakEntity<Workspace>, cx: &mut App) -> Subscription {
     cx.intercept_keystrokes(move |event, window, cx| {
         let _ = weak.update(cx, |this, cx| {
             this.escape_over_screen(&event.keystroke, cx);
+            this.app_chord_in_terminal(&event.keystroke, window, cx);
             this.leader_key(&event.keystroke, window, cx)
         });
     })
@@ -90,6 +96,79 @@ impl LeaderSelection {
 }
 
 impl Workspace {
+    /// With all keys off (the pane keeps the app's shortcuts), a key pressed while a
+    /// terminal has the keyboard (the active pane's shell, or the floating
+    /// shell shown) that is the first of an app binding the terminal does
+    /// not cover: noted once a run, before GPUI runs the binding. Observing
+    /// only: whether the action then runs (one that propagates, like Esc
+    /// with no screen open, reaches the shell) is not this's to know.
+    pub(super) fn app_chord_in_terminal(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::NoAction;
+
+        use gentle_core::terminal_shortcuts::{Policy, covers};
+
+        if crate::shared::terminal_shortcuts::current(cx) != Policy::AppFirst
+            || self.overlay.is_some()
+            || !(self.terminal_owns_keys() || self.floating_terminal_visible())
+            || key.key == "escape"
+        {
+            return;
+        }
+        let stroke = keystroke_string(key);
+        let prefix = leader(cx);
+        if covers(
+            &stroke,
+            Policy::AppFirst,
+            cfg!(target_os = "macos"),
+            prefix.as_deref(),
+        ) {
+            return;
+        }
+        let workspace = KeyBindingContextPredicate::parse("GentleWorkspace")
+            .expect("the workspace's context parses");
+        let keymap = cx.key_bindings();
+        let bound = keymap.borrow();
+        // One stroke only: the first of a sequence (⌃Space, a two-key
+        // chord) reports nothing until the person has chosen a whole
+        // binding.
+        let binding = bound.bindings().rfind(|binding| {
+            binding.keystrokes().len() == 1
+                && binding
+                    .predicate()
+                    .is_none_or(|predicate| *predicate == workspace)
+                && binding
+                    .keystrokes()
+                    .first()
+                    .is_some_and(|first| keystroke_string(first.inner()) == stroke)
+        });
+        let binding = binding.filter(|binding| !binding.action().as_any().is::<NoAction>());
+        let Some(binding) = binding else {
+            return;
+        };
+        if !crate::shared::terminal_shortcuts::note_capture() {
+            return;
+        }
+        let keys = binding
+            .keystrokes()
+            .iter()
+            .map(|stroke| keystroke_string(stroke.inner()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (_, desktop) = crate::shared::command_key::current(cx);
+        let action = binding.action().name().to_string();
+        self.shortcut_captured(
+            &gentle_core::command_key::display(&keys, desktop),
+            &action,
+            window,
+            cx,
+        );
+    }
+
     /// Ends the guide. Esc and a choice both call this: `origin` (where focus
     /// was when the leader was pressed) takes it back, with no other change to
     /// that view, or the active pane when nothing was focused.
@@ -162,7 +241,19 @@ impl Workspace {
         }
     }
 
-    fn start_leader(
+    /// The keyboard is on the active pane's own view, the workspace's frame
+    /// or pane mode's frame: as [`Workspace::on_root_key_down`] sees it, a
+    /// key there is that pane's.
+    fn pane_or_frame_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.pane_mode_focus.is_focused(window)
+            || self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(|pane| pane.item.focus.contains_focused(window, cx))
+    }
+
+    pub(super) fn start_leader(
         &mut self,
         key: &Keystroke,
         window: &mut Window,
@@ -172,6 +263,14 @@ impl Workspace {
             || self.pane_mode
             || self.overlay.is_some()
             || self.floating_terminal_visible()
+            // With all keys on, the shell of the active pane takes the leader
+            // keystroke itself: while that pane or the workspace's frame has
+            // the keyboard ([`Workspace::on_root_key_down`]), which forwards
+            // it there. A sidebar focused, the guide opens.
+            || (self.terminal_owns_keys()
+                && self.pane_or_frame_focused(window, cx)
+                && self.terminal_pane_policy()
+                    == gentle_core::terminal_shortcuts::Policy::TerminalFirst)
             || window.has_pending_keystrokes()
         {
             return false;
@@ -218,6 +317,129 @@ mod tests {
             panic!("the choice must dispatch");
         };
         assert_eq!(action.name(), crate::features::workspace::FocusFiles.name());
+    }
+
+    /// With App first (the default) the leader starts from a focused
+    /// terminal: nothing covers its sequences there, so the prefix alone
+    /// waits. With Terminal first the cover takes them, so the prefix alone
+    /// is neither pending nor routed, and the keystroke goes to the shell.
+    #[gpui::test]
+    fn the_leader_starts_in_a_focused_terminal_unless_all_keys_go_to_it(cx: &mut TestAppContext) {
+        use crate::features::terminal::KEY_CONTEXT;
+        use gpui_kit::KeyContext;
+
+        cx.update(gpui_kit::init);
+        let messages =
+            cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+        assert!(messages.is_empty(), "{messages:?}");
+        let workspace = KeyContext::parse("GentleWorkspace").unwrap();
+        let terminal = vec![workspace.clone(), KeyContext::parse(KEY_CONTEXT).unwrap()];
+        let prefix = Keystroke::parse(DEFAULT_LEADER).unwrap();
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let map = keymap.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(&prefix), &terminal);
+            assert!(
+                bindings.is_empty() && pending,
+                "with App first the leader alone must wait in a terminal: {bindings:?} {pending}"
+            );
+            assert!(
+                LeaderSelection::start(&prefix, DEFAULT_LEADER, terminal.clone(), &map).is_some(),
+                "the leader starts in a focused terminal with App first"
+            );
+        });
+
+        cx.update(|cx| {
+            crate::shared::terminal_shortcuts::set(
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst,
+                cx,
+            );
+        });
+        let messages =
+            cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+        assert!(messages.is_empty(), "{messages:?}");
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let map = keymap.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(&prefix), &terminal);
+            assert!(
+                bindings.is_empty() && !pending,
+                "with Terminal first the leader alone must reach the shell, not wait or run"
+            );
+            assert!(
+                LeaderSelection::start(&prefix, DEFAULT_LEADER, terminal, &map).is_none(),
+                "the leader must not start in a focused terminal with Terminal first"
+            );
+        });
+
+        // Alone in the workspace it always starts.
+        let alone = vec![workspace];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let map = keymap.borrow();
+            let (bindings, pending) = map.bindings_for_input(std::slice::from_ref(&prefix), &alone);
+            assert!(bindings.is_empty(), "the leader alone runs nothing yet");
+            assert!(
+                pending,
+                "the leader alone waits for the next key in the workspace"
+            );
+            assert!(
+                LeaderSelection::start(&prefix, DEFAULT_LEADER, alone, &map).is_some(),
+                "the leader starts in the workspace"
+            );
+        });
+
+        // S17: a pane with all keys on refuses the guide while it, or the
+        // workspace's frame, has the keyboard; with a sidebar focused the
+        // guide opens.
+        let (ws, mut cx) = super::super::view::tests::workspace_window(cx);
+        cx.executor().allow_parking();
+        let prefix = Keystroke::parse(DEFAULT_LEADER).unwrap();
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            let messages = crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+            assert!(messages.is_empty(), "{messages:?}");
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)
+            });
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| ws.choose_terminal_first(true, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        use crate::features::workspace::Workspace;
+        use crate::shared::pane::PaneKind;
+        use gpui_kit::FocusHandle;
+        let starts = |cx: &mut gpui_kit::VisualTestContext, get: fn(&Workspace) -> FocusHandle| {
+            cx.update(|window, cx| {
+                get(ws.read(cx)).focus(window, cx);
+                let _ = window.draw(cx);
+                ws.update(cx, |ws, cx| {
+                    assert!(ws.terminal_owns_keys(), "the pane keeps all keys");
+                    let started = ws.start_leader(&prefix, window, cx);
+                    ws.cancel_leader(window, cx);
+                    started
+                })
+            })
+        };
+        let pane_focus = |ws: &Workspace| ws.panes[&ws.focused_pane().unwrap()].item.focus.clone();
+        let frame_focus = |ws: &Workspace| ws.focus.clone();
+        let sidebar_focus = |ws: &Workspace| ws.right_sidebar_focus.clone();
+        assert!(
+            !starts(&mut cx, pane_focus),
+            "the guide is refused while the pane's terminal has the keyboard"
+        );
+        assert!(
+            !starts(&mut cx, frame_focus),
+            "the guide is refused while the workspace's frame has the keyboard"
+        );
+        assert!(
+            starts(&mut cx, sidebar_focus),
+            "with a sidebar focused the guide opens"
+        );
     }
 
     /// Esc cancels, and an unknown key neither leaks nor dispatches.
@@ -309,10 +531,12 @@ mod tests {
         assert_eq!(action.name(), FocusComposer.name());
     }
 
-    /// A terminal encodes its keys itself (no binding for the leader there):
-    /// the leader pressed twice sends the terminal the leader keystroke, so
-    /// ⌃Space ⌃Space is NUL and a `ctrl-a` leader still reaches the shell as
-    /// ⌃A. Another view with no key of its own keeps the guide waiting.
+    /// A keymap that re-binds the leader for terminals (the app's cover of
+    /// its shortcuts leaves it): a terminal encodes its keys itself (no
+    /// binding for the leader there), so the leader pressed twice sends the
+    /// terminal the leader keystroke, so ⌃Space ⌃Space is NUL and a `ctrl-a`
+    /// leader still reaches the shell as ⌃A. Another view with no key of its
+    /// own keeps the guide waiting.
     #[gpui::test]
     fn leader_twice_in_a_terminal_sends_the_leader_keystroke(_cx: &mut TestAppContext) {
         use crate::features::terminal::{KEY_CONTEXT, SendKeystroke};

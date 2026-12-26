@@ -191,6 +191,7 @@ impl Workspace {
         )];
         let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
+            terminal_first: false,
             item: PaneItem {
                 kind: PaneKind::Agent,
                 view: session.clone().into(),
@@ -510,6 +511,7 @@ impl Workspace {
             .into_iter()
             .collect();
         let mut pane = Pane {
+            terminal_first: false,
             item,
             session: None,
             cwd,
@@ -596,6 +598,7 @@ impl Workspace {
     ) -> PaneId {
         let id = self.alloc_id();
         let mut pane = Pane {
+            terminal_first: false,
             item,
             session: None,
             cwd,
@@ -971,6 +974,9 @@ impl Workspace {
         // Saved with its own folder, wherever it opened.
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.cwd = saved.cwd.clone();
+            if saved.kind == PaneKind::Terminal && saved.terminal_first == Some(true) {
+                pane.terminal_first = true;
+            }
         }
         Some(id)
     }
@@ -2313,6 +2319,154 @@ mod tests {
         (tab.id, tab.focused().unwrap())
     }
 
+    /// With Shortcuts in terminal set to App first, an app chord pressed in
+    /// a focused terminal runs (a terminal tab opens) and the workspace
+    /// notes it once a run; with Terminal first the chord is the shell's: no
+    /// tab and no notice.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn app_first_runs_an_app_chord_in_a_terminal_and_notes_it_once(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        use crate::features::files::FileTreeView;
+        use crate::features::terminal::TerminalView;
+
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-app-first-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let space = Space::new("A".into(), dir.clone());
+        let (workspace, mut cx) =
+            super::super::render::tests::drawn_workspace(cx, space, 1280., 1.);
+        // The window exists now: the workspace's keystroke interceptor is attached to it, as the leader's tests do.
+        cx.update(|_, cx| {
+            super::super::leader::watch_leader_keys(workspace.downgrade(), cx).detach();
+        });
+        cx.update(|window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                let shell = || {
+                    let script = "exec sleep 30";
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| FileTreeView::new(dir.clone(), window, cx));
+            workspace.update(cx, |ws, cx| {
+                ws.set_sidebar(tree, window, cx);
+                ws.open_tab(PaneKind::Terminal, dir.clone(), None, None, window, cx);
+            });
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut cx);
+        let chord = if cfg!(target_os = "macos") {
+            "cmd-shift-t"
+        } else {
+            "ctrl-shift-t"
+        };
+        let panes =
+            |cx: &gpui_kit::VisualTestContext| workspace.read_with(cx, |ws, _| ws.panes.len());
+        let notes = |cx: &mut gpui_kit::VisualTestContext| {
+            draw(cx);
+            workspace.read_with(cx, |ws, cx| {
+                ws.notices
+                    .read(cx)
+                    .iter()
+                    .filter(|n| n.message.contains("all keys chip is off"))
+                    .count()
+            })
+        };
+        // The terminal owns the keys: give it focus and make sure of it.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.choose_terminal_first(true, cx));
+            let _ = window.draw(cx);
+        });
+        draw(&mut cx);
+        assert!(
+            workspace.read_with(&cx, |ws, _| ws.terminal_owns_keys()),
+            "the terminal owns the keys"
+        );
+        let before = panes(&cx);
+        assert!(before > 0, "a terminal pane is open");
+        cx.simulate_keystrokes(chord);
+        assert_eq!(
+            panes(&cx),
+            before,
+            "Terminal first: the chord is the shell's"
+        );
+        assert_eq!(notes(&mut cx), 0);
+        // The pane's chip turned off again.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.choose_terminal_first(false, cx));
+            let _ = window.draw(cx);
+            crate::shared::terminal_shortcuts::reset_capture();
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes(chord);
+        assert_eq!(
+            panes(&cx),
+            before + 1,
+            "App first: the chord opened a terminal tab"
+        );
+        assert_eq!(notes(&mut cx), 1, "the first app chord taken is noted");
+        cx.simulate_keystrokes(chord);
+        assert_eq!(panes(&cx), before + 2);
+        assert_eq!(notes(&mut cx), 1, "once a run is enough");
+
+        // With all keys off the leader starts in that terminal, and pressed
+        // twice it sends the shell NUL (the interceptor's step is called by
+        // hand here: the test window installs none).
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+            let _ = window.draw(cx);
+        });
+        let typed = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.panes[&ws.focused_pane().unwrap()]
+                    .terminal_view()
+                    .unwrap()
+                    .read(cx)
+                    .typed()
+            })
+        };
+        let start = typed(&mut cx).len();
+        let leader = gpui_kit::Keystroke::parse("ctrl-space").unwrap();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.leader_key(&leader, window, cx);
+                assert!(
+                    ws.leader.is_some(),
+                    "the leader starts in a terminal with all keys off"
+                );
+                ws.leader_key(&leader, window, cx);
+                assert!(ws.leader.is_none(), "the leader twice ends the guide");
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(typed(&mut cx)[start..], [0u8], "the leader twice is NUL");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Drawing never reads a shell's folder from the system (the docked
     /// panels and new panes use the folder last read): only its writes, at
     /// most once a second, and its focus do.
@@ -2582,6 +2736,7 @@ mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    terminal_first: None,
                     kind: PaneKind::Terminal,
                     cwd: root.clone(),
                     path: None,
@@ -2845,6 +3000,7 @@ mod tests {
         ));
         assert!(!conversation.exists());
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
             path: None,
@@ -2872,6 +3028,7 @@ mod tests {
         let conversation = root.join("conversation.jsonl");
         std::fs::write(&conversation, "").unwrap();
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: root.join("shop.worktrees").join("restore-me"),
             path: None,

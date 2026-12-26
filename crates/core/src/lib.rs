@@ -5,6 +5,7 @@
 pub mod activity;
 pub mod agent_settings;
 pub mod alert_timing;
+pub mod alt_meta;
 pub mod appearance_preview;
 pub mod attachments;
 pub mod backdrop_layers;
@@ -78,6 +79,7 @@ pub mod skill_source;
 pub mod system_open;
 pub mod tab_attention;
 pub mod terminal_drop;
+pub mod terminal_shortcuts;
 pub mod text;
 pub mod theme;
 pub mod theme_decorations;

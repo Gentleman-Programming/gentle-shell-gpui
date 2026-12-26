@@ -242,4 +242,51 @@ mod tests {
             assert!(shell.read(cx).has_pty(), "the shell was stopped");
         });
     }
+
+    /// S20: while the floating terminal is shown the shortcuts are the
+    /// app's first, whatever the pane behind chose. From a Terminal first
+    /// pane, ⌃` hides the float instead of reaching its shell.
+    #[gpui::test]
+    fn the_float_keeps_the_app_shortcuts_first(cx: &mut TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        if isolated_with_shell(
+            "features::workspace::floating_terminal::tests::the_float_keeps_the_app_shortcuts_first",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx);
+                ws.focus_active(window, cx);
+            });
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| ws.choose_terminal_first(true, cx));
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let policy = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| crate::shared::terminal_shortcuts::current(cx))
+        };
+        assert_eq!(policy(&mut cx), Policy::AppFirst, "S20: the float's policy");
+        cx.simulate_keystrokes("ctrl-`");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                !ws.read(cx).floating_terminal_visible(),
+                "⌃` is the app's while the float is shown"
+            );
+        });
+    }
 }

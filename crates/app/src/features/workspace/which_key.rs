@@ -8,12 +8,14 @@ use gpui_kit::component::kbd::Kbd;
 use super::*;
 use crate::shared::ui::ScrollArea as _;
 
-/// What the panel shows.
+/// What the panel shows. `title_key` and `footer` are catalog keys, drawn in
+/// the interface language by `panel`; `title` is the keys pressed so far.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WhichKey {
     title: String,
     /// Keys as displayed, and what they do.
     entries: Vec<(String, String)>,
+    title_key: Option<&'static str>,
     footer: &'static str,
 }
 
@@ -56,7 +58,8 @@ pub(super) fn sequence_hint(
     (!entries.is_empty()).then(|| WhichKey {
         title: input.iter().map(Kbd::format).collect::<Vec<_>>().join(" "),
         entries,
-        footer: "Esc cancels",
+        title_key: None,
+        footer: "workspace.which_key.esc_cancels",
     })
 }
 
@@ -75,15 +78,16 @@ pub(super) fn pane_mode_hint(map: &Keymap) -> Option<WhichKey> {
         binding.predicate().is_some_and(|p| !p.eval(&off))
     });
     (!entries.is_empty()).then(|| WhichKey {
-        title: "Pane mode".into(),
+        title: String::new(),
         entries,
-        footer: "Esc exits",
+        title_key: Some("workspace.which_key.pane_mode"),
+        footer: "workspace.which_key.esc_exits",
     })
 }
 
 impl Workspace {
-    /// What the panel shows now: the leader's keys first, then a sequence
-    /// GPUI holds pending, then pane mode's keys.
+    /// What the panel shows now: the leader's sequence, then one GPUI holds
+    /// pending, then pane mode's keys.
     pub(super) fn which_key_hint(&self, cx: &App) -> Option<WhichKey> {
         if let Some((_, selection)) = &self.leader {
             return selection.hint(&cx.key_bindings().borrow());
@@ -126,14 +130,22 @@ pub(super) fn panel(hint: &WhichKey, cx: &App) -> Div {
                         .flex_none()
                         .gap_3()
                         .min_w_0()
-                        .child(ui::section_label(hint.title.clone()).flex_none())
+                        .child(
+                            ui::section_label(
+                                hint.title_key.map_or_else(
+                                    || hint.title.clone(),
+                                    |key| language::text(cx, key),
+                                ),
+                            )
+                            .flex_none(),
+                        )
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
                                 .text_color(ui::faint())
-                                .child(hint.footer),
+                                .child(language::text(cx, hint.footer)),
                         ),
                 )
                 .child(
@@ -169,6 +181,7 @@ pub(super) fn panel(hint: &WhichKey, cx: &App) -> Div {
 mod tests {
     use super::{pane_mode_hint, sequence_hint};
     use crate::features::workspace::{ExitPaneMode, FocusPaneLeft, OpenPalette, ResizePaneLeft};
+    use crate::shared::language;
     use gpui_kit::component::kbd::Kbd;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, NoAction};
 
@@ -193,7 +206,7 @@ mod tests {
         let input = [Keystroke::parse("ctrl-space").unwrap()];
         let hint = sequence_hint(&input, &contexts, &map).expect("keys follow the leader");
         assert_eq!(hint.title, keys("ctrl-space"));
-        assert_eq!(hint.footer, "Esc cancels");
+        assert_eq!(hint.footer, "workspace.which_key.esc_cancels");
         assert_eq!(
             hint.entries,
             [
@@ -219,8 +232,8 @@ mod tests {
             KeyBinding::new("p", OpenPalette, Some("GentleWorkspace || !pane_mode")),
         ]);
         let hint = pane_mode_hint(&map).expect("pane mode has keys");
-        assert_eq!(hint.title, "Pane mode");
-        assert_eq!(hint.footer, "Esc exits");
+        assert_eq!(hint.title_key, Some("workspace.which_key.pane_mode"));
+        assert_eq!(hint.footer, "workspace.which_key.esc_exits");
         assert_eq!(
             hint.entries,
             [
@@ -229,6 +242,35 @@ mod tests {
                 (keys("escape"), "Exit pane mode".to_string()),
             ]
         );
+    }
+
+    /// The hint holds catalog keys, not text: each draws in the language in
+    /// use, and Spanish has every one of them.
+    #[gpui::test]
+    fn the_panel_text_is_translated(cx: &mut gpui_kit::TestAppContext) {
+        let context = Some("GentleWorkspace && pane_mode");
+        let map = Keymap::new(vec![
+            KeyBinding::new("ctrl-space h", FocusPaneLeft, None),
+            KeyBinding::new("h", FocusPaneLeft, context),
+        ]);
+        let contexts = [KeyContext::parse("GentleWorkspace").unwrap()];
+        let sequence =
+            sequence_hint(&[Keystroke::parse("ctrl-space").unwrap()], &contexts, &map).unwrap();
+        let pane_mode = pane_mode_hint(&map).unwrap();
+        let keys = [
+            sequence.footer,
+            pane_mode.footer,
+            pane_mode.title_key.unwrap(),
+        ];
+        cx.update(|cx| {
+            assert_eq!(language::text(cx, keys[0]), "Esc cancels");
+            assert_eq!(language::text(cx, keys[1]), "Esc exits");
+            assert_eq!(language::text(cx, keys[2]), "Pane mode");
+            language::use_for_test("es", cx);
+            assert_eq!(language::text(cx, keys[0]), "Esc cancela");
+            assert_eq!(language::text(cx, keys[1]), "Esc sale");
+            assert_eq!(language::text(cx, keys[2]), "Modo de panel");
+        });
     }
 
     /// The workspace shows the leader's keys, then pane mode's, and nothing
@@ -254,7 +296,7 @@ mod tests {
             assert!(ws.which_key_hint(cx).is_none());
             ws.on_toggle_pane_mode(&TogglePaneMode, window, cx);
             let hint = ws.which_key_hint(cx).expect("pane mode is on");
-            assert_eq!(hint.title, "Pane mode");
+            assert_eq!(hint.title_key, Some("workspace.which_key.pane_mode"));
             ws.on_exit_pane_mode(&ExitPaneMode, window, cx);
             assert!(ws.which_key_hint(cx).is_none());
         });
@@ -283,7 +325,8 @@ mod tests {
             entries: (0..40)
                 .map(|i| (format!("K{i}"), "Compact or expand the sidebar".into()))
                 .collect(),
-            footer: "Esc cancels",
+            title_key: None,
+            footer: "workspace.which_key.esc_cancels",
         };
         let (_, cx) = cx.add_window_view(|_, _| Probe(hint));
         for (width, height) in [(400., 360.), (900., 220.), (1400., 900.)] {
