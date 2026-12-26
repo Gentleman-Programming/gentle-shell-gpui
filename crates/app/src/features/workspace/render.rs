@@ -304,7 +304,7 @@ impl Render for Workspace {
         } else {
             None
         };
-        // First-run screens keep their original full-window presentation.
+        // First-run screens dim the rails too, with a scrim of their own.
         let workspace_modal = agents_session.is_some()
             || self.overlay.as_ref().is_some_and(|(overlay, _)| {
                 !matches!(overlay, Overlay::Onboarding(_) | Overlay::Welcome(_))
@@ -1124,8 +1124,18 @@ impl Render for Workspace {
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
-                    // First-run screens still cover the whole window.
-                    Overlay::Onboarding(view) => (view.clone().into_any_element(), true),
+                    // It dims the rails too, but leaves the window's buttons.
+                    Overlay::Onboarding(view) => {
+                        let below = div()
+                            .absolute()
+                            .top(rems(TITLE_BAR_HEIGHT / 16.))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(view.clone());
+                        (below.into_any_element(), true)
+                    }
+                    // It leaves room for them itself.
                     Overlay::Welcome(view) => (view.clone().into_any_element(), true),
                 };
                 if full_window {
@@ -1666,6 +1676,21 @@ pub(super) mod tests {
         workspace.read_with(&cx, |ws, _| {
             assert!(matches!(ws.overlay, Some((Overlay::Palette(_), _))));
         });
+    }
+
+    /// The setup screen opens below the title bar, as the others do: over it,
+    /// the window's own buttons took no click on Windows and Linux.
+    #[gpui_kit::test]
+    fn the_setup_screen_leaves_the_title_bar_free(cx: &mut TestAppContext) {
+        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_onboarding(None, window, cx)));
+        draw(&mut cx);
+        let screen = cx.debug_bounds("setup-screen").expect("the setup screen");
+        let (left, top) = (screen.origin.x, screen.origin.y);
+        assert_eq!((left, top), (px(0.), px(super::TITLE_BAR_HEIGHT)));
+        let window = cx.update(|window, _| window.viewport_size());
+        assert_eq!(screen.right(), window.width);
+        assert_eq!(screen.bottom(), window.height);
     }
 
     /// The other two ways to the same switcher keep working: the Ctrl+Alt+K
