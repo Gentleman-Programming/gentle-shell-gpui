@@ -10,6 +10,7 @@
 //! revoking, keeping machines connected and the host are
 //! `features::remote`'s.
 
+use gentle_core::phone_serve::ServeError;
 use gentle_core::remote_host::{RemoteHost, parse_listen, parse_port, parse_reach};
 use gentle_core::remote_machines::{HostOffer, NewMachine, THIS_MACHINE};
 use gentle_core::remote_tab_close::RemoteTabClose;
@@ -21,6 +22,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pi_rpc::remote::phone_serve::{GatewayRoute, ProbeError, probe_diagnosed};
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
@@ -180,12 +182,9 @@ fn close_choice_label(choice: RemoteTabClose) -> &'static str {
     }
 }
 
-type PhoneError = pi_rpc::remote::phone_serve::ProbeError<gentle_core::phone_serve::ServeError>;
-type PhoneResult = Result<String, PhoneError>;
+type PhoneError = ProbeError<ServeError>;
 
 fn phone_error_key(error: &PhoneError) -> &'static str {
-    use gentle_core::phone_serve::ServeError;
-    use pi_rpc::remote::phone_serve::ProbeError;
     match error {
         ProbeError::Verification(ServeError::NoRoute) => "settings.remote.web.no_route",
         ProbeError::Verification(ServeError::Unavailable) => {
@@ -198,28 +197,60 @@ fn phone_error_key(error: &PhoneError) -> &'static str {
     }
 }
 
-#[derive(Default)]
-struct PhoneChecks {
+/// Why the previews route wasn't verified: what the Serve configuration
+/// says, or the gateway not answering `/__gentle/health` through it.
+#[derive(Debug, PartialEq)]
+enum PreviewsError {
+    Route(PhoneError),
+    Unreachable,
+}
+
+fn previews_error_key(error: &PreviewsError) -> &'static str {
+    match error {
+        PreviewsError::Route(ProbeError::Verification(ServeError::NoRoute)) => {
+            "settings.remote.web.previews.no_route"
+        }
+        PreviewsError::Route(error) => phone_error_key(error),
+        PreviewsError::Unreachable => "settings.remote.web.previews.unreachable",
+    }
+}
+
+/// The last check of a route to `target`, which finds a `T` (its URL) or
+/// fails with `E`: phone access's link ([`PhoneChecks`]), the previews
+/// gateway's, or where Serve publishes that ([`PreviewsRoute`]).
+struct RouteChecks<E, T = String> {
     generation: u64,
-    probe: Option<PhoneProbe>,
+    probe: Option<RouteProbe<E, T>>,
 }
 
-struct PhoneProbe {
+/// The checks of phone access's link.
+type PhoneChecks = RouteChecks<PhoneError>;
+
+impl<E, T> Default for RouteChecks<E, T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            probe: None,
+        }
+    }
+}
+
+struct RouteProbe<E, T> {
     target: String,
-    result: Option<PhoneResult>,
+    result: Option<Result<T, E>>,
 }
 
-impl PhoneChecks {
+impl<E, T> RouteChecks<E, T> {
     fn start(&mut self, target: String) -> u64 {
         self.generation += 1;
-        self.probe = Some(PhoneProbe {
+        self.probe = Some(RouteProbe {
             target,
             result: None,
         });
         self.generation
     }
 
-    fn for_target(&self, target: &str) -> Option<&PhoneProbe> {
+    fn for_target(&self, target: &str) -> Option<&RouteProbe<E, T>> {
         self.probe.as_ref().filter(|probe| probe.target == target)
     }
 
@@ -236,7 +267,7 @@ impl PhoneChecks {
         }
     }
 
-    fn complete(&mut self, target: &str, generation: u64, result: PhoneResult) -> bool {
+    fn complete(&mut self, target: &str, generation: u64, result: Result<T, E>) -> bool {
         if self.generation == generation
             && let Some(probe) = &mut self.probe
             && probe.target == target
@@ -247,7 +278,9 @@ impl PhoneChecks {
         }
         false
     }
+}
 
+impl<E> RouteChecks<E> {
     fn copy_url(&self, target: &str, generation: u64) -> Option<&str> {
         if self.generation != generation {
             return None;
@@ -259,6 +292,49 @@ impl PhoneChecks {
             .ok()
             .map(String::as_str)
     }
+}
+
+/// The previews gateway's `command` to run, with Copy.
+fn previews_command(command: String, cx: &App) -> Div {
+    let shown = format!("remote-previews-command:{command}");
+    let copied = language::text(cx, "session.view.copied");
+    v_flex()
+        .gap_2()
+        .debug_selector(|| shown.clone())
+        .child(
+            div()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.remote.web.previews.command")),
+        )
+        .child(
+            div()
+                .id("remote-previews-command")
+                .w_full()
+                .min_w_0()
+                .p_2()
+                .rounded_md()
+                .bg(ui::well())
+                .text_size(ui::code_rems(12.))
+                .font_family(ui::mono())
+                .text_color(ui::fg())
+                .truncate()
+                .child(command.clone()),
+        )
+        .child(
+            h_flex().flex_wrap().child(
+                Button::new("remote-copy-previews-command")
+                    .debug_selector(|| "remote-copy-previews-command".into())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Copy))
+                    .label(language::text(cx, "settings.remote.web.copy"))
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                        window.push_notification(Notification::success(copied.clone()), cx);
+                    }),
+            ),
+        )
 }
 
 fn phone_check_step(check: Button, outcome: Option<Div>, cx: &App) -> Div {
@@ -340,9 +416,170 @@ fn phone_target(cx: &App) -> Option<String> {
     Some(format!("http://127.0.0.1:{}/{}", web.port, web.prefix))
 }
 
+/// The preview gateway's loopback port, while it serves beside phone access
+/// on this machine, the host.
+fn previews_port(cx: &App) -> Option<u16> {
+    phone_target(cx)?;
+    let gateway = remote::get(cx)?.web()?.gateway.as_ref()?;
+    gateway.on.then_some(gateway.port)
+}
+
+/// What a previews check is of: the gateway on loopback `port`.
+fn previews_target(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+/// How the preview gateway stands, as this machine's server says it.
+#[derive(Debug, PartialEq)]
+enum PreviewsStanding<'a> {
+    /// A server from before the gateway, which doesn't report it.
+    OldServer,
+    /// Phone access serves, but the gateway doesn't: why.
+    Failed(&'a str),
+    /// Off with no error: it serves only while phone access does, which
+    /// doesn't now (just switched on, or not running on the server).
+    PhoneOff,
+    /// Serving on its loopback port.
+    Serving(u16),
+}
+
+impl PreviewsStanding<'_> {
+    /// The catalog key of the note shown instead of the gateway's rows.
+    fn note_key(&self) -> Option<&'static str> {
+        match self {
+            Self::OldServer => Some("settings.remote.web.previews.old_server"),
+            Self::PhoneOff => Some("settings.remote.web.previews.phone_off"),
+            Self::Failed(_) | Self::Serving(_) => None,
+        }
+    }
+}
+
+/// How `gateway`, the server's `web.gateway`, stands.
+fn previews_standing(
+    gateway: Option<&pi_rpc::remote::relay::GatewayStatus>,
+) -> PreviewsStanding<'_> {
+    match gateway {
+        None => PreviewsStanding::OldServer,
+        Some(gateway) => match (&gateway.error, gateway.on) {
+            (Some(error), _) => PreviewsStanding::Failed(error),
+            (None, true) => PreviewsStanding::Serving(gateway.port),
+            (None, false) => PreviewsStanding::PhoneOff,
+        },
+    }
+}
+
+/// Where this node's Serve configuration publishes the gateway, or why that
+/// couldn't be read.
+type PreviewsRoute = Result<GatewayRoute, PhoneError>;
+
+/// Where this node's Serve configuration `status` publishes the gateway on
+/// loopback `gateway`, on its current name (`node_status`), by the rule the
+/// server's `api/previews` and `phone-url` read it by too
+/// ([`pi_rpc::remote::phone_serve::gateway_route`]). Connected without such
+/// a name nowhere, to publish on a port nothing uses, as there.
+fn diagnose_gateway(
+    status: &str,
+    gateway: u16,
+    node_status: &str,
+) -> Result<GatewayRoute, ServeError> {
+    let host = match gentle_core::phone_serve::current_host(node_status) {
+        Err(ServeError::Unsafe) if connected(node_status) => String::new(),
+        host => host?,
+    };
+    let status: serde_json::Value = serde_json::from_str(status).map_err(|_| ServeError::Unsafe)?;
+    Ok(pi_rpc::remote::phone_serve::gateway_route(
+        &status, gateway, &host,
+    ))
+}
+
+/// Whether `node_status` (`tailscale status --json`) says Tailscale is
+/// connected.
+fn connected(node_status: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(node_status)
+        .is_ok_and(|node| node["BackendState"] == "Running")
+}
+
+/// [`diagnose_gateway`] of the gateway on loopback `port`, now. Blocks (it
+/// runs `tailscale`): call from a background executor.
+fn read_previews_route(port: u16) -> PreviewsRoute {
+    probe_diagnosed(|status, node| diagnose_gateway(status, port, node))
+}
+
+/// The HTTPS URL (`https://<this node>:<port>`, no path) `route`
+/// publishes the gateway at.
+fn published_url(route: &PreviewsRoute) -> Result<String, PhoneError> {
+    let route = route.as_ref().map_err(Clone::clone)?;
+    route.url().ok_or(ProbeError::Verification(match route {
+        GatewayRoute::Missing { .. } => ServeError::NoRoute,
+        _ => ServeError::Unsafe,
+    }))
+}
+
+/// How to publish the gateway on loopback `gateway`, `route` as read: the
+/// command, on the port it is published on or one nothing uses. Else the
+/// text that says why there is none, and how to go on: with an unsafe route
+/// it would leave it so; with none that could be read, it could replace
+/// what already uses its port.
+fn previews_publishing(route: &PreviewsRoute, gateway: u16, cx: &App) -> Result<String, String> {
+    match route {
+        Ok(route) => route
+            .command(gateway)
+            .ok_or_else(|| language::text(cx, "settings.remote.web.previews.unsafe_route")),
+        Err(error) => Err(
+            language::text(cx, "settings.remote.web.previews.command_unread")
+                .replace("{}", &language::text(cx, phone_error_key(error))),
+        ),
+    }
+}
+
+/// `route`, as read, verified by the gateway answering its health check
+/// through it: its URL. Blocks: call from a background executor.
+fn check_previews_route(route: &PreviewsRoute) -> Result<String, PreviewsError> {
+    let url = published_url(route).map_err(PreviewsError::Route)?;
+    if gateway_answers(&url) {
+        Ok(url)
+    } else {
+        Err(PreviewsError::Unreachable)
+    }
+}
+
+/// Whether the preview gateway answers its health check at `url`, within
+/// 5 s. Blocks.
+fn gateway_answers(url: &str) -> bool {
+    use std::io::Read as _;
+    let agent: ureq::Agent = crate::shared::http::config()
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .http_status_as_error(false)
+        // The tailnet isn't reached through a proxy, nor does the gateway
+        // redirect: another server's answer would be taken for its own.
+        .proxy(None)
+        .max_redirects(0)
+        .build()
+        .into();
+    let Ok(mut answer) = agent.get(format!("{url}/__gentle/health")).call() else {
+        return false;
+    };
+    let status = answer.status().as_u16();
+    let mut body = String::new();
+    let read = answer
+        .body_mut()
+        .as_reader()
+        .take(4096)
+        .read_to_string(&mut body);
+    read.is_ok() && gentle_core::phone_serve::gateway_health_ok(status, &body)
+}
+
 pub(super) struct RemoteUi {
     phone_checks: PhoneChecks,
     phone_task: Option<Task<()>>,
+    previews_checks: RouteChecks<PreviewsError>,
+    previews_task: Option<Task<()>>,
+    /// Where Serve publishes the previews gateway: read once its rows show
+    /// ([`SettingsView::ask_previews_route`]), and again by each check.
+    previews_route: RouteChecks<PhoneError, GatewayRoute>,
+    previews_route_task: Option<Task<()>>,
+    /// [`read_previews_route`], but in tests.
+    read_previews_route: fn(u16) -> PreviewsRoute,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
     /// Why the text in each field was refused; the setting kept its value.
@@ -458,6 +695,10 @@ impl RemoteUi {
                     this.remote.phone_task = None;
                     cx.notify();
                 }
+                let previews = previews_port(cx).map(previews_target);
+                if this.remote.forget_previews_unless(previews.as_deref()) {
+                    cx.notify();
+                }
             }),
         );
         // How many phones subscribed changes on the phone: asked afresh.
@@ -477,8 +718,27 @@ impl RemoteUi {
             seen_ntfy_url: None,
             phone_checks: PhoneChecks::default(),
             phone_task: None,
+            previews_checks: RouteChecks::default(),
+            previews_task: None,
+            previews_route: RouteChecks::default(),
+            previews_route_task: None,
+            read_previews_route,
             _inputs: subscriptions,
         }
+    }
+
+    /// Forget what was read and checked of the previews gateway unless it is
+    /// `target`'s; whether anything was.
+    fn forget_previews_unless(&mut self, target: Option<&str>) -> bool {
+        let checked = self.previews_checks.invalidate_unless(target);
+        if checked {
+            self.previews_task = None;
+        }
+        let read = self.previews_route.invalidate_unless(target);
+        if read {
+            self.previews_route_task = None;
+        }
+        checked || read
     }
 }
 
@@ -960,6 +1220,7 @@ impl SettingsView {
         let switch = cx.listener(|this, index: &usize, _, cx| {
             this.remote.phone_checks.invalidate_unless(None);
             this.remote.phone_task = None;
+            this.remote.forget_previews_unless(None);
             remote::set_web(*index == 1, cx);
             cx.notify();
         });
@@ -1056,8 +1317,205 @@ impl SettingsView {
                         }),
                 ),
             )
-            .child(phone_check_step(check, outcome, cx)),
+            .child(phone_check_step(check, outcome, cx))
+            .children(self.remote_previews_rows(cx)),
         )
+    }
+
+    /// Previews, under Phone access while it serves: how the preview
+    /// gateway beside it stands (serving on its port, or why not, from the
+    /// server; off, with phone access not serving, said plainly), the second
+    /// `tailscale serve` command that publishes it, once Serve's
+    /// configuration was read ([`previews_publishing`]), with Copy, and a
+    /// check that the HTTPS route reaches it.
+    fn remote_previews_rows(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let gateway = remote::get(cx)?.web()?.gateway.clone();
+        let title = language::text(cx, "settings.remote.web.previews.title");
+        let hint = Some(language::text(cx, "settings.remote.web.previews.hint").into());
+        let standing = previews_standing(gateway.as_ref());
+        if let Some(note) = standing.note_key() {
+            return Some(
+                stacked(
+                    title,
+                    hint,
+                    div()
+                        .debug_selector(|| "remote-previews-note".into())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(language::text(cx, note)),
+                )
+                .mt_3(),
+            );
+        }
+        let gateway_port = match standing {
+            PreviewsStanding::Failed(error) => {
+                return Some(
+                    stacked(
+                        title,
+                        hint,
+                        error_notice(
+                            language::text(cx, "settings.remote.web.previews.not_serving")
+                                .replace("{}", error),
+                        ),
+                    )
+                    .mt_3(),
+                );
+            }
+            PreviewsStanding::Serving(port) => port,
+            // Said by their note, above.
+            PreviewsStanding::OldServer | PreviewsStanding::PhoneOff => return None,
+        };
+        let status = status_line(
+            IconName::CircleCheck,
+            ui::success(),
+            language::text(cx, "settings.remote.web.previews.serving")
+                .replace("{}", &gateway_port.to_string()),
+        )
+        .pt_0();
+        let target = previews_target(gateway_port);
+        // Read once shown: this draws again when it comes.
+        let read = self.remote.previews_route.for_target(&target);
+        if read.is_none() {
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| this.ask_previews_route(cx));
+            });
+        }
+        let publishing = read
+            .and_then(|probe| probe.result.as_ref())
+            .map(|route| previews_publishing(route, gateway_port, cx));
+        let no_command = matches!(publishing, Some(Err(_)));
+        let publishing = match publishing {
+            None => div()
+                .debug_selector(|| "remote-previews-reading".into())
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.remote.web.previews.reading")),
+            Some(Err(why)) => error_notice(why),
+            Some(Ok(command)) => previews_command(command, cx),
+        };
+        let check = self.remote.previews_checks.for_target(&target);
+        let checking = check.is_some_and(|probe| probe.result.is_none());
+        let outcome = check
+            .and_then(|probe| probe.result.as_ref())
+            // Said above, with why there is no command.
+            .filter(|_| !no_command)
+            .map(|result| match result {
+                Ok(url) => status_line(
+                    IconName::CircleCheck,
+                    ui::success(),
+                    language::text(cx, "settings.remote.web.previews.ready").replace("{}", url),
+                )
+                .debug_selector(|| "remote-previews-ready".into()),
+                Err(error) => error_notice(language::text(cx, previews_error_key(error))),
+            });
+        let check = Button::new("remote-check-previews")
+            .debug_selector(|| "remote-check-previews".into())
+            .ghost()
+            .small()
+            .disabled(checking)
+            .label(language::text(
+                cx,
+                if checking {
+                    "settings.remote.web.checking"
+                } else {
+                    "settings.remote.web.previews.check"
+                },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.check_previews_connection(cx)));
+        Some(
+            stacked(
+                title,
+                hint,
+                v_flex()
+                    .gap_2()
+                    .child(status)
+                    .child(publishing)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(
+                                cx,
+                                "settings.remote.web.previews.check_hint",
+                            )),
+                    )
+                    .child(h_flex().flex_wrap().child(check))
+                    .children(outcome),
+            )
+            .mt_3(),
+        )
+    }
+
+    /// Read, in the background, where Serve publishes the previews gateway,
+    /// for its command; once for each gateway while this screen is open, as
+    /// each check reads it again.
+    fn ask_previews_route(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = previews_port(cx) else {
+            return;
+        };
+        let target = previews_target(port);
+        if self.remote.previews_route.for_target(&target).is_some() {
+            return;
+        }
+        let generation = self.remote.previews_route.start(target.clone());
+        let read = self.remote.read_previews_route;
+        self.remote.previews_route_task = Some(cx.spawn(async move |this, cx| {
+            let route = cx
+                .background_executor()
+                .spawn(async move { read(port) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .remote
+                    .previews_route
+                    .complete(&target, generation, route)
+                {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn check_previews_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = previews_port(cx) else {
+            return;
+        };
+        let target = previews_target(port);
+        if self
+            .remote
+            .previews_checks
+            .for_target(&target)
+            .is_some_and(|probe| probe.result.is_none())
+        {
+            return;
+        }
+        let generation = self.remote.previews_checks.start(target.clone());
+        let read = self.remote.read_previews_route;
+        self.remote.previews_task = Some(cx.spawn(async move |this, cx| {
+            let (route, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let route = read(port);
+                    let result = check_previews_route(&route);
+                    (route, result)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if previews_port(cx).map(previews_target).as_deref() == Some(target.as_str())
+                    && this
+                        .remote
+                        .previews_checks
+                        .complete(&target, generation, result)
+                {
+                    // Its command follows what was just read.
+                    let read = this.remote.previews_route.start(target.clone());
+                    this.remote.previews_route.complete(&target, read, route);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn check_phone_connection(&mut self, cx: &mut Context<Self>) {
@@ -1072,6 +1530,10 @@ impl SettingsView {
         {
             return;
         }
+        // The preview gateway's route, beside the phone's, is not in its way.
+        let gateway = remote::get(cx)
+            .and_then(|state| state.web()?.gateway.as_ref())
+            .map(|gateway| gateway.port);
         let generation = self.remote.phone_checks.start(target.clone());
         self.remote.phone_task = Some(cx.spawn(async move |this, cx| {
             let upstream = target.clone();
@@ -1079,8 +1541,14 @@ impl SettingsView {
                 .background_executor()
                 .spawn(async move {
                     pi_rpc::remote::phone_serve::probe_diagnosed(|status, node| {
+                        let status = match gateway {
+                            Some(gateway) => {
+                                pi_rpc::remote::phone_serve::without_gateway_routes(status, gateway)
+                            }
+                            None => status.to_string(),
+                        };
                         gentle_core::phone_serve::diagnose_current_https_url(
-                            status, &upstream, node,
+                            &status, &upstream, node,
                         )
                     })
                 })
@@ -2011,3 +2479,444 @@ fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
 mod notice_alignment_tests;
 #[cfg(test)]
 mod phone_access_tests;
+
+#[cfg(test)]
+mod previews_tests {
+    use super::{
+        PreviewsError, PreviewsRoute, PreviewsStanding, RouteChecks, diagnose_gateway,
+        previews_error_key, previews_publishing, previews_standing, previews_target, published_url,
+    };
+    use gentle_core::phone_serve::ServeError;
+    use pi_rpc::remote::phone_serve::{GatewayRoute, ProbeError};
+    use serde_json::{Value, json};
+
+    const NODE: &str = r#"{"BackendState":"Running","Self":{"DNSName":"studio.example.ts.net."}}"#;
+    const PHONE: &str = "http://127.0.0.1:47472/prefix";
+
+    /// The phone's route on 443 and the gateway's on 8444, as the two
+    /// `tailscale serve --bg` commands leave them.
+    fn both() -> Value {
+        json!({
+            "TCP": {"443": {"HTTPS": true}, "8444": {"HTTPS": true}},
+            "Web": {
+                "studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}},
+                "studio.example.ts.net:8444":
+                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}
+            }
+        })
+    }
+
+    /// The same status JSONs the server's `api/previews` and `phone-url`
+    /// are pinned on (`crates/server/src/previews.rs`,
+    /// `the_server_reads_the_gateway_route_as_the_desktop_does`), with the
+    /// same URL: where the server says previews open, this check verifies
+    /// a route, and where it says none, this one says why.
+    #[test]
+    fn the_desktop_check_reads_the_gateway_route_as_the_server_does() {
+        let mut funnel = both();
+        funnel["AllowFunnel"] = json!({"studio.example.ts.net:8444": true});
+        let mut extra = both();
+        extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
+            json!({"Proxy": "http://127.0.0.1:1"});
+        let mut plain = both();
+        plain["TCP"]["8444"] = json!({"HTTP": true});
+        let foreground = json!({"Foreground": {"abc": both()}});
+        let renamed = json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"old.example.ts.net:8444":
+            {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}}});
+        // Phone access's port, whose command would replace it there.
+        let on_443 = json!({"TCP": {"443": {"HTTPS": true}}, "Web": {"studio.example.ts.net:443":
+            {"Handlers": {"/": {"Proxy": "http://localhost:47473/"}}}}});
+        for (status, expected) in [
+            (both(), Ok("https://studio.example.ts.net:8444")),
+            (on_443, Err(ServeError::NoRoute)),
+            (funnel, Err(ServeError::Unsafe)),
+            (extra, Err(ServeError::Unsafe)),
+            (plain, Err(ServeError::Unsafe)),
+            (foreground, Err(ServeError::Unsafe)),
+            (renamed, Err(ServeError::NoRoute)),
+        ] {
+            let read = diagnose_gateway(&status.to_string(), 47473, NODE);
+            let said = published_url(&read.map_err(ProbeError::Verification));
+            let expected = expected.map(str::to_string);
+            assert_eq!(said, expected.map_err(ProbeError::Verification), "{status}");
+            // The server's own reading of it, on the same name.
+            let route =
+                pi_rpc::remote::phone_serve::gateway_route(&status, 47473, "studio.example.ts.net");
+            assert_eq!(said.ok(), route.url(), "{status}");
+        }
+    }
+
+    #[test]
+    fn the_gateway_check_needs_tailscale_connected_and_a_readable_configuration() {
+        let status = both().to_string();
+        assert_eq!(
+            diagnose_gateway(&status, 47473, r#"{"BackendState":"NeedsLogin"}"#),
+            Err(ServeError::Unavailable)
+        );
+        assert_eq!(
+            diagnose_gateway(&status, 47473, "{}"),
+            Err(ServeError::Unsafe)
+        );
+        assert_eq!(
+            diagnose_gateway("not json", 47473, NODE),
+            Err(ServeError::Unsafe)
+        );
+        assert_eq!(
+            diagnose_gateway("{}", 47473, NODE),
+            Ok(GatewayRoute::Missing { https: 8444 })
+        );
+        // Connected with no name to publish on: none is published, and the
+        // port still comes from the configuration, as the server's does.
+        let nameless = r#"{"BackendState":"Running","Self":{"DNSName":""}}"#;
+        assert_eq!(
+            diagnose_gateway(&status, 47473, nameless),
+            Ok(GatewayRoute::Missing { https: 8445 })
+        );
+        assert_eq!(
+            diagnose_gateway("not json", 47473, nameless),
+            Err(ServeError::Unsafe)
+        );
+    }
+
+    #[test]
+    fn the_phone_route_is_verified_beside_the_gateway_route() {
+        use gentle_core::phone_serve::diagnose_current_https_url;
+        use pi_rpc::remote::phone_serve::without_gateway_routes;
+        let status = both().to_string();
+        // Two routes on this node: the phone's alone can't be told apart.
+        assert_eq!(
+            diagnose_current_https_url(&status, PHONE, NODE),
+            Err(ServeError::Unsafe)
+        );
+        let phone = without_gateway_routes(&status, 47473);
+        assert_eq!(
+            diagnose_current_https_url(&phone, PHONE, NODE),
+            Ok("https://studio.example.ts.net/".into())
+        );
+        // Only a route that is the gateway's alone is left out.
+        let mut extra = both();
+        extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
+            json!({"Proxy": "http://127.0.0.1:1"});
+        let extra = extra.to_string();
+        assert_eq!(
+            diagnose_current_https_url(&without_gateway_routes(&extra, 47473), PHONE, NODE),
+            Err(ServeError::Unsafe)
+        );
+        assert_eq!(
+            diagnose_current_https_url(&without_gateway_routes(&status, 47474), PHONE, NODE),
+            Err(ServeError::Unsafe)
+        );
+    }
+
+    #[test]
+    fn previews_failures_say_what_to_do_and_share_the_phone_texts_for_tailscale() {
+        let route = |error| previews_error_key(&PreviewsError::Route(error));
+        assert_eq!(
+            route(ProbeError::Verification(ServeError::NoRoute)),
+            "settings.remote.web.previews.no_route"
+        );
+        assert_eq!(
+            previews_error_key(&PreviewsError::Unreachable),
+            "settings.remote.web.previews.unreachable"
+        );
+        assert_eq!(
+            route(ProbeError::Verification(ServeError::Unavailable)),
+            "settings.remote.web.tailscale_unavailable"
+        );
+        assert_eq!(
+            route(ProbeError::Unavailable),
+            "settings.remote.web.probe_failed"
+        );
+        assert_eq!(
+            route(ProbeError::Changed),
+            "settings.remote.web.unsafe_config"
+        );
+    }
+
+    #[test]
+    fn previews_say_why_they_dont_serve_and_never_wait_on_a_gateway_that_is_off() {
+        use pi_rpc::remote::relay::GatewayStatus;
+        let gateway = |on, error: Option<&str>| GatewayStatus {
+            port: 47473,
+            on,
+            error: error.map(str::to_string),
+        };
+        // Off with no error: phone access doesn't serve, so neither does the
+        // gateway; said plainly, never a "starting" spinner that never ends.
+        assert_eq!(
+            previews_standing(Some(&gateway(false, None))).note_key(),
+            Some("settings.remote.web.previews.phone_off")
+        );
+        assert_eq!(
+            previews_standing(None).note_key(),
+            Some("settings.remote.web.previews.old_server")
+        );
+        let serving = gateway(true, None);
+        assert_eq!(
+            previews_standing(Some(&serving)),
+            PreviewsStanding::Serving(47473)
+        );
+        assert_eq!(previews_standing(Some(&serving)).note_key(), None);
+        let failed = gateway(false, Some("port 47473 is taken"));
+        assert_eq!(
+            previews_standing(Some(&failed)),
+            PreviewsStanding::Failed("port 47473 is taken")
+        );
+        assert_eq!(previews_standing(Some(&failed)).note_key(), None);
+    }
+
+    #[gpui::test]
+    fn the_previews_note_while_phone_access_is_off_reads_in_each_language(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            for (language, expected) in [
+                (
+                    "en",
+                    "The preview gateway runs only while phone access serves, and phone access \
+                     isn’t serving yet. It starts as soon as phone access does.",
+                ),
+                (
+                    "es",
+                    "La pasarela de vistas previas solo funciona mientras el acceso desde el \
+                     teléfono está activo, y todavía no lo está. Se inicia en cuanto lo esté.",
+                ),
+            ] {
+                crate::shared::language::use_for_test(language, cx);
+                assert_eq!(
+                    crate::shared::language::text(cx, "settings.remote.web.previews.phone_off"),
+                    expected
+                );
+            }
+        });
+    }
+
+    /// The command is on the port Serve has it on, else on one nothing uses
+    /// there, never phone access's; an unsafe route and what can't be read
+    /// give none, but why and how to go on.
+    #[gpui::test]
+    fn the_previews_command_follows_the_serve_configuration(cx: &mut gpui_kit::TestAppContext) {
+        use crate::shared::language::use_for_test;
+        let published = |https: u16| {
+            Ok(format!(
+                "tailscale serve --bg --https={https} http://127.0.0.1:47473"
+            ))
+        };
+        let read = |status: &Value| {
+            let route = diagnose_gateway(&status.to_string(), 47473, NODE);
+            route.map_err(ProbeError::Verification)
+        };
+        // Something else on 8444, then on 8445 too.
+        let mut taken = both();
+        taken["Web"]["studio.example.ts.net:8444"]["Handlers"]["/"]["Proxy"] =
+            json!("http://127.0.0.1:3000");
+        let mut both_taken = taken.clone();
+        both_taken["TCP"]["8445"] = json!({"TCPForward": "127.0.0.1:22"});
+        let on_443 = json!({"TCP": {"443": {"HTTPS": true}}, "Web": {"studio.example.ts.net:443":
+            {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}}});
+        let mut shared = both();
+        shared["Web"]["studio.example.ts.net:8444"]["Handlers"]["/api"] =
+            json!({"Proxy": "http://127.0.0.1:3000"});
+        cx.update(|cx| {
+            for (status, https) in [
+                (json!({}), 8444),
+                (both(), 8444),
+                (taken, 8445),
+                (both_taken, 8446),
+                (on_443, 8444),
+            ] {
+                let said = previews_publishing(&read(&status), 47473, cx);
+                assert_eq!(said, published(https), "{status}");
+            }
+            use_for_test("en", cx);
+            let why = |route: &PreviewsRoute, cx: &gpui_kit::App| {
+                previews_publishing(route, 47473, cx).unwrap_err()
+            };
+            assert!(why(&read(&shared), cx).starts_with("Tailscale Serve reaches the preview"));
+            let unread = "The command that publishes previews shows here once Serve’s \
+                          configuration can be read, since it could replace what a port already \
+                          serves.";
+            for (error, reason) in [
+                (
+                    ProbeError::Unavailable,
+                    "Could not check Tailscale Serve. Check that Tailscale is available, then \
+                     try again.",
+                ),
+                (
+                    ProbeError::Verification(ServeError::Unavailable),
+                    "Tailscale is not connected. Connect Tailscale on this computer, then check \
+                     again.",
+                ),
+                (
+                    ProbeError::Verification(ServeError::Unsafe),
+                    "Could not verify this Serve configuration as a private route. Review the \
+                     configuration and check again.",
+                ),
+            ] {
+                assert_eq!(why(&Err(error), cx), format!("{reason} {unread}"));
+            }
+            use_for_test("es", cx);
+            assert_eq!(
+                why(&Err(ProbeError::Unavailable), cx),
+                "No se pudo comprobar Tailscale Serve. Comprueba que Tailscale esté disponible y \
+                 vuelve a intentarlo. El comando que publica las vistas previas aparece aquí \
+                 cuando se puede leer la configuración de Serve, porque podría reemplazar lo que \
+                 ya se sirve en un puerto."
+            );
+        });
+    }
+
+    /// The health check takes only the route's own answer: one it is
+    /// redirected to would be another server's.
+    #[test]
+    fn the_gateway_s_health_is_its_own_answer_not_a_redirect_s() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut head = [0u8; 2048];
+                let read = socket.read(&mut head).unwrap_or(0);
+                let answer = if head[..read].starts_with(b"GET /__gentle/health ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                } else {
+                    "HTTP/1.1 302 Found\r\nLocation: /__gentle/health\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n"
+                };
+                let _ = socket.write_all(answer.as_bytes());
+            }
+        });
+        assert!(super::gateway_answers(&url));
+        assert!(!super::gateway_answers(&format!("{url}/moved")));
+    }
+
+    #[test]
+    fn a_previews_check_of_another_gateway_port_is_dropped() {
+        let mut checks = RouteChecks::<PreviewsError>::default();
+        let target = previews_target(47473);
+        let generation = checks.start(target.clone());
+        assert!(!checks.complete(&target, generation + 1, Err(PreviewsError::Unreachable)));
+        assert!(checks.invalidate_unless(Some(&previews_target(47474))));
+        assert!(!checks.complete(&target, generation, Ok("https://box.ts.net:8444".into())));
+        let generation = checks.start(target.clone());
+        assert!(checks.complete(&target, generation, Ok("https://box.ts.net:8444".into())));
+        assert_eq!(
+            checks.copy_url(&target, generation),
+            Some("https://box.ts.net:8444")
+        );
+    }
+}
+
+/// Apart: [`settings_capture_window`](crate::features::workspace) is Unix's.
+#[cfg(all(test, unix))]
+mod previews_capture_tests {
+    use super::PreviewsRoute;
+    use pi_rpc::remote::phone_serve::{GatewayRoute, ProbeError};
+    use serde_json::json;
+
+    /// How often [`fake_route`] was read, and what it says.
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SAYS: std::sync::Mutex<Option<PreviewsRoute>> = std::sync::Mutex::new(None);
+
+    fn fake_route(port: u16) -> PreviewsRoute {
+        assert_eq!(port, 47473);
+        READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SAYS.lock().unwrap().clone().expect("a route to say")
+    }
+
+    /// Remote access shown while the gateway serves reads Serve's
+    /// configuration once, in the background, and shows the command on the
+    /// port it gives; drawing again reads nothing more. A check reads it
+    /// again and its command follows; an unsafe route, or one that can't be
+    /// read, shows why and no command. With the gateway off nothing is read.
+    #[gpui::test]
+    fn the_previews_command_is_read_once_shown_and_again_by_a_check(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::features::remote;
+        use crate::features::workspace::{isolate_test_homes, settings_capture_window};
+        use gpui_kit::{px, size};
+        use std::sync::atomic::Ordering::SeqCst;
+        if isolate_test_homes(
+            "features::settings::remote::previews_capture_tests::the_previews_command_is_read_once_shown_and_again_by_a_check",
+        ) {
+            return;
+        }
+        fn draw(cx: &mut gpui_kit::VisualTestContext) {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        }
+        let hosting = |on: bool| {
+            json!({"type": "hosting", "web": {"on": true, "port": 47472, "error": null,
+                "prefix": "p", "gateway": {"port": 47473, "on": on, "error": null}}})
+        };
+        let say = |route: PreviewsRoute| *SAYS.lock().unwrap() = Some(route);
+        const ON_8445: &str =
+            "remote-previews-command:tailscale serve --bg --https=8445 http://127.0.0.1:47473";
+        const ON_8444: &str =
+            "remote-previews-command:tailscale serve --bg --https=8444 http://127.0.0.1:47473";
+        const UNREAD: &str = "remote-error-detail:Could not check Tailscale Serve. Check that \
+             Tailscale is available, then try again. The command that publishes previews shows \
+             here once Serve’s configuration can be read, since it could replace what a port \
+             already serves.";
+
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.update(|_, cx| {
+            remote::load(None, None, false, cx);
+            remote::host_here(cx);
+            assert!(remote::heard_from_this_machine(&hosting(false), cx));
+            settings.update(cx, |this, cx| {
+                this.remote.read_previews_route = fake_route;
+                this.show_remote_access(cx);
+            });
+        });
+        draw(&mut cx);
+        assert_eq!(READS.load(SeqCst), 0, "the gateway doesn't serve");
+        assert!(cx.debug_bounds("remote-previews-note").is_some());
+
+        say(Ok(GatewayRoute::Missing { https: 8445 }));
+        cx.update(|_, cx| remote::heard_from_this_machine(&hosting(true), cx));
+        draw(&mut cx);
+        assert!(cx.debug_bounds(ON_8445).is_some(), "the free port");
+        assert!(cx.debug_bounds("remote-error-notice").is_none());
+        assert_eq!(READS.load(SeqCst), 1);
+        cx.update(|_, cx| remote::heard_from_this_machine(&hosting(true), cx));
+        settings.update(&mut cx, |_, cx| cx.notify());
+        draw(&mut cx);
+        assert_eq!(READS.load(SeqCst), 1, "read once, however often drawn");
+
+        let check = |cx: &mut gpui_kit::VisualTestContext| {
+            settings.update(cx, |this, cx| this.check_previews_connection(cx));
+            draw(cx);
+        };
+        say(Ok(GatewayRoute::Unsafe));
+        check(&mut cx);
+        assert_eq!(READS.load(SeqCst), 2, "a check reads it, once");
+        for command in [ON_8444, ON_8445, "remote-copy-previews-command"] {
+            assert!(cx.debug_bounds(command).is_none(), "{command}");
+        }
+        assert!(cx.debug_bounds("remote-error-notice").is_some());
+
+        say(Err(ProbeError::Unavailable));
+        check(&mut cx);
+        for command in [ON_8444, ON_8445, "remote-copy-previews-command"] {
+            assert!(cx.debug_bounds(command).is_none(), "{command}");
+        }
+        assert!(cx.debug_bounds(UNREAD).is_some());
+
+        // Its gateway gone and back: read again.
+        say(Ok(GatewayRoute::Missing { https: 8444 }));
+        cx.update(|_, cx| remote::heard_from_this_machine(&hosting(false), cx));
+        draw(&mut cx);
+        cx.update(|_, cx| remote::heard_from_this_machine(&hosting(true), cx));
+        draw(&mut cx);
+        assert_eq!(READS.load(SeqCst), 4);
+        assert!(cx.debug_bounds(ON_8444).is_some());
+        assert!(cx.debug_bounds("remote-error-notice").is_none());
+    }
+}
