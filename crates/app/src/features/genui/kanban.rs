@@ -298,25 +298,25 @@ impl PanelView {
         };
         let order = board.dropped(id, &target.id, index);
         let column = target.id.clone();
-        self.kanban_edit(
-            Change::Order {
-                column,
-                cards: order,
-            },
-            cx,
-        );
-        self.dispatch_started(cx);
+        self.move_card(column, order, cx);
     }
 
-    /// Cards just moved into a `starts` column go to the agent at once
-    /// (with the other pending edits): it dispatches a subagent for each.
-    fn dispatch_started(&mut self, cx: &mut Context<Self>) {
-        let started = self
-            .kanban()
-            .is_some_and(|s| !Board::dispatches(s.edits.base(), s.edits.working()).is_empty());
-        if started {
+    /// A card dropped in `column`, whose cards are now `cards`. One that
+    /// enters a `starts` column goes to the agent at once (with the other
+    /// pending edits), which dispatches a subagent for it; one that waits
+    /// there already doesn't go because another moves.
+    fn move_card(&mut self, column: String, cards: Vec<String>, cx: &mut Context<Self>) {
+        let waiting = self.dispatches();
+        self.kanban_edit(Change::Order { column, cards }, cx);
+        if self.dispatches().iter().any(|card| !waiting.contains(card)) {
             self.send(cx);
         }
+    }
+
+    fn dispatches(&self) -> Vec<String> {
+        self.kanban().map_or_else(Vec::new, |s| {
+            Board::dispatches(s.edits.base(), s.edits.working())
+        })
     }
 
     pub(super) fn start_add_card(
@@ -638,13 +638,7 @@ impl PanelView {
             .kanban()
             .is_some_and(|s| s.edits.working().ids(&column) == order);
         if !unchanged {
-            self.kanban_edit(
-                Change::Order {
-                    column,
-                    cards: order,
-                },
-                cx,
-            );
+            self.move_card(column, order, cx);
         }
         // It lands from where it was let go.
         if let Some(to) = self.kanban().and_then(|s| {
@@ -658,7 +652,6 @@ impl PanelView {
         if let Some(s) = state(self) {
             s.selected = Some(drag.card);
         }
-        self.dispatch_started(cx);
     }
 
     // ── Drawing ────────────────────────────────────────────────────────────

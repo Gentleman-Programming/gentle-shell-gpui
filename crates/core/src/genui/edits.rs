@@ -4,7 +4,7 @@
 //! agent sends a newer version. Each kind supplies its changes through
 //! [`Editable`].
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Undo keeps this many steps.
 const UNDO_DEPTH: usize = 100;
@@ -17,6 +17,14 @@ pub trait Editable: Clone + PartialEq {
     fn diff(old: &Self, new: &Self) -> Vec<Self::Change>;
     /// Apply one change; on error `self` is unchanged.
     fn apply(&mut self, change: &Self::Change) -> Result<(), String>;
+    /// [`Editable::diff`] in the steps to replay on another version.
+    fn steps(old: &Self, new: &Self) -> Vec<Self::Change> {
+        Self::diff(old, new)
+    }
+    /// What the step `change`, made on `from`, is on `now`, another version.
+    fn onto(change: &Self::Change, _from: &Self, _now: &Self) -> Self::Change {
+        change.clone()
+    }
     /// The change as the JSON the agent reads (`{"op": …}`).
     fn change_value(change: &Self::Change) -> Value;
     /// One sentence about `change`, with labels rather than ids.
@@ -30,8 +38,84 @@ pub struct Edits<S> {
     base: S,
     working: S,
     undo: Vec<S>,
-    /// The working copy last sent, until the agent's answer about it.
-    sent: Option<S>,
+    /// The working copies sent from this base with no answer that the agent
+    /// took one, oldest first.
+    sent: Vec<S>,
+}
+
+/// Unsent edits as the app keeps them for when it opens again: what turns
+/// `base` into `working`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept<S> {
+    /// The agent's last version they were compared with.
+    pub version: u64,
+    pub base: S,
+    pub working: S,
+    /// See [`Edits`]: sent from `version`.
+    pub sent: Vec<S>,
+}
+
+impl<S: Editable> Kept<S> {
+    /// `None` when `value` isn't one of this kind's.
+    pub fn read(value: &Value, parse: impl Fn(&Value) -> Option<S>) -> Option<Self> {
+        let sent = value["sent"].as_array().map_or(&[][..], Vec::as_slice);
+        Some(Self {
+            version: value["version"].as_u64()?,
+            base: parse(&value["base"])?,
+            working: parse(&value["working"])?,
+            sent: sent.iter().filter_map(&parse).collect(),
+        })
+    }
+
+    pub fn to_value(&self, kind: &str) -> Value {
+        let mut value = json!({
+            "kind": kind,
+            "version": self.version,
+            "base": self.base.to_value(),
+            "working": self.working.to_value(),
+        });
+        if !self.sent.is_empty() {
+            value["sent"] = self.sent.iter().map(S::to_value).collect();
+        }
+        value
+    }
+
+    /// The agent went on to `version`, `now`. One of the copies sent, when
+    /// it is the very next version, was taken: only what differs from it is
+    /// still pending. So is each change `now` doesn't have; one it can't
+    /// take stays, as a later version may.
+    pub fn follow(&mut self, version: u64, now: &S) {
+        if version == self.version + 1 && self.sent.contains(now) {
+            self.base = now.clone();
+        }
+        self.sent.clear();
+        self.version = version;
+        let mut from = self.base.clone();
+        for step in S::steps(&from, &self.working) {
+            let mut done = self.base.clone();
+            let change = S::onto(&step, &from, &done);
+            if done.apply(&change).is_ok()
+                && Self::has(now, &S::onto(&step, &from, now), &done, &change)
+            {
+                self.base = done;
+            }
+            let _ = from.apply(&step);
+        }
+    }
+
+    /// Whether `now` has `change`: making it again changes nothing, and is
+    /// answered as `done`, which has it as `made`, answers (a removal is
+    /// refused by both; an edit of something gone, only by `now`).
+    fn has(now: &S, change: &S::Change, done: &S, made: &S::Change) -> bool {
+        let mut after = now.clone();
+        let answer = after.apply(change);
+        after == *now && answer == done.clone().apply(made)
+    }
+
+    /// Nothing is left to send, and nothing sent waits to be settled.
+    pub fn is_over(&self) -> bool {
+        self.sent.is_empty() && S::diff(&self.base, &self.working).is_empty()
+    }
 }
 
 impl<S: Editable> Edits<S> {
@@ -40,7 +124,7 @@ impl<S: Editable> Edits<S> {
             working: base.clone(),
             base,
             undo: Vec::new(),
-            sent: None,
+            sent: Vec::new(),
         }
     }
 
@@ -106,28 +190,58 @@ impl<S: Editable> Edits<S> {
     /// are replayed on top of it; undo starts over, and an answer about an
     /// earlier send no longer applies.
     pub fn rebase(&mut self, base: S) {
-        let pending = self.changes();
-        let mut working = base.clone();
-        for change in &pending {
-            // An edit the new version makes impossible is dropped.
-            let _ = working.apply(change);
-        }
+        let kept = self.keep(0);
         self.base = base;
-        self.working = working;
+        self.restore(&kept, false);
         self.undo.clear();
-        self.sent = None;
+        self.sent.clear();
     }
 
-    /// The working copy is going to the agent: remember it for its answer.
+    /// The edits as [`Kept`], made on the agent's `version`.
+    pub fn keep(&self, version: u64) -> Kept<S> {
+        Kept {
+            version,
+            base: self.base.clone(),
+            working: self.working.clone(),
+            sent: self.sent.clone(),
+        }
+    }
+
+    /// Put `kept` back: replayed as [`Self::rebase`] does, one undo step
+    /// each, in place of the ones here or, with `under`, under them.
+    pub fn restore(&mut self, kept: &Kept<S>, under: bool) {
+        let (newer, sent) = match under {
+            true => (self.changes(), std::mem::take(&mut self.sent)),
+            false => Default::default(),
+        };
+        self.sent = kept.sent.iter().cloned().chain(sent).collect();
+        self.working = self.base.clone();
+        self.undo.clear();
+        let mut from = kept.base.clone();
+        for step in S::steps(&from, &kept.working) {
+            // An edit this version makes impossible is dropped.
+            let _ = self.edit(&S::onto(&step, &from, &self.working));
+            let _ = from.apply(&step);
+        }
+        for change in &newer {
+            let _ = self.edit(change);
+        }
+    }
+
+    /// The working copy is going to the agent: remember it for its answer,
+    /// along with those sent before that got none.
     pub fn mark_sent(&mut self) {
-        self.sent = Some(self.working.clone());
+        if self.sent.last() != Some(&self.working) {
+            self.sent.push(self.working.clone());
+        }
     }
 
-    /// The agent took what was sent: it becomes the base, and edits made
-    /// since stay pending (undo keeps working on the working copy).
+    /// The agent took what was sent last: it becomes the base, and edits
+    /// made since stay pending (undo keeps working on the working copy).
     pub fn accept_sent(&mut self) {
-        if let Some(sent) = self.sent.take() {
+        if let Some(sent) = self.sent.pop() {
             self.base = sent;
+            self.sent.clear();
         }
     }
 
@@ -319,6 +433,86 @@ mod tests {
         // An edit the new version can't take is dropped.
         edits.rebase(words(&[]));
         assert_eq!(edits.pending(), 0);
+    }
+
+    #[test]
+    fn kept_edits_are_replayed_one_undo_step_each() {
+        let (base, kept) = (words(&["a", "b", "c", "d"]), words(&["x", "b", "z", "w"]));
+        let kept = Edits::new(base.clone()).keep(1).with(kept);
+        // The agent changed "b" and dropped "d"; the user already changed "b".
+        let mut edits = Edits::new(words(&["a", "B", "c"]));
+        edits.edit(&Set(1, "y".into())).unwrap();
+        edits.restore(&kept, true);
+        assert_eq!(edits.base(), &words(&["a", "B", "c"]));
+        assert_eq!(edits.working(), &words(&["x", "y", "z"]));
+        assert_eq!(edits.pending(), 3);
+        for left in [2, 1, 0] {
+            assert!(edits.undo());
+            assert_eq!(edits.pending(), left);
+        }
+        assert!(!edits.can_undo());
+
+        // Nothing left to apply them to.
+        let mut edits = Edits::new(words(&[]));
+        edits.restore(&kept, true);
+        assert_eq!((edits.pending(), edits.can_undo()), (0, false));
+    }
+
+    impl<S> Kept<S> {
+        fn with(self, working: S) -> Self {
+            Self { working, ..self }
+        }
+    }
+
+    #[test]
+    fn kept_edits_follow_the_agents_versions() {
+        let base = words(&["a", "b", "c"]);
+        let new = || {
+            Edits::new(base.clone())
+                .keep(1)
+                .with(words(&["x", "b", "z"]))
+        };
+        // It has "x" and no third word: "z" waits, also when "x" goes.
+        let mut kept = new();
+        kept.follow(2, &words(&["x", "b"]));
+        kept.follow(3, &words(&["a", "b", "c"]));
+        let mut edits = Edits::new(base.clone());
+        edits.restore(&kept, false);
+        assert_eq!(edits.working(), &words(&["a", "b", "z"]));
+        assert_eq!((kept.version, kept.is_over()), (3, false));
+        kept.follow(4, &words(&["q", "b", "z"]));
+        assert!(kept.is_over());
+
+        // Of two sent, either can be the next version; not a later one.
+        let undone = words(&["a", "b", "z"]);
+        for (sent, version, pending) in [("x", 2, 2), ("y", 2, 2), ("x", 3, 1), ("w", 2, 1)] {
+            let mut kept = new().with(undone.clone());
+            kept.sent = vec![words(&["x", "b", "c"]), words(&["y", "b", "c"])];
+            kept.follow(version, &words(&[sent, "b", "c"]));
+            let left = Words::diff(&kept.base, &kept.working).len();
+            assert_eq!((left, kept.sent.len()), (pending, 0), "{sent} {version}");
+        }
+    }
+
+    #[test]
+    fn undo_keeps_its_last_steps_of_made_and_kept_edits_alike() {
+        let (base, kept) = (words(&["a"; UNDO_DEPTH + 5]), words(&["x"; UNDO_DEPTH + 5]));
+        let mut made = Edits::new(base.clone());
+        for change in Words::diff(&base, &kept) {
+            made.edit(&change).unwrap();
+        }
+        let mut back = Edits::new(base.clone());
+        back.restore(&made.keep(1), false);
+        for mut edits in [made, back] {
+            assert_eq!(edits.pending(), UNDO_DEPTH + 5);
+            assert_eq!(
+                std::iter::from_fn(|| edits.undo().then_some(())).count(),
+                100
+            );
+            assert_eq!(edits.pending(), 5);
+            edits.discard();
+            assert_eq!(edits.pending(), 0);
+        }
     }
 
     #[test]

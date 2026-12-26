@@ -835,6 +835,7 @@ impl SessionView {
         self.backend.preload = Preload::Reading;
         let runs_on = self.runs_on.clone();
         let cwd = self.cwd.clone();
+        let file = path.clone();
         self._preload = cx.spawn(async move |this, cx| {
             let read = cx.background_executor().spawn(async move {
                 let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
@@ -848,7 +849,13 @@ impl SessionView {
             let Some(messages) = read.await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.show_preloaded(messages, cx));
+            let _ = this.update(cx, |this, cx| {
+                // The edits not sent in it are there from the first drawing.
+                if this.backend.preload == Preload::Reading {
+                    this.genui.keep_edits_for(Some(&file), &[], cx);
+                }
+                this.show_preloaded(messages, cx);
+            });
         });
     }
 

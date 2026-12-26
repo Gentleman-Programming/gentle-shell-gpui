@@ -292,6 +292,12 @@ impl SessionView {
         if self.list.set_thinking(super::thinking_view::shown(cx)) {
             self.transcript.touch_all();
         }
+        // The server can name the file with an answer that changes no row,
+        // and a launch shows the conversation it resumes before that.
+        let resuming = self.launching_session().cloned();
+        let session = resuming.or_else(|| self.session_file());
+        let items = &self.transcript.items;
+        self.genui.keep_edits_for(session.as_deref(), items, cx);
         let dirty = self.transcript.take_dirty();
         if let Some(dirty) = dirty {
             if dirty.reset {
@@ -344,6 +350,8 @@ impl SessionView {
             let session = self.session_file();
             self.genui.restore_pins(session.as_deref(), cx);
         }
+        self.genui.restore_edits(&self.transcript.items, cx);
+        self.keep_edits(cx);
         // A new step joins the run before it, and a turn that starts or
         // settles changes the last one: restate every run from the one
         // around the first change (earlier items can sit in it) on.

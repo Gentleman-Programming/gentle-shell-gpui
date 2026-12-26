@@ -947,6 +947,51 @@ fn kanban_drop_into_a_starts_column_dispatches_and_follows_the_subagent(cx: &mut
     );
 }
 
+/// `a`, `b` and `c` to do, and a column that starts subagents.
+fn starts_board() -> Value {
+    let cards = ["a", "b", "c"].map(|id| json!({"id": id, "title": id}));
+    json!({
+        "columns": [
+            {"id": "todo", "label": "To do"},
+            {"id": "doing", "label": "In progress", "starts": true},
+            {"id": "done", "label": "Done"}
+        ],
+        "cards": cards
+    })
+}
+
+/// By key as by drag, a card that enters a `starts` column goes at once;
+/// refused, it goes again with Retry, and not because another card moves.
+#[gpui::test]
+fn only_a_move_into_a_starts_column_sends_at_once(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "kanban", starts_board());
+    click(cx, "genui-card-a");
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    assert_eq!(ops(&last_event(&host, cx)), ["order", "dispatch"]);
+    answer(&host, 1, Err("stale".into()), cx);
+    click(cx, "genui-panel-send");
+    assert_eq!(sent(&host, cx).len(), 2, "Retry");
+    assert_eq!(ops(&last_event(&host, cx)), ["order", "dispatch"]);
+    answer(&host, 1, Err("stale".into()), cx);
+
+    let done = bounds(cx, "genui-column-done");
+    let card = bounds(cx, "genui-card-b").center();
+    drag(cx, card, point(done.center().x, done.origin.y + px(50.)));
+    click(cx, "genui-card-a");
+    cx.simulate_keystrokes("alt-up");
+    cx.run_until_parked();
+    assert_eq!(pending(&host, cx), 2);
+    assert_eq!(sent(&host, cx).len(), 2, "another card's move sent it");
+
+    // The next one to enter takes along what waits.
+    click(cx, "genui-card-c");
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    let event = last_event(&host, cx);
+    assert_eq!(ops(&event), ["order", "order", "dispatch", "dispatch"]);
+}
+
 #[gpui::test]
 fn live_jobs_fill_a_table(cx: &mut TestAppContext) {
     let (host, cx) = open(
