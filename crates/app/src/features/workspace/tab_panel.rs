@@ -197,6 +197,8 @@ impl Workspace {
     ) -> impl IntoElement {
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
             .flex_1()
             .min_w_0()
             .h(rems(34. / 16.))
@@ -214,6 +216,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).small())
             .child(div().min_w_0().truncate().child(label))
+            .test_support()
     }
 
     /// Pin, rename, move and close one tab of the shown workspace. Sidebar
@@ -610,6 +613,7 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
+                    && this.home.is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -621,7 +625,7 @@ impl Workspace {
             });
             self.schedule_save(cx);
             cx.notify();
-        } else if space == self.current {
+        } else if space == self.current && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             self.schedule_save(cx);
@@ -1403,18 +1407,17 @@ pub(super) mod tests {
                 unsaved: None,
             }
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                cx.set_global(PaneFactories {
-                    terminal: Some(Rc::new(terminal)),
-                    ..Default::default()
-                });
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let view = cx.new(|_| Invisible);
-                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(terminal)),
+                ..Default::default()
+            });
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|_| Invisible);
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
             })
-            .unwrap();
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
@@ -1425,6 +1428,8 @@ pub(super) mod tests {
                         next_id: 100,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        home: None,
+                        command_center: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -1436,6 +1441,7 @@ pub(super) mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        history_choices: Vec::new(),
                         sidebar_visible: false,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                             &crate::features::workspaces::SavedState {
@@ -1478,6 +1484,7 @@ pub(super) mod tests {
                         leader: None,
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
+                        remote_closed: Default::default(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1486,6 +1493,7 @@ pub(super) mod tests {
                         project_group_styles: Vec::new(),
                         group_logos: Default::default(),
                         group_rename: None,
+                        machine_spaces: Default::default(),
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
@@ -1633,6 +1641,9 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    asked: false,
+                    done_unseen: false,
+                    seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
                 },

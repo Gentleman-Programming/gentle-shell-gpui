@@ -25,7 +25,7 @@ use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
 use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
-use gentle_core::transcript::steps::{self, StepKind};
+use gentle_core::transcript::steps::{self, LiveTitle, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
 
 mod activity;
@@ -42,6 +42,7 @@ mod path_menu;
 mod paths;
 mod permissions;
 mod plan_limits;
+mod profile_picker;
 mod rail;
 mod review;
 mod session_details;
@@ -54,7 +55,8 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
-use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
+pub(crate) use dialogs::{checkbox_box, checkbox_option};
+use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::{PathLookup, ToolPath};
@@ -87,7 +89,7 @@ pub(in crate::features::session) fn skill_key(ix: usize) -> usize {
     fold_key(ix, 1, OUTPUT)
 }
 
-/// The fold key of the run of finished steps that starts at item `start`
+/// The fold key of the run of steps that starts at item `start`
 /// (sub 1 keeps it apart from the step's own fold).
 fn group_key(start: usize) -> usize {
     fold_key(start, 1, STEP)
@@ -107,6 +109,9 @@ const NARROW: f32 = 520.;
 const TINY: f32 = 420.;
 /// The composer's widest width (rem-scaled, as `NARROW`).
 const COMPOSER_MAX: f32 = 720.;
+/// Stderr lines the stopped card shows: the agent's whole tail (12 lines)
+/// plus the reason line the remote relay appends after them.
+const STOPPED_CARD_STDERR_LINES: usize = 13;
 
 /// The space between the pane's sides and the composer: less in a narrow
 /// pane.
@@ -215,7 +220,7 @@ pub(super) fn shown_markdown<'a>(
 
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.transcript.running || self.live.pending.is_some()
     }
 
@@ -288,8 +293,8 @@ impl SessionView {
         if self.list.set_thinking(super::thinking_view::shown(cx)) {
             self.transcript.touch_all();
         }
-        let thinking = self.list.thinking();
         let dirty = self.transcript.take_dirty();
+        self.sync_last_said(dirty);
         if let Some(dirty) = dirty {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
@@ -331,20 +336,6 @@ impl SessionView {
                 let collapsed = self.step_collapsed(ix, item);
                 self.list.set_step_collapsed(ix, collapsed);
             }
-            // A step that finishes next to others joins their run, and the
-            // run's rows change height: restate every run from the one
-            // around `from` (earlier items can sit in it) on.
-            let items = &self.transcript.items;
-            let (lo, len) = (
-                items[..from]
-                    .iter()
-                    .rposition(|item| !steps::groupable(item) && assistant_visible(item, thinking))
-                    .map_or(0, |ix| ix + 1),
-                items.len(),
-            );
-            if let Some(changed) = self.sync_groups(lo..len) {
-                self.list.remeasure_items(changed);
-            }
             self.request_images(from, dirty.reset, cx);
             // A remote transcript's paths do not belong to this workspace.
             if !self.is_remote() {
@@ -354,6 +345,28 @@ impl SessionView {
                 .sync(&self.transcript.items, from, dirty.reset, cx);
             let session = self.session_file();
             self.genui.restore_pins(session.as_deref(), cx);
+        }
+        // A new step joins the run before it, and a turn that starts or
+        // settles changes the last one: restate every run from the one
+        // around the first change (earlier items can sit in it) on.
+        // Older pages on screen hold nothing the turn is working on.
+        let running = self.transcript.running && !self.history.is_detached();
+        if self.list.set_running(running) || dirty.is_some() {
+            let items = &self.transcript.items;
+            let len = items.len();
+            let from = dirty.map_or(len, |dirty| dirty.from);
+            let lo = steps::run_floor(items, from, self.list.thinking());
+            if let Some(changed) = self.sync_groups(lo..len) {
+                self.list.remeasure_items(changed);
+            }
+            // A line that stops being live reads as its summary, which can
+            // wrap: its old height no longer holds, on screen or not.
+            let was = self.live.relay.as_ref().map(|relay| relay.start);
+            self.sync_relay(cx);
+            let now = self.live.relay.as_ref().map(|relay| relay.start);
+            if let Some(start) = was.filter(|_| was != now) {
+                self.list.remeasure_items(start..start + 1);
+            }
         }
         self.sync_live(cx);
         self.sync_genui_live(cx);
@@ -648,6 +661,9 @@ impl SessionView {
                                                     h_flex()
                                                         .id(SharedString::from(selector.clone()))
                                                         .debug_selector(move || selector.clone())
+                                                        .role(Role::Button)
+                                                        .aria_label(label.clone())
+                                                        .aria_expanded(open)
                                                         .cursor_pointer()
                                                         .gap_1()
                                                         .hover(|s| s.text_color(ui::fg()))
@@ -685,7 +701,8 @@ impl SessionView {
                                                                 );
                                                                 cx.notify();
                                                             },
-                                                        )),
+                                                        ))
+                                                        .test_support(),
                                                 )
                                                 .child(
                                                     div()
@@ -713,12 +730,7 @@ impl SessionView {
             }
             _ => {
                 column = column.child(
-                    TextView::new(state)
-                        .selectable(true)
-                        .on_link_click(links::on_link_click(cx.entity().downgrade()))
-                        .style(ui::prose_style())
-                        .list_style(ui::prose_list_style())
-                        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                    prose(cx.entity().downgrade(), state)
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
@@ -786,7 +798,7 @@ impl SessionView {
 
     /// Update the turn clock and the prompt in flight; whether live timers
     /// still need ticking.
-    fn refresh_live(&mut self) -> bool {
+    fn refresh_live(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
@@ -838,6 +850,7 @@ impl SessionView {
                 !pending.started && (dialogs || pending.acked.is_some_and(|t| t.elapsed() > grace));
             if answered || (pending.started && !running) || idle_command || !ready {
                 self.live.pending = None;
+                self.sync_chrome(cx);
             }
         }
         ticker_needed(
@@ -850,7 +863,7 @@ impl SessionView {
     /// Keep a ticker running exactly while something is live. Runs on every
     /// state change (not only on render), so hidden tabs stop ticking too.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh_live() {
+        if !self.refresh_live(cx) {
             self.live.ticker = None;
             self.live.ticking = false;
             return;
@@ -876,7 +889,7 @@ impl SessionView {
     /// (or the prompt in flight resolved); false once nothing is live.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let had_pending = self.live.pending.is_some();
-        let live = self.refresh_live();
+        let live = self.refresh_live(cx);
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),
@@ -982,14 +995,15 @@ impl SessionView {
             }
             tail.push(Tail::Pending(pending.base));
         } else if self.transcript.running {
-            // Between tool calls nothing streams; keep a pulse at the end.
+            // With no run to say what goes on (its line does) and nothing
+            // streaming, keep a pulse at the end.
             let idle_tail = match self.transcript.items.last() {
                 Some(Item::Assistant { streaming, .. }) => !streaming,
                 Some(Item::Tool { status, .. }) => *status != ToolStatus::Running,
                 Some(Item::Shell { running, .. }) => !running,
                 _ => true,
             };
-            if idle_tail {
+            if idle_tail && self.live.relay.is_none() {
                 tail.push(Tail::Between(count));
             }
         }
@@ -1029,7 +1043,7 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Fold or unfold the run of finished steps that starts at `start`.
+    /// Fold or unfold the run of steps that starts at `start`.
     fn toggle_group(&mut self, start: usize, cx: &mut Context<Self>) {
         let key = group_key(start);
         if !self.expanded.remove(&key) {
@@ -1041,11 +1055,11 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Tell the list how the items of every run of finished steps that
-    /// touches `range` render: a folded run shows only its summary line
-    /// (at its first step), an unfolded one the line above its steps; items
-    /// outside runs render as themselves. Returns the items whose rows
-    /// changed, each touched run whole.
+    /// Tell the list how the items of every run of steps that touches
+    /// `range` render: a folded run shows only its line (at its first
+    /// item), an unfolded one the line above its rows; items outside runs
+    /// render as themselves. Returns the items whose rows changed, each
+    /// touched run from its first change on.
     fn sync_groups(&mut self, range: Range<usize>) -> Option<Range<usize>> {
         let items = &self.transcript.items;
         let mut changed: Option<Range<usize>> = None;
@@ -1057,7 +1071,8 @@ impl SessionView {
         };
         let mut ix = range.start;
         while ix < range.end {
-            let Some(run) = steps::step_run(items, ix, self.list.thinking()) else {
+            let (thinking, running) = (self.list.thinking(), self.list.running());
+            let Some(run) = steps::step_run(items, ix, thinking, running) else {
                 if self.list.set_group(ix, None) {
                     mark(ix..ix + 1);
                 }
@@ -1065,7 +1080,7 @@ impl SessionView {
                 continue;
             };
             let open = self.expanded.contains(&group_key(run.start));
-            let mut touched = false;
+            let mut touched = None;
             for member in run.clone() {
                 let group = match (member == run.start, open) {
                     (true, false) => Some(GroupRow::Summary),
@@ -1073,14 +1088,51 @@ impl SessionView {
                     (false, false) => Some(GroupRow::Hidden),
                     (false, true) => None,
                 };
-                touched |= self.list.set_group(member, group);
+                if self.list.set_group(member, group) {
+                    touched.get_or_insert(member);
+                }
             }
-            if touched {
-                mark(run.clone());
+            if let Some(first) = touched {
+                mark(first..run.end);
             }
             ix = run.end;
         }
         changed
+    }
+
+    /// Follow the run the turn is working on: where its line shows and the
+    /// title it reads, keeping the one it replaces while the change plays.
+    pub(super) fn sync_relay(&mut self, cx: &App) {
+        let items = &self.transcript.items;
+        let (thinking, running) = (self.list.thinking(), self.list.running());
+        let run = (items.len().checked_sub(1))
+            .and_then(|last| steps::step_run(items, last, thinking, running))
+            .filter(|run| steps::run_is_live(items, run.end, running));
+        let Some(run) = run else {
+            self.live.relay = None;
+            return;
+        };
+        let start = run.start;
+        let title = match steps::live_title(items, run, thinking) {
+            Some(LiveTitle::Said(title)) => Some(title),
+            Some(LiveTitle::Step(ix)) => step_now(&items[ix], cx),
+            None => None,
+        };
+        let title: SharedString = title
+            .unwrap_or_else(|| language::text(cx, "session.view.working"))
+            .into();
+        let before = match self.live.relay.take() {
+            Some(old) if old.start == start && old.title == title => old.before,
+            Some(old) if old.start == start && !cx.reduce_motion() => {
+                Some((old.title, Instant::now()))
+            }
+            _ => None,
+        };
+        self.live.relay = Some(Relay {
+            start,
+            title,
+            before,
+        });
     }
 
     /// Whether step `ix` shows its quiet one-line row (`Item::Shell` never
@@ -1173,6 +1225,33 @@ impl SessionView {
             })
     }
 
+    /// The stopped card's title and body: the exit code (or "unknown"),
+    /// then the agent's last stderr lines.
+    pub(super) fn stopped_card_text(&self, cx: &App) -> Option<(String, String)> {
+        let BackendStatus::Exited(code) = &self.backend.status else {
+            return None;
+        };
+        let exit = language::text(cx, "session.view.exit_code");
+        let code = code.map_or_else(
+            || language::text(cx, "session.view.unknown"),
+            |c| c.to_string(),
+        );
+        let stderr = self
+            .backend
+            .stderr
+            .iter()
+            .rev()
+            .take(STOPPED_CARD_STDERR_LINES)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some((
+            language::text(cx, "session.view.stopped"),
+            format!("{exit} {code}.\n{stderr}"),
+        ))
+    }
+
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A backend that couldn't start is tried again; one that stopped is
         // restarted on the tab's conversation.
@@ -1218,27 +1297,7 @@ impl SessionView {
                 language::text(cx, "session.view.could_not_start"),
                 error.clone(),
             ),
-            BackendStatus::Exited(code) => {
-                let exit = language::text(cx, "session.view.exit_code");
-                let code = code.map_or_else(
-                    || language::text(cx, "session.view.unknown"),
-                    |c| c.to_string(),
-                );
-                let stderr = self
-                    .backend
-                    .stderr
-                    .iter()
-                    .rev()
-                    .take(12)
-                    .rev()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (
-                    language::text(cx, "session.view.stopped"),
-                    format!("{exit} {code}.\n{stderr}"),
-                )
-            }
+            BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
         Some(
             ui::card()
@@ -1466,7 +1525,9 @@ impl SessionView {
                         _ => {}
                     }
                 }
-                if *streaming && !thinking_live {
+                // In the live run, its line already says so.
+                let in_relay = (self.live.relay.as_ref()).is_some_and(|relay| ix >= relay.start);
+                if *streaming && !thinking_live && !in_relay {
                     let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(working_indicator(
                         &self.live_slots,
@@ -1476,7 +1537,10 @@ impl SessionView {
                     ));
                 }
                 if let Some(error) = error {
-                    column = column.child(notice_card(NoticeLevel::Error, error));
+                    column = column.child(
+                        self.expired_login_card(ix, error, cx)
+                            .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
+                    );
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1540,9 +1604,41 @@ impl SessionView {
                     .child(notice_card(*level, text))
                     .child(hint)
                     .into_any_element(),
-                None => notice_card(*level, text).into_any_element(),
+                None => (*level == NoticeLevel::Error)
+                    .then(|| self.expired_login_card(ix, text, cx))
+                    .flatten()
+                    .unwrap_or_else(|| notice_card(*level, text))
+                    .into_any_element(),
             },
         }
+    }
+
+    /// In place of the raw refresh error (a stack trace) when a provider's
+    /// login expired: what happened, and the Sign in screen that fixes it.
+    fn expired_login_card(&self, ix: usize, error: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let provider = gentle_core::provider_login::expired_login(error)?;
+        let text = language::text(cx, "session.view.expired_login").replace(
+            "{}",
+            &gentle_core::usage::subscription::humanize_provider_id(provider),
+        );
+        Some(
+            notice_card(NoticeLevel::Error, &text)
+                .debug_selector(move || format!("expired-login-{ix}"))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(move || format!("expired-login-sign-in-{ix}"))
+                        .child(
+                            ActionButton::new(("expired-login-sign-in", ix))
+                                .small()
+                                .icon(Icon::new(IconName::LogIn))
+                                .label(language::text(cx, "providers.sign_in"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(super::SessionEvent::OpenProviders)
+                                })),
+                        ),
+                ),
+        )
     }
 
     /// Under a request that failed with Z.AI's balance error (code 1113),
@@ -1650,6 +1746,13 @@ impl SessionView {
                 h_flex()
                     .id(("thinking", key))
                     .debug_selector(move || format!("thinking-{ix}-{block_ix}"))
+                    .role(Role::Button)
+                    .aria_label(if live {
+                        language::text(cx, "session.view.thinking")
+                    } else {
+                        language::text(cx, "session.view.thought")
+                    })
+                    .aria_expanded(open)
                     .gap_1p5()
                     .cursor_pointer()
                     .text_size(rems(13. / 16.))
@@ -1682,7 +1785,8 @@ impl SessionView {
                         })
                         .xsmall()
                         .text_color(ui::faint()),
-                    ),
+                    )
+                    .test_support(),
             )
             .when(open, |this| {
                 // Trimmed once per change of the item, not per frame.
@@ -1791,20 +1895,26 @@ impl SessionView {
                 ),
             )
             .when(foldable, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        language::text(cx, "session.cards.show_less")
-                    } else {
-                        format!(
-                            "{} {}",
-                            lines - SHOWN_LINES,
-                            language::text(cx, "session.cards.more_lines")
+                this.child(
+                    div().pb_1().child(
+                        self.fold_toggle(
+                            key,
+                            if open {
+                                language::text(cx, "session.cards.show_less")
+                            } else {
+                                format!(
+                                    "{} {}",
+                                    lines - SHOWN_LINES,
+                                    language::text(cx, "session.cards.more_lines")
+                                )
+                            },
+                            open,
+                            cx,
                         )
-                    },
-                    open,
-                    cx,
-                )))
+                        .aria_expanded(open)
+                        .test_support(),
+                    ),
+                )
             })
             .into_any_element()
     }
@@ -1911,6 +2021,8 @@ impl SessionView {
                 .map(str::to_string);
             return self
                 .step_line(ix, spec, duration, None, cx)
+                .role(Role::Button)
+                .aria_label(format!("{} {}", spec.title, spec.subject))
                 .cursor_pointer()
                 .rounded_lg()
                 .hover(|s| s.bg(ui::surface_hover()))
@@ -1918,6 +2030,7 @@ impl SessionView {
                     let helper = this.helper_for_run(&agent, prompt.as_deref());
                     this.open_agents(helper, cx);
                 }))
+                .test_support()
                 .into_any_element();
         }
         // A finished tool step shows its quiet line first; a click unfolds
@@ -1927,13 +2040,16 @@ impl SessionView {
         if !step_open {
             return self
                 .step_line(ix, spec, duration, Some((step_key, false)), cx)
+                .test_support()
                 .into_any_element();
         }
         let header = if matches!(item, Item::Shell { .. }) {
             self.card_header(ix, spec, out_key, foldable, cx)
+                .test_support()
                 .into_any_element()
         } else {
             self.step_line(ix, spec, duration, Some((step_key, true)), cx)
+                .test_support()
                 .into_any_element()
         };
         ui::card()
@@ -2092,8 +2208,11 @@ impl SessionView {
             .py_2()
             .gap_2()
             .min_w_0()
-            .when_some(fold, |this, (key, _)| {
-                this.cursor_pointer()
+            .when_some(fold, |this, (key, up)| {
+                this.role(Role::Button)
+                    .aria_label(format!("{} {}", spec.title, spec.subject))
+                    .aria_expanded(up)
+                    .cursor_pointer()
                     .rounded_lg()
                     .hover(|s| s.bg(ui::surface_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
@@ -2136,6 +2255,8 @@ impl SessionView {
                     div()
                         .id(path_id)
                         .debug_selector(|| format!("tool-path:{}", spec.subject))
+                        .role(Role::Link)
+                        .aria_label(spec.subject.clone())
                         .max_w_full()
                         .cursor_pointer()
                         .font_family(cx.theme().font_family.clone())
@@ -2271,16 +2392,22 @@ impl SessionView {
                 )))
             })
             .when(more > 0, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        language::text(cx, "session.cards.show_less")
-                    } else {
-                        format!("{more} {}", language::text(cx, "session.cards.more_lines"))
-                    },
-                    open,
-                    cx,
-                )))
+                this.child(
+                    div().pb_1().child(
+                        self.fold_toggle(
+                            key,
+                            if open {
+                                language::text(cx, "session.cards.show_less")
+                            } else {
+                                format!("{more} {}", language::text(cx, "session.cards.more_lines"))
+                            },
+                            open,
+                            cx,
+                        )
+                        .aria_expanded(open)
+                        .test_support(),
+                    ),
+                )
             })
     }
 
@@ -2306,19 +2433,23 @@ impl SessionView {
             .pt_1p5()
             .pb_1()
             .when(more > 0, |this| {
-                this.child(self.fold_toggle(
-                    key,
-                    if open {
-                        language::text(cx, "session.view.show_fewer_lines")
-                    } else {
-                        format!(
-                            "{more} {}",
-                            language::text(cx, "session.view.earlier_lines")
-                        )
-                    },
-                    !open,
-                    cx,
-                ))
+                this.child(
+                    self.fold_toggle(
+                        key,
+                        if open {
+                            language::text(cx, "session.view.show_fewer_lines")
+                        } else {
+                            format!(
+                                "{more} {}",
+                                language::text(cx, "session.view.earlier_lines")
+                            )
+                        },
+                        !open,
+                        cx,
+                    )
+                    .aria_expanded(open)
+                    .test_support(),
+                )
             })
             .child(
                 v_flex()
@@ -2362,7 +2493,7 @@ impl SessionView {
                 language::text(cx, "session.cards.more_lines")
             )
         };
-        Some(self.fold_toggle(key, label, open, cx))
+        Some(self.fold_toggle(key, label, open, cx).aria_expanded(open))
     }
 
     /// The row of a skill's expansion in a message you sent: the skill's
@@ -2379,7 +2510,8 @@ impl SessionView {
         let open = self.expanded.contains(&key);
         Some((
             open,
-            self.fold_toggle(key, skill.name.to_string(), open, cx),
+            self.fold_toggle(key, skill.name.to_string(), open, cx)
+                .aria_expanded(open),
         ))
     }
 
@@ -2392,6 +2524,8 @@ impl SessionView {
     ) -> Stateful<Div> {
         h_flex()
             .id(("fold", key))
+            .role(Role::Button)
+            .aria_label(label.clone())
             .gap_1()
             .px_3()
             .py_0p5()
@@ -2426,8 +2560,76 @@ impl SessionView {
     /// like the steps') and a count in words, then the run's total time
     /// and a chevron (up when `open`). A click folds or unfolds the run.
     fn run_line(&self, start: usize, open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let relay = self.live.relay.as_ref().filter(|r| r.start == start);
+        let (label, name, time) = match relay {
+            Some(relay) => (
+                self.live_label(relay),
+                relay.title.clone(),
+                self.live.turn.map(|t| clock(t.elapsed())),
+            ),
+            None => self.run_summary(start, cx),
+        };
+        h_flex()
+            .id(("run", start))
+            .debug_selector(move || format!("run-line:{start}"))
+            .role(Role::Button)
+            .aria_label(name)
+            .aria_expanded(open)
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .min_w_0()
+            .cursor_pointer()
+            .rounded_lg()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(start, cx)))
+            .child(label.flex_1().min_w_0())
+            .when_some(time, |this, time| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(11.))
+                        .text_color(ui::faint())
+                        .child(time),
+                )
+            })
+            .when(relay.is_some(), |this| this.child(ui::each_second()))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+    }
+
+    /// The live run's petal and title, moving on the live overlay.
+    fn live_label(&self, relay: &Relay) -> Div {
+        let (title, before) = (relay.title.clone(), relay.before.clone());
+        self.live_slots.slot(("relay", relay.start), move || {
+            h_flex()
+                .debug_selector(|| "working-indicator".into())
+                .w_full()
+                .gap_2()
+                .child(petal())
+                .child(
+                    ui::relay(title.clone(), before.clone(), ui::muted(), ui::fg())
+                        .flex_1()
+                        .text_size(rems(13. / 16.)),
+                )
+                .into_any_element()
+        })
+    }
+
+    /// What a finished run did, by kind of step (drawn and as plain text), and
+    /// how long its steps took.
+    fn run_summary(&self, start: usize, cx: &App) -> (Div, SharedString, Option<String>) {
         let items = &self.transcript.items;
-        let run = steps::step_run(items, start, self.list.thinking()).unwrap_or(start..start + 1);
+        let run = steps::step_run(items, start, self.list.thinking(), self.list.running())
+            .unwrap_or(start..start + 1);
         let took: Duration = (run.clone())
             .filter_map(|ix| match &items[ix] {
                 Item::Tool {
@@ -2438,6 +2640,7 @@ impl SessionView {
                 _ => None,
             })
             .sum();
+        let mut run_label = String::new();
         let parts: Vec<AnyElement> = steps::run_summary(items, run)
             .into_iter()
             .enumerate()
@@ -2445,6 +2648,10 @@ impl SessionView {
                 let icon = kind_icon(kind);
                 let label =
                     language::text(cx, kind.label_key(count)).replace("{}", &count.to_string());
+                if !run_label.is_empty() {
+                    run_label.push_str(", ");
+                }
+                run_label.push_str(&label);
                 let separator =
                     (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
                 separator.into_iter().chain([h_flex()
@@ -2455,45 +2662,26 @@ impl SessionView {
                     .into_any_element()])
             })
             .collect();
-        h_flex()
-            .id(("run", start))
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .min_w_0()
-            .cursor_pointer()
-            .rounded_lg()
-            .hover(|s| s.bg(ui::surface_hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(start, cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_2()
-                    .whitespace_nowrap()
-                    .text_size(rems(13. / 16.))
-                    .children(parts),
-            )
-            .when(!took.is_zero(), |this| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child(ui::format_duration(took.as_millis() as u64)),
-                )
-            })
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall()
-                .text_color(ui::faint()),
-            )
+        // Wraps in a narrow pane: a kind of step is never cut off.
+        let label = h_flex()
+            .flex_wrap()
+            .gap_x_2()
+            .gap_y_1()
+            .whitespace_nowrap()
+            .text_size(rems(13. / 16.))
+            .children(parts);
+        let took = (!took.is_zero()).then(|| ui::format_duration(took.as_millis() as u64));
+        (label, run_label.into(), took)
+    }
+
+    /// Whether item `ix` is the first row under an unfolded run's line (the
+    /// run starts at a message that shows nothing itself).
+    fn follows_run_line(&self, ix: usize) -> bool {
+        let thinking = self.list.thinking();
+        (0..ix)
+            .rev()
+            .take_while(|&before| !assistant_visible(&self.transcript.items[before], thinking))
+            .any(|before| self.list.group(before) == Some(GroupRow::Open))
     }
 
     /// One row of the transcript list; `cx.processor` calls it for the
@@ -2521,8 +2709,8 @@ impl SessionView {
                     .into_any_element()
             }
             Row::Item(i) => {
-                // A folded run of finished steps shows only its summary
-                // line, at its first step: the others render no row.
+                // A folded run of steps shows only its line, at its first
+                // item: the others render no row.
                 let group = self.list.group(i);
                 if group == Some(GroupRow::Hidden) {
                     return div().into_any_element();
@@ -2534,17 +2722,25 @@ impl SessionView {
                 // A finished assistant message with nothing to show (it only
                 // announced tool calls, or only thought while thinking is
                 // hidden) renders no row at all: no padding, no gap, and a
-                // run of steps flows across it.
-                if !assistant_visible(item, self.list.thinking()) {
+                // run of steps flows across it. One that starts a run still
+                // holds the run's line.
+                let visible = assistant_visible(item, self.list.thinking());
+                if !visible && group.is_none() {
                     return div().into_any_element();
                 }
                 let element = match group {
-                    Some(GroupRow::Summary) => self.run_line(i, false, cx).into_any_element(),
-                    // Unfolded: the summary line above the first step.
+                    Some(GroupRow::Summary) => self
+                        .run_line(i, false, cx)
+                        .test_support()
+                        .into_any_element(),
+                    Some(GroupRow::Open) if !visible => {
+                        self.run_line(i, true, cx).test_support().into_any_element()
+                    }
+                    // Unfolded: the run's line above its first row.
                     Some(GroupRow::Open) => v_flex()
                         .w_full()
                         .when(!self.step_collapsed(i, item), |d| d.gap(rems(8. / 16.)))
-                        .child(self.run_line(i, true, cx))
+                        .child(self.run_line(i, true, cx).test_support())
                         .child(self.render_item(i, item, narrow, cx))
                         .into_any_element(),
                     _ => self.render_item(i, item, narrow, cx),
@@ -2585,8 +2781,11 @@ impl SessionView {
                     language::text(cx, "session.view.thinking"),
                     since,
                 );
-                self.list
-                    .appear(("pending", base), now, div().w_full().child(indicator))
+                self.list.appear(
+                    ("pending", base),
+                    now,
+                    div().w_full().px_3().py_2().child(indicator),
+                )
             }
             Row::Tail(Tail::Between(count)) => {
                 let since = self.live.turn.map(|t| t.elapsed());
@@ -2596,8 +2795,11 @@ impl SessionView {
                     language::text(cx, "session.view.working"),
                     since,
                 );
-                self.list
-                    .appear(("between", count), now, div().w_full().child(indicator))
+                self.list.appear(
+                    ("between", count),
+                    now,
+                    div().w_full().px_3().py_2().child(indicator),
+                )
             }
             // The column's bottom padding.
             Row::Footer => return div().h(rems(32. / 16.)).into_any_element(),
@@ -2607,8 +2809,10 @@ impl SessionView {
         // stays before and after a run of steps, not between its rows. An
         // open step is a card: it keeps a small gap from its neighbours so
         // two cards never touch.
+        let thinking = self.list.thinking();
         let tight = matches!(row, Row::Item(i)
-            if follows_step(&self.transcript.items, i, self.list.thinking()));
+            if follows_step(&self.transcript.items, i, thinking)
+                || self.follows_run_line(i));
         let card_gap = match row {
             Row::Item(i) if tight => {
                 let items = &self.transcript.items;
@@ -2620,7 +2824,6 @@ impl SessionView {
                 let card_bottom = |ix: usize| {
                     !matches!(group(ix), Some(GroupRow::Summary | GroupRow::Hidden)) && open(ix)
                 };
-                let thinking = self.list.thinking();
                 let previous = items[..i]
                     .iter()
                     .rposition(|item| assistant_visible(item, thinking));
@@ -2737,11 +2940,15 @@ impl Render for SessionView {
             ))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         let w = f32::from(bounds.size.width);
                         if (w - width.get()).abs() > 1. {
                             width.set(w);
-                            cx.notify(view);
+                            // A notify while the frame is drawn marks the
+                            // view without asking for another frame: this
+                            // frame was laid out for the old width, so ask
+                            // for the next one, drawn for the new (#1383).
+                            window.on_next_frame(move |_, cx| cx.notify(view));
                         }
                     },
                     |_, _, _, _| {},
@@ -2756,6 +2963,12 @@ impl Render for SessionView {
                     .then(|| self.render_todo_line())
                     .flatten(),
                 |main, line| main.child(line),
+            )
+            .when_some(
+                (todo_look == TodoStyle::Island && !surface_open)
+                    .then(|| self.render_todo_strip(rem_size, cx))
+                    .flatten(),
+                |main, strip| main.child(strip),
             )
             .map(|main| match expanded {
                 Some(surface) => main.child(
@@ -2965,13 +3178,20 @@ impl Render for SessionView {
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil(cx)));
 
+        // A node, so a dialog's highlighted option, under the focused
+        // session, can claim it (`aria_active_descendant`).
         h_flex()
+            .id("session-view")
+            .role(Role::Group)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
             .on_action(cx.listener(Self::on_toggle_voice))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
+            .on_action(cx.listener(Self::clear_composer))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))
@@ -3684,7 +3904,7 @@ fn user_bubble(
                 this.child(
                     // The row's own padding, undone so its label lines up
                     // with the text.
-                    div().ml(rems(-12. / 16.)).child(row),
+                    div().ml(rems(-12. / 16.)).child(row.test_support()),
                 )
             })
             .when(!images.is_empty() || !files.is_empty(), |this| {
@@ -3731,9 +3951,12 @@ fn user_bubble(
                 )
             })
             // The toggle's own padding, undone so its label lines up with the text.
-            .children(
-                toggle.map(|toggle| div().ml(rems(-12. / 16.)).mt(rems(-4. / 16.)).child(toggle)),
-            )
+            .children(toggle.map(|toggle| {
+                div()
+                    .ml(rems(-12. / 16.))
+                    .mt(rems(-4. / 16.))
+                    .child(toggle.test_support())
+            }))
             .when_some(skill_body, |this, body| {
                 this.child(
                     div()
@@ -3967,6 +4190,18 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
 }
 
 /// The original native header remains in nested blocks and fallback views.
+/// What a session said, as Markdown: its links and the copy button of its code
+/// do the same wherever it is drawn. The link's menu is
+/// [`SessionView::render_link_menu`].
+pub(crate) fn prose(view: WeakEntity<SessionView>, state: &Entity<TextViewState>) -> TextView {
+    TextView::new(state)
+        .selectable(true)
+        .on_link_click(links::on_link_click(view))
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+}
+
 fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
     use gpui_kit::component::WindowExt as _;
     let code = block.code();
@@ -3980,6 +4215,8 @@ fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div 
         .child(
             div()
                 .id("copy")
+                .role(Role::Button)
+                .aria_label(language::text(cx, "session.view.copy"))
                 .cursor_pointer()
                 .hover(|s| s.text_color(ui::fg()))
                 .child(language::text(cx, "session.view.copy"))
@@ -3992,7 +4229,8 @@ fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div 
                         )),
                         cx,
                     );
-                }),
+                })
+                .test_support(),
         )
 }
 
@@ -4096,6 +4334,43 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
 }
 
+/// The breathing petal that marks the turn at work.
+fn petal() -> Div {
+    ui::pulse(
+        div()
+            .text_size(rems(15. / 16.))
+            .text_color(ui::petal())
+            .child("✿"),
+    )
+}
+
+/// What a step at work is doing, as a title: a command's own description,
+/// else its kind and what it works on ("Reading view.rs").
+fn step_now(item: &Item, cx: &App) -> Option<String> {
+    let Item::Tool {
+        name,
+        args,
+        details,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let kind = StepKind::of(name);
+    let described = args["description"].as_str().map(str::trim);
+    if let Some(described) = described.filter(|d| kind == StepKind::Command && !d.is_empty()) {
+        return Some(gentle_core::text::first_line(described, 80));
+    }
+    let summary = tools::summarize(name, args, details);
+    let subject = match kind {
+        StepKind::Read | StepKind::Edit => ui::split_path(std::path::Path::new(&summary.subject)).1,
+        StepKind::Other => summary.title,
+        _ => summary.subject,
+    };
+    (kind == StepKind::Delegate || !subject.is_empty())
+        .then(|| language::text(cx, kind.now_key()).replace("{}", &subject))
+}
+
 /// The petal-and-shimmer "agent is on it" row, its clock counting up once
 /// a second. With the composer's orbit, the turn's only moving indicators:
 /// the petal and the label move on the live overlay, under `key`.
@@ -4114,12 +4389,7 @@ fn working_indicator(
                 .debug_selector(|| "working-indicator".into())
                 .gap_2()
                 .items_center()
-                .child(ui::pulse(
-                    div()
-                        .text_size(rems(15. / 16.))
-                        .text_color(ui::petal())
-                        .child("✿"),
-                ))
+                .child(petal())
                 .child(
                     ui::shimmer(label.clone(), ui::muted(), ui::fg())
                         .text_size(rems(13. / 16.))
@@ -4897,7 +5167,8 @@ mod tests {
                 let mut view =
                     super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
                 view.backend.started = true;
-                view.activity.queued = 2;
+                view.activity.queue =
+                    gentle_core::message_queue::parse(&serde_json::json!({"steering": ["a", "b"]}));
                 view.extension
                     .widgets
                     .insert("lint".into(), vec!["ok".into()]);

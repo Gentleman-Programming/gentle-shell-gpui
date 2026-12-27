@@ -28,8 +28,9 @@ impl SessionView {
             return None;
         }
         let machine = voice.machine();
-        let transcribing = machine.phase() == VoicePhase::Transcribing;
-        let (icon, color, tip, active) = if machine.installing() {
+        let starting = machine.phase() == VoicePhase::Starting && !voice.start_unconfirmed();
+        // `keyed`: the tooltip adds Voice's keys, which the name leaves out.
+        let (icon, color, tip, active, keyed) = if machine.installing() {
             let installing = language::text(cx, "session.voice.installing");
             let tip = match machine.download().filter(|d| d.total_bytes > 0) {
                 Some(d) => format!(
@@ -38,7 +39,7 @@ impl SessionView {
                 ),
                 None => installing,
             };
-            (IconName::Download, ui::faint(), tip, false)
+            (IconName::Download, ui::faint(), tip, false, false)
         } else {
             match machine.phase() {
                 VoicePhase::Transcribing => (
@@ -46,8 +47,23 @@ impl SessionView {
                     ui::faint(),
                     language::text(cx, "session.voice.transcribing"),
                     false,
+                    false,
                 ),
-                VoicePhase::Starting | VoicePhase::Recording => (
+                VoicePhase::Starting if voice.start_unconfirmed() => (
+                    IconName::Mic,
+                    ui::danger(),
+                    language::text(cx, "session.voice.unconfirmed"),
+                    true,
+                    false,
+                ),
+                VoicePhase::Starting => (
+                    IconName::LoaderCircle,
+                    ui::accent(),
+                    language::text(cx, "session.voice.starting"),
+                    false,
+                    false,
+                ),
+                VoicePhase::Recording => (
                     IconName::CircleStop,
                     ui::danger(),
                     format!(
@@ -56,15 +72,15 @@ impl SessionView {
                         language::text(cx, "session.voice.stop_tooltip")
                     ),
                     true,
+                    false,
                 ),
-                VoicePhase::Idle => {
-                    let label = language::text(cx, "session.voice.tooltip");
-                    let tip = match ui::action_keys(&ToggleVoice, Some(CONTEXT), cx) {
-                        Some(keys) => format!("{label} ({keys})"),
-                        None => label,
-                    };
-                    (IconName::Mic, ui::muted(), tip, true)
-                }
+                VoicePhase::Idle => (
+                    IconName::Mic,
+                    ui::muted(),
+                    language::text(cx, "session.voice.tooltip"),
+                    true,
+                    true,
+                ),
             }
         };
         let weak = cx.entity().downgrade();
@@ -72,29 +88,38 @@ impl SessionView {
             .ghost()
             .small()
             .text_color(color)
-            .icon(Icon::new(icon))
-            .tooltip(tip.clone())
+            .icon(Icon::new(icon));
+        let button = if keyed {
+            button.action_tooltip(tip.clone(), &ToggleVoice, Some(CONTEXT), cx)
+        } else {
+            button.tooltip(tip.clone())
+        };
+        let button = button
             .disabled(!active)
             .debug_selector(|| "voice-button".into())
-            .on_click(move |_, _, cx| {
+            .on_click(move |event, _, cx| {
+                // A fast backend can open the mic between two clicks.
+                if event.click_count() > 1 {
+                    return;
+                }
                 let _ = weak.update(cx, |this, cx| this.toggle_voice(cx));
             })
             .into_any_element();
-        // While the mic is opening or open the button breathes, so listening
-        // is visible even before the first partial (the live-indicator pulse
-        // every other live surface uses). Transcribing spins with the repo's
-        // live spinner token: a static loader glyph read as "frozen".
-        Some(if transcribing {
+        // Only an open mic pulses. Opening and decoding are busy states,
+        // not stop buttons.
+        Some(if starting || machine.phase() == VoicePhase::Transcribing {
+            let (id, selector) = if starting {
+                ("voice-starting", "voice-starting")
+            } else {
+                ("voice-transcribing", "voice-button")
+            };
             div()
-                .id("voice-transcribing")
-                .debug_selector(|| "voice-button".into())
+                .id(id)
+                .debug_selector(move || selector.into())
                 .child(ui::spinner(gpui_kit::component::Size::Small, color))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .into_any_element()
-        } else if matches!(
-            machine.phase(),
-            VoicePhase::Starting | VoicePhase::Recording
-        ) {
+        } else if machine.phase() == VoicePhase::Recording {
             ui::pulse(
                 div()
                     .debug_selector(|| "voice-recording-pulse".into())

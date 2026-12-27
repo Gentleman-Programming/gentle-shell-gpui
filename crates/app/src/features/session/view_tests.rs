@@ -2,10 +2,13 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+pub(in crate::features) mod command_center;
 mod conversation_only;
+mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
+mod todo_panel_layout;
 mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
@@ -264,6 +267,45 @@ fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
     }
 }
 
+/// #1364: a status written for a terminal is kept as plain text, and one that
+/// is only styling clears the key like an empty one.
+#[gpui::test]
+fn an_extension_status_loses_its_terminal_styling(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let mut status = |key: &str, text: &str| {
+        let request = UiRequest {
+            id: "ui-1".into(),
+            timeout: None,
+            method: UiMethod::SetStatus {
+                key: key.into(),
+                text: Some(text.into()),
+            },
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Ui(request)], window, cx);
+            (view.extension.statuses.get(key).cloned(), view.mode)
+        })
+    };
+    assert_eq!(
+        status("usage", "\x1b[2mclaude\x1b[22;39m 3%").0.as_deref(),
+        Some("claude 3%")
+    );
+    assert_eq!(status("usage", "\x1b[0m").0, None);
+
+    // The permission mode is read from the text as sent, never the cleaned one.
+    use gentle_core::gentle_state::PermissionMode;
+    let (_, mode) = status("gentle:mode", "Permissions: NORMAL");
+    assert_eq!(mode, Some(PermissionMode::Normal));
+    for styled in [
+        "\x1b[31mPermissions: SUPER-YOLO\x1b[0m",
+        "Permissions: NOR\0MAL",
+        "\x1b[0m",
+    ] {
+        assert_eq!(status("gentle:mode", styled).1, None, "{styled:?}");
+        status("gentle:mode", "Permissions: NORMAL");
+    }
+}
+
 /// What the composer holds.
 fn composer_text(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string())
@@ -395,6 +437,138 @@ fn seed_jobs(
         ));
         assert!(desktop.jobs_ready() && desktop.subagents_ready());
     });
+}
+
+/// A remote tab that attaches again gets a snapshot of what may be another
+/// agent (its server restarted, or the session woke up), which numbers its
+/// Desktop events from the start again: the tab asks the channel over and
+/// lists that agent's helpers (#1173).
+#[gpui::test]
+fn a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = open(&[], cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot)], window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !view.read_with(cx, |view, _| view.desktop.subagents_ready()),
+        "the new agent's helpers are asked for again"
+    );
+
+    // The new agent's channel, then its first event.
+    seed(&view, &[], cx);
+    let event = widget(json!({
+        "schema": SCHEMA, "kind": "event", "seq": 2, "event": "agents_update",
+        "data": {"agents": [{
+            "id": "agent-2", "agent": "explore", "status": "running",
+            "model": "anthropic/claude-sonnet-4", "lastStep": "running",
+            "usage": {"total": 10, "cost": 0.0},
+        }]},
+    }));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Ui(event)], window, cx);
+    });
+    let ids = view.read_with(cx, |view, _| {
+        let agents = view.desktop.subagents();
+        agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(ids, ["agent-2"]);
+}
+
+/// A session that woke without a snapshot has another agent all the same,
+/// which numbers its Desktop events from 1: the tab follows them from the
+/// first one and reads that agent's commands, and what it shows and the draft
+/// stay (#1649).
+#[cfg(unix)]
+#[gpui::test]
+fn a_replaced_agent_without_a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let agents = |seq: u64, id: &str| {
+        Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "agents_update",
+            "data": {"agents": [{
+                "id": id, "agent": "explore", "status": "running",
+                "model": "anthropic/claude-sonnet-4", "lastStep": "running",
+                "usage": {"total": 10, "cost": 0.0},
+            }]},
+        })))
+    };
+    let last_seq = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| view.desktop.session().last_sequence())
+    };
+    let (view, cx) = open(&[], cx);
+    let backend = Backend::start(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.transcript
+            .load_messages(&[json!({"role": "user", "content": "hello"})]);
+        view.composer()
+            .update(cx, |state, cx| state.set_value("draft", window, cx));
+        view.handle_batch((2..=9).map(|seq| agents(seq, "old")), window, cx);
+    });
+    assert_eq!(last_seq(&view, cx), Some(9));
+
+    // The new agent's first event comes before its channel is asked over.
+    view.update_in(cx, |view, window, cx| {
+        let replaced = Incoming::Event(json!({"type": pi_rpc::remote::AGENT_REPLACED}));
+        view.handle_batch([replaced, agents(1, "new")], window, cx);
+    });
+    assert_eq!(last_seq(&view, cx), Some(1), "its first event is accepted");
+    seed(&view, &[], cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([agents(2, "new")], window, cx);
+    });
+    view.read_with(cx, |view, cx| {
+        let ids: Vec<_> = view.desktop.subagents().iter().map(|a| &a.id).collect();
+        assert_eq!(ids, ["new"]);
+        assert!(
+            matches!(
+                view.transcript.items.as_slice(),
+                [gentle_core::transcript::Item::User { text, .. }] if text == "hello"
+            ),
+            "the conversation stays"
+        );
+        assert_eq!(view.composer().read(cx).value().to_string(), "draft");
+    });
+    backend.settle(&view, cx, |read| read.iter().any(|c| c == "get_commands"));
+    backend.stop(&view, cx);
+}
+
+/// A command typed into an empty tab whose session slept is answered by the
+/// agent that wakes for it, after that agent's snapshot: the snapshot keeps
+/// gathering the command's output for its result card.
+#[gpui::test]
+fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.capture_seq = 1;
+        view.capture = Some(super::builtins::Capture::new(1, "/gentle:status"));
+    });
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    let notify = Incoming::Ui(UiRequest {
+        id: "n1".into(),
+        timeout: None,
+        method: UiMethod::Notify {
+            message: "all good".into(),
+            notify_type: Some("info".into()),
+        },
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot), notify], window, cx);
+    });
+    let gathered = view.read_with(cx, |view, _| {
+        view.capture
+            .as_ref()
+            .map(|capture| (capture.id, capture.notices.len()))
+    });
+    assert_eq!(gathered, Some((1, 1)));
 }
 
 /// A tab beside the docked Agents panel, as the workspace's right sidebar
@@ -582,6 +756,60 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
     view.read_with(cx, |view, _| {
         assert!(view.desktop.output().thread().is_none())
     });
+}
+
+/// S27: from outside the tab, only the helper chosen there is read, while it
+/// is; a session that can't tell what it did says so.
+#[gpui::test]
+fn a_helper_is_read_from_outside_only_while_it_is_chosen(cx: &mut TestAppContext) {
+    use super::command_center::{Did, Needs, Step};
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let about = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.subagent_context("nobody"), None);
+            view.subagent_context("agent-1").expect("listed")
+        })
+    };
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    // No backend here: the read is lost, until it is asked again.
+    assert_eq!(about(cx).did, Did::Unreadable);
+    view.update(cx, |view, _| view.desktop.output_mut().refresh_thread());
+    let args = json!({"path": "src/a.rs"}).to_string();
+    answer(
+        &view,
+        cx,
+        json!({
+            "id": "agent-1", "version": 3, "dropped": 0, "truncated": false,
+            "items": [
+                {"kind": "tool", "name": "read", "args": args, "running": false,
+                 "isError": true, "output": ""},
+                {"kind": "text", "text": "It isn't there."},
+            ],
+        }),
+    );
+    let told = about(cx);
+    let step = Step {
+        text: "Read src/a.rs".into(),
+        running: false,
+        failed: true,
+    };
+    let steps = vec![step];
+    assert_eq!(told.did, Did::Steps { steps, more: false });
+    assert_eq!(told.said.as_deref(), Some("It isn't there."));
+    assert_eq!(told.needs, Needs::Nothing);
+
+    view.update(cx, |view, cx| view.read_subagent(None, cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    let told = view.read_with(cx, |view, _| view.subagent_context("agent-1"));
+    assert_eq!(told.expect("listed").did, Did::Unreadable);
 }
 
 /// A helper's answer reads like the transcript's: Markdown, its code in the
@@ -776,6 +1004,83 @@ fn the_dock_lists_helpers_and_a_click_shows_one_helpers_activity(cx: &mut TestAp
         assert!(!view.agents_dock.open);
         assert!(view.desktop.output().thread().is_none());
     });
+}
+
+/// A model id keeps its provider half: the card draws the whole value and
+/// carries it on hover, instead of cutting it at the provider.
+#[gpui::test]
+fn the_agent_card_draws_the_whole_model_id(cx: &mut TestAppContext) {
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    view.update(cx, |view, cx| {
+        view.open_agents_panel(AgentsTab::Activity, cx);
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx, "agent-detail-model-anthropic/claude-sonnet-4"));
+    // The id has the card's whole width, not a tile's share of a row: in a
+    // tile beside the cost it got half and ended in an ellipsis.
+    let model = cx
+        .debug_bounds("agent-detail-model-anthropic/claude-sonnet-4")
+        .expect("the model line");
+    let card = cx
+        .debug_bounds("agent-detail-card")
+        .expect("the detail card");
+    assert!(
+        model.size.width >= card.size.width * 0.95,
+        "model line {:?} narrower than its card {:?}",
+        model.size.width,
+        card.size.width
+    );
+}
+
+/// The detail pane takes the width it declares in the Agents window: the
+/// detail and its model line span the pane instead of shrinking to the
+/// width of their content (issue #1485).
+#[gpui::test]
+fn the_agent_detail_pane_fills_its_width(cx: &mut TestAppContext) {
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.open_agents_panel(AgentsTab::Agents, cx));
+    cx.run_until_parked();
+    // Wide enough for the pane to take its 420 px maximum.
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
+    cx.update(|window, _| window.set_rem_size(px(16.)));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+
+    let pane = cx.debug_bounds("agents-detail").expect("detail pane drawn");
+    let card = cx
+        .debug_bounds("agent-detail-card")
+        .expect("detail card drawn");
+    let model = cx
+        .debug_bounds("agent-detail-model-anthropic/claude-sonnet-4")
+        .expect("the model line");
+    assert!(
+        pane.size.width >= px(400.),
+        "the detail pane took {:?}",
+        pane.size.width
+    );
+    // The pane's 1 px left edge and its p_5 (20 px a side at 100 % UI size).
+    let left = pane.origin.x + px(1.) + px(20.);
+    let right = pane.origin.x + pane.size.width - px(20.);
+    assert!(
+        (card.origin.x - left).abs() < px(1.),
+        "the detail starts at the pane's padding, got {:?} vs {:?}",
+        card.origin.x,
+        left
+    );
+    assert!(
+        ((card.origin.x + card.size.width) - right).abs() < px(1.),
+        "the detail fills the pane's width, got {:?} vs {:?}",
+        card.origin.x + card.size.width,
+        right
+    );
+    // The model line runs to the same edge, so a long id is not cut in a
+    // strip of the pane.
+    assert!(
+        ((model.origin.x + model.size.width) - right).abs() < px(1.),
+        "the model line ends at the pane's padding, got {:?} vs {:?}",
+        model.origin.x + model.size.width,
+        right
+    );
 }
 
 /// A helper's activity opens in the docked panel when it shows the agent,
@@ -2572,6 +2877,52 @@ fn session_info_opens_existing_context_popover(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "context-session-details"));
 }
 
+/// A long total and the cost's whole part are drawn with their digits grouped
+/// in the interface language, while the state keeps the value Pi reported.
+#[gpui::test]
+fn session_totals_draw_counts_with_grouped_digits(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.apply_stats(
+            Ok(json!({"tokens": {"total": 49501383, "input": 1000},
+                "totalMessages": 463, "cost": 1234.5678})),
+            cx,
+        );
+        view.open_session_info(window, cx);
+    });
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_tokens-49,501,383"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.input_tokens-1,000"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_messages-463"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.reported_cost-$1,234.5678"
+    ));
+    view.update(cx, |view, cx| {
+        assert!(view.usage.session_stats.as_deref().is_some_and(|rows| {
+            rows.contains(&("session.details.total_tokens", "49501383".to_owned()))
+        }));
+        crate::shared::language::use_for_test("es", cx);
+        cx.notify();
+    });
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_tokens-49\u{A0}501\u{A0}383"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.reported_cost-$1\u{A0}234.5678"
+    ));
+}
+
 #[gpui::test]
 fn context_ring_failed_stats_then_refresh(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
@@ -3372,14 +3723,18 @@ fn user_bubble_folded_html_keeps_content_literal(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn user_bubble_html_indented_content_has_no_escape_backslashes(cx: &mut TestAppContext) {
+    // The bubble drops a line's leading spaces: the indent shows as no-break
+    // spaces.
     let source = "<div>\n\n    **literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
 fn user_bubble_html_tab_indentation_is_literal(cx: &mut TestAppContext) {
     let source = "<div>\n\n\t**literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
@@ -4711,7 +5066,9 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         backend
     };
     view.update(cx, |view, cx| {
-        view.activity.queued = 2;
+        view.activity.queue = gentle_core::message_queue::parse(
+            &json!({"steering": ["change course"], "followUp": ["then sum up"]}),
+        );
         cx.notify();
     });
     assert!(drawn(cx, "send-queued-now"));
@@ -4736,6 +5093,216 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         assert!(sent[2].get("streamingBehavior").is_none());
     }
     assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// Clicking a queued message edits it without stopping the turn: the rows
+/// come from `queue_update`; the click takes the queue out with
+/// `clear_queue`, puts the clicked text in the composer ahead of the draft
+/// and queues the others again, each in its own queue and order.
+#[cfg(unix)]
+#[gpui::test]
+fn clicking_a_queued_message_edits_it_and_requeues_the_others(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["first", "second"], "followUp": ["later"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    let mut update = queue.clone();
+    update["type"] = "queue_update".into();
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(update)], window, cx);
+    });
+    assert!(drawn(cx, "queued-message-0"));
+    assert!(drawn(cx, "queued-message-2"));
+    assert!(drawn(cx, "send-queued-now"), "Send now stays");
+
+    click(cx, "queued-message-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    // A second marker: what the answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let sent: Vec<_> = commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["type"], "clear_queue");
+    assert_eq!(sent[1]["type"], "steer");
+    assert_eq!(sent[1]["message"], "first");
+    assert_eq!(sent[2]["type"], "follow_up");
+    assert_eq!(sent[2]["message"], "later");
+    assert_eq!(composer_text(&view, cx), "second\n\ndraft");
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "no stop"
+    );
+    use gpui_kit::Focusable as _;
+    assert!(
+        cx.update(|window, cx| view
+            .read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)),
+        "the composer has the focus"
+    );
+}
+
+/// With `A, B` queued, edit `A` and press Enter on the draft before
+/// `clear_queue` answers; `also` runs in the same turn, before the answer.
+#[cfg(unix)]
+fn edit_and_press_enter(
+    view: &Entity<SessionView>,
+    backend: &Backend,
+    cx: &mut VisualTestContext,
+    also: impl FnOnce(&mut SessionView, &mut Context<SessionView>),
+) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let queue = json!({"steering": ["A", "B"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+        view.submit(window, cx);
+        also(view, cx);
+    });
+}
+
+/// The `type` and `message` of every prompt, queue and abort command sent.
+#[cfg(unix)]
+fn queue_commands(backend: &Backend) -> Vec<(Value, Value)> {
+    read_commands(backend)
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .map(|c| (c["type"].clone(), c["message"].clone()))
+        .collect()
+}
+
+/// Enter while an edit waits for `clear_queue`'s answer sends nothing, so
+/// nothing lands ahead of the messages the edit queues again: the draft
+/// stays in the composer, behind the edited text.
+#[cfg(unix)]
+#[gpui::test]
+fn enter_while_an_edit_waits_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("steer"), json!("B")),
+        ]
+    );
+    assert_eq!(composer_text(&view, cx), "A\n\ndraft");
+}
+
+/// A backend replaced before the edit's answer never answers it: the draft
+/// Enter was pressed on is still in the composer, and Enter sends again.
+#[cfg(unix)]
+#[gpui::test]
+fn a_backend_gone_during_an_edit_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.stop(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+
+    let backend = Backend::start(&view, cx);
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+    assert_eq!(sent, [(json!("prompt"), json!("draft"))]);
+}
+
+/// A stop while an edit waits sends nothing more: the draft Enter was
+/// pressed on stays in the composer, unsent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_stop_during_an_edit_sends_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |view, cx| view.stop(cx));
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("clear_queue"), Value::Null),
+            (json!("abort"), Value::Null),
+        ]
+    );
+    assert!(
+        composer_text(&view, cx).ends_with("draft"),
+        "{}",
+        composer_text(&view, cx)
+    );
+}
+
+/// Pi returns a queued message's text only, its images gone: an `[Image #N]`
+/// in it put back in the composer is not taken for the draft's own image.
+#[cfg(unix)]
+#[gpui::test]
+fn an_edited_message_does_not_take_the_drafts_images(cx: &mut TestAppContext) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let (view, cx) = running_tab_with_escape(cx);
+    let item = gpui_kit::ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::Image(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        )],
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft [Image #1] ");
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["see [Image #1]"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update(cx, |view, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.stop(&view, cx);
+
+    let text = "see 🖼 #1\n\ndraft [Image #1] ";
+    assert_eq!(composer_text(&view, cx), text);
+    assert_eq!(
+        composer_tokens(&view, cx),
+        vec![image_chip(1, text.find("[Image").unwrap())],
+        "only the draft's own token is its image"
+    );
 }
 
 /// Lets go of Esc: the next press is a new one, not a key repeat.
@@ -5021,6 +5588,9 @@ fn release_ctrl_c(cx: &mut VisualTestContext) {
 #[gpui::test]
 fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
     let (closes, _subscription) = close_requests(&view, cx);
     let armed = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
@@ -5061,6 +5631,99 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
+/// A consumed composer edit, even a no-op on an empty draft, breaks the
+/// sequence of Ctrl+C presses that would otherwise close the pane.
+#[gpui::test]
+fn composer_edit_between_ctrl_c_presses_starts_over(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
+    let (closes, _subscription) = close_requests(&view, cx);
+    type_in_composer(&view, cx, "");
+    let end_key = if cfg!(target_os = "macos") {
+        "ctrl-k"
+    } else {
+        "ctrl-shift-k"
+    };
+    for key in ["ctrl-u", end_key] {
+        cx.simulate_keystrokes("ctrl-c");
+        release_ctrl_c(cx);
+        cx.simulate_keystrokes(key);
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*closes.borrow(), 0, "{key} must prevent closure");
+        assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some()));
+        assert_eq!(composer_text(&view, cx), "");
+        release_ctrl_c(cx);
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*closes.borrow(), 1, "two consecutive presses still close");
+        release_ctrl_c(cx);
+        *closes.borrow_mut() = 0;
+    }
+}
+
+/// The non-macOS delete-to-line-end shortcut breaks a pending close.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn ctrl_shift_k_between_ctrl_c_presses_does_not_close(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
+    let (closes, _subscription) = close_requests(&view, cx);
+    let armed = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
+    };
+    type_in_composer(&view, cx, "");
+    cx.simulate_keystrokes("ctrl-c");
+    assert!(armed(cx));
+    release_ctrl_c(cx);
+    cx.simulate_keystrokes("ctrl-shift-k");
+    assert!(!armed(cx), "the edit resets the pending interrupt");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(*closes.borrow(), 0);
+    assert!(armed(cx), "the next interrupt starts a new sequence");
+    assert_eq!(composer_text(&view, cx), "");
+}
+
+/// `/exit` and `/quit` close the agent's pane, as the × does: the window is
+/// asked to close it and no turn is opened. Plain `exit` is a prompt.
+#[gpui::test]
+fn the_exit_commands_close_the_pane_and_open_no_turn(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let (closes, _subscription) = close_requests(&view, cx);
+
+    // The `/` menu lists both names with the sentence of the app.
+    view.read_with(cx, |view, _| {
+        let commands = view.commands();
+        for name in ["exit", "quit"] {
+            let command = commands
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap_or_else(|| panic!("/{name} is not in the menu"));
+            assert_eq!(command.description, "session.builtins.exit");
+            assert!(!command.is_soon());
+        }
+    });
+
+    for (index, command) in ["/exit", "/quit"].into_iter().enumerate() {
+        view.update(cx, |view, cx| view.run_prompt(command.to_string(), cx));
+        cx.run_until_parked();
+        assert_eq!(*closes.borrow(), index + 1, "{command} closes the pane");
+        assert!(
+            view.read_with(cx, |view, _| view.live.pending.is_none()),
+            "{command} opens no turn"
+        );
+    }
+    assert_eq!(*closes.borrow(), 2, "both names close the pane");
+
+    // Plain `exit` is the agent's, not a command: it closes nothing. That it
+    // reaches the model is the parser's rule (`builtins::classify`).
+    view.update(cx, |view, cx| view.run_prompt("exit".to_string(), cx));
+    cx.run_until_parked();
+    assert_eq!(*closes.borrow(), 2, "plain exit closes nothing");
+}
+
 /// Ctrl+C while a turn runs stops it, as Esc does, and never arms the close:
 /// the next press, the agent idle again, only shows the hint.
 #[gpui::test]
@@ -5099,7 +5762,7 @@ fn ctrl_c_while_a_turn_runs_only_stops_it(cx: &mut TestAppContext) {
 /// press. On macOS (⌘C copies) it is a press all the same.
 #[gpui::test]
 fn ctrl_c_with_text_selected_copies_off_macos(cx: &mut TestAppContext) {
-    let (view, cx) = tab(cx);
+    let (view, cx) = rooted_tab(cx);
     type_in_composer(&view, cx, "exit");
     cx.simulate_keystrokes(if cfg!(target_os = "macos") {
         "cmd-a"
@@ -5124,6 +5787,36 @@ fn ctrl_c_with_text_selected_copies_off_macos(cx: &mut TestAppContext) {
         assert!(!armed, "copying isn't a press");
         assert_eq!(clipboard, "exit");
     }
+}
+
+/// Copying selected composer text keeps the draft and confirms the copy.
+#[gpui::test]
+fn copying_composer_selection_says_so(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    type_in_composer(&view, cx, "hello world");
+    view.update_in(cx, |view, _, cx| {
+        view.composer
+            .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some("hello")
+    );
+    assert_eq!(composer_text(&view, cx), "hello world");
+    assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_none()));
+    assert_eq!(
+        warnings(cx),
+        1,
+        "copying the composer selection shows a toast"
+    );
 }
 
 /// The prompt history's search field is the agent's too: off macOS Ctrl+C
@@ -6291,6 +6984,7 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message,
+/// `get_state` the contents of `state.json` beside that file (if any),
 /// `clear_queue` the contents of `queue.json` beside that file (if any), and
 /// `abort` fails while an `abort-fails` file is there.
 #[cfg(unix)]
@@ -6299,6 +6993,7 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"get_state"'*) data=$(cat "${1%/*}/state.json" 2>/dev/null) || data='{}' ;;
     *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
     *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
         printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
@@ -6566,6 +7261,109 @@ fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<Str
     })
 }
 
+/// A model the app did not pick (an orchestrator fallback calling `setModel`)
+/// shows up only in the next assistant message: the tab re-reads `get_state`
+/// so the model chip follows the model that answered. A message from the
+/// current model asks for nothing.
+#[cfg(unix)]
+#[gpui::test]
+fn an_assistant_message_from_another_model_refreshes_the_model(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let state_file = backend.dir.join("state.json");
+    let write_state = |provider: &str, id: &str, name: &str, level: &str| {
+        std::fs::write(
+            &state_file,
+            json!({
+                "model": {
+                    "provider": provider,
+                    "id": id,
+                    "name": name,
+                    "contextWindow": 400000,
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                },
+                "thinkingLevel": level,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let get_states =
+        |n: usize| move |read: &[String]| read.iter().filter(|c| *c == "get_state").count() >= n;
+
+    write_state("openai-codex", "gpt-6.3-astra", "GPT-6.3 Astra", "low");
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    backend.settle(&view, cx, get_states(1));
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.models.current.as_ref().map(|model| model.id.as_str()),
+            Some("gpt-6.3-astra")
+        );
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "provider": "openai-codex",
+                    "model": "gpt-6.3-astra",
+                },
+            }))],
+            window,
+            cx,
+        );
+    });
+    view.update(cx, |view, cx| {
+        view.send_command(json!({"type": "set_thinking_level", "level": "low"}), cx);
+    });
+    backend.settle(&view, cx, get_states(2));
+    let read = backend.read();
+    assert_eq!(
+        read.iter().filter(|c| *c == "get_state").count(),
+        2,
+        "a message from the current model asked for nothing: {read:?}"
+    );
+
+    write_state("nan", "deepseek-v4-flash", "DeepSeek V4-Flash", "high");
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "provider": "nan",
+                    "model": "deepseek-v4-flash",
+                },
+            }))],
+            window,
+            cx,
+        );
+    });
+    backend.settle(&view, cx, get_states(3));
+    let read = backend.read();
+    assert_eq!(
+        read.iter().filter(|c| *c == "get_state").count(),
+        3,
+        "the other model re-read the state once: {read:?}"
+    );
+    assert_eq!(
+        read.iter().filter(|c| *c == "get_messages").count(),
+        1,
+        "refreshing the model does not reload the conversation: {read:?}"
+    );
+    view.read_with(cx, |view, _| {
+        let model = view.models.current.as_ref().expect("the model was read");
+        assert_eq!(model.provider, "nan");
+        assert_eq!(model.id, "deepseek-v4-flash");
+        assert_eq!(model.name, "DeepSeek V4-Flash");
+        assert_eq!(view.models.thinking, "high");
+    });
+    backend.stop(&view, cx);
+}
+
 /// Changing the model or the thinking level (the Profiles screen) re-reads
 /// the session's state, but not its conversation, which they cannot change.
 #[cfg(unix)]
@@ -6827,6 +7625,56 @@ fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Te
     let _ = std::fs::remove_file(&saved);
 }
 
+/// S47: a session left waiting on a question, seen again after a restart:
+/// the row of its call waits, as before it, whatever brought the messages;
+/// with no turn running there, the same call was cut.
+#[gpui::test]
+fn an_open_question_of_a_loaded_conversation_never_says_failed(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    use gentle_core::transcript::{Item, ToolStatus};
+    let messages = [
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "ask", "name": "ask_user_question", "arguments": {}},
+        ]}),
+    ];
+    let status = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| match view.transcript.items.last() {
+            Some(Item::Tool { status, .. }) => *status,
+            other => panic!("no call: {other:?}"),
+        })
+    };
+    for (file_first, running, expected) in [
+        (false, true, ToolStatus::Running),
+        (true, true, ToolStatus::Running),
+        (false, false, ToolStatus::Failed),
+        (true, false, ToolStatus::Failed),
+    ] {
+        let (view, cx) = tab(cx);
+        let what = format!("file first {file_first}, running {running}");
+        let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": running}});
+        view.update(cx, |view, cx| {
+            if file_first {
+                view.backend.preload = Preload::Reading;
+                view.show_preloaded(messages.to_vec(), cx);
+            }
+            view.apply_snapshot(&snapshot, cx);
+        });
+        assert_eq!(status(&view, cx), expected, "{what}");
+        // The answer to a `get_messages` asked before the snapshot came.
+        view.update(cx, |view, _| {
+            view.messages_answered(Ok(json!({"messages": messages})))
+        });
+        assert_eq!(status(&view, cx), expected, "{what}, read again");
+        // Brought up to date after its turn ended elsewhere.
+        let mut over = snapshot.clone();
+        over["state"]["isStreaming"] = json!(false);
+        view.update(cx, |view, cx| view.apply_snapshot(&over, cx));
+        assert_eq!(status(&view, cx), ToolStatus::Failed, "{what}, over");
+    }
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.
@@ -7012,16 +7860,17 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
     assert_eq!(conversation(cx), 0, "resuming the one shown");
 
     view.update_in(cx, |view, window, cx| view.new_session(window, cx));
-    assert_eq!(conversation(cx), 1, "counted when asked");
+    // The resume asked took an id too, unused.
+    assert_eq!(conversation(cx), 2, "counted when asked");
     backend.settle(&view, cx, get_states(2));
-    assert_eq!(conversation(cx), 1);
+    assert_eq!(conversation(cx), 2);
 
     view.update(cx, |view, cx| {
         view.session_file = Some(shown.clone());
         view.open_session(other.clone(), cx);
     });
     backend.settle(&view, cx, get_states(3));
-    assert_eq!(conversation(cx), 2);
+    assert_eq!(conversation(cx), 3);
     backend.stop(&view, cx);
 }
 
@@ -7186,7 +8035,9 @@ fn loaded_tool_and_shell_cards_show_their_title_subject_and_line_count(cx: &mut 
         ]);
         cx.notify();
     });
-    // The finished step shows its quiet line; the shell its card.
+    // The finished step and its note are under their run's line, which shows
+    // the step's quiet line; the shell shows its card.
+    click(cx, "run-line:1");
     assert!(drawn(cx, "step-row:Run the tests:cargo test"));
     assert!(drawn(cx, "step-row:Shell:"));
     assert!(drawn(cx, "fold:4 earlier lines"));
@@ -8179,6 +9030,141 @@ fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppCont
     }
 }
 
+/// A record the host dropped for the line limit is a warning in the
+/// transcript the snapshot before it loaded; the tab keeps its backend.
+#[gpui::test]
+fn a_dropped_record_warns_without_stopping_the_tab(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT,
+        "messages": [{"role": "user", "content": "hello"}], "state": {}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Event(snapshot),
+                Incoming::Event(json!({"type": pi_rpc::remote::RECORD_DROPPED})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.transcript.items.last(),
+            Some(Item::Notice { level: NoticeLevel::Warning, text })
+                if text == "Part of this session's output was over 32 MiB and was dropped. The session keeps running; the conversation was reloaded without it."
+        ));
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
+}
+
+/// A tab whose agent stopped shows its exit code and the last stderr lines
+/// it was sent; without a code, the card says it is unknown.
+#[gpui::test]
+fn a_stopped_tab_shows_the_exit_code_and_last_stderr_lines(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Stderr("first line".into()),
+                Incoming::Stderr("second line".into()),
+                Incoming::Exited(Some(7)),
+            ],
+            window,
+            cx,
+        );
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(title, "gentle-shell stopped");
+    assert_eq!(body, "Exit code 7.\nfirst line\nsecond line");
+    assert!(!body.contains("unknown"), "{body}");
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(None)], window, cx);
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(title, "gentle-shell stopped");
+    assert!(body.starts_with("Exit code unknown.\n"), "{body}");
+    assert!(!body.contains("Exit code 7."), "{body}");
+}
+
+/// The card keeps all twelve agent stderr lines with the reason the relay
+/// appends after them.
+#[gpui::test]
+fn a_stopped_tab_shows_twelve_agent_stderr_lines_and_the_reason(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let reason = "The session's agent stopped: the agent exited with code 7.";
+    let mut batch: Vec<Incoming> = (1..=12)
+        .map(|i| Incoming::Stderr(format!("agent line {i}")))
+        .collect();
+    batch.push(Incoming::Stderr(reason.into()));
+    batch.push(Incoming::Exited(Some(7)));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(batch, window, cx);
+    });
+    let (_, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    let expected = format!(
+        "Exit code 7.\n{}\n{reason}",
+        (1..=12)
+            .map(|i| format!("agent line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(body, expected);
+}
+
+/// Restarting a stopped tab clears the previous run's stderr, so its next
+/// stop card shows only the new run's lines.
+#[gpui::test]
+fn restarting_a_tab_clears_the_previous_runs_stderr(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.set_global(super::InertTestBackend(Default::default()));
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Stderr("first run line".into()),
+                Incoming::Stderr("second run line".into()),
+                Incoming::Exited(Some(7)),
+            ],
+            window,
+            cx,
+        );
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.restart_stopped(window, cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.backend.stderr.is_empty()));
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(Some(3))], window, cx);
+    });
+    let (_, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(body, "Exit code 3.\n");
+    assert!(!body.contains("run line"), "{body}");
+}
+
 /// A snapshot onto a tab that already shows its conversation (a remote tab
 /// brought up to date after it fell behind, or after a reconnect) continues
 /// that view: the scroll, the cards and code opened, and the composer's
@@ -8249,6 +9235,34 @@ fn a_snapshot_of_the_conversation_shown_keeps_the_view(cx: &mut TestAppContext) 
         ));
     });
     assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// A snapshot or a state naming another session replaces the conversation, as
+/// a switch asked here does; one of the same session (compacted) doesn't.
+#[gpui::test]
+fn a_snapshot_of_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let mut after = |session: &str, text: &str| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT,
+            "messages": [{"role": "user", "content": text}, {"role": "user", "content": text}],
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Event(event)], window, cx);
+            view.conversation()
+        })
+    };
+    assert_eq!(after("a", "hello"), 0, "attached");
+    assert_eq!(after("a", "summary"), 0, "compacted");
+    assert_eq!(after("b", "hello"), 1, "another session");
+    let mut read = |state: Value| {
+        view.update(cx, |view, _| {
+            view.apply_state(&state);
+            view.conversation()
+        })
+    };
+    let saved = json!({"sessionId": "b", "sessionFile": "b.jsonl"});
+    assert_eq!(read(saved), 1, "its first message created its file");
+    assert_eq!(read(json!({"sessionId": "c"})), 2, "read on waking");
 }
 
 /// A snapshot that doesn't continue the conversation shown (the host
@@ -8530,6 +9544,69 @@ fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut 
     });
 }
 
+/// A tab attached to a session this computer's server already ran (an
+/// assignment's) is this computer's, whatever backend its folder opens now.
+#[gpui::test]
+fn an_attached_session_of_this_computer_signs_in_here(cx: &mut TestAppContext) {
+    use gentle_core::backend::Backend;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let cwd = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app");
+    assert_ne!(crate::features::backend::for_tab(&cwd), Backend::Local);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let at = crate::features::remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: "7".into(),
+            title: "agent".into(),
+        };
+        let mut view = SessionView::new_remote(cwd, at, window, cx);
+        view.backend.started = true;
+        view
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.credential_backend(), Backend::Local);
+    });
+}
+
+/// An expired login says so and offers the Sign in screen, on a failed
+/// answer and on a notice; a refresh that failed otherwise keeps its text.
+#[gpui::test]
+fn an_expired_login_offers_to_sign_in_again(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let opened = Rc::new(RefCell::new(0));
+    let seen = opened.clone();
+    let _events = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::OpenProviders) {
+                *seen.borrow_mut() += 1;
+            }
+        })
+    });
+    let expired = "OAuth refresh failed for anthropic: body={\"error\": \"invalid_grant\"}; \
+                   stack=Error\n    at postJson (a.js:1:1)";
+    view.update(cx, |view, cx| {
+        for error in [expired, "OAuth refresh failed for anthropic: fetch failed"] {
+            view.transcript.apply(
+                &json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            );
+            view.transcript
+                .apply(&json!({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": error, "content": []}}));
+        }
+        view.transcript
+            .apply(&json!({"type": "compaction_end", "errorMessage": expired}));
+        cx.notify();
+    });
+    assert!(drawn(cx, "expired-login-0"));
+    assert!(!drawn(cx, "expired-login-1"));
+    assert!(drawn(cx, "expired-login-2"));
+    click(cx, "expired-login-sign-in-0");
+    assert_eq!(*opened.borrow(), 1);
+}
+
 /// Z.AI's balance error (code 1113) is explained once: not under each
 /// attempt that is retried, only under the failure that stays.
 #[gpui::test]
@@ -8641,4 +9718,165 @@ fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| !view.live.model_picker),
         "its own Esc closes it"
     );
+}
+
+/// A question that times out while another waits behind it hands the
+/// keyboard to the next one, as answering it already does (#1387).
+#[gpui::test]
+fn the_question_behind_a_timed_out_one_takes_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "a".into(),
+                timeout: Some(50),
+                method: UiMethod::Select {
+                    title: "Pick one".into(),
+                    options: vec!["First".into(), "Second".into()],
+                },
+            },
+            window,
+            cx,
+        );
+        view.receive_ui(
+            UiRequest {
+                id: "b".into(),
+                timeout: None,
+                method: UiMethod::Input {
+                    title: "Name".into(),
+                    placeholder: Some("your name".into()),
+                },
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(view.read(cx).keyboard_target(cx).is_focused(window));
+    });
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.extension.dialogs.len(), 1);
+        assert!(
+            matches!(view.extension.dialogs.front(), Some(dialog) if dialog.id == "b"),
+            "the expired question is gone and the next one is in front"
+        );
+    });
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).keyboard_target(cx).is_focused(window),
+            "the next question takes the keyboard"
+        );
+    });
+    cx.simulate_input("Ada");
+    assert_eq!(view.read_with(cx, |view, cx| view.dialog_text(cx)), "Ada");
+}
+
+/// The turn's work shows as one line whose title follows the work; a click
+/// unfolds what it covers, and once done it sums the run up over the answer.
+#[gpui::test]
+fn a_turn_at_work_is_one_line_whose_title_moves_on(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    let send = |cx: &mut VisualTestContext, events: Vec<Value>| {
+        view.update_in(cx, |view, window, cx| {
+            let events = events.into_iter().map(pi_rpc::Incoming::Event);
+            view.handle_batch(events, window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let title = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let relay = view.live.relay.as_ref()?;
+            let before = relay.before.as_ref().map(|(title, _)| title.to_string());
+            Some((relay.start, relay.title.to_string(), before))
+        })
+    };
+    let message = |kind: &str, content: Value| json!({"type": kind, "message": {"role": "assistant", "content": content}});
+    let start = |id: &str, path: &str| json!({"type": "tool_execution_start", "toolCallId": id, "toolName": "read", "args": {"path": path}});
+    let end = |id: &str, failed: bool| {
+        json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "read",
+            "isError": failed, "result": {"content": [{"type": "text", "text": "x"}]}})
+    };
+
+    // From the moment the agent writes, the line holds the same place.
+    send(
+        cx,
+        vec![
+            json!({"type": "agent_start"}),
+            message("message_start", json!([])),
+        ],
+    );
+    assert_eq!(title(cx), Some((0, "Working…".into(), None)));
+    let call = json!({"type": "toolCall", "id": "a", "name": "read", "arguments": {}});
+    send(
+        cx,
+        vec![
+            message("message_end", json!([call])),
+            start("a", "src/scroll.rs"),
+        ],
+    );
+    assert_eq!(
+        title(cx),
+        Some((0, "Reading scroll.rs".into(), Some("Working…".into())))
+    );
+    // A language chosen meanwhile reaches the title at once.
+    let mut choose = |code: &str| {
+        cx.update(|_, cx| crate::shared::language::use_for_test(code, cx));
+        cx.run_until_parked();
+        title(cx).map(|(_, title, _)| title)
+    };
+    assert_eq!(choose("es").as_deref(), Some("Leyendo scroll.rs"));
+    assert_eq!(choose("en").as_deref(), Some("Reading scroll.rs"));
+    assert!(drawn(cx, "run-line:0"));
+    assert!(!drawn(cx, "step-row:Read:src/scroll.rs"));
+
+    // The agent's own words take over, and stay out of the conversation.
+    let note = json!([{"type": "text", "text": "Now the tests. They cover it."}, call]);
+    send(
+        cx,
+        vec![
+            end("a", false),
+            message("message_start", json!([])),
+            message("message_end", note),
+            start("b", "src/tests.rs"),
+        ],
+    );
+    assert_eq!(
+        title(cx),
+        Some((0, "Now the tests".into(), Some("Reading scroll.rs".into())))
+    );
+    click(cx, "run-line:0");
+    assert!(drawn(cx, "step-row:Read:src/scroll.rs"));
+    assert!(drawn(cx, "step-row:Read:src/tests.rs"));
+    click(cx, "run-line:0");
+    assert!(!drawn(cx, "step-row:Read:src/tests.rs"));
+
+    // A failed step stays in view and the work goes on in a line after it.
+    send(cx, vec![end("b", true), start("c", "src/list.rs")]);
+    assert!(drawn(cx, "step-row:Read:src/tests.rs"));
+    assert_eq!(title(cx), Some((4, "Reading list.rs".into(), None)));
+
+    // Done: no live line; a step alone shows as itself, above the answer.
+    let answer = json!([{"type": "text", "text": "Fixed."}]);
+    send(
+        cx,
+        vec![
+            end("c", false),
+            message("message_start", json!([])),
+            message("message_end", answer),
+            json!({"type": "agent_settled"}),
+        ],
+    );
+    assert_eq!(title(cx), None);
+    assert!(drawn(cx, "run-line:0"));
+    assert!(!drawn(cx, "run-line:4"));
+    assert!(drawn(cx, "step-row:Read:src/list.rs"));
+    assert!(!drawn(cx, "working-indicator"));
 }

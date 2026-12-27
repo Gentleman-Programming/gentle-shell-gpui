@@ -4,7 +4,9 @@
 //! picker for both icon and color.
 
 use super::*;
-use crate::features::workspaces::{BadgeColor, BadgeIcon, ProjectGroupStyle};
+use crate::features::workspaces::{
+    BadgeColor, BadgeIcon, ProjectGroupStyle, SavedMachineWorkspace,
+};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 
@@ -21,12 +23,13 @@ pub(super) struct Mark {
     logo: Option<PathBuf>,
 }
 
-/// What the badge picker edits: a workspace, by index, or a project group,
-/// by name.
-#[derive(Clone, PartialEq)]
+/// What the badge picker edits: a workspace, by index, a project group, by
+/// name, or a workspace on another machine, by its machine and folder.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum BadgeTarget {
     Workspace(usize),
     Group(String),
+    Machine { machine: String, root: String },
 }
 
 /// Where a project group's copied logos live: `<app data>/group-logos/`.
@@ -229,6 +232,21 @@ impl Mark {
         }
     }
 
+    /// A workspace on another machine's mark: its own badge, else its
+    /// initials, as a local workspace's.
+    pub fn machine(space: &SavedMachineWorkspace) -> Self {
+        Self {
+            name: space.name.clone().into(),
+            badge: space.badge,
+            logo: None,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn badge(&self) -> Badge {
+        self.badge
+    }
+
     /// A project group's mark: its own badge or logo, else its initials. A
     /// logo that fails to load (say, its file was removed) shows the badge.
     pub fn group(name: &str, style: Option<&ProjectGroupStyle>) -> Self {
@@ -298,6 +316,45 @@ pub(super) fn badge_hue(color: BadgeColor) -> Hsla {
     }
 }
 
+/// An icon's name in the picker, from the catalogs.
+fn icon_label(icon: BadgeIcon, cx: &App) -> String {
+    let key = match icon {
+        BadgeIcon::Folder => "workspace.badge.icon.folder",
+        BadgeIcon::Code => "workspace.badge.icon.code",
+        BadgeIcon::Terminal => "workspace.badge.icon.terminal",
+        BadgeIcon::Globe => "workspace.badge.icon.globe",
+        BadgeIcon::Bot => "workspace.badge.icon.bot",
+        BadgeIcon::Brain => "workspace.badge.icon.brain",
+        BadgeIcon::Rocket => "workspace.badge.icon.rocket",
+        BadgeIcon::Zap => "workspace.badge.icon.zap",
+        BadgeIcon::Flame => "workspace.badge.icon.flame",
+        BadgeIcon::Leaf => "workspace.badge.icon.leaf",
+        BadgeIcon::Database => "workspace.badge.icon.database",
+        BadgeIcon::Server => "workspace.badge.icon.server",
+        BadgeIcon::Cloud => "workspace.badge.icon.cloud",
+        BadgeIcon::Smartphone => "workspace.badge.icon.smartphone",
+        BadgeIcon::Palette => "workspace.badge.icon.palette",
+        BadgeIcon::Pen => "workspace.badge.icon.pen",
+        BadgeIcon::Book => "workspace.badge.icon.book",
+        BadgeIcon::Music => "workspace.badge.icon.music",
+        BadgeIcon::Package => "workspace.badge.icon.package",
+        BadgeIcon::Shield => "workspace.badge.icon.shield",
+        BadgeIcon::Sparkles => "workspace.badge.icon.sparkles",
+        BadgeIcon::Star => "workspace.badge.icon.star",
+        BadgeIcon::Heart => "workspace.badge.icon.heart",
+        BadgeIcon::Gem => "workspace.badge.icon.gem",
+        BadgeIcon::Crown => "workspace.badge.icon.crown",
+        BadgeIcon::Coffee => "workspace.badge.icon.coffee",
+        BadgeIcon::Gamepad => "workspace.badge.icon.gamepad",
+        BadgeIcon::Flask => "workspace.badge.icon.flask",
+        BadgeIcon::Atom => "workspace.badge.icon.atom",
+        BadgeIcon::Bug => "workspace.badge.icon.bug",
+        BadgeIcon::Puzzle => "workspace.badge.icon.puzzle",
+        BadgeIcon::Cat => "workspace.badge.icon.cat",
+    };
+    language::text(cx, key)
+}
+
 /// The first letters of a workspace's first `words` words, uppercase.
 pub(super) fn initials(name: &str, words: usize) -> String {
     let mut out: String = name
@@ -365,10 +422,27 @@ impl Workspace {
         }
     }
 
+    /// Workspace `root` on `machine`'s badge.
+    fn set_machine_space_badge(
+        &mut self,
+        machine: &str,
+        root: &str,
+        badge: Badge,
+        cx: &mut Context<Self>,
+    ) {
+        if self.machine_spaces.set_badge(machine, root, badge) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
     /// Back to initials and the name's color; a group also drops its logo.
     fn reset_target_badge(&mut self, target: &BadgeTarget, cx: &mut Context<Self>) {
         match target {
             BadgeTarget::Workspace(index) => self.set_space_badge(*index, Badge::default(), cx),
+            BadgeTarget::Machine { machine, root } => {
+                self.set_machine_space_badge(machine, root, Badge::default(), cx)
+            }
             BadgeTarget::Group(name) => {
                 self.group_logos.current.remove(name);
                 self.project_group_styles
@@ -381,7 +455,7 @@ impl Workspace {
 
     /// An icon, or the initials with `None`: it replaces a group's logo; the
     /// color stays.
-    fn choose_target_glyph(
+    pub(super) fn choose_target_glyph(
         &mut self,
         target: &BadgeTarget,
         icon: Option<BadgeIcon>,
@@ -393,6 +467,11 @@ impl Workspace {
                     self.set_space_badge(*index, Badge { icon, ..badge }, cx)
                 }
             }
+            BadgeTarget::Machine { machine, root } => {
+                if let Some(badge) = self.machine_spaces.find(machine, root).map(|s| s.badge) {
+                    self.set_machine_space_badge(machine, root, Badge { icon, ..badge }, cx)
+                }
+            }
             BadgeTarget::Group(name) => {
                 self.group_logos.current.remove(name);
                 self.project_group_style_mut(name).choose_glyph(icon);
@@ -402,9 +481,17 @@ impl Workspace {
         }
     }
 
-    fn set_target_badge(&mut self, target: &BadgeTarget, badge: Badge, cx: &mut Context<Self>) {
+    pub(super) fn set_target_badge(
+        &mut self,
+        target: &BadgeTarget,
+        badge: Badge,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             BadgeTarget::Workspace(index) => self.set_space_badge(*index, badge, cx),
+            BadgeTarget::Machine { machine, root } => {
+                self.set_machine_space_badge(machine, root, badge, cx)
+            }
             BadgeTarget::Group(name) => {
                 self.project_group_style_mut(name).badge = badge;
                 self.schedule_save(cx);
@@ -517,6 +604,13 @@ impl Workspace {
                 };
                 (Mark::of(space), space.badge, false)
             }
+            BadgeTarget::Machine { machine, root } => {
+                let Some(space) = self.machine_spaces.find(machine, root) else {
+                    self.close_badge_picker(window, cx);
+                    return None;
+                };
+                (Mark::machine(space), space.badge, false)
+            }
             BadgeTarget::Group(name) => {
                 if !self.project_group_exists(name) {
                     self.close_badge_picker(window, cx);
@@ -532,12 +626,15 @@ impl Workspace {
         };
         let group = match &target {
             BadgeTarget::Group(name) => Some(name.clone()),
-            BadgeTarget::Workspace(_) => None,
+            BadgeTarget::Workspace(_) | BadgeTarget::Machine { .. } => None,
         };
         let hue = mark.hue();
         let cell = |id: ElementId, selected: bool, tip: SharedString| {
             div()
                 .id(id)
+                .role(Role::ListBoxOption)
+                .aria_label(tip.clone())
+                .aria_selected(selected)
                 .size(rems(CELL / 16.))
                 .flex_none()
                 .flex()
@@ -574,7 +671,8 @@ impl Workspace {
                     .line_height(relative(1.))
                     .text_color(if initials_selected { hue } else { ui::muted() })
                     .child(initials(&mark.name, 2)),
-            ),
+            )
+            .test_support(),
         );
         for (i, icon) in BadgeIcon::ALL.into_iter().enumerate() {
             let selected = !has_logo && badge.icon == Some(icon);
@@ -582,7 +680,7 @@ impl Workspace {
                 cell(
                     ("badge-icon", i).into(),
                     selected,
-                    format!("{icon:?}").into(),
+                    icon_label(icon, cx).into(),
                 )
                 .on_click(cx.listener({
                     let target = target.clone();
@@ -592,12 +690,16 @@ impl Workspace {
                     hue
                 } else {
                     ui::muted()
-                })),
+                }))
+                .test_support(),
             );
         }
         let swatch = |id: ElementId, color: Hsla, selected: bool, tip: SharedString| {
             div()
                 .id(id)
+                .role(Role::ListBoxOption)
+                .aria_label(tip.clone())
+                .aria_selected(selected)
                 .p(px(2.))
                 .rounded_full()
                 .border_2()
@@ -636,7 +738,8 @@ impl Workspace {
                         cx,
                     )
                 }
-            })),
+            }))
+            .test_support(),
         );
         for (i, color) in BadgeColor::ALL.into_iter().enumerate() {
             colors = colors.child(
@@ -655,7 +758,8 @@ impl Workspace {
                         };
                         this.set_target_badge(&target, badge, cx)
                     }
-                })),
+                }))
+                .test_support(),
             );
         }
         let island = ui::island(cx)

@@ -48,6 +48,17 @@ fn no_arguments(name: &str, cx: &App) -> String {
     )
 }
 
+/// The shell command in what follows a message's first `!`, and whether its
+/// output stays out of context. Pi's TUI convention: `!cmd` shares it, `!!cmd`
+/// does not. `None` without a command.
+pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
+    let (command, exclude) = match text.strip_prefix('!') {
+        Some(rest) => (rest.trim(), true),
+        None => (text.trim(), false),
+    };
+    (!command.is_empty()).then_some((command, exclude))
+}
+
 impl SessionView {
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
@@ -243,6 +254,12 @@ impl SessionView {
     /// sends is what is on screen, which [`after_check`] guarantees is what the
     /// press asked for.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An edit of a queued message waits for `clear_queue`: a send now
+        // could queue ahead of the messages it queues again, so the draft
+        // stays, unsent, for another Enter once the edit is done.
+        if self.edit_waiting() {
+            return;
+        }
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);
@@ -297,22 +314,37 @@ impl SessionView {
         }
     }
 
-    /// Pi's TUI convention: `!cmd` runs and shares output, `!!cmd` keeps it
-    /// out of context. `command` is what follows the first `!`.
-    fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
-        let (command, exclude) = match command.strip_prefix('!') {
-            Some(rest) => (rest.trim().to_string(), true),
-            None => (command.trim().to_string(), false),
-        };
-        if command.is_empty() {
-            return;
+    /// [`Self::run_text`], telling what became of it
+    /// ([`SessionEvent::Settled`]): at once when nothing went to the agent.
+    pub(super) fn run_from_outside(&mut self, text: String, cx: &mut Context<Self>) {
+        self.from_outside = true;
+        self.run_text(text.clone(), cx);
+        if std::mem::take(&mut self.from_outside) {
+            cx.emit(SessionEvent::Settled {
+                text,
+                refused: None,
+            });
         }
+    }
+
+    /// `command` is what follows the first `!`.
+    fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
+        let typed = command;
+        let Some((command, exclude)) = shell_command(typed) else {
+            return;
+        };
+        let outside = std::mem::take(&mut self.from_outside).then(|| format!("!{typed}"));
+        let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
             move |this, result, cx| {
+                if let Some(text) = outside {
+                    let refused = this.refusal(&result);
+                    cx.emit(SessionEvent::Settled { text, refused });
+                }
                 this.active_shell = None;
                 match result {
                     Ok(data) => this.live_transcript().finish_shell(
@@ -452,6 +484,9 @@ impl SessionView {
             builtins::Builtin::Reload => self.reload(cx),
             builtins::Builtin::Web(url) => self.open_web(url, cx),
             builtins::Builtin::UiTemplate(name) => self.ui_template(&name, cx),
+            // The pane's own ×: the same close, with its confirmations and
+            // its undo window.
+            builtins::Builtin::Exit => cx.emit(SessionEvent::CloseRequested),
         }
     }
 
@@ -717,7 +752,7 @@ impl SessionView {
                 }
             });
         }
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
         true
     }
@@ -746,7 +781,7 @@ impl SessionView {
                 state.insert(text.clone(), window, cx);
             }
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         let start = region.map_or(cursor, |(start, _)| start);
         self.voice_provisional = Some(super::voice::Provisional {
             start,
@@ -772,7 +807,7 @@ impl SessionView {
             state.set_selected_range(provisional.start..end, cx);
             state.replace("", window, cx);
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
     }
 
