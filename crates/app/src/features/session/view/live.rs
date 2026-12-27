@@ -29,6 +29,8 @@ pub(in crate::features::session) struct Live {
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
     pub(in crate::features::session) model_picker: bool,
+    /// Whether the composer's profile switch is open.
+    pub(in crate::features::session) profile_picker: bool,
     pub(in crate::features::session) history_picker: bool,
     pub(in crate::features::session) history_cursor: usize,
     pub(in crate::features::session) history_scroll: ScrollHandle,
@@ -208,6 +210,12 @@ impl Live {
             acked: None,
             started: false,
         });
+    }
+
+    /// `prompt` is still in flight in a conversation loaded anew, which has
+    /// `base` items.
+    pub(in crate::features::session) fn await_again(&mut self, prompt: Pending, base: usize) {
+        self.pending = Some(Pending { base, ..prompt });
     }
 
     /// The confirmation for item `ix`, if it still holds the confirmed echo.

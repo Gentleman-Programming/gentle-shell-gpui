@@ -42,6 +42,7 @@ mod path_menu;
 mod paths;
 mod permissions;
 mod plan_limits;
+mod profile_picker;
 mod rail;
 mod review;
 mod session_details;
@@ -54,6 +55,7 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(crate) use dialogs::{checkbox_box, checkbox_option};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -226,7 +228,7 @@ fn offset_at(ms: i64) -> i64 {
 
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.transcript.running || self.live.pending.is_some()
     }
 
@@ -300,6 +302,7 @@ impl SessionView {
             self.transcript.touch_all();
         }
         let dirty = self.transcript.take_dirty();
+        self.sync_last_said(dirty);
         if let Some(dirty) = dirty {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
@@ -735,12 +738,7 @@ impl SessionView {
             }
             _ => {
                 column = column.child(
-                    TextView::new(state)
-                        .selectable(true)
-                        .on_link_click(links::on_link_click(cx.entity().downgrade()))
-                        .style(ui::prose_style())
-                        .list_style(ui::prose_list_style())
-                        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                    prose(cx.entity().downgrade(), state)
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
@@ -808,7 +806,7 @@ impl SessionView {
 
     /// Update the turn clock and the prompt in flight; whether live timers
     /// still need ticking.
-    fn refresh_live(&mut self) -> bool {
+    fn refresh_live(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
@@ -860,6 +858,7 @@ impl SessionView {
                 !pending.started && (dialogs || pending.acked.is_some_and(|t| t.elapsed() > grace));
             if answered || (pending.started && !running) || idle_command || !ready {
                 self.live.pending = None;
+                self.sync_chrome(cx);
             }
         }
         ticker_needed(
@@ -872,7 +871,7 @@ impl SessionView {
     /// Keep a ticker running exactly while something is live. Runs on every
     /// state change (not only on render), so hidden tabs stop ticking too.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh_live() {
+        if !self.refresh_live(cx) {
             self.live.ticker = None;
             self.live.ticking = false;
             return;
@@ -898,7 +897,7 @@ impl SessionView {
     /// (or the prompt in flight resolved); false once nothing is live.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let had_pending = self.live.pending.is_some();
-        let live = self.refresh_live();
+        let live = self.refresh_live(cx);
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),
@@ -3073,6 +3072,12 @@ impl Render for SessionView {
                     .flatten(),
                 |main, line| main.child(line),
             )
+            .when_some(
+                (todo_look == TodoStyle::Island && !surface_open)
+                    .then(|| self.render_todo_strip(rem_size, cx))
+                    .flatten(),
+                |main, strip| main.child(strip),
+            )
             .map(|main| match expanded {
                 Some(surface) => main.child(
                     div()
@@ -4293,6 +4298,18 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
 }
 
 /// The original native header remains in nested blocks and fallback views.
+/// What a session said, as Markdown: its links and the copy button of its code
+/// do the same wherever it is drawn. The link's menu is
+/// [`SessionView::render_link_menu`].
+pub(crate) fn prose(view: WeakEntity<SessionView>, state: &Entity<TextViewState>) -> TextView {
+    TextView::new(state)
+        .selectable(true)
+        .on_link_click(links::on_link_click(view))
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+}
+
 fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
     use gpui_kit::component::WindowExt as _;
     let code = block.code();
