@@ -206,10 +206,16 @@ impl SessionView {
                 )
             });
 
+        // Under the Spotify island when that one shows.
+        let top = TODO_TOP
+            + match super::spotify_island::spotify_height(cx) {
+                0. => 0.,
+                height => height + super::spotify_island::SPOTIFY_GAP,
+            };
         let card = div()
             .debug_selector(|| "todo-island".into())
             .absolute()
-            .top(rems(TODO_TOP / 16.))
+            .top(rems(top / 16.))
             .left(rems(left / 16.))
             .w(rems(w / 16.))
             .h(rems(h / 16.))
@@ -343,7 +349,7 @@ pub(super) fn ease_out(t: f32) -> f32 {
 
 /// The island's left edge: centered while the conversation is narrow, docked
 /// to the top-right once there is room beside the messages.
-fn todo_left(pane: f32, width: f32) -> f32 {
+pub(super) fn todo_left(pane: f32, width: f32) -> f32 {
     if pane >= TODO_WIDE {
         (pane - width - ISLAND_EDGE).max(0.)
     } else {
