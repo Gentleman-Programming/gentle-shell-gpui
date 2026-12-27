@@ -18,12 +18,13 @@ use base64::engine::general_purpose::STANDARD;
 use gpui_kit::{App, Image, ImageFormat};
 use serde_json::{Value, json};
 
+use crate::shared::language;
 use gentle_core::transcript::{UserImage, image_key};
 
 pub use gentle_core::attachments::{
     AttachedFile, Kind, PastedText, Rejection, chip_text, expand, file_name, find_tokens,
     human_size, is_long_paste, missing_files, needs_lead, present, rejection_warning, remove_token,
-    renumber, split_files, summary, token, unprintable, with_files,
+    renumber, save_file_command, split_files, summary, token, unprintable, with_files,
 };
 
 /// Largest image accepted, before base64.
@@ -113,6 +114,7 @@ pub fn load_path(
             path: path.to_path_buf(),
             canonical: canonical(path),
             bytes: metadata.len(),
+            remote: None,
         }));
     }
     if metadata.len() > MAX_IMAGE_BYTES {
@@ -194,6 +196,93 @@ pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Webp)
     } else {
         None
+    }
+}
+
+// ── Remote uploads ───────────────────────────────────────────────────────
+
+/// What a path dropped on a remote tab becomes before it goes to the host.
+pub enum RemotePrepared {
+    /// An image or an already refused path, handled as on a local tab.
+    Loaded(Loaded),
+    /// A regular file to upload: its name, byte size and bytes.
+    Upload {
+        name: String,
+        bytes: u64,
+        data: Vec<u8>,
+    },
+    /// A regular file over the host's 15 MB limit: never read or uploaded.
+    TooLarge { name: String },
+}
+
+/// Read `path` for a remote tab: images and refusals keep their local rules,
+/// folders stay rejected, and a regular file up to the host's limit carries
+/// its bytes for `save_file`. Disk work: run off the UI thread.
+pub fn prepare_remote(
+    path: &Path,
+    cwd: &Path,
+    backend: Option<&gentle_core::backend::Backend>,
+) -> Result<RemotePrepared, Rejection> {
+    match load_path(path, cwd, backend)? {
+        Loaded::Image(image) => Ok(RemotePrepared::Loaded(Loaded::Image(image))),
+        Loaded::File(file) => {
+            if file.bytes > gentle_core::attachments::MAX_HOST_FILE_BYTES {
+                return Ok(RemotePrepared::TooLarge { name: file.name });
+            }
+            let data = std::fs::read(&file.path).map_err(|error| Rejection::Unreadable {
+                name: file.name.clone(),
+                error: error.to_string(),
+            })?;
+            Ok(RemotePrepared::Upload {
+                name: file.name,
+                bytes: file.bytes,
+                data,
+            })
+        }
+    }
+}
+
+/// Why a file dropped on a remote tab could not be attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteError {
+    TooLarge { name: String },
+    Failed { name: String, error: String },
+    MissingPath { name: String },
+    NotConnected { name: String },
+}
+
+impl RemoteError {
+    /// The localized warning for this failure, naming `machine`.
+    pub fn warning(&self, cx: &App, machine: &str) -> String {
+        match self {
+            Self::TooLarge { name } => language::text(cx, "session.attachments.remote_too_large")
+                .replace("{name}", name)
+                .replace("{machine}", machine),
+            Self::Failed { name, error } => language::text(cx, "session.attachments.remote_failed")
+                .replace("{name}", name)
+                .replace("{machine}", machine)
+                .replace("{error}", error),
+            Self::MissingPath { name } => language::text(cx, "session.attachments.remote_no_path")
+                .replace("{name}", name)
+                .replace("{machine}", machine),
+            Self::NotConnected { name } => {
+                language::text(cx, "session.attachments.remote_not_connected")
+                    .replace("{name}", name)
+                    .replace("{machine}", machine)
+            }
+        }
+    }
+}
+
+/// A file tile's tooltip: its path and size, marked with the machine when
+/// the file lives on a remote host. Local tiles keep the exact text they had.
+pub fn attachment_tip(file: &AttachedFile, cx: &App) -> String {
+    match &file.remote {
+        Some(machine) => language::text(cx, "session.composer.remote_file_tip")
+            .replace("{path}", &file.path.display().to_string())
+            .replace("{size}", &human_size(file.bytes))
+            .replace("{machine}", machine),
+        None => format!("{} ({})", file.path.display(), human_size(file.bytes)),
     }
 }
 

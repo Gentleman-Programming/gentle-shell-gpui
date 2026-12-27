@@ -390,25 +390,29 @@ impl SessionView {
                 )
             })
             .collect();
-        let files = self.files.iter().enumerate().map(|(ix, file)| {
-            let tip: SharedString = format!(
-                "{} ({})",
-                file.path.display(),
-                attachments::human_size(file.bytes)
-            )
-            .into();
-            file_tile(("file-tile", ix), &file.name, tip, FileStrip::Composer)
-                .debug_selector(move || format!("composer-file-{ix}"))
-                .child(
-                    remove_button(
-                        ("file-remove", ix),
-                        cx.listener(move |this, _, _, cx| this.remove_file(ix, cx)),
+        let file_tips: Vec<SharedString> = self
+            .files
+            .iter()
+            .map(|file| attachments::attachment_tip(file, cx).into())
+            .collect();
+        let files = self
+            .files
+            .iter()
+            .zip(file_tips)
+            .enumerate()
+            .map(|(ix, (file, tip))| {
+                file_tile(("file-tile", ix), &file.name, tip, FileStrip::Composer)
+                    .debug_selector(move || format!("composer-file-{ix}"))
+                    .child(
+                        remove_button(
+                            ("file-remove", ix),
+                            cx.listener(move |this, _, _, cx| this.remove_file(ix, cx)),
+                        )
+                        .debug_selector(move || format!("file-remove-{ix}"))
+                        .aria_label(format!("{remove} {}", file.name))
+                        .test_support(),
                     )
-                    .debug_selector(move || format!("file-remove-{ix}"))
-                    .aria_label(format!("{remove} {}", file.name))
-                    .test_support(),
-                )
-        });
+            });
         let pastes = self.pasted.iter().enumerate().map(|(ix, paste)| {
             let unit = if paste.lines == 1 {
                 language::text(cx, "session.composer.pasted_lines.one")

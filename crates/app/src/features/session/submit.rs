@@ -6,6 +6,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use gpui_kit::component::input::{
     BufferPoint, DisplayPoint, InlineToken, InputContent, Position, RopeExt as _,
 };
@@ -573,6 +575,18 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.attach_with_warnings(loaded, Vec::new(), window, cx);
+    }
+
+    /// [`Self::attach`], with localized failures from a remote upload shown
+    /// in the same warning.
+    fn attach_with_warnings(
+        &mut self,
+        loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
+        extra_warnings: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut rejected = Vec::new();
         for result in loaded {
             match result {
@@ -596,8 +610,13 @@ impl SessionView {
         }
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
+        let mut warnings = Vec::new();
         if let Some(message) = attachments::rejection_warning(&rejected) {
-            self.warn(message, window, cx);
+            warnings.push(message);
+        }
+        warnings.extend(extra_warnings);
+        if !warnings.is_empty() {
+            self.warn(warnings.join("\n"), window, cx);
         }
         cx.notify();
     }
@@ -610,6 +629,10 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() {
+            return;
+        }
+        if self.is_remote() {
+            self.attach_remote_paths(paths, window, cx);
             return;
         }
         // The prompt's naming of the files decides what a path may carry (a
@@ -627,6 +650,91 @@ impl SessionView {
             window,
             cx,
         );
+    }
+
+    /// Upload files dropped on a remote tab to its host through `save_file`,
+    /// then attach the absolute host paths it returns. Nothing local is ever
+    /// attached, and a refused or failed upload warns in the interface
+    /// language instead.
+    fn attach_remote_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.cwd.clone();
+        let backend = self.runs_on.clone();
+        let machine = self.remote_machine().unwrap_or_default().to_string();
+        let remote = match self.link() {
+            Some(super::state::Link::Remote(session)) => Some(session),
+            _ => None,
+        };
+        let loading = cx.background_executor().spawn(async move {
+            paths
+                .iter()
+                .map(|path| attachments::prepare_remote(path, &cwd, backend.as_ref()))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let prepared = loading.await;
+            let mut loaded = Vec::new();
+            let mut errors = Vec::new();
+            for result in prepared {
+                let prepared = match result {
+                    Ok(prepared) => prepared,
+                    Err(rejection) => {
+                        loaded.push(Err(rejection));
+                        continue;
+                    }
+                };
+                match prepared {
+                    attachments::RemotePrepared::Loaded(item) => loaded.push(Ok(item)),
+                    attachments::RemotePrepared::TooLarge { name } => {
+                        errors.push(attachments::RemoteError::TooLarge { name })
+                    }
+                    attachments::RemotePrepared::Upload { name, bytes, data } => {
+                        let Some(session) = remote.clone() else {
+                            errors.push(attachments::RemoteError::NotConnected { name });
+                            continue;
+                        };
+                        let encoded = STANDARD.encode(&data);
+                        let command = attachments::save_file_command(&name, &encoded);
+                        match session.request(command).await {
+                            Ok(response) => match response.data["path"]
+                                .as_str()
+                                .filter(|path| !path.is_empty())
+                            {
+                                Some(path) => {
+                                    let path = PathBuf::from(path);
+                                    loaded.push(Ok(attachments::Loaded::File(
+                                        attachments::AttachedFile {
+                                            name,
+                                            canonical: path.clone(),
+                                            path,
+                                            bytes,
+                                            remote: Some(machine.clone()),
+                                        },
+                                    )));
+                                }
+                                None => errors.push(attachments::RemoteError::MissingPath { name }),
+                            },
+                            Err(error) => errors.push(attachments::RemoteError::Failed {
+                                name,
+                                error: format!("{error:#}"),
+                            }),
+                        }
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let warnings = errors
+                    .into_iter()
+                    .map(|error| error.warning(cx, &machine))
+                    .collect();
+                this.attach_with_warnings(loaded, warnings, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Run `load` on the background executor, then attach what it read.
@@ -1267,6 +1375,7 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 12,
+            remote: None,
         }
     }
 
