@@ -722,7 +722,7 @@ pub struct Workspace {
     /// column's as last drawn: together, the room the column may take from.
     browser_dock_room: Rc<stages::BrowserDockRoom>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
-    /// Providers returns to it.
+    /// Providers returns to it; any other screen, or none, lets it go.
     resume_welcome: Option<Entity<WelcomeView>>,
     /// While a pane is dragged: the pane under the pointer and where it would
     /// land there.
