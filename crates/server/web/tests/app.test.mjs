@@ -5726,6 +5726,35 @@ test('a session its machine no longer lists leaves no thought being written, nor
   assert.ok(!runLines(root).some((line) => hasClass(line, 'live')));
 });
 
+// A thought at `bounds` ends while the reader is up in the transcript (100 to 600).
+async function endsAt(t, bounds) {
+  const { root, stream } = await midThought(t, 'a long one');
+  const [tx] = ofClass(root, 'tx');
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 500, bounds: { top: 100, bottom: 600 } });
+  await tx.fire('scroll');
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 1000;
+  await tx.fire('scroll');
+  thoughtRows(root)[0].bounds = bounds;
+  thinks(stream, 'thinking_end', { content: 'a long one' });
+  thinks(stream, 'text_delta', { contentIndex: 1, delta: 'So' });
+  await settle();
+  assert.deepEqual(thoughtLabels(root), ['Thought']);
+  return root;
+}
+
+test('a thought being read when it ends stays open until it is tapped', async (t) => {
+  const root = await endsAt(t, { top: -900, bottom: 700 });
+  assert.deepEqual(thoughtsOf(root), [['a long one', 'true']]);
+  await thoughtRows(root)[0].click();
+  assert.deepEqual(thoughtsOf(root), [['a long one', 'false']]);
+});
+
+test('a thought that ends out of the reader’s sight folds', async (t) => {
+  assert.deepEqual(thoughtsOf(await endsAt(t, { top: 650, bottom: 2000 })), [['a long one', 'false']]);
+});
+
 test('thoughts and text show in the order they were written, and hidden thoughts leave the text as one', async (t) => {
   t.after(() => app.showThoughts(true));
   const content = [{ type: 'text', text: 'Before.' }, { type: 'thinking', thinking: 'Reason' }, { type: 'text', text: 'After.' }, { type: 'text', text: 'End.' }];

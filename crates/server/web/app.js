@@ -5013,6 +5013,23 @@ export function conversation(machineId, sessionId) {
     if (line.took.textContent !== took) line.took.textContent = took;
   }
 
+  // A thought folds once written, unless the reader is in the middle of it:
+  // folding it would take away what they read. It stays open until they tap it.
+  function keepRead(was, node) {
+    if (c.stick) return;
+    const view = tx.getBoundingClientRect();
+    const drawn = [...was.querySelectorAll('.thought')];
+    for (const el of node.querySelectorAll('.thought')) {
+      const name = el.getAttribute('data-key');
+      const before = drawn.find((each) => each.getAttribute('data-key') === name);
+      if (before?.getAttribute('aria-expanded') !== 'true' || el.getAttribute('aria-expanded') === 'true') continue;
+      const { top, bottom } = before.getBoundingClientRect();
+      if (bottom <= top || bottom <= view.top || top >= view.bottom) continue;
+      expanded.add(name.slice('thought-'.length));
+      el.setAttribute('aria-expanded', 'true');
+    }
+  }
+
   function flush() {
     frame = 0;
     const held = document.activeElement;
@@ -5038,6 +5055,7 @@ export function conversation(machineId, sessionId) {
       for (const item of c.dirty) {
         const node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
+          keepRead(item.el, node);
           const focused = focusedThought(item.el);
           item.el.replaceWith(node);
           focusThought(node, focused);
