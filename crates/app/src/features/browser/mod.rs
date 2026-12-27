@@ -2126,17 +2126,27 @@ mod tests {
         assert!(released(done, cx));
 
         // Another upload that started giving its files meanwhile is waited
-        // for too.
-        let (first, done) = hand_back(cx);
-        let (second, given) = async_channel::bounded(1);
-        panel.update(cx, |panel, cx| {
-            panel.surface.update(cx, |s, _| s.set_giving(given))
-        });
-        drop(first);
-        cx.run_until_parked();
-        assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
-        drop(second);
-        assert!(released(done, cx));
+        // for too, whichever of them ends first.
+        for earlier_first in [true, false] {
+            let (earlier, done) = hand_back(cx);
+            let (later, given) = async_channel::bounded(1);
+            panel.update(cx, |panel, cx| {
+                panel.surface.update(cx, |s, _| s.set_giving(given))
+            });
+            // One that asks now finds both.
+            let again = panel.update(cx, |panel, cx| panel.hand_back(cx));
+            let (first, last) = if earlier_first {
+                (earlier, later)
+            } else {
+                (later, earlier)
+            };
+            drop(first);
+            cx.run_until_parked();
+            assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
+            drop(last);
+            assert!(released(done, cx));
+            assert!(released(again, cx));
+        }
 
         // An agent that drives it again before that keeps it, also when that
         // agent's own upload is the one a second hand-back waits for.

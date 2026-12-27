@@ -60,9 +60,9 @@ pub struct WebSurface {
     /// How many times the page was handed back to the user.
     #[cfg(target_os = "linux")]
     handovers: u64,
-    /// Open while an upload's files are going into their input.
+    /// Each one open while an upload's files are going into their input.
     #[cfg(target_os = "linux")]
-    giving: Option<async_channel::Receiver<()>>,
+    giving: Vec<async_channel::Receiver<()>>,
     /// An agent drives it: out of sight it keeps its native view (and its
     /// page) instead of dropping them.
     live: bool,
@@ -122,7 +122,7 @@ impl WebSurface {
             #[cfg(target_os = "linux")]
             handovers: 0,
             #[cfg(target_os = "linux")]
-            giving: None,
+            giving: Vec::new(),
             live: false,
             covered: false,
             hidden: false,
@@ -229,13 +229,15 @@ impl WebSurface {
     /// An upload's files go into their input until `given` closes.
     #[cfg(target_os = "linux")]
     pub(super) fn set_giving(&mut self, given: async_channel::Receiver<()>) {
-        self.giving = Some(given);
+        self.giving.retain(|given| !given.is_closed());
+        self.giving.push(given);
     }
 
-    /// Closes once the files going into an input are in; `None` when none are.
+    /// Closes once the files going into an input are in, for one of the
+    /// uploads doing that; `None` when none is.
     #[cfg(target_os = "linux")]
     pub(super) fn giving(&self) -> Option<async_channel::Receiver<()>> {
-        self.giving.clone().filter(|given| !given.is_closed())
+        self.giving.iter().find(|given| !given.is_closed()).cloned()
     }
 
     /// How many file choosers were cancelled because an agent drives the page
