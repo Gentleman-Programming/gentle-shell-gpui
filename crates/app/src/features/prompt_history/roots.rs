@@ -1,5 +1,11 @@
 //! The folders the extension keeps its files in, found as the process of
-//! the extension finds them (`gentle_core::prompt_history::roots`): the
+//! the extension finds them (`gentle_core::prompt_history::roots`), with one
+//! difference: the folder of the capture preference is the one the launcher
+//! keeps the config of the Shell the app runs (`pi_rpc::home`), where the
+//! TUI's Customize reads and writes `history-capture.json`. The extension's own
+//! rule reaches that folder only through the variables a session is given;
+//! the app's environment lacks them, and would answer `~/.pi/gentle-ai` for an
+//! isolated install whose config lies beside its agent folder: the
 //! app gives the rules the environment the backend runs with and the
 //! install its launcher hands down, which is how that process learns
 //! whether it is bundled.
@@ -13,9 +19,13 @@ use gentle_core::prompt_history::roots::{self, Roots, Stores};
 /// is in the extension.
 pub(super) fn resolve() -> Roots {
     let backend = pi_rpc::backend();
-    resolve_with(&backend.home, backend.prefix.as_deref(), |name| {
-        backend.env(name)
-    })
+    let config = pi_rpc::resolve_homes().config;
+    resolve_with(
+        &backend.home,
+        backend.prefix.as_deref(),
+        |name| backend.env(name),
+        &config,
+    )
 }
 
 /// The two stores the app reads: Pi's and the one under the agent home
@@ -27,12 +37,18 @@ pub(super) fn stores() -> Stores {
         backend.prefix.as_deref(),
         |name| backend.env(name),
         &pi_rpc::resolve_homes().agent,
+        &pi_rpc::resolve_homes().config,
     )
 }
 
 /// The same over given facts, for the tests.
-fn resolve_with(home: &Path, prefix: Option<&Path>, env: impl Fn(&str) -> Option<String>) -> Roots {
-    with_env(home, prefix, env, roots::resolve)
+fn resolve_with(
+    home: &Path,
+    prefix: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+    config: &Path,
+) -> Roots {
+    with_config(with_env(home, prefix, env, roots::resolve), config)
 }
 
 /// `stores()` over given facts and a given agent home, for the tests.
@@ -41,10 +57,20 @@ fn stores_with(
     prefix: Option<&Path>,
     env: impl Fn(&str) -> Option<String>,
     shell_home: &Path,
+    config: &Path,
 ) -> Stores {
-    with_env(home, prefix, env, |env| {
+    let mut stores = with_env(home, prefix, env, |env| {
         roots::stores(env, Some(shell_home))
-    })
+    });
+    stores.pi.config = config.to_path_buf();
+    stores.shell.config = config.to_path_buf();
+    stores
+}
+
+/// `roots` with the preference folder the launcher keeps (`config`).
+fn with_config(mut roots: Roots, config: &Path) -> Roots {
+    roots.config = config.to_path_buf();
+    roots
 }
 
 /// Hands `with` the core `Env` the backend's environment and the install
@@ -83,15 +109,24 @@ mod tests {
             (roots::PI_DIR_ENV, "/root/agent"),
             (roots::AGENT_HOME_ENV, "/root/agent"),
         ];
-        let roots = resolve_with(Path::new("/root/home"), None, |name| {
-            vars.iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.to_string())
-        });
+        let roots = resolve_with(
+            Path::new("/root/home"),
+            None,
+            |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            },
+            Path::new("/launcher/config"),
+        );
         assert_eq!(roots.agent, Path::new("/root/home/.pi/agent"));
         assert_eq!(roots.store, Path::new("/root/home/.pi/agent/history"));
         assert_eq!(roots.sessions, Path::new("/root/home/.pi/agent/sessions"));
-        assert_eq!(roots.config, Path::new("/root/config"));
+        assert_eq!(
+            roots.config,
+            Path::new("/launcher/config"),
+            "the preference is the launcher's, whatever the environment says of the extension's"
+        );
     }
 
     #[test]
@@ -111,8 +146,17 @@ mod tests {
             None,
             env,
             Path::new("/elsewhere/shell"),
+            Path::new("/launcher/config"),
         );
-        assert_eq!(stores.pi, resolve_with(Path::new("/root/home"), None, env));
+        assert_eq!(
+            stores.pi,
+            resolve_with(
+                Path::new("/root/home"),
+                None,
+                env,
+                Path::new("/launcher/config")
+            )
+        );
         assert_eq!(stores.shell.agent, Path::new("/elsewhere/shell"));
         assert_eq!(stores.shell.store, Path::new("/elsewhere/shell/history"));
         assert_eq!(
@@ -120,7 +164,11 @@ mod tests {
             Path::new("/elsewhere/shell/sessions")
         );
         assert_eq!(stores.shell.config, stores.pi.config);
-        assert_eq!(stores.shell.config, Path::new("/root/config"));
+        assert_eq!(
+            stores.shell.config,
+            Path::new("/launcher/config"),
+            "both stores share the launcher's preference folder"
+        );
     }
 
     #[test]
@@ -129,8 +177,8 @@ mod tests {
             Path::new("/home/me"),
             Some(Path::new("/opt/gentle")),
             |_| None,
+            Path::new("/opt/gentle/config/gentle-ai"),
         );
         assert_eq!(roots.store, Path::new("/home/me/.pi/agent/history"));
-        assert_eq!(roots.config, Path::new("/opt/gentle/config/gentle-ai"));
     }
 }
