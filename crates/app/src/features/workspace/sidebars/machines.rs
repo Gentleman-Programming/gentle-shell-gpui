@@ -4179,6 +4179,7 @@ mod tests {
     /// window while the warning is open: it isn't asked about again by then.
     #[gpui_kit::test]
     fn leaving_survives_a_reconnect_that_offers_undo_during_the_warning(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let scratch = Scratch(std::env::temp_dir().join(format!(
             "gentle-leave-reconnect-{}-{:?}",
             std::process::id(),
