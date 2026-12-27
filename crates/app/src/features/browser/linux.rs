@@ -244,12 +244,11 @@ impl NativeView {
         let _ = self.webview.set_bounds(x11_rect(bounds, scale));
         self.placed = Some((bounds, scale.to_bits(), visible));
         // The shape is as big as the page was: a resized one needs a new one.
-        let cut = if resized && self.hole.is_some() {
+        if resized && self.hole.is_some() {
             self.cut_hole()
         } else {
             Ok(())
-        };
-        cut
+        }
     }
 
     /// Cut `hole` (page coordinates, logical px) out of the page, or close
