@@ -111,6 +111,22 @@ fn may_go_on(
     Ok(())
 }
 
+/// What `work` gives, unless `deadline` comes first: a network drive that
+/// stopped answering would hold the operation for good.
+async fn in_time<T>(
+    work: impl Future<Output = T>,
+    deadline: Instant,
+    executor: &BackgroundExecutor,
+) -> Result<T, Value> {
+    let timer = executor.timer(deadline.saturating_duration_since(Instant::now()));
+    smol::future::or(async { Some(work.await) }, async {
+        timer.await;
+        None
+    })
+    .await
+    .ok_or_else(|| error("timeout", "the files couldn't be read in time"))
+}
+
 /// Give `files` to the file input that clicking `target` asks for.
 pub(super) async fn upload(
     surface: &Entity<WebSurface>,
@@ -120,20 +136,23 @@ pub(super) async fn upload(
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
     let drive = surface.read_with(cx, |s, _| s.drive());
+    // Reading the files can take long, and the page may leave meanwhile: they
+    // are for the one that was there when they were asked for.
+    let page = call(surface, "uploadPage", json!([]), deadline, cx).await?["ok"].take();
     // Away from the window: a file on a network that is down can take long.
     let files = cx
         .background_executor()
-        .spawn(async move { prepare(files) })
-        .await?;
+        .spawn(async move { prepare(files) });
+    let files = in_time(files, deadline, cx.background_executor()).await??;
     may_go_on(surface, drive, deadline, cx)?;
     let token = next_id();
-    let args = json!([token, Target::parse(&target).to_json()]);
+    let args = json!([token, page["page"], Target::parse(&target).to_json()]);
     let input = call(surface, "upload", args, deadline, cx).await?["ok"].take();
     let offered: Vec<_> = files
         .iter()
         .map(|file| (file.name.clone(), file.mime.clone()))
         .collect();
-    let site = input["site"].as_str().unwrap_or_default();
+    let site = page["site"].as_str().unwrap_or_default();
     let multiple = input["multiple"].as_bool().unwrap_or(false);
     check_chooser(&offered, multiple, input["accept"].as_str().unwrap_or(""))
         .map_err(|(kind, message)| error(kind, message))?;
@@ -141,15 +160,13 @@ pub(super) async fn upload(
     for (index, mut file) in files.into_iter().enumerate() {
         let mut first = true;
         loop {
-            let (content, part) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut content = file.content;
-                    let mut part = Vec::new();
-                    let read = content.by_ref().take(PART).read_to_end(&mut part);
-                    (content, read.map(|_| part))
-                })
-                .await;
+            let read = cx.background_executor().spawn(async move {
+                let mut content = file.content;
+                let mut part = Vec::new();
+                let read = content.by_ref().take(PART).read_to_end(&mut part);
+                (content, read.map(|_| part))
+            });
+            let (content, part) = in_time(read, deadline, cx.background_executor()).await?;
             file.content = content;
             let part = part.map_err(|e| error("bad_file", format!("{}: {e}", file.name)))?;
             // An empty file is still sent, as one empty part.
@@ -218,8 +235,9 @@ async fn give(
 #[cfg(test)]
 mod tests {
     // Named: `super::*` would bring GPUI's `test` macro over the standard one.
-    use super::{STANDARD, UploadFile, prepare};
+    use super::{Duration, Instant, STANDARD, UploadFile, in_time, prepare};
     use base64::Engine as _;
+    use gpui_kit::TestAppContext;
     use std::io::Read as _;
 
     #[test]
@@ -273,6 +291,20 @@ mod tests {
                 assert!(content == sent, "{} changed", file.name);
             }
         }
+    }
+
+    #[gpui_kit::gpui::test]
+    async fn a_read_that_never_ends_stops_at_the_deadline(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let read = cx.spawn({
+            let executor = executor.clone();
+            async move |_| in_time(std::future::pending::<()>(), deadline, &executor).await
+        });
+        cx.run_until_parked();
+        assert!(!read.is_ready());
+        executor.advance_clock(Duration::from_secs(61));
+        assert_eq!(read.await.unwrap_err()["error"]["kind"], "timeout");
     }
 
     #[test]

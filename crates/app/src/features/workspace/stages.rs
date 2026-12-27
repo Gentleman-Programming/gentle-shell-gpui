@@ -679,8 +679,12 @@ impl Workspace {
                         let _ = reply.send(ok(json!({ "closed": tab })));
                     }
                     Op::Release { .. } => {
-                        panel.update(cx, |panel, cx| panel.set_driven(false, cx));
-                        let _ = reply.send(ok(json!({ "released": tab })));
+                        let handed = panel.update(cx, |panel, cx| panel.hand_back(cx));
+                        cx.spawn(async move |_, _| {
+                            handed.await;
+                            let _ = reply.send(ok(json!({ "released": tab })));
+                        })
+                        .detach();
                     }
                     op => {
                         if op.drives() {

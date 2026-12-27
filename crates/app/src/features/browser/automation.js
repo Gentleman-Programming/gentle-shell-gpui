@@ -535,8 +535,15 @@
 		return uploading;
 	}
 
-	// Click `target` for the one file input that asks for files.
-	async function upload(token, target) {
+	// This document: what loads after it, a reload included, has another.
+	const here = `${performance.timeOrigin} ${Math.random()}`;
+
+	const site = () => (location.origin === "null" ? location.href : location.origin);
+
+	// Click `target` for the one file input that asks for files, if this is
+	// still the document `page`.
+	async function upload(token, page, target) {
+		if (page !== here) throw fail("interrupted", "the page was reloaded or left before its input was clicked; it got no file");
 		const el = find(target);
 		let clicked;
 		const inputs = await askedBy(() => (clicked = perform(el, "click", "", 0, () => false)));
@@ -548,7 +555,7 @@
 			throw fail("no_chooser", "the click asked for no file; if the page asks later, target the file input itself (one inside a frame can't be reached)");
 		uploading = { token, ...first, files: [] };
 		const { multiple, accept } = currentUpload(token);
-		return { multiple, accept, site: location.origin === "null" ? location.href : location.origin };
+		return { multiple, accept };
 	}
 
 	// More content for file `index`; a large file comes in several parts.
@@ -589,6 +596,7 @@
 	const fns = {
 		snapshot,
 		act,
+		uploadPage: () => ({ page: here, site: site() }),
 		upload,
 		uploadPart,
 		wait,

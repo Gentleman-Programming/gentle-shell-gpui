@@ -150,16 +150,18 @@ impl Op {
         }
     }
 
-    /// Ops that only read the page don't mark it as driven by the agent.
+    /// Ops that only read the page don't mark it as driven by the agent, nor
+    /// does an upload where it is unsupported.
     pub fn drives(&self) -> bool {
-        !matches!(
-            self,
+        match self {
             Op::Tabs
-                | Op::State { .. }
-                | Op::Snapshot { .. }
-                | Op::Screenshot { .. }
-                | Op::Release { .. }
-        )
+            | Op::State { .. }
+            | Op::Snapshot { .. }
+            | Op::Screenshot { .. }
+            | Op::Release { .. } => false,
+            Op::Upload { .. } => cfg!(target_os = "linux"),
+            _ => true,
+        }
     }
 
     /// Make an upload's relative paths absolute from `base`, the folder the
@@ -695,7 +697,11 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if valued.contains(&arg) {
+        // An upload takes no options: a file may be called `--notes.txt`.
+        if words.first() == Some(&"upload") {
+            words.push(arg);
+            i += 1;
+        } else if valued.contains(&arg) {
             flags.push((arg, args.get(i + 1).map(String::as_str)));
             i += 2;
         } else if arg.starts_with("--") && arg.len() > 2 {
@@ -1059,9 +1065,20 @@ mod tests {
                 ],
             }
         );
-        assert!(op.drives());
+        assert_eq!(op.drives(), cfg!(target_os = "linux"));
         assert_eq!(op.tab(), Some("t"));
         assert!(parse_args(&args("upload t #file")).is_err());
+        // A name that looks like an option is a file too, never left out.
+        assert_eq!(
+            parse_args(&args("upload t #file a.txt --notes.txt --name")).unwrap(),
+            Op::Upload {
+                tab: "t".into(),
+                target: "#file".into(),
+                files: ["a.txt", "--notes.txt", "--name"]
+                    .map(|file| UploadFile::Path(file.into()))
+                    .into(),
+            }
+        );
         let mut op: Op = serde_json::from_str(
             r#"{"op":"upload","tab":"t","target":"e3","files":["a.txt",{"name":"b.bin","base64":"aGk="}]}"#,
         )

@@ -609,6 +609,10 @@ pub struct BrowserPanel {
     /// An agent drives it: the header says so, and the page keeps running
     /// out of sight until the user takes it back.
     driven: bool,
+    /// The page goes back to the user once an upload's files are in; an agent
+    /// that drives it again meanwhile keeps it.
+    #[cfg(target_os = "linux")]
+    handing_back: bool,
     /// The workspace's folder, offered as the Repository profile.
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
@@ -727,6 +731,8 @@ impl BrowserPanel {
             label,
             name: None,
             driven: false,
+            #[cfg(target_os = "linux")]
+            handing_back: false,
             repository: None,
             choosing: None,
             address_field: None,
@@ -949,16 +955,9 @@ impl BrowserPanel {
 
     /// An agent starts or stops driving the page.
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
-        // An upload is putting its files in the page this very moment: the page
-        // is the user's once that is over (seconds at most, on a hung page).
         #[cfg(target_os = "linux")]
-        if !driven && let Some(given) = self.surface.read(cx).giving() {
-            cx.spawn(async move |this, cx| {
-                let _ = given.recv().await;
-                let _ = this.update(cx, |this, cx| this.set_driven(false, cx));
-            })
-            .detach();
-            return;
+        {
+            self.handing_back = false;
         }
         if self.driven != driven {
             self.driven = driven;
@@ -970,6 +969,26 @@ impl BrowserPanel {
                 .update(cx, |surface, cx| surface.set_live(driven, cx));
             cx.notify();
         }
+    }
+
+    /// Give the page back to the user; the task ends once it is theirs.
+    pub fn hand_back(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        // An upload is putting its files in the page this very moment: the page
+        // is the user's once that is over (seconds at most, on a hung page).
+        #[cfg(target_os = "linux")]
+        if let Some(given) = self.surface.read(cx).giving() {
+            self.handing_back = true;
+            return cx.spawn(async move |this, cx| {
+                let _ = given.recv().await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.handing_back {
+                        this.set_driven(false, cx);
+                    }
+                });
+            });
+        }
+        self.set_driven(false, cx);
+        Task::ready(())
     }
 
     pub fn profile(&self, cx: &App) -> Profile {
@@ -1449,7 +1468,7 @@ impl BrowserPanel {
                                 .xsmall()
                                 .icon(Icon::new(IconName::Bot).text_color(ui::accent()))
                                 .label(language::text(cx, "browser.take_over"))
-                                .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
+                                .on_click(cx.listener(|this, _, _, cx| this.hand_back(cx).detach()))
                                 .map(|button| {
                                     self.tipped(button, language::text(cx, "browser.take_over_tip"))
                                 }),
@@ -2056,6 +2075,38 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_page_is_handed_back_once_its_upload_is_in(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let hand_back = |cx: &mut gpui::VisualTestContext| {
+            let (giving, given) = async_channel::bounded(1);
+            let done = panel.update(cx, |panel, cx| {
+                panel.set_driven(true, cx);
+                panel.surface.update(cx, |s, _| s.set_giving(given));
+                panel.hand_back(cx)
+            });
+            cx.run_until_parked();
+            assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
+            assert!(!done.is_ready());
+            (giving, done)
+        };
+        let (giving, done) = hand_back(cx);
+        drop(giving);
+        cx.run_until_parked();
+        assert!(done.is_ready());
+        assert!(!panel.read_with(cx, |panel, _| panel.is_driven()));
+
+        // An agent that drives it again before that keeps it.
+        let (giving, _done) = hand_back(cx);
+        panel.update(cx, |panel, cx| panel.set_driven(true, cx));
+        drop(giving);
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
     }
 
     /// A link the page opens in a new window loads in the card, and the
