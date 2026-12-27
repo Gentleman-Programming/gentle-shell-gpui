@@ -246,12 +246,11 @@ impl NativeView {
         }
         self.placed = Some(key);
         // The region is as big as the popup was: a resized one needs a new one.
-        let cut = if resized && self.hole.is_some() {
+        if resized && self.hole.is_some() {
             self.cut_hole()
         } else {
             Ok(())
-        };
-        cut
+        }
     }
 
     /// Cut `hole` (page coordinates, logical px) out of the page, or close
