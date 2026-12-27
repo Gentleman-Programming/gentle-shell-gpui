@@ -28,7 +28,7 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
 
 | System | Remove the app | Its data |
 | --- | --- | --- |
-| **Windows** | Installed with the setup: Settings → Apps → Installed apps → **Gentle Shell** → Uninstall. From the zip: choose **Remove “Open with Gentle Shell” from File Explorer** in the command palette if you added it, then delete the folder you extracted | `%APPDATA%\gentle-shell-gpui` and `%LOCALAPPDATA%\gentle-shell-server` |
+| **Windows** | Installed with the setup: Settings → Apps → Installed apps → **Gentle Shell** → Uninstall. From the zip: choose **Remove “Open with Gentle Shell” from File Explorer** in the command palette if you added it, quit the app, then delete the folder you extracted | `%APPDATA%\gentle-shell-gpui` and `%LOCALAPPDATA%\gentle-shell-server` |
 | **macOS** | Move **Gentle Shell** from Applications to the Trash | `~/Library/Application Support/gentle-shell-gpui` and `~/Library/Application Support/gentle-shell-server` |
 | **Linux** | Choose **Remove desktop entry** in the command palette, then delete the folder you extracted | `~/.local/share/gentle-shell-gpui` and `~/.local/state/gentle-shell-server` |
 
