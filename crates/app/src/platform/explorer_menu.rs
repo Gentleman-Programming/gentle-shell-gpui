@@ -7,6 +7,8 @@
 //! The Windows installer writes the same ones (`packaging/windows/installer.iss`)
 //! and its uninstaller takes them out; the palette adds and removes them for
 //! an app updated in place or run from the zip, which never runs the installer.
+//! An isolated copy (`GENTLE_SHELL_GPUI_DATA_DIR`) leaves the account's menu
+//! alone: its data folder is its own, `HKCU\Software\Classes` isn't.
 
 use std::path::Path;
 
@@ -35,6 +37,12 @@ fn command(exe: &Path) -> String {
 /// Palette → Add / Remove "Open with Gentle Shell". `label` is the entry's
 /// text, in the interface language.
 pub fn run(install: bool, label: &str) -> Result<(), String> {
+    if crate::shared::data_dir::overridden() {
+        return Err(
+            "File Explorer's menu is shared by your whole account, so an isolated copy won't change it; use your installed app"
+                .into(),
+        );
+    }
     if install {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         add(CLASSES, &exe, label)

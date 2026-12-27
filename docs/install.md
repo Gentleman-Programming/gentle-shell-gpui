@@ -28,15 +28,17 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
 
 | System | Remove the app | Its data |
 | --- | --- | --- |
-| **Windows** | Settings → Apps → Installed apps → **Gentle Shell** → Uninstall. If you ran it from the zip, first choose **Remove “Open with Gentle Shell” from File Explorer** in the command palette if you had added it | `%APPDATA%\gentle-shell-gpui` and `%LOCALAPPDATA%\gentle-shell-server` |
+| **Windows** | Installed with the setup: Settings → Apps → Installed apps → **Gentle Shell** → Uninstall. From the zip: choose **Remove “Open with Gentle Shell” from File Explorer** in the command palette if you added it, then delete the folder you extracted | `%APPDATA%\gentle-shell-gpui` and `%LOCALAPPDATA%\gentle-shell-server` |
 | **macOS** | Move **Gentle Shell** from Applications to the Trash | `~/Library/Application Support/gentle-shell-gpui` and `~/Library/Application Support/gentle-shell-server` |
 | **Linux** | Choose **Remove desktop entry** in the command palette, then delete the folder you extracted | `~/.local/share/gentle-shell-gpui` and `~/.local/state/gentle-shell-server` |
 
 Before removing the app, stop its server, which can keep running after you quit. This also undoes starting it with your computer:
 
-- **Windows** (PowerShell): `& "$env:LOCALAPPDATA\Programs\Gentle Shell\gentle-shell-server.exe" uninstall`
+- **Windows** (PowerShell): `& "$env:LOCALAPPDATA\Programs\Gentle Shell\gentle-shell-server.exe" uninstall` (installed), or `.\gentle-shell-server.exe uninstall` from the folder you extracted (zip)
 - **macOS**: `"/Applications/Gentle Shell.app/Contents/MacOS/gentle-shell-server" uninstall` (if you built it from source, the app is in `~/Applications`)
 - **Linux**: `./gentle-shell-server uninstall`, from the folder you extracted
+
+If Gentle Shell was installed by a setup from before the Explorer menu existed and later updated from inside the app, choose **Remove “Open with Gentle Shell” from File Explorer** in the command palette before uninstalling: that setup's uninstaller doesn't remove the entry.
 
 Data folders stay until you delete them. Gentle Shell itself is separate: your sessions and sign-ins live in `~/.gentle-shell` (`~/.pi/agent` if you linked it to Pi; for the copy Gentle AI installs, `~/.local/share/gentle-shell` or, on Windows, `%LOCALAPPDATA%\gentle-shell`). Other installs of Gentle Shell or Pi may use those folders too, so delete them only if you no longer need them.
 
