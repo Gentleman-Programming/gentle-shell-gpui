@@ -12904,6 +12904,67 @@ fn hibernating_or_waking_cancels_the_pane_requests_of_the_agent_before() {
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
+/// Two apps show a sleeping session and one's request wakes it: both get
+/// the new agent's snapshot and read from it on their own, which isn't using
+/// the session, so its agent's panes still open in the one that woke it.
+#[test]
+fn the_reads_after_a_wake_do_not_move_where_an_agents_panes_open() {
+    let scratch = Scratch::new("panereads");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let used = scratch.client();
+    used.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&used, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    used.send(&relay::desktop_attach(&session)).unwrap();
+    next(&used, "snapshot");
+    let other = scratch.client();
+    other.send(&relay::desktop_attach(&session)).unwrap();
+    next(&other, "snapshot");
+    let token = pane_token(&used, &session, "e1");
+    quiet();
+    hibernated(&used, &session);
+
+    used.send(&relay::request(&session, "e2", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(next(&used, "response")["id"], "e2");
+    next(&other, "snapshot");
+    // What an app reads after a snapshot, its Desktop channel's included.
+    other
+        .send(&relay::request(
+            &session,
+            "r1",
+            json!({"type": "get_commands"}),
+        ))
+        .unwrap();
+    assert_eq!(next(&other, "response")["id"], "r1");
+    other
+        .send(&relay::desktop(
+            &session,
+            "r2",
+            &json!({"requestId": "d1", "method": "capabilities", "params": {}}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(next(&other, "response")["id"], "r2");
+
+    let split = gentle_pane(
+        &scratch,
+        &scratch.0.join("state/bin"),
+        (&session, &token),
+        &project,
+        &["split", "--terminal", "--right"],
+    );
+    let request = next(&used, "pane_request");
+    used.send(&relay::pane_result(
+        request["id"].as_str().unwrap(),
+        &Ok(json!({"pane": "p2", "direction": "right"})),
+    ))
+    .unwrap();
+    assert_eq!(split.wait_with_output().unwrap().status.code(), Some(0));
+}
+
 /// A session woken from hibernation: its new agent is told the same
 /// session and pane token, finds `gentle-pane` first on its PATH and is
 /// told how to use it, so `gentle-pane` works as before it slept.

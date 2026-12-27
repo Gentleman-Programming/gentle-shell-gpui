@@ -1351,8 +1351,8 @@ struct Attachment {
     /// The client controls the panes of the tab that shows the session
     /// (`attach` with `panes`).
     panes: bool,
-    /// When the client attached, or last sent the session a request or an
-    /// answer: the latest gets its agent's `pane_request`.
+    /// When the client attached, or last sent the session an answer or a
+    /// request that isn't only a read: the latest gets its agent's `pane_request`.
     used: Instant,
 }
 
@@ -3709,7 +3709,11 @@ impl Server {
             .attachment(number, session)
             .filter(|a| a.number == serial)
             .ok_or(NOT_ATTACHED)?;
-        attachment.used = Instant::now();
+        // What an app reads on its own (after a wake's snapshot, say) isn't
+        // someone using the session there.
+        if !pure_read {
+            attachment.used = Instant::now();
+        }
         let pending = attachment.pending.clone();
         let found = state.session(session).ok_or(NO_SESSION)?;
         found.sync_work();
