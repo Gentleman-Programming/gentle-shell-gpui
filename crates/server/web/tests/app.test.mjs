@@ -5693,6 +5693,39 @@ test('a thought written whole folds at once, and keeps the focus while its messa
   assert.equal(after.getAttribute('aria-expanded'), 'true');
 });
 
+// A conversation whose agent is in the middle of a thought.
+async function midThought(t, text) {
+  const env = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  env.stream.fire('record', { type: 'message_start', message: { role: 'assistant', content: [] } });
+  thinks(env.stream, 'thinking_delta', { delta: text });
+  await settle();
+  assert.deepEqual(thoughtsOf(env.root), [[text, 'true']]);
+  return env;
+}
+const thoughtLabels = (root) => thoughtRows(root).map((row) => textOf(ofClass(row, 'eyebrow')[0]));
+
+test('a session that ends mid-thought leaves no thought being written', async (t) => {
+  const { root, stream } = await midThought(t, 'why');
+  stream.fire('ended', { reason: 'the agent exited with code 3' });
+  await settle();
+  assert.deepEqual(thoughtLabels(root), ['Thought']);
+  assert.deepEqual(thoughtsOf(root), [['why', 'false']]);
+  await thoughtRows(root)[0].click();
+  assert.deepEqual(thoughtsOf(root), [['why', 'true']], 'it opens as any other');
+});
+
+test('a session its machine no longer lists leaves no thought being written, nor work going on', async (t) => {
+  const { root, stream } = await midThought(t, 'why');
+  app.state.machines = [studio([])];
+  stream.readyState = EventSource.CLOSED;
+  for (let i = 0; i < 3; i++) stream.fire('error');
+  await settle();
+  assert.equal(classed(root, 'ended')[0].hidden, false);
+  assert.deepEqual(thoughtLabels(root), ['Thought']);
+  assert.ok(!runLines(root).some((line) => hasClass(line, 'live')));
+});
+
 test('thoughts and text show in the order they were written, and hidden thoughts leave the text as one', async (t) => {
   t.after(() => app.showThoughts(true));
   const content = [{ type: 'text', text: 'Before.' }, { type: 'thinking', thinking: 'Reason' }, { type: 'text', text: 'After.' }, { type: 'text', text: 'End.' }];

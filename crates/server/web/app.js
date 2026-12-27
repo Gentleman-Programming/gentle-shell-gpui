@@ -4415,7 +4415,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered, prepend };
+  return { c, loadSnapshot, applyRecord, answered, prepend, closeStream };
 }
 
 // Past this many characters, what the agent wrote before calling a tool is an
@@ -4538,7 +4538,7 @@ export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered, prepend } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, prepend, closeStream } = transcriptModel({
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
   });
@@ -5978,6 +5978,7 @@ export function conversation(machineId, sessionId) {
         if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
+        closeStream(); // no more of it will come
         c.replaced = null;
         live.close();
         c.linked = true;
@@ -6012,6 +6013,9 @@ export function conversation(machineId, sessionId) {
     showBanner();
     if (c.loaded) {
       c.ended = true;
+      c.working = false;
+      closeStream();
+      schedule();
     } else {
       c.gone = true;
       tx.replaceChildren(h('div', { class: 'empty' },
