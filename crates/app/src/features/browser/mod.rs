@@ -609,10 +609,10 @@ pub struct BrowserPanel {
     /// An agent drives it: the header says so, and the page keeps running
     /// out of sight until the user takes it back.
     driven: bool,
-    /// The page goes back to the user once an upload's files are in; an agent
-    /// that drives it again meanwhile keeps it.
+    /// How many times the driving was set: a hand-back that waits for an
+    /// upload only happens if nobody set it again meanwhile.
     #[cfg(target_os = "linux")]
-    handing_back: bool,
+    drives: u64,
     /// The workspace's folder, offered as the Repository profile.
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
@@ -709,6 +709,10 @@ impl BrowserPanel {
             surface.relay_escape(escapes);
             surface
         });
+        // An operation still running keeps the page: closing the card ends its
+        // agent's hold on it, so an upload sends no more.
+        cx.on_release(|this, cx| this.surface.update(cx, |s, cx| s.set_live(false, cx)))
+            .detach();
         let escaped = cx.spawn(async move |this, cx| {
             while escaped.recv().await.is_ok() {
                 if this.update(cx, |this, cx| this.restore(cx)).is_err() {
@@ -732,7 +736,7 @@ impl BrowserPanel {
             name: None,
             driven: false,
             #[cfg(target_os = "linux")]
-            handing_back: false,
+            drives: 0,
             repository: None,
             choosing: None,
             address_field: None,
@@ -957,7 +961,7 @@ impl BrowserPanel {
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
         #[cfg(target_os = "linux")]
         {
-            self.handing_back = false;
+            self.drives += 1;
         }
         if self.driven != driven {
             self.driven = driven;
@@ -971,24 +975,28 @@ impl BrowserPanel {
         }
     }
 
-    /// Give the page back to the user; the task ends once it is theirs.
-    pub fn hand_back(&mut self, cx: &mut Context<Self>) -> Task<()> {
+    /// Give the page back to the user. The task ends once it is theirs, or
+    /// with `false` when an agent drives it again before that.
+    pub fn hand_back(&mut self, cx: &mut Context<Self>) -> Task<bool> {
         // An upload is putting its files in the page this very moment: the page
         // is the user's once that is over (seconds at most, on a hung page).
         #[cfg(target_os = "linux")]
         if let Some(given) = self.surface.read(cx).giving() {
-            self.handing_back = true;
+            let drives = self.drives;
             return cx.spawn(async move |this, cx| {
                 let _ = given.recv().await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.handing_back {
+                this.update(cx, |this, cx| {
+                    if this.drives == drives {
                         this.set_driven(false, cx);
                     }
-                });
+                    !this.driven
+                })
+                // Closed meanwhile: no agent has it either.
+                .unwrap_or(true)
             });
         }
         self.set_driven(false, cx);
-        Task::ready(())
+        Task::ready(true)
     }
 
     pub fn profile(&self, cx: &App) -> Profile {
@@ -2095,18 +2103,44 @@ mod tests {
             assert!(!done.is_ready());
             (giving, done)
         };
+        let released = |done: gpui::Task<bool>, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            assert!(done.is_ready());
+            let released = cx.foreground_executor().block_test(done);
+            let driven = panel.read_with(cx, |panel, _| panel.is_driven());
+            assert_eq!(released, !driven);
+            released
+        };
         let (giving, done) = hand_back(cx);
         drop(giving);
-        cx.run_until_parked();
-        assert!(done.is_ready());
-        assert!(!panel.read_with(cx, |panel, _| panel.is_driven()));
+        assert!(released(done, cx));
 
-        // An agent that drives it again before that keeps it.
-        let (giving, _done) = hand_back(cx);
+        // An agent that drives it again before that keeps it, also when that
+        // agent's own upload is the one a second hand-back waits for.
+        let (first, earlier) = hand_back(cx);
+        let (second, later) = hand_back(cx);
+        drop(first);
+        assert!(!released(earlier, cx));
+        drop(second);
+        assert!(released(later, cx));
+    }
+
+    /// An upload checks the page is still its agent's: one whose card was
+    /// closed, which nobody can take over any more, gets no more content.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn closing_a_card_ends_the_driving_of_its_page(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        cx.update(gpui_kit::init);
+        let panel =
+            cx.update(|cx| cx.new(|cx| BrowserPanel::new("http://localhost/".into(), None, cx)));
         panel.update(cx, |panel, cx| panel.set_driven(true, cx));
-        drop(giving);
-        cx.run_until_parked();
-        assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
+        let surface = panel.read_with(cx, |panel, _| panel.surface().clone());
+        assert!(surface.read_with(cx, |surface, _| surface.drive().is_some()));
+        // GPUI lets go of it at the end of an update.
+        cx.update(|_| drop(panel));
+        assert!(surface.read_with(cx, |surface, _| surface.drive().is_none()));
     }
 
     /// A link the page opens in a new window loads in the card, and the

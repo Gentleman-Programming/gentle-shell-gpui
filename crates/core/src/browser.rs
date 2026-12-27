@@ -153,15 +153,15 @@ impl Op {
     /// Ops that only read the page don't mark it as driven by the agent, nor
     /// does an upload where it is unsupported.
     pub fn drives(&self) -> bool {
-        match self {
+        let reads = matches!(
+            self,
             Op::Tabs
-            | Op::State { .. }
-            | Op::Snapshot { .. }
-            | Op::Screenshot { .. }
-            | Op::Release { .. } => false,
-            Op::Upload { .. } => cfg!(target_os = "linux"),
-            _ => true,
-        }
+                | Op::State { .. }
+                | Op::Snapshot { .. }
+                | Op::Screenshot { .. }
+                | Op::Release { .. }
+        );
+        !reads && (cfg!(target_os = "linux") || !matches!(self, Op::Upload { .. }))
     }
 
     /// Make an upload's relative paths absolute from `base`, the folder the
