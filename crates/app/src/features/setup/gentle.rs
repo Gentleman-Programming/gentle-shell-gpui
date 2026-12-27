@@ -535,7 +535,13 @@ fn npm_install_with(
                 return Err(words.shell_installed_off_path.clone());
             };
             let marker = toolchain.join(LAUNCHER_DIR_FILE);
-            let earlier = std::fs::read(&marker).ok();
+            // Kept to put back if the launcher still doesn't resolve; one
+            // that can't be read isn't taken for missing (and overwritten).
+            let earlier = match std::fs::read(&marker) {
+                Ok(earlier) => Some(earlier),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{} {}: {e}", words.error_read, marker.display())),
+            };
             remember_launcher_dir(toolchain, &dir)
                 .map_err(|e| format!("{} {}: {e}", words.error_create, toolchain.display()))?;
             match resolve() {
@@ -1189,6 +1195,31 @@ mod tests {
         // Without the launcher there, the folder no longer joins the PATH.
         std::fs::remove_file(&launcher).unwrap();
         assert!(!crate::features::setup::trailing_dirs_in(&toolchain).contains(&bin));
+    }
+
+    /// A remembered folder that can't be read is not taken for missing: the
+    /// install stops and says so instead of overwriting it, or deleting it
+    /// on the way back.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_remembered_folder_is_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new("gs-npm-unreadable");
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        let marker = toolchain.join(LAUNCHER_DIR_FILE);
+        std::fs::write(&marker, "/earlier/bin").unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::read(&marker).is_ok() {
+            // Running as root: nothing is unreadable.
+            return;
+        }
+        let (result, _) = install_into_prefix(&dir.path, &prefix, &toolchain, true);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(&Words::english().error_read), "{error}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "/earlier/bin");
     }
 
     #[test]
