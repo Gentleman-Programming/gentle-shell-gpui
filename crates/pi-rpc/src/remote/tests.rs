@@ -1529,6 +1529,38 @@ mod remote_session {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
+    /// The limit is the line's as sent, envelope and escapes included.
+    #[test]
+    fn a_request_over_the_line_limit_is_refused_and_the_connection_goes_on() {
+        let temp = TempDir::new("session-too-large");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        let prompt = |message: String| json!({"type": "prompt", "message": message});
+        // Both ids below have one digit, so their envelopes are as long.
+        let envelope = relay::request("s", "d-1", prompt(String::new()));
+        let room = LINE_LIMIT - serde_json::to_vec(&envelope).unwrap().len();
+
+        // One byte over, by an escape: `\n` is two bytes on the line.
+        let over = prompt(format!("{}\n", "x".repeat(room - 1)));
+        let mut refused = std::pin::pin!(tab.request(over));
+        let Poll::Ready(Err(error)) = poll(refused.as_mut()) else {
+            panic!("a request over the limit was sent");
+        };
+        assert!(error.is::<RequestTooLarge>(), "{error:#}");
+
+        // Exactly the limit goes out, as the peer's first line since.
+        let mut fits = std::pin::pin!(tab.request(prompt("x".repeat(room))));
+        assert!(poll(fits.as_mut()).is_pending());
+        let line = first_within(served.incoming(), Duration::from_secs(30)).expect("the line");
+        assert_eq!(line["id"], "d-2");
+        assert_eq!(serde_json::to_vec(&line).unwrap().len(), LINE_LIMIT);
+        tab.deliver(&relay::response("s", "d-2", json!({"success": true})));
+        assert!(matches!(poll(fits.as_mut()), Poll::Ready(Ok(_))));
+    }
+
     // Both ways to move a live tab to a new attachment, without lost() intervening.
     fn changes_attachment(replace: bool) {
         let temp = TempDir::new("session-change");
@@ -1723,6 +1755,38 @@ mod remote_session {
             );
         }
         assert!(rx.try_recv().is_err());
+        assert!(tab.following());
+        // Nothing went to the host: no detach, no reattach.
+        assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
+    }
+
+    /// A wake without a snapshot tells the tab where the new agent's records
+    /// start, and nothing else changes: the request that woke it is still
+    /// answered. A message this version doesn't know is ignored.
+    #[test]
+    fn a_replaced_agent_reaches_the_tab_in_order_and_keeps_its_requests() {
+        let temp = TempDir::new("session-agent-replaced");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let mut waking = std::pin::pin!(tab.request(json!({"type":"prompt","message":"hi"})));
+        let id = next(&served)["id"].as_str().unwrap().to_string();
+        let record = |n: u64| json!({"type":"tool_execution_update", "n":n});
+        tab.deliver(&relay::event("s", record(1)));
+        tab.deliver(&json!({"type":"not_known_yet","session":"s"}));
+        tab.deliver(&relay::agent_replaced("s"));
+        tab.deliver(&relay::event("s", record(2)));
+        assert!(poll(waking.as_mut()).is_pending());
+        tab.deliver(&relay::response("s", &id, json!({"success":true})));
+        assert!(matches!(poll(waking.as_mut()), Poll::Ready(Ok(_))));
+        let mut seen = Vec::new();
+        while let Ok(Incoming::Event(event)) = rx.try_recv() {
+            seen.push(event);
+        }
+        assert_eq!(seen, [record(1), json!({"type":AGENT_REPLACED}), record(2)]);
         assert!(tab.following());
         // Nothing went to the host: no detach, no reattach.
         assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
