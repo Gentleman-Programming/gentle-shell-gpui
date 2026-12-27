@@ -176,6 +176,9 @@ pub(super) struct NativeView {
     /// Cut out of the page (page coordinates, logical px), see
     /// [`Self::set_hole`].
     hole: Option<super::Hole>,
+    /// The X server applied a shape to the page's window: only then is
+    /// there one to reset when the hole closes.
+    shaped: bool,
 }
 
 impl NativeView {
@@ -222,6 +225,7 @@ impl NativeView {
             _context: context,
             placed: None,
             hole: None,
+            shaped: false,
         })
     }
 
@@ -263,7 +267,12 @@ impl NativeView {
         self.cut_hole()
     }
 
-    fn cut_hole(&self) -> Result<(), String> {
+    fn cut_hole(&mut self) -> Result<(), String> {
+        // No shape was ever applied (none cut yet, or the server can't cut
+        // one): closing the hole has nothing to reset.
+        if self.hole.is_none() && !self.shaped {
+            return Ok(());
+        }
         use gtk::glib::translate::ToGlibPtr as _;
         use gtk::prelude::WidgetExt as _;
         use wry::WebViewExtUnix as _;
@@ -291,7 +300,7 @@ impl NativeView {
                 super::x11_shape::rectangles_request(major, xid, &rects)
             }),
         };
-        X.with(|x| -> Result<(), String> {
+        let applied = X.with(|x| -> Result<bool, String> {
             let conn = x
                 .get_or_init(|| x11rb::connect(None).ok().map(|(conn, _)| conn))
                 .as_ref()
@@ -301,15 +310,19 @@ impl NativeView {
                 .map_err(|error| error.to_string())?
                 .ok_or("the X server has no SHAPE extension")?;
             let Some(request) = request(shape.major_opcode) else {
-                return Ok(());
+                return Ok(false);
             };
             // Waits for the server: it either applied the shape before GPUI
             // draws its next frame, or says why not.
             conn.send_request_without_reply(&[std::io::IoSlice::new(&request)], Vec::new())
                 .map_err(|error| error.to_string())?
                 .check()
-                .map_err(|error| format!("the X server refused the shape: {error}"))
+                .map_err(|error| format!("the X server refused the shape: {error}"))?;
+            Ok(true)
         })?;
+        if applied {
+            self.shaped = self.hole.is_some();
+        }
         if self.hole.is_none() {
             // The page draws again where the hole was.
             toplevel.queue_draw();
