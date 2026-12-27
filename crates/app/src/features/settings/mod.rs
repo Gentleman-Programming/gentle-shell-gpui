@@ -23,6 +23,7 @@ mod devices;
 mod diagnostics;
 mod events;
 mod fonts;
+mod history;
 mod hydration;
 mod input_style;
 mod interface;
@@ -148,6 +149,9 @@ pub struct SettingsView {
     fonts: fonts::FontsUi,
     /// Keyboard: the shortcuts list's search and key capture.
     keymap: keyboard::KeymapUi,
+    /// History: the capture preference as last read, and why a change of it
+    /// wasn't saved.
+    history: history::HistoryUi,
     /// Active agent tab, if available, for the new Desktop RPC update status.
     session: Option<Entity<crate::features::session::SessionView>>,
     _session_sub: Option<Subscription>,
@@ -335,6 +339,7 @@ impl SettingsView {
             theme_filter: theme::ThemeFilter::default(),
             fonts: fonts::FontsUi::new(window, cx),
             keymap: keyboard::KeymapUi::new(window, cx),
+            history: history::HistoryUi::default(),
             _session_sub: session
                 .as_ref()
                 .map(|session| cx.observe(session, |this, _, cx| this.session_changed(cx))),

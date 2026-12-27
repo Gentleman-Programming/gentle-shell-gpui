@@ -28,6 +28,7 @@ pub(super) enum Category {
     Devices,
     Integrations,
     RemoteAccess,
+    History,
     Notifications,
     Extensions,
     Updates,
@@ -35,7 +36,7 @@ pub(super) enum Category {
 }
 
 impl Category {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Appearance,
         Self::Keyboard,
@@ -44,6 +45,7 @@ impl Category {
         Self::Devices,
         Self::Integrations,
         Self::RemoteAccess,
+        Self::History,
         Self::Notifications,
         Self::Extensions,
         Self::Updates,
@@ -60,6 +62,7 @@ impl Category {
             Self::Devices => "settings-nav-devices",
             Self::Integrations => "settings-nav-integrations",
             Self::RemoteAccess => "settings-nav-remote-access",
+            Self::History => "settings-nav-history",
             Self::Notifications => "settings-nav-notifications",
             Self::Extensions => "settings-nav-extensions",
             Self::Updates => "settings-nav-updates",
@@ -78,6 +81,7 @@ impl Category {
             Self::Devices => "settings.nav.devices",
             Self::Integrations => "settings.nav.integrations",
             Self::RemoteAccess => "settings.nav.remote_access",
+            Self::History => "settings.nav.history",
             Self::Notifications => "settings.nav.notifications",
             Self::Extensions => "settings.nav.extensions",
             Self::Updates => "settings.nav.updates",
@@ -95,6 +99,7 @@ impl Category {
             Self::Devices => IconName::Smartphone,
             Self::Integrations => IconName::Bot,
             Self::RemoteAccess => IconName::Globe,
+            Self::History => IconName::Clock,
             Self::Notifications => IconName::Bell,
             Self::Extensions => IconName::Layers,
             Self::Updates => IconName::RefreshCw,
@@ -143,6 +148,7 @@ pub(super) enum SettingsPage {
     IntegrationsMusic,
     IntegrationsTower,
     RemoteAccess,
+    History,
     NotificationsAlerts,
     NotificationsWater,
     Extensions,
@@ -166,7 +172,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -191,6 +197,7 @@ impl SettingsPage {
         Self::IntegrationsMusic,
         Self::IntegrationsTower,
         Self::RemoteAccess,
+        Self::History,
         Self::NotificationsAlerts,
         Self::NotificationsWater,
         Self::Extensions,
@@ -372,6 +379,13 @@ impl SettingsPage {
                 "settings.nav.remote_access",
                 "settings.nav.remote_access.description",
                 "remote access host hosting listen listening address port reach reachable pair pairing code qr link phone paired devices revoke connections network lan vpn tailscale",
+            ),
+            Self::History => (
+                C::History,
+                "settings-nav-history-page",
+                "settings.nav.history",
+                "settings.nav.history.description",
+                "history capture prompts privacy remember store environment variable",
             ),
             Self::NotificationsAlerts => (
                 C::Notifications,
@@ -790,12 +804,30 @@ mod tests {
             }
         }
         assert_eq!(order, Category::ALL, "a category's pages sit together");
-        // Remote access and Extensions are each their own page; the others
-        // unfold.
+        // Remote access, History and Extensions are each their own page;
+        // the others unfold. History sits with its category, right before
+        // Notifications, and is found by what it sets.
         let leaves: Vec<_> = Category::ALL.into_iter().filter(|c| !c.unfolds()).collect();
-        assert_eq!(leaves, [Category::RemoteAccess, Category::Extensions]);
+        assert_eq!(
+            leaves,
+            [
+                Category::RemoteAccess,
+                Category::History,
+                Category::Extensions
+            ]
+        );
         assert_eq!(SettingsPage::Extensions.parent_label(), None);
         assert_eq!(SettingsPage::RemoteAccess.parent_label(), None);
+        assert_eq!(
+            Category::History.pages().collect::<Vec<_>>(),
+            [SettingsPage::History],
+            "History is one page"
+        );
+        assert_eq!(
+            Category::ALL.iter().position(|c| *c == Category::History),
+            Some(Category::Notifications as usize - 1),
+            "History comes right before Notifications"
+        );
         assert_eq!(
             SettingsPage::AppearanceThemes.parent_label(),
             Some("settings.nav.appearance")
@@ -896,6 +928,7 @@ mod tests {
             ("telemetry", SettingsPage::GeneralDiagnostics),
             ("report bug", SettingsPage::GeneralFeedback),
             ("setup", SettingsPage::GeneralShell),
+            ("history capture", SettingsPage::History),
         ];
         for (query, owner) in locations {
             assert!(
@@ -912,6 +945,7 @@ mod tests {
             ("vim keys", SettingsPage::KeyboardKeymap),
             ("wsl", SettingsPage::GeneralBackend),
             ("engram version", SettingsPage::UpdatesTools),
+            ("history capture", SettingsPage::History),
         ] {
             assert_eq!(first(query), Some(owner), "{query:?}");
         }
