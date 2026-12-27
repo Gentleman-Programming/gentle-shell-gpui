@@ -56,6 +56,11 @@ pub enum PaletteAction {
     DesktopEntry {
         install: bool,
     },
+    /// Add "Open with Gentle Shell" to Explorer's right-click menu, or remove it.
+    #[cfg(windows)]
+    ExplorerMenu {
+        install: bool,
+    },
     /// The folder explorer: pick a folder and open Gentle Shell there.
     OpenExplorer,
     Agents,

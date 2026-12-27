@@ -259,6 +259,8 @@ impl Workspace {
             }
             #[cfg(target_os = "linux")]
             PaletteAction::DesktopEntry { install } => self.run_desktop_entry(install, window, cx),
+            #[cfg(windows)]
+            PaletteAction::ExplorerMenu { install } => self.run_explorer_menu(install, window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
@@ -692,6 +694,24 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Add or remove "Open with Gentle Shell" in Explorer's right-click menu.
+    #[cfg(windows)]
+    fn run_explorer_menu(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::shared::language::text;
+        let label = text(cx, "palette.explorer_menu.label");
+        let failed = text(cx, "palette.explorer_menu.failed");
+        let finished = if install {
+            text(cx, "palette.explorer_menu.added")
+        } else {
+            text(cx, "palette.explorer_menu.removed")
+        };
+        let action = move || match crate::platform::explorer_menu::run(install, &label) {
+            Ok(()) => Ok(finished),
+            Err(error) => Err(failed.replacen("{}", &error, 1)),
+        };
+        self.run_install(action, window, cx);
     }
 
     /// Install or remove the launcher entry. A failed launcher-cache refresh

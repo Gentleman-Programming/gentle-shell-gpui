@@ -63,6 +63,7 @@ RedirectionGuard=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "explorermenu"; Description: "Add ""Open with Gentle Shell"" to the right-click menu of folders and drives"; GroupDescription: "File Explorer:"
 Name: "notelemetry"; Description: "Turn off Gentle AI's anonymous usage telemetry"; GroupDescription: "Privacy:"; Flags: unchecked
 
 [Files]
@@ -93,6 +94,19 @@ Filename: "{app}\gentle-shell-server.exe"; Parameters: "stop"; Flags: runhidden;
 [Registry]
 ; Append {app}\bin to the user PATH once; the uninstaller takes it out again.
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
+; "Open with Gentle Shell" in File Explorer, on a folder, the background of an
+; open one and a drive: the same keys the app's palette adds and removes
+; (crates/app/src/platform/explorer_menu.rs), so the text it wrote in the
+; interface language stays. RemoveExplorerEntry takes them out.
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\GentleShell\command"; ValueType: string; ValueData: """{app}\gentle-shell-gpui.exe"" ""%V\."""; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\GentleShell"; ValueType: string; ValueData: "Open with Gentle Shell"; Flags: createvalueifdoesntexist; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\GentleShell"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\gentle-shell-gpui.exe"; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GentleShell\command"; ValueType: string; ValueData: """{app}\gentle-shell-gpui.exe"" ""%V\."""; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GentleShell"; ValueType: string; ValueData: "Open with Gentle Shell"; Flags: createvalueifdoesntexist; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GentleShell"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\gentle-shell-gpui.exe"; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\GentleShell\command"; ValueType: string; ValueData: """{app}\gentle-shell-gpui.exe"" ""%V\."""; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\GentleShell"; ValueType: string; ValueData: "Open with Gentle Shell"; Flags: createvalueifdoesntexist; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\GentleShell"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\gentle-shell-gpui.exe"; Tasks: explorermenu
 ; Gentle AI's own opt-out. It stays after uninstalling: other installs of
 ; Gentle AI read it too, and losing it would turn their telemetry back on.
 Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "GENTLE_AI_TELEMETRY"; ValueData: "0"; Tasks: notelemetry
@@ -133,6 +147,18 @@ begin
   Result := not PathHasEntry(Path, Entry);
 end;
 
+// Whoever added it, Setup or the app's palette; an entry that starts another
+// copy of the app stays.
+procedure RemoveExplorerEntry(Key: string);
+var
+  Command, Exe: string;
+begin
+  Exe := '"' + ExpandConstant('{app}\gentle-shell-gpui.exe') + '"';
+  if RegQueryStringValue(HKCU, Key + '\command', '', Command)
+    and (CompareText(Copy(Command, 1, Length(Exe)), Exe) = 0) then
+    RegDeleteKeyIncludingSubkeys(HKCU, Key);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Path, Entry: string;
@@ -140,6 +166,9 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     exit;
+  RemoveExplorerEntry('Software\Classes\Directory\shell\GentleShell');
+  RemoveExplorerEntry('Software\Classes\Directory\Background\shell\GentleShell');
+  RemoveExplorerEntry('Software\Classes\Drive\shell\GentleShell');
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then
     exit;
   Entry := ExpandConstant('{app}\bin');
