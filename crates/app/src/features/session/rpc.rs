@@ -171,17 +171,31 @@ impl SessionView {
         self.desktop.take_telemetry_event()
     }
 
+    /// Whether `error` says that the connection to the session went before it
+    /// answered.
+    fn disconnected(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && error.to_string() == "the connection to the other machine was lost"
+            })
+    }
+
+    /// Why the agent didn't take a prompt or a `!command`, by its `result`. None too when it
+    /// went before it answered: it may have had it.
+    pub(super) fn refusal(&self, result: &Result<Value>) -> Option<String> {
+        let error = result.as_ref().err()?;
+        let unknown =
+            self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
+        (!unknown).then(|| format!("{error:#}"))
+    }
+
     /// The response data, or `None` with the error shown in the conversation.
     pub(super) fn report(&mut self, result: Result<Value>) -> Option<Value> {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                let disconnected = matches!(self.link(), Some(Link::Remote(_)))
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::ConnectionAborted
-                            && error.to_string() == "the connection to the other machine was lost"
-                    });
-                if !disconnected {
+                if !self.disconnected(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
@@ -383,17 +397,24 @@ impl SessionView {
             }
         }
         if question {
-            // Mention the question once its grace ran out, unless the app
-            // shows it as a dialog by then.
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(desktop::sections::QUESTION_GRACE)
-                    .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
+            self.mention_after_grace(cx);
         }
         cx.notify();
+    }
+
+    /// Mention the feed's question once its grace ran out, unless the app
+    /// shows it as a dialog by then.
+    pub(super) fn mention_after_grace(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(desktop::sections::QUESTION_GRACE)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_chrome(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Send what the review slice owes once the channel is free.
@@ -414,22 +435,42 @@ impl SessionView {
     /// recording submits once the commit lands; an empty or failed outcome
     /// removes the provisional, keeps the draft and never submits.
     pub(super) fn apply_voice(&mut self, applied: VoiceApplied, cx: &mut Context<Self>) {
-        if let Some(report) = applied.report {
+        let report = applied.report.map(|report| {
             let words = desktop::voice::Words::read(cx);
-            self.transcript
-                .notice(NoticeLevel::Warning, report.message(&words));
+            report.message(&words)
+        });
+        if let Some(report) = report.clone().filter(|_| !self.voice_lent) {
+            self.transcript.notice(NoticeLevel::Warning, report);
         }
+        let asks = !applied.sends.is_empty();
         self.send_desktop(applied.sends, cx);
         // A gap seen while the voice request was in flight is due now that
         // it settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        if self.voice_lent && asks {
+            // What only goes out tells nothing yet.
+            cx.notify();
+            return;
+        }
+        if self.voice_lent {
+            let error = applied.error.map(super::voice::error_key);
+            cx.emit(SessionEvent::Dictated(super::voice::Dictated {
+                report,
+                error: error.map(|error| language::text(cx, error)),
+                partial: applied.partial,
+                transcript: applied.transcript,
+                over: self.desktop.voice().machine().phase() == VoicePhase::Idle,
+            }));
+            cx.notify();
+            return;
+        }
         if let Some(code) = applied.error {
             let message = language::text(cx, super::voice::error_key(code));
             self.toast(Notification::warning(message), cx);
             // A failed outcome never submits: the provisional leaves and the
             // user's draft stays as it was.
-            if self.voice_send_pending || self.voice_provisional.is_some() {
+            if self.voice_send_pending || !self.voice_provisional.is_none() {
                 self.voice_send_pending = false;
                 self.in_window(cx, |this, window, cx| {
                     this.voice_remove_provisional(window, cx);
@@ -457,7 +498,7 @@ impl SessionView {
                 }
             });
         } else if self.desktop.voice().machine().phase() == VoicePhase::Idle
-            && self.voice_provisional.is_some()
+            && !self.voice_provisional.is_none()
         {
             // Recording ended without a delivery (a cancel, a failure, a
             // reset): the provisional leaves with it.
@@ -992,7 +1033,7 @@ impl SessionView {
     /// decides whether Gentle Desktop's extension is there at all. The prompt
     /// carrying a Desktop record must never be sent on a guess, because a Shell
     /// without the command would run that JSON as a conversation prompt.
-    fn refresh_commands(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_commands(&mut self, cx: &mut Context<Self>) {
         self.request(json!({"type": "get_commands"}), cx, |this, result, cx| {
             // Read before the result is consumed: a failed listing leaves the
             // channel closed, and `report` puts that error in the conversation.
@@ -1208,6 +1249,13 @@ impl SessionView {
                 conversation_key(session, omitted, &messages[..count]),
             )
         });
+        // A prompt still in flight, and how many times in a row the user had
+        // said it already: the snapshot may have it, and its reply.
+        let in_flight = self.live.pending.take().map(|prompt| {
+            let items = &self.transcript.items;
+            let said = prompt.said_last(&items[..prompt.base().min(items.len())]).0;
+            (prompt, said)
+        });
         if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
@@ -1215,9 +1263,20 @@ impl SessionView {
             {
                 self.unseed_history(file);
             }
+            // A command still in flight is answered after the snapshot (the
+            // agent that woke for it): its output still goes to its card.
+            let capture = self.capture.take();
             self.reset_conversation();
+            self.capture = capture;
         }
-        self.extension.dialogs.clear();
+        let asked = self.extension.dialogs.drain(..);
+        let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
+        self.extension.asked_before.extend(asked);
+        self.extension.live = false;
+        // Its state says below whether a turn runs.
+        self.transcript.running = false;
+        // What was launched before isn't news.
+        self.activity.launches.clear();
         self.apply_state(&snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;
@@ -1250,7 +1309,29 @@ impl SessionView {
                 self.note_incomplete_history(empty, language::text(cx, "session.history.omitted"));
             }
         }
-        self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        if snapshot["state"]["isStreaming"] == true {
+            self.transcript.resume(all.map_or(&[], Vec::as_slice));
+        } else {
+            self.transcript.running = false;
+        }
+        if let Some((prompt, said)) = in_flight {
+            let items = &self.transcript.items;
+            let (times, last) = prompt.said_last(items);
+            let has = last.filter(|_| times > said);
+            // In the same conversation Pi may have it in other words (a prompt
+            // template): it is still past what there was.
+            let base = match starting || continues {
+                true => prompt.base().min(items.len()),
+                false => items.len(),
+            };
+            self.live
+                .await_again(prompt, has.unwrap_or(base), has.is_some());
+        }
+        // The agent behind it may be a new one (its server restarted, or the
+        // session woke up), numbering its Desktop events from 1 again: the
+        // channel starts over, and the commands read below probe it (#1173).
+        self.reset_desktop_channel();
+        self.permission.reset(self.desktop.session());
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
@@ -1258,6 +1339,8 @@ impl SessionView {
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
+        } else {
+            self.run_pending_prompt(cx);
         }
     }
 
@@ -1332,6 +1415,9 @@ impl SessionView {
             return;
         }
         self.transcript.load_messages(messages);
+        if self.transcript.running {
+            self.transcript.resume(messages);
+        }
         self.seed_prompt_history();
         self.markdown.clear();
         self.sync_todo_from_history();
@@ -1925,6 +2011,7 @@ impl SessionView {
             let idle = !self.busy();
             self.live
                 .expect_reply(&text, shown, self.transcript.items.len(), idle);
+            self.sync_chrome(cx);
         }
         // An extension command may answer with notices: gather them.
         let capture = text.trim_start().starts_with('/').then(|| {
@@ -1935,7 +2022,12 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
+        let outside = std::mem::take(&mut self.from_outside).then_some(text);
         self.request(command, cx, move |this, result, cx| {
+            if let Some(text) = outside {
+                let refused = this.refusal(&result);
+                cx.emit(SessionEvent::Settled { text, refused });
+            }
             let reply = this.report(result);
             // A command that answered on its own started no conversation.
             if reply

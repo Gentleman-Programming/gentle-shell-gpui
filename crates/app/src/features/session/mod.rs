@@ -21,6 +21,7 @@ mod agents_dock;
 mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
+pub(crate) mod command_center;
 mod events;
 mod fork;
 mod history;
@@ -43,11 +44,13 @@ mod submit;
 pub mod thinking_view;
 pub mod todo_style;
 mod view;
-mod voice;
+pub(crate) mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
+pub(crate) use view::{prose, voice_confirm_card};
 #[cfg(test)]
-mod view_tests;
+pub(super) mod view_tests;
 
+pub(crate) use agents::now_ms;
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};
 pub(crate) use reads::READ_DECIDE_WAIT;
@@ -90,7 +93,7 @@ pub enum SessionEvent {
         message: String,
     },
     /// Something the window chrome shows may have changed: [`SessionView::title`],
-    /// [`SessionView::is_running`], [`SessionView::session_file`],
+    /// [`SessionView::is_running`], [`SessionView::question`], [`SessionView::session_file`],
     /// [`SessionView::conversation`], [`SessionView::cwd`] or
     /// [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
@@ -99,6 +102,20 @@ pub enum SessionEvent {
     /// the tab moves to the front when tabs are ordered by activity.
     /// Streaming output, failed sends and stopped turns don't emit it.
     Activity,
+    /// It wrote to one of its helpers or to another session, or got something
+    /// from them, now: nothing its history has says it.
+    Wrote(gentle_core::command_center::Letter),
+    /// It is done with the message `text` that the Command center gave it
+    /// ([`SessionView::send_message`]). `refused` is why its agent didn't take
+    /// it; none when it did, when it was no message for the agent, and when
+    /// the agent or its connection went before it answered.
+    Settled {
+        text: String,
+        refused: Option<String>,
+    },
+    /// What came of the voice the Command center borrowed
+    /// ([`SessionView::lend_voice`]).
+    Dictated(voice::Dictated),
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -163,7 +180,12 @@ pub enum SessionEvent {
 struct Chrome {
     title: String,
     running: bool,
+    /// Or a prompt is on its way to its turn: the Command center says so.
+    busy: bool,
     needs_you: bool,
+    /// The question in front, by id: one can follow another with
+    /// `needs_you` unchanged.
+    question: Option<String>,
     session_file: Option<PathBuf>,
     conversation: u64,
     models: u64,
@@ -173,7 +195,10 @@ struct Chrome {
     /// yet the window must hear of it (issue #586).
     last_finished: (u64, u64),
     /// An agent that fails while idle changes nothing else here either.
-    own_agent_failed: bool,
+    failed: bool,
+    /// What its voice is at, once it offers it, and whether it installs its
+    /// model: the Command center borrows it.
+    voice: Option<(gentle_core::voice::VoicePhase, bool)>,
 }
 
 pub struct SessionView {
@@ -189,6 +214,8 @@ pub struct SessionView {
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
     history: history::History,
+    /// The live item [`Self::last_said`] reads.
+    said_at: Option<usize>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -244,6 +271,9 @@ pub struct SessionView {
     /// A Workspace agent on this machine's server starts with the state
     /// and conversation in its first attachment snapshot.
     awaiting_workspace_snapshot: bool,
+    /// What runs now came from outside the composer
+    /// ([`Self::run_from_outside`]), until it goes to the agent.
+    from_outside: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -261,22 +291,26 @@ pub struct SessionView {
     end_remote: bool,
     /// The last snapshot of that session: how many of its messages were
     /// settled (all but the last, which may have been mid-turn), and a hash
-    /// of its session id and them (`rpc::conversation_key`).
+    /// of its session id and them (`rpc::conversation_key`). `None` until the
+    /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
     /// The draft region voice owns while recording: the live partial text,
     /// replaced by each event, committed or removed when recording ends.
-    /// `None` when voice owns nothing — including after a user edit inside
-    /// the region detaches it, leaving their text as-is.
-    voice_provisional: Option<voice::Provisional>,
+    /// Voice owns nothing after a user edit inside the region detaches it,
+    /// leaving their text as-is.
+    voice_provisional: crate::shared::dictation::Provisional,
     /// A send while recording cut the transcription: its final text is
     /// committed over the provisional region and auto-submitted once.
     voice_send_pending: bool,
     /// Voice is writing the composer right now: its own Change events must
     /// not detach the provisional region.
     voice_writing: bool,
+    /// Voice was last asked for by the Command center, for its own input
+    /// ([`Self::lend_voice`]): nothing it hears is for this composer.
+    voice_lent: bool,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -459,6 +493,7 @@ impl SessionView {
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.close_lent_voice();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
@@ -587,6 +622,7 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
             history: Default::default(),
+            said_at: None,
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -608,6 +644,7 @@ impl SessionView {
             wake_attempt: 0,
             wake_asked: false,
             awaiting_workspace_snapshot: false,
+            from_outside: false,
             served: None,
             attach_served: false,
             served_file: None,
@@ -616,9 +653,10 @@ impl SessionView {
             remote_shown: None,
             composer,
             composer_focused: false,
-            voice_provisional: None,
+            voice_provisional: Default::default(),
             voice_send_pending: false,
             voice_writing: false,
+            voice_lent: false,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -847,7 +885,6 @@ impl SessionView {
     }
 
     /// Whether a remote tab waits for its machine to be reachable again.
-    #[cfg(test)]
     pub(crate) fn reconnecting(&self) -> bool {
         self.reconnecting
     }
@@ -1247,14 +1284,23 @@ impl SessionView {
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
-            needs_you: self.needs_you(),
+            busy: self.busy(),
+            needs_you: self.needs_you() && !self.out_of_reach(cx),
+            question: self.question().map(|question| question.id),
             session_file: self.session_file(),
             conversation: self.conversation(),
             models: self.models.rev,
             skills: self.skill_dirs.len(),
             todo: self.todo_brief(cx),
             last_finished: self.last_finished(),
-            own_agent_failed: self.own_agent_failed(),
+            failed: self.agent_failed() || self.turn_error().is_some(),
+            voice: {
+                let voice = self.desktop.voice();
+                let machine = voice.machine();
+                voice
+                    .available()
+                    .then(|| (machine.phase(), machine.installing()))
+            },
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);
