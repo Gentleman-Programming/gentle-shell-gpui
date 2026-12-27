@@ -4124,10 +4124,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   // The agent's messages are named too, for the thoughts the reader opens in
   // them: by the snapshot's conversation and where it starts, so another one
-  // gives other names, and their place among themselves, which a notice only this
-  // page shows doesn't move. Those of earlier pages are below 0.
+  // gives other names, and by when each was written. Their place would not do: the
+  // agent drops an attempt that failed and was tried again, which this page
+  // still shows. It only names one without a time, below 0 in earlier pages.
   const says = (items) => items.filter((item) => item.kind === 'assistant').length;
-  const sayId = (n = says(c.items.slice(c.prepended))) => `say-${c.start}-${n}`;
+  const sayId = (time, n = says(c.items.slice(c.prepended))) => `say-${c.start}-${time ?? n}`;
 
   function userText(message) {
     const text = textOf(message.content);
@@ -4165,7 +4166,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4197,7 +4198,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       if (item.kind === 'shell' || item.kind === 'custom') item.id = `${item.kind}-${first + i}`;
     });
     let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
-    for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
+    for (const item of items) if (item.kind === 'assistant') item.id = sayId(item.time, say++);
     return items;
   }
 
@@ -4316,7 +4317,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(m.timestamp), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -4325,7 +4326,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const update = r.assistantMessageEvent || {};
         if (c.streamIx == null) {
           // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(r.message?.timestamp), blocks: [], streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         const item = c.items[c.streamIx];

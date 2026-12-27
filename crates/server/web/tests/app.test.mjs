@@ -5778,6 +5778,27 @@ test('a written thought stays in its place while its message goes on, so a press
   assert.ok(row.isConnected);
 });
 
+test('after an attempt that failed and was tried again, a reconnection keeps open the thought that was opened', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+  const said = (text, timestamp, extra) => ({ ...thinking(text), timestamp, ...extra });
+  const comes = (message) => {
+    stream.fire('record', { type: 'message_start', message: { ...message, content: [] } });
+    stream.fire('record', { type: 'message_end', message });
+  };
+  stream.fire('snapshot', { messages: [said('first', 1001)], state: { isStreaming: true }, questions: [] });
+  comes(said('failed', 1002, { stopReason: 'error', errorMessage: 'overloaded' }));
+  stream.fire('record', { type: 'auto_retry_start', attempt: 1, maxAttempts: 3, errorMessage: 'overloaded' });
+  comes(said('second', 1003));
+  comes(said('third', 1004));
+  await settle();
+  await thoughtRows(root)[2].click();
+  assert.deepEqual(thoughtsOf(root), [['first', 'false'], ['failed', 'false'], ['second', 'true'], ['third', 'false']]);
+  // The agent leaves the failed attempt out of what it holds.
+  stream.fire('snapshot', { messages: [said('first', 1001), said('second', 1003), said('third', 1004)], state: {}, questions: [] });
+  await settle();
+  assert.deepEqual(thoughtsOf(root), [['first', 'false'], ['second', 'true'], ['third', 'false']]);
+});
+
 test('thoughts and text show in the order they were written, and hidden thoughts leave the text as one', async (t) => {
   t.after(() => app.showThoughts(true));
   const content = [{ type: 'text', text: 'Before.' }, { type: 'thinking', thinking: 'Reason' }, { type: 'text', text: 'After.' }, { type: 'text', text: 'End.' }];
