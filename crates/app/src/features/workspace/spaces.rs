@@ -267,18 +267,21 @@ impl Workspace {
     /// orders read, so each step would otherwise re-sort the list it is
     /// walking (under Last activity, Next, Next would bounce between two
     /// workspaces and never reach the third). Any other switch, a change
-    /// in the workspace list, in the order setting or in any tab's
-    /// activity (a message sent or a reply finishing anywhere) ends the
-    /// run.
+    /// in the workspace list, in who belongs to a project group, in the
+    /// order setting or in any tab's activity (a message sent or a reply
+    /// finishing anywhere) ends the run. Under Manual no visit moves a
+    /// row, so every step reads the order drawn now.
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
         let drawn = self
             .workspace_cycle
             .take()
+            .filter(|_| sorted)
             .unwrap_or_else(|| self.drawn_sidebar_order(cx));
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             return;
@@ -287,9 +290,14 @@ impl Workspace {
         if let Some(next) = gentle_core::workspaces::step(&all, at, forward)
             && let Some(&index) = drawn.get(next)
         {
+            self.workspace_cycle = sorted.then_some(drawn);
+            // The switch commits an open Project group field. Commit it
+            // here first: a membership it changes ends the run.
+            self.finish_workspace_rename(true, window, cx);
+            let run = self.workspace_cycle.take();
             self.switch_workspace(index, window, cx);
             // The switch above ends the run; this step keeps it going.
-            self.workspace_cycle = Some(drawn);
+            self.workspace_cycle = run;
         }
     }
 

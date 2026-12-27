@@ -810,6 +810,9 @@ impl Workspace {
             };
             if name.is_empty() {
                 if space.project_group.take().is_some() {
+                    // Leaving a group moves rows: a keyboard cycle's
+                    // captured order no longer describes them.
+                    self.workspace_cycle = None;
                     self.schedule_save(cx);
                 }
             } else if space.project_group.as_ref() != Some(&name) {
@@ -972,6 +975,9 @@ impl Workspace {
         let joining = space.project_group.as_deref() != Some(name);
         if joining {
             space.project_group = Some(name.to_string());
+            // Joining a group moves rows: a keyboard cycle's captured
+            // order no longer describes them.
+            self.workspace_cycle = None;
         }
         let folded = self.collapsed_project_groups.len();
         self.collapsed_project_groups.retain(|entry| entry != name);
@@ -1154,11 +1160,15 @@ impl Workspace {
     /// Every member of group `name` goes back to the plain list; nothing
     /// else about the workspaces changes.
     pub(super) fn ungroup_project(&mut self, name: &str, cx: &mut Context<Self>) {
-        gentle_core::workspaces::ungroup_project(
+        if gentle_core::workspaces::ungroup_project(
             self.spaces.iter_mut().map(|space| &mut space.project_group),
             &mut self.collapsed_project_groups,
             name,
-        );
+        ) {
+            // The members' rows move apart: a keyboard cycle's captured
+            // order no longer describes them.
+            self.workspace_cycle = None;
+        }
         self.project_group_styles.retain(|style| style.name != name);
         self.schedule_save(cx);
         cx.notify();
@@ -1245,6 +1255,9 @@ impl Workspace {
             &to,
         ) {
             if merging {
+                // Both groups' rows come together: a keyboard cycle's
+                // captured order no longer describes them.
+                self.workspace_cycle = None;
                 self.project_group_styles.retain(|s| s.name != rename.name);
             } else if let Some(style) = self
                 .project_group_styles
@@ -1648,7 +1661,7 @@ mod tests {
     }
 
     /// Workspaces for the sorted drag tests, in saved order, each with its
-    /// `last_active` stamp (Last activity draws the latest first) and its
+    /// stamp, for both sorted orders (the latest draws first), and its
     /// project group.
     fn stamped(ws: &mut Workspace, spec: &[(&str, u64, Option<&str>)]) {
         ws.spaces = spec
@@ -1656,6 +1669,7 @@ mod tests {
             .map(|&(name, stamp, group)| {
                 let mut space = Space::new(name.into(), std::env::temp_dir());
                 space.last_active = stamp;
+                space.opened = stamp;
                 space.project_group = group.map(str::to_string);
                 space
             })
@@ -1956,5 +1970,129 @@ mod tests {
             ws.update(cx, |ws, cx| ws.drop_workspace_on_group(2, "g", window, cx))
         });
         unchanged(&cx);
+    }
+    /// Next, a change to the project groups, Next: where the second Next
+    /// lands. `spec` lists the workspaces newest first; the first Next
+    /// leaves `from` and must land on A.
+    fn next_change_next(
+        cx: &mut TestAppContext,
+        order: WorkspaceOrder,
+        spec: &[(&str, u64, Option<&str>)],
+        from: usize,
+        change: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
+    ) -> String {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            cx.set_global(workspace_order::Choice(order));
+            ws.update(cx, |ws, cx| {
+                stamped(ws, spec);
+                ws.current = from;
+                ws.step_workspace(true, window, cx);
+                assert_eq!(ws.spaces[ws.current].name, "A", "the first Next");
+                change(ws, window, cx);
+                ws.step_workspace(true, window, cx);
+                ws.spaces[ws.current].name.clone()
+            })
+        })
+    }
+
+    /// A and C grouped, so the sidebar draws A, C, B.
+    const GROUPED: [(&str, u64, Option<&str>); 3] =
+        [("A", 30, Some("g")), ("B", 20, None), ("C", 10, Some("g"))];
+
+    /// Commit `value` in workspace `index`'s Project group field.
+    fn commit_project_group(
+        ws: &mut Workspace,
+        index: usize,
+        value: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        ws.start_workspace_edit(index, WorkspaceMenuSource::SidebarRow, true, window, cx);
+        let input = ws.workspace_rename.as_ref().unwrap().input.clone();
+        input.update(cx, |input, cx| input.set_value(value, window, cx));
+        ws.finish_workspace_rename(true, window, cx);
+    }
+
+    /// Ungrouping puts the sidebar back to A, B, C: Next from A goes to B,
+    /// not to C, which followed A while they were grouped.
+    #[::gpui::test]
+    fn next_after_ungrouping_follows_the_sidebar_in_manual(cx: &mut TestAppContext) {
+        let next = next_change_next(cx, WorkspaceOrder::Manual, &GROUPED, 1, |ws, _, cx| {
+            ws.ungroup_project("g", cx);
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 1, 2]);
+        });
+        assert_eq!(next, "B");
+    }
+
+    /// The same under a sorted order, whose run keeps the order it began
+    /// with: ungrouping ends the run.
+    #[::gpui::test]
+    fn next_after_ungrouping_follows_the_sidebar_when_sorted(cx: &mut TestAppContext) {
+        let next = next_change_next(cx, WorkspaceOrder::Activity, &GROUPED, 1, |ws, _, cx| {
+            ws.ungroup_project("g", cx);
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 1, 2]);
+        });
+        assert_eq!(next, "B");
+    }
+
+    /// Clearing a workspace's Project group field takes it out of its
+    /// group, which ends a sorted run.
+    #[::gpui::test]
+    fn next_after_leaving_a_group_follows_the_sidebar_when_sorted(cx: &mut TestAppContext) {
+        let next = next_change_next(
+            cx,
+            WorkspaceOrder::Activity,
+            &GROUPED,
+            1,
+            |ws, window, cx| {
+                commit_project_group(ws, 2, "", window, cx);
+                assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 1, 2]);
+            },
+        );
+        assert_eq!(next, "B");
+    }
+
+    /// Joining a group from the Project group field ends a sorted run.
+    #[::gpui::test]
+    fn next_after_joining_a_group_follows_the_sidebar_when_sorted(cx: &mut TestAppContext) {
+        let spec = [("A", 30, Some("g")), ("B", 20, None), ("C", 10, None)];
+        let next = next_change_next(cx, WorkspaceOrder::Activity, &spec, 2, |ws, window, cx| {
+            commit_project_group(ws, 2, "g", window, cx);
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 2, 1]);
+        });
+        assert_eq!(next, "C");
+    }
+
+    /// Renaming a group to a name in use merges both, which ends a sorted
+    /// run.
+    #[::gpui::test]
+    fn next_after_merging_groups_follows_the_sidebar_when_sorted(cx: &mut TestAppContext) {
+        let spec = [("A", 30, Some("g")), ("B", 20, None), ("C", 10, Some("h"))];
+        let next = next_change_next(cx, WorkspaceOrder::Activity, &spec, 2, |ws, window, cx| {
+            ws.start_group_rename("h".into(), window, cx);
+            let input = ws.group_rename.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("g", window, cx));
+            ws.finish_group_rename(true, window, cx);
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 2, 1]);
+        });
+        assert_eq!(next, "C");
+    }
+
+    /// Next pressed with the Project group field open commits it: that step
+    /// goes where the sidebar showed, and the one after follows the order
+    /// drawn once the workspace left its group. Recently opened, whose
+    /// stamps no visit changes.
+    #[::gpui::test]
+    fn next_committing_a_project_group_field_ends_the_sorted_run(cx: &mut TestAppContext) {
+        let next = next_change_next(cx, WorkspaceOrder::Opened, &GROUPED, 1, |ws, window, cx| {
+            ws.start_workspace_edit(2, WorkspaceMenuSource::SidebarRow, true, window, cx);
+            let input = ws.workspace_rename.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.spaces[ws.current].name, "C");
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 1, 2]);
+        });
+        assert_eq!(next, "A", "C is last now, so Next wraps");
     }
 }

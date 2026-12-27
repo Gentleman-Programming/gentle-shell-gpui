@@ -42,8 +42,10 @@
 //! platform window's hovered flag instead, and a window losing the
 //! pointer takes the exit event's path, focused or not
 //! ([`Workspace::workspace_order_window_unhovered`]). Manual never freezes: nothing can move a row
-//! there on its own. A run of Next / Previous walks one order, the one
-//! drawn when the run began ([`Workspace::step_workspace`]).
+//! there on its own. Under a sorted order, a run of Next / Previous walks
+//! one order, the one drawn when the run began
+//! ([`Workspace::step_workspace`]); under Manual each step reads the order
+//! drawn now.
 
 use gentle_core::workspaces::{TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order};
 
