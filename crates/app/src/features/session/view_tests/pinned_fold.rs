@@ -136,12 +136,13 @@ fn the_button_covers_nothing_and_answers_the_keyboard(cx: &mut TestAppContext) {
         let toggle = bounds(cx, TOGGLE);
         let chat = bounds(cx, CHAT);
         assert!(toggle.right() <= chat.right() && toggle.left() > chat.center().x);
-        // The folded island: 200 × 38, centered, 10 under the top.
-        let r = |v: f32| px(v * scale);
-        let island = gpui_kit::Bounds::new(
-            point(chat.center().x - r(100.), r(10.)),
-            gpui_kit::size(r(200.), r(38.)),
-        );
+        let island = bounds(cx, "todo-island");
+        let messages = bounds(cx, "transcript-area").top();
+        assert!(messages >= island.bottom(), "{width} at {scale}");
+        if width / scale >= 400. {
+            // One strip holds both.
+            assert!(messages - chat.top() < px(60. * scale), "{messages:?}");
+        }
         let others = ["transcript-area", "composer-box"].map(|name| bounds(cx, name));
         for other in others.into_iter().chain([island]) {
             assert!(

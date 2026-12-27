@@ -204,7 +204,7 @@ fn divider(owner: EntityId, cx: &App) -> impl IntoElement {
 /// 100 %).
 pub const STRIP: f32 = 40.;
 /// What the button takes of the strip's right end, count and air included.
-const BUTTON_ROOM: f32 = 64.;
+pub const BUTTON_ROOM: f32 = 64.;
 
 /// The button that opens the folded panel over the conversation and, `open`,
 /// folds it again, with how many surfaces it holds when several. The caller

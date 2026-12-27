@@ -24,7 +24,7 @@ use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
-use gentle_core::todo_view::{PANEL_W, RAIL_GUTTER, TodoStyle};
+use gentle_core::todo_view::{ISLAND_W, PANEL_W, RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, LiveTitle, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
@@ -56,6 +56,7 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(crate) use dialogs::{checkbox_box, checkbox_option};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -294,6 +295,7 @@ impl SessionView {
             self.transcript.touch_all();
         }
         let dirty = self.transcript.take_dirty();
+        self.sync_last_said(dirty);
         if let Some(dirty) = dirty {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
@@ -729,12 +731,7 @@ impl SessionView {
             }
             _ => {
                 column = column.child(
-                    TextView::new(state)
-                        .selectable(true)
-                        .on_link_click(links::on_link_click(cx.entity().downgrade()))
-                        .style(ui::prose_style())
-                        .list_style(ui::prose_list_style())
-                        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                    prose(cx.entity().downgrade(), state)
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
@@ -2923,8 +2920,19 @@ impl Render for SessionView {
             });
         }
         let pinned_strip = (place != Place::Beside && !surface_open)
-            .then(|| self.render_pinned_strip(place, todo_look, rem_size, cx))
+            .then(|| self.render_pinned_strip(place, cx))
             .flatten();
+        // The panel's button goes in the island's strip, or, in a pane hardly
+        // wider than the island, in its own under that one.
+        let island_strip = (todo_look == TodoStyle::Island && !surface_open)
+            .then(|| self.render_todo_strip(rem_size, cx))
+            .flatten();
+        let pane = self.pane_width.get() * 16. / f32::from(rem_size);
+        let shared = island_strip.is_some() && pane >= ISLAND_W + 2. * pinned::BUTTON_ROOM;
+        let (in_island_strip, pinned_strip) = match shared {
+            true => (pinned_strip, None),
+            false => (None, pinned_strip),
+        };
         let main = v_flex()
             .relative()
             .flex_1()
@@ -2979,6 +2987,9 @@ impl Render for SessionView {
                     .flatten(),
                 |main, line| main.child(line),
             )
+            .when_some(island_strip, |main, strip| {
+                main.child(strip.children(in_island_strip))
+            })
             .children(pinned_strip)
             .map(|main| match expanded {
                 Some(surface) => main.child(
@@ -3230,26 +3241,16 @@ impl SessionView {
     /// The strip with the button that opens the folded panel, at the
     /// conversation's top right. In its flow, as the progress line's room,
     /// so the button covers no message.
-    fn render_pinned_strip(
-        &mut self,
-        place: Place,
-        todo: TodoStyle,
-        rem_size: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    fn render_pinned_strip(&mut self, place: Place, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.genui.pinned_count() == 0 {
             return None;
         }
-        // Hardly wider than the task island: the button goes under it.
-        let pane = self.pane_width.get() * 16. / f32::from(rem_size);
-        let under = todo == TodoStyle::Island && !self.todo.tasks.is_empty() && pane < 320.;
         Some(
             div()
                 .relative()
                 .flex_none()
                 .w_full()
                 .h(rems(pinned::STRIP / 16.))
-                .when(under, |d| d.mt(rems(44. / 16.)))
                 // Open, the panel has it at the same place.
                 .when(place == Place::Folded, |d| {
                     d.child(self.render_pinned_toggle(cx))
@@ -4313,6 +4314,18 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
 }
 
 /// The original native header remains in nested blocks and fallback views.
+/// What a session said, as Markdown: its links and the copy button of its code
+/// do the same wherever it is drawn. The link's menu is
+/// [`SessionView::render_link_menu`].
+pub(crate) fn prose(view: WeakEntity<SessionView>, state: &Entity<TextViewState>) -> TextView {
+    TextView::new(state)
+        .selectable(true)
+        .on_link_click(links::on_link_click(view))
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+}
+
 fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
     use gpui_kit::component::WindowExt as _;
     let code = block.code();
