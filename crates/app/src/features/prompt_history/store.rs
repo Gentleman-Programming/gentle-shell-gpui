@@ -5,12 +5,11 @@
 //! alone; and nothing here fails a caller: a capture that cannot be written
 //! is dropped, as the extension drops it.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use gentle_core::prompt_history::{
     drain::{self, Entry},
@@ -27,13 +26,14 @@ use gentle_core::prompt_history::policy as core_policy;
 const PROJECTS: &str = "projects";
 const REGISTRY: &str = "registry.json";
 const HIDDEN: &str = "hidden.json";
+const LOCK: &str = "store.lock";
 
 /// One lock for this process's writes to the stores, held by the app's
 /// append and by its rewrites (a sweep, a compaction): what the app
-/// appends while a file is rewritten is carried, never lost. Another
-/// process writing the same files (the TUI, a second app) is not
-/// coordinated by it; what it appends past a carry's read depends on its
-/// own timing, as before.
+/// appends while a file is rewritten is carried, never lost. Taken after
+/// [`lock_store`], never before, so two writers of one store agree on
+/// the order. The TUI's extension takes neither; what it appends past a
+/// carry's read depends on its own timing, as before.
 static WRITES: Mutex<()> = Mutex::new(());
 
 /// Run `f` under [`WRITES`]: a caller that already holds it must not call
@@ -50,13 +50,23 @@ fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The lock of one store's hide list, held across a whole update so two
-/// concurrent hides never lose a tombstone.
-static HIDE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-
-fn hide_lock(root: &Path) -> Arc<Mutex<()>> {
-    let locks = HIDE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    Arc::clone(locks.lock().unwrap().entry(root.to_path_buf()).or_default())
+/// The store's lock, taken from the operating system on `store.lock` in
+/// its root: every process that takes it waits for the one holding it, so
+/// a hide never rewrites `hidden.json` over another's tombstone, and a
+/// rewrite sees no append of a lock-taking writer. The file is created
+/// once and stays; the lock itself leaves nothing behind.
+fn lock_store(root: &Path) -> io::Result<File> {
+    create_private_dir(root)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(root.join(LOCK))?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// What the store takes: a prompt with text, not a `/command`.
@@ -100,6 +110,7 @@ fn append_capture(
     // What the extension's writer does before its first line: the legacy
     // stores move once, the folder is seeded once.
     init::before_capture(root, cwd, agent);
+    let _lock = lock_store(root)?;
     let _guard = WRITES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -474,8 +485,15 @@ pub(super) struct Sweep {
 /// be listed was never checked, so it counts as a failure; a file that
 /// cannot be read or rewritten is counted, and one that is gone is skipped.
 pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep {
-    // The files are listed under the lock, so nothing lands between the
-    // listing and the rewrites.
+    // The store's lock first, then this process's: nothing lands between
+    // the listing and the rewrites. A store that cannot be locked is one
+    // that could not be checked.
+    let Ok(_lock) = lock_store(root) else {
+        return Sweep {
+            failed: 1,
+            ..Sweep::default()
+        };
+    };
     let _guard = lock_writes();
     let mut failed = 0;
     let files = match scope {
@@ -612,8 +630,7 @@ fn trim_torn_tail(path: &Path) {
 /// written atomically and for this user alone. Fails while the file
 /// cannot be trusted, so a hidden prompt never resurfaces.
 pub(super) fn hide(root: &Path, text: &str) -> io::Result<()> {
-    let lock = hide_lock(root);
-    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = lock_store(root)?;
     let mut keys = hidden_list(root)?;
     let key = identity::tombstone_key(&sha256_hex(identity::identity(text).as_bytes()));
     identity::hide_key(&mut keys, key);
@@ -766,6 +783,10 @@ pub(super) fn compact(root: &Path, cwd: &Path, own: &Path) -> Compacted {
         return Compacted::default();
     }
     let tail: Vec<PathBuf> = tail.iter().map(|file| dir.join(file.name)).collect();
+    // Nothing merges while another lock-taking writer is at the folder.
+    let Ok(_lock) = lock_store(root) else {
+        return Compacted::default();
+    };
     Compacted {
         merged: compact_files(&dir, tail, &hidden),
     }
@@ -1758,6 +1779,68 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             entry_line(1.0, "kept", Some(1.0))
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn key_of(text: &str) -> String {
+        identity::tombstone_key(&sha256_hex(identity::identity(text).as_bytes()))
+    }
+
+    #[test]
+    fn a_hide_waits_for_a_lock_another_process_holds_and_keeps_its_tombstone() {
+        let root = temp("held-lock");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(HIDDEN), "[]").unwrap();
+        // Another process: its own handle to the lock file, held while its
+        // delete writes its tombstone.
+        let other = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(LOCK))
+            .unwrap();
+        other.lock().unwrap();
+        let holder = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let written = format!("[{}]", serde_json::to_string(&key_of("other")).unwrap());
+                replace_private(&root.join(HIDDEN), &written).unwrap();
+                drop(other);
+            })
+        };
+
+        hide(&root, "mine").unwrap();
+
+        holder.join().unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(HIDDEN)).unwrap(),
+            format!(
+                "[{},{}]",
+                serde_json::to_string(&key_of("other")).unwrap(),
+                serde_json::to_string(&key_of("mine")).unwrap()
+            ),
+            "the hide waited, and both tombstones are kept"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_file_is_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp("private-lock");
+        fs::create_dir_all(&root).unwrap();
+
+        drop(lock_store(&root).unwrap());
+
+        let path = root.join(LOCK);
+        assert!(path.is_file(), "the lock lives in the store's root");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
         fs::remove_dir_all(&root).unwrap();
     }
