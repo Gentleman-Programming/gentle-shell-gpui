@@ -545,12 +545,21 @@ fn npm_install_with(
                     // Unix, one without execute permission): take the
                     // folder back so later checks don't put it on the PATH,
                     // and apply the PATH again without it.
-                    let _ = match earlier {
+                    let restored = match earlier {
                         Some(earlier) => std::fs::write(&marker, earlier),
                         None => std::fs::remove_file(&marker),
                     };
                     let _ = resolve();
-                    return Err(words.shell_installed_off_path.clone());
+                    // A marker that couldn't be put back is named, so the
+                    // user can fix it.
+                    return Err(match restored {
+                        Ok(()) => words.shell_installed_off_path.clone(),
+                        Err(e) => format!(
+                            "{}\n{}: {e}",
+                            words.shell_installed_off_path,
+                            marker.display()
+                        ),
+                    });
                 }
             }
         }
@@ -1301,8 +1310,13 @@ mod tests {
         let dir = TempDir::new("gs-npm-relative");
         let toolchain = dir.path.join("toolchain");
         std::fs::create_dir_all(&toolchain).unwrap();
-        // A launcher there, reached through the relative path from here.
-        let relative = PathBuf::from("rel-bin");
+        // A launcher there, reached through the relative path from here, in
+        // a folder only this run of the test owns.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let relative = PathBuf::from(format!("gs-rel-bin-{}-{nanos}", std::process::id()));
         let bin = std::env::current_dir().unwrap().join(&relative);
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(npm_launcher_in(&bin), "").unwrap();

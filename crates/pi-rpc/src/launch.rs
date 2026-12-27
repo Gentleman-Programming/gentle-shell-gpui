@@ -248,7 +248,14 @@ impl LaunchOptions {
 
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
-    let path = || search_path_with(&options.extra_path, &options.trailing_path);
+    let path = |trailing: bool| {
+        let after: &[PathBuf] = if trailing {
+            &options.trailing_path
+        } else {
+            &[]
+        };
+        search_path_with(&options.extra_path, after)
+    };
     let launcher = pick_launcher(&Installs::here(), shell_bin(), || {
         find_on_path_in(path, |path| {
             which::which_in("gentle-shell", Some(path), cwd).ok()
@@ -263,7 +270,7 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
     Ok(launch_spec(
         launcher,
         cwd,
-        path(),
+        path(true),
         options.system_prompt.as_deref(),
         &options.extensions,
     ))
@@ -1451,15 +1458,12 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 /// tailnet caller), not just run.
 pub fn find_program_unaided(name: &str) -> Option<PathBuf> {
     let cwd = std::env::temp_dir();
-    let path = || {
+    let path = |trailing: bool| {
         // Computed first, as `find_program` would.
         let _ = base_path();
         let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let trailing = TRAILING_PATH
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        path_around(&unaided_base(&BASE_PATH), &extra, &trailing)
+        let after = trailing_dirs(trailing);
+        path_around(&unaided_base(&BASE_PATH), &extra, &after)
     };
     find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
 }
@@ -1932,12 +1936,12 @@ fn confirm_base(
 /// `find` on the search PATH; when it finds nothing on a saved login PATH
 /// not yet confirmed, once more on a fresh read of it.
 fn find_on_path<T>(find: impl Fn(&OsString) -> Option<T>) -> Option<T> {
-    find_on_path_in(search_path, find)
+    find_on_path_in(search_path_for, find)
 }
 
 /// [`find_on_path`] on the PATH `path` gives.
 fn find_on_path_in<T>(
-    path: impl Fn() -> OsString,
+    path: impl Fn(bool) -> OsString,
     find: impl Fn(&OsString) -> Option<T>,
 ) -> Option<T> {
     let confirm = || {
@@ -1947,7 +1951,23 @@ fn find_on_path_in<T>(
             .clone();
         confirm_base(&BASE_PATH, file, login_source(), login_path);
     };
-    retry_when_changed(path, confirm, find)
+    find_before_trailing(path, confirm, find)
+}
+
+/// `find` on `path(false)`, the PATH without its trailing folders, as
+/// [`retry_when_changed`] does (a miss confirms the login PATH first); only
+/// then on `path(true)`. A trailing folder is the last resort, so a hit
+/// there must not keep a fresher login PATH, which may hold a launcher the
+/// user prefers, from being read.
+fn find_before_trailing<T>(
+    path: impl Fn(bool) -> OsString,
+    confirm: impl FnOnce(),
+    find: impl Fn(&OsString) -> Option<T>,
+) -> Option<T> {
+    retry_when_changed(|| path(false), confirm, &find).or_else(|| {
+        let whole = path(true);
+        (whole != path(false)).then(|| find(&whole)).flatten()
+    })
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login
@@ -2047,12 +2067,24 @@ fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
 }
 
 fn search_path() -> OsString {
+    search_path_for(true)
+}
+
+/// The search PATH, with its trailing folders or without them.
+fn search_path_for(trailing: bool) -> OsString {
     let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let trailing = TRAILING_PATH
+    search_path_with(&extra, &trailing_dirs(trailing))
+}
+
+/// The folders [`set_trailing_path`] gave, or none.
+fn trailing_dirs(trailing: bool) -> Vec<PathBuf> {
+    if !trailing {
+        return Vec::new();
+    }
+    TRAILING_PATH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    search_path_with(&extra, &trailing)
+        .clone()
 }
 
 /// The login PATH with `extra` first and `trailing` last.
@@ -2678,6 +2710,45 @@ mod tests {
         );
         assert_eq!(missing, None);
         assert_eq!(looked.get(), 1, "an unchanged PATH is searched once");
+    }
+
+    /// A trailing folder is searched last: a launcher found only there still
+    /// lets a miss on the saved login PATH read the fresh one first, which
+    /// may hold the launcher the user prefers.
+    #[test]
+    fn a_trailing_match_waits_for_the_fresh_login_path() {
+        use std::cell::RefCell;
+        let base = RefCell::new("/saved/bin".to_owned());
+        let path = |trailing: bool| {
+            let mut dirs = base.borrow().clone();
+            if trailing {
+                dirs.push_str(":/old/bin");
+            }
+            OsString::from(dirs)
+        };
+        let find = |dirs: &OsString| {
+            let dirs = dirs.to_str().unwrap();
+            ["/new/bin", "/old/bin"]
+                .into_iter()
+                .find(|dir| dirs.split(':').any(|d| d == *dir))
+        };
+        let found = find_before_trailing(path, || *base.borrow_mut() = "/new/bin".into(), find);
+        assert_eq!(found, Some("/new/bin"), "the fresh login PATH wins");
+
+        let base = RefCell::new("/usr/bin".to_owned());
+        let path = |trailing: bool| {
+            let mut dirs = base.borrow().clone();
+            if trailing {
+                dirs.push_str(":/old/bin");
+            }
+            OsString::from(dirs)
+        };
+        let found = find_before_trailing(path, || {}, find);
+        assert_eq!(
+            found,
+            Some("/old/bin"),
+            "and the trailing folder is still the fallback"
+        );
     }
 
     /// The first launch (or one with a login PATH saved for another shell)
