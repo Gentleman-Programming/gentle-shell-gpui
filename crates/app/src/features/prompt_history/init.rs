@@ -147,10 +147,19 @@ fn migrate_locked(root: &Path, agent: &Path) -> io::Result<usize> {
     if collected.is_empty() {
         return Ok(0);
     }
-    // A prompt deleted before is not brought back by its legacy copy.
-    if let Hidden::Trusted(hidden) = store::read_hidden(root) {
-        collected.retain(|entry| !store::is_hidden(&hidden, &entry.text));
-    }
+    // A prompt deleted before is not brought back by its legacy copy, and
+    // a list nobody can trust stops the migration here: writing the seed
+    // and archiving the array now would bring deleted prompts back for
+    // good. The files stay for a launch that can read the list.
+    let hidden = match store::read_hidden(root) {
+        Hidden::Trusted(hidden) => hidden,
+        Hidden::Untrusted => {
+            return Err(io::Error::other(
+                "the hide list cannot be read, so nothing moves",
+            ));
+        }
+    };
+    collected.retain(|entry| !store::is_hidden(&hidden, &entry.text));
     if collected.is_empty() {
         return Ok(0);
     }
@@ -433,6 +442,51 @@ mod tests {
             fs::read_dir(&root).unwrap().count(),
             0,
             "the lock is gone all the same"
+        );
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&agent).unwrap();
+    }
+
+    #[test]
+    fn a_hide_list_nobody_can_trust_stops_the_migration_before_anything_moves() {
+        let root = temp("distrust-root");
+        let agent = temp("distrust-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let legacy = r#"["deleted before", "kept"]"#;
+        fs::write(agent.join(LEGACY_ARRAY), legacy).unwrap();
+        fs::write(root.join("hidden.json"), "{}").unwrap();
+
+        assert!(migrate(&root, &agent).is_err(), "not trusted, not migrated");
+        assert!(
+            !root.join(GLOBAL_SEED).exists(),
+            "no seed: a deleted prompt would be in it"
+        );
+        assert_eq!(
+            fs::read_to_string(agent.join(LEGACY_ARRAY)).unwrap(),
+            legacy,
+            "the legacy array is left for a trusted list"
+        );
+        assert!(!agent.join("editor-history.json.imported").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "the lock is gone");
+
+        // Once the list can be trusted again, the migration runs and the
+        // prompt deleted before stays out.
+        fs::write(
+            root.join("hidden.json"),
+            serde_json::to_string(&["deleted before"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrate(&root, &agent).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(root.join(GLOBAL_SEED)).unwrap(),
+            store::entry_line(1.0, "kept", None),
+            "only the prompt that was not deleted"
+        );
+        assert!(
+            !agent.join(LEGACY_ARRAY).exists()
+                && agent.join("editor-history.json.imported").exists(),
+            "archived only now"
         );
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&agent).unwrap();
