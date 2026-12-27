@@ -10,7 +10,7 @@
 //! install its launcher hands down, which is how that process learns
 //! whether it is bundled.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gentle_core::prompt_history::roots::{self, Roots, Stores};
 
@@ -26,6 +26,20 @@ pub(super) fn resolve() -> Roots {
         |name| backend.env(name),
         &config,
     )
+}
+
+/// Where the extension's own rule keeps the preference in the app's
+/// environment (`~/.pi/gentle-ai` unless a variable or a bundled install
+/// says otherwise): the second copy the switch writes, for every reader of it.
+pub(super) fn extension_config() -> PathBuf {
+    let backend = pi_rpc::backend();
+    with_env(
+        &backend.home,
+        backend.prefix.as_deref(),
+        |name| backend.env(name),
+        roots::resolve,
+    )
+    .config
 }
 
 /// The two stores the app reads: Pi's and the one under the agent home

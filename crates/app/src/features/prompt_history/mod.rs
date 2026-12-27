@@ -62,12 +62,18 @@ pub fn capture_notice_key(setting: &Resolution) -> Option<&'static str> {
     })
 }
 
-/// Turn capture on or off and save it, as the TUI's Customize does. A
-/// malformed or unreadable preference is left as it is, and the error
-/// names the file to fix or remove.
+/// Turn capture on or off and save it, as the TUI's Customize does, in
+/// every folder the preference is read from: the launcher's config and
+/// where the extension's own rule keeps it. A missing file is created; a
+/// malformed or unreadable one in either is left as it is, nothing is
+/// written, and the error names the file to fix or remove.
 pub fn set_enabled(enabled: bool) -> io::Result<()> {
     let choice = if enabled { Policy::On } else { Policy::Off };
-    policy::write(&roots::resolve().config, choice)
+    policy::write_everywhere(
+        &roots::resolve().config,
+        &[roots::extension_config()],
+        choice,
+    )
 }
 
 /// The prompts a scope lists, drained from the store; it reads files, so/// the caller keeps it off the UI thread.

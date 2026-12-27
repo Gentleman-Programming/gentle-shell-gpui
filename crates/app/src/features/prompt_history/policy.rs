@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gentle_core::prompt_history::policy::{self, Policy, Preference, Resolution};
 
@@ -32,6 +32,7 @@ pub(super) fn resolve_with(config: &Path, environment: Option<&str>) -> Resoluti
 /// file next to it that takes its place by a rename, for this user alone.
 /// A malformed or unreadable preference is reported and never rewritten:
 /// fix or remove the file by hand.
+#[cfg(test)]
 pub(super) fn write(config: &Path, choice: Policy) -> io::Result<()> {
     if resolve_with(config, None).malformed {
         return Err(io::Error::other(format!(
@@ -44,6 +45,38 @@ pub(super) fn write(config: &Path, choice: Policy) -> io::Result<()> {
         &policy::serialize_preference(choice),
     )
 }
+/// Save the preference in `config` and then in every folder of `others`,
+/// once each: the launcher keeps one copy and the extension's own rule
+/// another, and the switch must leave them saying the same thing. A file
+/// that is missing is created; a malformed or unreadable one in any of the
+/// folders is reported first and nothing is written anywhere.
+pub(super) fn write_everywhere(
+    config: &Path,
+    others: &[PathBuf],
+    choice: Policy,
+) -> io::Result<()> {
+    let mut folders: Vec<&Path> = vec![config];
+    for other in others {
+        if !folders.contains(&other.as_path()) {
+            folders.push(other);
+        }
+    }
+    for folder in &folders {
+        if resolve_with(folder, None).malformed {
+            return Err(io::Error::other(format!(
+                "{} is malformed or unreadable; it is left as it is",
+                folder.join(policy::FILE).display()
+            )));
+        }
+    }
+    for folder in folders {
+        super::replace_private(
+            &folder.join(policy::FILE),
+            &policy::serialize_preference(choice),
+        )?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -53,6 +86,81 @@ mod tests {
 
     fn config(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("gs-history-policy-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn the_switch_writes_the_preference_in_every_folder() {
+        let base = config("everywhere");
+        let _ = fs::remove_dir_all(&base);
+        let launcher = base.join("gentle-ai");
+        let extension = base.join("pi-gentle-ai");
+        fs::create_dir_all(&launcher).unwrap();
+
+        write_everywhere(&launcher, std::slice::from_ref(&extension), Policy::On).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(launcher.join(policy::FILE)).unwrap(),
+            policy::serialize_preference(Policy::On)
+        );
+        assert_eq!(
+            fs::read_to_string(extension.join(policy::FILE)).unwrap(),
+            policy::serialize_preference(Policy::On),
+            "the other folder, created when missing, says the same"
+        );
+        write_everywhere(&launcher, std::slice::from_ref(&extension), Policy::Off).unwrap();
+        assert_eq!(
+            fs::read_to_string(extension.join(policy::FILE)).unwrap(),
+            policy::serialize_preference(Policy::Off)
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_file_in_any_folder_keeps_every_file_as_it_was() {
+        let base = config("everywhere-malformed");
+        let _ = fs::remove_dir_all(&base);
+        let launcher = base.join("gentle-ai");
+        let extension = base.join("pi-gentle-ai");
+        fs::create_dir_all(&launcher).unwrap();
+        fs::create_dir_all(&extension).unwrap();
+        write(&launcher, Policy::Off).unwrap();
+        fs::write(extension.join(policy::FILE), "{not the preference").unwrap();
+
+        let error =
+            write_everywhere(&launcher, std::slice::from_ref(&extension), Policy::On).unwrap_err();
+
+        assert!(
+            error.to_string().contains(&extension.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(launcher.join(policy::FILE)).unwrap(),
+            policy::serialize_preference(Policy::Off),
+            "the sound file is not changed"
+        );
+        assert_eq!(
+            fs::read_to_string(extension.join(policy::FILE)).unwrap(),
+            "{not the preference",
+            "the malformed file is not rewritten"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn one_folder_named_twice_is_written_once() {
+        let base = config("everywhere-same");
+        let _ = fs::remove_dir_all(&base);
+        let launcher = base.join("gentle-ai");
+        fs::create_dir_all(&launcher).unwrap();
+
+        write_everywhere(&launcher, std::slice::from_ref(&launcher), Policy::On).unwrap();
+
+        assert_eq!(
+            fs::read_dir(&launcher).unwrap().count(),
+            1,
+            "one file, no temporary left"
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
