@@ -610,7 +610,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let machine = agent.machine.as_str();
-        let started = match remote::start_session(machine, cwd, cx) {
+        let started = match remote::start_there(machine, cwd, cx) {
             Ok(started) => started,
             Err(why) => return answer.send(Err(why)),
         };

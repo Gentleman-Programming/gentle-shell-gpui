@@ -47,6 +47,7 @@ mod history;
 mod host;
 mod hub;
 mod images;
+mod intercom;
 mod local;
 mod login;
 mod notify;
@@ -63,6 +64,7 @@ mod tailnet;
 #[cfg(unix)]
 mod terminal;
 mod theme;
+mod uploads;
 mod web;
 
 use std::process::ExitCode;
