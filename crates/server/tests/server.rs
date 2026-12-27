@@ -12940,14 +12940,11 @@ fn the_reads_after_a_wake_do_not_move_where_an_agents_panes_open() {
         ))
         .unwrap();
     assert_eq!(next(&other, "response")["id"], "r1");
-    other
-        .send(&relay::desktop(
-            &session,
-            "r2",
-            &json!({"requestId": "d1", "method": "capabilities", "params": {}}).to_string(),
-        ))
-        .unwrap();
-    assert_eq!(next(&other, "response")["id"], "r2");
+    for (id, method) in [("r2", "capabilities"), ("r3", "voice_status")] {
+        let payload = json!({"requestId": id, "method": method, "params": {}}).to_string();
+        other.send(&relay::desktop(&session, id, &payload)).unwrap();
+        assert_eq!(next(&other, "response")["id"], id);
+    }
 
     let split = gentle_pane(
         &scratch,
