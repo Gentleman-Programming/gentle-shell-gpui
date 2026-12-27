@@ -9,6 +9,7 @@ use anyhow::Result;
 use gpui_kit::component::input::{
     BufferPoint, DisplayPoint, InlineToken, InputContent, Position, RopeExt as _,
 };
+use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use serde_json::json;
 
@@ -47,6 +48,17 @@ fn no_arguments(name: &str, cx: &App) -> String {
     )
 }
 
+/// The shell command in what follows a message's first `!`, and whether its
+/// output stays out of context. Pi's TUI convention: `!cmd` shares it, `!!cmd`
+/// does not. `None` without a command.
+pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
+    let (command, exclude) = match text.strip_prefix('!') {
+        Some(rest) => (rest.trim(), true),
+        None => (text.trim(), false),
+    };
+    (!command.is_empty()).then_some((command, exclude))
+}
+
 impl SessionView {
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
@@ -55,6 +67,16 @@ impl SessionView {
         if self.fork_pending {
             let waiting = language::text(cx, "session.submit.fork_pending");
             self.note(waiting, cx);
+            return;
+        }
+        // A send while recording cuts the transcription: the recognized text
+        // commits over the provisional region and submits once its decode
+        // lands. A second send while the cut awaits starts nothing.
+        if self.desktop.voice().recording() {
+            self.voice_send_cut(cx);
+            return;
+        }
+        if self.voice_send_pending {
             return;
         }
         let typed = self.composer.read(cx).value().trim().to_string();
@@ -232,6 +254,12 @@ impl SessionView {
     /// sends is what is on screen, which [`after_check`] guarantees is what the
     /// press asked for.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An edit of a queued message waits for `clear_queue`: a send now
+        // could queue ahead of the messages it queues again, so the draft
+        // stays, unsent, for another Enter once the edit is done.
+        if self.edit_waiting() {
+            return;
+        }
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);
@@ -286,34 +314,50 @@ impl SessionView {
         }
     }
 
-    /// Pi's TUI convention: `!cmd` runs and shares output, `!!cmd` keeps it
-    /// out of context. `command` is what follows the first `!`.
-    fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
-        let (command, exclude) = match command.strip_prefix('!') {
-            Some(rest) => (rest.trim().to_string(), true),
-            None => (command.trim().to_string(), false),
-        };
-        if command.is_empty() {
-            return;
+    /// [`Self::run_text`], telling what became of it
+    /// ([`SessionEvent::Settled`]): at once when nothing went to the agent.
+    pub(super) fn run_from_outside(&mut self, text: String, cx: &mut Context<Self>) {
+        self.from_outside = true;
+        self.run_text(text.clone(), cx);
+        if std::mem::take(&mut self.from_outside) {
+            cx.emit(SessionEvent::Settled {
+                text,
+                refused: None,
+            });
         }
-        let index = self.transcript.start_shell(command.clone());
+    }
+
+    /// `command` is what follows the first `!`.
+    fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
+        let typed = command;
+        let Some((command, exclude)) = shell_command(typed) else {
+            return;
+        };
+        let outside = std::mem::take(&mut self.from_outside).then(|| format!("!{typed}"));
+        let command = command.to_string();
+        let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
-            move |this, result, _| {
+            move |this, result, cx| {
+                if let Some(text) = outside {
+                    let refused = this.refusal(&result);
+                    cx.emit(SessionEvent::Settled { text, refused });
+                }
                 this.active_shell = None;
                 match result {
-                    Ok(data) => this.transcript.finish_shell(
+                    Ok(data) => this.live_transcript().finish_shell(
                         index,
                         data["exitCode"].as_i64(),
                         data["output"].as_str().map(str::to_string),
                     ),
                     Err(error) => {
-                        this.transcript
-                            .finish_shell(index, None, Some(format!("{error:#}")))
+                        let error = format!("{error:#}");
+                        this.live_transcript().reject_shell(index, error)
                     }
                 }
+                this.bound_live_history(cx);
             },
         );
     }
@@ -440,6 +484,9 @@ impl SessionView {
             builtins::Builtin::Reload => self.reload(cx),
             builtins::Builtin::Web(url) => self.open_web(url, cx),
             builtins::Builtin::UiTemplate(name) => self.ui_template(&name, cx),
+            // The pane's own ×: the same close, with its confirmations and
+            // its undo window.
+            builtins::Builtin::Exit => cx.emit(SessionEvent::CloseRequested),
         }
     }
 
@@ -655,6 +702,124 @@ impl SessionView {
         self.type_token(Kind::Pasted, self.pasted.len(), window, cx);
         cx.notify();
         true
+    }
+
+    /// Commit the finished decode into the draft: over the provisional
+    /// region while voice owns it, else at the cursor. A long transcript
+    /// keeps the paste path's chip semantics. Returns whether text was
+    /// committed; an empty outcome removes the provisional and notifies.
+    /// Never sends by itself — the caller decides.
+    pub(super) fn commit_dictation(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if text.is_empty() {
+            self.voice_remove_provisional(window, cx);
+            let note = language::text(cx, "session.voice.error.no_speech");
+            self.toast(Notification::warning(note), cx);
+            return false;
+        }
+        let region = self.voice_provisional_range(cx);
+        self.voice_provisional = None;
+        self.voice_writing = true;
+        if attachments::is_long_paste(&text) {
+            if let Some((start, len)) = region {
+                // The chip replaces exactly the region voice owned.
+                self.pasted.push(attachments::PastedText::new(text));
+                let n = self.pasted.len();
+                self.composer.update(cx, |state, cx| {
+                    state.set_selected_range(start..start + len, cx);
+                    if state
+                        .replace_with_token(chip(Kind::Pasted, n), window, cx)
+                        .is_err()
+                    {
+                        state.replace(attachments::token(Kind::Pasted, n), window, cx);
+                    }
+                    state.insert(" ", window, cx);
+                });
+            } else {
+                self.paste_text(text, window, cx);
+            }
+        } else {
+            self.composer.update(cx, |state, cx| {
+                if let Some((start, len)) = region {
+                    state.set_selected_range(start..start + len, cx);
+                    state.replace(text, window, cx);
+                } else {
+                    state.insert(text, window, cx);
+                }
+            });
+        }
+        self.voice_done_writing(cx);
+        cx.notify();
+        true
+    }
+
+    /// Write a live partial into the draft: the first inserts at the cursor
+    /// and starts the provisional region; each later one replaces exactly
+    /// that region. A region the user edited into is detached, never
+    /// clobbered: the partial inserts at the cursor instead.
+    pub(super) fn voice_write_partial(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let region = self.voice_provisional_range(cx);
+        if region.is_none() {
+            self.voice_provisional = None;
+        }
+        let cursor = self.composer.read(cx).cursor();
+        self.voice_writing = true;
+        self.composer.update(cx, |state, cx| {
+            if let Some((start, len)) = region {
+                state.set_selected_range(start..start + len, cx);
+                state.replace(text.clone(), window, cx);
+            } else {
+                state.insert(text.clone(), window, cx);
+            }
+        });
+        self.voice_done_writing(cx);
+        let start = region.map_or(cursor, |(start, _)| start);
+        self.voice_provisional = Some(super::voice::Provisional {
+            start,
+            len: text.len(),
+            text,
+        });
+        cx.notify();
+    }
+
+    /// Remove the provisional region from the draft, leaving every other
+    /// byte as it was. A detached or mismatched region is left as-is.
+    pub(super) fn voice_remove_provisional(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provisional) = self.voice_provisional.take() else {
+            return;
+        };
+        let value = self.composer.read(cx).value();
+        let end = provisional.start + provisional.len;
+        if value.get(provisional.start..end) != Some(provisional.text.as_str()) {
+            return;
+        }
+        self.voice_writing = true;
+        self.composer.update(cx, |state, cx| {
+            state.set_selected_range(provisional.start..end, cx);
+            state.replace("", window, cx);
+        });
+        self.voice_done_writing(cx);
+        cx.notify();
+    }
+
+    /// The tracked region, verified against the draft's current text: a
+    /// user edit inside (or before) it no longer matches, and the tracking
+    /// detaches instead of ever clobbering their text.
+    fn voice_provisional_range(&self, cx: &App) -> Option<(usize, usize)> {
+        let provisional = self.voice_provisional.as_ref()?;
+        let value = self.composer.read(cx).value();
+        let end = provisional.start + provisional.len;
+        (value.get(provisional.start..end) == Some(provisional.text.as_str()))
+            .then_some((provisional.start, provisional.len))
     }
 
     /// Type attachment `n`'s token of `kind` at the cursor as its chip,

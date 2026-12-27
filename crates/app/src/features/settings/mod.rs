@@ -197,6 +197,12 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder(crate::shared::language::text(cx, "settings.nav.find"))
         });
+        // The screen takes the keyboard as it opens: typing searches it. A
+        // narrow window draws no search until its category picker opens, so
+        // the workspace keeps the keyboard there (`show_overlay`).
+        if !view::compact(window) {
+            settings_search.update(cx, |state, cx| state.focus(window, cx));
+        }
         let settings_search_subscription = cx.subscribe(
             &settings_search,
             |this, input, event: &InputEvent, cx| match event {
@@ -433,6 +439,12 @@ impl SettingsView {
         self.files_sidebar
     }
 
+    /// The rail's search field, which takes the keyboard when the screen
+    /// opens wide enough to draw it.
+    pub fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.settings_search.focus_handle(cx)
+    }
+
     #[cfg(test)]
     pub fn sidebar_compact(&self) -> bool {
         self.sidebar_compact
@@ -540,6 +552,7 @@ impl SettingsView {
     /// serve.
     fn reload_with(&mut self, refresh_updates: bool, cx: &mut Context<Self>) {
         self.ask_shell_status(cx);
+        let refresh_updates = self.follow_runs_on(refresh_updates, cx).retry;
         let shell_updates = self.ask_update_status(refresh_updates, cx);
         if !shell_updates {
             self.shell_updates.status = None;

@@ -25,6 +25,39 @@ fn sidebar_surface(side: Side, edge: Hsla, content: impl IntoElement) -> Div {
         .child(content)
 }
 
+/// While a screen is open, an invisible cover over the title bar's tabs and
+/// buttons: nothing there takes a click, hover or scroll (#1179). The window
+/// controls beside it stay usable, and the cover still moves the window as
+/// the bar does: Windows asks for its caption area, and elsewhere a press
+/// followed by a move starts the move.
+fn title_bar_cover(window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let pressed = window.use_keyed_state("title-bar-cover", cx, |_, _| false);
+    div()
+        .id("title-bar-cover")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, {
+            let pressed = pressed.clone();
+            move |_, _, cx| pressed.write(cx, true)
+        })
+        .on_mouse_down_out({
+            let pressed = pressed.clone();
+            move |_, _, cx| pressed.write(cx, false)
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let pressed = pressed.clone();
+            move |_, _, cx| pressed.write(cx, false)
+        })
+        .on_mouse_move(move |_, window, cx| {
+            if *pressed.read(cx) {
+                pressed.write(cx, false);
+                window.start_window_move();
+            }
+        })
+}
+
 fn drag_saved_width(
     action: Option<gentle_core::workspaces::SidebarDrag>,
     pointer: f32,
@@ -47,12 +80,15 @@ impl Workspace {
     /// which opens Configuration on Remote access.
     fn render_host_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let address = crate::features::remote::listening(cx)?;
+        let label = language::text(cx, "workspace.remote.host_chip");
         let tip: SharedString = language::text(cx, "workspace.remote.host_tip")
             .replace("{}", &address.to_string())
             .into();
         Some(
             div()
                 .id("remote-host-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .debug_selector(|| "remote-host-chip".into())
                 .flex_none()
                 .cursor_pointer()
@@ -60,10 +96,8 @@ impl Workspace {
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)))
-                .child(ui::chip(
-                    language::text(cx, "workspace.remote.host_chip"),
-                    ui::info(),
-                ))
+                .child(ui::chip(label, ui::info()))
+                .test_support()
                 .into_any_element(),
         )
     }
@@ -221,6 +255,16 @@ impl Render for Workspace {
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
+        // A workspace restored with no tabs has no pane to take the keyboard and
+        // never passes through `activate`, so the window is left with nothing
+        // focused: the leader's guide opens (it is a window-level interceptor)
+        // but every choice is dispatched along an empty focus path and dropped.
+        // Take the root handle here, once, until a pane or an overlay does — the
+        // same handle a switch into an empty workspace and a closed last tab
+        // already focus.
+        if self.tab().is_none() && window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.
@@ -260,7 +304,7 @@ impl Render for Workspace {
         } else {
             None
         };
-        // First-run screens keep their original full-window presentation.
+        // First-run screens dim the rails too, with a scrim of their own.
         let workspace_modal = agents_session.is_some()
             || self.overlay.as_ref().is_some_and(|(overlay, _)| {
                 !matches!(overlay, Overlay::Onboarding(_) | Overlay::Welcome(_))
@@ -279,9 +323,21 @@ impl Render for Workspace {
         let (files_width, files_gap) = geometry.files;
         let right_overlay =
             self.sidebar_visible && plan.overlay == Some(responsive::Auxiliary::Right);
-        let maximized = self.maximized_browser(cx);
+        if files_width > 0. && !files_moving {
+            let motion = &mut self.files_sidebar_motion;
+            motion.settled_at = motion.requested_at;
+            motion.turned_on = false;
+        }
+        // The Command center hides the web pages, and the tools not asked for
+        // there (the plan leaves them out).
+        let at_home = self.home.is_some();
+        let maximized = if at_home {
+            None
+        } else {
+            self.maximized_browser(cx)
+        };
         let browser_pane_zoom = self.browser_pane_zoom();
-        let show_other_cards = maximized.is_none() && browser_pane_zoom.is_none();
+        let show_other_cards = !at_home && maximized.is_none() && browser_pane_zoom.is_none();
         let active_overlay = plan.overlay.filter(|kind| match kind {
             responsive::Auxiliary::Right => self.sidebar_visible,
             responsive::Auxiliary::Browser => show_other_cards,
@@ -289,6 +345,10 @@ impl Render for Workspace {
         });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
+        // The tool isn't drawn from this frame on.
+        if self.files_sidebar_motion.suspended {
+            self.refocus_after_sidebar_hide(window, cx);
+        }
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
         let floating_left =
             responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
@@ -319,7 +379,9 @@ impl Render for Workspace {
         let covered = self.covered(agents_session.is_some(), window, cx);
         // Toasts draw over the pages as well; they don't end pane mode or
         // the leader guide, so they only count for the native views.
-        let pages_covered = covered || !window.notifications(cx).is_empty();
+        let devices_covered = covered || !window.notifications(cx).is_empty();
+        let pages_covered = devices_covered || at_home;
+        let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
         let away = covered || active_overlay.is_some() || !window.is_window_active();
@@ -332,6 +394,30 @@ impl Render for Workspace {
             && let Some(id) = self.focused_pane()
         {
             self.read_notices_of(id, cx);
+        }
+        if !at_home && let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.hidden(cx));
+        }
+        crate::features::session::command_center::command_center_shows(
+            at_home && self.overlay.is_none(),
+            window,
+            cx,
+        );
+        // The pane on screen is seen: its "done, unseen" mark goes before
+        // the chrome is built from the snapshots (issue #586). Not while a
+        // screen, dialog, floating terminal, floating sidebar or maximized
+        // card covers it: the mark waits until it shows again. Every run it
+        // ended is seen too, so a later read doesn't mark it again.
+        if !away
+            && !self.card_maximized(cx)
+            && let Some(pane) = self
+                .seen_pane(window, cx)
+                .and_then(|id| self.panes.get_mut(&id))
+        {
+            pane.done_unseen = false;
+            if let Some(session) = &pane.session {
+                pane.seen_run = session.read(cx).last_finished().0;
+            }
         }
         // The leader guide keeps its own focus; anything that covers the
         // window or takes focus away cancels it (Esc handled in the guide).
@@ -347,7 +433,8 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = pages_covered
+            let concealed = devices_covered
+                || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
@@ -361,7 +448,7 @@ impl Render for Workspace {
         let (devices_docked, devices_floating, devices_overlay) = {
             let panel = self.devices.read(cx);
             let docked = panel.mode() == crate::shared::floating::Mode::Docked;
-            let visible = panel.visible() && !panel.responsive_suspended();
+            let visible = !home_hides_devices && panel.visible() && !panel.responsive_suspended();
             (
                 visible && docked,
                 visible && !docked && !panel.responsive_floating(),
@@ -415,7 +502,7 @@ impl Render for Workspace {
             .capture_any_mouse_down(|_, window, _| {
                 crate::features::browser::reclaim_keyboard(window)
             })
-            .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_tab)))
             .on_action(cx.listener(Self::on_open_remote_session))
             .on_action(cx.listener(Self::on_browse_machine))
             .on_action(cx.listener(Self::on_show_in_pane))
@@ -426,71 +513,91 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_ask_agent))
             .on_action(cx.listener(Self::on_open_terminal_at))
             .on_action(cx.listener(Self::on_open_machine_terminal))
-            .on_action(cx.listener(Self::on_new_terminal_tab))
-            .on_action(cx.listener(Self::on_new_canvas_tab))
-            .on_action(cx.listener(Self::on_close_tab))
-            .on_action(cx.listener(Self::on_next_tab))
-            .on_action(cx.listener(Self::on_prev_tab))
-            .on_action(cx.listener(Self::on_activate_tab1))
-            .on_action(cx.listener(Self::on_activate_tab2))
-            .on_action(cx.listener(Self::on_activate_tab3))
-            .on_action(cx.listener(Self::on_activate_tab4))
-            .on_action(cx.listener(Self::on_activate_tab5))
-            .on_action(cx.listener(Self::on_activate_tab6))
-            .on_action(cx.listener(Self::on_activate_tab7))
-            .on_action(cx.listener(Self::on_activate_tab8))
-            .on_action(cx.listener(Self::on_activate_tab9))
-            .on_action(cx.listener(Self::on_next_workspace))
-            .on_action(cx.listener(Self::on_prev_workspace))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_canvas_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_close_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_next_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_prev_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab1)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab2)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab3)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab4)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab5)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab6)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab7)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab8)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab9)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_next_workspace)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_prev_workspace)))
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace1, w, cx| this.go_to_workspace(1, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace1, w, cx| {
+                    this.go_to_workspace(1, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace2, w, cx| this.go_to_workspace(2, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace2, w, cx| {
+                    this.go_to_workspace(2, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace3, w, cx| this.go_to_workspace(3, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace3, w, cx| {
+                    this.go_to_workspace(3, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace4, w, cx| this.go_to_workspace(4, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace4, w, cx| {
+                    this.go_to_workspace(4, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace5, w, cx| this.go_to_workspace(5, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace5, w, cx| {
+                    this.go_to_workspace(5, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace6, w, cx| this.go_to_workspace(6, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace6, w, cx| {
+                    this.go_to_workspace(6, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace7, w, cx| this.go_to_workspace(7, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace7, w, cx| {
+                    this.go_to_workspace(7, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace8, w, cx| this.go_to_workspace(8, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace8, w, cx| {
+                    this.go_to_workspace(8, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace9, w, cx| this.go_to_workspace(9, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace9, w, cx| {
+                    this.go_to_workspace(9, w, cx)
+                })),
             )
-            .on_action(cx.listener(Self::on_next_agent))
-            .on_action(cx.listener(Self::on_prev_agent))
-            .on_action(cx.listener(Self::on_focus_composer))
-            .on_action(cx.listener(Self::on_focus_files))
-            .on_action(cx.listener(Self::on_focus_changes))
-            .on_action(cx.listener(Self::on_split_right))
-            .on_action(cx.listener(Self::on_tile_pane))
-            .on_action(
-                cx.listener(|this, _: &TogglePaneZoom, window, cx| {
-                    this.toggle_pane_zoom(window, cx)
-                }),
-            )
-            .on_action(cx.listener(Self::on_split_down))
-            .on_action(cx.listener(Self::on_new_agent_pane))
-            .on_action(cx.listener(Self::on_new_terminal_pane))
+            .on_action(cx.listener(Self::behind_screen(Self::on_next_agent)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_prev_agent)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_composer)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_files)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_changes)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_right)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_tile_pane)))
+            .on_action(cx.listener(Self::behind_screen(
+                |this, _: &TogglePaneZoom, window, cx| this.toggle_pane_zoom(window, cx),
+            )))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_down)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_agent_pane)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_pane)))
             .on_action(cx.listener(Self::on_close_pane))
-            .on_action(cx.listener(Self::on_reopen_closed))
-            .on_action(cx.listener(Self::on_focus_next_pane))
-            .on_action(cx.listener(Self::on_focus_prev_pane))
-            .on_action(cx.listener(Self::on_toggle_sidebar))
-            .on_action(cx.listener(Self::on_toggle_compact_sidebar))
+            .on_action(cx.listener(Self::behind_screen(Self::on_reopen_closed)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_continue_last_session)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_next_pane)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_prev_pane)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_toggle_compact_sidebar)))
             .on_action(cx.listener(Self::on_browse_tabs))
+            .on_action(cx.listener(Self::behind_screen(
+                |this, _: &ShowCommandCenter, window, cx| this.toggle_command_center(window, cx),
+            )))
             .on_action(cx.listener(Self::on_open_providers))
             .on_action(cx.listener(Self::on_open_sessions))
             .on_action(cx.listener(Self::on_open_palette))
@@ -498,18 +605,18 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
-            .on_action(cx.listener(Self::on_focus_pane_left))
-            .on_action(cx.listener(Self::on_focus_pane_right))
-            .on_action(cx.listener(Self::on_focus_pane_up))
-            .on_action(cx.listener(Self::on_focus_pane_down))
-            .on_action(cx.listener(Self::on_resize_pane_left))
-            .on_action(cx.listener(Self::on_resize_pane_right))
-            .on_action(cx.listener(Self::on_resize_pane_up))
-            .on_action(cx.listener(Self::on_resize_pane_down))
-            .on_action(cx.listener(Self::on_split_left))
-            .on_action(cx.listener(Self::on_split_up))
-            .on_action(cx.listener(Self::on_toggle_pane_mode))
-            .on_action(cx.listener(Self::on_exit_pane_mode))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_left)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_right)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_up)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_down)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_left)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_right)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_up)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_down)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_left)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_up)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_toggle_pane_mode)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_exit_pane_mode)))
             .key_context(if self.pane_mode {
                 "GentleWorkspace pane_mode"
             } else {
@@ -586,6 +693,7 @@ impl Render for Workspace {
                             .pr_2()
                             .gap_3()
                             .justify_between()
+                            .relative()
                             .child(
                                 h_flex()
                                     .id("title-bar-chip-strip")
@@ -602,6 +710,15 @@ impl Render for Workspace {
                                             this.open_empty_area_menu(event.position, window, cx);
                                         }),
                                     )
+                                    .when(horizontal_tabs, |row| {
+                                        row.child(self.command_center_entry(
+                                            command_center::Entry::Title {
+                                                named: window_px_at_100
+                                                    >= command_center::TITLE_NAME_MIN_WIDTH,
+                                            },
+                                            cx,
+                                        ))
+                                    })
                                     .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
@@ -685,6 +802,8 @@ impl Render for Workspace {
                                             d.child(
                                                 div()
                                                     .id("app-update-pill")
+                                                    .role(Role::Button)
+                                                    .aria_label(label.clone())
                                                     .cursor_pointer()
                                                     .hover(|s| s.opacity(0.8))
                                                     .tooltip(move |window, cx| {
@@ -696,7 +815,8 @@ impl Render for Workspace {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.open_app_updates(window, cx)
                                                     }))
-                                                    .child(ui::chip(label, ui::accent())),
+                                                    .child(ui::chip(label, ui::accent()))
+                                                    .test_support(),
                                             )
                                         },
                                     )
@@ -748,15 +868,15 @@ impl Render for Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::SquareTerminal))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(
+                                            .action_tooltip(
+                                                language::text(
                                                     cx,
                                                     "workspace.floating_terminal.open",
                                                 ),
                                                 &ToggleFloatingTerminal,
                                                 None,
                                                 cx,
-                                            ))
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_toggle_floating_terminal(
                                                     &ToggleFloatingTerminal,
@@ -770,12 +890,12 @@ impl Render for Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::Command))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(cx, "workspace.palette.commands"),
+                                            .action_tooltip(
+                                                language::text(cx, "workspace.palette.commands"),
                                                 &OpenPalette,
                                                 None,
                                                 cx,
-                                            ))
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_open_palette(&OpenPalette, window, cx)
                                             })),
@@ -799,8 +919,8 @@ impl Render for Workspace {
                                                         IconName::PanelRightOpen
                                                     },
                                                 ))
-                                                .tooltip(ui::with_action_keys(
-                                                    &language::text(
+                                                .action_tooltip(
+                                                    language::text(
                                                         cx,
                                                         if self.sidebar_visible
                                                             && !self.files_sidebar_motion.suspended
@@ -813,13 +933,16 @@ impl Render for Workspace {
                                                     &ToggleSidebar,
                                                     None,
                                                     cx,
-                                                ))
+                                                )
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.request_sidebar(window, cx)
                                                 })),
                                         )
                                     }),
-                            ),
+                            )
+                            .when(self.overlay.is_some(), |bar| {
+                                bar.child(title_bar_cover(window, cx))
+                            }),
                     ),
             )
             .child(
@@ -858,6 +981,12 @@ impl Render for Workspace {
                                 .flex_none()
                                 .h_full()
                                 .relative()
+                                // The sidebar holds no selectable text: a press
+                                // here must not start a window text selection that
+                                // follows the pointer over the conversation (#884).
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    gpui_kit::base::GlobalState::suppress_text_selection(cx)
+                                })
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -977,6 +1106,7 @@ impl Render for Workspace {
                                 .child(
                                     h_flex().flex_none().justify_end().px_1().child(
                                         ActionButton::new("close-responsive-tool")
+                                            .debug_selector(|| "close-responsive-tool".into())
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::X))
@@ -1034,8 +1164,18 @@ impl Render for Workspace {
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
-                    // First-run screens still cover the whole window.
-                    Overlay::Onboarding(view) => (view.clone().into_any_element(), true),
+                    // It dims the rails too, but leaves the window's buttons.
+                    Overlay::Onboarding(view) => {
+                        let below = div()
+                            .absolute()
+                            .top(rems(TITLE_BAR_HEIGHT / 16.))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(view.clone());
+                        (below.into_any_element(), true)
+                    }
+                    // It leaves room for them itself.
                     Overlay::Welcome(view) => (view.clone().into_any_element(), true),
                 };
                 if full_window {
@@ -1128,7 +1268,7 @@ impl Workspace {
             return None;
         }
         let panel = self.devices.read(cx);
-        let open = panel.visible() && !panel.responsive_suspended();
+        let open = panel.visible() && !panel.responsive_suspended() && !self.home_hides_devices(cx);
         Some(
             div()
                 // Clicks here are not title-bar drags.
@@ -1140,9 +1280,7 @@ impl Workspace {
                         .icon(Icon::new(IconName::Smartphone))
                         .when(open, |b| b.text_color(ui::petal()))
                         .tooltip(language::text(cx, "workspace.devices.tooltip"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.devices.update(cx, |panel, cx| panel.toggle(cx))
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_devices(cx))),
                 )
                 .into_any_element(),
         )
@@ -1214,9 +1352,9 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| gpui_kit::open_window(options, cx, |_, _| workspace.clone()))
-            .unwrap();
+        let content = workspace.clone();
+        let opening = cx.update(|cx| gpui_kit::open_window(options, cx, move |_, _| content));
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, _| window.set_rem_size(px(16. * scale)));
         cx.run_until_parked();
@@ -1484,15 +1622,14 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| {
-                let probe = DragProbe {
-                    workspace: workspace.clone(),
-                    downs: downs.clone(),
-                };
-                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let probe = DragProbe {
+                workspace: workspace.clone(),
+                downs: downs.clone(),
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
@@ -1548,6 +1685,52 @@ pub(super) mod tests {
         assert_eq!(downs.get(), 0);
     }
 
+    /// #1179: with a screen open the title bar takes no click: the title-bar
+    /// + under it neither opens the switcher in the screen's place nor
+    /// reaches the bar. Closing the screen makes it answer again.
+    #[gpui_kit::test]
+    fn the_title_bar_takes_no_click_under_a_screen(cx: &mut TestAppContext) {
+        let (workspace, downs, mut cx) = probed_vertical_workspace(cx);
+        let at = cx
+            .debug_bounds("title-new-workspace")
+            .expect("the title-bar + with vertical tabs")
+            .center();
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        draw(&mut cx);
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(
+                matches!(ws.overlay, Some((Overlay::Docs(_), _))),
+                "the click under the screen reached the title bar"
+            );
+        });
+        assert_eq!(downs.get(), 0);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        draw(&mut cx);
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(matches!(ws.overlay, Some((Overlay::Palette(_), _))));
+        });
+    }
+
+    /// The setup screen opens below the title bar, as the others do: over it,
+    /// the window's own buttons took no click on Windows and Linux.
+    #[gpui_kit::test]
+    fn the_setup_screen_leaves_the_title_bar_free(cx: &mut TestAppContext) {
+        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_onboarding(None, window, cx)));
+        draw(&mut cx);
+        let screen = cx.debug_bounds("setup-screen").expect("the setup screen");
+        let (left, top) = (screen.origin.x, screen.origin.y);
+        assert_eq!((left, top), (px(0.), px(super::TITLE_BAR_HEIGHT)));
+        let window = cx.update(|window, _| window.viewport_size());
+        assert_eq!(screen.right(), window.width);
+        assert_eq!(screen.bottom(), window.height);
+    }
+
     /// The other two ways to the same switcher keep working: the Ctrl+Alt+K
     /// shortcut and the sidebar + next to WORKSPACES.
     #[gpui_kit::test]
@@ -1578,5 +1761,117 @@ pub(super) mod tests {
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
         assert_workspaces(&workspace, &mut cx);
+    }
+
+    /// A pane showing selectable text, as a conversation does.
+    struct Prose(gpui_kit::FocusHandle);
+
+    impl Render for Prose {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = gpui_kit::component::text::TextView::markdown(
+                "pane-prose",
+                "Some conversation text the pointer passes over.",
+            );
+            div().size_full().track_focus(&self.0).child(
+                div()
+                    .debug_selector(|| "pane-prose".into())
+                    .child(text.selectable(true)),
+            )
+        }
+    }
+
+    fn selected_text(cx: &mut VisualTestContext) -> String {
+        draw(cx);
+        cx.update(gpui_kit::base::TextSelection::selected_text)
+    }
+
+    /// #884: a press on the left sidebar is a press on chrome, not on text.
+    /// Carried over the conversation with the button held (as a release
+    /// lost to a workspace switch leaves it), it selects nothing. The
+    /// sidebar's own clicks and tab drags, and the text's own drag
+    /// selection, keep working.
+    #[gpui_kit::test]
+    fn a_press_on_the_sidebar_starts_no_text_selection(cx: &mut TestAppContext) {
+        use super::super::tab_panel::tests::space_with;
+        use crate::shared::pane::{PaneFactories, PaneItem};
+        let spaces = vec![space_with("A", &[1, 2]), space_with("B", &[3])];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| {
+                    let focus = cx.focus_handle();
+                    PaneItem {
+                        kind: PaneKind::Terminal,
+                        view: cx.new(|_| Prose(focus.clone())).into(),
+                        focus,
+                        title: Rc::new(|_| "Terminal".into()),
+                        unsaved: None,
+                    }
+                })),
+                ..Default::default()
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        draw(&mut cx);
+        let at = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector).expect(selector).center()
+        };
+        let text = cx.debug_bounds("pane-prose").expect("the pane's text");
+        let over = point(text.left() + px(120.), text.top() + px(8.));
+        let drag = |cx: &mut VisualTestContext, from, to| {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        };
+
+        // A workspace tile of the compact rail.
+        let tile = at(&mut cx, "compact-workspace-1");
+        drag(&mut cx, tile, over);
+        assert_eq!(
+            selected_text(&mut cx),
+            "",
+            "the sidebar press selected text"
+        );
+        let open =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.sidebar_space_open(1));
+        let before = open(&mut cx);
+        cx.simulate_click(tile, Modifiers::none());
+        assert_eq!(open(&mut cx), !before, "the click folds B's tabs");
+
+        // A tab row of the accordion: its click opens the tab, its drag
+        // reorders, and moves with no button held select nothing.
+        workspace.update(&mut cx, |ws, cx| ws.set_sidebar_compact(false, cx));
+        draw(&mut cx);
+        let second = at(&mut cx, "sidebar-tab-0-1");
+        cx.simulate_click(second, Modifiers::none());
+        draw(&mut cx);
+        assert_eq!(workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id), 2);
+        cx.simulate_mouse_move(over, None, Modifiers::none());
+        assert_eq!(selected_text(&mut cx), "");
+        let (from, to) = (
+            at(&mut cx, "sidebar-tab-0-1"),
+            at(&mut cx, "sidebar-tab-0-0"),
+        );
+        drag(&mut cx, from, to);
+        let order: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|t| t.id).collect()
+        });
+        assert_eq!(order, [2, 1], "the drag reorders the tabs");
+
+        // The text itself still selects with a drag (the wider sidebar moved it).
+        let text = cx.debug_bounds("pane-prose").expect("the pane's text");
+        let (start, end) = (text.left() + px(2.), text.left() + px(120.));
+        drag(&mut cx, point(start, over.y), point(end, over.y));
+        assert!(
+            !selected_text(&mut cx).is_empty(),
+            "a drag on the text selects it"
+        );
     }
 }

@@ -17,7 +17,11 @@ pub(crate) const BACK_TAB: &[u8] = b"\x1b[Z";
 /// here; the window's Root binds them to focus traversal.
 pub(crate) const CONTEXT: &str = "Terminal";
 
-actions!(terminal, [Complete, BackTab, Copy, Paste]);
+actions!(terminal, [Complete, BackTab, Copy, Paste, PasteOrCtrlV]);
+
+/// Ctrl+V, the paste key a program inside reads (pi, Gentle Shell): on macOS
+/// the pane hands ⌘V over as it while a full-screen program runs.
+pub(crate) const CTRL_V: &[u8] = b"\x16";
 
 /// A keystroke the terminal sends to the shell as if it were typed, through
 /// the same encoding as its other keys: the leader pressed twice delivers the
@@ -43,10 +47,12 @@ crate::app::shortcuts::define_shortcuts! {
     ("Terminal", "Copy selection (alternative)", "ctrl-insert", Copy, Some(CONTEXT)),
     #[cfg(not(target_os = "macos"))]
     ("Terminal", "Paste (alternative)", "shift-insert", Paste, Some(CONTEXT)),
-    // Windows terminals also paste on a plain Ctrl+V; elsewhere it stays the
-    // shell's (^V, quoted insert).
+    // Windows terminals also paste on a plain Ctrl+V at the shell prompt;
+    // while a full-screen program holds the alternate screen it is handed
+    // over as ^V (Vim's block selection), as it is everywhere on Linux
+    // (quoted insert). Which one is decided when the key is pressed.
     #[cfg(windows)]
-    ("Terminal", "Paste (Windows)", "ctrl-v", Paste, Some(CONTEXT)),
+    ("Terminal", "Paste (Windows)", "ctrl-v", PasteOrCtrlV, Some(CONTEXT)),
     // Off macOS the Root binds Ctrl+C to Copy; in a terminal it is the
     // shell's interrupt, even while text is selected elsewhere in the window.
     #[cfg(not(target_os = "macos"))]
@@ -60,27 +66,46 @@ pub(crate) fn is_text_input(ks: &Keystroke) -> bool {
     if m.control || m.platform || m.function {
         return false;
     }
+    if m.alt {
+        return alt_composes(ks);
+    }
     let Some(text) = ks.key_char.as_deref() else {
         return false;
     };
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return false;
-    }
-    !m.alt || alt_composes(ks)
+    !text.is_empty() && !text.chars().any(char::is_control)
 }
 
-/// On macOS, Option is also the layout's compose key: Option+2 types `@` on
-/// Spanish/German layouts. Treat Option as Meta only when it does not produce
-/// a distinct ASCII character (Option+B → `∫` becomes Meta-b).
+/// On macOS, Option is also the layout's compose key: Option+2 types `@` and
+/// Option+Ñ composes `~` on Spanish layouts. Treat Option as Meta only when
+/// the base key is ASCII and does not compose an ASCII character (Option+B →
+/// `∫` stays Meta-b).
 fn alt_composes(ks: &Keystroke) -> bool {
     if !cfg!(target_os = "macos") || !ks.modifiers.alt {
         return false;
+    }
+    if ks
+        .key_char
+        .as_deref()
+        .is_some_and(|text| text.chars().any(char::is_control))
+    {
+        return false;
+    }
+    // Non-ASCII base keys (e.g. Spanish Option+Ñ) are never ASCII Meta
+    // chords: let macOS text input deliver or compose them instead of
+    // sending ESC + multi-byte UTF-8.
+    if single_char(&ks.key).is_some_and(|c| !c.is_ascii()) {
+        return true;
     }
     match ks.key_char.as_deref() {
         Some(text) => {
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => c.is_ascii_graphic() && !ks.key.eq_ignore_ascii_case(text),
+                // GPUI's macOS platform flushes Option dead keys with Option+Space
+                // (NBSP), yielding "<ascii-dead-key>\u{00a0}".
+                (Some(c), Some('\u{00a0}')) if chars.next().is_none() => {
+                    c.is_ascii_graphic() && !ks.key.eq_ignore_ascii_case(&c.to_string())
+                }
                 _ => false,
             }
         }
@@ -228,11 +253,23 @@ pub(crate) fn key_to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> 
     }
 
     if alt_composes(ks) {
-        return ks.key_char.as_ref().map(|text| text.as_bytes().to_vec());
+        return ks
+            .key_char
+            .as_deref()
+            .filter(|text| {
+                let mut chars = text.chars();
+                matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_control())
+            })
+            .map(|text| text.as_bytes().to_vec());
     }
 
     if m.alt {
         let c = single_char(&ks.key)?;
+        // Meta prefixes (ESC + byte) only exist for ASCII; prepending ESC to
+        // multi-byte UTF-8 splits the character in shells like Zsh.
+        if !c.is_ascii() {
+            return None;
+        }
         let c = if m.shift { c.to_ascii_uppercase() } else { c };
         let mut bytes = vec![ESC];
         bytes.extend_from_slice(c.to_string().as_bytes());
@@ -253,9 +290,32 @@ pub(crate) fn is_interrupt(ks: &Keystroke) -> bool {
     key_to_bytes(ks, false).as_deref() == Some(&[0x03])
 }
 
+/// PR #1310, round 5: [`key_to_bytes`] for a program that asked for its
+/// keys disambiguated (`modifyOtherKeys` or the kitty keyboard protocol).
+/// A Ctrl+Shift key is then the `CSI u` form (`ESC[114;6u` for Ctrl+Shift+R):
+/// its control byte (0x12) is Ctrl+R's, so the Shift would be lost, as it
+/// is to a program that asked for nothing.
+pub(crate) fn key_to_bytes_with(
+    ks: &Keystroke,
+    app_cursor: bool,
+    modified: bool,
+) -> Option<Vec<u8>> {
+    let m = &ks.modifiers;
+    // Backspace is no single character: its `CSI u` codepoint is DEL's, 127.
+    let key = match (single_char(&ks.key).filter(char::is_ascii), ks.key.as_str()) {
+        (None, "backspace") => Some(char::from(0x7f)),
+        (key, _) => key,
+    };
+    if let (true, Some(c)) = (modified && m.control && m.shift && !m.platform, key) {
+        let param = modifier_param(ks);
+        return Some(format!("\x1b[{};{param}u", c as u32).into_bytes());
+    }
+    key_to_bytes(ks, app_cursor)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{altgr_composes, is_interrupt, is_text_input, key_to_bytes};
+    use super::{altgr_composes, is_interrupt, is_text_input, key_to_bytes, key_to_bytes_with};
     use gpui_kit::{KeyContext, Keystroke, Modifiers, TestAppContext};
 
     /// The action the app's key map routes `key` to while `contexts` (the
@@ -327,7 +387,8 @@ mod tests {
     /// A focused terminal's copy and paste keys copy its own selection and
     /// paste to the shell: they outrank the Root's Copy (text selected
     /// elsewhere in the window) and the app's Ctrl+Insert / Shift+Insert for
-    /// text fields. Linux keeps Ctrl+V for the shell.
+    /// text fields. Linux keeps Ctrl+V for the shell; Windows gives it its
+    /// own action (see `ctrl_v_reaches_a_full_screen_program`).
     #[gpui::test]
     fn clipboard_keys_in_a_focused_terminal_are_its_own(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -335,11 +396,6 @@ mod tests {
         cx.update(super::bind_keys);
         let (copy, paste): (&[&'static str], &[&'static str]) = if cfg!(target_os = "macos") {
             (&["cmd-c"], &["cmd-v"])
-        } else if cfg!(windows) {
-            (
-                &["ctrl-shift-c", "ctrl-insert"],
-                &["ctrl-shift-v", "shift-insert", "ctrl-v"],
-            )
         } else {
             (
                 &["ctrl-shift-c", "ctrl-insert"],
@@ -362,6 +418,32 @@ mod tests {
         }
         if cfg!(target_os = "linux") {
             assert_eq!(route(cx, "ctrl-v", &["Root", "Terminal"]), None);
+        }
+    }
+
+    /// On Windows a plain Ctrl+V goes to its own action, which pastes at the
+    /// shell prompt and hands a full-screen program its ^V (Vim's block
+    /// selection, tmux, less) when the key is pressed; elsewhere it is not
+    /// bound and stays the shell's. The other paste keys always paste.
+    #[gpui::test]
+    fn ctrl_v_reaches_a_full_screen_program(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        cx.update(super::bind_keys);
+        let ctrl_v = if cfg!(windows) {
+            Some("terminal::PasteOrCtrlV")
+        } else {
+            None
+        };
+        assert_eq!(route(cx, "ctrl-v", &["Root", "Terminal"]), ctrl_v);
+        if !cfg!(target_os = "macos") {
+            for key in ["ctrl-shift-v", "shift-insert"] {
+                assert_eq!(
+                    route(cx, key, &["Root", "Terminal"]),
+                    Some("terminal::Paste"),
+                    "{key}"
+                );
+            }
         }
     }
 
@@ -410,6 +492,32 @@ mod tests {
             key_char: key_char.map(Into::into),
         }
     }
+
+    /// Ctrl+Shift+Backspace is told apart from Ctrl+Backspace when the program
+    /// asked: Backspace has no character of its own, and is codepoint 127
+    /// (DEL) in the `CSI u` form.
+    #[test]
+    fn ctrl_shift_backspace_reaches_the_program_apart_from_ctrl_backspace_when_asked() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let backspace = ks("backspace", None, ctrl_shift);
+        assert_eq!(
+            key_to_bytes_with(&backspace, false, true).unwrap(),
+            b"\x1b[127;6u"
+        );
+        assert_eq!(
+            key_to_bytes_with(&backspace, false, false).unwrap(),
+            b"\x08"
+        );
+        assert_eq!(
+            key_to_bytes_with(&ks("backspace", None, ctrl()), false, true).unwrap(),
+            b"\x08"
+        );
+    }
+
     fn none() -> Modifiers {
         Modifiers::default()
     }
@@ -433,6 +541,32 @@ mod tests {
     }
     fn bytes(k: &Keystroke) -> Vec<u8> {
         key_to_bytes(k, false).expect("mapped")
+    }
+
+    /// PR #1310, round 5: Ctrl+Shift+R is the shell's reverse search with
+    /// the Shift told apart when the program asked for it (`CSI u`), and the
+    /// bare control byte otherwise; Ctrl+R is the control byte either way.
+    #[test]
+    fn ctrl_shift_r_reaches_the_program_apart_from_ctrl_r_when_asked() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let r = ks("r", None, ctrl_shift);
+        assert_eq!(key_to_bytes_with(&r, false, true).unwrap(), b"\x1b[114;6u");
+        assert_eq!(key_to_bytes_with(&r, false, false).unwrap(), b"\x12");
+        assert_eq!(
+            key_to_bytes_with(&ks("r", None, ctrl()), false, true).unwrap(),
+            b"\x12"
+        );
+        assert_eq!(key_to_bytes_with(&r, false, true).unwrap(), b"\x1b[114;6u");
+        // A symbol and a digit follow the same form.
+        let ctrl_shift_6 = ks("6", None, ctrl_shift);
+        assert_eq!(
+            key_to_bytes_with(&ctrl_shift_6, false, true).unwrap(),
+            b"\x1b[54;6u"
+        );
     }
 
     #[test]
@@ -547,5 +681,75 @@ mod tests {
         let at = ks("2", Some("@"), alt());
         assert!(is_text_input(&at));
         assert_eq!(bytes(&at), b"@");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn option_non_ascii_and_dead_keys_compose_on_macos() {
+        // Spanish layout: Option+Ñ produces `~` directly or as a dead key
+        // (small tilde, empty key_char, or dead key + Option+Space NBSP from
+        // GPUI's macOS platform). Every form must yield to NSInputContext instead of
+        // sending ESC + UTF-8 `ñ` (`[0x1B, 0xC3, 0xB1]`).
+        let direct = ks("ñ", Some("~"), alt());
+        assert!(is_text_input(&direct));
+        assert_eq!(bytes(&direct), b"~");
+
+        for dead in [
+            ks("ñ", Some("˜"), alt()),
+            ks("ñ", Some("~\u{00a0}"), alt()),
+            ks("ñ", Some("˜\u{00a0}"), alt()),
+            ks("ñ", Some(""), alt()),
+            ks("ñ", None, alt()),
+        ] {
+            assert!(is_text_input(&dead), "{dead:?}");
+        }
+        assert_eq!(
+            key_to_bytes(&ks("ñ", Some("~\u{00a0}"), alt()), false),
+            None
+        );
+        assert_eq!(
+            key_to_bytes(&ks("ñ", Some("˜\u{00a0}"), alt()), false),
+            None
+        );
+        assert_eq!(key_to_bytes(&ks("ñ", Some(""), alt()), false), None);
+        assert_eq!(key_to_bytes(&ks("ñ", None, alt()), false), None);
+
+        // An ASCII key whose Option dead key is flushed with Option+Space NBSP.
+        let ascii_dead = ks("4", Some("~\u{00a0}"), alt());
+        assert!(is_text_input(&ascii_dead));
+        assert_eq!(key_to_bytes(&ascii_dead, false), None);
+
+        // ASCII Meta chords stay Meta.
+        let meta_b = ks("b", Some("∫"), alt());
+        assert!(!is_text_input(&meta_b));
+        assert_eq!(bytes(&meta_b), b"\x1bb");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn option_non_ascii_base_keys_compose_across_layouts_on_macos() {
+        // Non-ASCII base keys on non-Spanish layouts (e.g. German Option+ä,
+        // French Option+é) follow the same rule as Spanish Option+Ñ: macOS
+        // text input composes or delivers them instead of emitting ESC + UTF-8,
+        // and an empty/missing key_char yields no raw bytes from key_to_bytes.
+        for (base, composed) in [("ä", "æ"), ("é", "ë")] {
+            let direct = ks(base, Some(composed), alt());
+            assert!(is_text_input(&direct), "{direct:?}");
+            assert_eq!(bytes(&direct), composed.as_bytes());
+
+            for empty in [ks(base, Some(""), alt()), ks(base, None, alt())] {
+                assert!(is_text_input(&empty), "{empty:?}");
+                assert_eq!(key_to_bytes(&empty, false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn alt_never_emits_esc_plus_non_ascii_utf8() {
+        for base in ["ñ", "ä", "é"] {
+            assert_eq!(key_to_bytes(&ks(base, None, alt()), false), None);
+            assert_eq!(key_to_bytes(&ks(base, Some(""), alt()), false), None);
+        }
+        assert_eq!(bytes(&ks("b", None, alt())), b"\x1bb");
     }
 }

@@ -233,6 +233,7 @@ impl Live {
             DesktopRoute::Review => self.desktop.review_apply(request).sends,
             DesktopRoute::Vault => self.desktop.vault_apply_decoded(decoded).sends,
             DesktopRoute::Reads => self.desktop.reads_apply(request).sends,
+            DesktopRoute::Voice => self.desktop.voice_apply(request).sends,
             DesktopRoute::Channel => self.desktop.ui(request).sends,
         };
         self.send(sends);
@@ -242,6 +243,8 @@ impl Live {
         self.send(seeds);
         let output = self.desktop.output_pump().sends;
         self.send(output);
+        let voice = self.desktop.voice_pump().sends;
+        self.send(voice);
     }
 
     /// Feed records until `done` holds.

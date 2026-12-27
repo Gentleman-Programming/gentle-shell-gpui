@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use pi_rpc::{Incoming, PiProcess, Record, UiMethod, UiRequest, parse_record};
 use serde_json::{Value, json};
@@ -543,4 +543,44 @@ fn a_prompt_after_the_unlock_timed_out_is_cancelled_unseen(cx: &mut TestAppConte
     tab.feed(prompt("late", &marked(NONCE)));
     assert!(!tab.field_shown() && tab.dialogs() == 0);
     assert_eq!(answers(&tab.log, 1)[0]["cancelled"], true);
+}
+
+/// The Command center reads and answers a tab's questions too: it names the
+/// vault prompt without its marker, offers no field for it, and nothing it
+/// sends answers it.
+#[gpui::test]
+fn the_prompt_is_a_question_only_its_own_tab_answers(cx: &mut TestAppContext) {
+    let mut tab = tab(cx);
+    tab.unlock();
+    tab.announce(NONCE);
+    tab.feed(prompt("v1", &marked(NONCE)));
+    let question = tab
+        .view
+        .read_with(tab.cx, |view, _| view.question())
+        .expect("a question");
+    assert_eq!(
+        question.kind,
+        super::command_center::QuestionKind::OpenSession
+    );
+    assert!(
+        !question.title.contains(pi_rpc::VAULT_PASSPHRASE_MARKER),
+        "{}",
+        question.title
+    );
+    let taken = tab.view.update_in(tab.cx, |view, window, cx| {
+        let answer = pi_rpc::UiAnswer::Value(SECRET.into());
+        view.answer_question("v1", answer, window, cx)
+    });
+    assert!(!taken);
+    assert_eq!(tab.dialogs(), 1, "it still waits in its tab");
+    tab.view.update_in(tab.cx, |view, window, cx| {
+        let target = view.keyboard_target(cx);
+        assert!(target == view.vault_passphrase.read(cx).focus_handle(cx));
+        window.focus(&target, cx);
+    });
+    // Answered from its own field, the keyboard goes back to the composer.
+    tab.answer(pi_rpc::UiAnswer::Cancelled);
+    tab.view.update_in(tab.cx, |view, window, cx| {
+        assert!(view.composer.read(cx).focus_handle(cx).is_focused(window));
+    });
 }
