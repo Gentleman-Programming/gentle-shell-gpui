@@ -173,16 +173,26 @@ fn combine(swept: &[store::Sweep], stores: &[&Path], text: &str) -> Deleted {
 }
 
 /// Compact the store of `cwd` in every store, as the extension does when
-/// a session of that folder ends. The count is
-/// the files merged over all the stores.
+/// a session of that folder ends, and only while capture is on: with it
+/// off the store is never rewritten. The count is the files merged over
+/// all the stores.
 pub(super) fn compact(cwd: &Path) -> usize {
     let stores = roots::stores();
+    let capturing = super::policy::resolve(&stores.shell.config).enabled;
     let roots: Vec<&Path> = stores
         .roots()
         .iter()
         .map(|roots| roots.store.as_path())
         .collect();
-    compact_stores(&roots, cwd)
+    compact_while_capturing(&roots, cwd, capturing)
+}
+
+/// The same over given stores, only while `capturing`.
+pub(super) fn compact_while_capturing(stores: &[&Path], cwd: &Path, capturing: bool) -> usize {
+    if !capturing {
+        return 0;
+    }
+    compact_stores(stores, cwd)
 }
 
 /// The same over given stores, each compacted once.
@@ -422,8 +432,43 @@ mod tests {
                 &[("prompt", n as f64 + 1.0)],
             );
         }
-        assert_eq!(compact(&cwd), 50);
+        let roots: Vec<&Path> = stores
+            .roots()
+            .iter()
+            .map(|roots| roots.store.as_path())
+            .collect();
+        assert_eq!(compact_while_capturing(&roots, &cwd, true), 50);
         assert_eq!(compact_files_of(&stores.shell.store, &cwd), 1);
+    }
+
+    #[test]
+    fn nothing_is_compacted_while_capture_is_off() {
+        let root = temp("gc-off-root");
+        let cwd = temp("gc-off-cwd");
+        let dir = store::project_dir(&root, &cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..60 {
+            std::fs::write(
+                dir.join(format!("capture-{n}.jsonl")),
+                store::entry_line(1.0, &format!("prompt {n}"), Some(n as f64 + 1.0)),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            compact_while_capturing(&[&root], &cwd, false),
+            0,
+            "with capture off the store is never rewritten"
+        );
+        assert_eq!(
+            store::list_files(&dir).len(),
+            60,
+            "every file is where it was"
+        );
+        assert_eq!(compact_while_capturing(&[&root], &cwd, true), 50);
+        for dir in [root, cwd] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
