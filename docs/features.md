@@ -93,7 +93,6 @@ When an agent writes to another one, a light goes between them and a note says w
 
 - Update Gentle Shell to gentle-pi 5.6.0. With an older one the Command center works, but questions come without their context and agents on different machines can't write to each other by themselves. To answer from the phone, update `gentle-shell-server` on each machine too.
 - Agents on Windows can write to the ones on another machine, but can't be written to yet.
-- The switch that lets the agents of two machines write to each other was tried with simulated machines, not on two real ones yet.
 - A message with several large screenshots to a session on another machine can be lost without notice ([#1730](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues/1730)). Send them in separate messages.
 - Text you have not sent is kept in `workspaces.json`, in the app's data folder, without encryption.
 - With the window under about 1000 px wide, choosing another session moves the map.
