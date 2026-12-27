@@ -68,6 +68,56 @@ fn omitted_record_is_not_decoded() {
 }
 
 #[test]
+fn stale_outputs_on_non_code_cells_do_not_hide_code_results() {
+    let stale = r#"{"output_type":"stream","name":"stdout","text":"old"}"#;
+    let records = [stale; 50].join(",");
+    let edited = ["markdown", "raw", "markdown", "raw"]
+        .map(|kind| format!(r#"{{"cell_type":"{kind}","source":"edited","outputs":[{records}]}}"#))
+        .join(",");
+    let cells = parse(&format!(
+        r#"{{"nbformat":4,"cells":[{edited},{{"cell_type":"code","source":"x",
+        "outputs":[{{"output_type":"stream","name":"stdout","text":"VISIBLE!"}}]}}]}}"#
+    ))
+    .unwrap();
+    assert!(cells[..4].iter().all(|cell| !cell.has_outputs()));
+    assert_eq!(cells[4].outputs[0].text, "VISIBLE!");
+    assert!(!cells[4].omitted);
+}
+
+#[test]
+fn utf8_cuts_leave_the_remaining_bytes_for_later_results() {
+    let wide = format!(
+        r#"{{"output_type":"stream","name":"stdout","text":"{}"}}"#,
+        "€".repeat(6000)
+    );
+    let records = [wide.as_str(); 8].join(",");
+    let cells = with_outputs(
+        &format!(r#"{records},{{"output_type":"stream","name":"stdout","text":"VISIBLE!"}}"#),
+        1,
+    );
+    let cell = &cells[0];
+    assert_eq!(cell.outputs.len(), 9);
+    assert!(
+        cell.outputs[..8]
+            .iter()
+            .all(|o| o.truncated && o.text.len() == 16_383)
+    );
+    assert_eq!(cell.outputs[8].text, "VISIBLE!");
+    assert!(!cell.outputs[8].truncated && !cell.omitted);
+}
+
+#[test]
+fn control_only_traceback_uses_the_cleaned_exception_message() {
+    let cells = with_outputs(
+        r#"{"output_type":"error","ename":"ValueError","evalue":"\u001b[31mmissing policy\u001b[0m","traceback":["\u001b[0m","\t"]}"#,
+        1,
+    );
+    let error = &cells[0].outputs[0];
+    assert_eq!(error.kind, OutputKind::Failure);
+    assert_eq!(error.text, "ValueError: missing policy");
+}
+
+#[test]
 fn bounds_saved_results_across_cells_without_losing_source() {
     let stream = r#"{"output_type":"stream","name":"stdout","text":""}"#;
     let cells = with_outputs(&[stream; 51].join(","), 5);
@@ -81,6 +131,7 @@ fn bounds_saved_results_across_cells_without_losing_source() {
     assert_eq!(cells[0].outputs[0].text, "€".repeat(5461));
     assert!(cells[0].outputs[0].truncated);
     assert!(cells[9].omitted);
+    assert!(cells[9].outputs.is_empty());
     let tall = stream.replace("\"\"", &format!("\"{}\"", "\\n".repeat(500)));
     let cells = with_outputs(&tall, 11);
     assert_eq!(cells[0].outputs[0].text, "\n".repeat(499));

@@ -162,31 +162,38 @@ impl Record {
         let (kind, text) = match (self.output_type.as_str(), self.name.as_str()) {
             ("stream", "stdout") => (Stdout, self.text),
             ("stream", "stderr") => (Stderr, self.text),
-            ("error", _) if !self.traceback.is_empty() => (Failure, self.traceback),
-            ("error", _) => (Failure, format!("{}: {}", self.ename, self.evalue)),
+            ("error", _) => (Failure, self.traceback),
             ("display_data" | "execute_result", _) if self.data.plain.is_some() => {
                 (Plain, self.data.plain.unwrap_or_default())
             }
             _ => (Unsupported, String::new()),
         };
-        // Strip ANSI styling (common in tracebacks) and all other terminal controls.
-        let mut chars = text.chars().peekable();
-        let mut clean = String::new();
-        while let Some(ch) = chars.next() {
-            if ch == '\u{9b}' || (ch == '\x1b' && chars.next_if_eq(&'[').is_some()) {
-                while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
-                chars.next_if(|c| ('@'..='~').contains(c));
-            } else if !ch.is_control() || matches!(ch, '\n' | '\t') {
-                clean.push(ch);
-            }
+        let mut text = clean_output(&text);
+        if kind == Failure && text.trim().is_empty() {
+            text = clean_output(&format!("{}: {}", self.ename, self.evalue));
         }
         Output {
             kind,
-            text: clean,
+            text,
             rich: self.data.rich,
             truncated: false,
         }
     }
+}
+
+fn clean_output(text: &str) -> String {
+    // Strip ANSI styling (common in tracebacks) and all other terminal controls.
+    let mut chars = text.chars().peekable();
+    let mut clean = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{9b}' || (ch == '\x1b' && chars.next_if_eq(&'[').is_some()) {
+            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            chars.next_if(|c| ('@'..='~').contains(c));
+        } else if !ch.is_control() || matches!(ch, '\n' | '\t') {
+            clean.push(ch);
+        }
+    }
+    clean
 }
 
 const PER_CELL: usize = 50;
@@ -222,6 +229,11 @@ fn outputs<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Output>, D::Error>
 fn limit_outputs(cells: &mut [Cell]) {
     let (mut records, mut bytes, mut lines) = (200, 128 * 1024, 5_000);
     for cell in cells {
+        // A cell type edit can leave stale outputs in the JSON buffer.
+        if cell.kind != Kind::Code {
+            cell.outputs.clear();
+            continue;
+        }
         let mut shown = 0;
         for output in cell.outputs.iter_mut().take(PER_CELL) {
             if records == 0 || bytes == 0 || lines == 0 {
@@ -229,9 +241,13 @@ fn limit_outputs(cells: &mut [Cell]) {
             }
             let end = output.text.len().min(bytes).min(16 * 1024);
             let prefix = &output.text[..output.text.floor_char_boundary(end)];
+            if prefix.is_empty() && !output.text.is_empty() {
+                // No complete character fits. Omit the remaining records in this cell.
+                break;
+            }
             let cut = prefix.match_indices('\n').nth(lines.min(500) - 1);
-            bytes -= cut.map_or(end, |(index, _)| index);
             let keep = cut.map_or(prefix.len(), |(index, _)| index);
+            bytes -= keep;
             if keep < output.text.len() {
                 output.text.truncate(keep);
                 output.text.shrink_to_fit();
