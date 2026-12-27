@@ -214,13 +214,16 @@ pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
 }
 
 /// What the app adds to every agent it starts: folders first on the PATH
-/// (its toolchain), its instructions (`--append-system-prompt`) and its Pi
-/// extensions (`--extension`). The app sets them for its own launches
-/// ([`set_extra_path`], [`set_system_prompt`], [`set_extensions`]);
+/// (its toolchain), folders last on it (found only when the user's PATH
+/// lacks what they hold), its instructions (`--append-system-prompt`) and
+/// its Pi extensions (`--extension`). The app sets them for its own launches
+/// ([`set_extra_path`], [`set_trailing_path`], [`set_system_prompt`],
+/// [`set_extensions`]);
 /// `gentle-shell-server` gets them with each local tab it starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub extra_path: Vec<PathBuf>,
+    pub trailing_path: Vec<PathBuf>,
     pub system_prompt: Option<PathBuf>,
     pub extensions: Vec<PathBuf>,
 }
@@ -230,6 +233,10 @@ impl LaunchOptions {
     pub fn current() -> Self {
         Self {
             extra_path: EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            trailing_path: TRAILING_PATH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             system_prompt: SYSTEM_PROMPT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -241,7 +248,7 @@ impl LaunchOptions {
 
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
-    let path = || search_path_with(&options.extra_path);
+    let path = || search_path_with(&options.extra_path, &options.trailing_path);
     let launcher = pick_launcher(&Installs::here(), shell_bin(), || {
         find_on_path_in(path, |path| {
             which::which_in("gentle-shell", Some(path), cwd).ok()
@@ -1449,6 +1456,15 @@ pub fn set_extra_path(dirs: Vec<PathBuf>) {
     *EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
 }
 
+/// Folders put last on the PATH agents run with and `gentle-shell` is
+/// searched in: what they hold is found only when the user's PATH lacks it
+/// (a launcher npm linked outside every PATH, whose folder also holds an
+/// older Node the user's PATH shouldn't lose to). Replaces the previous
+/// list; sessions already running keep theirs.
+pub fn set_trailing_path(dirs: Vec<PathBuf>) {
+    *TRAILING_PATH.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
+}
+
 static SYSTEM_PROMPT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// A file Pi appends to every new RPC session's system prompt
@@ -1688,6 +1704,7 @@ pub fn output_within(
 }
 
 static EXTRA_PATH: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static TRAILING_PATH: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// The login PATH merged ahead of the inherited one: computed on first use
 /// (from the last launch's login PATH when [`set_login_path_file`] kept one)
@@ -1944,16 +1961,30 @@ fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
 
 fn search_path() -> OsString {
     let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    search_path_with(&extra)
+    let trailing = TRAILING_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    search_path_with(&extra, &trailing)
 }
 
-/// The login PATH with `extra` first.
-fn search_path_with(extra: &[PathBuf]) -> OsString {
-    let base = base_path();
-    if extra.is_empty() {
-        return base;
+/// The login PATH with `extra` first and `trailing` last.
+fn search_path_with(extra: &[PathBuf], trailing: &[PathBuf]) -> OsString {
+    path_around(&base_path(), extra, trailing)
+}
+
+/// `base` with `extra` first and `trailing` last, each folder once (where it
+/// first appears, so a trailing folder already in `base` keeps its place).
+fn path_around(base: &OsStr, extra: &[PathBuf], trailing: &[PathBuf]) -> OsString {
+    if extra.is_empty() && trailing.is_empty() {
+        return base.to_owned();
     }
-    merge_dirs(extra.iter().cloned().chain(std::env::split_paths(&base))).unwrap_or(base)
+    let dirs = extra
+        .iter()
+        .cloned()
+        .chain(std::env::split_paths(base))
+        .chain(trailing.iter().cloned());
+    merge_dirs(dirs).unwrap_or_else(|| base.to_owned())
 }
 
 /// What the login PATH is read from: the user's shell (`$SHELL`), or on
@@ -2106,6 +2137,33 @@ fn expand_vars(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Trailing folders go after the user's PATH, extra ones before it, and
+    /// a folder already on the PATH keeps the place it has there.
+    #[test]
+    fn trailing_folders_go_after_the_users_path() {
+        let base = std::env::join_paths(["/usr/bin", "/home/me/.pnpm"]).unwrap();
+        let path = path_around(
+            &base,
+            &[PathBuf::from("/app/bin")],
+            &[
+                PathBuf::from("/pnpm/nodejs/22/bin"),
+                PathBuf::from("/usr/bin"),
+            ],
+        );
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            dirs,
+            [
+                "/app/bin",
+                "/usr/bin",
+                "/home/me/.pnpm",
+                "/pnpm/nodejs/22/bin"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(path_around(&base, &[], &[]), base);
+    }
     use std::fs::File;
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, SystemTime};

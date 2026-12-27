@@ -589,12 +589,30 @@ fn prefix_bin(prefix: &Path, windows: bool) -> PathBuf {
 
 /// The app-owned toolchain folders that exist: managed Node, the user npm
 /// prefix, loose binaries (Engram), the Maestro CLI and its Java, the
-/// music player, the Android SDK's emulator and adb when installed, and the
-/// folder outside every PATH where Setup's npm install linked the launcher.
+/// music player, and the Android SDK's emulator and adb when installed.
+/// They go first on the PATH.
 fn managed_dirs() -> Vec<PathBuf> {
     toolchain_dir()
         .map(|toolchain| managed_dirs_in(&toolchain))
         .unwrap_or_default()
+}
+
+/// The folder outside every PATH where Setup's npm install linked the
+/// launcher, when it is still there. It goes last on the PATH: a
+/// pnpm-managed Node keeps that version's `node` in it, and a user who
+/// switched Node since must keep getting the one on their own PATH.
+fn trailing_dirs() -> Vec<PathBuf> {
+    toolchain_dir()
+        .map(|toolchain| trailing_dirs_in(&toolchain))
+        .unwrap_or_default()
+}
+
+/// [`trailing_dirs`] for the toolchain folder `toolchain`.
+fn trailing_dirs_in(toolchain: &Path) -> Vec<PathBuf> {
+    gentle::remembered_launcher_dir(toolchain)
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 /// [`managed_dirs`] for the toolchain folder `toolchain`.
@@ -614,9 +632,6 @@ fn managed_dirs_in(toolchain: &Path) -> Vec<PathBuf> {
     .chain(crate::features::devices::android_tool_dirs())
     // agent-device, once "Agents can use devices" installed it.
     .chain(devices::agent_bin_dir())
-    // The launcher npm linked outside every PATH (a pnpm-managed Node's
-    // `nodejs/<version>/bin`), with the Node next to it.
-    .chain(gentle::remembered_launcher_dir(toolchain))
     .filter(|dir| dir.is_dir())
     .collect()
 }
@@ -639,6 +654,7 @@ pub fn apply_toolchain_path() {
         }
     }
     pi_rpc::set_extra_path(dirs);
+    pi_rpc::set_trailing_path(trailing_dirs());
 }
 
 /// After an install: new folders on the PATH, and pi-rpc's cached login

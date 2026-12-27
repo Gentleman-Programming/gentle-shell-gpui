@@ -182,6 +182,7 @@ mod tests {
                     system_prompt: Some("/app/agent-instructions.md".into()),
                     extensions: vec!["/app/extensions/gentle-ui.ts".into()],
                     path: vec!["/app/toolchain/bin".into()],
+                    path_after: vec!["/pnpm/nodejs/22/bin".into()],
                 }),
                 bot_id: None,
                 hibernated: true,

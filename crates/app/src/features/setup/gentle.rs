@@ -590,12 +590,12 @@ fn remember_launcher_dir(toolchain: &Path, dir: &Path) -> std::io::Result<()> {
 
 /// The folder Setup's npm install linked the launcher into outside every
 /// PATH ([`npm_install`]), while the launcher is still there and the PATH
-/// can hold the folder.
+/// can hold the folder. Only an absolute folder: a relative one would be
+/// read against whatever folder an agent starts in.
 pub(super) fn remembered_launcher_dir(toolchain: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(toolchain.join(LAUNCHER_DIR_FILE)).ok()?;
     let dir = PathBuf::from(text.trim());
-    (!dir.as_os_str().is_empty() && path_can_hold(&dir) && npm_launcher_in(&dir).is_file())
-        .then_some(dir)
+    (dir.is_absolute() && path_can_hold(&dir) && npm_launcher_in(&dir).is_file()).then_some(dir)
 }
 
 /// `gentle-shell upgrade` along the launcher's own channel, then the same
@@ -1096,6 +1096,7 @@ mod tests {
         };
         let launcher = crate::features::setup::managed_dirs_in(toolchain)
             .into_iter()
+            .chain(crate::features::setup::trailing_dirs_in(toolchain))
             .map(|dir| dir.join(name))
             .find(|launcher| launcher.is_file())?;
         Some(pi_rpc::LaunchSpec {
@@ -1167,16 +1168,18 @@ mod tests {
             ))
         );
         // The folder is on the app's PATH now and after a restart (read
-        // again from the toolchain folder), so the check and every tab find it.
-        let dirs = crate::features::setup::managed_dirs_in(&toolchain);
+        // again from the toolchain folder), so the check and every tab find
+        // it: last, after the user's PATH, never ahead of it.
+        let dirs = crate::features::setup::trailing_dirs_in(&toolchain);
         assert!(dirs.contains(&bin), "{bin:?} not in {dirs:?}");
+        assert!(!crate::features::setup::managed_dirs_in(&toolchain).contains(&bin));
         assert_eq!(
             resolve_in_toolchain(&toolchain).map(|spec| spec.launcher),
             Some(launcher.clone())
         );
         // Without the launcher there, the folder no longer joins the PATH.
         std::fs::remove_file(&launcher).unwrap();
-        assert!(!crate::features::setup::managed_dirs_in(&toolchain).contains(&bin));
+        assert!(!crate::features::setup::trailing_dirs_in(&toolchain).contains(&bin));
     }
 
     #[test]
@@ -1231,8 +1234,8 @@ mod tests {
         std::fs::create_dir_all(toolchain.join("bin")).unwrap();
         remember_launcher_dir(&toolchain, &bin).unwrap();
         assert_eq!(remembered_launcher_dir(&toolchain), None);
+        assert!(crate::features::setup::trailing_dirs_in(&toolchain).is_empty());
         let dirs = crate::features::setup::managed_dirs_in(&toolchain);
-        assert!(!dirs.contains(&bin), "{bin:?} in {dirs:?}");
         assert!(dirs.contains(&toolchain.join("bin")), "{dirs:?}");
         assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
     }
@@ -1286,9 +1289,31 @@ mod tests {
         std::fs::create_dir_all(toolchain.join("bin")).unwrap();
         remember_launcher_dir(&toolchain, &bin).unwrap();
         assert_eq!(remembered_launcher_dir(&toolchain), Some(bin.clone()));
-        let dirs = crate::features::setup::managed_dirs_in(&toolchain);
+        let dirs = crate::features::setup::trailing_dirs_in(&toolchain);
         assert!(dirs.contains(&bin), "{dirs:?}");
         assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
+    }
+
+    /// A remembered folder written as a relative path never joins the PATH:
+    /// it would be read against the folder each agent starts in.
+    #[test]
+    fn a_relative_remembered_folder_is_ignored() {
+        let dir = TempDir::new("gs-npm-relative");
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        // A launcher there, reached through the relative path from here.
+        let relative = PathBuf::from("rel-bin");
+        let bin = std::env::current_dir().unwrap().join(&relative);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm_launcher_in(&bin), "").unwrap();
+        std::fs::write(
+            toolchain.join(LAUNCHER_DIR_FILE),
+            relative.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let seen = remembered_launcher_dir(&toolchain);
+        std::fs::remove_dir_all(&bin).unwrap();
+        assert_eq!(seen, None);
     }
 
     #[test]
