@@ -103,12 +103,45 @@ pub(super) fn history_blocked_notice(file: &std::path::Path, cx: &App) -> String
 
 impl SessionView {
     /// `/history` (and Ctrl+Shift+R): list the prompt history store the terminal app
-    /// shares.
+    /// shares. With capture off it opens nothing and says why, as the TUI's
+    /// extension does: the preference is read off the UI thread first, and
+    /// the panel follows only when capture is on.
     pub(crate) fn open_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pasted.is_empty() || !self.attachments.is_empty() {
             self.note(language::text(cx, "session.history.blocked"), cx);
             return;
         }
+        let setting = cx.background_executor().spawn(async {
+            prompt_history::capture_notice_key(&prompt_history::setting())
+                .map(|key| (key, prompt_history::preference_file()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let notice = setting.await;
+            this.update_in(cx, |this, window, cx| {
+                this.history_capture_resolved(notice, window, cx)
+            })
+        })
+        .detach();
+    }
+
+    /// What the preference decided: off (`notice`, its key and the file it
+    /// names) keeps the history closed and says why; on opens the panel.
+    fn history_capture_resolved(
+        &mut self,
+        notice: Option<(&'static str, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((key, file)) = notice {
+            let notice = language::text(cx, key).replace("{file}", &file.to_string_lossy());
+            self.note(notice, cx);
+            return;
+        }
+        self.show_history_panel(window, cx);
+    }
+
+    /// The panel, its search focused and its first drain asked.
+    fn show_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_model_picker(false, window, cx);
         self.live.effort_picker = false;
         self.live.permission_picker = false;
@@ -1010,6 +1043,8 @@ mod tests {
     };
     use gentle_core::chat_width::ChatWidth;
     use gentle_core::prompt_history::picker::PromptRecord;
+
+    use crate::features::prompt_history;
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::h_flex;
     use gpui_kit::{
@@ -1070,6 +1105,13 @@ mod tests {
         (view, cx)
     }
 
+    /// Capture on in the isolated homes, as the Configuration switch
+    /// saves it: the open needs it, so every test that opens the panel
+    /// calls this once it runs in the isolated child.
+    fn capture_on() {
+        prompt_history::set_enabled(true).expect("the preference is saved");
+    }
+
     /// The same panel over the records given, for the tests that need
     /// more than `panel`'s two.
     fn panel_records(
@@ -1091,11 +1133,70 @@ mod tests {
         ) {
             return;
         }
+        capture_on();
         let (view, cx) = session_with(cx, |_, _, _| {});
         view.update_in(cx, |view, window, cx| {
             view.open_history_panel(window, cx);
-            assert!(view.history_panel.is_some());
         });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.history_panel.is_some()));
+    }
+
+    /// The last line the transcript says, when it is a notice.
+    fn last_notice(view: &SessionView) -> Option<String> {
+        match view.transcript.items.last() {
+            Some(gentle_core::transcript::Item::Notice { text, .. }) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// With no preference saved (off by default), `/history` opens nothing
+    /// and says once where to turn capture on.
+    #[::gpui::test]
+    fn history_stays_closed_with_capture_off(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "features::session::view::history_panel::tests::history_stays_closed_with_capture_off",
+        ) {
+            return;
+        }
+        let (view, cx) = session_with(cx, |_, _, _| {});
+        view.update_in(cx, |view, window, cx| view.open_history_panel(window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.history_panel.is_none(), "the panel opened");
+            let notice = last_notice(view).expect("a notice says why");
+            assert!(
+                notice.contains("Configuration") && notice.contains("History capture"),
+                "{notice}"
+            );
+        });
+    }
+
+    /// A preference file nobody can use keeps the history closed, and the
+    /// notice names the file to fix or remove.
+    #[::gpui::test]
+    fn history_stays_closed_with_a_malformed_preference(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "features::session::view::history_panel::tests::history_stays_closed_with_a_malformed_preference",
+        ) {
+            return;
+        }
+        let file = prompt_history::preference_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{not the preference").unwrap();
+        let (view, cx) = session_with(cx, |_, _, _| {});
+        view.update_in(cx, |view, window, cx| view.open_history_panel(window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.history_panel.is_none(), "the panel opened");
+            let notice = last_notice(view).expect("a notice says why");
+            assert!(
+                notice.contains(file.to_string_lossy().as_ref())
+                    && notice.contains("GENTLE_PI_HISTORY_CAPTURE=1"),
+                "{notice}"
+            );
+        });
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// A hide list nobody can trust closes the panel and offers to move it
@@ -1107,6 +1208,7 @@ mod tests {
         ) {
             return;
         }
+        capture_on();
         let (view, cx) = session_with(cx, |_, _, _| {});
         let dir = std::env::temp_dir().join(format!("gs-history-blocked-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1122,8 +1224,14 @@ mod tests {
                 })
                 .count()
         };
+        // The open asks the preference in the background before the panel
+        // exists, so each open is parked before its answer is played; the
+        // parked drain found an empty project, and the blocked answer stands
+        // for the first load it is.
+        view.update_in(cx, |view, window, cx| view.open_history_panel(window, cx));
+        cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
-            view.open_history_panel(window, cx);
+            view.history_panel.as_mut().expect("the panel opens").filled = false;
             let request = view.history_panel_request;
             view.history_panel_answered(
                 request,
@@ -1139,9 +1247,12 @@ mod tests {
             assert_eq!(notices(view), 1, "said once");
             // The real drain of the open is stale from here on.
             view.dismiss_history_panel(cx);
-
-            // Opened again while the file is still broken: no second copy.
-            view.open_history_panel(window, cx);
+        });
+        // Opened again while the file is still broken: no second copy.
+        view.update_in(cx, |view, window, cx| view.open_history_panel(window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.history_panel.as_mut().expect("the panel opens").filled = false;
             let request = view.history_panel_request;
             view.history_panel_answered(
                 request,

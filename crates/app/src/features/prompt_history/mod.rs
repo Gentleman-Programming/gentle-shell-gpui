@@ -46,6 +46,22 @@ pub fn preference_file() -> PathBuf {
         .join(gentle_core::prompt_history::policy::FILE)
 }
 
+/// The notice that says why `/history` stays closed, as the TUI's extension
+/// puts it: the environment value first, then a file nobody can use, then
+/// the preference itself. `None` while capture is on.
+pub fn capture_notice_key(setting: &Resolution) -> Option<&'static str> {
+    if setting.enabled {
+        return None;
+    }
+    Some(if setting.environment_override == Some(Policy::Off) {
+        "session.history_panel.capture_off_env"
+    } else if setting.malformed {
+        "session.history_panel.capture_off_malformed"
+    } else {
+        "session.history_panel.capture_off"
+    })
+}
+
 /// Turn capture on or off and save it, as the TUI's Customize does. A
 /// malformed or unreadable preference is left as it is, and the error
 /// names the file to fix or remove.
@@ -132,4 +148,57 @@ pub(super) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut file = options.open(path)?;
     file.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use gentle_core::prompt_history::policy::{Policy, Resolution, Source};
+
+    use super::capture_notice_key;
+
+    const OFF_ENV: &str = "session.history_panel.capture_off_env";
+    const OFF_FILE: &str = "session.history_panel.capture_off_malformed";
+    const OFF: &str = "session.history_panel.capture_off";
+
+    fn resolution(
+        enabled: bool,
+        environment_override: Option<Policy>,
+        malformed: bool,
+    ) -> Resolution {
+        Resolution {
+            enabled,
+            source: Source::Default,
+            preference: if enabled { Policy::On } else { Policy::Off },
+            environment_override,
+            malformed,
+        }
+    }
+
+    #[test]
+    fn a_disabled_history_names_its_cause_in_the_extensions_order() {
+        // The variable wins, even over a file nobody can use.
+        assert_eq!(
+            capture_notice_key(&resolution(false, Some(Policy::Off), true)),
+            Some(OFF_ENV)
+        );
+        assert_eq!(
+            capture_notice_key(&resolution(false, None, true)),
+            Some(OFF_FILE),
+            "an invalid or unreadable preference names its file"
+        );
+        assert_eq!(
+            capture_notice_key(&resolution(false, None, false)),
+            Some(OFF),
+            "otherwise the preference is off"
+        );
+    }
+
+    #[test]
+    fn an_enabled_history_opens_without_a_notice() {
+        assert_eq!(
+            capture_notice_key(&resolution(true, Some(Policy::On), true)),
+            None
+        );
+        assert_eq!(capture_notice_key(&resolution(true, None, false)), None);
+    }
 }
