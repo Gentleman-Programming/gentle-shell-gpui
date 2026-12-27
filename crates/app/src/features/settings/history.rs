@@ -20,6 +20,8 @@ use super::layout::{Tone, note, section, setting, switch};
 #[derive(Default)]
 pub(super) struct HistoryUi {
     pub(super) resolution: Option<Resolution>,
+    /// The preference's file, resolved with the preference.
+    file: Option<std::path::PathBuf>,
     /// Why the last change wasn't saved.
     error: Option<String>,
     /// Bumped by every read or write: only the latest one's answer shows.
@@ -42,14 +44,18 @@ impl HistoryUi {
                     .map(|err| err.to_string()),
                 None => None,
             };
-            let resolution = cx
+            let read = cx
                 .background_executor()
-                .spawn(async move { prompt_history::setting() })
+                .spawn(
+                    async move { (prompt_history::setting(), prompt_history::preference_file()) },
+                )
                 .await;
+            let (resolution, file) = read;
             let _ = this.update(cx, |this, cx| {
                 this.history.error = error;
                 if this.history.generation == generation {
                     this.history.resolution = Some(resolution);
+                    this.history.file = Some(file);
                 }
                 cx.notify();
             });
@@ -135,7 +141,12 @@ impl SettingsView {
             )));
         }
         if let Some(key) = notes.malformed {
-            let file = prompt_history::preference_file().display().to_string();
+            let file = self
+                .history
+                .file
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
             rows = rows.child(div().pb_3().child(note(
                 Tone::Warning,
                 language::text(cx, key).replace("{file}", &file),
