@@ -203,11 +203,7 @@ impl ForkView {
             {
                 return Err(language::text(cx, "session.fork.wait_idle"));
             }
-            if !agent.composer.read(cx).value().trim().is_empty()
-                || !agent.attachments.is_empty()
-                || !agent.files.is_empty()
-                || !agent.pasted.is_empty()
-            {
+            if agent.draft_blocks_fork(cx) {
                 return Err(language::text(cx, "session.fork.clear_draft"));
             }
             agent.fork_pending = true;
@@ -363,6 +359,19 @@ impl ForkView {
                 .a11y_disabled(creating)
         }));
         list
+    }
+}
+
+impl SessionView {
+    /// Whether the composer holds a draft a fork would swallow: the fork
+    /// fills the composer with the chosen message, and anything still waiting
+    /// (text, attachments, files, pastes, quote cards) would go out with it.
+    pub(super) fn draft_blocks_fork(&self, cx: &App) -> bool {
+        !self.composer.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.files.is_empty()
+            || !self.pasted.is_empty()
+            || !self.quotes.is_empty()
     }
 }
 

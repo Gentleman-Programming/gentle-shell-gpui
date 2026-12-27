@@ -3447,6 +3447,93 @@ fn a_quote_is_sent_before_the_typed_text(cx: &mut TestAppContext) {
     backend.stop(&view, cx);
 }
 
+/// A prompt the backend turns down gives its quote cards back, so the reply
+/// can go again (the typed text comes back with Up, as before).
+#[cfg(unix)]
+#[gpui::test]
+fn a_rejected_reply_gives_its_quotes_back(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("prompt-fails"), "").unwrap();
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    type_text(&view, cx, "why?");
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|c| c == "prompt"));
+    assert_eq!(quotes(&view, cx), ["fix the parser"], "the card came back");
+    assert!(drawn(cx, "composer-quote-0"));
+    assert_eq!(composer_text(&view, cx), "", "the text waits in history");
+    backend.stop(&view, cx);
+}
+
+/// A quote added while the turned-down prompt was on its way is a newer
+/// draft: it stays as it is and the old cards do not come back over it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_rejected_reply_keeps_a_newer_quote(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("prompt-fails"), "").unwrap();
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    type_text(&view, cx, "why?");
+    press_enter(&view, cx);
+    view.update(cx, |view, cx| {
+        view.quotes.push("a newer quote".into());
+        cx.notify();
+    });
+    backend.settle(&view, cx, |read| read.iter().any(|c| c == "prompt"));
+    assert_eq!(quotes(&view, cx), ["a newer quote"]);
+    backend.stop(&view, cx);
+}
+
+/// A quote card is a draft too: a fork fills the composer with the chosen
+/// message, and the card would go out with it.
+#[gpui::test]
+fn a_quote_card_holds_back_a_fork(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    let blocks = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| view.draft_blocks_fork(cx))
+    };
+    assert!(!blocks(&view, cx), "an empty composer forks");
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    assert_eq!(composer_text(&view, cx), "");
+    assert!(blocks(&view, cx), "a waiting quote holds the fork back");
+    click(cx, "quote-remove-0");
+    assert!(!blocks(&view, cx), "removing it lets the fork go");
+}
+
+/// However many replies wait, the quote cards grow only up to a cap (about
+/// nine lines of text) and scroll past it: the text field and its row stay
+/// where they can be reached.
+#[gpui::test]
+fn many_quote_cards_scroll_within_a_capped_stack(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    let height = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("composer-box")
+            .expect("the composer")
+            .size
+            .height
+    };
+    let one = height(cx);
+    view.update(cx, |view, cx| {
+        for _ in 0..11 {
+            view.quotes.push("a long quoted line ".repeat(40));
+        }
+        cx.notify();
+    });
+    assert!(drawn(cx, "composer-quote-0"));
+    let many = height(cx);
+    let rem = cx.update(|window, _| window.rem_size());
+    assert!(
+        many - one <= rem * 9.,
+        "the stack grew from {one:?} to {many:?}"
+    );
+}
+
 /// With a picked skill, its reference stays first and the quote follows it:
 /// Pi expands `/skill:name` only at the start of the prompt.
 #[cfg(unix)]
@@ -7131,6 +7218,11 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_state"'*) data=$(cat "${1%/*}/state.json" 2>/dev/null) || data='{}' ;;
     *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
+    *'"type":"prompt"'*) if [ -e "${1%/*}/prompt-fails" ]; then
+        printf '{"type":"response","id":"%s","success":false,"error":"prompt refused"}\n' "$id"
+        continue
+      fi
+      data='{}' ;;
     *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
         printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
         continue

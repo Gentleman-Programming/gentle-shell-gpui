@@ -298,7 +298,7 @@ impl SessionView {
         // the quotes, so Pi still expands it.
         let text = gentle_core::quote::message(&quotes, &text);
         let message = self.prompt_message(&text, &files);
-        self.send_prompt_with(message, images, cx);
+        self.send_quoted_prompt(message, images, quotes, cx);
         cx.notify();
     }
 

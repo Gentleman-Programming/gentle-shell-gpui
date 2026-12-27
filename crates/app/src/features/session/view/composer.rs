@@ -8,6 +8,9 @@ const PULSE: Duration = Duration::from_millis(460);
 const KISS_LIFE: Duration = Duration::from_millis(900);
 const KISS_GAP: Duration = Duration::from_millis(90);
 const KISSES_MAX: usize = 10;
+/// The quote cards' most height, in px at 16 px per rem: about two and a
+/// half three-line cards before the stack scrolls.
+const QUOTE_STACK_MAX: f32 = 144.;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt as _;
@@ -28,6 +31,7 @@ use crate::features::session::{CONTEXT, SessionView, Stop};
 use crate::shared::kisses::{HEART, LIPS, noise, paint_sprite};
 use crate::shared::language;
 use crate::shared::ui;
+use crate::shared::ui::ScrollArea as _;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
 
@@ -460,7 +464,20 @@ impl SessionView {
                 .w_full()
                 .min_w_0()
                 .gap_2()
-                .children(quotes)
+                // The cards scroll past a cap, so however many wait the
+                // text field and its row stay in reach below them.
+                .when(!self.quotes.is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .id("composer-quotes")
+                            .w_full()
+                            .min_w_0()
+                            .max_h(rems(QUOTE_STACK_MAX / 16.))
+                            .gap_2()
+                            .scroll_y()
+                            .children(quotes),
+                    )
+                })
                 .when(tiles, |this| {
                     this.child(
                         h_flex()
