@@ -981,18 +981,28 @@ impl BrowserPanel {
         // An upload is putting its files in the page this very moment: the page
         // is the user's once that is over (seconds at most, on a hung page).
         #[cfg(target_os = "linux")]
-        if let Some(given) = self.surface.read(cx).giving() {
+        if let Some(mut given) = self.surface.read(cx).giving() {
             let drives = self.drives;
             return cx.spawn(async move |this, cx| {
-                let _ = given.recv().await;
-                this.update(cx, |this, cx| {
-                    if this.drives == drives {
-                        this.set_driven(false, cx);
+                loop {
+                    let _ = given.recv().await;
+                    let next = this.update(cx, |this, cx| {
+                        if this.drives != drives {
+                            return Err(!this.driven);
+                        }
+                        // Another upload may have got this far meanwhile.
+                        this.surface.read(cx).giving().ok_or_else(|| {
+                            this.set_driven(false, cx);
+                            true
+                        })
+                    });
+                    match next {
+                        Ok(Ok(next)) => given = next,
+                        Ok(Err(released)) => return released,
+                        // Closed meanwhile: no agent has it either.
+                        Err(_) => return true,
                     }
-                    !this.driven
-                })
-                // Closed meanwhile: no agent has it either.
-                .unwrap_or(true)
+                }
             });
         }
         self.set_driven(false, cx);
@@ -2113,6 +2123,19 @@ mod tests {
         };
         let (giving, done) = hand_back(cx);
         drop(giving);
+        assert!(released(done, cx));
+
+        // Another upload that started giving its files meanwhile is waited
+        // for too.
+        let (first, done) = hand_back(cx);
+        let (second, given) = async_channel::bounded(1);
+        panel.update(cx, |panel, cx| {
+            panel.surface.update(cx, |s, _| s.set_giving(given))
+        });
+        drop(first);
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
+        drop(second);
         assert!(released(done, cx));
 
         // An agent that drives it again before that keeps it, also when that

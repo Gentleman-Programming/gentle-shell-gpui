@@ -127,15 +127,16 @@ async fn in_time<T>(
     .ok_or_else(|| error("timeout", "the files couldn't be read in time"))
 }
 
-/// Give `files` to the file input that clicking `target` asks for.
+/// Give `files` to the file input that clicking `target` asks for, while the
+/// page is still the agent's since `drive`.
 pub(super) async fn upload(
     surface: &Entity<WebSurface>,
+    drive: Option<u64>,
     target: String,
     files: Vec<UploadFile>,
     deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
-    let drive = surface.read_with(cx, |s, _| s.drive());
     // Reading the files can take long, and the page may leave meanwhile: they
     // are for the one that was there when they were asked for.
     let page = call(surface, "uploadPage", json!([]), deadline, cx).await?["ok"].take();
