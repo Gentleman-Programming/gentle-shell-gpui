@@ -5744,6 +5744,34 @@ async function endsAt(t, bounds) {
   return root;
 }
 
+test('a step at work when its session is over is no finished one', async (t) => {
+  const over = {
+    ended: (stream) => stream.fire('ended', { reason: 'the agent exited with code 3' }),
+    gone: (stream) => {
+      app.state.machines = [studio([])];
+      stream.readyState = EventSource.CLOSED;
+      for (let i = 0; i < 3; i++) stream.fire('error');
+    },
+  };
+  for (const [name, end] of Object.entries(over)) {
+    await t.test(name, async (t) => {
+      const { root, stream } = conversationOf(t, { id: 's8', state: 'working', title: 'Long', cwd: '/work/x' });
+      stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+      stream.fire('record', { type: 'tool_execution_start', toolCallId: 'c1', toolName: 'read', args: { path: 'a.rs' } });
+      stream.fire('record', { type: 'tool_execution_end', toolCallId: 'c1', result: { content: [{ type: 'text', text: 'a' }] } });
+      stream.fire('record', { type: 'tool_execution_start', toolCallId: 'c2', toolName: 'bash', args: { command: 'cargo test' } });
+      await settle();
+      end(stream);
+      await settle();
+      const [read, bash] = classed(ofClass(root, 'tx')[0], 'tool');
+      assert.doesNotMatch(textOf(bash), /Running…/);
+      assert.ok(!hasClass(bash, 'collapsed'), 'in view, as any that failed');
+      assert.ok(!runLines(root).some((line) => /command/.test(labelOf(line))), 'not summed up');
+      assert.match(textOf(read), /a\.rs/);
+    });
+  }
+});
+
 test('a thought being read when it ends stays open until it is tapped', async (t) => {
   const root = await endsAt(t, { top: -900, bottom: 700 });
   assert.deepEqual(thoughtsOf(root), [['a long one', 'true']]);
