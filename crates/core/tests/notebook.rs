@@ -1,4 +1,106 @@
-use gentle_core::notebook::{Error, Kind, MAX_BYTES, parse};
+use gentle_core::notebook::{Cell, Error, Kind, MAX_BYTES, OutputKind, parse};
+
+fn with_outputs(records: &str, count: usize) -> Vec<Cell> {
+    let cell = format!(r#"{{"cell_type":"code","source":"x","outputs":[{records}]}}"#);
+    let cells = vec![cell; count].join(",");
+    parse(&format!(r#"{{"nbformat":4,"cells":[{cells}]}}"#)).unwrap()
+}
+
+#[test]
+fn saved_records_keep_order_and_only_plain_text() {
+    use OutputKind::*;
+    let cells = with_outputs(
+        r#"{"output_type":"stream","name":"stdout","text":["tool","()\n","\n"]},
+           {"output_type":"stream","name":"stderr","text":"warning"},
+           {"output_type":"error","ename":"Error","evalue":"bad","traceback":["\u001b[31mline\u001b[0m","Error: bad"]},
+           {"output_type":"error","ename":"Oops","evalue":"failed","traceback":[]},
+           {"output_type":"display_data","data":{"text/html":"<script>","text/plain":["a","b"]}},
+           {"output_type":"execute_result","data":{"text/plain":"42","image/png":"not base64"}},
+           {"output_type":"display_data","data":{"image/png":"only"}},
+           {"output_type":"future","text":"ignored"}"#,
+        1,
+    );
+    let records: Vec<_> = cells[0]
+        .outputs
+        .iter()
+        .map(|o| (o.kind, o.text.as_str(), o.rich))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (Stdout, "tool()\n\n", false),
+            (Stderr, "warning", false),
+            (Failure, "line\nError: bad", false),
+            (Failure, "Oops: failed", false),
+            (Plain, "ab", true),
+            (Plain, "42", true),
+            (Unsupported, "", true),
+            (Unsupported, "", false),
+        ]
+    );
+}
+
+#[test]
+fn unknown_payloads_do_not_hide_the_input_or_later_streams() {
+    let cells = with_outputs(
+        r#"{"output_type":"future","data":[1,2]},
+           {"output_type":"future","data":"opaque"},
+           {"data":null,"text":{},"output_type":"future"},
+           {"output_type":"stream","name":"stdout","text":"still here"}"#,
+        1,
+    );
+    assert_eq!(cells[0].source, "x");
+    for output in &cells[0].outputs[..3] {
+        assert_eq!(output.kind, OutputKind::Unsupported);
+    }
+    assert_eq!(cells[0].outputs[3].text, "still here");
+}
+
+#[test]
+fn omitted_record_is_not_decoded() {
+    let first = [r#"{"output_type":"stream","name":"stdout","text":"ok"}"#; 50].join(",");
+    let cells = with_outputs(
+        &format!(r#"{first},{{"output_type":"future","data":null}}"#),
+        1,
+    );
+    assert_eq!(cells[0].outputs.len(), 50);
+    assert!(cells[0].omitted);
+}
+
+#[test]
+fn bounds_saved_results_across_cells_without_losing_source() {
+    let stream = r#"{"output_type":"stream","name":"stdout","text":""}"#;
+    let cells = with_outputs(&[stream; 51].join(","), 5);
+    assert_eq!(cells[0].outputs.len(), 50);
+    assert!(cells.iter().all(|c| c.omitted && c.has_outputs()));
+    assert!(cells[4].outputs.is_empty());
+    assert_eq!(cells[4].source, "x");
+
+    let wide = stream.replace("\"\"", &format!("\"{}\"", "€".repeat(6000)));
+    let cells = with_outputs(&wide, 10);
+    assert_eq!(cells[0].outputs[0].text, "€".repeat(5461));
+    assert!(cells[0].outputs[0].truncated);
+    assert!(cells[9].omitted);
+    let tall = stream.replace("\"\"", &format!("\"{}\"", "\\n".repeat(500)));
+    let cells = with_outputs(&tall, 11);
+    assert_eq!(cells[0].outputs[0].text, "\n".repeat(499));
+    assert!(cells[0].outputs[0].truncated);
+    assert!(cells[10].omitted);
+}
+
+#[test]
+fn skips_large_rich_data_and_empty_records_beyond_the_cell_limit() {
+    let data = "0,".repeat(500_000);
+    let tail = ",{}".repeat(100_000);
+    let records = format!(
+        r#"{{"output_type":"display_data","data":{{"application/json":[{data}1e999],"text/plain":"ok"}}}}{tail}"#
+    );
+    let cells = with_outputs(&records, 1);
+    assert_eq!(cells[0].outputs[0].text, "ok");
+    assert!(cells[0].outputs[0].rich);
+    assert_eq!(cells[0].outputs.len(), 50);
+    assert!(cells[0].omitted);
+}
 
 #[test]
 fn older_v4_cells_keep_order_and_exact_source_without_ids() {
