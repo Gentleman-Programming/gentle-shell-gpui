@@ -62,6 +62,8 @@
 //! Previous walks one order, the one drawn when the run began
 //! ([`Workspace::step_workspace`]).
 
+use std::collections::HashSet;
+
 use gentle_core::remote_machines;
 use gentle_core::workspaces::{
     FrozenOrder, TabOrder, WorkspaceOrder, WorkspaceStamps, remote_session_display_order,
@@ -249,8 +251,10 @@ impl Workspace {
                         // survives the empty list: the machine's
                         // rows froze under the pointer, and the
                         // sessions that come back keep the order
-                        // they froze in.
-                        None if keys.is_empty() => continue,
+                        // they froze in — and so does one whose list
+                        // emptied since its rows painted: they are
+                        // what is on screen.
+                        None if keys.is_empty() && painted.is_empty() => continue,
                         None => MachineOrderView::new(
                             &keys,
                             painted,
@@ -277,6 +281,9 @@ impl Workspace {
                     })
             });
             if !dragging {
+                // Late rows and held folders settle too, which the order
+                // alone doesn't tell.
+                moved |= !self.machine_order_views.is_empty();
                 self.machine_order_views = HashMap::new();
             }
         }
@@ -335,10 +342,10 @@ impl Workspace {
                 let mut view = match views.remove(&fingerprint) {
                     Some(view) => view,
                     // As the entry's rebuild ([`Self::workspace_order_hover`]):
-                    // a machine with no rows to hold gets no new view,
-                    // and one whose view already holds survives its
-                    // empty list.
-                    None if keys.is_empty() => continue,
+                    // a machine with no rows to hold, painted or listed,
+                    // gets no new view, and one whose view already holds
+                    // survives its empty list.
+                    None if keys.is_empty() && painted.is_empty() => continue,
                     None => MachineOrderView::new(
                         &keys,
                         painted,
@@ -387,6 +394,8 @@ impl Workspace {
             }
         }
         if !over {
+            // As a leave's ([`Self::workspace_order_hover`]).
+            moved |= !self.machine_order_views.is_empty();
             self.machine_order_views = HashMap::new();
         }
         self.note_machine_freezes(cx);
@@ -569,14 +578,14 @@ impl Workspace {
     }
 
     /// The order the sidebar's Machines section just painted the session
-    /// rows of the machine `fingerprint` in — `drawn`, the ids of the
-    /// sessions the search left in its workspaces, its folder groups and
-    /// its flat rows (those of a folded one too), in the order
-    /// [`Self::machine_session_order`] gave them — noted as the order a later entry seeds the freeze from
+    /// rows of the machine `fingerprint` in — `drawn`, the ids of all its
+    /// sessions, in the order [`Self::machine_session_order`] gave them —
+    /// noted as the order a later entry seeds the freeze from
     /// ([`Self::machine_order_drawn`]): only this paint notes it, and
-    /// only the rows that rendered — a machine the search hides
-    /// entirely never notes one, nor does a folded machine, and neither
-    /// do its hidden sessions —
+    /// only when some of its rows rendered — a machine the search hides
+    /// entirely never notes one, nor does a folded machine; the sessions
+    /// a search hides beside others keep their place in it, for when it
+    /// clears —
     /// so the note always says what a frame of the sidebar's machine
     /// rows really drew — never a read outside that render (the
     /// chip's machine lists), which would make an entry seed from an
@@ -585,20 +594,26 @@ impl Workspace {
     /// server's order — are never a freeze's seed either. With it,
     /// `folders`: the folder each of its sessions was painted in, those
     /// the search hides too, but not the late ones, which no folder's
-    /// rows show yet ([`MachineOrderView::is_late`]).
+    /// rows show yet ([`MachineOrderView::is_late`]). A paint of frozen
+    /// rows notes the freeze itself, its gone sessions included: they
+    /// still hold their folders' places ([`MachineOrderView::frozen_folders`]).
     pub(super) fn note_machine_order_drawn(
         &mut self,
         fingerprint: &str,
-        drawn: impl Iterator<Item = String>,
-        folders: HashMap<String, Option<String>>,
+        mut drawn: Vec<String>,
+        mut folders: HashMap<String, Option<String>>,
         cx: &App,
     ) {
         if choice(cx) != WorkspaceOrder::Manual {
+            if let Some(view) = self.machine_order_views.get(fingerprint) {
+                drawn = view.painted(drawn);
+                folders = view.folders.clone();
+            }
             self.machine_spaces
                 .painted_in
                 .insert(fingerprint.to_owned(), folders);
             self.machine_order_drawn
-                .insert(fingerprint.to_owned(), drawn.collect());
+                .insert(fingerprint.to_owned(), drawn);
         }
     }
 
@@ -747,11 +762,13 @@ impl Workspace {
             }
             remote::machine_rows_froze(fingerprint, cx);
         }
-        let drawn = self
+        let view = self
             .machine_order_views
             .get_mut(fingerprint)
-            .expect("the machine's frozen view was just inserted")
-            .drawn(&keys, &fresh);
+            .expect("the machine's frozen view was just inserted");
+        view.admit_opened(machine);
+        view.hold_late_folders(machine);
+        let drawn = view.drawn(&keys, &fresh);
         drawn.iter().map(|&at| places[at]).collect()
     }
 
@@ -833,13 +850,17 @@ impl Workspace {
 /// The rows are split among the machine's workspaces and folder groups, so
 /// the end of the list is not the end of each: a session that came while
 /// the freeze holds has no folder here ([`Self::is_late`]) and draws below
-/// all of them until it lifts, moving no row already painted.
+/// all of them until it lifts, moving no row already painted. One the user
+/// started or dragged themselves doesn't wait ([`Self::admit`]).
 pub(super) struct MachineOrderView {
     order: FrozenOrder<String>,
     /// The folder each frozen session was painted in, by its id: what
     /// keeps it, and its folder's place, there. Without a paint to seed
     /// from, the one it ran in when it froze.
     folders: HashMap<String, Option<String>>,
+    /// The folder each late session ran in when it first drew: its row,
+    /// and its folder's name above it, stay there though it moves.
+    late_folders: HashMap<String, Option<String>>,
 }
 
 impl MachineOrderView {
@@ -860,6 +881,7 @@ impl MachineOrderView {
                 .filter(|_| !drawn.is_empty())
                 .cloned()
                 .unwrap_or_default(),
+            late_folders: HashMap::new(),
         };
         view.order.pointer(true, false, true, keys, drawn, fresh);
         view
@@ -879,15 +901,35 @@ impl MachineOrderView {
         }
     }
 
+    /// Hold the folder each late session of `machine` runs in, as it first
+    /// draws.
+    fn hold_late_folders(&mut self, machine: &remote::Machine) {
+        for session in &machine.sessions {
+            if self.folder_of(&session.id).is_none() {
+                self.late_folders
+                    .insert(session.id.clone(), session.cwd.clone());
+            }
+        }
+    }
+
+    /// The order a paint of its rows, `drawn`, leaves for a later freeze:
+    /// the frozen one, those gone since included, then the ones that came.
+    fn painted(&self, drawn: Vec<String>) -> Vec<String> {
+        let frozen: HashSet<&String> = self.order.frozen().iter().collect();
+        let came = drawn.into_iter().filter(|id| !frozen.contains(id));
+        self.order.frozen().iter().cloned().chain(came).collect()
+    }
+
     /// Whether the session `id` came while the freeze holds, or since the
     /// paint it holds.
     pub(super) fn is_late(&self, id: &str) -> bool {
         !self.folders.contains_key(id)
     }
 
-    /// The folder the session `id` froze in; `None` when it didn't freeze.
+    /// The folder the session `id` froze in, or first drew in when it is
+    /// late; `None` when it did neither.
     pub(super) fn folder_of(&self, id: &str) -> Option<&Option<String>> {
-        self.folders.get(id)
+        self.folders.get(id).or_else(|| self.late_folders.get(id))
     }
 
     /// The frozen sessions and their folders, in the frozen order, those
@@ -903,6 +945,16 @@ impl MachineOrderView {
     /// it lists there at once, late or not.
     pub(super) fn admit(&mut self, id: &str, folder: Option<String>) {
         self.folders.entry(id.to_owned()).or_insert(folder);
+    }
+
+    /// The sessions of `machine` the user started from this app list where
+    /// they run at once, as one dragged there does ([`Self::admit`]).
+    fn admit_opened(&mut self, machine: &remote::Machine) {
+        for session in &machine.sessions {
+            if machine.opened_here(&session.id) {
+                self.admit(&session.id, session.cwd.clone());
+            }
+        }
     }
 
     /// The order its rows draw in, as positions into `keys`
@@ -942,6 +994,7 @@ impl MachineOrderView {
     fn changed(&mut self, freezable: bool, keys: &[String], fresh: &[usize]) -> bool {
         // The rows freeze anew, each where it runs now.
         self.folders.clear();
+        self.late_folders.clear();
         self.order.changed(freezable, keys, fresh)
     }
 }

@@ -742,8 +742,8 @@ impl Workspace {
     /// and the machine's name doesn't match: `!machine_found`), a workspace
     /// whose name matches shows with all it holds, another with its rows
     /// that match, if any does; the machine's own list keeps those too.
-    /// Also the ids of the sessions the search left in those workspaces,
-    /// folded or not.
+    /// Also whether the search left any session in those workspaces, folded
+    /// or not.
     pub(super) fn machine_space_rows(
         &mut self,
         ix: usize,
@@ -752,7 +752,7 @@ impl Workspace {
         listing: MachineList,
         (query, machine_found): (&str, bool),
         cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, HashSet<String>, MachineList) {
+    ) -> (Vec<AnyElement>, bool, MachineList) {
         let spaces: Vec<SavedMachineWorkspace> = self
             .machine_spaces
             .list
@@ -763,7 +763,7 @@ impl Workspace {
         let found =
             |text: &str| query.is_empty() || machine_found || text.to_lowercase().contains(query);
         if spaces.is_empty() {
-            return (Vec::new(), HashSet::new(), listing.matching(found));
+            return (Vec::new(), false, listing.matching(found));
         }
         let machine = saved.fingerprint.as_str();
         let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
@@ -802,7 +802,7 @@ impl Workspace {
             .filter(|_| self.machine_order_views.contains_key(machine))
             .unwrap_or_default();
         let mut says = HashSet::new();
-        let mut left = HashSet::new();
+        let mut left = false;
         let rows = spaces
             .into_iter()
             .zip(nested)
@@ -813,7 +813,7 @@ impl Workspace {
                 } else {
                     Some(inside.matching(found)).filter(|inside| !inside.is_empty())?
                 };
-                left.extend(inside.sessions.iter().map(|session| session.id.clone()));
+                left |= !inside.sessions.is_empty();
                 // While searching, a workspace shows what matches in it,
                 // folded or not; its saved fold comes back after.
                 let open = space.sidebar_expanded || !query.is_empty();
