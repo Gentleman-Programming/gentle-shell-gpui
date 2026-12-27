@@ -6,9 +6,17 @@
 
 use std::path::Path;
 
-#[cfg(test)]
-use gentle_core::prompt_history::roots::Roots;
-use gentle_core::prompt_history::roots::{self, Stores};
+use gentle_core::prompt_history::roots::{self, Roots, Stores};
+
+/// The store, the legacy agent folder, the sessions and the folder of the
+/// preference, found again for every use: nothing is cached, as nothing
+/// is in the extension.
+pub(super) fn resolve() -> Roots {
+    let backend = pi_rpc::backend();
+    resolve_with(&backend.home, backend.prefix.as_deref(), |name| {
+        backend.env(name)
+    })
+}
 
 /// The two stores the app reads: Pi's and the one under the agent home
 /// the launcher runs a tab with, resolved as the launcher resolves it.
@@ -23,7 +31,6 @@ pub(super) fn stores() -> Stores {
 }
 
 /// The same over given facts, for the tests.
-#[cfg(test)]
 fn resolve_with(home: &Path, prefix: Option<&Path>, env: impl Fn(&str) -> Option<String>) -> Roots {
     with_env(home, prefix, env, roots::resolve)
 }
@@ -51,10 +58,14 @@ fn with_env<R>(
 ) -> R {
     let agent_home = env(roots::AGENT_HOME_ENV);
     let pi_dir = env(roots::PI_DIR_ENV);
+    let config_home = env(roots::CONFIG_HOME_ENV);
+    let shell_config_home = env(roots::SHELL_CONFIG_HOME_ENV);
     with(roots::Env {
         prefix,
         agent_home: agent_home.as_deref(),
         pi_dir: pi_dir.as_deref(),
+        config_home: config_home.as_deref(),
+        shell_config_home: shell_config_home.as_deref(),
         home,
     })
 }
@@ -68,6 +79,7 @@ mod tests {
         // gentle-ai's managed install: a home of its own, an environment
         // of its own, and no GENTLE_SHELL_PREFIX.
         let vars = [
+            (roots::CONFIG_HOME_ENV, "/root/config"),
             (roots::PI_DIR_ENV, "/root/agent"),
             (roots::AGENT_HOME_ENV, "/root/agent"),
         ];
@@ -79,11 +91,13 @@ mod tests {
         assert_eq!(roots.agent, Path::new("/root/home/.pi/agent"));
         assert_eq!(roots.store, Path::new("/root/home/.pi/agent/history"));
         assert_eq!(roots.sessions, Path::new("/root/home/.pi/agent/sessions"));
+        assert_eq!(roots.config, Path::new("/root/config"));
     }
 
     #[test]
     fn the_shell_store_follows_the_home_the_launcher_resolves() {
         let vars = [
+            (roots::CONFIG_HOME_ENV, "/root/config"),
             (roots::PI_DIR_ENV, "/root/agent"),
             (roots::AGENT_HOME_ENV, "/root/agent"),
         ];
@@ -105,6 +119,8 @@ mod tests {
             stores.shell.sessions,
             Path::new("/elsewhere/shell/sessions")
         );
+        assert_eq!(stores.shell.config, stores.pi.config);
+        assert_eq!(stores.shell.config, Path::new("/root/config"));
     }
 
     #[test]
@@ -115,5 +131,6 @@ mod tests {
             |_| None,
         );
         assert_eq!(roots.store, Path::new("/home/me/.pi/agent/history"));
+        assert_eq!(roots.config, Path::new("/opt/gentle/config/gentle-ai"));
     }
 }

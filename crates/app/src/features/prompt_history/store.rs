@@ -21,7 +21,8 @@ use gentle_core::prompt_history::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{init, replace_private};
+use super::{init, policy, replace_private};
+use gentle_core::prompt_history::policy as core_policy;
 
 const PROJECTS: &str = "projects";
 const REGISTRY: &str = "registry.json";
@@ -68,11 +69,22 @@ pub(super) fn capture(cwd: &Path, text: &str) {
     if !worth_capturing(text) {
         return;
     }
-    capture_in(&super::roots::stores(), cwd, text, super::now_ms());
+    let stores = super::roots::stores();
+    let environment = pi_rpc::backend().env(core_policy::ENV);
+    capture_in(&stores, cwd, text, super::now_ms(), environment.as_deref());
 }
 
-/// Capture writes only to the Gentle Shell store.
-fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64) {
+/// Capture writes only to the Gentle Shell store, and only while the
+/// capture preference is on. `environment` is the value of
+/// `GENTLE_PI_HISTORY_CAPTURE`; `stores.shell.config` is the folder of
+/// `history-capture.json`, which both stores share.
+fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64, environment: Option<&str>) {
+    // The preference comes first, as the extension's per-prompt gate: with
+    // capture off nothing of the store is touched, not the migration and the
+    // seed `append_capture` starts with.
+    if !policy::resolve_with(&stores.shell.config, environment).enabled {
+        return;
+    }
     let _ = append_capture(&stores.shell.store, cwd, &stores.shell.agent, text, now_ms);
 }
 
@@ -892,6 +904,8 @@ fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gentle_core::prompt_history::policy as core_policy;
+    use gentle_core::prompt_history::policy::{Policy, serialize_preference};
     use gentle_core::prompt_history::roots::Roots;
 
     fn temp(name: &str) -> PathBuf {
@@ -980,7 +994,8 @@ mod tests {
         fs::remove_dir_all(&agent).unwrap();
     }
 
-    /// Two stores over temporary folders: Pi's and the Gentle Shell one.
+    /// Two stores over temporary folders, Pi's and the Gentle Shell one,
+    /// sharing a preference folder with capture on.
     fn two_stores(name: &str, same: bool) -> (Stores, PathBuf, PathBuf, PathBuf) {
         let pi = temp(&format!("{name}-pi"));
         let shell = if same {
@@ -999,10 +1014,16 @@ mod tests {
         fs::create_dir_all(&pi_agent).unwrap();
         fs::create_dir_all(&shell_agent).unwrap();
         fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join(core_policy::FILE),
+            serialize_preference(Policy::On),
+        )
+        .unwrap();
         let roots = |store: &Path, agent: &Path| Roots {
             store: store.to_path_buf(),
             sessions: store.join("sessions"),
             agent: agent.to_path_buf(),
+            config: config.clone(),
         };
         let stores = Stores {
             pi: roots(&pi, &pi_agent),
@@ -1024,7 +1045,7 @@ mod tests {
         let project = temp("two-stores-project");
         fs::create_dir_all(&project).unwrap();
 
-        capture_in(&stores, &project, "Fix the test", 5);
+        capture_in(&stores, &project, "Fix the test", 5, None);
 
         assert_eq!(
             stored_texts(&shell, &project),
@@ -1045,13 +1066,165 @@ mod tests {
         }
     }
 
+    const LEGACY_LINES: &str = "editor-history.jsonl";
+    const OFF: &str = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
+
+    /// Every folder `two_stores` made under `name`.
+    /// The folder `temp` names, left as it is.
+    fn path_of(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("gs-history-store-{name}-{}", std::process::id()))
+    }
+
+    fn every_dir(name: &str) -> Vec<PathBuf> {
+        [
+            path_of(&format!("{name}-pi")),
+            path_of(&format!("{name}-shell")),
+            path_of(&format!("{name}-pi-agent")),
+            path_of(&format!("{name}-shell-agent")),
+            path_of(&format!("{name}-config")),
+            path_of(&format!("{name}-project")),
+        ]
+        .to_vec()
+    }
+
+    /// A capture into a store nobody wrote to yet, whose legacy folder holds
+    /// one line and whose preference folder holds `preference` (none: no
+    /// file).
+    struct Fresh {
+        shell: PathBuf,
+        agent: PathBuf,
+        config: PathBuf,
+        project: PathBuf,
+        dirs: Vec<PathBuf>,
+    }
+
+    fn capture_fresh(name: &str, preference: Option<&str>, environment: Option<&str>) -> Fresh {
+        let (stores, _, _, config) = two_stores(name, false);
+        let project = temp(&format!("{name}-project"));
+        fs::create_dir_all(&project).unwrap();
+        let shell = stores.shell.store.clone();
+        let file = config.join(core_policy::FILE);
+        match preference {
+            Some(text) => {
+                fs::write(&file, text).unwrap_or_else(|err| panic!("{}: {err}", file.display()))
+            }
+            None => {
+                fs::remove_file(&file).unwrap_or_else(|err| panic!("{}: {err}", file.display()))
+            }
+        }
+        let agent = stores.shell.agent.clone();
+        fs::create_dir_all(agent.join("sessions")).unwrap();
+        fs::write(agent.join(LEGACY_LINES), legacy_line()).unwrap();
+
+        capture_in(&stores, &project, "Sent from the app", 7, environment);
+
+        Fresh {
+            shell,
+            agent,
+            config,
+            project,
+            dirs: every_dir(name),
+        }
+    }
+
+    /// The line a v1 store held, as the seed writes one.
+    fn legacy_line() -> String {
+        entry_line(1.0, "from the TUI", None)
+    }
+
+    fn remove_all(dirs: Vec<PathBuf>) {
+        for dir in dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Nothing of the store was touched: no registry, no project folder, no
+    /// seed, and the legacy line stays where it was for a launch that
+    /// captures.
+    fn assert_untouched(fresh: &Fresh, preference: Option<&str>) {
+        let Fresh {
+            shell,
+            agent,
+            config,
+            ..
+        } = fresh;
+        assert!(!shell.join(REGISTRY).exists(), "no registry");
+        assert!(!shell.join(PROJECTS).exists(), "no project folder");
+        assert!(!shell.join(init::GLOBAL_SEED).exists(), "no seed");
+        let legacy = agent.join(LEGACY_LINES);
+        assert_eq!(
+            fs::read_to_string(&legacy).unwrap(),
+            legacy_line(),
+            "the legacy line is not moved"
+        );
+        assert!(
+            !sibling(&legacy, ".imported").exists(),
+            "the legacy line is not archived"
+        );
+        assert_eq!(
+            fs::read_to_string(config.join(core_policy::FILE))
+                .ok()
+                .as_deref(),
+            preference,
+            "the preference file is neither written nor changed"
+        );
+    }
+
+    #[test]
+    fn a_capture_with_the_preference_on_records_the_prompt() {
+        let fresh = capture_fresh("on", Some(&serialize_preference(Policy::On)), None);
+        assert_eq!(
+            stored_texts(&fresh.shell, &fresh.project),
+            ["Sent from the app"],
+            "explicit opt-in records the prompt"
+        );
+        assert_eq!(read_registry(&fresh.shell).len(), 1);
+        remove_all(fresh.dirs);
+    }
+
+    #[test]
+    fn a_capture_with_the_preference_off_leaves_a_fresh_store_untouched() {
+        let fresh = capture_fresh("off", Some(OFF), None);
+        assert_untouched(&fresh, Some(OFF));
+        remove_all(fresh.dirs);
+    }
+
+    #[test]
+    fn a_capture_with_no_preference_leaves_a_fresh_store_untouched() {
+        let fresh = capture_fresh("missing", None, None);
+        assert_untouched(&fresh, None);
+        remove_all(fresh.dirs);
+    }
+
+    #[test]
+    fn a_capture_with_a_malformed_preference_leaves_a_fresh_store_untouched() {
+        let fresh = capture_fresh("malformed", Some("{not the preference"), None);
+        assert_untouched(&fresh, Some("{not the preference"));
+        remove_all(fresh.dirs);
+    }
+
+    #[test]
+    fn the_environment_decides_over_the_preference() {
+        let on = capture_fresh("env-on", None, Some("1"));
+        assert_eq!(
+            stored_texts(&on.shell, &on.project),
+            ["Sent from the app"],
+            "the variable turns capture on without a file"
+        );
+        let saved = serialize_preference(Policy::On);
+        let off = capture_fresh("env-off", Some(&saved), Some("off"));
+        assert_untouched(&off, Some(&saved));
+        remove_all(on.dirs);
+        remove_all(off.dirs);
+    }
+
     #[test]
     fn a_capture_over_one_store_for_both_homes_lands_once() {
         let (stores, root, _, config) = two_stores("one-store", true);
         let project = temp("one-store-project");
         fs::create_dir_all(&project).unwrap();
 
-        capture_in(&stores, &project, "Fix the test", 5);
+        capture_in(&stores, &project, "Fix the test", 5, None);
 
         assert_eq!(stored_texts(&root, &project), ["Fix the test"]);
         assert_eq!(read_registry(&root).len(), 1);

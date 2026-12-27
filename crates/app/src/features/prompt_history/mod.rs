@@ -1,13 +1,15 @@
 //! The persistent prompt history: the store the Gentle Shell TUI's
 //! prompt-history extension reads and writes. The app remembers a prompt
 //! when it is sent and lists the store in the composer's history panel;
-//! The pure rules are `gentle_core::prompt_history`; this
+//! whether anything is remembered follows the preference the TUI's
+//! Customize honors. The pure rules are `gentle_core::prompt_history`; this
 //! feature owns the files, off the UI thread.
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gentle_core::prompt_history::policy::{Policy, Resolution};
 use gentle_core::prompt_history::selector::Scope;
 
 use gpui_kit::*;
@@ -15,18 +17,44 @@ pub use load::{Deleted, Loaded};
 
 mod init;
 mod load;
+mod policy;
 mod roots;
 mod store;
 
-/// Remember a prompt just sent from `cwd` off the UI thread.
+/// Remember a prompt just sent from `cwd`, when capture is on. The
+/// preference is read in the job the submit starts, before anything else
+/// runs: nothing is read before the prompt is sent. A failure is dropped:
+/// nothing of a capture may disturb the conversation.
 pub fn capture(cwd: PathBuf, text: String, cx: &App) {
     cx.background_executor()
         .spawn(async move { store::capture(&cwd, &text) })
         .detach();
 }
 
-/// The prompts a scope lists, drained from the store; it reads files, so
-/// the caller keeps it off the UI thread.
+/// The capture preference as it stands, read from its file on every call:
+/// the settings screen shows what the next prompt will do, and a change
+/// made in the TUI shows on the next draw. It reads a file and the
+/// environment; the caller keeps it off the UI thread.
+pub fn setting() -> Resolution {
+    policy::resolve(&roots::resolve().config)
+}
+
+/// The preference's file, to name it when it cannot be used.
+pub fn preference_file() -> PathBuf {
+    roots::resolve()
+        .config
+        .join(gentle_core::prompt_history::policy::FILE)
+}
+
+/// Turn capture on or off and save it, as the TUI's Customize does. A
+/// malformed or unreadable preference is left as it is, and the error
+/// names the file to fix or remove.
+pub fn set_enabled(enabled: bool) -> io::Result<()> {
+    let choice = if enabled { Policy::On } else { Policy::Off };
+    policy::write(&roots::resolve().config, choice)
+}
+
+/// The prompts a scope lists, drained from the store; it reads files, so/// the caller keeps it off the UI thread.
 pub fn drain(scope: Scope, cwd: &Path) -> Loaded {
     load::drain(scope, cwd)
 }
