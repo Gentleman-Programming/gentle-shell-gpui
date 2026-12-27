@@ -253,17 +253,14 @@ impl Role {
             };
             let marker = serde_json::json!({"state":"initializing", "generation":generation, "original":original}).to_string();
             #[cfg(unix)]
-            let directory = open_parent(&self.sentinel, false)
+            let directory = open_parent(&self.sentinel)
                 .map_err(|error| format!("could not prepare first-host state: {error:#}"))?;
             if let Err(error) = saved::write_private(&self.sentinel, &marker) {
                 self.publication_ambiguous = rename_may_be_ambiguous(&self.sentinel, &error);
                 return Err(format!("could not prepare first-host state: {error:#}"));
             }
             #[cfg(unix)]
-            let sync = directory
-                .expect("required parent")
-                .sync_all()
-                .map_err(anyhow::Error::from);
+            let sync = directory.sync_all().map_err(anyhow::Error::from);
             #[cfg(not(unix))]
             let sync = saved::sync_parent(&self.sentinel);
             if let Err(error) = sync {
@@ -349,22 +346,14 @@ impl Role {
             }
         }
         #[cfg(unix)]
-        let directory = open_parent(
-            &self.file,
-            self.generation.is_none()
-                && !self.receipts_unknown
-                && self.recovery_epoch.is_none()
-                && receipts.is_empty(),
-        )
-        .map_err(|error| format!("could not save the machine list: {error:#}"))?;
+        let directory = open_parent(&self.file)
+            .map_err(|error| format!("could not save the machine list: {error:#}"))?;
         if let Err(error) = saved::write_private(&self.file, &text.to_string()) {
             self.publication_ambiguous = rename_may_be_ambiguous(&self.file, &error);
             return Err(format!("could not save the machine list: {error:#}"));
         }
         #[cfg(unix)]
-        let result = directory.map_or(Ok(()), |directory| {
-            directory.sync_all().map_err(anyhow::Error::from)
-        });
+        let result = directory.sync_all().map_err(anyhow::Error::from);
         #[cfg(not(unix))]
         let result = saved::sync_parent(&self.file);
         #[cfg(test)]
@@ -401,26 +390,17 @@ fn read_sentinel(path: &Path) -> std::io::Result<String> {
 }
 
 #[cfg(unix)]
-fn open_parent(
-    path: &Path,
-    allow_permission_denied: bool,
-) -> anyhow::Result<Option<std::fs::File>> {
+fn open_parent(path: &Path) -> anyhow::Result<std::fs::File> {
     use anyhow::Context as _;
-    match std::fs::File::open(path.parent().context("missing state directory")?) {
-        Ok(directory) => Ok(Some(directory)),
-        Err(error)
-            if allow_permission_denied && error.kind() == std::io::ErrorKind::PermissionDenied =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(std::fs::File::open(
+        path.parent().context("missing state directory")?,
+    )?)
 }
 
 /// Publish and synchronize each preparation boundary before advancing.
 fn publish(path: &Path, text: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
-    let directory = open_parent(path, false)?.expect("required parent");
+    let directory = open_parent(path)?;
     saved::write_private(path, text)?;
     #[cfg(unix)]
     {
@@ -1286,20 +1266,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn legacy_role_changes_in_write_only_directory() {
+    fn legacy_role_changes_require_readable_directory() {
         let dir = Scratch::new();
         let mut role = Role::load(&dir.0);
-        let Some(_restore) = write_only_directory(&dir.0) else {
+        let first = vec![serde_json::json!({"id":"first"})];
+        let second = vec![serde_json::json!({"id":"second"})];
+        role.make_host(first.clone()).unwrap();
+        let file = dir.0.join("machines.json");
+        let before = std::fs::read(&file).unwrap();
+        let Some(restore) = write_only_directory(&dir.0) else {
             return;
         };
-        let first = vec![serde_json::json!({"id":"first"})];
-        role.make_host(first.clone()).unwrap();
+        assert!(role.make_host(second.clone()).is_err());
+        assert!(role.put(second.clone()).is_err());
+        assert!(role.step_down("other".into()).is_err());
+        assert!(role.list().host);
         assert_eq!(role.list().machines, first);
-        assert_eq!(Role::load(&dir.0).list().machines, first);
-        let second = vec![serde_json::json!({"id":"second"})];
-        role.put(second.clone()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        drop(restore);
+        role.make_host(second.clone()).unwrap();
         assert_eq!(role.list().machines, second);
         assert_eq!(Role::load(&dir.0).list().machines, second);
+        role.put(first.clone()).unwrap();
+        assert_eq!(role.list().machines, first);
+        assert_eq!(Role::load(&dir.0).list().machines, first);
         role.step_down("other".into()).unwrap();
         assert_eq!(role.list().moved.as_deref(), Some("other"));
         assert_eq!(Role::load(&dir.0).list().moved.as_deref(), Some("other"));

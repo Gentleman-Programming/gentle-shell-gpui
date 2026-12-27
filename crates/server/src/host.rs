@@ -5281,7 +5281,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn legacy_role_notifications_in_write_only_directory() {
+    fn legacy_role_notifications_require_readable_directory() {
         use std::os::unix::fs::PermissionsExt as _;
 
         struct Scratch(PathBuf, std::fs::Permissions);
@@ -5311,6 +5311,34 @@ mod tests {
                 image_asks: None,
             });
         }
+        let machine =
+            json!({"name":"studio", "host":"studio", "port":22, "fingerprint":"ssh://studio"});
+        let expected =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[machine]});
+        let barrier = || {
+            for client in &server.state.lock().unwrap().clients {
+                client
+                    .connection
+                    .send(&json!({"type":"test_barrier"}))
+                    .unwrap();
+            }
+        };
+        let denied = |command: Value| {
+            assert!(server.handle(1, &command));
+            barrier();
+            for (index, peer) in peers.iter().enumerate() {
+                let event = plain::first_message(peer, HELLO_DEADLINE).expect("ordered reply");
+                if index == 0 {
+                    assert_eq!(event["type"], "error");
+                    assert_eq!(
+                        plain::first_message(peer, HELLO_DEADLINE).unwrap(),
+                        json!({"type":"test_barrier"})
+                    );
+                } else {
+                    assert_eq!(event, json!({"type":"test_barrier"}));
+                }
+            }
+        };
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
         match std::fs::File::open(dir) {
             Ok(_) => {
@@ -5321,26 +5349,44 @@ mod tests {
             }
             Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
         }
-        let machine =
-            json!({"name":"studio", "host":"studio", "port":22, "fingerprint":"ssh://studio"});
-        let expected =
-            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[machine]});
+        denied(json!({"type":"make_host", "machines":[machine]}));
+        assert!(!server.role.lock().unwrap().list().host);
+        assert!(!dir.join("machines.json").exists());
+        std::fs::set_permissions(dir, scratch.1.clone()).unwrap();
         assert!(server.handle(1, &json!({"type":"make_host", "machines":[machine]})));
+        barrier();
         for peer in &peers {
+            let mut found = false;
             loop {
                 let event = plain::first_message(peer, HELLO_DEADLINE).expect("role notification");
-                if event["type"] == "machines" {
-                    assert_eq!(event, expected);
+                if event["type"] == "test_barrier" {
                     break;
                 }
-                assert_eq!(event["type"], "hosting");
+                if event["type"] == "machines" {
+                    assert_eq!(event, expected);
+                    assert!(!found);
+                    found = true;
+                } else {
+                    assert_eq!(event["type"], "hosting");
+                }
             }
+            assert!(found);
         }
-        let disk: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("machines.json")).unwrap()).unwrap();
+        let file = dir.join("machines.json");
+        let before = std::fs::read(&file).unwrap();
+        let disk: Value = serde_json::from_slice(&before).unwrap();
         assert_eq!(disk["host"], expected["host"]);
         assert_eq!(disk["hostMoved"], expected["hostMoved"]);
         assert_eq!(disk["machines"], expected["machines"]);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        denied(json!({"type":"put_machines", "machines":[]}));
+        denied(json!({"type":"step_down", "host":"other"}));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(
+            wire::machine_list(server.role.lock().unwrap().list()),
+            expected
+        );
+        std::fs::set_permissions(dir, scratch.1.clone()).unwrap();
         drop(peers);
         drop(server);
         drop(scratch);
