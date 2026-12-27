@@ -349,17 +349,19 @@ impl Workspace {
                     view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
                 }
             }
-            SessionEvent::Settled { text, refused } => {
+            SessionEvent::Settled { message, refused } => {
                 // A new session may not be listed there yet.
                 self.sync_command_center(cx);
                 if let Some((view, _)) = &self.command_center {
-                    let (key, why) = (SessionKey::Pane(id), refused.as_deref());
+                    let (key, why) = (SessionKey::Pane(id), refused.as_ref());
                     view.update(cx, |view, cx| {
-                        view.settled(&key, session, text, why, window, cx)
+                        view.settled(&key, session, *message, why, window, cx)
                     });
                 }
             }
             SessionEvent::AgentsPanelChanged => cx.notify(),
+            // For the Command center, which listens to the one it borrowed.
+            SessionEvent::Dictated(_) => {}
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }

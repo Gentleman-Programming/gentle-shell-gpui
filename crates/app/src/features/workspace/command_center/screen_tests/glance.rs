@@ -8,7 +8,7 @@ use gpui_kit::component::notification::Notification;
 use super::*;
 
 impl Home {
-    fn resized(&mut self, width: f32, height: f32, scale: f32) {
+    pub(super) fn resized(&mut self, width: f32, height: f32, scale: f32) {
         self.cx.simulate_resize(size(px(width), px(height)));
         self.cx
             .update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale));
@@ -24,11 +24,11 @@ impl Home {
         self.cx.run_until_parked();
     }
 
-    fn toasts(&mut self) -> usize {
+    pub(super) fn toasts(&mut self) -> usize {
         self.cx.update(|window, cx| window.notifications(cx).len())
     }
 
-    fn unseen(&self, tab: usize) -> bool {
+    pub(super) fn unseen(&self, tab: usize) -> bool {
         self.workspace.read_with(&self.cx, |ws, _| {
             let mut tabs = ws.spaces.iter().flat_map(|space| &space.tabs);
             let tab = tabs.find(|found| found.id == tab).unwrap();

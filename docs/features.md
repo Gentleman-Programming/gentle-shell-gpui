@@ -57,9 +57,13 @@ The app does not reimplement Gentle Shell. Each tab starts `gentle-shell --mode 
 
 The app opens here, unless you open it with a folder or a message. ⌘⇧H (Ctrl+Shift+H elsewhere) brings you back from any tab, and pressed again it returns to the tab you were on. Opening it starts no agent.
 
-**One box.** With nobody chosen, what you write starts a new session; the button under the text says where, and changes it. Choose a session in the map and the box writes to that one. Choose a subagent and your message goes to its session, naming that subagent: a subagent only listens to its session. If an agent refuses a message, it comes back to the box with the reason.
+**One box.** With nobody chosen, what you write starts a new session; the button under the text says where, and changes it. **+ New session**, right under the box, goes back to a new session from anywhere: it asks in which workspace or connected machine, keeps what you had written and creates nothing until you send it. Choose a session in the map and the box writes to that one. Choose a subagent and your message goes to its session, naming that subagent: a subagent only listens to its session. If an agent refuses a message, it comes back to the box with the reason.
 
-What you write in the Command center and don't send is still there after closing and opening the app, for the same session or new session, also a message its agent refused. It is sent only when you send it, and until then no agent starts. A session on another machine waits for that machine to be connected; if its session closed, the text stays and goes to nobody until you choose somebody else.
+You can dictate in the Command center as in a session: the microphone button next to **Send**, or Ctrl+Shift+Space while you write. It uses the voice of a session that runs on this computer, the chosen one when it does; never one on another machine, and it starts none. With no such session the button is off and its tooltip says why. What you dictate goes to the Command center's input, whichever session you choose meanwhile, and is sent only if you press Enter: pressed while it records, it stops and sends the text, once it is ready, to who was chosen then. If that was a new session in a workspace or on a machine that is gone by then, the text stays in the input and the screen says why. Esc discards the recording. Leaving the Command center stops it and keeps the text in the input.
+
+You can attach files, images and long pastes as in a session: with the button next to **Send**, by pasting, or by dropping them anywhere on the screen. They go with your message to whoever you choose, and a message can be only that. If they can't go, the screen says why and keeps them with your text: a model that takes no images, an answer to a question, which is only text (a long paste goes whole), or a file for a session on another machine, where only images go for now. A message sent while something attached is still being read doesn't go either: send it again.
+
+What you write in the Command center and don't send is still there after closing and opening the app, with what you attached, for the same session or new session, also a message its agent refused. It is sent only when you send it, and until then no agent starts. A session on another machine waits for that machine to be connected; if its session closed, the text stays and goes to nobody until you choose somebody else.
 
 **Who needs you.** The sessions that ask something are numbered, the oldest question first, and the ones that failed come under them with the reason. Press a number to open its question.
 
@@ -67,13 +71,19 @@ What you write in the Command center and don't send is still there after closing
 
 The question shows what the agent said about it: what is happening, what was done, what can go wrong, what it recommends and what it does if you don't answer. Choose an option, or answer in your own words in the box when the question takes them. **Later** leaves it at the end of the list. A few questions can only be answered in their own tab; the panel says so, and **Open session** takes you there.
 
-**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Idle sessions fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you open it.
+**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Idle sessions fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you load or open it.
 
 <img width="100%" src="images/command-center-session.jpg" alt="A session chosen in the map: at the side what it last said, its to-do with two of five tasks done and one blocked, and its three subagents with their state">
 
 Choose a session to read what it last said, its whole to-do and its subagents. Choose a subagent to read what it needs, what it was asked and what it did.
 
+Choosing a session in the Command center starts nothing. When it isn't open yet, or sleeps, its context offers **Load session**: it opens that session's tab in the background, and you stay in the Command center with what you were writing. Its agent starts, or wakes, as when you open the tab; one that its server already runs is only followed. If it can't load, the context says why and lets you try again; for a session that slept when its machine came back, it offers **Load session** again after 30 seconds with no answer. A session on a machine out of reach doesn't offer it.
+
+A session you send a message to from the Command center says **working** on its card, in its context and in the totals from then until its turn ends, fails or is stopped, also while its agent wakes or compacts the conversation first. If its agent refuses the message, it goes back to what it was.
+
 When an agent writes to another one, a light goes between them and a note says who wrote and what. Nothing moves unless something happened, and with reduced motion the same is told without movement.
+
+**Web pages.** The pages beside your sessions are beside the Command center too: the same ones, in the same place, without loading again. A link in what a session or a subagent last said opens there, at the right, and you stay in the Command center; with **Open pages** set to your browser, it opens outside as before. In a window with no room for both, the page floats over it, as over a session, until you hide it.
 
 **Your other machines.** The machines you added in **Configuration → Remote access** have their own box in the map, and you can start a session on them, in the folder you choose. A machine that can't be reached keeps its sessions on the map and says so. In that same page, under each machine, **Let its agents and this computer’s write to each other** is off at first. A message from another machine never counts as your permission. [How it works](remote.md#agents-of-two-machines-writing-to-each-other-intercom).
 
@@ -95,7 +105,7 @@ When an agent writes to another one, a light goes between them and a note says w
 - Agents on Windows can write to the ones on another machine, but can't be written to yet.
 - The switch that lets the agents of two machines write to each other was tried with simulated machines, not on two real ones yet.
 - A message with several large screenshots to a session on another machine can be lost without notice ([#1730](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues/1730)). Send them in separate messages.
-- Text you have not sent is kept in `workspaces.json`, in the app's data folder, without encryption.
+- Text you have not sent is kept in `workspaces.json`, in the app's data folder, without encryption. So are its images, in the `command-center` folder next to it, which only your user can read, until you send or remove them. One the app couldn't read again, couldn't delete before it closed, or that a crash left behind, stays there. An attached file isn't copied: only where it is.
 - With the window under about 1000 px wide, choosing another session moves the map.
 - On the phone, if you choose another session while an answer with several options is being sent, it can stop halfway. The question stays open and you can finish it.
 - On the phone, an image attached in a conversation and not sent is lost when you leave that conversation. The text stays.
