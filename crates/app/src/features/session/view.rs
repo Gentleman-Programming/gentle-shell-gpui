@@ -1601,19 +1601,26 @@ impl SessionView {
                 };
                 self.render_command_output(ix, command, notices, lines, cx)
             }
-            Item::Notice { level, text } => match self.balance_hint(ix, cx) {
-                Some(hint) => v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(notice_card(*level, text))
-                    .child(hint)
-                    .into_any_element(),
-                None => (*level == NoticeLevel::Error)
-                    .then(|| self.expired_login_card(ix, text, cx))
-                    .flatten()
-                    .unwrap_or_else(|| notice_card(*level, text))
-                    .into_any_element(),
-            },
+            Item::Notice { level, text } => {
+                // The card of a hide list nobody can trust replaces the plain
+                // notice: it is the same card, with its Fix.
+                if let Some(card) = self.history_blocked_card(ix, *level, text, cx) {
+                    return card.into_any_element();
+                }
+                match self.balance_hint(ix, cx) {
+                    Some(hint) => v_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(notice_card(*level, text))
+                        .child(hint)
+                        .into_any_element(),
+                    None => (*level == NoticeLevel::Error)
+                        .then(|| self.expired_login_card(ix, text, cx))
+                        .flatten()
+                        .unwrap_or_else(|| notice_card(*level, text))
+                        .into_any_element(),
+                }
+            }
         }
     }
 
@@ -1643,6 +1650,44 @@ impl SessionView {
                         ),
                 ),
         )
+    }
+
+    /// The notice of a hide list nobody can trust, with the Fix that offers
+    /// to move it aside: only that notice, while its file is still the one.
+    fn history_blocked_card(
+        &self,
+        ix: usize,
+        level: NoticeLevel,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let file = self.history_untrusted.as_ref()?;
+        if text != crate::features::session::view::history_panel::history_blocked_notice(file, cx) {
+            return None;
+        }
+        let scope = self.history_panel.as_ref().map_or(
+            gentle_core::prompt_history::selector::Scope::Project,
+            |panel| panel.scope(),
+        );
+        let file = file.clone();
+        Some(notice_card_with(
+            level,
+            text,
+            Some(
+                h_flex().w_full().justify_end().child(
+                    div()
+                        .debug_selector(move || format!("history-hide-list-fix-{ix}"))
+                        .child(
+                            ActionButton::new(("history-hide-list-fix", ix))
+                                .small()
+                                .label(language::text(cx, "session.history_panel.fix"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.ask_discard_hide_list(file.clone(), scope, window, cx)
+                                })),
+                        ),
+                ),
+            ),
+        ))
     }
 
     /// Under a request that failed with Z.AI's balance error (code 1113),
@@ -4115,6 +4160,12 @@ fn folder_missing_action(
 }
 
 fn notice_card(level: NoticeLevel, text: &str) -> Div {
+    notice_card_with(level, text, None)
+}
+
+/// The same, with a footer under the text at the card's right (an action
+/// the notice offers).
+fn notice_card_with(level: NoticeLevel, text: &str, footer: Option<Div>) -> Div {
     let (icon, color) = match level {
         NoticeLevel::Info => (IconName::Info, ui::muted()),
         NoticeLevel::Warning => (IconName::TriangleAlert, ui::warning()),
@@ -4136,17 +4187,22 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
                 .child(Icon::new(icon).xsmall().text_color(color)),
         )
         .child(
-            div()
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .text_size(rems(12. / 16.))
-                .text_color(if level == NoticeLevel::Info {
-                    ui::muted()
-                } else {
-                    color
-                })
-                .whitespace_normal()
-                .child(text.to_string()),
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(rems(12. / 16.))
+                        .text_color(if level == NoticeLevel::Info {
+                            ui::muted()
+                        } else {
+                            color
+                        })
+                        .whitespace_normal()
+                        .child(text.to_string()),
+                )
+                .children(footer),
         )
 }
 

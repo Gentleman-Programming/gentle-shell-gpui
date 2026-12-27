@@ -219,6 +219,9 @@ pub struct SessionView {
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
+    /// The hide list nobody could trust, for the Fix of its notice; none
+    /// once a read trusts the store again or the list was moved aside.
+    history_untrusted: Option<PathBuf>,
     history: history::History,
     /// The live item [`Self::last_said`] reads.
     said_at: Option<usize>,
@@ -649,6 +652,7 @@ impl SessionView {
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
+            history_untrusted: None,
             history: Default::default(),
             said_at: None,
             markdown: HashMap::new(),

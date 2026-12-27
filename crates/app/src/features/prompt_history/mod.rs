@@ -38,6 +38,12 @@ pub fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
     load::delete(scope, cwd, text)
 }
 
+/// Move a hide list nobody can trust (`hidden.json`) out of the way, under
+/// `hidden.json.corrupt-<ms>` beside it: a rename, so it touches the disk.
+pub fn discard_hide_list(file: &Path) -> io::Result<PathBuf> {
+    load::discard_hide_list(file)
+}
+
 /// Compact the store of `cwd` in the background, as the extension does when
 /// a session of that folder ends. The task ends once the files are written.
 pub fn collect_garbage(cwd: PathBuf, cx: &App) -> Task<()> {

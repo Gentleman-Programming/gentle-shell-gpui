@@ -8,7 +8,8 @@
 //! while it cannot be trusted, nothing is listed.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use gentle_core::prompt_history::{
     drain, identity,
@@ -29,9 +30,9 @@ const LIMIT: usize = 1000;
 pub enum Loaded {
     /// The prompts, newest first.
     Prompts(Vec<PromptRecord>),
-    /// `hidden.json` cannot be trusted: nothing is listed until it is
-    /// restored or removed.
-    Blocked,
+    /// `hidden.json` cannot be trusted, and which one: nothing is
+    /// listed until it is restored or moved aside.
+    Blocked { file: PathBuf },
 }
 
 /// The prompts of `scope` for the folder `cwd`, where the backend's
@@ -44,6 +45,18 @@ pub(super) fn drain(scope: Scope, cwd: &Path) -> Loaded {
         .map(|roots| (roots.store.as_path(), roots.agent.as_path()))
         .collect();
     drain_stores(&stores, scope, cwd)
+}
+
+/// Move a hide list nobody can trust out of the store's way, under the
+/// name it keeps: `hidden.json.corrupt-<ms>` beside it, so its keys stay
+/// recoverable. The next read finds no list, which is trusted and empty.
+/// Not a file that is gone: that is `NotFound`, not a move.
+pub(super) fn discard_hide_list(file: &Path) -> io::Result<PathBuf> {
+    let mut kept = file.as_os_str().to_owned();
+    kept.push(format!(".corrupt-{}", super::now_ms()));
+    let kept = PathBuf::from(kept);
+    std::fs::rename(file, &kept)?;
+    Ok(kept)
 }
 
 /// The same over one store of its own (the tests' entry point; the panel
@@ -61,7 +74,9 @@ pub(super) fn drain_stores(stores: &[(&Path, &Path)], scope: Scope, cwd: &Path) 
     let mut hidden = HashSet::new();
     for (root, _) in stores {
         let Hidden::Trusted(keys) = store::read_hidden(root) else {
-            return Loaded::Blocked;
+            return Loaded::Blocked {
+                file: root.join("hidden.json"),
+            };
         };
         hidden.extend(keys);
     }
@@ -198,7 +213,7 @@ mod tests {
     fn texts(loaded: &Loaded) -> Vec<&str> {
         match loaded {
             Loaded::Prompts(records) => records.iter().map(|record| record.text.as_str()).collect(),
-            Loaded::Blocked => vec!["<blocked>"],
+            Loaded::Blocked { .. } => vec!["<blocked>"],
         }
     }
 
@@ -258,9 +273,13 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("hidden.json"), "{not an array").unwrap();
 
+        let Loaded::Blocked { file } = drain_from(&root, &agent, Scope::Project, &cwd) else {
+            panic!("blocked")
+        };
         assert_eq!(
-            drain_from(&root, &agent, Scope::Project, &cwd),
-            Loaded::Blocked
+            file,
+            root.join("hidden.json"),
+            "the notice can name the file"
         );
         assert!(
             !root.join("registry.json").exists(),
@@ -269,6 +288,44 @@ mod tests {
         for dir in [root, agent, cwd] {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_discarded_hide_list_is_moved_aside_unchanged() {
+        let root = temp("discarded-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hidden.json");
+        std::fs::write(&file, "{not an array").unwrap();
+
+        let kept = discard_hide_list(&file).unwrap();
+
+        assert!(!file.exists(), "the hide list is gone from its place");
+        assert_eq!(kept.parent(), Some(root.as_path()));
+        assert!(
+            kept.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("hidden.json.corrupt-")),
+            "kept beside the store: {}",
+            kept.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            "{not an array",
+            "its keys stay recoverable"
+        );
+
+        let later = discard_hide_list(&file);
+        assert_eq!(
+            later.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "a file already gone is not reported as moved"
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "nothing else was written"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -867,10 +924,12 @@ mod tests {
         std::fs::create_dir_all(&b).unwrap();
         std::fs::write(b.join("hidden.json"), "{not an array").unwrap();
 
-        assert_eq!(
-            drain_stores(&[(&a, &agent_a), (&b, &agent_b)], Scope::Project, &cwd),
-            Loaded::Blocked
-        );
+        let Loaded::Blocked { file } =
+            drain_stores(&[(&a, &agent_a), (&b, &agent_b)], Scope::Project, &cwd)
+        else {
+            panic!("blocked")
+        };
+        assert_eq!(file, b.join("hidden.json"));
         assert!(
             !store::project_dir(&a, &cwd).join(init::SEED).exists(),
             "nothing of any store is touched"

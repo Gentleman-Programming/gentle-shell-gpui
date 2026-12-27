@@ -7,6 +7,8 @@
 //! confirmation of the app.
 
 use std::cell::Cell;
+use std::io;
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
@@ -57,6 +59,11 @@ pub(in crate::features::session) struct HistoryPanel {
 }
 
 impl HistoryPanel {
+    /// The scope its list holds.
+    pub(super) fn scope(&self) -> Scope {
+        self.selector.scope()
+    }
+
     fn new(scope: Scope) -> Self {
         Self {
             selector: Selector::new(Vec::new(), scope),
@@ -87,6 +94,11 @@ fn delete_why_key(scope: Scope) -> &'static str {
         Scope::Global => "session.history_panel.delete_why",
         Scope::Project => "session.history_panel.delete_why_project",
     }
+}
+
+/// What the transcript says of `file`, a hide list nobody can trust.
+pub(super) fn history_blocked_notice(file: &std::path::Path, cx: &App) -> String {
+    language::text(cx, "session.history_panel.blocked").replace("{file}", &file.to_string_lossy())
 }
 
 impl SessionView {
@@ -146,10 +158,15 @@ impl SessionView {
         if request != self.history_panel_request {
             return;
         }
-        let blocked = matches!(loaded, Loaded::Blocked);
+        let untrusted = match &loaded {
+            Loaded::Blocked { file } => Some(file.clone()),
+            Loaded::Prompts(_) => None,
+        };
+        let blocked = untrusted.is_some();
         let empty = matches!(&loaded, Loaded::Prompts(records) if records.is_empty());
         // A first load that finds nothing in every scope, or a hide list it
-        // cannot trust, puts the panel away: the notice says why, once. An
+        // cannot trust, puts the panel away: the notice says why, once, and
+        // the confirmation offers to move an untrusted list aside. An
         // empty project keeps the panel, empty, with its scope control: the
         // other scope may hold prompts. A scope asked for while the panel
         // lists another stays as it was when blocked.
@@ -160,17 +177,19 @@ impl SessionView {
         if first && (blocked || (empty && scope == Scope::Global)) {
             self.history_panel = None;
             self.focus_composer(window, cx);
-            let key = if empty {
-                "session.history_panel.empty"
+            if let Some(file) = untrusted {
+                self.history_blocked(file, cx);
             } else {
-                "session.history_panel.blocked"
-            };
-            self.note(language::text(cx, key), cx);
+                self.note(language::text(cx, "session.history_panel.empty"), cx);
+            }
             return;
+        }
+        if untrusted.is_none() {
+            self.history_untrusted = None;
         }
         if let Some(panel) = self.history_panel.as_mut() {
             match loaded {
-                Loaded::Blocked => panel.wanted = panel.selector.scope(),
+                Loaded::Blocked { .. } => panel.wanted = panel.selector.scope(),
                 Loaded::Prompts(records) if !panel.filled => {
                     panel.selector = Selector::new(records, scope);
                     panel.filled = true;
@@ -184,10 +203,112 @@ impl SessionView {
             panel.list_scroll.scroll_to_item(0);
             panel.preview_scroll.set_offset(point(px(0.), px(0.)));
         }
-        if blocked {
-            self.note(language::text(cx, "session.history_panel.blocked"), cx);
+        if let Some(file) = untrusted {
+            self.history_blocked(file, cx);
         }
         cx.notify();
+    }
+
+    /// A hide list nobody can trust, for either cause (permissions,
+    /// corrupted data): one warning card, remembered for the Fix of it and
+    /// said once in a row. Opening the history again while the file stays
+    /// broken adds no copy.
+    fn history_blocked(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let notice = history_blocked_notice(&file, cx);
+        let repeated = matches!(
+            self.transcript.items.last(),
+            Some(gentle_core::transcript::Item::Notice { text, .. }) if *text == notice
+        );
+        self.history_untrusted = Some(file);
+        if !repeated {
+            self.transcript
+                .notice(gentle_core::transcript::NoticeLevel::Warning, notice);
+            cx.notify();
+        }
+    }
+
+    /// The confirmation of the app for a hide list nobody can trust: which
+    /// file, how to repair it, and what moving it aside costs; its button is
+    /// the last resort. The notice's Fix opens it.
+    pub(super) fn ask_discard_hide_list(
+        &mut self,
+        file: PathBuf,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let with_file =
+            |key: &'static str| language::text(cx, key).replace("{file}", &file.to_string_lossy());
+        let heading = with_file("session.history_panel.discard_title");
+        let why = with_file("session.history_panel.discard_why");
+        let ok = language::text(cx, "session.history_panel.discard_ok");
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, file, ok) = (this.clone(), file.clone(), ok.clone());
+            alert
+                .title(heading.clone())
+                .description(why.clone())
+                .ok_text(ok.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.discard_hide_list(file.clone(), scope, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Move `file` aside off the UI thread; the panel hears what it did.
+    fn discard_hide_list(
+        &mut self,
+        file: PathBuf,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = cx.background_executor().spawn({
+            let file = file.clone();
+            async move { prompt_history::discard_hide_list(&file) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = moved.await;
+            this.update_in(cx, |this, window, cx| {
+                this.history_panel_discarded(moved, file, scope, window, cx)
+            })
+        })
+        .detach();
+    }
+
+    /// What moving the hide list did: the store is read again over a list
+    /// that is trusted now (none, so empty), opening the panel when the
+    /// blocked load had put it away; a failure is said with the file.
+    fn history_panel_discarded(
+        &mut self,
+        moved: io::Result<PathBuf>,
+        file: PathBuf,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match moved {
+            Ok(_) => {
+                self.history_untrusted = None;
+                if self.history_panel.is_some() {
+                    self.ask_history_panel(scope, window, cx);
+                } else {
+                    self.open_history_panel(window, cx);
+                }
+            }
+            Err(error) => {
+                let notice = language::text(cx, "session.history_panel.discard_failed")
+                    .replace("{error}", &error.to_string())
+                    .replace("{file}", &file.to_string_lossy());
+                self.note(notice, cx);
+                cx.notify();
+            }
+        }
     }
 
     /// Typed or erased in the search well.
@@ -975,6 +1096,84 @@ mod tests {
             view.open_history_panel(window, cx);
             assert!(view.history_panel.is_some());
         });
+    }
+
+    /// A hide list nobody can trust closes the panel and offers to move it
+    /// aside; moved, the history opens again over a trusted (empty) list.
+    #[::gpui::test]
+    fn a_blocked_history_reopens_once_the_hide_list_is_moved_aside(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "features::session::view::history_panel::tests::a_blocked_history_reopens_once_the_hide_list_is_moved_aside",
+        ) {
+            return;
+        }
+        let (view, cx) = session_with(cx, |_, _, _| {});
+        let dir = std::env::temp_dir().join(format!("gs-history-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hidden.json");
+        std::fs::write(&file, "{}").unwrap();
+        let notices = |view: &SessionView| {
+            view.transcript
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item, gentle_core::transcript::Item::Notice { text, .. } if text.contains("hidden.json"))
+                })
+                .count()
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.open_history_panel(window, cx);
+            let request = view.history_panel_request;
+            view.history_panel_answered(
+                request,
+                Scope::Project,
+                Loaded::Blocked { file: file.clone() },
+                window,
+                cx,
+            );
+            assert!(
+                view.history_panel.is_none(),
+                "nothing is listed over a hide list nobody can trust"
+            );
+            assert_eq!(notices(view), 1, "said once");
+            // The real drain of the open is stale from here on.
+            view.dismiss_history_panel(cx);
+
+            // Opened again while the file is still broken: no second copy.
+            view.open_history_panel(window, cx);
+            let request = view.history_panel_request;
+            view.history_panel_answered(
+                request,
+                Scope::Project,
+                Loaded::Blocked { file: file.clone() },
+                window,
+                cx,
+            );
+            assert_eq!(notices(view), 1, "the notice is not repeated");
+            view.dismiss_history_panel(cx);
+        });
+        cx.run_until_parked();
+
+        // The notice carries the Fix that opens the confirmation.
+        let last = view.read_with(cx, |view, _| view.transcript.items.len()) - 1;
+        let fix_id: &'static str = format!("history-hide-list-fix-{last}").leak();
+        let fix = cx.debug_bounds(fix_id).expect("the notice has a Fix");
+        cx.simulate_click(fix.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(file.exists(), "Fix asks first; nothing moved on its own");
+
+        view.update_in(cx, |view, window, cx| {
+            view.discard_hide_list(file.clone(), Scope::Project, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(!file.exists(), "the hide list left its place");
+        assert!(
+            view.read_with(cx, |view, _| view.history_panel.is_some()),
+            "the history opens again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[::gpui::test]
