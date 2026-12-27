@@ -39,6 +39,13 @@ pub fn setting() -> Resolution {
     policy::resolve(&roots::resolve().config)
 }
 
+/// The same for the history panel, after the leading copy of the
+/// preference, `~/.pi/gentle-ai/history-capture.json`, has been copied
+/// into the folder the panel reads.
+pub fn panel_setting() -> Resolution {
+    policy::resolve_for_panel(&roots::resolve().config)
+}
+
 /// The preference's file, to name it when it cannot be used.
 pub fn preference_file() -> PathBuf {
     roots::resolve()

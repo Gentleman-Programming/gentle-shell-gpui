@@ -7,14 +7,52 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use gentle_core::prompt_history::policy::{self, Policy, Preference, Resolution};
+use gentle_core::prompt_history::policy::{self, Policy, Preference, Resolution, Source};
 
-/// What decides capture right now: the environment value, else this file. The
-/// variable is read from the environment the backend runs with, as the
-/// extension reads the environment of the process that runs it.
+/// What decides capture right now: the environment value, else this
+/// file. The variable is read from the environment the backend runs with,
+/// as the extension reads the environment of the process that runs it.
 pub(super) fn resolve(config: &Path) -> Resolution {
     let environment = pi_rpc::backend().env(policy::ENV);
     resolve_with(config, environment.as_deref())
+}
+
+/// The same for the history panel, after the leading copy has been made
+/// to say what it does: the one read that copies.
+pub(super) fn resolve_for_panel(config: &Path) -> Resolution {
+    let environment = pi_rpc::backend().env(policy::ENV);
+    sync_with(config, leading_config().as_deref(), environment.as_deref())
+}
+
+/// Where the leading copy of the preference lives, `~/.pi/gentle-ai` on
+/// this computer whatever folder the Shell's config is in.
+fn leading_config() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".pi").join("gentle-ai"))
+}
+
+/// The same with the leading folder given: when `leading` has a sound
+/// preference, `config`'s copy is made to say the same before it is read.
+/// A missing or damaged leading file leaves the copy as it is, a copy
+/// nobody can use is never rewritten, and a copy that fails is not
+/// reported: the read goes on with what the copy says.
+pub(super) fn sync_with(
+    config: &Path,
+    leading: Option<&Path>,
+    environment: Option<&str>,
+) -> Resolution {
+    if let Some(leading) = leading {
+        let from = resolve_with(leading, None);
+        if from.source != Source::Default && !from.malformed {
+            let to = resolve_with(config, None);
+            if !to.malformed && to.preference != from.preference {
+                let _ = super::replace_private(
+                    &config.join(policy::FILE),
+                    &policy::serialize_preference(from.preference),
+                );
+            }
+        }
+    }
+    resolve_with(config, environment)
 }
 
 /// The same with the environment value given, for the tests.
@@ -80,6 +118,7 @@ pub(super) fn write_everywhere(
 
 #[cfg(test)]
 mod tests {
+    use super::sync_with;
     use super::*;
     use gentle_core::prompt_history::policy::{Policy, Source};
     use std::path::PathBuf;
@@ -198,6 +237,162 @@ mod tests {
         .unwrap();
         assert!(!resolve_with(&dir, None).enabled);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn synced(name: &str, leading: Option<&str>, copy: &str) -> (bool, String, usize) {
+        let base = config(&format!("sync-{name}"));
+        let _ = fs::remove_dir_all(&base);
+        let from = base.join("leading");
+        let to = base.join("copy");
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join(policy::FILE), copy).unwrap();
+        let leading = leading.map(|text| {
+            fs::create_dir_all(&from).unwrap();
+            fs::write(from.join(policy::FILE), text).unwrap();
+            from.as_path()
+        });
+
+        let resolution = sync_with(&to, leading, None);
+
+        (
+            resolution.enabled,
+            fs::read_to_string(to.join(policy::FILE)).unwrap(),
+            fs::read_dir(&to).unwrap().count(),
+        )
+    }
+
+    const OFF_FILE: &str = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
+
+    #[test]
+    fn a_leading_preference_on_is_copied_over_an_off_one() {
+        let (enabled, text, _) = synced(
+            "on",
+            Some(&policy::serialize_preference(Policy::On)),
+            OFF_FILE,
+        );
+        assert!(enabled, "the leading file decides");
+        assert_eq!(
+            text,
+            policy::serialize_preference(Policy::On),
+            "the copy says what the leading file says"
+        );
+    }
+
+    #[test]
+    fn a_leading_preference_off_is_copied_over_an_on_one() {
+        let (enabled, text, _) = synced(
+            "off",
+            Some(OFF_FILE),
+            &policy::serialize_preference(Policy::On),
+        );
+        assert!(!enabled, "the panel stays closed");
+        assert_eq!(
+            text,
+            policy::serialize_preference(Policy::Off),
+            "the copy says what the leading file says"
+        );
+    }
+
+    #[test]
+    fn a_missing_leading_preference_leaves_the_copy_as_it_is() {
+        let (enabled, text, _) = synced("missing", None, &policy::serialize_preference(Policy::On));
+        assert!(enabled, "the copy answers on its own");
+        assert_eq!(
+            text,
+            policy::serialize_preference(Policy::On),
+            "nothing is written"
+        );
+    }
+
+    #[test]
+    fn an_equal_preference_and_a_damaged_copy_are_not_rewritten() {
+        let on = policy::serialize_preference(Policy::On);
+        assert_eq!(
+            synced("equal", Some(&on), &on).2,
+            1,
+            "a copy that already agrees is left alone: no temporary file"
+        );
+        let (enabled, text, _) = synced("damaged", Some(&on), "{not the preference");
+        assert!(!enabled);
+        assert_eq!(
+            text, "{not the preference",
+            "a damaged copy is never rewritten"
+        );
+    }
+
+    #[test]
+    fn a_read_outside_the_panel_copies_nothing() {
+        let base = config("sync-plain");
+        let _ = fs::remove_dir_all(&base);
+        let from = base.join("leading");
+        let to = base.join("copy");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(
+            from.join(policy::FILE),
+            policy::serialize_preference(Policy::On),
+        )
+        .unwrap();
+        fs::write(to.join(policy::FILE), OFF_FILE).unwrap();
+
+        // What compaction and the settings screen read: the copy, as it is.
+        let seen = resolve_with(&to, None);
+
+        assert!(!seen.enabled);
+        assert_eq!(
+            fs::read_to_string(to.join(policy::FILE)).unwrap(),
+            OFF_FILE,
+            "the leading file is not copied"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_leading_file_does_not_destroy_a_sound_copy() {
+        let base = config("sync-damaged-leading");
+        let _ = fs::remove_dir_all(&base);
+        let from = base.join("leading");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join(policy::FILE), "{not the preference").unwrap();
+        let to = base.join("copy");
+        fs::create_dir_all(&to).unwrap();
+        let path = to.join(policy::FILE);
+        fs::write(&path, policy::serialize_preference(Policy::On)).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let seen = sync_with(&to, Some(from.as_path()), None);
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "a sound copy is not rewritten from a file nobody can use"
+        );
+        assert!(seen.enabled, "the copy still decides");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_leading_file_does_not_destroy_a_sound_copy() {
+        let base = config("sync-unreadable-leading");
+        let _ = fs::remove_dir_all(&base);
+        // A folder where the file should be: it cannot be read as a file.
+        let from = base.join("leading");
+        fs::create_dir_all(from.join(policy::FILE)).unwrap();
+        let to = base.join("copy");
+        fs::create_dir_all(&to).unwrap();
+        let path = to.join(policy::FILE);
+        fs::write(&path, policy::serialize_preference(Policy::On)).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let seen = sync_with(&to, Some(from.as_path()), None);
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "a sound copy is left as it is"
+        );
+        assert!(seen.enabled, "the copy still decides");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

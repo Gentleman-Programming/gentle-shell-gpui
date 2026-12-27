@@ -112,7 +112,7 @@ impl SessionView {
             return;
         }
         let setting = cx.background_executor().spawn(async {
-            prompt_history::capture_notice_key(&prompt_history::setting())
+            prompt_history::capture_notice_key(&prompt_history::panel_setting())
                 .map(|key| (key, prompt_history::preference_file()))
         });
         cx.spawn_in(window, async move |this, cx| {
