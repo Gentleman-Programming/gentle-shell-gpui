@@ -28,6 +28,10 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
     // Before any wait: an upload is only for the agent that asked for it.
     #[cfg(target_os = "linux")]
     let drive = surface.read_with(cx, |s, _| s.drive());
+    // The page's start counts too: the command stops waiting for the answer,
+    // and no file may go in after that.
+    #[cfg(target_os = "linux")]
+    let upload_by = Instant::now() + Duration::from_secs_f64(op.timeout());
     if let Err(answer) = running(&surface, cx).await {
         return answer;
     }
@@ -94,7 +98,7 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
         Op::Pick { .. } => call(&surface, "pick", json!([]), deadline, cx).await,
         #[cfg(target_os = "linux")]
         Op::Upload { target, files, .. } => {
-            super::upload::upload(&surface, drive, target, files, deadline, cx).await
+            super::upload::upload(&surface, drive, target, files, upload_by, cx).await
         }
         #[cfg(not(target_os = "linux"))]
         Op::Upload { .. } => Err(error("unsupported", "upload works only on Linux for now")),
