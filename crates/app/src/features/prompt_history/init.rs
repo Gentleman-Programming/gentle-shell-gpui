@@ -69,17 +69,52 @@ fn migrate(root: &Path, agent: &Path) -> io::Result<usize> {
     store::create_private_dir(root)?;
     let seed = root.join(GLOBAL_SEED);
     let lock = sibling(&seed, ".migration-lock");
-    fs::create_dir(&lock).map_err(|_| {
+    take_migration_lock(&lock)?;
+    // The seed is read and rewritten under the writer's lock, so a delete
+    // never interleaves with it and restores a removed line.
+    let result = store::with_writes(|| migrate_locked(root, agent));
+    let _ = fs::remove_file(owner_file(&lock));
+    let _ = fs::remove_dir(&lock);
+    result
+}
+
+/// The file beside the lock folder that names the process holding it.
+fn owner_file(lock: &Path) -> PathBuf {
+    sibling(lock, ".pid")
+}
+
+/// Create the lock folder and own it. One already there belongs to another
+/// process while that one runs, and is taken over once it is gone: a
+/// process that dies mid-migration never releases it. A folder without a
+/// pid is the extension's, which writes none, so it stays busy as before.
+fn take_migration_lock(lock: &Path) -> io::Result<()> {
+    let busy = || {
         io::Error::new(
             io::ErrorKind::WouldBlock,
             "another process is migrating the legacy history",
         )
-    })?;
-    // The seed is read and rewritten under the writer's lock, so a delete
-    // never interleaves with it and restores a removed line.
-    let result = store::with_writes(|| migrate_locked(root, agent));
-    let _ = fs::remove_dir(&lock);
-    result
+    };
+    for _ in 0..2 {
+        match fs::create_dir(lock) {
+            Ok(()) => {
+                fs::write(owner_file(lock), std::process::id().to_string())?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let owner = fs::read_to_string(owner_file(lock))
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<u32>().ok());
+                match owner {
+                    Some(pid) if !crate::features::sessions::manage::process_exists(pid) => {
+                        let _ = fs::remove_dir(lock);
+                    }
+                    _ => return Err(busy()),
+                }
+            }
+            Err(_) => return Err(busy()),
+        }
+    }
+    Err(busy())
 }
 
 fn migrate_locked(root: &Path, agent: &Path) -> io::Result<usize> {
@@ -421,6 +456,67 @@ mod tests {
             root.join("history-global.jsonl.migration-lock").exists(),
             "the other process's lock stays"
         );
+        for dir in [root, agent] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The pid of a process that has exited: this test binary's, run to
+    /// list its tests and waited for.
+    fn an_exited_pid() -> u32 {
+        let mut list = std::process::Command::new(std::env::current_exe().unwrap());
+        list.arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = list.spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait_with_output().unwrap().status.success());
+        pid
+    }
+
+    fn abandoned_lock(root: &Path, pid: u32) -> PathBuf {
+        let lock = sibling(&root.join(GLOBAL_SEED), ".migration-lock");
+        fs::create_dir_all(&lock).unwrap();
+        fs::write(owner_file(&lock), pid.to_string()).unwrap();
+        lock
+    }
+
+    #[test]
+    fn a_lock_of_a_process_that_is_gone_is_taken_over() {
+        let root = temp("gone-root");
+        let agent = temp("gone-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join(LEGACY_LINES), "{\"v\":1,\"text\":\"waiting\"}\n").unwrap();
+        let lock = abandoned_lock(&root, an_exited_pid());
+
+        assert_eq!(migrate(&root, &agent).unwrap(), 1, "the migration runs");
+
+        assert!(!lock.exists(), "the stale lock goes");
+        assert!(!owner_file(&lock).exists(), "and so does its pid");
+        assert_eq!(
+            fs::read_to_string(root.join(GLOBAL_SEED)).unwrap(),
+            "{\"v\":1,\"text\":\"waiting\"}\n"
+        );
+        for dir in [root, agent] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_of_a_running_process_stays_busy() {
+        let root = temp("busy-root");
+        let agent = temp("busy-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join(LEGACY_LINES), "{\"v\":1,\"text\":\"waiting\"}\n").unwrap();
+        let lock = abandoned_lock(&root, std::process::id());
+
+        assert_eq!(
+            migrate(&root, &agent).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        assert!(lock.exists(), "the other process's lock stays");
+        assert!(!root.join(GLOBAL_SEED).exists());
         for dir in [root, agent] {
             fs::remove_dir_all(dir).unwrap();
         }

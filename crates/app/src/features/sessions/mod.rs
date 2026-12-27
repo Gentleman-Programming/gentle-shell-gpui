@@ -41,7 +41,7 @@ use pi_rpc::desktop_rpc::{SessionEntry, SessionsScope};
 use crate::features::session::{ReadTicket, SessionView};
 
 mod discovery;
-mod manage;
+pub(crate) mod manage;
 mod render;
 mod summary;
 #[cfg(test)]

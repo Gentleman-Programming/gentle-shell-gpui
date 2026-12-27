@@ -103,7 +103,7 @@ pub(super) fn append_name(path: &Path, name: &str) -> Result<(), RenameError> {
 }
 
 /// Whether `pid` is a process of this computer that still runs.
-fn process_exists(pid: u32) -> bool {
+pub(crate) fn process_exists(pid: u32) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     let pid = Pid::from_u32(pid);
