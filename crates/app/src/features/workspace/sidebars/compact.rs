@@ -81,9 +81,9 @@ impl Workspace {
     pub(super) fn rail_entries(&self, cx: &App) -> Vec<RailEntry<'_>> {
         if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
             return self
-                .sidebar_spaces(cx)
+                .drawn_workspace_order(cx)
                 .into_iter()
-                .map(|space| RailEntry::Space(space.index))
+                .map(RailEntry::Space)
                 .collect();
         }
         self.sidebar_project_sections(cx)

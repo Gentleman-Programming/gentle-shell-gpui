@@ -850,8 +850,19 @@ impl Machine {
         )
     }
 
+    /// The tone of [`Self::status`] alone, without writing its texts: what
+    /// the sidebar reads per agent on every frame.
+    pub fn tone(&self, info: &SessionInfo) -> Option<remote_machines::Tone> {
+        let activity = Self::core_activity(info)?;
+        Some(remote_machines::session_tone(
+            activity,
+            info.hibernated,
+            self.last_seen.is_some(),
+        ))
+    }
+
     /// What a session's wire activity is as the core reads it: the one
-    /// vocabulary both its readers — the status it shows
+    /// vocabulary its readers — the status it shows
     /// ([`Self::status`]) and the order its rows draw in
     /// (`workspace_order`) — map it to, instead of each again.
     pub(crate) fn core_activity(info: &SessionInfo) -> Option<remote_machines::Activity> {
@@ -1339,7 +1350,10 @@ pub(crate) fn refuse_bot_delete(fingerprint: &str, why: &'static str, cx: &mut A
 
 /// The reason a server refused a deletion, once.
 pub(crate) fn take_bot_delete_refusal(cx: &mut App) -> Option<String> {
-    if !cx.has_global::<Remote>() {
+    // Asked on every frame: a write tells the global's observers, so it waits
+    // for a reason to take.
+    let list = &cx.try_global::<Remote>()?.machines.list;
+    if list.iter().all(|m| m.bots.delete_refused.is_none()) {
         return None;
     }
     (cx.global_mut::<Remote>().machines.list.iter_mut()).find_map(|m| m.bots.delete_refused.take())

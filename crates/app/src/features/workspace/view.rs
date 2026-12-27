@@ -203,7 +203,8 @@ impl Workspace {
         self.focused_pane()
     }
 
-    /// What built pane `id`'s agent does, by its own flags and by the
+    /// What built pane `id`'s agent does, by its own flags, by whether it
+    /// failed ([`SessionView::failed`], what marks its tab) and by the
     /// tone its server gives the session it follows. A canvas holds no
     /// session of its own, so no cached flag carries its floating agent's
     /// state: the agent itself is read, asleep staying idle. A tab whose
@@ -223,11 +224,12 @@ impl Workspace {
             }
             _ => (pane.needs_you, pane.running),
         };
+        let failed = agent.is_some_and(|agent| agent.failed(cx));
         let tone = agent
-            .filter(|agent| agent.credential_backend() == Backend::Local)
-            .and_then(|agent| agent.served())
-            .and_then(|served| self.tone_here(served, cx));
-        GroupStatus::of_agent(needs_you, running, tone)
+            .and_then(|agent| Some((agent, agent.served()?)))
+            .filter(|(agent, _)| agent.credential_backend() == Backend::Local)
+            .and_then(|(_, served)| self.tone_here(served, cx));
+        GroupStatus::of_agent(needs_you || failed, running, tone)
     }
 
     /// What the agents of the other workspaces do, for the workspace chip.
@@ -2158,6 +2160,11 @@ done
                 })
             });
             cx.run_until_parked();
+            // The failed one says that it needs you: the size of a badge
+            // tells its words.
+            let finished = cx
+                .debug_bounds("palette-activity-2")
+                .map(|bounds| bounds.size);
             let badges = |cx: &mut gpui_kit::VisualTestContext| -> Vec<usize> {
                 let selectors = [
                     "palette-activity-0",
@@ -2168,7 +2175,10 @@ done
                     "palette-activity-5",
                 ];
                 (0..selectors.len())
-                    .filter(|at| cx.debug_bounds(selectors[*at]).is_some())
+                    .filter(|at| {
+                        let size = cx.debug_bounds(selectors[*at]).map(|bounds| bounds.size);
+                        size.is_some() && size == finished
+                    })
                     .collect()
             };
             assert_eq!(badges(&mut cx), [2, 4], "{what}: finished");
@@ -2690,6 +2700,121 @@ done"#;
             assert!(!ws.panes[&agent].done_unseen, "seen: the mark goes");
             assert_eq!(ws.space_activity(0, &ws.detached_sessions(cx), cx).done, 0);
         });
+    }
+
+    /// Group by: Status goes by what marks a tab as failed: an agent whose
+    /// last turn failed puts its workspace under Needs you, until a new turn.
+    #[gpui::test]
+    fn a_failed_turn_puts_its_workspace_under_needs_you(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        use serde_json::json;
+        if isolated(
+            "features::workspace::view::tests::a_failed_turn_puts_its_workspace_under_needs_you",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, session) = covered_agent(cx);
+        cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let sections = |cx: &gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(sections(&cx), [(GroupStatus::Idle, vec![0, 1])]);
+        let message = |stop: &str| {
+            json!({"role": "assistant", "stopReason": stop,
+                   "errorMessage": "529 overloaded", "content": []})
+        };
+        feed(
+            &session,
+            [
+                json!({"type": "agent_start"}),
+                json!({"type": "message_start", "message": message("")}),
+                json!({"type": "message_end", "message": message("error")}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ]
+            .map(pi_rpc::Incoming::Event),
+            &mut cx,
+        );
+        workspace.read_with(&cx, |ws, cx| {
+            let rows = ws.sidebar_tabs(0, cx);
+            let row = rows.iter().find(|row| row.pane == Some(agent)).unwrap();
+            assert!(row.failed, "its tab says it failed");
+        });
+        assert_eq!(
+            sections(&cx),
+            [
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ]
+        );
+        feed(&session, [started()], &mut cx);
+        assert_eq!(
+            sections(&cx),
+            [
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "a new turn"
+        );
+    }
+
+    /// An agent that can't start says so in the open switcher by itself,
+    /// though none of its pane's flags changes.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_agent_that_cannot_start_reaches_the_open_switcher(cx: &mut TestAppContext) {
+        use super::super::render::tests::drawn_workspace;
+        use crate::features::workspace::Category;
+        use gentle_core::backend::Backend;
+        if isolated(
+            "features::workspace::view::tests::an_agent_that_cannot_start_reaches_the_open_switcher",
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = crate::TestDir::new();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+        let session = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                let agent = ws.new_agent_pane(dir.0.clone(), None, None, false, window, cx);
+                let session = ws.panes[&agent].session.clone().unwrap();
+                session.update(cx, |session, _| {
+                    let launcher = dir.0.join("no-such-launcher");
+                    session.set_fork_backend(Backend::Command {
+                        prefix: vec![launcher.display().to_string()],
+                    })
+                });
+                ws.push_pane_tab(agent, window, cx);
+                ws.open_palette(Category::Workspaces, window, cx);
+                session
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-activity-0").is_none(), "idle");
+        cx.update(|window, cx| {
+            cx.remove_global::<crate::features::session::InertTestBackend>();
+            session.update(cx, |session, cx| session.restart_for_update(window, cx))
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !session.read_with(&cx, |session, _| session.backend_settled()) {
+            assert!(std::time::Instant::now() < deadline, "starting");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("palette-activity-0").is_some(),
+            "it needs you"
+        );
     }
 
     /// Issue #586: a run that ends in the focused pane of the active window
@@ -3364,7 +3489,22 @@ exec /bin/cat >/dev/null
             .env("GENTLE_SHELL_ARGS", "")
             .env(MARKER, name)
             .current_dir(root);
-        let status = command.status().expect("run isolated menu test");
+        // A window that never stops redrawing never parks, so no deadline
+        // inside the child is ever read: it is stopped from here.
+        const CHILD_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+        let mut child = command.spawn().expect("run isolated menu test");
+        let deadline = std::time::Instant::now() + CHILD_WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for isolated menu test") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated menu test {name} never finished");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(status.success(), "isolated menu test failed: {status}");
         true
     }

@@ -176,11 +176,17 @@ impl Workspace {
         if !changed {
             return;
         }
+        self.refresh_switcher_activity(cx);
+        cx.notify();
+    }
+
+    /// What an open switcher counts, brought up to date: its rows and its
+    /// selection stay.
+    pub(super) fn refresh_switcher_activity(&self, cx: &mut Context<Self>) {
         if let Some((Overlay::Palette(view), _)) = &self.overlay {
             let rows = self.workspace_rows(cx);
             view.update(cx, |view, cx| view.set_activity(rows, cx));
         }
-        cx.notify();
     }
 
     /// Lists keymap file problems (one line each) among the notifications and

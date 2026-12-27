@@ -358,7 +358,9 @@ impl Workspace {
         } else {
             NavigatorPresentation::Expanded
         };
-        self.tab_list.rail_shown.set(compact);
+        if self.tab_list.rail_shown.replace(compact) && !compact {
+            self.group_sections_follow_rail(cx);
+        }
         if self
             .workspace_cycle
             .as_ref()
@@ -383,14 +385,23 @@ impl Workspace {
     /// drawn ([`workspace_order`]). At most one shows as current
     /// ([`Self::workspace_selected`]): the shortcuts act on it.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
-        self.sidebar_spaces_in(&self.drawn_workspace_order(cx), cx)
+        self.sidebar_spaces_in(
+            &self.drawn_workspace_order(cx),
+            &self.detached_sessions(cx),
+            cx,
+        )
     }
 
     /// The workspaces in the order given (indices into the saved list):
     /// the drawn order for the plain list, the grouped sections' own for
-    /// theirs.
-    pub(super) fn sidebar_spaces_in(&self, order: &[usize], cx: &App) -> Vec<SpaceEntry> {
-        let detached = self.detached_sessions(cx);
+    /// theirs. `detached` is this machine's sessions no tab holds, which
+    /// the render already looked up.
+    pub(super) fn sidebar_spaces_in(
+        &self,
+        order: &[usize],
+        detached: &[Detached],
+        cx: &App,
+    ) -> Vec<SpaceEntry> {
         order
             .iter()
             .map(|&index| {
@@ -400,7 +411,7 @@ impl Workspace {
                     name: space.name.clone().into(),
                     mark: Mark::of(space),
                     current: self.workspace_selected(index),
-                    activity: self.space_activity(index, &detached, cx),
+                    activity: self.space_activity(index, detached, cx),
                     tabs: space
                         .tabs
                         .iter()

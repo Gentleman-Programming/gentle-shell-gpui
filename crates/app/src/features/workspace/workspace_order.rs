@@ -700,6 +700,23 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The expanded sidebar draws again after the compact rail, whose
+    /// tiles carry no sections: a pointer that entered over the rail froze
+    /// sections nobody saw, and what its agents did since would list them
+    /// wrong until it left. The sections as they are now freeze instead;
+    /// the rows the rail did draw keep their own freeze.
+    pub(super) fn group_sections_follow_rail(&mut self, cx: &App) {
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        if workspace_group::choice(cx) != WorkspaceGroupBy::Status
+            || self.grouped_view.holds_nothing()
+        {
+            return;
+        }
+        let keys = self.group_keys(cx);
+        let fresh = self.fresh_group_sections(&keys, &self.fresh_workspace_products(cx), cx);
+        self.grouped_view.changed(&keys, &fresh);
+    }
+
     /// The order the sidebar's Machines section just painted the session
     /// rows of the machine `fingerprint` in — `drawn`, the ids of all its
     /// sessions, in the order [`Self::machine_session_order`] gave them —

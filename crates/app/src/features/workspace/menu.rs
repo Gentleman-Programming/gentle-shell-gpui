@@ -5,6 +5,7 @@
 use super::tab_panel::{MultiTabMenu, TabMenu, keyed_menu_item};
 use super::*;
 use crate::shared::language;
+use gentle_core::workspace_groups::WorkspaceGroupBy;
 use gentle_core::workspaces::WorkspaceOrder;
 
 /// A context menu built and positioned by the workspace. Kept here instead
@@ -336,7 +337,11 @@ impl Workspace {
                         });
                     }),
             );
-        let menu = if source == WorkspaceMenuSource::SidebarRow {
+        // Not while the status sections draw: they show no project group, so
+        // the change would be invisible.
+        let menu = if source == WorkspaceMenuSource::SidebarRow
+            && workspace_group::choice(cx) == WorkspaceGroupBy::None
+        {
             menu.item(
                 SpaceMenuItem::ProjectGroup
                     .item(cx)
@@ -1817,6 +1822,54 @@ mod tests {
                 );
             })
         });
+    }
+
+    /// Under Group by: Status the sidebar draws no project group, so a
+    /// row's right-click menu doesn't offer to change it: the item after
+    /// Rename is Badge…. With Group by: None it is Project group….
+    #[::gpui::test]
+    fn a_status_sections_row_menu_offers_no_project_group(cx: &mut TestAppContext) {
+        use super::super::render::tests::drawn_workspaces;
+
+        let spaces = ["A", "B"].map(|name| Space::new(name.into(), std::env::temp_dir()));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces.into(), 0, 1000., 1.);
+        for (group, row) in [
+            (WorkspaceGroupBy::None, "accordion-space-0"),
+            (WorkspaceGroupBy::Status, "status-group-space-0"),
+        ] {
+            ws.update(&mut cx, |ws, cx| {
+                cx.set_global(workspace_group::Choice(group));
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                cx.notify();
+            });
+            let draw = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            draw(&mut cx);
+            let at = cx.debug_bounds(row).expect(row).center();
+            cx.simulate_mouse_down(at, MouseButton::Right, gpui_kit::Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, gpui_kit::Modifiers::none());
+            draw(&mut cx);
+            cx.simulate_keystrokes("down down enter");
+            let (edits_group, picks_badge) = ws.read_with(&cx, |ws, _| {
+                let rename = ws.workspace_rename.as_ref();
+                (
+                    rename.is_some_and(|rename| rename.project_group),
+                    ws.badge_picker.is_some(),
+                )
+            });
+            let offered = group == WorkspaceGroupBy::None;
+            assert_eq!((edits_group, picks_badge), (offered, !offered), "{group:?}");
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.finish_workspace_rename(false, window, cx);
+                    ws.close_badge_picker(window, cx);
+                })
+            });
+        }
     }
 
     /// A drop under a sorted order first makes the order the sidebar is

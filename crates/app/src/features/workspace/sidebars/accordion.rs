@@ -55,7 +55,7 @@ impl Workspace {
                 list = list.child(section);
             }
         } else {
-            let mut spaces = self.sidebar_spaces(cx);
+            let mut spaces = self.sidebar_spaces_in(&self.drawn_workspace_order(cx), &detached, cx);
             for space in &mut spaces {
                 space.tabs = self.accordion_tab_count(space.index, cx);
             }
@@ -65,7 +65,7 @@ impl Workspace {
                 let rows = members
                     .iter()
                     .filter_map(|&index| {
-                        // `spaces` is drawn order ([`Self::sidebar_spaces`]),
+                        // `spaces` is drawn order ([`Self::sidebar_spaces_in`]),
                         // not indexed by workspace: find the drawn entry for
                         // `index`.
                         let space = spaces.iter().find(|entry| entry.index == index)?;

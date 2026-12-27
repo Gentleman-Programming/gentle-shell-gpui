@@ -104,15 +104,19 @@ impl Workspace {
     /// never changes and no other workspace shares, so a hand-edited
     /// `workspaces.json` that repeats a name still keys each row of its
     /// own — and the section its agents put it in now, in the saved
-    /// list's order. The detached sessions are looked up once for the
-    /// whole set.
+    /// list's order.
     pub(super) fn group_keys(&self, cx: &App) -> Vec<FrozenSpace> {
-        let detached = self.detached_sessions(cx);
+        self.group_keys_in(&self.detached_sessions(cx), cx)
+    }
+
+    /// [`Self::group_keys`] over the `detached` sessions the caller
+    /// already looked up.
+    fn group_keys_in(&self, detached: &[Detached], cx: &App) -> Vec<FrozenSpace> {
         self.spaces
             .iter()
             .enumerate()
             .map(|(index, space)| FrozenSpace {
-                status: self.space_group_status(index, &detached, cx),
+                status: self.space_group_status(index, detached, cx),
                 id: space.id,
             })
             .collect()
@@ -183,7 +187,7 @@ impl Workspace {
         let detached = self.detached_sessions(cx);
         let products = self.fresh_workspace_products(cx);
         let rows: Vec<(usize, GroupStatus)> = self
-            .drawn_group_sections(&products, cx)
+            .drawn_group_sections_in(&products, &detached, cx)
             .iter()
             .filter(|section| searching || !folded.contains(&section.status))
             .flat_map(|section| {
@@ -351,7 +355,18 @@ impl Workspace {
         products: &super::workspace_order::FreshWorkspaces,
         cx: &App,
     ) -> Vec<workspace_groups::GroupedSection> {
-        let keys = self.group_keys(cx);
+        self.drawn_group_sections_in(products, &self.detached_sessions(cx), cx)
+    }
+
+    /// [`Self::drawn_group_sections`] over the `detached` sessions the
+    /// caller already looked up, as the sidebar's render has.
+    pub(super) fn drawn_group_sections_in(
+        &self,
+        products: &super::workspace_order::FreshWorkspaces,
+        detached: &[Detached],
+        cx: &App,
+    ) -> Vec<workspace_groups::GroupedSection> {
+        let keys = self.group_keys_in(detached, cx);
         self.grouped_view
             .drawn(&keys, &self.fresh_group_sections(&keys, products, cx))
     }
@@ -552,6 +567,12 @@ mod tests {
         let mut working = SessionInfo::named("b", "b");
         working.cwd = Some(root.to_string_lossy().into_owned());
         working.activity = Some(Wire::Working);
+        // No real start: what the tab follows is all that says its state.
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
         let _server_end = serve_here(cx, &scratch.0, vec![working]);
         cx.update(|cx| cx.set_global(Choice(WorkspaceGroupBy::Status)));
         let (ws, mut cx) = drawn_workspaces(cx, spaces, 1, 1000., 1.);
@@ -610,6 +631,12 @@ mod tests {
         let mut working = SessionInfo::named("b", "b");
         working.cwd = Some(root.to_string_lossy().into_owned());
         working.activity = Some(Wire::Working);
+        // No real start: what the tab follows is all that says its state.
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
         let _server_end = serve_here(cx, &scratch.0, vec![working]);
         cx.update(|cx| cx.set_global(Choice(WorkspaceGroupBy::Status)));
         let (ws, mut cx) = drawn_workspaces(cx, spaces, 1, 1000., 1.);
@@ -872,6 +899,12 @@ mod tests {
             info.activity = Some(Wire::Working);
             info
         };
+        // No real start: what the tab follows is all that says its state.
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
         let _server_end = serve_here(
             cx,
             &scratch.0,

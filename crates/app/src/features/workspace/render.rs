@@ -2393,6 +2393,70 @@ pub(super) mod tests {
         );
     }
 
+    /// The compact rail draws no sections, so a pointer that entered over it
+    /// holds none: expanding the sidebar under it draws the sections as they
+    /// are now, and those hold until the pointer leaves.
+    #[gpui::test]
+    fn expanding_the_rail_under_the_pointer_draws_the_sections_as_they_are(
+        cx: &mut TestAppContext,
+    ) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_group;
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+            ],
+            WorkspaceOrder::Manual,
+        );
+        cx.update(|window, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            workspace.update(cx, |ws, cx| {
+                let root = std::env::temp_dir();
+                ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+                ws.set_sidebar_compact(true, cx);
+            })
+        });
+        draw(&mut cx);
+        let waits = |waits: bool, cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.spaces[0].tabs[0].leaves()[0];
+                ws.panes.get_mut(&pane).unwrap().needs_you = waits;
+                cx.notify();
+            });
+            draw(cx);
+        };
+        let sections = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // The pointer enters over the rail; A's agent then asks.
+        let tile = cx
+            .debug_bounds("compact-workspace-0")
+            .expect("the rail draws A")
+            .center();
+        cx.simulate_mouse_move(tile, None, Modifiers::none());
+        draw(&mut cx);
+        waits(true, &mut cx);
+
+        workspace.update(&mut cx, |ws, cx| ws.set_sidebar_compact(false, cx));
+        draw(&mut cx);
+        let asking = [
+            (GroupStatus::NeedsYou, vec![0]),
+            (GroupStatus::Idle, vec![1]),
+        ];
+        assert_eq!(sections(&cx), asking, "as its agents are now");
+        waits(false, &mut cx);
+        assert_eq!(sections(&cx), asking, "held under the pointer");
+    }
+
     /// The same mouse-up as the sorted-order test below, under Manual +
     /// Group by: Status, where only the grouped sections freeze — the
     /// flat view holds nothing under Manual — so the pending leave the

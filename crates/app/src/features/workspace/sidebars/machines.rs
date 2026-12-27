@@ -657,7 +657,7 @@ impl Workspace {
             .iter()
             .find(|machine| machine.saved.is_this_machine())?;
         let info = here.sessions.iter().find(|info| info.id == served)?;
-        here.status(info).map(|status| status.tone)
+        here.tone(info)
     }
 
     /// This machine's detached sessions no workspace holds: a group of
@@ -3280,8 +3280,8 @@ pub(super) mod launcher_tests {
 
     /// Issue #586 (review): an agent that finished unseen fails while idle,
     /// which only its server's list tells, this machine's or another's: the
-    /// open workspace switcher stops saying "finished" by itself. One of this
-    /// machine's then needs you, as its workspace's section says.
+    /// open workspace switcher stops saying "finished" by itself, and says that
+    /// it needs you, as its workspace's section does.
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_listed_failure_reaches_the_open_switcher(cx: &mut TestAppContext) {
@@ -3373,10 +3373,12 @@ pub(super) mod launcher_tests {
             }
             let (needs_you, done) = activity(&mut cx);
             assert_eq!(done, 0, "{}: failed", machine.name);
-            if machine.is_this_machine() {
-                assert_eq!(needs_you, 1, "a failed agent needs you");
-                assert!(badge(&mut cx).is_some(), "the switcher says so");
-            }
+            assert_eq!(needs_you, 1, "{}: a failed agent needs you", machine.name);
+            assert!(
+                badge(&mut cx).is_some(),
+                "{}: the switcher says so",
+                machine.name
+            );
             cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
             // Restarted: it asks for nothing while the next one is looked at.
             server
@@ -3609,7 +3611,13 @@ pub(super) mod launcher_tests {
                 })
             });
             cx.run_until_parked();
-            assert!(cx.debug_bounds("palette-activity-0").is_some(), "finished");
+            // Its size tells its words.
+            let badge = |cx: &mut VisualTestContext| {
+                cx.debug_bounds("palette-activity-0")
+                    .map(|bounds| bounds.size)
+            };
+            let finished = badge(&mut cx);
+            assert!(finished.is_some(), "finished");
             // Past the workspace, "Open folder…", the machine and "a".
             cx.simulate_keystrokes("down down down down");
 
@@ -3629,7 +3637,8 @@ pub(super) mod launcher_tests {
             if own {
                 feed(vec![Incoming::Exited(Some(7))], &mut cx);
             }
-            assert!(cx.debug_bounds("palette-activity-0").is_none(), "it failed");
+            let failed = badge(&mut cx);
+            assert!(failed.is_some() && failed != finished, "it needs you");
             cx.simulate_keystrokes("enter");
             cx.run_until_parked();
             let session = workspace.read_with(&cx, |ws, cx| {

@@ -48,8 +48,8 @@ impl Workspace {
         // One stamp walk for the whole draw: the drawn order the rows
         // resolve by and the activity keys the sections merge by.
         let products = self.fresh_workspace_products(cx);
-        let spaces = self.sidebar_spaces_in(&products.order, cx);
-        let sections = self.drawn_group_sections(&products, cx);
+        let spaces = self.sidebar_spaces_in(&products.order, detached, cx);
+        let sections = self.drawn_group_sections_in(&products, detached, cx);
         // The search's predicate runs once per workspace, not once per
         // row: the same verdict paints the note and decides the row
         // loop, on a render path a background agent redraws often.
@@ -2320,6 +2320,12 @@ mod tests {
         working_b.activity = Some(Wire::Working);
         let mut working_c = session("c", &scratch.0.join("C"));
         working_c.activity = Some(Wire::Working);
+        // No real start: what the tab follows is all that says its state.
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
         let _server_end = serve_here(cx, &scratch.0, vec![working_b, working_c]);
         cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         let (ws, mut cx) = drawn_workspaces(cx, spaces, 2, 1000., 1.);

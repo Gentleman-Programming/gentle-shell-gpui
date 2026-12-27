@@ -345,6 +345,9 @@ impl Workspace {
                 if changed || floating {
                     // An open switcher lists every workspace's activity.
                     self.refresh_open_switcher(cx);
+                } else {
+                    // A failure counts there, and no pane flag carries it.
+                    self.refresh_switcher_activity(cx);
                 }
                 // Also when no pane's chrome changed: the Command center's
                 // count reads what the session asks.

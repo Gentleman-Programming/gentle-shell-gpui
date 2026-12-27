@@ -658,6 +658,25 @@ pub struct SessionStatus {
     pub tone: Tone,
 }
 
+/// The tone of a session its server last listed as `activity`, asleep there
+/// (`hibernated`) or not. Nothing it was doing is known to go on while the
+/// machine is `unreachable`.
+pub fn session_tone(activity: Activity, hibernated: bool, unreachable: bool) -> Tone {
+    if unreachable {
+        return Tone::Quiet;
+    }
+    // Quiet, not an error: it stays listed until the person uses it.
+    if hibernated {
+        return Tone::Asleep;
+    }
+    match activity {
+        Activity::Working => Tone::Working,
+        Activity::Waiting => Tone::Waiting,
+        Activity::Idle => Tone::Quiet,
+        Activity::Error => Tone::Error,
+    }
+}
+
 /// The status of a session its server last listed as `activity` since
 /// `since` (Unix ms), with `error` for a failure, and `restored` when the
 /// server brought it back after a restart and it hasn't run since;
@@ -678,6 +697,7 @@ pub fn session_status(
     offset_secs: i64,
 ) -> Option<SessionStatus> {
     let activity = activity?;
+    let tone = session_tone(activity, hibernated, last_seen.is_some());
     let at = |ms: u64| {
         let (ms, now) = (ms as i64, now as i64);
         let clock = crate::usage::time::clock(ms, offset_secs);
@@ -704,48 +724,46 @@ pub fn session_status(
         return Some(SessionStatus {
             short: seen.clone(),
             detail: format!("{was} · {seen}; the machine is unreachable"),
-            tone: Tone::Quiet,
+            tone,
         });
     }
     let since = since
         .map(|ms| format!(" since {}", at(ms)))
         .unwrap_or_default();
-    // A session asleep is quiet, not an error: it stays listed until the
-    // person uses it, so it says what it is doing without a tone.
     if hibernated {
         return Some(SessionStatus {
             short: "asleep".into(),
             detail: format!("asleep{since}"),
-            tone: Tone::Asleep,
+            tone,
         });
     }
     Some(match activity {
         Activity::Working => SessionStatus {
             short: "working".into(),
             detail: format!("working{since}"),
-            tone: Tone::Working,
+            tone,
         },
         Activity::Waiting => SessionStatus {
             short: "waiting for you".into(),
             detail: format!("waiting for you{since}"),
-            tone: Tone::Waiting,
+            tone,
         },
         Activity::Idle if restored => SessionStatus {
             short: "restored".into(),
             detail: format!(
                 "restored after a restart{since}: the conversation is back; what was running then was interrupted"
             ),
-            tone: Tone::Quiet,
+            tone,
         },
         Activity::Idle => SessionStatus {
             short: "idle".into(),
             detail: format!("idle{since}"),
-            tone: Tone::Quiet,
+            tone,
         },
         Activity::Error => SessionStatus {
             short: "stopped".into(),
             detail: format!("{}{since}", failure()),
-            tone: Tone::Error,
+            tone,
         },
     })
 }
