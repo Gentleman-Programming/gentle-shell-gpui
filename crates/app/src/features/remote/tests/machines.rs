@@ -1422,6 +1422,137 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_stopped_remote_host_cannot_take_authority(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-stopped-remote-host");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        cx.update(|cx| super::super::super::machines::reconnect(key, Some(connection), &hello, cx));
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        let added = Saved::over_ssh(&remote_machines::SshAddress::parse("me@new").unwrap());
+        let identity = Identity::load_or_create(&scratch.0.join("remote")).unwrap();
+        let (connection, remote_peer) = recovery_peer();
+        let remote_hello = json!({"type":"hello", "version":1, "os":"linux", "host":true});
+        cx.update(|cx| {
+            super::super::super::machines::added(
+                added.clone(),
+                identity,
+                Ok((connection, remote_hello.clone())),
+                cx,
+            )
+        });
+        wait_for(cx, "remote connected", |remote| {
+            remote
+                .machines()
+                .iter()
+                .any(|m| m.saved == added && m.state == MachineState::Connected)
+        });
+        let session = pi_rpc::remote::relay::SessionInfo::named("s1", "Remote session");
+        remote_peer
+            .send(&pi_rpc::remote::relay::sessions(std::slice::from_ref(
+                &session,
+            )))
+            .unwrap();
+        wait_for(cx, "remote session", |remote| {
+            remote.machines().iter().any(|m| {
+                m.saved == added
+                    && m.sessions
+                        .iter()
+                        .any(|s| s.id == "s1" && s.title == "Remote session")
+            })
+        });
+        assert_eq!(saved(&scratch), vec![added.clone()]);
+        assert_eq!(host(cx), None);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"unknown"}), cx));
+        assert!(cx.update(|cx| super::super::super::machines::can_retry_first_host(cx)));
+        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        let (connection, _remote_peer2) = recovery_peer();
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(
+                &added.fingerprint,
+                Some(connection),
+                &remote_hello,
+                cx,
+            )
+        });
+        assert_eq!(host(cx), None);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}}), cx));
+        assert_eq!(host(cx).as_deref(), Some(key));
+        assert_eq!(saved(&scratch), vec![added]);
+        assert!(!cx.update(|cx| super::super::super::machines::can_retry_first_host(cx)));
+        recovery_message(&peer, "machines", cx);
+        cx.update(super::super::super::retry_first_host);
+        assert_no_recovery_requests(&source, &peer, cx);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_cancelled_allows_remote_host_on_next_hello(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-cancelled-remote-host");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        cx.update(|cx| super::super::super::machines::reconnect(key, Some(connection), &hello, cx));
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        let (other, _) = server("other", "linux", cx);
+        let host_hello = json!({"type":"hello", "version":1, "os":"linux", "host":true});
+        let (connection, _remote_peer) = recovery_peer();
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(
+                &other.fingerprint,
+                Some(connection),
+                &host_hello,
+                cx,
+            )
+        });
+        assert_eq!(host(cx), None);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"cancelled"}), cx));
+        assert!(!cx.update(|cx| super::super::super::machines::can_retry_first_host(cx)));
+        let (connection, _remote_peer2) = recovery_peer();
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(
+                &other.fingerprint,
+                Some(connection),
+                &host_hello,
+                cx,
+            )
+        });
+        assert_eq!(host(cx), Some(other.fingerprint));
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_stop_waiting_allows_add_but_keeps_promotion_guarded(
         cx: &mut TestAppContext,
     ) {
@@ -2786,16 +2917,16 @@ mod host_role {
         assert_eq!(resolve["key"], apply["key"]);
         let (other, _) = server("other", "linux", cx);
         save_machines(&scratch, std::slice::from_ref(&other));
-        let (connection, _other_requests) = recorded();
-        let other_hello = json!({"type":"hello", "version":1, "os":"linux", "host":true});
+        // The local host can legitimately announce that the role moved elsewhere.
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        let (connection, peer) = recovery_peer();
         cx.update(|cx| {
-            super::super::super::machines::reconnect(
-                &other.fingerprint,
-                Some(connection),
-                &other_hello,
-                cx,
-            )
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
         });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":false, "hostMoved":"ssh://me@other", "machines":[]}), &source, cx));
         assert_eq!(host(cx), Some(other.fingerprint.clone()));
         let before = cx.update(|cx| get(cx).unwrap().adds());
         let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));

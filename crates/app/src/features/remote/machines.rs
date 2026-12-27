@@ -2132,7 +2132,10 @@ fn attached(
             machines.resolve_first_host(&connection);
         }
         // Made host from another computer: this one shares its list too.
-        if machines.host.is_none() && plain::is_host(hello) {
+        if machines.host.is_none()
+            && plain::is_host(hello)
+            && (machines.first_host.is_none() || fingerprint == remote_machines::THIS_MACHINE)
+        {
             machines.set_host(Some(fingerprint.to_string()));
         }
         if machines.host.as_deref() == Some(fingerprint) {
