@@ -282,7 +282,7 @@ pub struct Remote {
     /// The machines whose session rows a sidebar freeze holds, by
     /// fingerprint — shared with the workspace that holds it
     /// ([`Remote::frozen_machines`]): the machines' session lists keep
-    /// every session they have seen in their arrival order while one
+    /// the last sessions that left in their arrival order while one
     /// holds their rows, and prune it to the live sessions while none
     /// does — as each unfrozen list arrives
     /// ([`machines::Machine::list`]) and as a machine leaves the set
