@@ -12680,6 +12680,45 @@ fn a_paged_attachment_keeps_its_history_pages_after_a_wake() {
     assert!(woken["historyPage"].is_object(), "{woken}");
 }
 
+/// A phone that stays attached through hibernation gets only the latest turns
+/// of the agent that wakes, as when it opened the conversation, plan
+/// included. One that didn't ask for them gets it whole.
+#[test]
+fn a_phone_keeps_to_the_latest_turns_after_a_wake() {
+    let scratch = Scratch::new("hib-latest");
+    let (phone, other) = (scratch.client(), scratch.client());
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&phone, &cwd);
+    let body = "x".repeat(6 * 1024);
+    compacted_conversation(&cwd, 121, |n| json!(format!("{n} {body}")));
+    let mut held: Vec<_> = (0..121)
+        .map(|n| json!({"role":"user","content":format!("{n} {body}"),"timestamp":n}))
+        .collect();
+    held[0] = json!({"role":"toolResult","toolCallId":"c","toolName":"todo","content":"0","timestamp":0,
+        "details":{"gentleTodo":{"tasks":[{"title":"Ship it","status":"pending"}]}}});
+    std::fs::write(cwd.join("pages"), json!(held).to_string()).unwrap();
+    phone.send(&relay::latest_attach(&session)).unwrap();
+    let first = next(&phone, "snapshot");
+    assert!(first["messages"].as_array().unwrap().len() < 121);
+    attach_for_sweep(&other, &session);
+    let prompt = |id, message| {
+        let command = json!({"type": "prompt", "message": message});
+        phone.send(&relay::request(&session, id, command)).unwrap();
+    };
+    prompt("p1", "hi");
+    next(&phone, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&phone, &session);
+
+    prompt("p2", "again");
+    let woken = next(&phone, "snapshot");
+    for field in ["messages", "historyBefore", "gentleTodo"] {
+        assert_eq!(woken[field], first[field], "{field}");
+    }
+    assert_eq!(next(&other, "snapshot")["messages"], json!(held));
+}
+
 /// A paged session woken by a client's own `get_messages` answers it with a
 /// page and a cursor that reads on, not a refresh refused as superseded by
 /// the wake's snapshot (#1173).

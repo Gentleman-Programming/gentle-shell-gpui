@@ -1,11 +1,12 @@
-//! What a conversation said before the messages its agent holds, for a phone
-//! scrolling up: read from the session's own file, a page at a time, without
-//! asking the agent. A page needs only the entry it ends before, so it is the
+//! What a phone's snapshot holds of a long conversation ([`keep_latest`]), and
+//! what was said before it, for a phone scrolling up: read from the session's
+//! own file, a page at a time, without asking the agent. A page needs only the entry it ends before, so it is the
 //! same for every attachment, and a compaction moves nothing.
 
 use std::fs::File;
 
 use gentle_core::sessions::branch::earlier::Earlier;
+use gentle_core::transcript::is_agent_wake;
 use pi_rpc::remote::images::by_reference;
 use pi_rpc::remote::relay;
 use serde_json::{Value, json};
@@ -31,10 +32,6 @@ const LATEST: usize = 256 * 1024;
 
 /// The most bytes of a plan carried apart from the messages.
 const PLAN: usize = 16 * 1024;
-
-/// How a wake-up the agent gets on its own starts: a user message the person
-/// didn't write (`AGENT_WAKE` in `web/app.js`).
-const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not written by the user]";
 
 /// Leave in `snapshot` only its latest whole turns, and the plan when what
 /// is left out had it: where to read the rest. `None`, with the snapshot as
@@ -77,8 +74,8 @@ fn latest_turns(messages: &[Value]) -> usize {
     start
 }
 
-/// Whether `message` is one of the person's, so no call before it waits for
-/// a result after it.
+/// Whether `message` is one of the person's, not a wake-up the agent got on
+/// its own, so no call before it waits for a result after it.
 fn starts_turn(message: &Value) -> bool {
     let content = &message["content"];
     let text = match content.as_array() {
@@ -88,7 +85,7 @@ fn starts_turn(message: &Value) -> bool {
             .and_then(|part| part["text"].as_str()),
         None => content.as_str(),
     };
-    message["role"] == "user" && !text.is_some_and(|text| text.starts_with(AGENT_WAKE))
+    message["role"] == "user" && !text.is_some_and(is_agent_wake)
 }
 
 /// The latest plan in `messages`, as the phone reads it (`todoTasks` in
@@ -208,17 +205,18 @@ mod tests {
         assert_eq!(read["historyBefore"], Value::Null);
     }
 
+    const WAKE: &str = "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue.";
+
     /// A turn: the person's message, a call with its result of 6 KiB, a
     /// wake-up the agent got on its own, and its answer.
     fn turn(n: usize) -> Vec<Value> {
-        let wake = format!("{AGENT_WAKE} Review it and continue.");
         vec![
             json!({"role": "user", "content": [{"type": "text", "text": format!("ask {n}")}]}),
             json!({"role": "assistant", "content": [{"type": "toolCall", "id": format!("c{n}"),
                 "name": "read", "arguments": {"path": "a.rs"}}]}),
             json!({"role": "toolResult", "toolCallId": format!("c{n}"), "toolName": "read",
                 "content": [{"type": "text", "text": "x".repeat(6 * 1024)}]}),
-            json!({"role": "user", "content": [{"type": "text", "text": wake}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": WAKE}]}),
             json!({"role": "assistant", "content": [{"type": "text", "text": format!("done {n}")}]}),
         ]
     }
@@ -319,10 +317,28 @@ mod tests {
         assert_eq!(one, whole);
         std::fs::remove_file(path).unwrap();
 
+        // One that starts inside a turn, as after a compaction, too.
+        let (mut inside, path, _) = conversation(&[&turn(0)[1..], &turn(1)].concat(), None);
+        let whole = inside.clone();
+        assert_eq!(keep_latest(&mut inside), None);
+        assert_eq!(inside, whole);
+        std::fs::remove_file(path).unwrap();
+
         let (mut two, path, said) = conversation(&[turn(0), last].concat(), None);
         assert_eq!(keep_latest(&mut two).as_deref(), Some("m5"));
         assert_eq!(two["messages"], json!(said[5..]));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_turn_starts_at_what_the_person_wrote_even_quoting_a_wake() {
+        let said = |text: String| json!({"role": "user", "content": text});
+        assert!(starts_turn(&said(format!("{WAKE} why did this show up?"))));
+        assert!(!starts_turn(&said(WAKE.into())));
+        assert!(!starts_turn(&said(format!(
+            "{WAKE} [gentle-agents wake: 44edcc0e-0c33-4c24-92ee-0bd7363ce726]"
+        ))));
+        assert!(!starts_turn(&json!({"role": "assistant", "content": "hi"})));
     }
 
     #[test]

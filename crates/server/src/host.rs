@@ -1131,6 +1131,9 @@ struct Attachment {
     /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
     paging: Option<crate::history::History>,
+    /// Whether the client asked for the latest turns alone: of the agent a
+    /// wake starts too.
+    latest: bool,
     /// What sends this client this session's records, while its agent is
     /// awake. `None` once the session hibernated and until a wake starts the
     /// agent again: the client stays attached, so what it sends next is
@@ -3563,6 +3566,7 @@ impl Server {
                     client.connection.clone(),
                     attachment.pending.clone(),
                     attachment.paging.clone(),
+                    attachment.latest,
                     gate.clone(),
                     records.clone(),
                 ));
@@ -3591,7 +3595,7 @@ impl Server {
         self.remember_file_later(id);
         // Their client never detached: it gets the new agent's snapshot, then
         // what it says, the waking request's answer included.
-        for (number, serial, connection, pending, paging, gate, records) in following {
+        for (number, serial, connection, pending, paging, latest, gate, records) in following {
             let Some((messages, state_id)) = snapshot.clone() else {
                 self.unforwarded(number, serial, id);
                 continue;
@@ -3606,7 +3610,7 @@ impl Server {
                 records,
                 pending,
                 paging,
-                latest: false, // it sends no snapshot
+                latest,
                 gate,
                 process: Arc::downgrade(&process),
                 server: Arc::downgrade(self),
@@ -4704,6 +4708,7 @@ impl Server {
             number: serial,
             pending,
             paging,
+            latest,
             forwarding: Some(Forwarding { gate, records }),
         });
         // Attached again: a close waiting to stop it is undone.
@@ -6025,7 +6030,7 @@ mod tests {
             json!({"type": "response", "id": "s", "success": true,
                 "data": {"sessionFile": path}}),
         ];
-        let snapshot = |latest, refresh| {
+        let snapshot = |latest| {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (accepted, _) = listener.accept().unwrap();
@@ -6049,20 +6054,17 @@ mod tests {
                 process: Weak::new(),
                 server: Weak::new(),
             };
-            let task = std::thread::spawn(move || forwarder.run("m", "s", refresh));
+            let task = std::thread::spawn(move || forwarder.run("m", "s", 1));
             let snapshot = plain::first_message(&client, HELLO_DEADLINE).unwrap();
             task.join().unwrap();
             snapshot
         };
-        // On attach, and when its session hibernated and woke.
-        let (asked, woken) = (snapshot(true, 1), snapshot(true, 2));
-        let not_asked = snapshot(false, 1);
+        let (asked, not_asked) = (snapshot(true), snapshot(false));
         std::fs::remove_file(path).unwrap();
         let kept = asked["messages"].as_array().unwrap();
         assert!(kept.len() < 60, "all were sent");
         assert_eq!(kept[..], messages[60 - kept.len()..]);
         assert_eq!(asked["historyBefore"], format!("m{}", 60 - kept.len()));
-        assert!(woken == asked, "a wake keeps to them too");
         assert_eq!(not_asked["messages"], json!(messages));
         assert!(not_asked.get("historyBefore").is_none());
     }
