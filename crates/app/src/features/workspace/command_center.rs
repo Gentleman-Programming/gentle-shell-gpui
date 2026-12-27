@@ -264,9 +264,15 @@ impl Workspace {
                     let mut machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
                     at.is_none() && machines.any(|machine| machine.saved.fingerprint == **id)
                 });
-                match machine {
-                    Some(machine) => self.ask_for_folder_there(machine, text, window, cx),
-                    None => self.start_with(text, at.unwrap_or(self.current), window, cx),
+                match (machine, at) {
+                    (Some(machine), _) => self.ask_for_folder_there(machine, text, window, cx),
+                    (None, None) if space.is_some() => {
+                        if let Some((view, _)) = &self.command_center {
+                            let why = language::text(cx, "command_center.refused.place_gone");
+                            view.update(cx, |view, cx| view.refused(why, cx));
+                        }
+                    }
+                    (None, at) => self.start_with(text, at.unwrap_or(self.current), window, cx),
                 }
             }
             CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
@@ -283,7 +289,10 @@ impl Workspace {
                 self.open_behind(key, window, cx);
                 self.sync_command_center(cx);
                 if let Some((view, _)) = &self.command_center {
-                    view.update(cx, |view, cx| view.send_opened(text, window, cx));
+                    view.update(cx, |view, cx| match text {
+                        Some(text) => view.send_opened(text, window, cx),
+                        None => view.load_opened(window, cx),
+                    });
                 }
                 cx.notify();
             }
@@ -326,6 +335,7 @@ impl Workspace {
             });
             return;
         }
+        let site = all_sessions::space_site(&self.spaces[space]).id;
         let root = self.spaces[space].root.clone();
         let pane = self.new_agent_pane(root, None, None, false, window, cx);
         let Some(agent) = self.pane_agent(pane, cx) else {
@@ -340,7 +350,8 @@ impl Workspace {
         self.push_tab_in(space, pane);
         self.schedule_save(cx);
         view.update(cx, |view, cx| {
-            view.sent_to_new(SessionKey::Pane(pane), &agent, text, None, window, cx)
+            let key = SessionKey::Pane(pane);
+            view.sent_to_new(key, &agent, text, (&site, None), window, cx)
         });
         cx.notify();
     }
@@ -423,7 +434,7 @@ impl Workspace {
                 view.update(cx, |view, cx| match given {
                     Ok((pane, agent)) => {
                         let key = SessionKey::Pane(pane);
-                        view.sent_to_new(key, &agent, &text, Some(&machine), window, cx)
+                        view.sent_to_new(key, &agent, &text, ("", Some(&machine)), window, cx)
                     }
                     Err(not) => view.started_without(&machine, text, not, window, cx),
                 });
@@ -559,8 +570,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A page is to be seen, and pages show over the tabs only: go back from
-    /// the Command center to the tab it was on.
+    /// Go back from the Command center to the tab it was on.
     pub(super) fn leave_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.take().is_some() {
             let active = self.space().map_or(0, |space| space.active);
@@ -1376,9 +1386,10 @@ pub(super) mod tests {
         assert_eq!(selected(&mut cx), (2, 1));
     }
 
-    /// S1: what floats over the panes is hidden with them, and comes back.
+    /// S1, S8: what an agent draws in its pane is hidden with it, and comes
+    /// back. The web pages, which are every tab's, stay.
     #[gpui::test]
-    fn cards_and_web_views_hide_while_it_shows(cx: &mut TestAppContext) {
+    fn the_panes_web_views_hide_while_it_shows(cx: &mut TestAppContext) {
         let (workspace, mut cx, _) = launched(cx);
         act(&workspace, &mut cx, |ws, window, cx| {
             ws.activate(0, window, cx);
@@ -1395,11 +1406,8 @@ pub(super) mod tests {
         act(&workspace, &mut cx, |ws, window, cx| {
             ws.show_command_center(window, cx)
         });
-        assert!(covered(&mut cx));
-        assert!(
-            cx.debug_bounds("browser-address").is_none(),
-            "no card is drawn"
-        );
+        assert!(!covered(&mut cx));
+        assert!(cx.debug_bounds("browser-address").is_some());
         assert!(workspace.read_with(&cx, |ws, _| ws.web_shown.is_empty()));
         act(&workspace, &mut cx, |ws, window, cx| {
             ws.activate(0, window, cx)
@@ -1770,8 +1778,8 @@ pub(super) mod tests {
         }
     }
 
-    /// L16: `gentle-browser pick` waits for a click on a page, so it shows
-    /// it: the Command center gives way. Reading the pages doesn't.
+    /// L16, S8: `gentle-browser pick` waits for a click on a page, so it shows
+    /// it, beside the Command center. Reading the pages doesn't.
     #[gpui::test]
     fn a_page_to_pick_on_is_seen(cx: &mut TestAppContext) {
         let (workspace, mut cx, _) = launched(cx);
@@ -1782,10 +1790,11 @@ pub(super) mod tests {
             act(&workspace, &mut cx, |ws, window, cx| {
                 ws.browser_request(op, std::sync::mpsc::channel().0, window, cx)
             });
-            at_home(&workspace, &mut cx)
+            assert!(at_home(&workspace, &mut cx));
+            cx.debug_bounds("browser-address").is_some()
         };
-        assert!(ask(serde_json::json!({"op": "tabs"})));
-        assert!(!ask(serde_json::json!({"op": "pick", "tab": "1"})));
+        assert!(!ask(serde_json::json!({"op": "tabs"})));
+        assert!(ask(serde_json::json!({"op": "pick", "tab": "1"})));
         assert!(workspace.read_with(&cx, |ws, cx| {
             let (_, panel) = ws.find_stage("1", cx).unwrap();
             !panel.read(cx).surface().read(cx).is_covered()
