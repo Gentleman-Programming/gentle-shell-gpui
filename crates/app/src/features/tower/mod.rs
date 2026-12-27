@@ -338,15 +338,13 @@ impl TowerView {
     /// The window's chrome drew `tooltip` this frame (or none): where it
     /// overlaps the page, the page is cut open so the tooltip, which it would
     /// otherwise cover, shows through (see [`WebSurface::set_hole`]). Called
-    /// every frame, after layout; only changes reach the page.
+    /// every frame, after layout, and forwarded every time: the surface lets
+    /// only changes reach the native view, and retries one that failed.
     pub fn set_tooltip(&mut self, tooltip: Option<ui::TooltipBounds>, cx: &mut Context<Self>) {
         let hole = tooltip
             .zip(self.page.get())
             .filter(|_| self.shown)
             .and_then(|(tip, page)| page_hole(tip.visible, tip.radius, page));
-        if hole == self.hole {
-            return;
-        }
         self.hole = hole;
         if let State::Ready(surface) = &self.state {
             surface.update(cx, |surface, cx| surface.set_hole(hole, cx));
@@ -530,6 +528,31 @@ mod tests {
                 tower.set_tooltip(tip(760., 60., 80., 22.), cx);
                 assert_eq!(page(tower, cx).1, None, "a hidden tab ignores tooltips");
             });
+        });
+    }
+
+    /// A close the native view refused is asked for again by the next frame's
+    /// tooltip report, so the page doesn't stay hidden once it would work.
+    #[gpui::test]
+    fn a_refused_close_is_retried_by_the_next_frame(cx: &mut TestAppContext) {
+        let tower = cx.new(|cx| TowerView::serving("http://127.0.0.1:1/".into(), cx));
+        cx.update(|cx| {
+            let surface = tower.read(cx).surface().unwrap().clone();
+            surface.update(cx, |s, _| s.placements = Some(std::rc::Rc::default()));
+            let tries = |cx: &gpui_kit::App| surface.read(cx).holes.0;
+            tower.update(cx, |tower, cx| {
+                tower.page.set(Some(rect(0., 40., 800., 500.)));
+                tower.set_shown(true, false, cx);
+                tower.set_tooltip(tip(760., 60., 80., 22.), cx);
+            });
+            surface.update(cx, |s, _| s.holes.1 = true);
+            tower.update(cx, |tower, cx| tower.set_tooltip(None, cx));
+            let failed = tries(cx);
+            surface.update(cx, |s, _| s.holes.1 = false);
+            tower.update(cx, |tower, cx| tower.set_tooltip(None, cx));
+            assert_eq!(tries(cx), failed + 1, "the close is tried again");
+            tower.update(cx, |tower, cx| tower.set_tooltip(None, cx));
+            assert_eq!(tries(cx), failed + 1, "and then left alone");
         });
     }
 }
