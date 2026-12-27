@@ -163,6 +163,10 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 /// How long an agent has to exit after it is asked to.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// How long an agent has to leave on its own after it is told its session is
+/// going to sleep, before it is stopped as before ([`Server::hibernate`]).
+const PRESERVE_GRACE: Duration = Duration::from_millis(500);
+
 const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
 const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
@@ -3778,6 +3782,17 @@ impl Server {
             return Ok(());
         };
         eprintln!("session {id}: hibernated");
+        // A sleeping session keeps its conversation, so its agent is told this
+        // is a pause and not a quit: whatever holds a session of its own for
+        // the conversation (Engram's memory, for one) keeps it open. One that
+        // does not know the command leaves it, and is stopped below as before.
+        let _ = process.relay(json!({"type": "preserve_session"}));
+        for _ in 0..(PRESERVE_GRACE.as_millis() / 50) {
+            if process.ended() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         process.shutdown(STOP_GRACE);
         // Before a wake may start another agent on the same conversation.
         for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
