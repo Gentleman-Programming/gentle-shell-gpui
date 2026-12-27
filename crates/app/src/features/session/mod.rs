@@ -352,6 +352,9 @@ pub struct SessionView {
     /// dropped while its check is out takes the flag with it: nothing else
     /// holds or inherits it.
     checking_files: bool,
+    /// The drops being read and uploaded to the session's machine: until they
+    /// end, a message would go without their files.
+    uploading: usize,
     /// Long pastes waiting to go with the next prompt, each sent in place
     /// of its `[Pasted text #N]` token: the N-th is `pasted[N - 1]`.
     pasted: Vec<attachments::PastedText>,
@@ -682,6 +685,7 @@ impl SessionView {
             attachments: Vec::new(),
             files: Vec::new(),
             checking_files: false,
+            uploading: 0,
             pasted: Vec::new(),
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),

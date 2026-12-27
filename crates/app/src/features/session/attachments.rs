@@ -205,11 +205,12 @@ pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
 pub enum RemotePrepared {
     /// An image or an already refused path, handled as on a local tab.
     Loaded(Loaded),
-    /// A regular file to upload: its name, byte size and bytes.
+    /// A regular file to upload: its name, byte size and the request that
+    /// carries it.
     Upload {
         name: String,
         bytes: u64,
-        data: Vec<u8>,
+        command: Value,
     },
     /// A regular file over the host's 15 MB limit: never read or uploaded.
     TooLarge { name: String },
@@ -217,7 +218,7 @@ pub enum RemotePrepared {
 
 /// Read `path` for a remote tab: images and refusals keep their local rules,
 /// folders stay rejected, and a regular file up to the host's limit carries
-/// its bytes for `save_file`. Disk work: run off the UI thread.
+/// its bytes for `save_file`, in base64. Disk work: run off the UI thread.
 pub fn prepare_remote(
     path: &Path,
     cwd: &Path,
@@ -234,9 +235,9 @@ pub fn prepare_remote(
                 error: error.to_string(),
             })?;
             Ok(RemotePrepared::Upload {
+                command: save_file_command(&file.name, &STANDARD.encode(&data)),
                 name: file.name,
                 bytes: file.bytes,
-                data,
             })
         }
     }
@@ -249,39 +250,71 @@ pub enum RemoteError {
     Failed { name: String, error: String },
     MissingPath { name: String },
     NotConnected { name: String },
+    MovedOn { name: String },
 }
 
 impl RemoteError {
     /// The localized warning for this failure, naming `machine`.
     pub fn warning(&self, cx: &App, machine: &str) -> String {
-        match self {
-            Self::TooLarge { name } => language::text(cx, "session.attachments.remote_too_large")
-                .replace("{name}", name)
-                .replace("{machine}", machine),
-            Self::Failed { name, error } => language::text(cx, "session.attachments.remote_failed")
-                .replace("{name}", name)
-                .replace("{machine}", machine)
-                .replace("{error}", error),
-            Self::MissingPath { name } => language::text(cx, "session.attachments.remote_no_path")
-                .replace("{name}", name)
-                .replace("{machine}", machine),
-            Self::NotConnected { name } => {
-                language::text(cx, "session.attachments.remote_not_connected")
-                    .replace("{name}", name)
-                    .replace("{machine}", machine)
+        let (text, name, error) = match self {
+            Self::TooLarge { name } => {
+                let text = language::text(cx, "session.attachments.remote_too_large");
+                (text, name, "")
             }
-        }
+            Self::Failed { name, error } => {
+                let text = language::text(cx, "session.attachments.remote_failed");
+                (text, name, error.as_str())
+            }
+            Self::MissingPath { name } => {
+                let text = language::text(cx, "session.attachments.remote_no_path");
+                (text, name, "")
+            }
+            Self::NotConnected { name } => {
+                let text = language::text(cx, "session.attachments.remote_not_connected");
+                (text, name, "")
+            }
+            Self::MovedOn { name } => {
+                let text = language::text(cx, "session.attachments.remote_moved_on");
+                (text, name, "")
+            }
+        };
+        fill(
+            &text,
+            &[("{name}", name), ("{machine}", machine), ("{error}", error)],
+        )
     }
+}
+
+/// `text` with each placeholder of `values` as its value, in one pass: a value
+/// that reads like a placeholder (a file may be called `{size}`) stays as it is.
+fn fill(text: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('{') {
+        let (before, from) = rest.split_at(at);
+        let found = values
+            .iter()
+            .find_map(|(key, value)| Some((*value, from.strip_prefix(key)?)));
+        let (value, after) = found.unwrap_or_else(|| from.split_at(1));
+        filled.push_str(before);
+        filled.push_str(value);
+        rest = after;
+    }
+    filled + rest
 }
 
 /// A file tile's tooltip: its path and size, marked with the machine when
 /// the file lives on a remote host. Local tiles keep the exact text they had.
 pub fn attachment_tip(file: &AttachedFile, cx: &App) -> String {
     match &file.remote {
-        Some(machine) => language::text(cx, "session.composer.remote_file_tip")
-            .replace("{path}", &file.path.display().to_string())
-            .replace("{size}", &human_size(file.bytes))
-            .replace("{machine}", machine),
+        Some(machine) => fill(
+            &language::text(cx, "session.composer.remote_file_tip"),
+            &[
+                ("{path}", &file.path.display().to_string()),
+                ("{size}", &human_size(file.bytes)),
+                ("{machine}", machine),
+            ],
+        ),
         None => format!("{} ({})", file.path.display(), human_size(file.bytes)),
     }
 }

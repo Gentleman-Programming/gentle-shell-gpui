@@ -6,8 +6,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use gpui_kit::component::input::{BufferPoint, DisplayPoint, InlineToken, Position, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -16,6 +14,7 @@ use serde_json::json;
 use super::attach::{self, Beside, Tile, chip};
 use super::attachments::Kind;
 use super::message::{Attached, Message};
+use super::state::Link;
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
@@ -69,6 +68,9 @@ impl SessionView {
         if self.fork_pending {
             let waiting = language::text(cx, "session.submit.fork_pending");
             self.note(waiting, cx);
+            return;
+        }
+        if self.waits_for_upload(window, cx) {
             return;
         }
         // A send while recording cuts the transcription: the recognized text
@@ -217,6 +219,8 @@ impl SessionView {
                     ready,
                     &wording,
                 ) {
+                    // One dropped since the press isn't in either draft.
+                    AfterCheck::Send if this.waits_for_upload(window, cx) => {}
                     AfterCheck::Send => this.send(window, cx),
                     AfterCheck::Warn(message) => this.warn(message, window, cx),
                     AfterCheck::Abort => {}
@@ -224,6 +228,18 @@ impl SessionView {
             });
         })
         .detach();
+    }
+
+    /// Whether a file still uploads, which a message would go without; the
+    /// user is told so.
+    fn waits_for_upload(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let waits = self.uploading > 0;
+        if waits {
+            let why = language::text(cx, "session.submit.uploading")
+                .replace("{machine}", self.remote_machine().unwrap_or_default());
+            self.warn(why, window, cx);
+        }
+        waits
     }
 
     /// What the composer holds right now, as [`after_check`] reads it.
@@ -621,10 +637,12 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         self.attach_with_warnings(loaded, Vec::new(), window, cx);
+        self.composer
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// [`Self::attach`], with localized failures from a remote upload shown
-    /// in the same warning.
+    /// in the same warning, and the keyboard left where it is.
     fn attach_with_warnings(
         &mut self,
         loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
@@ -633,8 +651,6 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let refused = self.beside().attach(loaded, window, cx);
-        self.composer
-            .update(cx, |state, cx| state.focus(window, cx));
         let mut warnings = Vec::from_iter(refused);
         warnings.extend(extra_warnings);
         if !warnings.is_empty() {
@@ -678,7 +694,9 @@ impl SessionView {
     /// Upload files dropped on a remote tab to its host through `save_file`,
     /// then attach the absolute host paths it returns. Nothing local is ever
     /// attached, and a refused or failed upload warns in the interface
-    /// language instead.
+    /// language instead. The keyboard goes to the composer now: by the end
+    /// the user may be elsewhere, or the tab on another conversation, which
+    /// doesn't get the files.
     fn attach_remote_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -688,10 +706,10 @@ impl SessionView {
         let cwd = self.cwd.clone();
         let backend = self.runs_on.clone();
         let machine = self.remote_machine().unwrap_or_default().to_string();
-        let remote = match self.link() {
-            Some(super::state::Link::Remote(session)) => Some(session),
-            _ => None,
-        };
+        let conversation = self.conversation();
+        self.uploading += 1;
+        self.composer
+            .update(cx, |state, cx| state.focus(window, cx));
         let loading = cx.background_executor().spawn(async move {
             paths
                 .iter()
@@ -715,14 +733,27 @@ impl SessionView {
                     attachments::RemotePrepared::TooLarge { name } => {
                         errors.push(attachments::RemoteError::TooLarge { name })
                     }
-                    attachments::RemotePrepared::Upload { name, bytes, data } => {
-                        let Some(session) = remote.clone() else {
+                    attachments::RemotePrepared::Upload {
+                        name,
+                        bytes,
+                        command,
+                    } => {
+                        let Ok(link) = this.update(cx, |this, _| this.link()) else {
+                            return;
+                        };
+                        let Some(Link::Remote(session)) = link else {
                             errors.push(attachments::RemoteError::NotConnected { name });
                             continue;
                         };
-                        let encoded = STANDARD.encode(&data);
-                        let command = attachments::save_file_command(&name, &encoded);
-                        match session.request(command).await {
+                        // Megabytes to write out: not on the UI thread. Only
+                        // the answer is kept, so a tab that closes still
+                        // lets go of its session.
+                        let answer = cx.background_executor().spawn(async move {
+                            let answer = session.request(command);
+                            drop(session);
+                            answer.await
+                        });
+                        match answer.await {
                             Ok(response) => match response.data["path"]
                                 .as_str()
                                 .filter(|path| !path.is_empty())
@@ -750,6 +781,17 @@ impl SessionView {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
+                this.uploading -= 1;
+                if this.conversation() != conversation {
+                    loaded.retain(|item| match item {
+                        Ok(attachments::Loaded::File(file)) => {
+                            let name = file.name.clone();
+                            errors.push(attachments::RemoteError::MovedOn { name });
+                            false
+                        }
+                        _ => true,
+                    });
+                }
                 let warnings = errors
                     .into_iter()
                     .map(|error| error.warning(cx, &machine))
