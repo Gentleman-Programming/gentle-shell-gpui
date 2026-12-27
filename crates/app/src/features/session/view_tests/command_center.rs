@@ -981,7 +981,8 @@ fn said_to(backend: &Backend) -> Vec<String> {
 /// A message sent while the turn is being stopped waits for the stop, whichever
 /// comes first, its answers or the end of the turn, and goes once as a new
 /// prompt. The turn goes on after a stop that fails, and gets it. Behind the
-/// queued messages that Esc twice sends, it goes to their turn.
+/// queued messages that Esc twice sends, it goes to their turn. One stopped
+/// before its turn began has none.
 #[cfg(unix)]
 #[gpui::test]
 fn a_message_waits_for_the_stop_of_the_turn(cx: &mut TestAppContext) {
@@ -990,6 +991,7 @@ fn a_message_waits_for_the_stop_of_the_turn(cx: &mut TestAppContext) {
         "answered first",
         "failed",
         "sends the queued",
+        "not begun",
     ] {
         let (view, cx) = super::running_tab_with_escape(cx);
         let backend = Backend::start(&view, cx);
@@ -1010,6 +1012,11 @@ fn a_message_waits_for_the_stop_of_the_turn(cx: &mut TestAppContext) {
         let message = Message::from("read");
         let id = message.id;
         view.update_in(cx, |view, window, cx| {
+            if stop == "not begun" {
+                view.transcript.running = false;
+                view.sync_view(cx);
+                view.send_prompt("first".into(), cx);
+            }
             match stop {
                 "sends the queued" => view.stop_and_send_queued(cx),
                 _ => view.stop(cx),
@@ -1035,6 +1042,7 @@ fn a_message_waits_for_the_stop_of_the_turn(cx: &mut TestAppContext) {
         match stop {
             "failed" => assert_eq!(sent, ["prompt as steer: read"]),
             "sends the queued" => assert_eq!(sent, ["prompt: A", "prompt as steer: read"]),
+            "not begun" => assert_eq!(sent, ["prompt: first", "prompt: read"]),
             _ => assert_eq!(sent, ["prompt: read"], "{stop}"),
         }
         assert!(waits, "{stop}");
