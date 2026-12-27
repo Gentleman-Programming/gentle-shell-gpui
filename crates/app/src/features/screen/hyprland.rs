@@ -523,9 +523,13 @@ pub fn wtype_key_args(chord: &Chord) -> Vec<String> {
     list
 }
 
-/// How long `wtype` may take for `list`: the general limit plus, with a
-/// `-d` wait between keys, that wait for every key it sends (each text
-/// character and each `-k`), so a long text typed per key isn't cut off.
+/// What wtype itself waits for every key, with or without `-d`: 2 ms after
+/// the press and 2 ms after the release.
+const WTYPE_KEY_MS: u64 = 4;
+
+/// How long `wtype` may take for `list`: the general limit plus, for every
+/// key it sends (each text character and each `-k`), its own wait for the
+/// key and any `-d` wait between keys, so a long text isn't cut off.
 pub fn wtype_limit(list: &[String]) -> Duration {
     let mut delay = 0u64;
     let mut keys = 0u64;
@@ -543,7 +547,7 @@ pub fn wtype_limit(list: &[String]) -> Duration {
             text => keys += text.chars().count() as u64,
         }
     }
-    LIMIT + Duration::from_millis(delay.saturating_mul(keys))
+    LIMIT + Duration::from_millis(delay.saturating_add(WTYPE_KEY_MS).saturating_mul(keys))
 }
 
 fn wtype(run: Run, list: &[String]) -> Result<(), String> {
@@ -1077,13 +1081,25 @@ mod tests {
 
     #[test]
     fn wtype_gets_the_time_its_typing_delay_needs() {
-        let text = "x".repeat(1000);
-        assert_eq!(wtype_limit(&wtype_text_args(&text, false)), LIMIT);
+        // wtype waits 4 ms for every key on its own, so a long text needs
+        // more than the general limit even without a delay between keys.
+        let text = "x".repeat(3000);
+        let quick = wtype_limit(&wtype_text_args(&text, false));
+        assert!(
+            quick >= LIMIT + Duration::from_millis(4 * 3000),
+            "{quick:?}"
+        );
         let slow = wtype_limit(&wtype_text_args(&text, true));
-        assert!(slow >= LIMIT + Duration::from_millis(15 * 1000), "{slow:?}");
+        assert!(
+            slow >= LIMIT + Duration::from_millis((15 + 4) * 3000),
+            "{slow:?}"
+        );
         // Keys sent as `-k` count too (newlines, tabs, leading dashes).
         let keys = wtype_limit(&wtype_text_args("--a\nb\tc", true));
-        assert!(keys >= LIMIT + Duration::from_millis(15 * 7), "{keys:?}");
+        assert!(
+            keys >= LIMIT + Duration::from_millis((15 + 4) * 7),
+            "{keys:?}"
+        );
 
         let given = RefCell::new(Vec::new());
         let run = |program: &str, list: &[String], limit: Duration| {
