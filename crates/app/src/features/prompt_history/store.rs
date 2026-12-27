@@ -539,14 +539,22 @@ pub(super) fn holds(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Held {
         return Held::Unlisted;
     }
     let key = identity::identity(text);
-    let found = files.iter().any(|path| {
-        read_file(path)
-            .entries
+    for path in &files {
+        // A file that cannot be read may hold the prompt, as a sweep counts it.
+        let Ok(bytes) = fs::read(path) else {
+            return Held::Unlisted;
+        };
+        let records = records_of(&String::from_utf8_lossy(&bytes));
+        if records
             .iter()
             .any(|entry| identity::identity(&entry.text) == key)
-    });
-    if found { Held::Yes } else { Held::No }
+        {
+            return Held::Yes;
+        }
+    }
+    Held::No
 }
+
 #[cfg(test)]
 /// [`sweep_unlocked`] under [`WRITES`].
 fn sweep_paths(paths: Vec<PathBuf>, key: &str) -> Sweep {
@@ -1830,6 +1838,140 @@ mod tests {
 
     fn key_of(text: &str) -> String {
         identity::tombstone_key(&sha256_hex(identity::identity(text).as_bytes()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_reading_cannot_read_is_unlisted_never_empty() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp("holds-unreadable");
+        let cwd = temp("holds-unreadable-cwd");
+        let dir = project_dir(&root, &cwd);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("capture.jsonl");
+        fs::write(&file, entry_line(1.0, "prompt", Some(1.0))).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let held = holds(&root, Scope::Project, &cwd, "prompt");
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            held,
+            Held::Unlisted,
+            "a file nobody can read is not taken for empty"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The names under dir, sorted, files and folders alike.
+    fn entries_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn holds_reads_alone_and_creates_nothing() {
+        let missing = temp("holds-missing");
+        assert_eq!(
+            holds(
+                &missing,
+                Scope::Project,
+                Path::new("holds-nowhere"),
+                "prompt"
+            ),
+            Held::No
+        );
+        assert!(
+            !missing.exists(),
+            "a store that is not there is not created by a reading"
+        );
+
+        let root = temp("holds-present");
+        let cwd = temp("holds-cwd");
+        let dir = project_dir(&root, &cwd);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("capture.jsonl"),
+            entry_line(1.0, "held prompt", Some(1.0)),
+        )
+        .unwrap();
+        let root_before = entries_of(&root);
+        let dir_before = entries_of(&dir);
+
+        assert_eq!(holds(&root, Scope::Project, &cwd, "HELD prompt"), Held::Yes);
+        assert_eq!(holds(&root, Scope::Project, &cwd, "another"), Held::No);
+
+        assert!(!root.join(LOCK).exists(), "a reading takes no lock file");
+        assert_eq!(entries_of(&root), root_before, "nothing lands in the root");
+        assert_eq!(entries_of(&dir), dir_before, "nothing lands in the folder");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_a_reading_cannot_list_is_unlisted_never_empty() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp("holds-shut");
+        let cwd = temp("holds-shut-cwd");
+        let dir = project_dir(&root, &cwd);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("capture.jsonl"),
+            entry_line(1.0, "prompt", Some(1.0)),
+        )
+        .unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let held = holds(&root, Scope::Project, &cwd, "prompt");
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            held,
+            Held::Unlisted,
+            "a folder nobody can list is not empty"
+        );
+        assert!(!root.join(LOCK).exists(), "and the reading takes no lock");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_cannot_be_locked_fails_its_sweep_and_hide_and_compacts_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = temp("locked-out");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let root = parent.join("store");
+        let cwd = temp("locked-out-cwd");
+
+        let swept = sweep(&root, Scope::Project, &cwd, "prompt");
+        let hidden = hide(&root, "prompt");
+        let own = capture_file(&project_dir(&root, &cwd));
+        let compacted = compact(&root, &cwd, &own);
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            swept,
+            Sweep {
+                files: 0,
+                removed: 0,
+                failed: 1
+            },
+            "a store that cannot be locked was never checked"
+        );
+        assert!(hidden.is_err(), "the hide says it could not");
+        assert_eq!(compacted, Compacted::default(), "nothing merges");
+        assert_eq!(
+            fs::read_dir(&parent).unwrap().count(),
+            0,
+            "nothing could be written"
+        );
+        fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]

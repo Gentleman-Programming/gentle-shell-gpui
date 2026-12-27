@@ -579,6 +579,42 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_counts_a_store_it_only_reads_and_cannot_list() {
+        let cwd = folder("a_delete_counts_a_store_it_only_reads_and_cannot_list");
+        let (own, _) = one_store("read-shut-own", &cwd, &[("kept a", 1.0)]);
+        let (other, _) = one_store("read-shut-other", &cwd, &[("gone", 1.0), ("kept b", 2.0)]);
+        let shut = store::project_dir(&other, &cwd);
+        let before = std::fs::read_to_string(shut.join("read-shut-other.jsonl")).unwrap();
+        unreadable(&shut);
+
+        let deleted = delete_owned(&own, &[&own, &other], Scope::Project, &cwd, "gone");
+
+        readable(&shut);
+        assert_eq!(
+            deleted,
+            Deleted::Removed {
+                failed: 1,
+                hidden: true
+            },
+            "the store that could not be read counts as a failure, and is hidden all the same"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shut.join("read-shut-other.jsonl")).unwrap(),
+            before,
+            "the other program's file is not rewritten"
+        );
+        assert_eq!(
+            [hidden_keys(&own), hidden_keys(&other)],
+            [[tombstone_of("gone")], [tombstone_of("gone")]],
+            "every store takes the tombstone"
+        );
+        for dir in [own, other] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn a_store_this_app_does_not_rewrite_is_hidden_and_left_as_it_is() {
         let cwd = folder("a_store_this_app_does_not_rewrite_is_left_alone");

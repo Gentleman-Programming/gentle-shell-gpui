@@ -97,7 +97,11 @@ fn take_migration_lock(lock: &Path) -> io::Result<()> {
     for _ in 0..2 {
         match fs::create_dir(lock) {
             Ok(()) => {
-                fs::write(owner_file(lock), std::process::id().to_string())?;
+                // A folder left without its pid would stay busy for good.
+                if let Err(err) = fs::write(owner_file(lock), std::process::id().to_string()) {
+                    let _ = fs::remove_dir(lock);
+                    return Err(err);
+                }
                 return Ok(());
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -106,6 +110,7 @@ fn take_migration_lock(lock: &Path) -> io::Result<()> {
                     .and_then(|pid| pid.trim().parse::<u32>().ok());
                 match owner {
                     Some(pid) if !crate::features::sessions::manage::process_exists(pid) => {
+                        let _ = fs::remove_file(owner_file(lock));
                         let _ = fs::remove_dir(lock);
                     }
                     _ => return Err(busy()),
@@ -517,6 +522,36 @@ mod tests {
 
         assert!(lock.exists(), "the other process's lock stays");
         assert!(!root.join(GLOBAL_SEED).exists());
+        for dir in [root, agent] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_whose_owner_cannot_be_written_is_not_left_behind() {
+        let root = temp("unowned-root");
+        let agent = temp("unowned-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let line = store::entry_line(1.0, "waiting", None);
+        fs::write(agent.join(LEGACY_LINES), &line).unwrap();
+        let lock = sibling(&root.join(GLOBAL_SEED), ".migration-lock");
+        // The owner file cannot be written: a folder stands where it goes.
+        fs::create_dir_all(owner_file(&lock)).unwrap();
+
+        assert!(migrate(&root, &agent).is_err(), "the take fails");
+
+        assert!(
+            !lock.exists(),
+            "a take that failed owns nothing and leaves no lock folder behind"
+        );
+        fs::remove_dir_all(owner_file(&lock)).unwrap();
+        assert_eq!(
+            migrate(&root, &agent).unwrap(),
+            1,
+            "the next launch migrates"
+        );
+        assert_eq!(fs::read_to_string(root.join(GLOBAL_SEED)).unwrap(), line);
         for dir in [root, agent] {
             fs::remove_dir_all(dir).unwrap();
         }
