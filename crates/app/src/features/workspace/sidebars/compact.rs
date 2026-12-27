@@ -9,6 +9,8 @@
 //! navigator's own folding, saved with the workspace and open by default.
 //! A session's row opens it; only the current workspace has the button to
 //! add one.
+//!
+//! The workspaces on other machines follow, under a line (`compact_machines`).
 
 use super::super::command_center::Entry;
 use super::super::menu::WorkspaceMenuSource;
@@ -18,15 +20,15 @@ use crate::shared::language;
 // Tiles are smaller than the rail and centered in it, so the column keeps
 // a margin on each side and a badge on a tile's corner stays inside it.
 const RAIL_INSET: f32 = 2.;
-const TILE_WIDTH: f32 = 28.;
-const TILE_HEIGHT: f32 = 28.;
-const SESSION_HEIGHT: f32 = 24.;
-const GROUP_GAP: f32 = 6.;
+pub(super) const TILE_WIDTH: f32 = 28.;
+pub(super) const TILE_HEIGHT: f32 = 28.;
+pub(super) const SESSION_HEIGHT: f32 = 24.;
+pub(super) const GROUP_GAP: f32 = 6.;
 
 /// Compact tiles use the perimeter for working, attention and finished
 /// states. Attention takes priority: a steady warning outline, without a
 /// dot; a run ended unseen keeps a steady success outline (issue #586).
-fn compact_agent_status(
+pub(super) fn compact_agent_status(
     running: bool,
     needs_you: bool,
     done_unseen: bool,
@@ -53,6 +55,29 @@ fn compact_agent_status(
                 .border_color(ui::success().opacity(0.65)),
         ),
     }
+}
+
+/// A folded tile's corner badge: how many sessions it holds, in the color
+/// of their state.
+pub(super) fn compact_count(count: usize, tone: Hsla) -> Div {
+    div()
+        .absolute()
+        .bottom(px(-4.))
+        .right(px(-4.))
+        .min_w(rems(12. / 16.))
+        .h(rems(12. / 16.))
+        .px(px(2.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(ui::popover_bg())
+        .border_1()
+        .border_color(tone.opacity(0.6))
+        .text_size(rems(8. / 16.))
+        .font_family(ui::mono())
+        .text_color(tone)
+        .child(count.to_string())
 }
 
 impl Workspace {
@@ -172,26 +197,7 @@ impl Workspace {
                     } else {
                         ui::muted()
                     };
-                    d.child(
-                        div()
-                            .absolute()
-                            .bottom(px(-4.))
-                            .right(px(-4.))
-                            .min_w(rems(12. / 16.))
-                            .h(rems(12. / 16.))
-                            .px(px(2.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(ui::popover_bg())
-                            .border_1()
-                            .border_color(tone.opacity(0.6))
-                            .text_size(rems(8. / 16.))
-                            .font_family(ui::mono())
-                            .text_color(tone)
-                            .child(space.tabs.to_string()),
-                    )
+                    d.child(compact_count(space.tabs, tone))
                 })
                 .test_support();
             list = list.child(row);
@@ -402,6 +408,8 @@ impl Workspace {
                     .test_support(),
             );
         }
+
+        list = list.children(self.compact_machine_spaces(cx));
 
         v_flex()
             .size_full()

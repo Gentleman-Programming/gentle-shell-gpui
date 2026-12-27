@@ -91,13 +91,12 @@ impl Workspace {
         })
     }
 
-    /// The Machines section, while another machine is saved; while
-    /// searching, only the machines and sessions that match.
-    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let state = remote::get(cx)?;
-        let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
-        let mut open_terminals: HashMap<_, Vec<_>> = HashMap::new();
+    /// The machines' shells open in a pane, by their machine.
+    pub(super) fn open_relay_terminals<'a>(
+        &self,
+        cx: &'a App,
+    ) -> HashMap<&'a str, Vec<(PaneId, &'a TerminalView)>> {
+        let mut open: HashMap<_, Vec<_>> = HashMap::new();
         for pane in self
             .spaces
             .iter()
@@ -105,12 +104,55 @@ impl Workspace {
             .flat_map(Tab::leaves)
         {
             if let Some((owner, terminal)) = self.relay_terminal(pane, cx) {
-                open_terminals
-                    .entry(owner)
-                    .or_default()
-                    .push((pane, terminal));
+                open.entry(owner).or_default().push((pane, terminal));
             }
         }
+        open
+    }
+
+    /// All `machine` lists, `open` being its shells open in a pane.
+    pub(super) fn machine_listing(
+        &self,
+        machine: &remote::Machine,
+        open: &[(PaneId, &TerminalView)],
+    ) -> MachineList {
+        let fingerprint = machine.saved.fingerprint.as_str();
+        MachineList {
+            sessions: machine
+                .sessions
+                .iter()
+                .map(|info| ListedSession {
+                    id: info.id.clone(),
+                    title: info.title.clone(),
+                    status: machine.status(info),
+                    cwd: info.cwd.clone(),
+                })
+                .collect(),
+            open: open
+                .iter()
+                .map(|(pane, _)| (*pane, self.pane_title(*pane)))
+                .collect(),
+            detached: machine
+                .terminals
+                .iter()
+                .flatten()
+                .filter(|info| {
+                    !open
+                        .iter()
+                        .any(|(_, terminal)| terminal.follows_terminal(fingerprint, &info.terminal))
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The Machines section, while another machine is saved; while
+    /// searching, only the machines and sessions that match.
+    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = remote::get(cx)?;
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
+        let open_terminals = self.open_relay_terminals(cx);
         let machines: Vec<Listed> = state
             .machines()
             .iter()
@@ -118,39 +160,11 @@ impl Workspace {
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
                 let ignore_case = machine.ignore_case();
-                let sessions: Vec<_> = machine
-                    .sessions
-                    .iter()
-                    .map(|info| ListedSession {
-                        id: info.id.clone(),
-                        title: info.title.clone(),
-                        status: machine.status(info),
-                        cwd: info.cwd.clone(),
-                    })
-                    .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
-                let detached: Vec<_> = machine
-                    .terminals
-                    .iter()
-                    .flatten()
-                    .filter(|info| {
-                        !open.iter().any(|(_, terminal)| {
-                            terminal.follows_terminal(fingerprint, &info.terminal)
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                let listing = MachineList {
-                    sessions,
-                    open: open
-                        .iter()
-                        .map(|(pane, _)| (*pane, self.pane_title(*pane)))
-                        .collect(),
-                    detached,
-                };
+                let listing = self.machine_listing(machine, open);
                 (named
                     || self.machine_spaces.named_on(fingerprint, found)
                     || !listing.clone().matching(found).is_empty()
@@ -374,27 +388,38 @@ impl Workspace {
             None => d,
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            let attach = this.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
-                if !terminal.can_reattach() {
-                    return None;
-                }
-                remote::get(cx)?
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
-                    .terminals
-                    .as_ref()?
-                    .iter()
-                    .find(|info| terminal.follows_terminal(owner, &info.terminal))
-                    .map(|info| (owner.to_owned(), info.terminal.clone()))
-            });
-            if let Some((owner, id)) = attach {
-                this.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
-            } else {
-                this.reveal_pane(pane, window, cx);
-            }
+            this.show_open_terminal(pane, window, cx);
         }))
         .test_support()
+    }
+
+    /// Show the machine's shell open in `pane`, attaching to it again when
+    /// its connection was lost and its machine still lists it.
+    pub(super) fn show_open_terminal(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let attach = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
+            if !terminal.can_reattach() {
+                return None;
+            }
+            remote::get(cx)?
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
+                .terminals
+                .as_ref()?
+                .iter()
+                .find(|info| terminal.follows_terminal(owner, &info.terminal))
+                .map(|info| (owner.to_owned(), info.terminal.clone()))
+        });
+        if let Some((owner, id)) = attach {
+            self.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
+        } else {
+            self.reveal_pane(pane, window, cx);
+        }
     }
 
     /// This machine's sessions no tab holds, each with where it lists, in
@@ -1075,6 +1100,13 @@ impl Workspace {
         pane.session.as_ref()?.read(cx).remote_session().cloned()
     }
 
+    /// Whether the session `at`, open in `pane`, is the one on screen.
+    pub(super) fn remote_session_shown(&self, at: &SessionRef, pane: Option<PaneId>) -> bool {
+        pane.is_some()
+            && pane == self.focused_pane()
+            && self.selected_machine.as_deref() == Some(at.machine.as_str())
+    }
+
     /// One of a machine's sessions as a 26 px row: bright while a tab
     /// follows it, with what its agent does (working, waiting for you,
     /// stopped). A click shows that tab, or opens one; its × ends the
@@ -1090,9 +1122,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
         let open = pane.is_some();
-        let shown = pane.is_some()
-            && pane == self.focused_pane()
-            && self.selected_machine.as_deref() == Some(at.machine.as_str());
+        let shown = self.remote_session_shown(&at, pane);
         let what = status
             .as_ref()
             .map(|status| format!(" · {}", status.detail))
