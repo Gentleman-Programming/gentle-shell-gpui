@@ -28,18 +28,18 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
-use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView};
+use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
-use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView};
+use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView, resolved_open_paths};
 use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
-    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement, WorkspaceId,
+    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedMessage, SavedPane, SavedRecipient,
+    SavedState, SavedTab, SavedWorkspace, TabLayout, ToolPlacement, WorkspaceId,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -50,9 +50,11 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+mod all_sessions;
 mod badge;
 mod browser_pane;
 mod closed;
+mod command_center;
 mod commands;
 mod continue_last;
 mod floating_terminal;
@@ -81,6 +83,8 @@ mod view;
 mod which_key;
 pub(crate) mod workspace_group;
 pub(crate) mod workspace_order;
+
+pub(crate) use all_sessions::SessionKey;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
@@ -119,6 +123,7 @@ actions!(
         ToggleSidebar,
         ToggleCompactSidebar,
         BrowseTabs,
+        ShowCommandCenter,
         OpenProviders,
         OpenSessions,
         OpenPalette,
@@ -227,6 +232,15 @@ struct Pane {
     running: bool,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// The same as last known, also while its session is out of reach.
+    asked: bool,
+    /// The agent's last finished run is of the conversation shown and isn't
+    /// `seen_run` (issue #586), as of the last [`Pane::sync_mark`].
+    done_unseen: bool,
+    /// The last finished run (`SessionView::last_finished`) seen here: the
+    /// window stores it while drawing the pane, and a failure of the agent
+    /// counts as seeing it.
+    seen_run: u64,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
     _subscriptions: Vec<Subscription>,
@@ -266,7 +280,11 @@ impl Pane {
         let title = (self.item.title)(cx);
         let (running, needs_you, todo) = self.session.as_ref().map_or((false, false, None), |s| {
             let s = s.read(cx);
-            (s.is_running(), s.needs_you(), s.todo_brief(cx))
+            let reached = !s.out_of_reach(cx);
+            if reached {
+                self.asked = s.needs_you();
+            }
+            (s.is_running(), s.needs_you() && reached, s.todo_brief(cx))
         });
         let changed = title != self.title
             || running != self.running
@@ -277,6 +295,22 @@ impl Pane {
         self.needs_you = needs_you;
         self.todo = todo;
         changed
+    }
+
+    /// Work out `done_unseen` anew; whether it changed. A session known to
+    /// have failed has no success to report, however its failure ends: only
+    /// a run it finishes later does.
+    fn sync_mark(&mut self, cx: &App) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let session = session.read(cx);
+        let (run, finished_in) = session.last_finished();
+        if session.failed(cx) {
+            self.seen_run = run;
+        }
+        let done_unseen = self.seen_run != run && finished_in == session.conversation();
+        std::mem::replace(&mut self.done_unseen, done_unseen) != done_unseen
     }
 }
 
@@ -603,6 +637,15 @@ pub struct Workspace {
     current: usize,
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
+    /// When the Command center went on screen, while it is there
+    /// ([`Self::show_command_center`]). Never saved: every launch shows it.
+    home: Option<std::time::Instant>,
+    /// Its screen, made the first time it shows and kept: what is chosen and
+    /// written there outlives leaving it.
+    command_center: Option<(
+        Entity<crate::features::command_center::CommandCenter>,
+        Subscription,
+    )>,
     overlay: Option<(Overlay, Subscription)>,
     floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
@@ -891,11 +934,17 @@ impl Workspace {
     /// A screen's field that took the keyboard can vanish when it closes
     /// (Profiles' model search when its picker closes, its name field):
     /// nothing in the window has focus then, so the screen's own handle takes
-    /// the keyboard back and Esc still reaches CloseOverlay.
+    /// the keyboard back and Esc still reaches CloseOverlay. So can the
+    /// Command center's answer field, when its question goes.
     fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.overlay.is_some() {
                 this.focus.focus(window, cx);
+            } else if this.home.is_some() && this.selected_machine.is_none() {
+                this.focus_active(window, cx);
+                // Focus moved from here draws nothing by itself, and a field
+                // takes text only once it is drawn with it.
+                window.defer(cx, |window, _| window.refresh());
             }
         })
     }
@@ -980,8 +1029,9 @@ impl Workspace {
             cx.observe_global::<workspace_group::Choice>(|this, cx| {
                 this.workspace_order_changed(cx);
             }),
-            // A machine removed from the list takes its workspaces along.
-            Self::follow_machine_removals(cx),
+            // A machine removed from the list takes its workspaces along, and
+            // a listed failure clears the agent's "finished" mark.
+            Self::follow_machines(cx),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -1021,7 +1071,12 @@ impl Workspace {
                 },
             ),
             // Back from a terminal where Gentle Shell may have been updated.
-            cx.observe_window_activation(window, |this, window, cx| this.check_shell(window, cx)),
+            // Activation also changes which pane is seen: redraw so a run
+            // that ended while the window was away clears its "done" dot.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.check_shell(window, cx);
+                cx.notify();
+            }),
         ];
         lifecycle.push(
             cx.subscribe_in(&tab_search, window, |_, _, _: &InputEvent, _, cx| {
@@ -1057,6 +1112,8 @@ impl Workspace {
             workspace_order_hover_swallowed: false,
             tab_panel_bounds: None,
             workspace_cycle: None,
+            home: None,
+            command_center: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
@@ -1158,6 +1215,7 @@ impl Workspace {
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
         }
+        this.restore_unsent(saved.command_center, window, cx);
         this.show_launch(folder, prompt, window, cx);
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
@@ -1611,6 +1669,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The Command center gives way only to an agent that takes the text.
+        let takes = |space: &Space| space.tabs.iter().any(|tab| self.tab_has_agent(tab));
+        if self.home.is_some() && !self.space().is_some_and(takes) {
+            return false;
+        }
+        self.leave_command_center(window, cx);
         self.ensure_agent_built(window, cx);
         let Some(session) = self.active_session() else {
             return false;

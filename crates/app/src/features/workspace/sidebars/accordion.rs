@@ -9,6 +9,7 @@
 //! headers and folds left out — and Group by: None draws the project
 //! groups (`sidebar_project_sections`).
 
+use super::super::command_center::Entry;
 use super::machines::Detached;
 use super::parts::INDENT;
 use gentle_core::remote_machines::Placement;
@@ -174,6 +175,7 @@ impl Workspace {
             .size_full()
             .pt_2()
             .child(self.sidebar_search(cx))
+            .child(self.command_center_entry(Entry::Row, cx))
             .child(
                 div()
                     .relative()

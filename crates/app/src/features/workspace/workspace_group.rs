@@ -688,6 +688,7 @@ mod tests {
         let asks = Activity {
             working: 0,
             needs_you: 1,
+            done: 0,
         };
         ws.read_with(&cx, |ws, cx| {
             assert!(!ws.spaces[0].tabs[0].is_built(), "nobody visited B");
@@ -826,6 +827,7 @@ mod tests {
                 Activity {
                     working: 1,
                     needs_you: 0,
+                    done: 0,
                 },
                 "counted once, by the server's tone"
             );
