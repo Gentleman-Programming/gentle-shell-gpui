@@ -875,9 +875,10 @@ pub struct Workspace {
     /// when the run began: a visit updates the stamps the sorted orders
     /// read, so each step would otherwise re-sort the list under itself
     /// ([`Workspace::step_workspace`]). Any other switch, a change in
-    /// the workspace list, in the order setting or in any tab's activity
-    /// (a message sent or a reply finishing anywhere) ends the run.
-    /// `None` outside a run.
+    /// the workspace list, in who belongs to a project group, in the
+    /// order setting or in any tab's activity (a message sent or a reply
+    /// finishing anywhere) ends the run. `None` outside a run, and always
+    /// under Manual, where no visit moves a row.
     workspace_cycle: Option<Vec<usize>>,
 }
 

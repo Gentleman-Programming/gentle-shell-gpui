@@ -59,9 +59,10 @@
 //! froze in, not the one their returning list sorts them into, while
 //! a machine with no view yet — one still connecting, or one whose
 //! list came in empty — waits for rows before freezing, unless the last
-//! frame painted rows of it: those are held. A run of Next /
-//! Previous walks one order, the one drawn when the run began
-//! ([`Workspace::step_workspace`]).
+//! frame painted rows of it: those are held. Under a sorted order, a run
+//! of Next / Previous walks one order, the one drawn when the run began
+//! ([`Workspace::step_workspace`]); under Manual each step reads the order
+//! drawn now.
 
 use std::collections::HashSet;
 
