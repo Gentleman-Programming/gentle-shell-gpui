@@ -910,16 +910,17 @@ pub struct Workspace {
     /// because an unchanged row set does not promise an unchanged
     /// grouped order: a row's agents changing state moves it between
     /// sections, and with it the order the sections draw. Any other
-    /// switch, a change in the workspace list, in the order setting
-    /// or in any tab's activity (a message sent or a reply finishing
-    /// anywhere) ends the run — and so does a change in the sidebar
+    /// switch, a change in the workspace list, in who belongs to a
+    /// project group, in the order or Group by setting or in any tab's
+    /// activity (a message sent or a reply finishing anywhere) ends the
+    /// run — and so does a change in the sidebar
     /// query or in the navigator presentation, decided at the step
     /// from the live query and the live presentation
     /// ([`Workspace::step_workspace`]), or at the paint of a
     /// different presentation — a run born under a panel ends at the
     /// panel-less frame too
     /// ([`Workspace::workspace_order_panel_gone`]). `None` outside a
-    /// run.
+    /// run, and always under Manual, where no visit moves a row.
     workspace_cycle: Option<(
         Vec<usize>,
         workspace_group::CapturedSections,

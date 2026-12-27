@@ -289,9 +289,10 @@ impl Workspace {
     /// sorted orders read, so each step would otherwise re-sort the list
     /// it is walking (under Last activity, Next, Next would bounce
     /// between two workspaces and never reach the third). Any other
-    /// switch, a change in the workspace list, in the order setting or
-    /// in any tab's activity (a message sent or a reply finishing
-    /// anywhere) ends the run — and so does anything that changes what
+    /// switch, a change in the workspace list, in who belongs to a
+    /// project group, in the order or Group by setting or in any tab's
+    /// activity (a message sent or a reply finishing anywhere) ends the
+    /// run — and so does anything that changes what
     /// is drawn: a fold or a compact switch (the toggle, a layout
     /// preset, or the window crossing the width that swaps the panel
     /// for the rail), and a switch between the horizontal strip and
@@ -323,12 +324,15 @@ impl Workspace {
     /// A workspace the walk doesn't hold — its section folded, its rows
     /// not on screen — is still left: the step nearest in the direction
     /// asked is taken ([`Workspace::step_from_folded`]).
+    /// Under Manual no visit moves a row, grouped or not, so every step
+    /// reads the order drawn now and no run is kept.
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
         // The run ends when the live query or the live navigator
         // presentation differs from the one it began under — decided
         // here, not at the paint of the change: a step can arrive
@@ -336,7 +340,7 @@ impl Workspace {
         let query = self.sidebar_query(cx);
         let presentation = self.navigator_presentation(window, cx);
         let (live, live_sections) = self.keyboard_workspace_walk(window, cx);
-        let (drawn, sections) = match self.workspace_cycle.take() {
+        let (drawn, sections) = match self.workspace_cycle.take().filter(|_| sorted) {
             Some((walked, began_sections, began, began_under))
                 if began == query && began_under == presentation =>
             {
@@ -375,31 +379,34 @@ impl Workspace {
             }
             _ => (live, live_sections),
         };
-        let Some(at) = drawn.iter().position(|&index| index == self.current) else {
-            // The current workspace sits in a folded section, its rows
-            // not on screen: the walk still leaves it, to the drawn
-            // workspace nearest in the direction asked. The switch above
-            // ends the run; this step keeps it going, with the sections
-            // it began with — a visit never moves a row between
-            // sections itself, so the capture still describes what the
-            // next step draws.
-            if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
-                self.switch_workspace(index, window, cx);
-                self.workspace_cycle = Some((drawn, sections, query, presentation));
-            }
+        // The current workspace may sit in a folded section, its rows not
+        // on screen: the walk still leaves it, to the drawn workspace
+        // nearest in the direction asked.
+        let next = match drawn.iter().position(|&index| index == self.current) {
+            Some(at) => gentle_core::workspaces::step(&vec![true; drawn.len()], at, forward)
+                .and_then(|next| drawn.get(next).copied()),
+            None => self.step_from_folded(&drawn, forward, cx),
+        };
+        let Some(index) = next else {
             return;
         };
-        let all = vec![true; drawn.len()];
-        if let Some(next) = gentle_core::workspaces::step(&all, at, forward)
-            && let Some(&index) = drawn.get(next)
+        self.workspace_cycle = sorted.then_some((drawn, sections, query, presentation));
+        // The switch commits an open Project group field. Commit it here
+        // first: a membership it changes ends the run.
+        if self
+            .workspace_rename
+            .as_ref()
+            .is_some_and(|rename| rename.project_group)
         {
-            self.switch_workspace(index, window, cx);
-            // The switch above ends the run; this step keeps it going,
-            // with the sections it began with — a visit never moves a
-            // row between sections itself, so the capture still
-            // describes what the next step draws.
-            self.workspace_cycle = Some((drawn, sections, query, presentation));
+            self.finish_workspace_rename(true, window, cx);
         }
+        let run = self.workspace_cycle.take();
+        self.switch_workspace(index, window, cx);
+        // The switch above ends the run; this step keeps it going, with
+        // the sections it began with — a visit never moves a row between
+        // sections itself, so the capture still describes what the next
+        // step draws.
+        self.workspace_cycle = run;
     }
 
     /// Workspace indexes in the order the sidebar draws them while the

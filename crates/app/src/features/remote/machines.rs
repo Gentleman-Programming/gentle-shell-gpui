@@ -141,10 +141,12 @@ pub struct Machine {
     /// ([`frozen_machines_replaced`]): while one does, a session
     /// that leaves the list keeps its place while it is gone, so one
     /// that comes back draws where it first drew, its id being the
-    /// session itself rather than a name a new row could reuse.
+    /// session itself rather than a name a new row could reuse — for up
+    /// to [`DEPARTED_ARRIVALS_KEPT`] of them.
     session_arrivals: Vec<String>,
-    /// The sessions it started for this app ([`open_session`]), until its
-    /// lists drop them.
+    /// The sessions it started for this app ([`open_session`],
+    /// [`start_there`]), until its lists drop them, or its connection is
+    /// replaced before any showed them.
     opened_here: HashSet<String>,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,
@@ -186,8 +188,9 @@ pub struct Machine {
     /// It listed its sessions since it connected: a tab can tell whether
     /// the session it had is still there.
     listed: bool,
-    /// The id of the `open` sent and not answered yet.
-    opening: Option<String>,
+    /// The ids of the `open`s sent and not answered yet, each of which
+    /// opens a tab once answered: several can wait at once.
+    opening: HashSet<String>,
     /// The `browse` requests sent and not answered yet, by id.
     browsing: HashMap<String, async_channel::Sender<Browsed>>,
     /// What waits for a session's answer without a tab that follows it, by
@@ -715,7 +718,8 @@ impl Machine {
     /// record never grows with every session the machine has ever
     /// listed — while one holds them, a session that leaves its list
     /// keeps its arrival until the freeze lifts, so one that returns
-    /// before it takes its first-seen place back.
+    /// before it takes its first-seen place back, unless more than
+    /// [`DEPARTED_ARRIVALS_KEPT`] left.
     pub(crate) fn session_arrivals(&self) -> &[String] {
         &self.session_arrivals
     }
@@ -723,6 +727,14 @@ impl Machine {
     /// Whether the user started its session `id` from this app.
     pub(crate) fn opened_here(&self, id: &str) -> bool {
         self.opened_here.contains(id)
+    }
+
+    /// The user started its session `id` from this app. An answer that
+    /// named none marks none.
+    fn mark_opened_here(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.opened_here.insert(id.to_owned());
+        }
     }
 
     /// Its sessions closed with undo: hidden, listed nowhere, and still
@@ -951,7 +963,7 @@ impl Machine {
             runner,
             last_seen: None,
             listed: false,
-            opening: None,
+            opening: HashSet::new(),
             browsing: HashMap::new(),
             asked: HashMap::new(),
             starting: HashMap::new(),
@@ -971,9 +983,11 @@ impl Machine {
     /// append at the end ([`Self::session_arrivals`]). While no sidebar
     /// freeze holds its rows (`frozen`), the ids the list no longer
     /// shows leave the record with it, so the record never grows past
-    /// the sessions the machine still has; under one every arrival
-    /// stays, so a session that returns before the freeze lifts takes
-    /// its first-seen place back.
+    /// the sessions the machine still has; under one the departed stay
+    /// too, up to [`DEPARTED_ARRIVALS_KEPT`], so a session that returns
+    /// before the freeze lifts takes its first-seen place back. Each id is
+    /// looked up in a set, not scanned for: a list can be long, and a busy
+    /// server sends one at every change.
     fn list(&mut self, mut sessions: Vec<SessionInfo>, frozen: bool) {
         if !self.answers_listed {
             sessions
@@ -985,18 +999,21 @@ impl Machine {
             .partition::<Vec<_>, _>(|session| session.closed);
         // One that left the list is no longer news when it comes back; one
         // no list has brought yet still is.
-        let lists = |sessions: &[SessionInfo], id: &str| sessions.iter().any(|s| s.id == id);
-        self.opened_here
-            .retain(|id| lists(&shown, id) || !lists(&self.sessions, id));
+        if !self.opened_here.is_empty() {
+            let (now, before) = (session_ids(&shown), session_ids(&self.sessions));
+            self.opened_here
+                .retain(|id| now.contains(id.as_str()) || !before.contains(id.as_str()));
+        }
         self.sessions = shown;
-        for session in &self.sessions {
-            if !self.session_arrivals.contains(&session.id) {
-                self.session_arrivals.push(session.id.clone());
-            }
-        }
-        if !frozen {
-            self.prune_departed_arrivals();
-        }
+        let mut known: HashSet<&str> = self.session_arrivals.iter().map(String::as_str).collect();
+        let came: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|session| known.insert(&session.id))
+            .map(|session| session.id.clone())
+            .collect();
+        self.session_arrivals.extend(came);
+        self.prune_departed_arrivals(if frozen { DEPARTED_ARRIVALS_KEPT } else { 0 });
         self.closed = closed
             .into_iter()
             .map(|session| (session.id, session.hibernated))
@@ -1008,17 +1025,26 @@ impl Machine {
         self.sessions_listed += 1;
     }
 
-    /// Prune the arrival record to the sessions its lists still show
+    /// Prune the arrival record to the sessions its lists still show and
+    /// the `keep` departed ones that arrived last: none without a freeze
     /// ([`Self::list`]'s unfrozen prune, and the freeze's release
-    /// ([`frozen_machines_replaced`])): the freeze that held its rows
-    /// gone, a session that left under it is a new arrival at the end
-    /// when it comes back, and the record never carries an id no list
-    /// still shows. The live ids are collected once, not scanned per
-    /// arrival: a machine's list can be long.
-    fn prune_departed_arrivals(&mut self) {
-        let live: HashSet<&str> = self.sessions.iter().map(|info| info.id.as_str()).collect();
-        self.session_arrivals
-            .retain(|id| live.contains(id.as_str()));
+    /// ([`frozen_machines_replaced`])), when a session that left is a new
+    /// arrival at the end if it comes back. The live ids are collected
+    /// once, not scanned per arrival: a machine's list can be long.
+    fn prune_departed_arrivals(&mut self, keep: usize) {
+        let live = session_ids(&self.sessions);
+        let departed = |id: &String| !live.contains(id.as_str());
+        let count = self
+            .session_arrivals
+            .iter()
+            .filter(|id| departed(id))
+            .count();
+        let mut excess = count.saturating_sub(keep);
+        self.session_arrivals.retain(|id| {
+            let drops = excess > 0 && departed(id);
+            excess -= usize::from(drops);
+            !drops
+        });
     }
 
     /// Reattach only followers waiting for the list. A sleeping session
@@ -1087,11 +1113,27 @@ pub(super) fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut 
         .find(|machine| machine.saved.fingerprint == fingerprint)
 }
 
+/// How many sessions that left a machine's list its arrival record keeps
+/// while a sidebar freeze holds its rows ([`Machine::session_arrivals`]).
+/// A pointer resting on the sidebar can hold one for hours while a server
+/// starts and ends sessions, so the record can't keep them all; far more
+/// than leave and come back during one hover, and still a few KB. Past it
+/// the earliest arrivals go first: the rows the freeze painted keep their
+/// places in its own snapshot whatever this record says, and any other
+/// that comes back only draws last, moving no row.
+const DEPARTED_ARRIVALS_KEPT: usize = 256;
+
+/// The ids of `sessions`, to look many up in.
+fn session_ids(sessions: &[SessionInfo]) -> HashSet<&str> {
+    sessions.iter().map(|info| info.id.as_str()).collect()
+}
+
 /// Whether a sidebar freeze holds the machine's session rows
-/// ([`Remote::frozen_machines`]): its arrival record keeps every
-/// session it has seen while one holds them, so a session that leaves
-/// its list and returns before it lifts takes its first-seen place
-/// back, and is pruned to its live sessions while none does.
+/// ([`Remote::frozen_machines`]): its arrival record keeps the sessions
+/// that left its list while one holds them (up to
+/// [`DEPARTED_ARRIVALS_KEPT`]), so one that returns before it lifts takes
+/// its first-seen place back, and is pruned to its live sessions while
+/// none does.
 fn rows_frozen(fingerprint: &str, cx: &App) -> bool {
     cx.try_global::<Remote>()
         .is_some_and(|remote| remote.frozen_machines.borrow().contains(fingerprint))
@@ -1109,8 +1151,8 @@ fn rows_frozen(fingerprint: &str, cx: &App) -> bool {
 /// held and the replacement no longer does can carry a departed
 /// arrival — one never frozen has its record bounded by its own
 /// unfrozen lists — so no other is walked. A machine that stayed keeps
-/// every arrival it recorded, so a session that leaves its list and
-/// returns before the freeze lifts still takes its first-seen place.
+/// its record, so a session that leaves its list and returns before the
+/// freeze lifts still takes its first-seen place.
 pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
     if !cx.has_global::<Remote>() {
         return;
@@ -1123,7 +1165,7 @@ pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
                 .borrow()
                 .contains(&machine.saved.fingerprint)
         {
-            machine.prune_departed_arrivals();
+            machine.prune_departed_arrivals(0);
         }
     }
     *remote.frozen_machines.borrow_mut() = frozen;
@@ -1132,8 +1174,8 @@ pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
 /// A machine's session rows joined the sidebar's freeze after the
 /// hover that freezes them had already passed — the machine connected
 /// under the pointer, its frozen view created on its first draw
-/// ([`Remote::frozen_machines`]): its lists keep every arrival they
-/// see from now on, while the freeze holds.
+/// ([`Remote::frozen_machines`]): its lists keep the arrivals of the
+/// sessions that leave from now on, while the freeze holds.
 pub(crate) fn machine_rows_froze(fingerprint: &str, cx: &App) {
     if let Some(remote) = cx.try_global::<Remote>() {
         remote
@@ -2335,6 +2377,12 @@ fn attached(
         }
     }
     machine.listed = false;
+    // Started over the connection before and never listed: nothing says it
+    // still runs.
+    let listed = session_ids(&machine.sessions);
+    machine
+        .opened_here
+        .retain(|id| listed.contains(id.as_str()));
     let source = Arc::downgrade(&connection);
     machine.connection = Some(connection);
     machine.close_undo = close_undo;
@@ -2464,7 +2512,11 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 .unwrap_or("the server refused")
                 .to_string()),
         };
+        if let Ok(session) = &started {
+            machine.mark_opened_here(session);
+        }
         let _ = answer.try_send(started);
+        cx.refresh_windows();
         return;
     }
     // A folder explorer's answer, or why there is none.
@@ -2506,10 +2558,9 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             cx.refresh_windows();
             return;
         }
-        Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
-            machine.opening = None;
+        Some("opened") if answers_opening(machine, message) => {
             let session = message["session"].as_str().unwrap_or_default();
-            machine.opened_here.insert(session.to_string());
+            machine.mark_opened_here(session);
             let title = machine
                 .sessions
                 .iter()
@@ -2530,8 +2581,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             cx.refresh_windows();
             return;
         }
-        Some("error") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
-            machine.opening = None;
+        Some("error") if answers_opening(machine, message) => {
             machine.open_error = message["message"].as_str().map(str::to_string);
             // Said where the person asked for it too: it may have been
             // asked from the folder explorer, which is gone by now.
@@ -3028,7 +3078,7 @@ pub(crate) fn retry_first_host(cx: &mut App) {
 /// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
     if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
-        machine.opening = Some(id);
+        machine.opening.insert(id);
         machine.open_error = None;
         cx.refresh_windows();
     }
@@ -3270,6 +3320,13 @@ pub fn browse(
     Ok(answered)
 }
 
+/// Whether `message` answers one of the `open`s `machine` still owes a tab,
+/// which it then owes no more.
+fn answers_opening(machine: &mut Machine, message: &Value) -> bool {
+    let id = message["id"].as_str();
+    id.is_some_and(|id| machine.opening.remove(id))
+}
+
 /// Whether the machine whose key is `fingerprint` is starting a session.
 pub fn opening(fingerprint: &str, cx: &App) -> bool {
     cx.try_global::<Remote>().is_some_and(|remote| {
@@ -3277,7 +3334,7 @@ pub fn opening(fingerprint: &str, cx: &App) -> bool {
             .machines
             .list
             .iter()
-            .any(|machine| machine.saved.fingerprint == fingerprint && machine.opening.is_some())
+            .any(|machine| machine.saved.fingerprint == fingerprint && !machine.opening.is_empty())
     })
 }
 
@@ -3315,6 +3372,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     machine.browsing.clear();
     machine.asked.clear();
     machine.starting.clear();
+    machine.opening.clear();
     for follower in machine.followers() {
         follower.lost();
     }
@@ -3401,7 +3459,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         runner,
         last_seen: None,
         listed: false,
-        opening: None,
+        opening: HashSet::new(),
         browsing: HashMap::new(),
         asked: HashMap::new(),
         starting: HashMap::new(),
@@ -4237,6 +4295,70 @@ fn write_text(dir: &Path, file: &str, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod session_list_tests {
+    use super::*;
+
+    fn ids(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|n| format!("s{n}")).collect()
+    }
+
+    fn named(range: std::ops::Range<usize>) -> Vec<SessionInfo> {
+        ids(range)
+            .iter()
+            .map(|id| SessionInfo::named(id, id))
+            .collect()
+    }
+
+    /// A long list under a freeze, 500 of its 5,000 sessions replaced at
+    /// each of 20 lists, the newest listed first: the arrivals stay in the
+    /// order they came, with the last departed ones and no more. One of
+    /// those takes its place back; one let go is a new arrival. The freeze
+    /// gone, only the listed ones stay.
+    #[::core::prelude::v1::test]
+    fn a_long_frozen_list_keeps_its_arrivals_and_a_bounded_few_departed() {
+        const KEPT: usize = DEPARTED_ARRIVALS_KEPT;
+        let mut machine = unreached(Saved::this_machine(), State::Connected);
+        machine.list(named(0..5_000), false);
+        assert_eq!(machine.session_arrivals(), ids(0..5_000));
+        for turn in 1..=20 {
+            let first = turn * 500;
+            let mut list = named(first..first + 5_000);
+            list.rotate_right(500);
+            machine.list(list, true);
+            assert_eq!(
+                machine.session_arrivals(),
+                ids(first - KEPT..first + 5_000),
+                "turn {turn}"
+            );
+        }
+
+        let mut back = named(9_999..15_000);
+        back.extend(named(0..1));
+        machine.list(back.clone(), true);
+        let mut arrivals = ids(10_000 - KEPT..15_000);
+        arrivals.push("s0".into());
+        assert_eq!(machine.session_arrivals(), arrivals);
+
+        machine.list(back, false);
+        let mut arrivals = ids(9_999..15_000);
+        arrivals.push("s0".into());
+        assert_eq!(machine.session_arrivals(), arrivals);
+    }
+
+    /// A session started from here counts as such from before a list shows
+    /// it until one drops it, whatever else the lists bring.
+    #[::core::prelude::v1::test]
+    fn a_session_started_here_is_one_until_a_list_drops_it() {
+        let mut machine = unreached(Saved::this_machine(), State::Connected);
+        machine.mark_opened_here("s1");
+        for (list, opened) in [(0..1, true), (0..2, true), (0..1, false), (0..2, false)] {
+            machine.list(named(list.clone()), false);
+            assert_eq!(machine.opened_here("s1"), opened, "{list:?}");
+        }
+    }
 }
 
 #[cfg(test)]

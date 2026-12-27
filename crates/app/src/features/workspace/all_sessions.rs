@@ -706,6 +706,108 @@ pub(super) mod tests {
         });
     }
 
+    /// Grouped by status, this computer's own connection has no session list
+    /// yet, and another one, by its other address, lists `sessions`: that
+    /// machine, and what has to stay for the connections to.
+    fn heard_by_the_other_address(
+        sessions: Vec<SessionInfo>,
+        cx: &mut VisualTestContext,
+    ) -> (SavedMachine, (Served, [Connection; 2])) {
+        use super::super::workspace_group;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        let served = serve(Vec::new(), Vec::new(), cx);
+        let mac = served.1.clone();
+        let mut hello = plain::hello();
+        hello["instance"] = json!("run");
+        let ends = [THIS_MACHINE, &mac.fingerprint].map(|machine| {
+            let (app, server) = pair();
+            cx.update(|_, cx| remote::reconnect(machine, Some(app), &hello, cx));
+            server
+        });
+        cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        ends[1].send(&relay::sessions(&sessions)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cx.update(|_, cx| {
+            remote::this_computer(cx).is_some_and(|machine| {
+                machine.saved.fingerprint == mac.fingerprint && !machine.sessions.is_empty()
+            })
+        }) {
+            assert!(Instant::now() < deadline, "the list didn't come");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        (mac, (served, ends))
+    }
+
+    /// The workspaces in the section of those that need the user, and how
+    /// many agents of each one the switcher's badge says do.
+    fn needing_you(ws: &Workspace, cx: &gpui_kit::App) -> (Vec<usize>, Vec<(usize, usize)>) {
+        use gentle_core::workspace_groups::GroupStatus;
+
+        let section = ws
+            .drawn_group_sections(&ws.fresh_workspace_products(cx), cx)
+            .into_iter()
+            .filter(|section| section.status == GroupStatus::NeedsYou)
+            .flat_map(|section| section.spaces)
+            .collect();
+        let mut badges: Vec<_> = ws
+            .workspace_rows(cx)
+            .into_iter()
+            .map(|row| (row.index, row.activity.needs_you))
+            .collect();
+        badges.sort_unstable();
+        (section, badges)
+    }
+
+    /// A session that waits, heard only by this computer's other address,
+    /// needs the user in its tab, its workspace's section and the switcher's
+    /// badge.
+    #[gpui_kit::test]
+    fn a_wait_heard_by_the_other_address_counts_everywhere(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        act(&workspace, &mut cx, |ws, _, _| {
+            change_saved(ws, 11, |pane| pane.served = Some("one".into()))
+        });
+        let one = listed("one", Activity::Waiting, Some(&temp()));
+        let _heard = heard_by_the_other_address(vec![one], &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = &ws.spaces[0].tabs[0];
+            assert_eq!(ws.strip_status(tab, cx), Some(TabStatus::NeedsYou), "tab");
+            let (section, badges) = needing_you(ws, cx);
+            assert_eq!(section, [0], "section");
+            assert_eq!(badges, [(0, 1), (1, 0)], "badge");
+        });
+    }
+
+    /// The same for one left running in the background, which no tab holds:
+    /// it counts under the workspace of its folder, until a tab follows it
+    /// by that address.
+    #[gpui_kit::test]
+    fn a_detached_wait_heard_by_the_other_address_counts(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        act(&workspace, &mut cx, |ws, _, _| {
+            ws.spaces[1].root = "/srv/app".into()
+        });
+        let loose = listed("loose", Activity::Waiting, Some("/srv/app"));
+        let (mac, _heard) = heard_by_the_other_address(vec![loose], &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            let (section, badges) = needing_you(ws, cx);
+            assert_eq!(section, [1], "section");
+            assert_eq!(badges, [(0, 0), (1, 1)], "badge");
+        });
+        let at = remote::SessionRef {
+            machine: mac.fingerprint,
+            machine_name: mac.name,
+            session: "loose".into(),
+            title: "loose".into(),
+        };
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+            assert!(ws.detached_sessions(cx).is_empty(), "its tab holds it");
+        });
+    }
+
     /// The Command center's list, as a screen reader hears it.
     fn rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
         act(workspace, cx, |_, _, cx| cx.notify());

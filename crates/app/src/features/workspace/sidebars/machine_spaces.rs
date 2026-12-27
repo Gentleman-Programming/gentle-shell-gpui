@@ -15,6 +15,7 @@
 
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
+use super::super::workspace_order::PaintedFolders;
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
 use super::machines::ListedSession;
 use super::parts::{INDENT, ROW};
@@ -32,6 +33,25 @@ use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+/// Tells the machines' session lists apart from any before: it changes when
+/// a list arrives, a session leaves one, a machine comes, goes or drops out
+/// of reach, or turns out to be this computer. Copies no session.
+fn session_lists(cx: &App) -> u64 {
+    let mut lists = DefaultHasher::new();
+    if let Some(state) = remote::get(cx) {
+        for machine in state.machines() {
+            machine.saved.fingerprint.hash(&mut lists);
+            machine.sessions_listed().hash(&mut lists);
+            machine.sessions.len().hash(&mut lists);
+            machine.sessions_known().hash(&mut lists);
+            machine.last_seen.is_some().hash(&mut lists);
+            machine.is_this_computer().hash(&mut lists);
+        }
+    }
+    lists.finish()
+}
 
 /// What Machines lists of a machine: its sessions, its shells open in a
 /// pane (and their titles), and those open in none.
@@ -79,10 +99,10 @@ pub(in super::super) struct MachineSpaces {
     /// the one it last listed, kept while that list is gone (the machine
     /// away).
     opened_in: HashMap<(String, String), String>,
-    /// The folder the sidebar last painted each machine's sessions in, by
-    /// its fingerprint and their ids: noted with, and only read with, the
+    /// The folders the sidebar last painted each machine's sessions in, by
+    /// its fingerprint: noted with, and only read with, the
     /// order it painted them in ([`Workspace::note_machine_order_drawn`]).
-    pub painted_in: HashMap<String, HashMap<String, Option<String>>>,
+    pub painted_in: HashMap<String, PaintedFolders>,
     /// The workspaces (by root) of each machine, by its fingerprint, that
     /// said "No sessions yet" when last painted: while the rows are frozen
     /// the line stays, though the machine connecting again can't tell.
@@ -523,11 +543,19 @@ impl Workspace {
     }
 
     /// Follow Remote access: machines removed from the list, to forget their
-    /// workspaces, and the agents the servers list as failed.
+    /// workspaces, the agents the servers list as failed, and what an open
+    /// switcher counts: sessions no pane here holds change only in their
+    /// server's list. Drawing writes to Remote access too, so the switcher
+    /// follows the lists themselves ([`session_lists`]), not each write.
     pub(in super::super) fn follow_machines(cx: &mut Context<Self>) -> Subscription {
-        cx.observe_global::<remote::Remote>(|this, cx| {
+        let mut seen = session_lists(cx);
+        cx.observe_global::<remote::Remote>(move |this, cx| {
             this.forget_removed_machine_spaces(cx);
             this.sync_marks(cx);
+            let now = session_lists(cx);
+            if std::mem::replace(&mut seen, now) != now {
+                this.refresh_switcher_activity(cx);
+            }
         })
     }
 
@@ -889,13 +917,7 @@ impl Workspace {
             .filter(|space| space.machine == owner)
             .cloned()
             .collect();
-        let session = ListedSession {
-            id: info.id.clone(),
-            title: info.title.clone(),
-            status: None,
-            cwd: info.cwd.clone(),
-            late: false,
-        };
+        let session = ListedSession::running(info);
         match self.place_in_machine_spaces(owner, &spaces, &[session], cx)[..] {
             [Placement::Workspace(index)] => {
                 let SavedMachineWorkspace { root, name, .. } = &spaces[index];
@@ -1291,9 +1313,10 @@ impl Workspace {
         self.machine_spaces.add_menu = Some((machine.to_owned(), root.to_owned()));
     }
 
-    /// Of `machine`'s sessions the sidebar lists under its workspace at
-    /// `root` (so not one that came while the rows are frozen), the one
-    /// whose activity began last; without times, the last listed.
+    /// Of `machine`'s sessions its workspace at `root` holds now, the one
+    /// whose activity began last; without times, the last listed. Frozen
+    /// rows only hold still what is drawn: one that came since counts here
+    /// already, though it draws below the workspace until the pointer leaves.
     pub(super) fn last_machine_space_session(
         &self,
         machine: &str,
@@ -1312,13 +1335,13 @@ impl Workspace {
             .cloned()
             .collect();
         let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-        let sessions = self.listed_sessions(entry, 0..entry.sessions.len());
+        let sessions: Vec<_> = entry.sessions.iter().map(ListedSession::running).collect();
         let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
         let (_, info) = entry
             .sessions
             .iter()
-            .zip(sessions.iter().zip(placed))
-            .filter(|(_, (session, placement))| session.listed_under(*placement) == here)
+            .zip(placed)
+            .filter(|(_, placement)| *placement == here)
             .map(|(info, _)| info)
             .enumerate()
             .max_by_key(|(n, info)| (info.since, *n))?;
