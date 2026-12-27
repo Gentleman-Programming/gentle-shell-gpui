@@ -66,8 +66,11 @@
 //!   widget record that answers it reaches only this attachment, with its
 //!   `requestId` back as sent. Another client's answers never reach it.
 //! - `{"type":"answer","session":"…","id":"…","confirmed":true}` (or
-//!   `"value":"…"`, or `"cancelled":true`): answers the attached session's
-//!   question `id`. The first answer wins, from any client.
+//!   `"value":"…"`, or `"cancelled":true`): answers the session's question
+//!   `id`, answered `resolved` once its agent was given it. The first answer
+//!   wins, from any client. A server whose `hello` says
+//!   `"answerListed": true` ([`super::plain::answers_listed`]) takes it from
+//!   one that isn't attached too; any other refuses it.
 //! - `{"type":"open","id":"…","cwd":"…"}`: start a session in the host's
 //!   folder `cwd`; the host answers `opened` with the device's `id`. The
 //!   host (`gentle-shell-server`) starts an agent there. A client on its
@@ -208,6 +211,22 @@
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
 //!   and `closed` while one closed with `undo` waits to stop.
+//!   For the Command center it adds, all of it bounded and optional:
+//!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
+//!   when it was `asked`, and `cut` when it is longer than this says), the one
+//!   it waits on. For the phone's, and read by `gentle-shell-server`
+//!   (`hub/center.rs`), not here: `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
+//!   way as `now`, and `rev`, which changes each time it is written), while it
+//!   works or waits; `failed`, why its last turn failed, while it is idle;
+//!   `subagents` (up to three `shown`, each with `id`, `name`, `agent`,
+//!   `state` and `task`, how many `more` there are, and `rev`), while its
+//!   agent is awake; and `messages`, what it, its subagents, the user and
+//!   other sessions told each other since the last list (`from` and `to`,
+//!   each `{}` for the session itself, `{"you":true}`,
+//!   `{"subagent":"…","name":"…"}` or `{"session":"<Pi id>","name":"…"}`;
+//!   `said`: `task`, `message`, `reply`, `question`, `result` or `failure`;
+//!   `text`; and `id` when both ends know it). Each message goes in one list,
+//!   to the clients there then, and never in the answer to `list`.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
@@ -230,7 +249,23 @@
 //!   A fresh history invalidates both. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
-//!   inside `record.data` for a successful `get_messages` response. Other
+//!   inside `record.data` for a successful `get_messages` response. When
+//!   the conversation's file holds messages before those a snapshot without
+//!   negotiation carries (a compaction summarized them, or the line limit
+//!   left them out), `historyBefore` says where: an opaque cursor for the
+//!   host-only `{"type":"get_earlier_history","before":"…"}`, answered
+//!   `{"messages":[…],"historyBefore":"…"}` with the page before it, oldest
+//!   first (at most 50 messages and 1 MiB; one larger than that alone, its
+//!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
+//!   and the next cursor, or `null` at the first message. It reads the
+//!   file's current branch, so a later compaction doesn't expire a cursor;
+//!   one from another conversation or branch fails. A server also answers
+//!   `{"type":"save_file","name":"report.pdf","data":"<base64>"}` itself,
+//!   without its agent: it keeps the file (at most 15 MiB, under a name safe
+//!   on every system) until it forgets the session, and says where,
+//!   `{"path":"…"}`, absolute as its system spells it, for a prompt to name.
+//!   A server from before it passes it to the agent, which refuses it as an
+//!   unknown command. Other
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
@@ -294,6 +329,9 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub mod listing;
+mod question;
+
+pub use question::Question;
 
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
@@ -472,6 +510,11 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    /// Linking its agents with another machine's ([`super::intercom`]).
+    Intercom {
+        id: String,
+        ask: super::intercom::Ask,
+    },
     IdleTimeout {
         id: String,
         seconds: Option<u64>,
@@ -1922,6 +1965,10 @@ impl DeviceMessage {
         let kind = message["type"].as_str().ok_or("a message needs a type")?;
         Ok(match kind {
             "list" => Self::List,
+            "intercom" => Self::Intercom {
+                id: id(message, "id")?,
+                ask: super::intercom::Ask::parse(message)?,
+            },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
                 seconds: message
@@ -2677,6 +2724,9 @@ pub struct SessionInfo {
     /// A number for `activity`, new each time it changes; older servers
     /// send none.
     pub generation: Option<u64>,
+    /// What it waits on, which a client answers without attaching when the
+    /// server takes that ([`super::plain::answers_listed`]).
+    pub question: Option<Question>,
 }
 
 impl SessionInfo {
@@ -2694,6 +2744,7 @@ impl SessionInfo {
             hibernated: false,
             session_file: None,
             generation: None,
+            question: None,
         }
     }
 
@@ -2726,6 +2777,9 @@ impl SessionInfo {
         if let Some(generation) = self.generation {
             entry["generation"] = json!(generation);
         }
+        if let Some(question) = &self.question {
+            entry["question"] = question.to_json();
+        }
         entry
     }
 }
@@ -2757,6 +2811,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
                 generation: entry["generation"].as_u64(),
+                question: Question::parse(&entry["question"]),
             })
         })
         .collect()
@@ -3237,11 +3292,11 @@ fn parse_theme_scene(scene: &Value) -> Option<Value> {
     Some(json!({"name": name, "sky": sky, "speed": speed, "veil": veil}))
 }
 
-/// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
+/// `cwd` as given, with `~` as `home`, when it is a folder: its absolute
 /// path (without Windows' `\\?\` prefix, which tools started there may not
-/// take); why not, otherwise.
+/// take); why not, otherwise. Spaces are part of the path, never trimmed
+/// (a folder may end in one), so a blank `cwd` isn't absolute.
 pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = cwd.trim();
     let path = match (cwd.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -3260,12 +3315,13 @@ pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String>
     }
 }
 
-/// What `browse` answers for `path` (empty is `home`): the folder's
+/// What `browse` answers for `path` (empty is `home`; a blank one is
+/// refused, spaces being part of a path): the folder's
 /// absolute path with `/` between its parts, and its entries, at most
 /// [`FOLDER_LIMIT`], links followed, folders holding a `.git` marked as
 /// repositories.
 pub fn read_folder(path: &str, home: Option<&Path>) -> Result<(String, Vec<FolderEntry>), String> {
-    let path = if path.trim().is_empty() { "~" } else { path };
+    let path = if path.is_empty() { "~" } else { path };
     let dir = resolve_folder(path, home)?;
     let entries = std::fs::read_dir(&dir)
         .map_err(|error| format!("{}: {error}", dir.display()))?
@@ -3455,7 +3511,7 @@ pub fn paged_attach(session: &str) -> Value {
 pub fn history_read(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
-        Some("get_history_page" | "get_history_chunk")
+        Some("get_history_page" | "get_history_chunk" | "get_earlier_history")
     )
 }
 
@@ -4381,6 +4437,9 @@ mod tests {
         assert_eq!(tagged_command(other.clone(), 4).unwrap(), other);
         let broken = json!({"type": "prompt", "message": "/gentle-ui:event nope"});
         assert!(tagged_command(broken, 4).is_err());
+        // A host read never reaches the agent.
+        let read = json!({"type": "get_earlier_history", "before": "e1"});
+        assert!(tagged_command(read, 4).is_err());
 
         let outcome = |line: Value| {
             json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
@@ -4638,8 +4697,13 @@ mod tests {
                 hibernated: false,
                 session_file: None,
                 generation: Some(3),
+                question: Question::parse(
+                    &json!({"id": "q", "method": "select", "title": "Which?",
+                    "options": ["A", "B"], "asked": 7}),
+                ),
             },
         ];
+        assert!(list[1].question.is_some());
         assert_eq!(parse_sessions(&sessions(&list)), list);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},

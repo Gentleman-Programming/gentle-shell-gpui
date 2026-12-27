@@ -37,6 +37,12 @@ use serde_json::{Value, json};
 use crate::local;
 use crate::paths::Paths;
 
+pub mod agents;
+pub mod center;
+pub mod details;
+pub mod letters;
+pub mod recent;
+
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
 
@@ -50,6 +56,10 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 
 /// How long a machine has to answer what the phone asks.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long it has to keep a file: up to 15 MB must reach it first, over a
+/// link that may be slow. As long as the phone has to send it here.
+const FILE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// How long a machine has to say its theme: the phone's list waits for all.
 const THEME_DEADLINE: Duration = Duration::from_secs(5);
@@ -133,7 +143,9 @@ struct Seen {
     /// A number for each listed session's activity, new each time it changes
     /// or the session is listed again after being gone ([`revision`]): lists
     /// arrive one by one, the phone feed's signal may not.
-    generations: std::collections::HashMap<String, u64>,
+    generations: HashMap<String, u64>,
+    /// What its server says of each one for the Command center, by its id.
+    center: HashMap<String, center::Listed>,
 }
 
 /// A number no earlier call returned, so a session that closes and comes
@@ -151,7 +163,8 @@ impl Seen {
             os: None,
             sessions_known: false,
             sessions: Vec::new(),
-            generations: std::collections::HashMap::new(),
+            generations: HashMap::new(),
+            center: HashMap::new(),
         }
     }
 
@@ -166,7 +179,7 @@ impl Seen {
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
         let sessions: Vec<SessionInfo> = sessions.into_iter().filter(|s| !s.closed).collect();
         let activity = |s: &SessionInfo| s.activity.unwrap_or(Activity::Idle);
-        let mut generations = std::collections::HashMap::new();
+        let mut generations = HashMap::new();
         for session in &sessions {
             let unchanged = self
                 .sessions
@@ -190,6 +203,22 @@ impl Seen {
         self.sessions_known = true;
     }
 
+    /// Whether it says what `other` does, but for when each session last did
+    /// something.
+    fn same_but_since(&self, other: &Self) -> bool {
+        let same = |(one, other): (&SessionInfo, &SessionInfo)| {
+            let since = other.since;
+            SessionInfo {
+                since,
+                ..one.clone()
+            } == *other
+        };
+        self.sessions_known == other.sessions_known
+            && self.center == other.center
+            && self.sessions.len() == other.sessions.len()
+            && self.sessions.iter().zip(&other.sessions).all(same)
+    }
+
     /// Its connection is gone, or reaching it failed: what it said last
     /// stays, as last known.
     fn lost(&mut self, now: u64) {
@@ -207,7 +236,8 @@ impl Seen {
             .sessions
             .iter()
             .map(|session| {
-                let state = match session.activity.unwrap_or(Activity::Idle) {
+                let activity = session.activity.unwrap_or(Activity::Idle);
+                let state = match activity {
                     // Out of reach, nobody can say it still runs.
                     Activity::Working if !reached => Activity::Idle,
                     state => state,
@@ -224,6 +254,16 @@ impl Seen {
                 });
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
+                }
+                if self.sessions_known
+                    && let Some(question) = &session.question
+                {
+                    entry["question"] = center::for_phone(question);
+                }
+                if self.sessions_known
+                    && let Some(listed) = self.center.get(&session.id)
+                {
+                    listed.add_to(&mut entry, activity);
                 }
                 entry
             })
@@ -272,6 +312,7 @@ struct Peer {
     bot_activations: bool,
     bot_delete: bool,
     theme: bool,
+    answers_listed: bool,
 }
 
 /// One machine the hub keeps connected.
@@ -403,6 +444,8 @@ pub struct Hub {
     watchers: Mutex<Vec<mpsc::SyncSender<()>>>,
     /// The phone's attachments, so a command reuses one already open.
     viewers: Mutex<Vec<Weak<Viewer>>>,
+    /// What the sessions, their subagents and the user told each other.
+    post: Mutex<letters::Post>,
     counter: AtomicU64,
 }
 
@@ -416,6 +459,7 @@ impl Hub {
             links: Mutex::default(),
             watchers: Mutex::default(),
             viewers: Mutex::default(),
+            post: Mutex::default(),
             counter: AtomicU64::new(0),
         });
         hub.spawn(THIS.into(), String::new(), Target::This);
@@ -471,7 +515,7 @@ impl Hub {
         // Out of the lock: it may run `tailscale status` and `hostname`.
         let this_name = self.name.get_or_init(host_name);
         let links = self.links.lock().unwrap();
-        let list: Vec<Value> = links
+        let mut list: Vec<Value> = links
             .iter()
             .filter(|link| !link.itself.load(Ordering::SeqCst))
             .map(|link| {
@@ -484,6 +528,7 @@ impl Hub {
                 link.seen.lock().unwrap().to_json(&link.id, &name, this)
             })
             .collect();
+        center::arrange(&mut list);
         Value::Array(list)
     }
 
@@ -493,6 +538,46 @@ impl Hub {
         let (sender, receiver) = mpsc::sync_channel(1);
         self.watchers.lock().unwrap().push(sender);
         receiver
+    }
+
+    /// How many messages were told until now ([`Self::told_since`]).
+    pub fn told(&self) -> u64 {
+        self.post.lock().unwrap().count()
+    }
+
+    /// The messages told since [`Self::told`] was `since`, and how many it is
+    /// now.
+    pub fn told_since(&self, since: u64) -> (u64, Vec<Value>) {
+        let post = self.post.lock().unwrap();
+        (post.count(), post.since(since))
+    }
+
+    /// Take the messages a `sessions` of `machine` carries.
+    fn take_letters(&self, machine: &str, message: &Value) {
+        let sessions = message["sessions"].as_array().into_iter().flatten();
+        let mut telling = sessions
+            .filter(|entry| entry["messages"].is_array() && entry["closed"] != true)
+            .peekable();
+        if telling.peek().is_none() {
+            return;
+        }
+        let links = self.links.lock().unwrap().clone();
+        let find = |id: &str| {
+            links.iter().find_map(|link| {
+                let seen = link.seen.lock().unwrap();
+                let mut sessions = seen.sessions.iter();
+                let found = sessions.find(|session| {
+                    let file = session.session_file.as_deref();
+                    file.is_some_and(|file| letters::is_of(file, id))
+                })?;
+                Some((link.id.clone(), found.id.clone()))
+            })
+        };
+        let mut post = self.post.lock().unwrap();
+        for entry in telling {
+            let session = entry["id"].as_str().unwrap_or_default();
+            post.take(machine, session, &entry["messages"], find);
+        }
     }
 
     fn changed(&self) {
@@ -909,13 +994,47 @@ impl Hub {
         let kind = command["type"].clone();
         let viewer = self.viewer(machine, session)?;
         let id = format!("web-{}", viewer.counter.fetch_add(1, Ordering::Relaxed) + 1);
-        let reply = viewer.ask(&id, &wire::request(session, &id, command))?;
+        let deadline = if kind == "save_file" {
+            FILE_DEADLINE
+        } else {
+            ANSWER_DEADLINE
+        };
+        let reply = viewer.ask_within(&id, &wire::request(session, &id, command), deadline)?;
         match reply["type"].as_str() {
             Some("response") => Ok(reply["record"].clone()),
             _ => Ok(
                 json!({"type": "response", "command": kind, "success": false,
                 "error": reply["message"].as_str().unwrap_or("refused")}),
             ),
+        }
+    }
+
+    /// What the Command center shows of `session` on `machine` beyond the
+    /// list: what it was asked, did and said, its model and context, its to-do,
+    /// its subagents, what was said about its question and the question whole
+    /// when the list has no room for it, or what its `subagent` is about.
+    /// Asked of that machine's server without attaching, so nothing wakes; an
+    /// older one refuses, or leaves out what it doesn't tell.
+    pub fn session_details(
+        &self,
+        machine: &str,
+        session: &str,
+        subagent: Option<&str>,
+    ) -> Result<Value, Failure> {
+        let id = self.next("details");
+        let command = json!({"type": "get_session_details", "subagent": subagent});
+        let reply = self
+            .link(machine)?
+            .ask(&id, &wire::request(session, &id, command))?;
+        match reply["type"].as_str() {
+            Some("response") => {
+                let mut details = details::checked(&reply["record"]["data"]);
+                if let Some(dialog) = details.get_mut("dialog") {
+                    center::dialog_for_phone(dialog);
+                }
+                Ok(details)
+            }
+            _ => Err(refusal(&reply)),
         }
     }
 
@@ -1097,7 +1216,9 @@ impl Hub {
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s
-    /// `value`, `confirmed` or `cancelled`.
+    /// `value`, `confirmed` or `cancelled`. The one its list says goes over the
+    /// link: attaching would wait for the whole conversation first. A server
+    /// too old to take that is attached to.
     pub fn answer(
         &self,
         machine: &str,
@@ -1105,14 +1226,26 @@ impl Hub {
         id: &str,
         answer: &Value,
     ) -> Result<(), Failure> {
-        let viewer = self.viewer(machine, session)?;
         let mut message = json!({"type": "answer", "session": session, "id": id});
         for field in ["value", "confirmed", "cancelled"] {
             if let Some(given) = answer.get(field) {
                 message[field] = given.clone();
             }
         }
-        let reply = viewer.ask(id, &message)?;
+        let link = self.link(machine)?;
+        let listed = link.seen.lock().unwrap().sessions.iter().any(|listed| {
+            let question = listed.question.as_ref().filter(|_| listed.id == session);
+            question.is_some_and(|question| question.id == id)
+        });
+        let takes = {
+            let peer = link.connection.lock().unwrap();
+            peer.as_ref().is_some_and(|peer| peer.answers_listed)
+        };
+        let reply = if listed && takes {
+            link.ask(&answer_key(session, id), &message)?
+        } else {
+            self.viewer(machine, session)?.ask(id, &message)?
+        };
         match reply["type"].as_str() {
             Some("resolved") => Ok(()),
             _ => Err(refusal(&reply)),
@@ -1299,6 +1432,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_activations: hello["botActivations"] == true,
                     bot_delete: wire::supports_bot_delete(&hello),
                     theme: wire::supports_theme(&hello),
+                    answers_listed: plain::answers_listed(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
                     link.connection.lock().unwrap().take();
@@ -1344,17 +1478,31 @@ fn notify(hub: &Weak<Hub>) {
 /// Take `message` from `link`'s server: its sessions, or an answer.
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "sessions" {
-        link.seen
-            .lock()
-            .unwrap()
-            .listed(wire::parse_sessions(message));
-        notify(hub);
+        let mut seen = link.seen.lock().unwrap();
+        let mut now = seen.clone();
+        now.listed(wire::parse_sessions(message));
+        now.center = center::listed(message);
+        // A list that only brings a message isn't sent to the phones again.
+        let sessions = message["sessions"].as_array().into_iter().flatten();
+        let mut brings = sessions.filter(|entry| entry["messages"].is_array());
+        if brings.next().is_none() || !now.same_but_since(&seen) {
+            *seen = now;
+        }
+        drop(seen);
+        if let Some(hub) = hub.upgrade() {
+            hub.take_letters(&link.id, message);
+            hub.changed();
+        }
         return;
     }
-    if let Some(id) = message["id"].as_str()
-        && let Some(waiter) = link.pending.lock().unwrap().remove(id)
-    {
-        let _ = waiter.send(message.clone());
+    if let Some(id) = message["id"].as_str() {
+        let mut pending = link.pending.lock().unwrap();
+        let answered = message["session"]
+            .as_str()
+            .and_then(|session| pending.remove(&answer_key(session, id)));
+        if let Some(waiter) = answered.or_else(|| pending.remove(id)) {
+            let _ = waiter.send(message.clone());
+        }
     }
 }
 
@@ -1389,10 +1537,15 @@ pub struct Viewer {
 impl Viewer {
     /// Send `message`, answered by a message with `id`, and wait for it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
+        self.ask_within(id, message, ANSWER_DEADLINE)
+    }
+
+    /// Like [`Self::ask`], waiting at most `deadline`.
+    fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
         let reply = match self.connection.send(message) {
-            Ok(()) => answered.recv_timeout(ANSWER_DEADLINE).ok(),
+            Ok(()) => answered.recv_timeout(deadline).ok(),
             Err(_) => None,
         };
         self.pending.lock().unwrap().remove(id);
@@ -1448,6 +1601,12 @@ fn dispatch(
         }
     }
     pending.lock().unwrap().clear();
+}
+
+/// Where the answer to `session`'s question `id` waits among a machine's
+/// pending ids: another session's question may have the same id.
+fn answer_key(session: &str, id: &str) -> String {
+    format!("answer\n{session}\n{id}")
 }
 
 /// Where a Desktop request `request` waits for its answer among the
