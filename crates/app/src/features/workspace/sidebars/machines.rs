@@ -45,7 +45,8 @@ pub(super) struct ListedSession {
     /// The folder it runs in, on its own machine: what groups it. While
     /// the rows are frozen, the one it froze in.
     pub cwd: Option<String>,
-    /// It came while the rows are frozen: it draws below them all.
+    /// It came while the rows are frozen, neither started nor dragged by
+    /// the user: it draws below them all.
     pub late: bool,
 }
 
@@ -229,7 +230,7 @@ impl Workspace {
                 // its folder groups and its flat rows all keep this order,
                 // a folder where its first session draws. Computing the
                 // order notes nothing yet: the paint is noted below, only
-                // for the rows the search leaves this frame drawing
+                // when the search leaves this frame a row of it to draw
                 // ([`Self::note_machine_order_drawn`]).
                 let order = self.machine_session_order(machine, cx);
                 let fingerprint = machine.saved.fingerprint.as_str();
@@ -386,21 +387,20 @@ impl Workspace {
                 .collect();
             let (
                 spaces,
-                mut left,
+                left,
                 MachineList {
                     sessions,
                     open,
                     detached,
                 },
             ) = self.machine_space_rows(ix, &saved, &connection, listing, search, cx);
-            // Only now is the paint noted, with the sessions the search
-            // left in the machine's workspaces and in its own list, in the
-            // order they draw — and only when some did: a machine left
-            // without a matching session says nothing about what painted.
-            left.extend(sessions.iter().map(|session| session.id.clone()));
-            if !left.is_empty() {
-                let drawn = ordered.into_iter().filter(|id| left.contains(id));
-                self.note_machine_order_drawn(&saved.fingerprint, drawn, painted_in, cx);
+            // Only now is the paint noted, and only when the search left
+            // some session in the machine's workspaces or its own list: a
+            // machine without a matching one says nothing about what
+            // painted. Those it hides count, in their place: clearing it
+            // while the rows are frozen shows them there.
+            if left || !sessions.is_empty() {
+                self.note_machine_order_drawn(&saved.fingerprint, ordered, painted_in, cx);
             }
             let has_spaces = !spaces.is_empty();
             guide = guide.children(spaces);
@@ -9186,6 +9186,11 @@ mod tests {
         server
             .send(&pi_rpc::remote::relay::sessions(sessions))
             .unwrap();
+        wait_listed(fingerprint, cx, listed);
+    }
+
+    /// Wait until `fingerprint`'s machine has taken `listed` lists.
+    fn wait_listed(fingerprint: &str, cx: &mut gpui_kit::TestAppContext, listed: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while cx.update(|cx| {
             remote::get(cx)
@@ -10397,5 +10402,267 @@ mod tests {
             ws.drop_machine_item(&drag, (&fingerprint, Some("/a")), cx);
         });
         assert!(row_top(&mut cx, "sidebar-remote-session-0-w0-1").is_some());
+    }
+
+    /// A session the user starts from a frozen machine workspace's + lists
+    /// in that workspace at once, whether the machine lists it before or
+    /// after it answers; one that comes from elsewhere still waits below.
+    #[gpui_kit::test]
+    fn a_session_started_from_a_frozen_machine_workspace_joins_it_at_once(cx: &mut TestAppContext) {
+        use super::launcher_tests::{next_record, redraw_until};
+        use pi_rpc::remote::{Connection, relay};
+
+        /// Pick New agent from the + of `/c`: the id of the `open` asked.
+        fn start(
+            workspace: &gpui_kit::Entity<super::Workspace>,
+            server: &Connection,
+            cx: &mut VisualTestContext,
+        ) -> String {
+            let plus = "machine-workspace-new-session-0-1";
+            assert!(row_top(cx, plus).is_some());
+            let at = cx.debug_bounds(plus).unwrap().center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            row_top(cx, plus);
+            cx.simulate_keystrokes("down enter");
+            // The pointer still rests on the sidebar.
+            workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx));
+            loop {
+                let message = next_record(cx, server);
+                if message["type"] == "open" {
+                    assert_eq!(message["cwd"], "/c");
+                    return message["id"].as_str().unwrap().to_owned();
+                }
+            }
+        }
+
+        let a1 = at_work("a1", "/a", 900);
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "started", &["/a", "/c"], vec![a1.clone()]);
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&relay::sessions(std::slice::from_ref(&a1)))
+            .unwrap();
+        wait_listed(&fingerprint, &mut cx, 2);
+        let empty = "machine-workspace-no-sessions-0-1";
+        let (first, second) = (
+            "sidebar-remote-session-0-w1-0",
+            "sidebar-remote-session-0-w1-1",
+        );
+        let late = "sidebar-remote-session-0-0-0";
+        let waits = "sidebar-remote-session-0-w0-1";
+        assert!(row_top(&mut cx, empty).is_some());
+
+        // Listed first, with one started elsewhere, then answered.
+        let open = start(&workspace, &server, &mut cx);
+        let (c1, a2) = (at_work("c1", "/c", 2000), at_work("a2", "/a", 3000));
+        server
+            .send(&relay::sessions(&[a1.clone(), a2.clone(), c1.clone()]))
+            .unwrap();
+        wait_listed(&fingerprint, &mut cx, 3);
+        server.send(&relay::opened(&open, "c1")).unwrap();
+        redraw_until(&mut cx, |cx| cx.debug_bounds(first).is_some());
+        assert!(row_top(&mut cx, empty).is_none(), "/c has a session");
+        assert!(row_top(&mut cx, late).is_some(), "a2 waits below");
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-0").is_none());
+        assert!(row_top(&mut cx, waits).is_none());
+
+        // Answered first, then listed.
+        let open = start(&workspace, &server, &mut cx);
+        server.send(&relay::opened(&open, "c2")).unwrap();
+        server
+            .send(&relay::sessions(&[a1, a2, c1, at_work("c2", "/c", 4000)]))
+            .unwrap();
+        wait_listed(&fingerprint, &mut cx, 4);
+        assert!(row_top(&mut cx, second).is_some());
+        assert!(row_top(&mut cx, late).is_some(), "a2 still waits below");
+        assert!(row_top(&mut cx, waits).is_none());
+
+        // Left: a2 joins /a.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, waits).is_some());
+        assert!(row_top(&mut cx, late).is_none());
+    }
+
+    /// Leaving, or a drag ending outside, repaints by itself when a session
+    /// that came last draws late: it joins its folder though the sessions'
+    /// order stays the same.
+    #[gpui_kit::test]
+    fn a_late_session_joins_its_folder_without_an_order_change(cx: &mut TestAppContext) {
+        let mut list = vec![at_work("a1", "/a", 900), at_work("b1", "/b", 50)];
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "same-order", &[], list.clone());
+        let late = "sidebar-remote-session-0-late-0";
+
+        // A test window draws on every update, so the repaint is pinned by
+        // the notify that asks for it, not by the drawn rows alone.
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let seen = notified.clone();
+        let mut subscriptions = Vec::new();
+        cx.update(|_, cx| {
+            subscriptions.push(cx.observe(&workspace, move |_, _| seen.set(seen.get() + 1)));
+        });
+
+        list.push(at_work("a2", "/a", 10));
+        re_serve(&fingerprint, &mut cx, &list, 2);
+        assert!(row_top(&mut cx, late).is_some());
+        let before = notified.get();
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        cx.run_until_parked();
+        assert!(notified.get() > before, "the leave asks for a repaint");
+        assert!(cx.debug_bounds(late).is_none(), "the leave repaints");
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-1").is_some());
+
+        workspace.update(&mut cx, |ws, cx| {
+            ws.workspace_order_drag_over_panel(true, cx)
+        });
+        list.push(at_work("a3", "/a", 5));
+        re_serve(&fingerprint, &mut cx, &list, 3);
+        assert!(row_top(&mut cx, late).is_some());
+        let before = notified.get();
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_drag_ended(false, cx));
+        cx.run_until_parked();
+        assert!(notified.get() > before, "the drag's end asks for a repaint");
+        assert!(cx.debug_bounds(late).is_none(), "the drag's end repaints");
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-2").is_some());
+    }
+
+    /// A search that hides some of a machine's sessions when the pointer
+    /// enters, cleared while it stays, shows them all in the setting's
+    /// order, not the found ones first.
+    #[gpui_kit::test]
+    fn a_search_cleared_while_frozen_shows_the_machines_order(cx: &mut TestAppContext) {
+        let list = vec![
+            at_work("alpha", "/a", 100),
+            at_work("beta", "/a", 900),
+            at_work("gamma", "/a", 500),
+        ];
+        let (workspace, mut cx, _fingerprint, _scratch) =
+            frozen_machine(cx, "part-search", &[], list);
+        let search = |cx: &mut gpui_kit::VisualTestContext, text: &str| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                })
+            });
+        };
+        let (first, second) = (
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-0-1",
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        search(&mut cx, "gam");
+        assert!(row_top(&mut cx, first).is_some());
+        assert!(row_top(&mut cx, second).is_none(), "only gamma shows");
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        search(&mut cx, "");
+        assert!(row_top(&mut cx, second).is_some());
+        let order = workspace.update(&mut cx, |ws, cx| {
+            let machine = &remote::get(cx).unwrap().machines()[0];
+            ws.machine_session_order(machine, cx)
+        });
+        assert_eq!(order, vec![1, 2, 0], "beta, gamma, alpha");
+    }
+
+    /// A machine whose list empties after its paint and before the pointer
+    /// enters (`dragging` or not) freezes as painted: its sessions, back
+    /// before the next paint in another order, draw where they were.
+    fn emptied_since_its_paint(cx: &mut TestAppContext, name: &str, dragging: bool) {
+        let list = vec![at_work("a1", "/a", 900), at_work("b1", "/b", 50)];
+        let (workspace, mut cx, fingerprint, _scratch) = frozen_machine(cx, name, &[], list);
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-0").is_some());
+
+        // One update, so that nothing paints in between.
+        workspace.update(&mut cx, |ws, cx| {
+            cx.global_mut::<remote::Remote>()
+                .take_list(&fingerprint, Vec::new());
+            if dragging {
+                ws.workspace_order_drag_over_panel(true, cx);
+            } else {
+                ws.workspace_order_hover(true, cx);
+            }
+            let back = vec![at_work("b1", "/b", 3000), at_work("a1", "/a", 900)];
+            cx.global_mut::<remote::Remote>()
+                .take_list(&fingerprint, back);
+            cx.notify();
+        });
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-0").is_some());
+        let order = workspace.update(&mut cx, |ws, cx| {
+            let machine = &remote::get(cx).unwrap().machines()[0];
+            ws.machine_session_order(machine, cx)
+        });
+        assert_eq!(order, vec![1, 0], "a1 still draws first, as painted");
+    }
+
+    #[gpui_kit::test]
+    fn a_machine_emptied_since_its_paint_freezes_as_painted(cx: &mut TestAppContext) {
+        emptied_since_its_paint(cx, "emptied-hover", false);
+    }
+
+    #[gpui_kit::test]
+    fn a_machine_emptied_since_its_paint_freezes_as_painted_under_a_drag(cx: &mut TestAppContext) {
+        emptied_since_its_paint(cx, "emptied-drag", true);
+    }
+
+    /// A folder whose first session ended while frozen keeps its place too
+    /// when the pointer leaves and enters again between two frames.
+    #[gpui_kit::test]
+    fn a_frozen_folder_keeps_its_place_through_a_re_entry(cx: &mut TestAppContext) {
+        let list = [
+            at_work("a1", "/a", 900),
+            at_work("b1", "/b", 800),
+            at_work("a2", "/a", 700),
+            at_work("b2", "/b", 600),
+        ];
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "re-entry", &[], list.to_vec());
+        re_serve(&fingerprint, &mut cx, &list[1..], 2);
+        let second = "sidebar-remote-session-0-0-1";
+        assert!(row_top(&mut cx, second).is_none(), "/a (a2) draws first");
+        workspace.update(&mut cx, |ws, cx| {
+            ws.workspace_order_hover(false, cx);
+            ws.workspace_order_hover(true, cx);
+        });
+        assert!(row_top(&mut cx, second).is_none(), "/a still draws first");
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, second).is_some(), "left: /b (b1, b2) does");
+    }
+
+    /// A session that came while frozen stays under the folder it first
+    /// drew in though it moves to another one, so the rows below it hold
+    /// their places; it joins the other once the pointer leaves.
+    #[gpui_kit::test]
+    fn a_late_session_that_changes_folder_stays_while_frozen(cx: &mut TestAppContext) {
+        let a1 = at_work("a1", "/a", 900);
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "late-moved", &[], vec![a1.clone()]);
+        let (x, y) = (at_work("x", "/b", 2000), at_work("y", "/a", 3000));
+        re_serve(&fingerprint, &mut cx, &[a1.clone(), x.clone()], 2);
+        let (came, below) = (
+            "sidebar-remote-session-0-1-0",
+            "sidebar-remote-session-0-late-0",
+        );
+        assert!(row_top(&mut cx, came).is_some());
+        re_serve(&fingerprint, &mut cx, &[a1.clone(), x, y.clone()], 3);
+        let painted = (row_top(&mut cx, came), row_top(&mut cx, below));
+        assert!(painted.0.is_some() && painted.0 < painted.1);
+
+        let list = [a1, at_work("x", "/a", 2000), y];
+        re_serve(&fingerprint, &mut cx, &list, 4);
+        assert_eq!((row_top(&mut cx, came), row_top(&mut cx, below)), painted);
+
+        // Left: /a holds the three.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, came).is_none());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-0-2").is_some());
     }
 }

@@ -143,6 +143,9 @@ pub struct Machine {
     /// that comes back draws where it first drew, its id being the
     /// session itself rather than a name a new row could reuse.
     session_arrivals: Vec<String>,
+    /// The sessions it started for this app ([`open_session`]), until its
+    /// lists drop them.
+    opened_here: HashSet<String>,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,
     /// Why its terminals couldn't be listed the last time, until a listing works.
@@ -717,6 +720,11 @@ impl Machine {
         &self.session_arrivals
     }
 
+    /// Whether the user started its session `id` from this app.
+    pub(crate) fn opened_here(&self, id: &str) -> bool {
+        self.opened_here.contains(id)
+    }
+
     /// Its sessions closed with undo: hidden, listed nowhere, and still
     /// brought back by an attach.
     pub(crate) fn closed_sessions(&self) -> impl Iterator<Item = &str> {
@@ -916,6 +924,7 @@ impl Machine {
             daily: HashMap::new(),
             sessions_listed: 0,
             session_arrivals: Vec::new(),
+            opened_here: HashSet::new(),
             terminals: None,
             terminals_error: None,
             terminal_refresh: 0,
@@ -963,6 +972,11 @@ impl Machine {
         let (closed, shown) = sessions
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
+        // One that left the list is no longer news when it comes back; one
+        // no list has brought yet still is.
+        let lists = |sessions: &[SessionInfo], id: &str| sessions.iter().any(|s| s.id == id);
+        self.opened_here
+            .retain(|id| lists(&shown, id) || !lists(&self.sessions, id));
         self.sessions = shown;
         for session in &self.sessions {
             if !self.session_arrivals.contains(&session.id) {
@@ -2481,6 +2495,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
         Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
             machine.opening = None;
             let session = message["session"].as_str().unwrap_or_default();
+            machine.opened_here.insert(session.to_string());
             let title = machine
                 .sessions
                 .iter()
@@ -3356,6 +3371,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         daily: HashMap::new(),
         sessions_listed: 0,
         session_arrivals: Vec::new(),
+        opened_here: HashSet::new(),
         terminals: None,
         terminals_error: None,
         terminal_refresh: 0,
@@ -3578,6 +3594,22 @@ pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionIn
     machine.close_undo = true;
     // A machine's rows cannot be frozen yet: it has no session list.
     machine.list(sessions, false);
+}
+
+#[cfg(all(test, unix))]
+impl Remote {
+    /// The machine `fingerprint` takes `sessions` as its list now, asking
+    /// for no repaint: several lists can come between two paints.
+    pub(crate) fn take_list(&mut self, fingerprint: &str, sessions: Vec<SessionInfo>) {
+        let frozen = self.frozen_machines.borrow().contains(fingerprint);
+        let machine = self
+            .machines
+            .list
+            .iter_mut()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+            .unwrap();
+        machine.list(sessions, frozen);
+    }
 }
 
 /// Add `saved` to the list, connected over `connection` after its server's
