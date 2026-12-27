@@ -96,6 +96,8 @@ pub struct FileView {
     /// A Markdown file's view mode and rendered preview; `None` otherwise.
     markdown: Option<Markdown>,
     focus: FocusHandle,
+    /// Tabs keep the pane's handle across mode changes; forward it to the visible body.
+    mode_focus: Option<Subscription>,
     /// The header's width in the last frame, for fitting its facts.
     header_width: Rc<Cell<f32>>,
     /// How a diff shows its two sides (Unified until the header's toggle or
@@ -194,7 +196,6 @@ struct Markdown {
     measured_at: Rc<Cell<Option<Pixels>>>,
     _debounce: Task<()>,
     _scroll: Subscription,
-    _focus: Subscription,
 }
 
 /// The editable buffer against the file on disk.
@@ -247,6 +248,7 @@ impl FileView {
             edit: None,
             markdown: None,
             focus: cx.focus_handle(),
+            mode_focus: None,
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
@@ -287,6 +289,7 @@ impl FileView {
             edit: None,
             markdown: None,
             focus: cx.focus_handle(),
+            mode_focus: None,
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
@@ -351,8 +354,11 @@ impl FileView {
 
     /// Content replaced the notice while the pane had focus: give it to
     /// what takes keys now (the editor or the diff).
-    fn refocus(&self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if focused {
+    fn refocus(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if focused && self.is_notebook() {
+            // An already-focused pane won't receive another focus event.
+            self.focus_body(window, cx);
+        } else if focused {
             let handle = self.focus_handle(cx);
             window.focus(&handle, cx);
         }
@@ -482,9 +488,6 @@ impl FileView {
             measured_at: Rc::default(),
             _debounce: Task::ready(()),
             _scroll: cx.observe(&editor, |this, _, cx| this.mirror_scroll(cx)),
-            _focus: cx.on_focus(&self.focus, window, |this, window, cx| {
-                this.focus_body(window, cx)
-            }),
             diagram_blocks,
             // The renderer installed (or failed): draw, or say why.
             _renderer: cx.observe_global::<mermaid::RendererState>(|this, cx| {
@@ -492,6 +495,8 @@ impl FileView {
                 cx.notify();
             }),
         });
+        self.mode_focus = (self.markdown.is_some() || self.is_notebook())
+            .then(|| cx.on_focus(&self.focus, window, Self::focus_body));
         self.body = Body::Code(editor);
         self.draw_diagrams(drawing, cx);
     }
@@ -586,6 +591,7 @@ impl FileView {
             edit: None,
             markdown: None,
             focus: cx.focus_handle(),
+            mode_focus: None,
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
@@ -1087,6 +1093,14 @@ impl FileView {
         cx.notify();
     }
 
+    fn is_notebook(&self) -> bool {
+        self.edit.is_some()
+            && self
+                .path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ipynb"))
+    }
+
     fn notebook(&self) -> Option<&notebook::Preview> {
         self.edit.as_ref()?.notebook.as_ref()
     }
@@ -1266,11 +1280,7 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
-        let notebook = edit.is_some()
-            && self
-                .path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
+        let notebook = self.is_notebook();
         let action_count = 2
             + usize::from(notebook)
             + usize::from(edit.is_some())
@@ -1719,9 +1729,7 @@ impl Focusable for FileView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.body {
             // The pane itself, so the mode decides where focus lands.
-            Body::Code(_) if self.markdown.is_some() || self.notebook().is_some() => {
-                self.focus.clone()
-            }
+            Body::Code(_) if self.mode_focus.is_some() => self.focus.clone(),
             Body::Code(editor) => editor.focus_handle(cx),
             Body::Diff(state) => state.focus_handle(cx),
             _ => self.focus.clone(),
@@ -3288,7 +3296,7 @@ Binary files a/logo.png and b/logo.png differ
 
     #[gpui::test]
     fn notebook_follows_the_editor_not_disk(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::Focusable as _;
+        use gpui_kit::{Focusable as _, VisualTestContext};
 
         cx.update(gpui_kit::init);
         let dir = temp_dir("notebook");
@@ -3299,6 +3307,20 @@ Binary files a/logo.png and b/logo.png differ
         let file = path.clone();
         let (view, cx) =
             cx.add_window_view(move |window, cx| super::FileView::open(file, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
+        // PaneItem keeps the handle it got when the file opened.
+        let tab = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        let reactivate = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.blur(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(window.focused(cx).is_none());
+                tab.focus(window, cx);
+            });
+            cx.run_until_parked();
+        };
         assert_eq!(text(&view, cx).as_deref(), Some(empty));
         let editor = view.read_with(cx, |view, _| match &view.body {
             super::Body::Code(editor) => editor.clone(),
@@ -3306,6 +3328,12 @@ Binary files a/logo.png and b/logo.png differ
         });
         cx.update(|window, cx| {
             view.update(cx, |view, cx| view.toggle_notebook(window, cx));
+        });
+        cx.run_until_parked();
+        reactivate(cx);
+        cx.update(|window, cx| {
+            assert!(view.read(cx).focus.is_focused(window));
+            assert!(!editor.focus_handle(cx).is_focused(window));
             super::replace_buffer(&editor, draft.into(), window, cx);
             editor.update(cx, |_, cx| cx.emit(super::InputEvent::Change));
         });
@@ -3345,6 +3373,9 @@ Binary files a/logo.png and b/logo.png differ
             });
         });
         assert_eq!(text(&view, cx).as_deref(), Some(empty));
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        reactivate(cx);
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
         let _ = fs::remove_dir_all(&dir);
     }
 
