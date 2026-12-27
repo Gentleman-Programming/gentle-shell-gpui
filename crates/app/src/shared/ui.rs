@@ -1128,9 +1128,14 @@ pub struct TooltipBounds {
 const TOOLTIP_MARGIN_REMS: f32 = 0.75;
 
 /// The box a gpui-component `Tooltip` draws inside `drawn`, the element its
-/// view returns, at `rem_size`.
-pub fn tooltip_box(drawn: Bounds<Pixels>, rem_size: Pixels) -> Bounds<Pixels> {
-    let margin = rem_size.as_f32() * TOOLTIP_MARGIN_REMS;
+/// view returns, at `rem_size` and `scale` device pixels per logical px.
+/// GPUI lays the margin out rounded to device pixels, half toward zero
+/// (gpui 0.3.0 `util.rs` `round_to_device_pixel`, applied by `taffy.rs`
+/// `to_taffy` before layout), so the box starts exactly that far inside.
+pub fn tooltip_box(drawn: Bounds<Pixels>, rem_size: Pixels, scale: f32) -> Bounds<Pixels> {
+    let authored = rem_size.as_f32() * TOOLTIP_MARGIN_REMS * scale;
+    // Half toward zero for a positive length: 22.5 -> 22, 22.6 -> 23.
+    let margin = (authored - 0.5).ceil().max(0.) / scale;
     let width = (drawn.size.width.as_f32() - 2. * margin).max(0.);
     let height = (drawn.size.height.as_f32() - 2. * margin).max(0.);
     Bounds::new(
@@ -1173,7 +1178,7 @@ impl Render for MeasuredTooltip {
                 move |drawn, window, _| {
                     record(TooltipBounds {
                         drawn,
-                        visible: tooltip_box(drawn, window.rem_size()),
+                        visible: tooltip_box(drawn, window.rem_size(), window.scale_factor()),
                         radius,
                     })
                 },
@@ -3042,9 +3047,9 @@ mod tooltip_tests {
         let drawn = Bounds::new(point(px(700.), px(90.)), size(px(110.), px(48.)));
         let at =
             |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
-        assert_eq!(tooltip_box(drawn, px(16.)), at(712., 102., 86., 24.));
+        assert_eq!(tooltip_box(drawn, px(16.), 1.), at(712., 102., 86., 24.));
         // At 150 % the margin grows with the rem.
-        assert_eq!(tooltip_box(drawn, px(24.)), at(718., 108., 74., 12.));
+        assert_eq!(tooltip_box(drawn, px(24.), 1.), at(718., 108., 74., 12.));
     }
 
     struct Host {
@@ -3072,6 +3077,23 @@ mod tooltip_tests {
                     .child(self.tip.clone().unwrap()),
             )
         }
+    }
+
+    /// GPUI rounds the tooltip's margin to device pixels before layout (half
+    /// toward zero), so its box starts that rounded margin inside: at rem 24
+    /// and scale 1.25, 18 px is 22.5 device px, laid out as 22.
+    #[test]
+    fn the_tooltip_box_uses_the_margin_gpui_lays_out() {
+        let drawn = Bounds::new(point(px(100.), px(50.)), size(px(120.), px(80.)));
+        let inset = 22. / 1.25;
+        let expected = Bounds::new(
+            point(px(100. + inset), px(50. + inset)),
+            size(px(120. - 2. * inset), px(80. - 2. * inset)),
+        );
+        assert_eq!(tooltip_box(drawn, px(24.), 1.25), expected);
+        // At whole scales nothing is rounded away.
+        let at_two = tooltip_box(drawn, px(16.), 2.);
+        assert_eq!(at_two.origin, point(px(112.), px(62.)));
     }
 
     /// What a tooltip reports as visible is its box (content, padding and

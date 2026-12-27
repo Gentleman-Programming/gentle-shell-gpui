@@ -225,10 +225,16 @@ impl NativeView {
         })
     }
 
-    pub(super) fn place(&mut self, window: &Window, bounds: Bounds<Pixels>, visible: bool) {
+    /// Says why when the hole a new size needs can't be cut again.
+    pub(super) fn place(
+        &mut self,
+        window: &Window,
+        bounds: Bounds<Pixels>,
+        visible: bool,
+    ) -> Result<(), String> {
         let scale = window.scale_factor();
         if self.placed == Some((bounds, scale.to_bits(), visible)) {
-            return;
+            return Ok(());
         }
         let resized = self
             .placed
@@ -238,12 +244,12 @@ impl NativeView {
         let _ = self.webview.set_bounds(x11_rect(bounds, scale));
         self.placed = Some((bounds, scale.to_bits(), visible));
         // The shape is as big as the page was: a resized one needs a new one.
-        if resized
-            && self.hole.is_some()
-            && let Err(error) = self.cut_hole()
-        {
-            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip: {error}");
-        }
+        let cut = if resized && self.hole.is_some() {
+            self.cut_hole()
+        } else {
+            Ok(())
+        };
+        cut
     }
 
     /// Cut `hole` (page coordinates, logical px) out of the page, or close

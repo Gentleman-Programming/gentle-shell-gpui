@@ -63,8 +63,11 @@ pub struct WebSurface {
     /// Where the native view is cut open, in the page's own coordinates (see
     /// [`Self::set_hole`]).
     hole: Option<Hole>,
-    /// The native view could not cut `hole`: it hides instead until the hole
-    /// is gone.
+    /// The hole the native view really has: `hole` once cut, or the previous
+    /// one while closing it failed (that one is retried, the page hidden).
+    hole_applied: Option<Hole>,
+    /// The native view could not cut `hole` (or close the one it has): it
+    /// hides instead until that succeeds or the hole is gone.
     hole_refused: bool,
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
@@ -79,6 +82,10 @@ pub struct WebSurface {
     /// refuses them, as a system without the API would.
     #[cfg(test)]
     pub(crate) holes: (usize, bool),
+    /// The size the recorded native view was last placed at: a new one
+    /// re-cuts the hole, as a real view does.
+    #[cfg(test)]
+    placed_size: Option<gpui_kit::Size<Pixels>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -131,6 +138,7 @@ impl WebSurface {
             live: false,
             covered: false,
             hole: None,
+            hole_applied: None,
             hole_refused: false,
             hidden: false,
             view: None,
@@ -138,6 +146,8 @@ impl WebSurface {
             placements: None,
             #[cfg(test)]
             holes: (0, false),
+            #[cfg(test)]
+            placed_size: None,
             creating: false,
             failed: None,
             _pump: None,
@@ -208,6 +218,7 @@ impl WebSurface {
         if self.profile != profile {
             self.profile = profile;
             self.view = None;
+            self.hole_applied = None;
             self._pump = None;
             self.failed = None;
             cx.notify();
@@ -357,22 +368,32 @@ impl WebSurface {
     /// reaches the native view, so this may be called every frame. A system
     /// that can't cut the hole hides the page instead while it lasts.
     pub fn set_hole(&mut self, hole: Option<Hole>, cx: &mut Context<Self>) {
-        if self.hole == hole {
+        // A close that failed is retried by the next request for no hole.
+        let closing_failed = hole.is_none() && self.hole_applied.is_some();
+        if self.hole == hole && !closing_failed {
             return;
         }
         self.hole = hole;
-        let made = self.cut_hole();
-        let refused = hole.is_some() && !made;
+        // Nothing to close when the view has no hole.
+        let made = (hole.is_none() && self.hole_applied.is_none()) || self.cut_hole();
+        if made {
+            self.hole_applied = hole;
+        }
         if native::HOLE_NEEDS_FRAME && self.view.is_some() {
             // GPUI draws again what the hole now shows (Linux).
             cx.notify();
         }
+        self.refuse_hole(!made, cx);
+    }
+
+    /// A cut (or close) that failed hides the page, so no missing or stale
+    /// hole shows; one that worked shows it again at the next placement.
+    fn refuse_hole(&mut self, refused: bool, cx: &mut Context<Self>) {
         if refused && let Some(view) = &mut self.view {
             view.conceal();
         }
         if self.hole_refused != refused {
             self.hole_refused = refused;
-            // A page that hid for the hole shows again at the next placement.
             cx.notify();
         }
     }
@@ -409,6 +430,7 @@ impl WebSurface {
             self.park(cx);
         } else {
             self.view = None;
+            self.hole_applied = None;
             self._pump = None;
             self._parking = None;
         }
@@ -432,6 +454,7 @@ impl WebSurface {
             cx.background_executor().timer(PARKED_PAGE_IDLE).await;
             let _ = this.update(cx, |surface, cx| {
                 if surface.hidden && surface.view.take().is_some() {
+                    surface.hole_applied = None;
                     surface._pump = None;
                     cx.notify();
                 }
@@ -451,10 +474,24 @@ impl WebSurface {
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
+            // A resized view re-cuts its hole, as `NativeView::place` does.
+            if self
+                .placed_size
+                .replace(bounds.size)
+                .is_some_and(|s| s != bounds.size)
+                && self.hole.is_some()
+                && !self.cut_hole()
+            {
+                self.refuse_hole(true, cx);
+            }
             return;
         }
         if let Some(view) = &mut self.view {
-            view.place(window, bounds, visible);
+            // A hole re-cut for a new size that fails hides the page, as
+            // `set_hole` does.
+            if !made_or_said(view.place(window, bounds, visible)) {
+                self.refuse_hole(true, cx);
+            }
             return;
         }
         self.build(bounds, true, window, cx);
@@ -522,14 +559,17 @@ impl WebSurface {
                             }
                             // Placing it cuts the hole a tooltip over the page
                             // needs, if any (a refusal hides the page).
-                            if surface.hole.is_some() && !made_or_said(view.set_hole(surface.hole))
-                            {
-                                surface.hole_refused = true;
+                            if surface.hole.is_some() {
+                                if made_or_said(view.set_hole(surface.hole)) {
+                                    surface.hole_applied = surface.hole;
+                                } else {
+                                    surface.hole_refused = true;
+                                }
                             }
                             // A parked page gets its size right away; a shown
                             // one is placed by the next frame.
-                            if !shown {
-                                view.place(window, bounds, false);
+                            if !shown && !made_or_said(view.place(window, bounds, false)) {
+                                surface.hole_refused = true;
                             }
                             surface.view = Some(view);
                             // GTK's loop only needs pumping while a view
@@ -838,5 +878,75 @@ mod tests {
         assert!(!place(window), "a page that can't be cut hides");
         surface.update(window, |s, cx| s.set_hole(None, cx));
         assert!(place(window), "and shows again once the tooltip is gone");
+    }
+
+    /// Closing a hole that fails keeps the page hidden (no stale hole shows)
+    /// and is retried by the next request for no hole.
+    #[gpui::test]
+    fn a_failed_close_hides_the_page_and_is_retried(cx: &mut TestAppContext) {
+        let placements: Rc<std::cell::Cell<(usize, bool)>> = Rc::default();
+        let surface = cx.new(|_| {
+            let mut surface = WebSurface::new("http://127.0.0.1:1/".into(), None);
+            surface.placements = Some(placements.clone());
+            surface
+        });
+        let window = cx.add_empty_window();
+        let place = |window: &mut VisualTestContext| {
+            window.update(|window, cx| {
+                surface.update(cx, |s, cx| s.place(rect(0., 0., 400., 300.), window, cx))
+            });
+            placements.get().1
+        };
+        let hole = hole(10., 10., 40., 20., 4.);
+        surface.update(window, |s, cx| s.set_hole(hole, cx));
+        surface.update(window, |s, cx| {
+            s.holes.1 = true;
+            s.set_hole(None, cx);
+        });
+        assert!(
+            !place(window),
+            "a hole that couldn't be closed hides the page"
+        );
+        let tries = surface.read_with(window, |s, _| s.holes.0);
+        surface.update(window, |s, cx| {
+            s.holes.1 = false;
+            s.set_hole(None, cx);
+        });
+        assert_eq!(
+            surface.read_with(window, |s, _| s.holes.0),
+            tries + 1,
+            "the close is tried again"
+        );
+        assert!(place(window), "and the page shows once it is closed");
+        surface.update(window, |s, cx| s.set_hole(None, cx));
+        assert_eq!(
+            surface.read_with(window, |s, _| s.holes.0),
+            tries + 1,
+            "nothing left to close"
+        );
+    }
+
+    /// A hole re-cut for a new page size that fails hides the page, as a
+    /// refused cut does, instead of leaving it shown without its hole.
+    #[gpui::test]
+    fn a_failed_recut_on_resize_hides_the_page(cx: &mut TestAppContext) {
+        let placements: Rc<std::cell::Cell<(usize, bool)>> = Rc::default();
+        let surface = cx.new(|_| {
+            let mut surface = WebSurface::new("http://127.0.0.1:1/".into(), None);
+            surface.placements = Some(placements.clone());
+            surface
+        });
+        let window = cx.add_empty_window();
+        let place = |window: &mut VisualTestContext, w: f32| {
+            window.update(|window, cx| {
+                surface.update(cx, |s, cx| s.place(rect(0., 0., w, 300.), window, cx))
+            });
+            placements.get().1
+        };
+        surface.update(window, |s, cx| s.set_hole(hole(10., 10., 40., 20., 4.), cx));
+        assert!(place(window, 400.));
+        surface.update(window, |s, _| s.holes.1 = true);
+        place(window, 500.);
+        assert!(!place(window, 500.), "the resized page hides");
     }
 }

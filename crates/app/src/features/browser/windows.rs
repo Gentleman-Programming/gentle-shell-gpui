@@ -196,7 +196,13 @@ impl NativeView {
         }
     }
 
-    pub(super) fn place(&mut self, window: &Window, bounds: Bounds<Pixels>, visible: bool) {
+    /// Says why when the hole a new size needs can't be cut again.
+    pub(super) fn place(
+        &mut self,
+        window: &Window,
+        bounds: Bounds<Pixels>,
+        visible: bool,
+    ) -> Result<(), String> {
         let scale = window.scale_factor();
         let mut origin = POINT {
             x: (bounds.origin.x.as_f32() * scale).round() as i32,
@@ -209,7 +215,7 @@ impl NativeView {
         let height = ((bounds.size.height.as_f32() * scale).round() as i32).max(1);
         let key = (origin.x, origin.y, width, height, visible);
         if self.placed == Some(key) {
-            return;
+            return Ok(());
         }
         let resized = self
             .placed
@@ -240,12 +246,12 @@ impl NativeView {
         }
         self.placed = Some(key);
         // The region is as big as the popup was: a resized one needs a new one.
-        if resized
-            && self.hole.is_some()
-            && let Err(error) = self.cut_hole()
-        {
-            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip: {error}");
-        }
+        let cut = if resized && self.hole.is_some() {
+            self.cut_hole()
+        } else {
+            Ok(())
+        };
+        cut
     }
 
     /// Cut `hole` (page coordinates, logical px) out of the page, or close

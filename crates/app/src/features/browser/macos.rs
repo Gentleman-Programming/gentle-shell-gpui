@@ -131,7 +131,13 @@ impl NativeView {
         }
     }
 
-    pub(super) fn place(&mut self, _window: &Window, bounds: Bounds<Pixels>, visible: bool) {
+    /// Says why when the hole a new size needs can't be cut again.
+    pub(super) fn place(
+        &mut self,
+        _window: &Window,
+        bounds: Bounds<Pixels>,
+        visible: bool,
+    ) -> Result<(), String> {
         // In full screen the page fills WebKit's window: sizing it here would
         // shrink it there. A call that hides it takes it out, as `conceal`
         // does; the last one that shows it is applied when WebKit is done.
@@ -151,10 +157,10 @@ impl NativeView {
                 });
             }
             self.placed = None;
-            return;
+            return Ok(());
         }
         if self.placed == Some((bounds, visible)) {
-            return;
+            return Ok(());
         }
         let resized = self
             .placed
@@ -163,17 +169,17 @@ impl NativeView {
         Self::attach(&self.webview, self.host);
         let _ = self.webview.set_bounds(super::logical_rect(bounds));
         // The mask is as big as the page was: a resized page needs a new one.
-        if resized
-            && self.hole.is_some()
-            && let Err(error) = self.cut_hole()
-        {
-            eprintln!("gentle-shell-gpui: the page could not be cut open for a tooltip: {error}");
-        }
+        let cut = if resized && self.hole.is_some() {
+            self.cut_hole()
+        } else {
+            Ok(())
+        };
         let _ = self.webview.set_visible(visible);
         if !visible {
             give_keyboard_to(self.host);
         }
         self.placed = Some((bounds, visible));
+        cut
     }
 
     /// Cut `hole` (page coordinates, points) out of the page, or close the
