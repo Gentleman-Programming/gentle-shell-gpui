@@ -961,6 +961,7 @@
   "session.attachments.remote_moved_on": "No se adjuntó {name}: esta pestaña pasó a otra conversación mientras se subía.",
   "session.attachments.remote_no_path": "No se pudo subir {name} a {machine}: el servidor no devolvió una ruta.",
   "session.attachments.remote_not_connected": "No se pudo subir {name} a {machine}: no hay conexión con la máquina.",
+  "session.attachments.remote_silent": "la máquina no respondió a tiempo",
   "session.attachments.remote_too_large": "{name} no cabe: los archivos subidos a {machine} pueden pesar hasta 15 MB.",
   "session.builtins.bug": "Prepara un informe de error (descripción opcional)",
   "session.builtins.changelog": "Recorre las notas de la versión en Configuración",

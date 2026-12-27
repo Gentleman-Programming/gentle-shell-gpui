@@ -258,7 +258,8 @@ const FILES_HEADER: &str = "Attached files:";
 /// [`with_files`] wrote comes out (the message's last lines, a `- ` path per
 /// line, after a blank line or at its very start). Anything else — a text
 /// that mentions the header, a block that is not last, a line without `- ` —
-/// stays in the body. The body has no trailing blank lines.
+/// stays in the body. The body has no trailing blank lines. A path comes
+/// without the machine it was marked with ([`without_machine`]).
 pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     let trimmed = message.trim_end();
     // Line starts, so the block's lines and the body stay slices of `trimmed`.
@@ -277,7 +278,7 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     while ix > 0 {
         let text = line(ix - 1);
         match text.strip_prefix("- ").filter(|path| !path.is_empty()) {
-            Some(path) => files.push(path),
+            Some(path) => files.push(without_machine(path)),
             None => break,
         }
         ix -= 1;
@@ -297,6 +298,17 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     };
     files.reverse();
     (body, files)
+}
+
+/// A `path` of the block without the ` (on machine)` [`with_files`] marks an
+/// uploaded file's with. Those are absolute, on a machine of any system, so a
+/// relative path is whole.
+fn without_machine(path: &str) -> &str {
+    let absolute = path.starts_with(['/', '\\']) || path.get(1..3) == Some(":\\");
+    match path.rsplit_once(" (on ") {
+        Some((file, machine)) if absolute && machine.ends_with(')') => file,
+        _ => path,
+    }
 }
 
 /// The note Pi ends a message with for an image it made smaller.
@@ -798,12 +810,31 @@ mod tests {
         assert_eq!(split_files(&message).0, "look");
         assert_eq!(
             split_files(&message).1,
-            vec![
-                "src/main.rs",
-                "/srv/gentle/uploads/s1/abc/report.pdf (on studio)",
-            ]
+            vec!["src/main.rs", "/srv/gentle/uploads/s1/abc/report.pdf"]
         );
         assert_eq!(typed(&message), "look");
+    }
+
+    /// What shows a sent file (its tile, a preview) gets its path, without
+    /// the machine the agent is told of; a relative path is never a remote
+    /// file's, so its name stays whole.
+    #[test]
+    fn a_sent_remote_file_reads_without_its_machine() {
+        for (path, shown) in [
+            ("/up/1/report.pdf (on studio)", "/up/1/report.pdf"),
+            (r"C:\up\1\report.pdf (on the pc)", r"C:\up\1\report.pdf"),
+            ("/up/a (on b)/c.pdf (on studio)", "/up/a (on b)/c.pdf"),
+            (
+                "/Users/me/plan (on hold).pdf",
+                "/Users/me/plan (on hold).pdf",
+            ),
+            ("docs/plan (on hold)", "docs/plan (on hold)"),
+        ] {
+            let message = format!("look\n\nAttached files:\n- {path}");
+            assert_eq!(split_files(&message), ("look", vec![shown]));
+        }
+        let only = "Attached files:\n- /up/1/report.pdf (on studio)";
+        assert_eq!(summary(only), "report.pdf");
     }
 
     /// A remote file lives on its host: it is never checked against this

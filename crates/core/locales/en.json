@@ -961,6 +961,7 @@
   "session.attachments.remote_moved_on": "{name} was not attached: this tab went on to another conversation while it uploaded.",
   "session.attachments.remote_no_path": "Could not upload {name} to {machine}: the server returned no path.",
   "session.attachments.remote_not_connected": "Could not upload {name} to {machine}: no connection to the machine.",
+  "session.attachments.remote_silent": "the machine didn't answer in time",
   "session.attachments.remote_too_large": "{name} doesn’t fit: files uploaded to {machine} can be up to 15 MB.",
   "session.builtins.bug": "Prepare a bug report (optional description)",
   "session.builtins.changelog": "Browse release notes in Configuration",

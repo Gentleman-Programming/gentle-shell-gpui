@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use gpui_kit::component::input::{BufferPoint, DisplayPoint, InlineToken, Position, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -19,6 +20,11 @@ use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
 use gentle_core::composer_rows;
+
+/// How long a machine has to keep a file: up to 15 MB must reach it first, over
+/// a link that may be slow. As long as one sent from the phone has (the
+/// server's `FILE_DEADLINE`).
+const UPLOAD_WAIT: Duration = Duration::from_secs(120);
 
 /// What a `!` shell command still carrying a file or an image is told: no
 /// shell answer would show the attachment.
@@ -230,10 +236,10 @@ impl SessionView {
         .detach();
     }
 
-    /// Whether a file still uploads, which a message would go without; the
-    /// user is told so.
+    /// Whether a file of this conversation still uploads, which a message
+    /// would go without; the user is told so.
     fn waits_for_upload(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let waits = self.uploading > 0;
+        let waits = self.uploading.contains(&self.conversation());
         if waits {
             let why = language::text(cx, "session.submit.uploading")
                 .replace("{machine}", self.remote_machine().unwrap_or_default());
@@ -706,30 +712,31 @@ impl SessionView {
         let cwd = self.cwd.clone();
         let backend = self.runs_on.clone();
         let machine = self.remote_machine().unwrap_or_default().to_string();
+        let silent = language::text(cx, "session.attachments.remote_silent");
         let conversation = self.conversation();
-        self.uploading += 1;
+        self.uploading.push(conversation);
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
-        let loading = cx.background_executor().spawn(async move {
-            paths
-                .iter()
-                .map(|path| attachments::prepare_remote(path, &cwd, backend.as_ref()))
-                .collect::<Vec<_>>()
-        });
         cx.spawn_in(window, async move |this, cx| {
-            let prepared = loading.await;
+            // Each with the name of its file.
             let mut loaded = Vec::new();
             let mut errors = Vec::new();
-            for result in prepared {
-                let prepared = match result {
+            for path in paths {
+                let called = attachments::file_name(&path);
+                // Read when its turn comes: they don't all wait in memory.
+                let (cwd, backend) = (cwd.clone(), backend.clone());
+                let prepared = cx.background_executor().spawn(async move {
+                    attachments::prepare_remote(&path, &cwd, backend.as_ref())
+                });
+                let prepared = match prepared.await {
                     Ok(prepared) => prepared,
                     Err(rejection) => {
-                        loaded.push(Err(rejection));
+                        loaded.push((called, Err(rejection)));
                         continue;
                     }
                 };
                 match prepared {
-                    attachments::RemotePrepared::Loaded(item) => loaded.push(Ok(item)),
+                    attachments::RemotePrepared::Loaded(item) => loaded.push((called, Ok(item))),
                     attachments::RemotePrepared::TooLarge { name } => {
                         errors.push(attachments::RemoteError::TooLarge { name })
                     }
@@ -753,22 +760,26 @@ impl SessionView {
                             drop(session);
                             answer.await
                         });
-                        match answer.await {
+                        let deadline = cx.background_executor().timer(UPLOAD_WAIT);
+                        let too_long = async {
+                            deadline.await;
+                            Err(anyhow!(silent.clone()))
+                        };
+                        match smol::future::or(answer, too_long).await {
                             Ok(response) => match response.data["path"]
                                 .as_str()
                                 .filter(|path| !path.is_empty())
                             {
                                 Some(path) => {
                                     let path = PathBuf::from(path);
-                                    loaded.push(Ok(attachments::Loaded::File(
-                                        attachments::AttachedFile {
-                                            name,
-                                            canonical: path.clone(),
-                                            path,
-                                            bytes,
-                                            remote: Some(machine.clone()),
-                                        },
-                                    )));
+                                    let file = attachments::AttachedFile {
+                                        name,
+                                        canonical: path.clone(),
+                                        path,
+                                        bytes,
+                                        remote: Some(machine.clone()),
+                                    };
+                                    loaded.push((called, Ok(attachments::Loaded::File(file))));
                                 }
                                 None => errors.push(attachments::RemoteError::MissingPath { name }),
                             },
@@ -781,22 +792,24 @@ impl SessionView {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.uploading -= 1;
-                if this.conversation() != conversation {
-                    loaded.retain(|item| match item {
-                        Ok(attachments::Loaded::File(file)) => {
-                            let name = file.name.clone();
-                            errors.push(attachments::RemoteError::MovedOn { name });
-                            false
+                if let Some(at) = this.uploading.iter().position(|of| *of == conversation) {
+                    this.uploading.swap_remove(at);
+                }
+                let moved_on = this.conversation() != conversation;
+                let mut kept = Vec::new();
+                for (name, item) in loaded {
+                    match item {
+                        Ok(_) if moved_on => {
+                            errors.push(attachments::RemoteError::MovedOn { name })
                         }
-                        _ => true,
-                    });
+                        item => kept.push(item),
+                    }
                 }
                 let warnings = errors
                     .into_iter()
                     .map(|error| error.warning(cx, &machine))
                     .collect();
-                this.attach_with_warnings(loaded, warnings, window, cx);
+                this.attach_with_warnings(kept, warnings, window, cx);
             });
         })
         .detach();

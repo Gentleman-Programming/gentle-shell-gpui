@@ -287,7 +287,7 @@ fn a_connection_that_ends_refuses_the_file(cx: &mut TestAppContext) {
     played.play(&view, cx, &unanswered_uploads, |_, cx| warnings(cx) == 1);
     view.read_with(cx, |view, _| {
         assert!(view.files.is_empty());
-        assert_eq!(view.uploading, 0, "Enter isn't held any more");
+        assert!(view.uploading.is_empty(), "Enter isn't held any more");
     });
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -329,6 +329,131 @@ fn a_tab_on_another_conversation_does_not_get_the_file(cx: &mut TestAppContext) 
     answer_upload(&upload, None, &view, &mut played, cx);
     assert!(view.read_with(cx, |view, _| view.files.is_empty()));
     assert_eq!(warnings(cx), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nor the images dropped with it.
+#[gpui::test]
+fn a_tab_on_another_conversation_does_not_get_the_images_of_the_drop(cx: &mut TestAppContext) {
+    let dir = temp_dir("moved-on-image");
+    let (shot, notes) = (dir.join("shot.png"), dir.join("one.txt"));
+    std::fs::write(&shot, PNG).unwrap();
+    std::fs::write(&notes, b"notes").unwrap();
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.attach_paths(vec![shot, notes], window, cx)
+    });
+    let upload = play_until_uploading("one.txt", &view, &mut played, cx);
+    view.update(cx, |view, cx| {
+        view.replace_session(json!({"type": "new_session"}), cx)
+    });
+    answer_upload(&upload, None, &view, &mut played, cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.attachments.is_empty() && view.files.is_empty());
+    });
+    assert_eq!(composer_text(&view, cx), "");
+    assert_eq!(warnings(cx), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A new conversation doesn't wait for the files of the one the tab left, and
+/// the end of those doesn't let it send without its own.
+#[gpui::test]
+fn a_new_conversation_waits_only_for_its_own_uploads(cx: &mut TestAppContext) {
+    let dir = temp_dir("own-uploads");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let old = start_upload(&dir, "old.txt", &view, &mut played, cx);
+    view.update(cx, |view, cx| {
+        view.replace_session(json!({"type": "new_session"}), cx)
+    });
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        !requests(played, "new_session").is_empty()
+    });
+    let switch = requests(&played, "new_session")[0].clone();
+    let answer = relay_response(&switch, "new_session", json!({"cancelled": false}), None);
+    played.session.deliver(&answer);
+    played.play(&view, cx, &unanswered_uploads, |_, _| true);
+
+    type_text(&view, cx, "look");
+    press_enter(&view, cx);
+    assert_eq!(warnings(cx), 0, "nothing holds it");
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        requests(played, "prompt")
+            .iter()
+            .any(|sent| sent["command"]["message"] == "look")
+    });
+
+    let new = start_upload(&dir, "new.txt", &view, &mut played, cx);
+    answer_upload(&old, None, &view, &mut played, cx);
+    type_text(&view, cx, "and this");
+    let told = warnings(cx);
+    press_enter(&view, cx);
+    assert_eq!(warnings(cx), told + 1, "its own still uploads");
+    assert_eq!(composer_text(&view, cx), "and this");
+    answer_upload(&new, None, &view, &mut played, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.files.len()), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A host that never answers holds Enter for two minutes a file, no more;
+/// what it answers later is no one's.
+#[gpui::test]
+fn a_host_that_never_answers_refuses_the_file(cx: &mut TestAppContext) {
+    let dir = temp_dir("silent");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let upload = start_upload(&dir, "one.txt", &view, &mut played, cx);
+    cx.executor().advance_clock(Duration::from_secs(119));
+    cx.run_until_parked();
+    assert_eq!(warnings(cx), 0);
+    type_text(&view, cx, "look");
+    press_enter(&view, cx);
+    assert_eq!(warnings(cx), 1, "it still uploads");
+
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(warnings(cx), 2, "the file is refused");
+    let late = relay_response(&upload, "save_file", json!({"path": HOST_PATH}), None);
+    played.session.deliver(&late);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.files.is_empty()));
+    press_enter(&view, cx);
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        !requests(played, "prompt").is_empty()
+    });
+    assert_eq!(prompt_request(&played)["command"]["message"], "look");
+    assert_eq!(warnings(cx), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each file of a drop is read when its turn to upload comes, so they don't
+/// all wait in memory.
+#[gpui::test]
+fn a_file_is_read_when_its_turn_comes(cx: &mut TestAppContext) {
+    let dir = temp_dir("turns");
+    let paths = [dir.join("one.txt"), dir.join("two.txt")];
+    for path in &paths {
+        std::fs::write(path, b"at first").unwrap();
+    }
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.attach_paths(paths.to_vec(), window, cx)
+    });
+    let first = play_until_uploading("one.txt", &view, &mut played, cx);
+    std::fs::write(&paths[1], b"by its turn").unwrap();
+    let answer = relay_response(&first, "save_file", json!({"path": "/up/1/one.txt"}), None);
+    played.session.deliver(&answer);
+    let second = play_until_uploading("two.txt", &view, &mut played, cx);
+    assert_eq!(second["command"]["data"], STANDARD.encode(b"by its turn"));
+    answer_upload(&second, None, &view, &mut played, cx);
+    let names = view.read_with(cx, |view, _| {
+        let names = view.files.iter().map(|file| file.name.clone());
+        names.collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["one.txt", "two.txt"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
