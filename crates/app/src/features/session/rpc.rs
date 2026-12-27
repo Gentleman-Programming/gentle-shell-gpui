@@ -1582,7 +1582,7 @@ impl SessionView {
                             // Pi answers `abort` once its turn has ended, maybe
                             // before this tab has seen that turn end: a new
                             // prompt, never a steer.
-                            this.send_prompt_as(queued, Vec::new(), false, cx);
+                            this.send_prompt_as(queued, Vec::new(), false, Vec::new(), cx);
                         } else {
                             // Not asked to send them, or the turn may still run
                             // and a send could steer it: the messages wait in
@@ -1945,16 +1945,31 @@ impl SessionView {
         images: Vec<attachments::Attachment>,
         cx: &mut Context<Self>,
     ) {
+        self.send_quoted_prompt(text, images, Vec::new(), cx);
+    }
+
+    /// [`Self::send_prompt_with`] for a reply that carried `quotes` (already
+    /// in `text`): a prompt the backend turns down gives the cards back.
+    pub(super) fn send_quoted_prompt(
+        &mut self,
+        text: String,
+        images: Vec<attachments::Attachment>,
+        quotes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let steer = self.transcript.running;
-        self.send_prompt_as(text, images, steer, cx);
+        self.send_prompt_as(text, images, steer, quotes, cx);
     }
 
     /// RPC `prompt` with `images`, steering the running turn when `steer`.
+    /// Turned down, it gives `quotes` back as cards unless newer ones wait
+    /// already: those are a later draft, not to be overwritten.
     fn send_prompt_as(
         &mut self,
         text: String,
         images: Vec<attachments::Attachment>,
         steer: bool,
+        quotes: Vec<String>,
         cx: &mut Context<Self>,
     ) {
         let command = attachments::prompt_command(&text, &images, steer);
@@ -1999,6 +2014,10 @@ impl SessionView {
                 this.live.reply_acknowledged();
             } else {
                 this.live.reply_failed();
+                if this.quotes.is_empty() && !quotes.is_empty() {
+                    this.quotes = quotes;
+                    cx.notify();
+                }
             }
             if let Some(id) = capture {
                 let handled = reply.is_some_and(|data| data["disposition"] == "handled");
