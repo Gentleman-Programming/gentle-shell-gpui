@@ -120,49 +120,81 @@ pub enum Deleted {
     Removed { failed: usize, hidden: bool },
 }
 
-/// Delete `text` from the scope where the backend's extension keeps it,
-/// in every store: hidden in both, so it does not reappear from the
-/// other history. Reads and rewrites files: keep it off the UI thread.
+/// Delete `text` in the store this app writes, and hide it in every
+/// store: the other program's files are read, never rewritten. Reads and
+/// rewrites files: keep it off the UI thread.
 pub(super) fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
     let stores = roots::stores();
-    let stores: Vec<&Path> = stores
+    let every: Vec<&Path> = stores
         .roots()
         .iter()
         .map(|roots| roots.store.as_path())
         .collect();
-    delete_stores(&stores, scope, cwd, text)
+    delete_owned(&stores.shell.store, &every, scope, cwd, text)
 }
 
-/// The same over given stores: every store is swept first; a prompt no
-/// store holds is absent and nothing is hidden; otherwise every store
-/// takes the tombstone, `failed` counts every store's failures and
-/// `hidden` says whether every store took it.
+/// The same over given stores, each swept: a prompt no store holds is
+/// absent and nothing is hidden; otherwise every store takes the
+/// tombstone, `failed` counts every store's failures and `hidden` says
+/// whether every store took it (the tests' entry point: a delete from
+/// the panel rewrites one store only).
+#[cfg(test)]
 pub(super) fn delete_stores(stores: &[&Path], scope: Scope, cwd: &Path, text: &str) -> Deleted {
     let swept: Vec<store::Sweep> = stores
         .iter()
         .map(|root| store::sweep(root, scope, cwd, text))
         .collect();
-    combine(&swept, stores, text)
+    combine(&swept, &[], stores, text)
+}
+
+/// The same where only `own` is this app's to rewrite: it is swept,
+/// every other store is read to see whether it holds the prompt, and its
+/// files stay as the program that owns them wrote them. The tombstone
+/// still goes to every store that could hold it, so the prompt does not
+/// reappear from the other history.
+pub(super) fn delete_owned(
+    own: &Path,
+    stores: &[&Path],
+    scope: Scope,
+    cwd: &Path,
+    text: &str,
+) -> Deleted {
+    let swept = [store::sweep(own, scope, cwd, text)];
+    let held: Vec<store::Held> = stores
+        .iter()
+        .copied()
+        .filter(|root| *root != own)
+        .map(|root| store::holds(root, scope, cwd, text))
+        .collect();
+    combine(&swept, &held, stores, text)
 }
 
 /// The same over one store (the tests' entry point; a delete from the
 /// panel always covers both stores).
 #[cfg(test)]
 pub(super) fn delete_from(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Deleted {
-    combine(&[store::sweep(root, scope, cwd, text)], &[root], text)
+    combine(&[store::sweep(root, scope, cwd, text)], &[], &[root], text)
 }
 
-/// What the sweeps of `stores` amount to, with the flow of the extension:
-/// nothing found means nothing to hide; the tombstone always follows a
-/// removal, in every store, and says so when one fails.
-fn combine(swept: &[store::Sweep], stores: &[&Path], text: &str) -> Deleted {
-    if swept
+/// What the sweeps and the readings amount to, with the flow of the
+/// extension: nothing swept and nothing held means nothing to hide; the
+/// tombstone always follows, in every store, and says so when one fails.
+/// A store that could not be read is counted like one that could not be
+/// rewritten.
+fn combine(swept: &[store::Sweep], held: &[store::Held], stores: &[&Path], text: &str) -> Deleted {
+    let unchecked = held
         .iter()
-        .all(|sweep| sweep.removed == 0 && sweep.failed == 0)
-    {
+        .filter(|held| **held == store::Held::Unlisted)
+        .count();
+    let absent = unchecked == 0
+        && swept
+            .iter()
+            .all(|sweep| sweep.removed == 0 && sweep.failed == 0)
+        && held.iter().all(|held| *held == store::Held::No);
+    if absent {
         return Deleted::Absent;
     }
-    let failed = swept.iter().map(|sweep| sweep.failed).sum();
+    let failed = swept.iter().map(|sweep| sweep.failed).sum::<usize>() + unchecked;
     let mut hidden = true;
     for root in stores {
         // Every store takes its tombstone; one that cannot does not keep
@@ -179,12 +211,8 @@ fn combine(swept: &[store::Sweep], stores: &[&Path], text: &str) -> Deleted {
 pub(super) fn compact(cwd: &Path) -> usize {
     let stores = roots::stores();
     let capturing = super::policy::resolve(&stores.shell.config).enabled;
-    let roots: Vec<&Path> = stores
-        .roots()
-        .iter()
-        .map(|roots| roots.store.as_path())
-        .collect();
-    compact_while_capturing(&roots, cwd, capturing)
+    // Only the store this app writes: the other program's files are its own.
+    compact_while_capturing(&[stores.shell.store.as_path()], cwd, capturing)
 }
 
 /// The same over given stores, only while `capturing`.
@@ -549,6 +577,57 @@ mod tests {
         gentle_core::prompt_history::identity::tombstone_key(&store::sha256_hex(
             gentle_core::prompt_history::identity::identity(text).as_bytes(),
         ))
+    }
+
+    #[test]
+    fn a_store_this_app_does_not_rewrite_is_hidden_and_left_as_it_is() {
+        let cwd = folder("a_store_this_app_does_not_rewrite_is_left_alone");
+        let (own, _) = one_store("read-only-own", &cwd, &[("kept a", 1.0)]);
+        let (other, _) = one_store("read-only-other", &cwd, &[("GONE", 1.0), ("kept b", 2.0)]);
+        let before =
+            std::fs::read_to_string(store::project_dir(&other, &cwd).join("read-only-other.jsonl"))
+                .unwrap();
+
+        assert_eq!(
+            delete_owned(&own, &[&own, &other], Scope::Project, &cwd, "gone"),
+            Deleted::Removed {
+                failed: 0,
+                hidden: true
+            },
+            "held by a reading: not absent"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store::project_dir(&other, &cwd).join("read-only-other.jsonl"))
+                .unwrap(),
+            before,
+            "the other program's file is not rewritten"
+        );
+        assert_eq!(
+            [hidden_keys(&own), hidden_keys(&other)],
+            [[tombstone_of("gone")], [tombstone_of("gone")]],
+            "hidden in both"
+        );
+        for dir in [own, other] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_prompt_no_store_holds_is_absent_without_being_swept_elsewhere() {
+        let cwd = folder("a_prompt_no_store_holds_is_absent_without_being_swept_elsewhere");
+        let (own, _) = one_store("absent-own", &cwd, &[("kept a", 1.0)]);
+        let (other, _) = one_store("absent-other", &cwd, &[("kept b", 1.0)]);
+
+        assert_eq!(
+            delete_owned(&own, &[&own, &other], Scope::Project, &cwd, "never sent"),
+            Deleted::Absent
+        );
+        for root in [&own, &other] {
+            assert!(!root.join("hidden.json").exists());
+        }
+        for dir in [own, other] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

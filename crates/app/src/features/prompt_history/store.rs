@@ -496,24 +496,57 @@ pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep 
     };
     let _guard = lock_writes();
     let mut failed = 0;
-    let files = match scope {
-        Scope::Project => listed(&project_dir(root, cwd), &mut failed),
+    let files = files_of(root, scope, cwd, &mut failed);
+    let mut sweep = sweep_unlocked(files, &identity::identity(text));
+    sweep.failed += failed;
+    sweep
+}
+
+/// The files a sweep of `scope` covers: the folder's own, or every folder's
+/// with the global seed and its carries. A folder that cannot be listed
+/// counts in `failed`.
+fn files_of(root: &Path, scope: Scope, cwd: &Path, failed: &mut usize) -> Vec<PathBuf> {
+    match scope {
+        Scope::Project => listed(&project_dir(root, cwd), failed),
         Scope::Global => {
             let (mut files, unlisted) = project_files(root);
-            failed += unlisted;
-            files.extend(carry_paths(root, &mut failed));
+            *failed += unlisted;
+            files.extend(carry_paths(root, failed));
             let seed = root.join(init::GLOBAL_SEED);
             if seed.is_file() {
                 files.push(seed);
             }
             files
         }
-    };
-    let mut sweep = sweep_unlocked(files, &identity::identity(text));
-    sweep.failed += failed;
-    sweep
+    }
 }
 
+/// Whether a store holds a prompt, from a reading alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Held {
+    Yes,
+    No,
+    /// A folder could not be listed: never taken for empty.
+    Unlisted,
+}
+
+/// Whether the store holds `text` in `scope`. Nothing is written: for a
+/// store this app does not rewrite, whose files another program owns.
+pub(super) fn holds(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Held {
+    let mut failed = 0;
+    let files = files_of(root, scope, cwd, &mut failed);
+    if failed > 0 {
+        return Held::Unlisted;
+    }
+    let key = identity::identity(text);
+    let found = files.iter().any(|path| {
+        read_file(path)
+            .entries
+            .iter()
+            .any(|entry| identity::identity(&entry.text) == key)
+    });
+    if found { Held::Yes } else { Held::No }
+}
 #[cfg(test)]
 /// [`sweep_unlocked`] under [`WRITES`].
 fn sweep_paths(paths: Vec<PathBuf>, key: &str) -> Sweep {
@@ -630,12 +663,24 @@ fn trim_torn_tail(path: &Path) {
 /// written atomically and for this user alone. Fails while the file
 /// cannot be trusted, so a hidden prompt never resurfaces.
 pub(super) fn hide(root: &Path, text: &str) -> io::Result<()> {
-    let _lock = lock_store(root)?;
     let mut keys = hidden_list(root)?;
     let key = identity::tombstone_key(&sha256_hex(identity::identity(text).as_bytes()));
     identity::hide_key(&mut keys, key);
+    let _lock = lock_store(root)?;
+    // The extension takes no lock: a tombstone it wrote since the first
+    // read is merged here, under the lock and just before the rename.
+    merge_added(&mut keys, &hidden_list(root)?);
     let written = serde_json::to_string(&keys).unwrap_or_default();
     replace_private(&root.join(HIDDEN), &written)
+}
+
+/// Add to `keys` every key of `latest` it lacks, in `latest`'s order.
+fn merge_added(keys: &mut Vec<String>, latest: &[String]) {
+    for key in latest {
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
 }
 
 /// `hidden.json` as written, oldest first; `Err` when it cannot be read
@@ -1788,6 +1833,26 @@ mod tests {
     }
 
     #[test]
+    fn keys_added_since_a_read_are_merged_in_their_own_order() {
+        let mut keys = vec!["own".to_string(), "first".to_string()];
+
+        merge_added(
+            &mut keys,
+            &[
+                "first".to_string(),
+                "added".to_string(),
+                "later".to_string(),
+            ],
+        );
+
+        assert_eq!(
+            keys,
+            ["own", "first", "added", "later"],
+            "a key read twice stays once, a new one goes to the end"
+        );
+    }
+
+    #[test]
     fn a_hide_waits_for_a_lock_another_process_holds_and_keeps_its_tombstone() {
         let root = temp("held-lock");
         fs::create_dir_all(&root).unwrap();
@@ -1819,10 +1884,10 @@ mod tests {
             fs::read_to_string(root.join(HIDDEN)).unwrap(),
             format!(
                 "[{},{}]",
-                serde_json::to_string(&key_of("other")).unwrap(),
-                serde_json::to_string(&key_of("mine")).unwrap()
+                serde_json::to_string(&key_of("mine")).unwrap(),
+                serde_json::to_string(&key_of("other")).unwrap()
             ),
-            "the hide waited, and both tombstones are kept"
+            "the hide took the lock after the other, and its tombstone is merged"
         );
         fs::remove_dir_all(&root).unwrap();
     }
