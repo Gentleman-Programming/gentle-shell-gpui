@@ -1628,6 +1628,526 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn partial_publication_interrupted_before_local_rename_replays_host_addition(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("partial-interrupted-adoption");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&requests, "make_host").unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home]}),
+            cx,
+        );
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let dir = scratch.0.join("remote");
+        std::fs::write(
+            dir.join(".machines-adopt-123.tmp"),
+            remote_machines::to_text(&[home.clone(), far.clone()]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("machines-shared-pending.json"),
+            json!({"stage":"123", "base":[home], "heard":[home, far]}).to_string(),
+        )
+        .unwrap();
+        scratch.start(cx);
+        let (connection, _) = recorded();
+        let hello = json!({"type":"hello", "version":1, "os":"linux", "host":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(
+                &home.fingerprint,
+                Some(connection),
+                &hello,
+                cx,
+            )
+        });
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home, far]}),
+            cx,
+        );
+        assert_eq!(saved(&scratch), [home, far]);
+    }
+
+    #[gpui_kit::test]
+    fn partial_publication_file_failure_retries_never_adopted_machine(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("partial-file-failure");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&requests, "make_host").unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home]}),
+            cx,
+        );
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let publication = json!({"type":"machines", "host":true, "machines":[home, far]});
+        let blocked = scratch
+            .0
+            .join("remote")
+            .join(format!(".machines.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        answer(&home, publication.clone(), cx);
+        assert_eq!(saved(&scratch), std::slice::from_ref(&home));
+        assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+        std::fs::remove_dir(&blocked).unwrap();
+        answer(&home, publication, cx);
+        assert_eq!(saved(&scratch), [home, far.clone()]);
+        assert!(cx.update(|cx| {
+            get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .any(|m| m.saved.fingerprint == far.fingerprint)
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn partial_publication_local_readd_survives_replay(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("partial-local-readd");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&requests, "make_host").unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home]}),
+            cx,
+        );
+        let other = Other::new(&scratch, "readd-peer");
+        let far = Saved {
+            name: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            port: other.port,
+            fingerprint: other.host.identity().fingerprint(),
+        };
+        let publication = json!({"type":"machines", "host":true, "machines":[home, far]});
+        let blocked = scratch
+            .0
+            .join("remote")
+            .join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        answer(&home, publication.clone(), cx);
+        assert_eq!(saved(&scratch), [home.clone(), far.clone()]);
+        assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+        cx.update(|cx| remove_machine(&far.fingerprint, cx));
+        assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        assert_eq!(saved(&scratch), std::slice::from_ref(&home));
+        assert_eq!(add(&other.link(), cx), None);
+        assert_eq!(saved(&scratch), [home.clone(), far.clone()]);
+        cx.update(|cx| {
+            let remote = get(cx).unwrap();
+            assert!(!remote.forgot_machine(&far.fingerprint));
+            assert_eq!(
+                remote
+                    .machines()
+                    .iter()
+                    .filter(|m| m.saved.fingerprint == far.fingerprint)
+                    .count(),
+                1
+            );
+        });
+        std::fs::remove_dir(&blocked).unwrap();
+        answer(&home, publication, cx);
+        assert_eq!(saved(&scratch), [home, far.clone()]);
+        cx.update(|cx| {
+            let remote = get(cx).unwrap();
+            assert!(!remote.forgot_machine(&far.fingerprint));
+            assert_eq!(
+                remote
+                    .machines()
+                    .iter()
+                    .filter(|m| m.saved.fingerprint == far.fingerprint)
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn partial_publication_transfer_preserves_removal_and_accepts_new_entry(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("partial-transfer");
+        start(&scratch, cx);
+        let (home, from_home) = server("home", "linux", cx);
+        let (next, from_next) = server("next", "linux", cx);
+        save_machines(&scratch, &[home.clone(), next.clone()]);
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&from_home, "make_host").unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home, next]}),
+            cx,
+        );
+        assert_eq!(host(cx), Some(home.fingerprint.clone()));
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let added = Saved::over_ssh(&remote_machines::SshAddress::parse("me@added").unwrap());
+        let dir = scratch.0.join("remote");
+        let blocked = dir.join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home, next, far]}),
+            cx,
+        );
+        assert_eq!(saved(&scratch), [home.clone(), next.clone(), far.clone()]);
+        assert!(dir.join("machines-shared-pending.json").is_file());
+        cx.update(|cx| remove_machine(&far.fingerprint, cx));
+        assert_eq!(saved(&scratch), [home.clone(), next.clone()]);
+        assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        answer(
+            &home,
+            json!({"type":"machines", "host":false, "hostMoved":"ssh://me@next", "machines":[]}),
+            cx,
+        );
+        assert_eq!(host(cx), Some(next.fingerprint.clone()));
+        sent(&from_next, "machines").expect("new host asked for its list");
+        assert!(dir.join("machines-shared-pending.json").is_file());
+        std::fs::remove_dir(&blocked).unwrap();
+        answer(
+            &next,
+            json!({"type":"machines", "host":true, "machines":[home, next, far, added]}),
+            cx,
+        );
+        assert_eq!(saved(&scratch), [home.clone(), next.clone(), added.clone()]);
+        assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        let put = sent(&from_next, "put_machines").expect("merged list to new host");
+        assert_eq!(
+            put["machines"],
+            serde_json::to_value([home, next, added]).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn partial_publication_blocked_destination_renames_restore_pending_and_replay(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for blocked_name in ["machines-shared-pending.json", "machines.json"] {
+            let scratch = Scratch::new("partial-blocked-destination");
+            start(&scratch, cx);
+            let (home, requests) = server("home", "linux", cx);
+            save_machines(&scratch, std::slice::from_ref(&home));
+            cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+            sent(&requests, "make_host").unwrap();
+            answer(
+                &home,
+                json!({"type":"machines", "host":true, "machines":[home]}),
+                cx,
+            );
+            let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+            let added = Saved::over_ssh(&remote_machines::SshAddress::parse("me@added").unwrap());
+            let dir = scratch.0.join("remote");
+            let shared = dir.join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+            std::fs::create_dir(&shared).unwrap();
+            answer(
+                &home,
+                json!({"type":"machines", "host":true, "machines":[home, far]}),
+                cx,
+            );
+            assert_eq!(saved(&scratch), [home.clone(), far.clone()]);
+            cx.update(|cx| remove_machine(&far.fingerprint, cx));
+            assert_eq!(saved(&scratch), std::slice::from_ref(&home));
+            assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+            let pending = dir.join("machines-shared-pending.json");
+            let previous = std::fs::read(&pending).unwrap();
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(dir.join(blocked_name))
+                .unwrap();
+            let publication =
+                json!({"type":"machines", "host":true, "machines":[home, far, added]});
+            answer(&home, publication.clone(), cx);
+            assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+            assert_eq!(saved(&scratch), std::slice::from_ref(&home));
+            assert_eq!(std::fs::read(&pending).unwrap(), previous, "{blocked_name}");
+            assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+            drop(locked);
+            std::fs::remove_dir(&shared).unwrap();
+            answer(&home, publication, cx);
+            assert_eq!(saved(&scratch), [home.clone(), added.clone()]);
+            assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn partial_publication_rename_and_remote_addition_survive_pending_baseline(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("partial-rename-add");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&requests, "make_host").unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home]}),
+            cx,
+        );
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let added = Saved::over_ssh(&remote_machines::SshAddress::parse("me@added").unwrap());
+        let blocked = scratch
+            .0
+            .join("remote")
+            .join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home, far]}),
+            cx,
+        );
+        assert_eq!(saved(&scratch), [home.clone(), far.clone()]);
+        cx.update(|cx| rename_machine(&far.fingerprint, "Renamed", cx))
+            .unwrap();
+        let mut renamed = far.clone();
+        renamed.name = "Renamed".into();
+        let first = sent(&requests, "put_machines").expect("rename sent");
+        assert_eq!(
+            first["machines"],
+            serde_json::to_value([&home, &renamed]).unwrap()
+        );
+        std::fs::remove_dir(&blocked).unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home, far, added]}),
+            cx,
+        );
+        assert_eq!(
+            saved(&scratch),
+            [home.clone(), renamed.clone(), added.clone()]
+        );
+        let put = sent(&requests, "put_machines").expect("merged list sent");
+        assert_eq!(
+            put["machines"],
+            serde_json::to_value([home, renamed, added]).unwrap()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn partial_publication_both_baseline_writes_fail_without_resurrection(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("partial-both-baselines");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&requests, "make_host").unwrap();
+        answer(
+            &home,
+            json!({"type":"machines", "host":true, "machines":[home]}),
+            cx,
+        );
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let publication = json!({"type":"machines", "host":true, "machines":[home, far]});
+        let dir = scratch.0.join("remote");
+        let shared = dir.join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        let pending = dir.join(format!(
+            ".machines-shared-pending.json.{}.tmp",
+            std::process::id()
+        ));
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&pending).unwrap();
+        answer(&home, publication.clone(), cx);
+        assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+        std::fs::remove_dir(&shared).unwrap();
+        std::fs::remove_dir(&pending).unwrap();
+        if saved(&scratch)
+            .iter()
+            .any(|m| m.fingerprint == far.fingerprint)
+        {
+            cx.update(|cx| remove_machine(&far.fingerprint, cx));
+            assert!(cx.update(|cx| get(cx).unwrap().forgot_machine(&far.fingerprint)));
+            answer(&home, publication, cx);
+            assert!(
+                saved(&scratch)
+                    .iter()
+                    .all(|m| m.fingerprint != far.fingerprint),
+                "replayed publication resurrected removed machine"
+            );
+            if let Some(put) = sent(&requests, "put_machines") {
+                assert!(
+                    put["machines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|m| m["fingerprint"] != far.fingerprint)
+                );
+            }
+        } else {
+            assert_eq!(saved(&scratch), [home]);
+            assert_eq!(sent(&requests, "put_machines"), None);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn partial_publication_preserves_local_removal_across_restart(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-first-host-partial-removal");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}}), cx);
+        });
+        recovery_message(&peer, "machines", cx);
+
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        let publication =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]});
+        let blocked = scratch
+            .0
+            .join("remote")
+            .join(format!(".machines-shared.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+        assert_eq!(saved(&scratch), std::slice::from_ref(&far));
+        cx.update(|cx| remove_machine(&far.fingerprint, cx));
+        assert!(saved(&scratch).is_empty());
+        cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+        let pending = scratch.0.join("remote/machines-shared-pending.json");
+        let pending_saved = std::fs::read(&pending).unwrap();
+        std::fs::write(&pending, "invalid JSON").unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        assert!(saved(&scratch).is_empty());
+        cx.update(|cx| {
+            let remote = get(cx).unwrap();
+            assert!(remote.forgot_machine(&far.fingerprint));
+            assert!(remote.machines_error().is_some());
+            assert!(
+                remote
+                    .machines()
+                    .iter()
+                    .all(|m| m.saved.fingerprint != far.fingerprint)
+            );
+        });
+        std::fs::write(&pending, pending_saved).unwrap();
+        for _ in 0..2 {
+            cx.update(|cx| {
+                super::super::super::machines::test_route_from(key, &publication, &source, cx)
+            });
+            assert!(saved(&scratch).is_empty());
+            assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+            cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        }
+
+        // Reload from the same directory into a fresh Machines instance while
+        // the shared-list write is still blocked.
+        scratch.start(cx);
+        assert!(saved(&scratch).is_empty());
+        assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+        cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        let (connection, peer) = recovery_peer();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &host_hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        assert!(saved(&scratch).is_empty());
+        assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+        cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&far.fingerprint)));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        assert!(
+            saved(&scratch).is_empty(),
+            "replayed publication resurrected removed machine"
+        );
+        cx.update(|cx| {
+            let remote = get(cx).unwrap();
+            assert!(
+                remote
+                    .machines()
+                    .iter()
+                    .all(|machine| machine.saved.fingerprint != far.fingerprint)
+            );
+            assert!(remote.forgot_machine(&far.fingerprint));
+        });
+        assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+        let incoming = peer.incoming();
+        let marker = json!({"type":"test_marker"});
+        source.send(&marker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut omitted = false;
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message == marker {
+                    break;
+                }
+                if message["type"] == "put_machines" {
+                    assert!(
+                        !message["machines"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|machine| machine["fingerprint"] == far.fingerprint)
+                    );
+                    omitted = true;
+                }
+            }
+            assert!(Instant::now() < deadline, "marker not received");
+            tick(cx);
+        }
+        assert!(omitted, "the host never received the removal");
+        let empty = json!({"type":"machines", "host":true, "hostMoved":null, "machines":[]});
+        cx.update(|cx| super::super::super::machines::test_route_from(key, &empty, &source, cx));
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        assert_eq!(saved(&scratch), std::slice::from_ref(&far));
+        assert!(removals(&scratch).is_empty());
+        cx.update(|cx| assert!(!get(cx).unwrap().forgot_machine(&far.fingerprint)));
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_failed_publication_retries_only_after_local_edit(
         cx: &mut TestAppContext,
     ) {

@@ -61,6 +61,9 @@ const HOST_FILE: &str = "machines-host";
 /// The host's machine list as this computer last heard it, beside the list.
 const SHARED_FILE: &str = "machines-shared.json";
 
+/// Host list staged before the local list and retained if its baseline save fails.
+const PENDING_SHARED_FILE: &str = "machines-shared-pending.json";
+
 /// The keys of the machines removed here and not added again, beside the
 /// list: saved with each removal, so what the app kept for one goes even
 /// after a restart cut its cleanup short.
@@ -375,7 +378,9 @@ impl Machines {
                         .and_then(|()| std::fs::write(&path, host))
                         .map_err(|error| format!("Couldn't save {}: {error}", path.display()))
                 }
-                None => removed(HOST_FILE).and_then(|()| removed(SHARED_FILE)),
+                None => removed(HOST_FILE)
+                    .and_then(|()| removed(SHARED_FILE))
+                    .and_then(|()| removed(PENDING_SHARED_FILE)),
             };
             if let Err(error) = saved {
                 self.error = Some(error);
@@ -2613,6 +2618,34 @@ fn heard_list(from: &str, list: MachineList, release: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingAdoption {
+    stage: String,
+    base: Vec<Saved>,
+    heard: Vec<Saved>,
+}
+
+fn pending_base(dir: &Path, text: &str) -> Result<Vec<Saved>, String> {
+    let path = dir.join(PENDING_SHARED_FILE);
+    if let Ok(pending) = serde_json::from_str::<PendingAdoption>(text) {
+        if pending.stage.is_empty()
+            || !pending
+                .stage
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!("{} has an invalid stage", path.display()));
+        }
+        let stage = dir.join(format!(".machines-adopt-{}.tmp", pending.stage));
+        return match std::fs::symlink_metadata(&stage) {
+            Ok(_) => Ok(pending.base),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(pending.heard),
+            Err(error) => Err(format!("Couldn't read {}: {error}", stage.display())),
+        };
+    }
+    remote_machines::parse(text).map_err(|error| format!("{} is {error}", path.display()))
+}
+
 /// Take `heard`, the host's list, merged with what changed here since the
 /// host's list was last heard, as this computer's machines: saved as the
 /// copy read at start, the machines gone from it forgotten, the new ones
@@ -2624,7 +2657,26 @@ fn adopt(heard: Vec<Saved>, release: bool, cx: &mut App) {
     let (local, mut base) = match machines.dir.as_deref() {
         Some(dir) => match read(dir, FILE) {
             // Not heard yet, or unreadable: every machine here is kept.
-            Ok(local) => (local, read(dir, SHARED_FILE).unwrap_or_default()),
+            Ok(local) => {
+                let pending = dir.join(PENDING_SHARED_FILE);
+                let base = match std::fs::symlink_metadata(&pending) {
+                    Ok(_) => std::fs::read_to_string(&pending)
+                        .map_err(|error| format!("Couldn't read {}: {error}", pending.display()))
+                        .and_then(|text| pending_base(dir, &text)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(read(dir, SHARED_FILE).unwrap_or_default())
+                    }
+                    Err(error) => Err(format!("Couldn't read {}: {error}", pending.display())),
+                };
+                match base {
+                    Ok(base) => (local, base),
+                    Err(error) => {
+                        machines.error = Some(error);
+                        cx.refresh_windows();
+                        return;
+                    }
+                }
+            }
             Err(error) => {
                 // This computer's list unread: nothing is replaced.
                 machines.error = Some(error);
@@ -2658,7 +2710,95 @@ fn adopt(heard: Vec<Saved>, release: bool, cx: &mut App) {
         list.push(kept.saved.clone());
     }
     let saved = if let Some(dir) = machines.dir.as_deref() {
-        match write(dir, FILE, &list).and_then(|()| write(dir, SHARED_FILE, &heard)) {
+        let pending = dir.join(PENDING_SHARED_FILE);
+        let previous = match std::fs::read_to_string(&pending) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                machines.error = Some(format!("Couldn't read {}: {error}", pending.display()));
+                cx.refresh_windows();
+                return;
+            }
+        };
+        let staged = match stage_text(dir, FILE, &remote_machines::to_text(&list)) {
+            Ok(staged) => staged,
+            Err(error) => {
+                machines.error = Some(error);
+                cx.refresh_windows();
+                return;
+            }
+        };
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+        let (token, adoption) = loop {
+            let token = format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = dir.join(format!(".machines-adopt-{token}.tmp"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(remote_machines::to_text(&list).as_bytes()) {
+                        let _ = std::fs::remove_file(&staged);
+                        let _ = std::fs::remove_file(&path);
+                        machines.error = Some(format!("Couldn't save {}: {error}", path.display()));
+                        cx.refresh_windows();
+                        return;
+                    }
+                    break (token, path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&staged);
+                    machines.error = Some(format!("Couldn't save {}: {error}", path.display()));
+                    cx.refresh_windows();
+                    return;
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&staged);
+        let record = PendingAdoption {
+            stage: token,
+            base: base.clone(),
+            heard: heard.clone(),
+        };
+        if let Err(error) = write_text(
+            dir,
+            PENDING_SHARED_FILE,
+            &serde_json::to_string(&record).unwrap(),
+        ) {
+            let _ = std::fs::remove_file(&adoption);
+            machines.error = Some(error);
+            cx.refresh_windows();
+            return;
+        }
+        if let Err(error) = std::fs::rename(&adoption, dir.join(FILE)) {
+            let rollback = match previous {
+                Some(text) => write_text(dir, PENDING_SHARED_FILE, &text),
+                None => std::fs::remove_file(&pending)
+                    .map_err(|error| format!("Couldn't remove {}: {error}", pending.display())),
+            };
+            let mut message = format!("Couldn't save {}: {error}", dir.join(FILE).display());
+            if let Err(error) = rollback {
+                message.push_str(&format!("; couldn't restore pending baseline: {error}"));
+            } else {
+                let _ = std::fs::remove_file(&adoption);
+            }
+            machines.error = Some(message);
+            cx.refresh_windows();
+            return;
+        }
+        let result = write(dir, SHARED_FILE, &heard).and_then(|()| {
+            std::fs::remove_file(&pending)
+                .map_err(|error| format!("Couldn't save {}: {error}", pending.display()))
+        });
+        match result {
             Ok(()) => true,
             Err(error) => {
                 machines.error = Some(error);
@@ -4058,14 +4198,23 @@ fn write_removed(dir: &Path, removed: &[String]) -> Result<(), String> {
 /// Save `text` in `file` atomically: a temp file renamed over it.
 fn write_text(dir: &Path, file: &str, text: &str) -> Result<(), String> {
     let path = dir.join(file);
-    let temp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&temp, text))
-        .and_then(|()| std::fs::rename(&temp, &path));
-    written.map_err(|e| {
+    let temp = stage_text(dir, file, text)?;
+    std::fs::rename(&temp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+fn stage_text(dir: &Path, file: &str, text: &str) -> Result<PathBuf, String> {
+    let path = dir.join(file);
+    let temp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&temp, text))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("Couldn't save {}: {e}", path.display())
+        })?;
+    Ok(temp)
 }
 
 #[cfg(test)]
