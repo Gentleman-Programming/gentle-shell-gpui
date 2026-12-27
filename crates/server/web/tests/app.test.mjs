@@ -5688,7 +5688,7 @@ test('a thought written whole folds at once, and keeps the focus while its messa
   thinks(stream, 'text_delta', { contentIndex: 1, delta: 'So' });
   await settle();
   const [after] = thoughtRows(root);
-  assert.notEqual(after, before, 'its message was drawn again');
+  assert.equal(after, before, 'the answer goes on beside it');
   assert.equal(document.activeElement, after);
   assert.equal(after.getAttribute('aria-expanded'), 'true');
 });
@@ -5753,6 +5753,29 @@ test('a thought being read when it ends stays open until it is tapped', async (t
 
 test('a thought that ends out of the reader’s sight folds', async (t) => {
   assert.deepEqual(thoughtsOf(await endsAt(t, { top: 650, bottom: 2000 })), [['a long one', 'false']]);
+});
+
+test('a written thought stays in its place while its message goes on, so a press on it is not lost', async (t) => {
+  const { root, stream } = await midThought(t, 'why');
+  thinks(stream, 'thinking_end', { content: 'why' });
+  await settle();
+  const [row] = thoughtRows(root);
+  let moves = 0;
+  let parent = row.parent;
+  Object.defineProperty(row, 'parent', { get: () => parent, set: (to) => { moves++; parent = to; } });
+  const goesOn = async (type, extra) => { thinks(stream, type, extra); await settle(); };
+  await goesOn('text_delta', { contentIndex: 1, delta: 'So ' });
+  await goesOn('text_delta', { contentIndex: 1, delta: 'then.' });
+  await goesOn('thinking_delta', { contentIndex: 2, delta: 'but' });
+  await goesOn('thinking_delta', { contentIndex: 2, delta: ' wait' });
+  assert.equal(textOf(classed(root, 'say')[0]), 'ThoughtwhySo then.Thinking…but wait');
+  const content = [{ type: 'thinking', thinking: 'why' }, { type: 'text', text: 'So then.' }, { type: 'thinking', thinking: 'but wait' }, { type: 'text', text: 'No.' }];
+  stream.fire('record', { type: 'message_end', message: { role: 'assistant', content } });
+  await settle();
+  assert.equal(textOf(classed(root, 'say')[0]), 'ThoughtwhySo then.Thoughtbut waitNo.');
+  assert.equal(thoughtRows(root)[0], row);
+  assert.equal(moves, 0);
+  assert.ok(row.isConnected);
 });
 
 test('thoughts and text show in the order they were written, and hidden thoughts leave the text as one', async (t) => {

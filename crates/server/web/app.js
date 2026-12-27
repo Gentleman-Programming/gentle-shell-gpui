@@ -3822,6 +3822,26 @@ function focusThought(region, key) {
   if (key) [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key)?.focus({ preventScroll: true });
 }
 
+// Draws a message (`was`) as `node` has it, leaving in place the thoughts that
+// didn't change: a button taken out of the page between a press and its
+// release, even to be put back, gets no click.
+function redrawSay(was, node) {
+  const same = (a, b) => a.classList.contains('thought') && a.textContent === b.textContent
+    && ['data-key', 'aria-expanded'].every((name) => a.getAttribute(name) === b.getAttribute(name));
+  const drawn = [...was.children];
+  let at = 0;
+  for (const el of [...node.children]) {
+    const kept = drawn.findIndex((each, i) => i >= at && same(each, el));
+    if (kept < 0) {
+      was.insertBefore(el, drawn[at] ?? null);
+      continue;
+    }
+    for (const gone of drawn.slice(at, kept)) gone.remove();
+    at = kept + 1;
+  }
+  for (const gone of drawn.slice(at)) gone.remove();
+}
+
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
 // One sent by reference is fetched with `fetchImage` once (every draw waits
 // on the same fetch) and kept on the image.
@@ -5053,11 +5073,14 @@ export function conversation(machineId, sessionId) {
       }
       tx.querySelector(':scope > .line.first')?.remove();
       for (const item of c.dirty) {
-        const node = renderItem(item, expanded, rctx);
+        let node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
           keepRead(item.el, node);
           const focused = focusedThought(item.el);
-          item.el.replaceWith(node);
+          if (item.el.classList.contains('say') && node.classList.contains('say')) {
+            redrawSay(item.el, node);
+            node = item.el;
+          } else item.el.replaceWith(node);
           focusThought(node, focused);
         } else {
           tx.append(node);
