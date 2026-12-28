@@ -122,6 +122,16 @@ impl Workspace {
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
+    /// The card that shows `url` to the user. One in the split of a tab isn't
+    /// on the Command center, which stays: the page gets a card beside it.
+    fn stage_in_sight(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+        self.stages
+            .iter()
+            .filter(|stage| self.home.is_none() || stage.panel.read(cx).pane().is_none())
+            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .map(|stage| (stage.id, stage.panel.clone()))
+    }
+
     /// Show a page in its own card. `reveal` is false for pages an agent
     /// opened (a dev server's URL, `gentle-open`): those wait in the tray. A
     /// page that is already open (the design canvas too) reuses its card;
@@ -134,7 +144,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, entity)) = self.stage_for(&url, cx) {
+        let found = if reveal {
+            self.stage_in_sight(&url, cx)
+        } else {
+            self.stage_for(&url, cx)
+        };
+        if let Some((id, entity)) = found {
             if !entity.read(cx).is_design() {
                 entity.update(cx, |panel, cx| panel.navigate(url, None, cx));
             }
@@ -279,7 +294,7 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
+                        BrowserEvent::OpenAddress(url) => match this.stage_in_sight(url, cx) {
                             // Another card shows it: a blank card gives way,
                             // a page keeps its own.
                             Some((existing, _)) if existing != id => {
@@ -392,11 +407,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn maximized_browser(&self, cx: &mut App) -> Option<Entity<BrowserPanel>> {
+    pub(super) fn maximized_browser(&mut self, cx: &mut App) -> Option<Entity<BrowserPanel>> {
         let location = (self.current, self.tab().map(|t| t.id));
-        for stage in &self.stages {
+        for stage in &mut self.stages {
             if stage.shown && stage.panel.read(cx).is_maximized() {
                 if stage.maximized_in.is_some_and(|origin| origin != location) {
+                    // While the window draws, nobody is told that it changed.
+                    stage.maximized_in = None;
                     stage.panel.update(cx, |panel, cx| panel.restore(cx));
                 } else {
                     return Some(stage.panel.clone());
@@ -497,18 +514,6 @@ impl Workspace {
             title: panel.title(cx),
             maximized: panel.is_maximized(),
             docked: panel.pane().is_some() || stage.docked(cx),
-        })
-    }
-
-    /// Whether a shown card fills the window, over the panes. A card docked
-    /// again keeps its maximized flag but draws in its column.
-    pub(super) fn card_maximized(&self, cx: &App) -> bool {
-        self.stages.iter().any(|stage| {
-            let panel = stage.panel.read(cx);
-            stage.shown
-                && !panel.responsive_suspended()
-                && panel.mode() == floating::Mode::Floating
-                && panel.is_maximized()
         })
     }
 
@@ -646,7 +651,9 @@ impl Workspace {
                         (id, panel)
                     }
                 };
-                if show {
+                // One in the split of a tab stays there: an agent doesn't take
+                // the user out of the Command center.
+                if show && (self.home.is_none() || panel.read(cx).pane().is_none()) {
                     self.set_stage_shown(id, true, window, cx);
                 }
                 let tab = self.tab_label(id, cx);
@@ -686,8 +693,15 @@ impl Workspace {
                         if op.drives() {
                             panel.update(cx, |panel, cx| panel.set_driven(true, cx));
                         }
-                        // The user picks on a page they can see.
+                        // The user picks on a page they can see: one in the
+                        // split of a tab goes to it, and another one that
+                        // covers it goes back to its place.
                         if matches!(op, Op::Pick { .. }) {
+                            if let Some(over) = self.maximized_browser(cx)
+                                && over != panel
+                            {
+                                over.update(cx, |over, cx| over.restore(cx));
+                            }
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
@@ -710,7 +724,7 @@ impl Workspace {
     }
 
     /// A page by the name it was opened with, or its number in `tabs`.
-    fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+    pub(super) fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         let tab = tab.trim();
         self.stages
             .iter()
@@ -1259,7 +1273,8 @@ impl Workspace {
                     "browser-dock-divider",
                     cx,
                     move |this, at, cx| {
-                        this.browser_dock_drag = Some((at.x.as_f32(), width, room));
+                        let saved = card_layout(cx).dock_width;
+                        this.browser_dock_drag = Some((at.x.as_f32(), width, room, saved));
                         cx.notify();
                     },
                 ))
@@ -1284,7 +1299,7 @@ impl Workspace {
     /// While the docked column's divider is dragged, a layer over the window
     /// follows the pointer; the width is saved when it is let go.
     pub(super) fn browser_dock_drag_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (start_x, start_width, room) = self.browser_dock_drag?;
+        let (start_x, start_width, room, start_saved) = self.browser_dock_drag?;
         Some(floating::pointer_layer(
             CursorStyle::ResizeLeftRight,
             cx,
@@ -1292,11 +1307,15 @@ impl Workspace {
             move |_, at, cx| {
                 // The column grows leftwards from the window's right edge.
                 let asked = start_width + start_x - at.x.as_f32();
-                if card_layout(cx).dock_width > start_width && asked >= start_width {
-                    return;
-                }
+                // Drawn narrower than saved, the column is at its widest for
+                // now: asking for at least that keeps the saved width.
+                let dock_width = if start_saved > start_width && asked >= start_width {
+                    start_saved
+                } else {
+                    floating::dock_width(asked, room)
+                };
                 let layout = CardLayout {
-                    dock_width: floating::dock_width(asked, room),
+                    dock_width,
                     ..card_layout(cx)
                 };
                 if layout != card_layout(cx) {
@@ -1714,6 +1733,8 @@ mod tests {
                     next_id: 1,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    home: None,
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -3562,5 +3583,99 @@ mod tests {
         assert!(opens(reopen(), second * 20));
         assert!(opens(open(), second * 30));
         assert!(!opens(CanvasNotice::Stopped, second * 40));
+    }
+
+    /// Issue #1082: dragging the docked column's divider leftwards widens it
+    /// for the whole drag, not just its first step; while the Files sidebar
+    /// squeezes it, a drag keeps the wider saved width for when room is back.
+    #[gpui::test]
+    fn browser_dock_divider_widens_for_the_whole_drag(cx: &mut TestAppContext) {
+        use super::super::view::tests::isolated;
+        use super::{card_layout, set_card_layout};
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px, size};
+
+        // Ending a drag saves the layout to settings.json.
+        if isolated(
+            "features::workspace::stages::tests::browser_dock_divider_widens_for_the_whole_drag",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| {
+                crate::features::files::FileTreeView::new(std::env::temp_dir(), window, cx)
+            });
+            let mut layout = card_layout(cx);
+            layout.docked = true;
+            layout.dock_width = 600.;
+            set_card_layout(layout, false, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.sidebar = Some(tree);
+                ws.open_web("about:blank#dock".into(), None, true, window, cx);
+            });
+        });
+        let column = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                workspace.read(cx).browser_dock_room.get().1
+            })
+        };
+        let saved = |cx: &mut VisualTestContext| cx.update(|_, cx| card_layout(cx).dock_width);
+        let toggle_files = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.toggle_sidebar(window, cx);
+                    // Skip the slide: the test checks where it lands.
+                    ws.files_sidebar_motion
+                        .advance(std::time::Instant::now(), true);
+                })
+            })
+        };
+        // Moves the divider by each step in turn (negative: leftwards, wider).
+        let drag = |cx: &mut VisualTestContext, steps: &[f32]| {
+            let card = cx.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.stages[0].panel.read(cx).geometry.card.get().unwrap()
+            });
+            let mut at = point(card.left() - px(3.), card.center().y);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            for step in steps {
+                at.x += px(*step);
+                cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+                cx.run_until_parked();
+            }
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            column(cx)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+
+        assert!(near(column(&mut cx), 600.));
+        let wide = drag(&mut cx, &[-40.; 5]);
+        assert!(near(wide, 800.), "every step widens: {wide}");
+
+        toggle_files(&mut cx);
+        let squeezed = column(&mut cx);
+        assert!(
+            squeezed < wide,
+            "the sidebar squeezes the column: {squeezed}"
+        );
+        // At its widest for now: asking for more, or narrowing and coming
+        // back, keeps the saved width.
+        assert!(near(drag(&mut cx, &[-40.; 3]), squeezed));
+        assert!(near(drag(&mut cx, &[10., -10.]), squeezed));
+        assert!(near(saved(&mut cx), 800.), "saved: {}", saved(&mut cx));
+
+        toggle_files(&mut cx);
+        assert!(
+            near(column(&mut cx), 800.),
+            "the room is back, so is the width"
+        );
+        let wider = drag(&mut cx, &[-20.; 5]);
+        assert!(near(wider, 900.), "it still widens: {wider}");
+        assert!(near(drag(&mut cx, &[20.; 3]), 840.), "and narrows");
     }
 }
