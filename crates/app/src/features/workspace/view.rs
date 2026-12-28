@@ -112,7 +112,7 @@ impl Workspace {
         tab_status(
             any(TabStatus::NeedsYou),
             any(TabStatus::Running),
-            any(TabStatus::DoneUnseen),
+            any(TabStatus::DoneUnseen) || self.tab_list.unread.contains(&tab.id),
         )
     }
 
@@ -342,6 +342,7 @@ impl Workspace {
                         let tab_menu = TabMenu {
                             space: self.current,
                             id: tab.id,
+                            agent: kind == PaneKind::Agent,
                             can_rename: kind == PaneKind::Agent && tab.is_built(),
                             pinned: tab.pinned,
                             can_up: false,
@@ -1589,6 +1590,73 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         (workspace, cx, agent, session)
+    }
+
+    fn assert_unread(ws: &Workspace, agent: PaneId, expected: bool, cx: &gpui_kit::App) {
+        let entries = ws.sidebar_tabs(0, cx);
+        let entry = entries.iter().find(|tab| tab.pane == Some(agent)).unwrap();
+        assert_eq!(entry.done_unseen, expected);
+        assert_eq!(
+            ws.strip_status(&ws.spaces[0].tabs[entry.index], cx),
+            expected.then_some(gentle_core::tab_attention::TabStatus::DoneUnseen)
+        );
+    }
+
+    #[gpui::test]
+    fn mark_unread_waits_for_a_return_to_the_current_tab(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::mark_unread_waits_for_a_return_to_the_current_tab",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, _) = covered_agent(cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+                ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+            });
+        });
+        for (index, marked) in [(0, true), (1, true), (0, false)] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.activate(index, window, cx));
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            workspace.read_with(&cx, |ws, cx| {
+                assert_unread(ws, agent, marked, cx);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn mark_unread_on_an_idle_background_tab_does_not_open_it(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::mark_unread_on_an_idle_background_tab_does_not_open_it",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, _) = covered_agent(cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx));
+            let _ = window.draw(cx);
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(ws.spaces[0].active, 1);
+                assert_unread(ws, agent, true, cx);
+                assert!(!ws.panes[&agent].done_unseen);
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_unread(ws, agent, false, cx);
+        });
     }
 
     /// Issue #586 (review): only a run that finished is finished. A backend

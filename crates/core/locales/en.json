@@ -2234,6 +2234,7 @@
   "workspace.tabs.compact_sidebar": "Compact sidebar",
   "workspace.tabs.leave_running": "Leave running in background",
   "workspace.tabs.horizontal": "Horizontal tabs",
+  "workspace.tabs.mark_unread": "Mark as unread",
   "workspace.tabs.move_down": "Move down",
   "workspace.tabs.move_up": "Move up",
   "workspace.tabs.new": "New tab",

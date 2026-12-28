@@ -2234,6 +2234,7 @@
   "workspace.tabs.compact_sidebar": "Barra lateral compacta",
   "workspace.tabs.leave_running": "Dejar corriendo en segundo plano",
   "workspace.tabs.horizontal": "Pestañas horizontales",
+  "workspace.tabs.mark_unread": "Marcar como no leída",
   "workspace.tabs.move_down": "Bajar",
   "workspace.tabs.move_up": "Subir",
   "workspace.tabs.new": "Pestaña nueva",

@@ -410,6 +410,11 @@ impl Render for Workspace {
             window,
             cx,
         );
+        // Redrawing or covering the current tab is not a return to it.
+        let shown = self.tab().map(|tab| tab.id);
+        if self.tab_list.marked_here != shown {
+            self.tab_list.marked_here = None;
+        }
         // The pane on screen is seen: its "done, unseen" mark goes before
         // the chrome is built from the snapshots (issue #586). Not while a
         // screen, dialog, floating terminal, floating sidebar or maximized
@@ -421,6 +426,11 @@ impl Render for Workspace {
                 .seen_pane(window, cx)
                 .and_then(|id| self.panes.get_mut(&id))
         {
+            if let Some(id) = shown
+                && self.tab_list.marked_here != Some(id)
+            {
+                self.tab_list.unread.remove(&id);
+            }
             pane.done_unseen = false;
             if let Some(session) = &pane.session {
                 pane.seen_run = session.read(cx).last_finished().0;

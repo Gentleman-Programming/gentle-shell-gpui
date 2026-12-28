@@ -219,6 +219,14 @@ impl Workspace {
             .test_support()
     }
 
+    pub(super) fn mark_tab_unread(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.tab_list.unread.insert(id);
+        if self.tab().is_some_and(|tab| tab.id == id) {
+            self.tab_list.marked_here = Some(id);
+        }
+        cx.notify();
+    }
+
     /// Pin, rename, move and close one tab of the shown workspace. Sidebar
     /// rows keep Move up / Move down; horizontal tabs use `compact` to omit
     /// them.
@@ -232,12 +240,14 @@ impl Workspace {
             space,
             id,
             can_rename,
+            agent,
             pinned,
             can_up,
             can_down,
             compact,
             on_server,
         } = tab;
+        let unread = weak.clone();
         let (pin, rename, up, down, leave, close) = (
             weak.clone(),
             weak.clone(),
@@ -279,6 +289,15 @@ impl Workspace {
                         });
                     }),
             );
+        if agent {
+            menu = menu.item(
+                PopupMenuItem::new(language::text(cx, "workspace.tabs.mark_unread"))
+                    .icon(Icon::new(IconName::EyeOff))
+                    .on_click(move |_, _, cx| {
+                        let _ = unread.update(cx, |this, cx| this.mark_tab_unread(id, cx));
+                    }),
+            );
+        }
         if !compact {
             menu = menu
                 .separator()
@@ -372,6 +391,11 @@ impl Workspace {
     /// anchor falls back to the shown tab. Call after anything that may have
     /// removed tabs.
     pub(super) fn prune_tab_selection(&mut self, cx: &mut Context<Self>) {
+        self.tab_list.unread.retain(|id| {
+            self.spaces
+                .iter()
+                .any(|space| space.tabs.iter().any(|tab| tab.id == *id))
+        });
         let Some(sel) = self.tab_selection.as_ref() else {
             return;
         };
@@ -706,6 +730,7 @@ pub(super) struct TabMenu {
     /// Rename needs a live agent session: the tab is built, an agent, and in
     /// the shown workspace.
     pub can_rename: bool,
+    pub agent: bool,
     pub pinned: bool,
     pub can_up: bool,
     pub can_down: bool,

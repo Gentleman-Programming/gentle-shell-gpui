@@ -40,7 +40,7 @@ pub(super) struct TabEntry {
     pub pinned: bool,
     pub running: bool,
     pub needs_you: bool,
-    /// A run ended in a pane nobody has seen since (issue #586).
+    /// An unseen run (#586) or a manual reminder (#741).
     pub done_unseen: bool,
     /// The server of one of its agents, this machine's or another's, lists it
     /// as stopped, failing.
@@ -584,7 +584,7 @@ impl Workspace {
                                 .leaves()
                                 .iter()
                                 .any(|pane| saved_needs_you(pane, cx)),
-                            done_unseen: false,
+                            done_unseen: self.tab_list.unread.contains(&tab.id),
                             failed: self.tab_failed(tab, cx),
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
@@ -609,9 +609,10 @@ impl Workspace {
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
-                            done_unseen: leaves
-                                .iter()
-                                .any(|pane| self.panes.get(pane).is_some_and(|p| p.done_unseen)),
+                            done_unseen: self.tab_list.unread.contains(&tab.id)
+                                || leaves.iter().any(|pane| {
+                                    self.panes.get(pane).is_some_and(|p| p.done_unseen)
+                                }),
                             failed: self.tab_failed(tab, cx),
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
@@ -716,6 +717,7 @@ impl Workspace {
         let actions = TabMenu {
             space,
             id,
+            agent: tab.kind == PaneKind::Agent,
             can_rename: tab.kind == PaneKind::Agent && tab.pane.is_some() && space == self.current,
             pinned: tab.pinned,
             can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
