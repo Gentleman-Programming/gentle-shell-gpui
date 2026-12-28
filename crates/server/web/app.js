@@ -4051,7 +4051,8 @@ const newOutbox = () => ({
   photos: false, // one sent from here with photos may be in it
   due: [], // what left it and may not have been shown yet: {text, at}
   again: [], // the texts an edit is queueing again: a message with the same words is none of them
-  clearing: null, // 'asked' while the answer to `clear_queue` is awaited; 'lost' once it won't come, while the queue has what it had
+  clearing: [], // each `clear_queue` whose answer is awaited, in order: {queue}, the queue as it was asked
+  lost: false, // the answer to one won't come, and the queue still has something
   changed: null, // tells the screen on show that a send moved on
 });
 let sentId = 0;
@@ -4251,16 +4252,19 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     return mine;
   }
 
+  // What left the queue may have left it for a `clear_queue`.
+  const clearing = () => outbox.clearing.length > 0 || outbox.lost;
+
   // The queue is `now`: what it got since it was last told, and what left it.
   function queueTold(now) {
     const { gone, added } = queueMoved(outbox.queue, now);
-    if (outbox.clearing) takenAway(gone);
+    if (clearing()) takenAway(gone);
     else outbox.due = outbox.sent.length ? [...outbox.due, ...gone.map(({ text }) => ({ text, at: ++sentId }))] : [];
     outbox.queue = [...now];
     for (const { text } of added) claim(text);
     if (now.length) return;
     outbox.photos = false;
-    if (outbox.clearing === 'lost') outbox.clearing = null;
+    outbox.lost = false;
   }
 
   // `gone` left the queue, maybe for the `clear_queue` whose answer isn't known:
@@ -4272,31 +4276,37 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     for (const { text } of gone) {
       const at = there.findIndex((e) => sameWords(text, e.message));
       if (at >= 0) there.splice(at, 1);
-      else outbox.sent.push(newSent({ text, message: text, steer: true, file: outbox.file, error: ui('send_left_queue'), out: outbox.clearing === 'asked' ? 'awaited' : 'gone' }));
+      else outbox.sent.push(newSent({ text, message: text, steer: true, file: outbox.file, error: ui('send_left_queue'), out: outbox.clearing.length ? 'awaited' : 'gone' }));
     }
   }
   const showTaken = () => outbox.sent.forEach((e) => { if (e.out) e.out = 'gone'; });
 
-  // No answer to `clear_queue` will come. `clearing` is what is known of the
-  // queue then: 'lost', or what it was before one that was refused. The queue may
-  // have had one sent from here that it is still to tell of.
-  function notCleared(clearing) {
-    outbox.clearing = outbox.queue.length || outbox.sent.some((e) => e.steer && !e.refused && !e.out && isHere(outbox, e)) ? clearing : null;
+  // No answer to `op`, a `clear_queue`, will come; `refused`, it took nothing
+  // out. The queue may have had one sent from here that it is still to tell of.
+  function notCleared(op, refused) {
+    outbox.clearing = outbox.clearing.filter((x) => x !== op);
+    outbox.lost = (outbox.lost || !refused) && (outbox.queue.length > 0 || outbox.sent.some((e) => e.steer && !e.refused && !e.out && isHere(outbox, e)));
     showTaken();
   }
 
-  // `returned` was taken out of the queue `was`: each message gets the photos of
+  // `returned` was taken out by `op`, a `clear_queue`: each message gets the photos of
   // the one still in the conversation that was sent with it, which leaves it.
-  // Another `clear_queue` may have taken out what isn't there. The queue told since
-  // may be another one.
-  function takenOut(was, returned) {
-    const { added } = queueMoved(was, returned);
-    const { clearing } = outbox; // null once another was answered, or another conversation took its place
-    if (clearing) takenAway(queueMoved(outbox.queue, returned).gone);
+  // Another one may have taken out what isn't there, but for what the queue got
+  // since it was asked: that stays, for the later ones.
+  function takenOut(op, returned) {
+    const { added } = queueMoved(op.queue, returned);
+    const at = outbox.clearing.indexOf(op); // -1 once a later one was answered, or another conversation took its place
+    if (at >= 0) {
+      const since = queueMoved(op.queue, outbox.queue).added;
+      const { gone } = queueMoved(outbox.queue, returned);
+      takenAway(gone.filter((x) => !since.includes(x)));
+      outbox.queue = gone.filter((x) => since.includes(x));
+      outbox.lost &&= outbox.queue.length > 0;
+    }
     outbox.again = [];
-    outbox.clearing = null;
+    outbox.clearing = outbox.clearing.slice(at + 1);
     for (const message of returned) {
-      const out = outbox.sent.find((e) => e.out && (!clearing || isHere(outbox, e)) && e.message === message.text);
+      const out = outbox.sent.find((e) => e.out && (at < 0 || isHere(outbox, e)) && e.message === message.text);
       outbox.sent = outbox.sent.filter((e) => e !== out);
       const mine = added.includes(message) ? claim(message.text, true)
         : outbox.sent.find((e) => lostPhotos(e) && sameWords(message.text, e.message));
@@ -4305,7 +4315,6 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
       outbox.sent = outbox.sent.filter((e) => e !== mine);
     }
     showTaken();
-    if (clearing) outbox.queue = [];
   }
 
   // Of `sent`, what the agent took and never showed may not have been read.
@@ -4319,7 +4328,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     const users = messages.filter((m) => m?.role === 'user');
     const file = snap?.state?.sessionFile ?? null;
     const moved = outbox.file != null && file !== outbox.file; // another conversation
-    if (moved && outbox.clearing) takenAway(outbox.queue);
+    if (moved && clearing()) takenAway(outbox.queue);
     // An empty conversation has no file on the machine: one that slept wakes with
     // another, which has nothing but what was sent from here.
     if (moved && !outbox.seen.size && !c.replaced
@@ -4329,7 +4338,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
     }
     outbox.file = file;
     outbox.again = [];
-    if (moved) Object.assign(outbox, { queue: [], photos: false, due: [], clearing: null });
+    if (moved) Object.assign(outbox, { queue: [], photos: false, due: [], clearing: [], lost: false });
     for (const e of outbox.sent) e.file ??= file;
     const news = outbox.seen ? users.filter((m) => m.timestamp != null && !outbox.seen.has(m.timestamp))
       : users.slice(Math.max(0, users.length - outbox.sent.length));
@@ -5518,19 +5527,19 @@ export function conversation(machineId, sessionId) {
   // Take every queued message out: Pi can't take one, and gives texts only. One
   // still in the conversation goes with the rest, and its photos with it.
   async function clearQueue() {
-    const { queue, clearing } = outbox;
-    outbox.clearing = 'asked';
+    const op = { queue: outbox.queue };
+    outbox.clearing.push(op);
     let returned;
     try {
       const reply = await command({ type: 'clear_queue' });
       if (!reply) throw unreached(); // cut short
       returned = queueOf(reply.data);
     } catch (error) {
-      notCleared(wasAnswered(error) ? clearing : 'lost');
+      notCleared(op, wasAnswered(error));
       outbox.changed?.();
       throw error;
     }
-    takenOut(queue, returned);
+    takenOut(op, returned);
     outbox.changed?.();
     return returned;
   }

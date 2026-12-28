@@ -6424,6 +6424,68 @@ for (const [what, first, file] of [['another one, the earlier first', 0, '/a.jso
   });
 }
 
+test('what is queued after Stop took the queue out stays there when the answer comes later', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go });
+  await env.records(listed('old'));
+  await env.tap('Stop the agent');
+  await env.records(listed(), listed('typed there'));
+  await env.held[0].give('old');
+  await env.held[1].reply({ success: true });
+  assert.deepEqual([env.queue(), env.bubbles(), env.field().value], [['typed there'], ['go'], 'old']);
+});
+
+for (const end of ['refused', 'lost', 'lost before']) {
+  test(`a Stop answered after a second one was asked leaves that one’s queue alone (${end})`, async (t) => {
+    const env = await sendingFrom(t, { working: true, messages: go });
+    await env.records(listed('old'));
+    await env.tap('Stop the agent');
+    env.view.leave();
+    env.open();
+    await env.snapshot(go, { isStreaming: true, pendingMessageCount: 0 });
+    await env.records(listed('new'));
+    await env.tap('Stop the agent');
+    if (end === 'lost before') await env.held[1].lose();
+    await env.held[0].give('old');
+    assert.deepEqual([env.queue(), env.bubbles()], [['new'], ['go']]);
+    if (end === 'refused') await env.held[1].refuse('no');
+    await env.records(listed());
+    if (end === 'lost') await env.held[1].lose();
+    await env.snapshot(go, { pendingMessageCount: 0 });
+    assert.deepEqual([env.queue(), env.bubbles()], [[], end === 'refused' ? ['go'] : ['go', `new${LEFT}`]], 'only the lost one may have taken it');
+  });
+}
+
+for (const [what, file] of [['a later one was answered', '/a.jsonl'], ['another conversation shows', '/b.jsonl']]) {
+  test(`a Stop answered once ${what} takes no equal words for its own`, async (t) => {
+    const env = await sendingFrom(t, { working: true, messages: go, sessionFile: '/a.jsonl' });
+    await env.records(listed('more'));
+    await env.tap('Stop the agent');
+    env.view.leave();
+    env.open();
+    await env.snapshot(go, { sessionFile: file, isStreaming: true, pendingMessageCount: 1 });
+    if (file === '/a.jsonl') {
+      await env.tap('Stop the agent');
+      await env.held[1].give('more');
+    }
+    await env.records(listed(), listed('more'));
+    await env.held[0].give(...(file === '/a.jsonl' ? [] : ['more']));
+    assert.deepEqual([env.queue(), env.bubbles()], [['more'], ['go']]);
+  });
+}
+
+test('a Stop that is answered forgets a lost one, though the stream tells of its queue later', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go });
+  await env.records(listed('one'));
+  await env.tap('Stop the agent');
+  await env.held[0].lose();
+  await env.held[1].reply({ success: true });
+  await env.tap('Stop the agent');
+  await env.held[2].give('one', 'two');
+  await env.held[3].reply({ success: true });
+  await env.records(listed('one', 'two'), listed());
+  assert.deepEqual([env.queue(), env.bubbles(), env.field().value], [[], ['go'], 'one\n\ntwo']);
+});
+
 test('words taken out while others were queued come back once a second answer shows that they are not there', async (t) => {
   const env = await sendingFrom(t, { working: true, messages: go });
   await env.records(listed('important'));
