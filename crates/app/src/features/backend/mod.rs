@@ -775,16 +775,24 @@ fn may_have_wsl_distros() -> bool {
     if !cfg!(windows) || MAY.load(Ordering::Relaxed) {
         return true;
     }
+    // From `System32`, as `pi-rpc` runs it to read PATH.
+    let reg = std::env::var_os("SystemRoot").map_or_else(
+        || PathBuf::from("reg.exe"),
+        |root| PathBuf::from(root).join("System32").join("reg.exe"),
+    );
     let asked = Instant::now();
     let found = backend::has_distros(|key| {
-        let mut command = pi_rpc::command("reg.exe");
+        let mut command = pi_rpc::command(&reg);
         command.args(["query", key]);
         command.stdin(std::process::Stdio::null());
         command.stderr(std::process::Stdio::null());
         let (ok, out) = pi_rpc::output_within(&mut command, LIMIT)?;
         ok.then_some(out)
     });
-    MAY.store(found.unwrap_or(asked.elapsed() >= LIMIT), Ordering::Relaxed);
+    // Only a yes is written: another thread may have just found one.
+    if found.unwrap_or(asked.elapsed() >= LIMIT) {
+        MAY.store(true, Ordering::Relaxed);
+    }
     found != Some(false)
 }
 
