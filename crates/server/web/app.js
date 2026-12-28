@@ -3623,11 +3623,16 @@ function saidAt({ blocks }) {
   const last = (type) => blocks.findLastIndex((b) => b.type === type && b.text.trim());
   return last('text') < 0 ? last('thinking') : last('text');
 }
-// Whether that may be a real thought: the message has no other, and nothing says
-// that no tokens went on thinking.
-const maybeThought = (item) => item.reasoning !== 0 && item.blocks.findIndex((b) => b.type === 'thinking') === saidAt(item);
-// The same block, in a message that a question came right after (`keepSaid`).
-const speechAt = (item, thinking) => (item.spoke && (thinking || !maybeThought(item)) ? saidAt(item) : -1);
+// The `api`s that send it so. They also leave `reasoning`, the tokens that went
+// on thinking, out when they don't know it: for others 0 may be that.
+const SPEAKS_IN_THOUGHTS = new Set(['anthropic-messages', 'claude-bridge']);
+// Whether that block may be a real thought: it isn't when it comes right after
+// another, or when no tokens went on thinking.
+function maybeThought(item) {
+  const at = saidAt(item);
+  return item.blocks[at]?.type === 'thinking'
+    && !(SPEAKS_IN_THOUGHTS.has(item.api) && (item.reasoning === 0 || item.blocks[at - 1]?.type === 'thinking'));
+}
 
 function diffCounts(diff) {
   let added = 0;
@@ -4010,7 +4015,7 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
       };
       const shown = thoughtsShown();
-      const speech = speechAt(item, shown);
+      const speech = item.spoke && !maybeThought(item) ? saidAt(item) : -1;
       item.blocks.forEach((b, i) => {
         if (b.type === 'text' || i === speech) texts.push(b.text);
         if (b.type !== 'thinking' || i === speech || !shown || !b.text.trim()) return;
@@ -4160,18 +4165,17 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
 
   // What the agent said before the question at `at` stays in view: the last
-  // message of the turn that says something, else its last lone thought.
+  // message of the turn that says something, else its last thought.
   function keepSaid(at) {
     let found = null;
     for (let i = at - 1; i >= 0; i--) {
       const item = c.items[i];
-      if (item.spoke) return;
       if (item.kind === 'user' || item.kind === 'worked' || item.streaming) break;
       if (item.kind !== 'assistant' || saidAt(item) < 0 || (found && maybeThought(item))) continue;
       found = item;
       if (!maybeThought(item)) break;
     }
-    if (!found) return;
+    if (!found || found.spoke) return;
     found.spoke = true;
     c.spoke.add(found.id);
     touch(found);
@@ -4212,7 +4216,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), reasoning: m.usage?.reasoning, streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), api: m.api, reasoning: m.usage?.reasoning, streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4407,6 +4411,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         } else if (m.role === 'assistant' && c.streamIx != null) {
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
+          item.api = m.api;
           item.reasoning = m.usage?.reasoning;
           item.streaming = false;
           item.error = assistantError(m);
@@ -4535,10 +4540,10 @@ export function stepRuns(items, thinking, running) {
   const step = (item) => item.kind === 'tool' && item.status !== 'failed' && !item.images?.length && item.name !== 'gentle_ui';
   // A character takes one place or two.
   const long = (text) => text.length > 2 * NOTE_MAX || [...text].length > NOTE_MAX;
-  const speech = (item) => speechAt(item, thinking) >= 0;
-  const note = (item) => item.kind === 'assistant' && !item.error && !speech(item) && (item.streaming || item.blocks.some((b) => b.type === 'toolCall'))
+  const kept = (item) => item.spoke && (thinking || !maybeThought(item));
+  const note = (item) => item.kind === 'assistant' && !item.error && !kept(item) && (item.streaming || item.blocks.some((b) => b.type === 'toolCall'))
     && !long(item.blocks.map((b) => (b.type === 'text' ? b.text.trim() : '')).join(''));
-  const visible = (item) => item.kind !== 'assistant' || item.streaming || Boolean(item.error) || speech(item)
+  const visible = (item) => item.kind !== 'assistant' || item.streaming || Boolean(item.error) || kept(item)
     || item.blocks.some((b) => (b.type === 'text' || (b.type === 'thinking' && thinking)) && b.text.trim());
   const titleOf = (members) => {
     const back = [...members].reverse();
