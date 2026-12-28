@@ -35,7 +35,7 @@ use crate::features::session::command_center::{
 };
 use crate::features::session::message::Attached;
 use crate::features::session::{SessionView, now_ms, prose, voice_confirm_card};
-use crate::features::workspace::SessionKey;
+use crate::features::workspace::{OpenWorkspaces, SessionKey, keyed_menu_item};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -44,6 +44,8 @@ use crate::shared::{language, ui};
 pub const TARGET_MENU: &str = "command-center-target";
 /// The same, the one of where a new session goes.
 pub const NEW_MENU: &str = "command-center-new";
+/// The same, the picker of the chosen session's profile.
+pub const PROFILE_MENU: &str = "command-center-profile";
 
 /// The lines shown at first of what a session last said, and the most letters
 /// drawn and read out, more than they hold: the rest shows when asked for.
@@ -195,6 +197,7 @@ impl Render for CommandCenter {
         self.note_keyboard(window, cx);
         self.follow_time(cx);
         self.follow_motion(window, cx);
+        self.follow_profile(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
         let beside = panel_beside(available.width) && !self.sessions.is_empty();
@@ -737,25 +740,34 @@ impl CommandCenter {
             .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
     }
 
-    /// Starts a new session with what is written: it asks where, unless there
-    /// is a single place. The message creates it.
-    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let id = NEW_MENU;
+    /// Starts a new session with what is written: it asks where, and its last
+    /// row goes to the workspaces' panel, for a place that isn't there. The
+    /// message creates it.
+    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
-        let new = button(id, language::text(cx, "command_center.new_session"))
-            .icon(Icon::new(IconName::Plus));
-        let mut places = self.places(cx);
-        if places.len() > 1 {
-            let view = cx.entity().downgrade();
-            let menu = menu_of(view, height, Self::places, Self::start_new);
-            return new
-                .dropdown_menu(menu)
-                .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
-                .into_any_element();
-        }
-        let place = places.remove(0);
-        new.on_click(cx.listener(move |this, _, window, cx| this.start_new(&place, window, cx)))
-            .into_any_element()
+        let view = cx.entity().downgrade();
+        let places = menu_of(view.clone(), height, Self::places, Self::start_new);
+        button(NEW_MENU, language::text(cx, "command_center.new_session"))
+            .icon(Icon::new(IconName::Plus))
+            .dropdown_menu(move |menu, window, cx| {
+                let view = view.clone();
+                let another = language::text(cx, "command_center.new_session_elsewhere");
+                places(menu, window, cx).separator().item(
+                    keyed_menu_item(another.clone(), &OpenWorkspaces)
+                        .accessibility_label(another)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.another_place(window, cx));
+                        }),
+                )
+            })
+            .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
+    }
+
+    /// The workspaces' panel, over this screen, which stays as it is.
+    fn another_place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // It was on the menu, not on the map under it.
+        self.map.left_at = Some(window.mouse_position());
+        cx.emit(CommandCenterEvent::Workspaces);
     }
 
     /// `choice`, taken from a menu, gets what is written.
@@ -941,6 +953,38 @@ impl CommandCenter {
                     cx.emit(CommandCenterEvent::OpenBehind(key.clone(), None));
                 }
             }))
+    }
+
+    /// Closes the session `key`: not one out of reach, nor one that can't
+    /// close alone, nor while one of its subagents is the chosen one.
+    fn close_button(&self, key: &SessionKey, cx: &mut Context<Self>) -> Option<ActionButton> {
+        let shares = match key {
+            SessionKey::Saved { tab, .. } => self.shared_tabs.contains(tab),
+            _ => false,
+        };
+        // Off the list, its machine can't be told.
+        let removed = self.agent(key).is_some_and(|agent| {
+            let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+            let mut machines = machines.iter();
+            let at = agent.read(cx).remote_session();
+            at.is_some_and(|at| machines.all(|known| known.saved.fingerprint != at.machine))
+        });
+        let subagent = self.recipient().is_some_and(|to| to.subagent.is_some());
+        if subagent || shares || removed || self.unreached(key, cx) {
+            return None;
+        }
+        let (label, key) = ("command_center.close_session", key.clone());
+        let close = button("command-center-close-session", language::text(cx, label))
+            .icon(Icon::new(IconName::X))
+            .ghost()
+            // As with the one that loads it: the message keeps the keyboard.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.may_act() {
+                    cx.emit(CommandCenterEvent::Close(key.clone()));
+                }
+            }));
+        Some(close)
     }
 
     /// What needs the user, or what the chosen session is at.
@@ -1251,12 +1295,14 @@ impl CommandCenter {
             let say = say.map(|say| status("command-center-unopened", language::text(cx, say)));
             let load = (!away).then(|| self.load_button(key.clone(), loading, cx));
             let actions = self.part(Part::Actions, h_flex(), cx);
+            let close = self.close_button(&key, cx);
             return panel.children(say).child(
                 actions
                     .flex_wrap()
                     .gap_2()
                     .children(load)
-                    .child(self.open_button("command-center-open", key, cx)),
+                    .child(self.open_button("command-center-open", key, cx))
+                    .children(close),
             );
         }
         let told = reading.as_ref();
@@ -1278,6 +1324,7 @@ impl CommandCenter {
         // Its question can be answered, and the rest of it is still to load.
         let load = (unknown && !away)
             .then(|| self.load_button(key.clone(), loaded == Loaded::Loading, cx));
+        let close = self.close_button(&key, cx);
         let actions = self.part(Part::Actions, h_flex(), cx);
         let actions = self
             .settles(actions, cx)
@@ -1295,6 +1342,7 @@ impl CommandCenter {
             }))
             .children(load)
             .child(self.open_button("command-center-open", key, cx))
+            .children(self.render_profile(cx))
             .when(number.is_some(), |row| {
                 let later = language::text(cx, "command_center.later");
                 row.child(
@@ -1306,7 +1354,8 @@ impl CommandCenter {
                             }
                         })),
                 )
-            });
+            })
+            .children(close);
         let state = agent.map(|agent| {
             let said = agent.read(cx).last_said().map(str::to_string);
             let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
@@ -1326,6 +1375,64 @@ impl CommandCenter {
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
             .children(state.map(|state| self.settles(state, cx)))
+    }
+
+    /// The chosen session, while its own composer would offer its profile.
+    fn offers_profile(&self, cx: &App) -> Option<Entity<SessionView>> {
+        let to = self.recipient().filter(|to| to.subagent.is_none())?;
+        if self.place(&to.talk, cx) != Place::Here {
+            return None;
+        }
+        let agent = self.agent(&to.talk.key)?;
+        let session = agent.read(cx);
+        let offers = session.loaded(cx) == Loaded::Yes && session.profile_words(cx).is_some();
+        offers.then_some(agent)
+    }
+
+    /// The profile picker opens for the session `of`, or closes.
+    fn pick_profile(&mut self, of: Option<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.picks_profile = of;
+        popover_open(PROFILE_MENU, of.is_some(), window, cx);
+        cx.notify();
+    }
+
+    /// The picker goes with the session it is of: the button was all that held
+    /// it.
+    fn follow_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offered = self.offers_profile(cx).map(|agent| agent.entity_id());
+        if self.picks_profile.is_some() && self.picks_profile != offered {
+            self.pick_profile(None, window, cx);
+        }
+    }
+
+    /// The profile the chosen session uses, and its composer's picker of them.
+    fn render_profile(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let agent = self.offers_profile(cx)?;
+        let id = agent.entity_id();
+        let session = agent.read(cx);
+        let words = session.profile_words(cx)?;
+        let shows = self.picks_profile == Some(id);
+        let trigger = button(PROFILE_MENU, words.name)
+            .icon(Icon::new(IconName::Route))
+            .aria_description(words.tip.clone())
+            // Open, it would be over the picker.
+            .when(!shows, |button| button.tooltip(words.tip))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .dropdown_caret(true);
+        let (opens, closes) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let open = move |window: &mut Window, cx: &mut App| {
+            let _ = opens.update(cx, |this, cx| this.pick_profile(Some(id), window, cx));
+        };
+        // The keyboard goes back by itself, unless something else took it.
+        let close = move |_: bool, window: &mut Window, cx: &mut App| {
+            let _ = closes.update(cx, |this, cx| this.pick_profile(None, window, cx));
+        };
+        let place = StyleRefinement::default().max_w_full().min_w_0();
+        let session =
+            session.profile_popover(agent.downgrade(), trigger, shows, open, Rc::new(close), cx);
+        Some(session.trigger_style(place))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it

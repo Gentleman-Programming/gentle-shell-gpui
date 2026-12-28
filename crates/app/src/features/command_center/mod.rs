@@ -46,7 +46,7 @@ use map::Map;
 use motion::{Turn, Unfolding};
 use voice::{Destination, Dictation};
 
-pub use view::{NEW_MENU, TARGET_MENU, needs_you_text};
+pub use view::{NEW_MENU, PROFILE_MENU, TARGET_MENU, needs_you_text};
 
 /// Its key context.
 pub const CONTEXT: &str = "GentleCommandCenter";
@@ -71,12 +71,16 @@ pub enum CommandCenterEvent {
     NewSession(Message, Option<String>),
     /// Show a session in its tab.
     Open(SessionKey),
+    /// Close a session, once the user agrees when it isn't quiet.
+    Close(SessionKey),
     /// Show a session in its tab, with its Agents window on that subagent.
     OpenAgents(SessionKey, String),
     /// Give a session with no tab open its own, behind this screen, and this
     /// message, which [`CommandCenter::send_opened`] sends. With none, it is
     /// only loaded ([`CommandCenter::load_opened`]).
     OpenBehind(SessionKey, Option<Message>),
+    /// Open the panel of the workspaces over this screen.
+    Workspaces,
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,
@@ -149,6 +153,9 @@ pub struct CommandCenter {
     own_words: Vec<OwnWords>,
     /// A first message, while the user chooses the folder it goes to.
     first: Option<Message>,
+    /// The panel it asked for ([`CommandCenterEvent::Workspaces`]), or the
+    /// explorer that one leads to, is open: what is picked there is for it.
+    picks: bool,
     /// The messages taken by sessions whose agent didn't say yet whether it
     /// takes them.
     on_the_way: Vec<OnTheWay>,
@@ -216,9 +223,14 @@ pub struct CommandCenter {
     map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The user had the chosen session loaded, and did nothing since but write.
     load: Option<Load>,
+    /// The session whose profile picker is open.
+    picks_profile: Option<EntityId>,
     /// The tab the user came from, by its id, and what had the keyboard there:
     /// the window goes back to them.
     pub came_from: Option<(usize, Option<WeakFocusHandle>)>,
+    /// The tabs not built yet that have more than one pane, by their id: none
+    /// of their sessions can close alone.
+    pub shared_tabs: HashSet<usize>,
 }
 
 /// A conversation to write to: the one the session `key` showed when it was
@@ -481,6 +493,7 @@ impl CommandCenter {
             titles: HashMap::new(),
             own_words: Vec::new(),
             first: None,
+            picks: false,
             on_the_way: Vec::new(),
             note: None,
             fading: None,
@@ -502,6 +515,7 @@ impl CommandCenter {
             panel_scroll: ScrollHandle::new(),
             beside: None,
             came_from: None,
+            shared_tabs: HashSet::new(),
             had_keyboard: None,
             press: None,
             drawn: (None, None, None),
@@ -516,6 +530,7 @@ impl CommandCenter {
             back: None,
             map_at: Rc::default(),
             load: None,
+            picks_profile: None,
         }
     }
 
@@ -961,6 +976,7 @@ impl CommandCenter {
         if std::mem::take(&mut self.shows) {
             self.leave_dictation(cx);
         }
+        self.picks_profile = None;
         self.lighting = None;
         self.traffic.unseen();
         self.read_agent(false, cx);
@@ -1428,6 +1444,10 @@ impl CommandCenter {
     /// list; off the fields they go to that option of the question, and any
     /// other letter starts a message.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // They are the picker's, which is drawn from the panel.
+        if self.picks_profile.is_some() {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = &keystroke.modifiers;
         if keystroke.key == "escape" && !modifiers.modified() {
@@ -2007,8 +2027,88 @@ impl CommandCenter {
         self.first.take()
     }
 
-    /// No folder was chosen: a message that waited for one stays.
+    /// What is picked in the panel that just opened is for this screen.
+    pub fn wait_for_pick(&mut self) {
+        self.picks = true;
+    }
+
+    /// Whether what was just picked is for this screen. The next one isn't.
+    pub fn take_pick(&mut self) -> bool {
+        std::mem::take(&mut self.picks)
+    }
+
+    /// The session `key`, which has its tab, was picked: it is the one talked
+    /// to, as if its tab showed. What is written stays, and the keyboard is to
+    /// go after it ([`Self::take_keyboard`]).
+    pub fn picked(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = self.talk(key, cx);
+        let subagent = None;
+        self.set_chosen(Some(Recipient { talk, subagent }), cx);
+        self.had_keyboard = None;
+        self.load_opened(window, cx);
+    }
+
+    /// The same of where a new session goes, by its [`Site`]'s id; with none,
+    /// the workspace shown.
+    pub fn picked_place(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.set_chosen(None, cx);
+        self.new_in = id;
+        self.had_keyboard = None;
+    }
+
+    /// Who gets what is written, to tell whether the user chose another: a
+    /// conversation or one of its subagents, or a new session in a place.
+    pub fn writes_to(&self) -> impl PartialEq + use<> {
+        let to = self.recipient();
+        let to = to.map(|to| (to.talk, to.subagent.map(|subagent| subagent.id)));
+        (to, self.new_in.clone())
+    }
+
+    /// What was picked opened behind this screen, in the tab of `key`.
+    pub fn opened_behind(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.opened_behind");
+        self.fading = None;
+        self.note = Some(Note {
+            open: Some(key),
+            ..Note::said(says)
+        });
+        cx.notify();
+    }
+
+    /// `machine` starts a session that was picked.
+    pub fn opens_there(&mut self, machine: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.opening_on");
+        self.fading = None;
+        self.note = Some(Note::said(says.replace("{}", self.name_there(machine))));
+        cx.notify();
+    }
+
+    /// `machine` started no session, and `why`: it isn't known when its
+    /// connection ended first. Nothing was to be sent to it.
+    pub fn not_opened_there(&mut self, machine: &str, why: Option<String>, cx: &mut Context<Self>) {
+        let says = match &why {
+            Some(_) => "command_center.not_opened.there",
+            None => "command_center.not_opened.unknown",
+        };
+        let says = language::text(cx, says)
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", &why.unwrap_or_default(), 1);
+        self.refused(says, cx);
+    }
+
+    /// `machine` started a session that was picked, whose tab couldn't open
+    /// here, and `why`.
+    pub fn started_without_tab(&mut self, machine: &str, why: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.not_opened.started")
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", why, 1);
+        self.refused(says, cx);
+    }
+
+    /// The panel closed: nothing was picked in it, and a message that waited
+    /// for a folder stays.
     pub fn no_folder(&mut self, cx: &mut Context<Self>) {
+        self.picks = false;
         if self.first.take().is_some() {
             let why = language::text(cx, "command_center.refused.no_folder");
             self.note = Some(Note::refused(why));
