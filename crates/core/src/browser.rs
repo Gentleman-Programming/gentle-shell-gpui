@@ -318,9 +318,9 @@ pub fn check_upload(files: &[UploadFile]) -> Result<(), (&'static str, String)> 
     Ok(())
 }
 
-/// Whether `part` can be a MIME type's or subtype's name (RFC 9110's token).
+/// Whether `part` can be a MIME type's or subtype's name (RFC 6838).
 fn mime_part(part: &str) -> bool {
-    let letter = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let letter = |b: u8| b.is_ascii_alphanumeric() || b"!#$&+-.^_".contains(&b);
     !part.is_empty() && part.bytes().all(letter)
 }
 
@@ -1162,7 +1162,17 @@ mod tests {
         assert!(!accepts("image/*", "a.csv", csv));
         assert!(!accepts("image/*", "a", None));
         // What isn't a type or an extension restricts nothing.
-        for accept in ["/", "image/", "/*", "/png", "image/png;q=1", "a b/c", "."] {
+        for accept in [
+            "/",
+            "image/",
+            "/*",
+            "/png",
+            "*/png",
+            "image/p*",
+            "image/png;q=1",
+            "a b/c",
+            ".",
+        ] {
             assert!(accepts(accept, "a.csv", csv), "{accept:?}");
             let with_png = format!("image/png, {accept}");
             assert!(!accepts(&with_png, "a.csv", csv), "{with_png:?}");
