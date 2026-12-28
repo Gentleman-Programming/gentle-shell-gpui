@@ -24,6 +24,35 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
 - **Windows:** run `gentle-shell-gpui-<version>-windows-x86_64-setup.exe`. It installs for your user only (no admin rights) into `%LOCALAPPDATA%\Programs\Gentle Shell`, adds Gentle Shell to the Start menu (and the desktop if you tick it) and to Apps → Installed apps for uninstalling, and puts the `gsd` command on your user PATH; installing a newer setup over it upgrades in place. SmartScreen may warn about an unknown publisher: **More info** → **Run anyway**. The `…-windows-x86_64.zip` holds the bare exe (the in-app updater uses it). Windows release builds link the MSVC C runtime statically, so the installer, portable executable and in-app updates do not need a separate Visual C++ Redistributable. The in-app browser uses the Microsoft Edge WebView2 Runtime, which Windows 11 and updated Windows 10 already have.
 - **Linux:** extract the tarball and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. Open the command palette (Ctrl+K) and choose **Install desktop entry** to add the app and its icon to your launcher. Choose **Remove desktop entry** to remove the app-managed launcher and icon. A matching older, unmarked launcher and an existing unmarked icon are left in place; files that conflict with the installation are not overwritten. The app links WebKitGTK 4.1 for its in-app browser: on Debian or Ubuntu (22.04 or newer) `sudo apt install libwebkit2gtk-4.1-0` if it isn't installed yet. Video theme backgrounds play through GStreamer, which WebKitGTK already brings: WebM (VP8/VP9) needs `gstreamer1.0-plugins-good`, MP4/MOV with H.264 or HEVC also `gstreamer1.0-libav`.
 
+### Arch Linux (community package)
+
+[gentle-shell-pacman](https://github.com/Reaan06/gentle-shell-pacman) is a pacman repository for Arch Linux (x86_64), maintained by [@Reaan06](https://github.com/Reaan06). It is **not official**: this project neither builds nor reviews it. It repackages the Linux binaries from each stable release, checked against that release's `SHA256SUMS`, and signs the package with its own key. Adding it means trusting that key and its maintainer; to avoid that, use the tarball above.
+
+1. Add the key that signs the packages:
+
+   ```bash
+   curl -fsSLO https://raw.githubusercontent.com/Reaan06/gentle-shell-pacman/main/gentle-shell.asc
+   sudo pacman-key --add gentle-shell.asc
+   sudo pacman-key --finger 9558AE104BDBC718B747C872B6E67D8D13716F7B
+   sudo pacman-key --lsign-key 9558AE104BDBC718B747C872B6E67D8D13716F7B
+   ```
+
+2. Add the repository at the end of `/etc/pacman.conf`:
+
+   ```ini
+   [gentle-shell]
+   SigLevel = Required DatabaseOptional
+   Server = https://github.com/Reaan06/gentle-shell-pacman/releases/download/x86_64
+   ```
+
+3. Install it:
+
+   ```bash
+   sudo pacman -Syu gentle-shell-gpui
+   ```
+
+Update it with `sudo pacman -Syu`, not from inside the app: the app can't write to `/usr/bin`. To remove it, run `gentle-shell-server uninstall` and then `sudo pacman -Rs gentle-shell-gpui`. Report problems with the package in [its repository](https://github.com/Reaan06/gentle-shell-pacman/issues).
+
 ## Uninstall
 
 | System | Remove the app | Its data |
