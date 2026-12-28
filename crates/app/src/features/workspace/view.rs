@@ -1693,6 +1693,52 @@ pub(super) mod tests {
         }
     }
 
+    #[gpui::test]
+    fn compact_split_failure_takes_priority_over_a_manual_reminder(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::compact_split_failure_takes_priority_over_a_manual_reminder",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, session) = covered_agent(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+                ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                ws.focus_pane(agent, window, cx);
+                ws.activate(1, window, cx);
+            });
+        });
+        let reply = pi_rpc::Incoming::Event(serde_json::json!({
+            "type": "message_start", "message": {"role": "assistant", "content": []}
+        }));
+        let failed = pi_rpc::Incoming::Event(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "content": [],
+                "stopReason": "error", "errorMessage": "Overloaded"
+            }
+        }));
+        feed(
+            &session,
+            [started(), reply, failed, settled(false)],
+            &mut cx,
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.pane_failed(agent, cx));
+                ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("compact-agent-done").is_none());
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.tab_list.unread.contains(&ws.spaces[0].tabs[0].id));
+        });
+    }
+
     /// Issue #586 (review): only a run that finished is finished. A backend
     /// that dies mid-run and a run the person stopped leave no mark, whether
     /// or not the window saw them running; a run that settles does.

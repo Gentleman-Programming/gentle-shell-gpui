@@ -243,11 +243,14 @@ impl Workspace {
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
                         let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
+                        let failed = pane.is_some_and(|id| self.pane_failed(id, cx));
+                        // Keep the reminder, but never paint a failed tile or its outline green.
+                        let done_unseen = done_unseen && !failed;
                         let color = match tab_status(needs_you, running, done_unseen) {
                             Some(TabStatus::NeedsYou) => ui::warning(),
                             Some(TabStatus::Running) => ui::accent(),
                             Some(TabStatus::DoneUnseen) => ui::success(),
-                            None if pane.is_some_and(|id| self.pane_failed(id, cx)) => ui::danger(),
+                            None if failed => ui::danger(),
                             None if asleep => ui::faint(),
                             None if selected => ui::fg(),
                             None => ui::muted(),
