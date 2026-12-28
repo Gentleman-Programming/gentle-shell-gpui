@@ -95,6 +95,14 @@ fn prepare(files: Vec<UploadFile>) -> Result<Vec<Prepared>, Value> {
         .collect()
 }
 
+/// The page is still the agent's since `drive`.
+pub(super) fn still_driven(surface: &WebSurface, drive: Option<u64>) -> Result<(), Value> {
+    if drive.is_none() || surface.drive() != drive {
+        return Err(error("released", "the page was handed back to the user"));
+    }
+    Ok(())
+}
+
 /// The page is still the agent's since `drive` and there is time left.
 fn may_go_on(
     surface: &Entity<WebSurface>,
@@ -102,9 +110,7 @@ fn may_go_on(
     deadline: Instant,
     cx: &AsyncWindowContext,
 ) -> Result<(), Value> {
-    if drive.is_none() || surface.read_with(cx, |s, _| s.drive()) != drive {
-        return Err(error("released", "the page was handed back to the user"));
-    }
+    surface.read_with(cx, |s, _| still_driven(s, drive))?;
     if Instant::now() > deadline {
         return Err(error("timeout", "the operation didn't finish in time"));
     }

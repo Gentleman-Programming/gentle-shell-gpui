@@ -305,6 +305,13 @@ impl WebSurface {
         );
     }
 
+    /// As while its native view is being built, which no test does.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn starting(&mut self) {
+        self.creating = true;
+        self.failed = None;
+    }
+
     /// Why the page can't run, if it can't.
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()

@@ -2091,6 +2091,40 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn an_upload_waiting_for_its_page_to_start_ends_when_it_is_handed_back(
+        cx: &mut TestAppContext,
+    ) {
+        use super::automation;
+        use gentle_core::browser::{Op, UploadFile};
+        use std::time::Duration;
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let surface = panel.update(cx, |panel, cx| {
+            panel.set_driven(true, cx);
+            panel.surface.update(cx, |s, _| s.starting());
+            panel.surface().clone()
+        });
+        let op = Op::Upload {
+            tab: "t".into(),
+            target: "#file".into(),
+            files: vec![UploadFile::Path("/tmp/a.txt".into())],
+        };
+        let answer = cx.update(|window, cx| {
+            window.spawn(cx, async move |cx| automation::run(op, surface, cx).await)
+        });
+        cx.run_until_parked();
+        assert!(!answer.is_ready());
+        panel.update(cx, |panel, cx| panel.hand_back(cx).detach());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(answer.is_ready());
+        let answer = cx.foreground_executor().block_test(answer);
+        assert_eq!(answer["error"]["kind"], "released", "{answer}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn a_page_is_handed_back_once_its_upload_is_in(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (panel, cx) =

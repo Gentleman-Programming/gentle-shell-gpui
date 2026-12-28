@@ -318,6 +318,12 @@ pub fn check_upload(files: &[UploadFile]) -> Result<(), (&'static str, String)> 
     Ok(())
 }
 
+/// Whether `part` can be a MIME type's or subtype's name (RFC 9110's token).
+fn mime_part(part: &str) -> bool {
+    let letter = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !part.is_empty() && part.bytes().all(letter)
+}
+
 /// Whether an input's `accept` attribute allows a file called `name` whose
 /// MIME type is `mime`. Nothing usable in it allows every file.
 pub fn accepts(accept: &str, name: &str, mime: Option<&str>) -> bool {
@@ -327,14 +333,19 @@ pub fn accepts(accept: &str, name: &str, mime: Option<&str>) -> bool {
     for token in accept.split(',').map(|t| t.trim().to_lowercase()) {
         let allowed = if token == "*/*" {
             true
-        } else if token.starts_with('.') {
+        } else if token.starts_with('.') && token.len() > 1 {
             name.ends_with(&token)
-        } else if let Some(family) = token.strip_suffix('*').filter(|f| f.ends_with('/')) {
-            mime.as_deref().is_some_and(|m| m.starts_with(family))
-        } else if token.contains('/') {
-            mime.as_deref() == Some(token.as_str())
         } else {
-            continue;
+            match token.split_once('/') {
+                Some((family, "*")) if mime_part(family) => mime
+                    .as_deref()
+                    .and_then(|m| m.split_once('/'))
+                    .is_some_and(|(of, _)| of == family),
+                Some((family, kind)) if mime_part(family) && mime_part(kind) => {
+                    mime.as_deref() == Some(token.as_str())
+                }
+                _ => continue,
+            }
         };
         if allowed {
             return true;
@@ -1150,6 +1161,14 @@ mod tests {
         assert!(accepts("Text/CSV", "a.csv", csv));
         assert!(!accepts("image/*", "a.csv", csv));
         assert!(!accepts("image/*", "a", None));
+        // What isn't a type or an extension restricts nothing.
+        for accept in ["/", "image/", "/*", "/png", "image/png;q=1", "a b/c", "."] {
+            assert!(accepts(accept, "a.csv", csv), "{accept:?}");
+            let with_png = format!("image/png, {accept}");
+            assert!(!accepts(&with_png, "a.csv", csv), "{with_png:?}");
+            assert!(accepts(&with_png, "p.png", Some("image/png")));
+        }
+        assert!(accepts("image/svg+xml", "a.svg", Some("image/svg+xml")));
     }
 
     #[test]

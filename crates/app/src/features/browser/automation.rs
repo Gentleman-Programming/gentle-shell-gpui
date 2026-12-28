@@ -32,7 +32,19 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
     // and no file may go in after that.
     #[cfg(target_os = "linux")]
     let upload_by = Instant::now() + Duration::from_secs_f64(op.timeout());
-    if let Err(answer) = running(&surface, cx).await {
+    let upload = matches!(op, Op::Upload { .. });
+    // Checked while the page starts, so one that is over doesn't wait for it.
+    #[cfg(target_os = "linux")]
+    let may_start = |s: &WebSurface| match upload {
+        true => super::upload::still_driven(s, drive),
+        false => Ok(()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let may_start = |_: &WebSurface| match upload {
+        true => Err(unsupported_upload()),
+        false => Ok(()),
+    };
+    if let Err(answer) = running(&surface, may_start, cx).await {
         return answer;
     }
     let deadline = Instant::now() + Duration::from_secs_f64(op.timeout());
@@ -101,7 +113,7 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
             super::upload::upload(&surface, drive, target, files, upload_by, cx).await
         }
         #[cfg(not(target_os = "linux"))]
-        Op::Upload { .. } => Err(error("unsupported", "upload works only on Linux for now")),
+        Op::Upload { .. } => Err(unsupported_upload()),
         Op::Screenshot { .. } => screenshot(&surface, cx).await,
         Op::Open { .. } | Op::Tabs | Op::Close { .. } | Op::Release { .. } => {
             Err(error("bad_op", "the window answers this one"))
@@ -113,9 +125,15 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
 pub(super) fn next_id() -> String {
     format!("g{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_upload() -> Value {
+    error("unsupported", "upload works only on Linux for now")
+}
+
 /// A page an agent just opened: wait until it loaded; its state.
 pub async fn opened(surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
-    if let Err(answer) = running(&surface, cx).await {
+    if let Err(answer) = running(&surface, |_| Ok(()), cx).await {
         return answer;
     }
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -129,10 +147,16 @@ fn needs_target(action: Action) -> bool {
     !matches!(action, Action::Type | Action::Press | Action::Scroll)
 }
 
-/// Wait for the page's native view (a page just opened or out of sight).
-async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Result<(), Value> {
+/// Wait for the page's native view (a page just opened or out of sight), as
+/// long as `may_start` has no answer to give instead.
+async fn running(
+    surface: &Entity<WebSurface>,
+    may_start: impl Fn(&WebSurface) -> Result<(), Value>,
+    cx: &mut AsyncWindowContext,
+) -> Result<(), Value> {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
+        surface.read_with(cx, |s, _| may_start(s))?;
         let state = surface.update_in(cx, |s, window, cx| {
             s.ensure_running(window, cx);
             (s.is_running(), s.failure().map(str::to_string))
