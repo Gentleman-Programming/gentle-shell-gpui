@@ -1514,6 +1514,13 @@ pub(super) mod launcher_tests {
         cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(false, cx)));
         draw(&mut cx);
         click(&mut cx, "close-relay-terminal");
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx), "the × asks first");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw(&mut cx);
         let close = next_shell_record(&mut cx);
         assert_eq!(close["type"], "terminal_close");
         assert_eq!(close["terminal"], "shell");
@@ -1879,8 +1886,13 @@ pub(super) mod launcher_tests {
             workspace.read_with(cx, |ws, _| {
                 assert!(ws.panes.contains_key(&pane), "refusal removed the pane");
             });
-            let at = cx.debug_bounds("close-relay-terminal").unwrap().center();
-            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            if cx.update(|window, cx| window.has_active_dialog(cx)) {
+                cx.simulate_keystrokes("enter");
+                cx.executor().advance_clock(Duration::from_millis(500));
+            } else {
+                let at = cx.debug_bounds("close-relay-terminal").unwrap().center();
+                cx.simulate_click(at, gpui_kit::Modifiers::none());
+            }
             false
         });
         let retry = retry.unwrap();
