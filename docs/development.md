@@ -373,7 +373,7 @@ Assets produced by `release.yml` (the updater consumes the `gentle-shell-gpui-*`
 Workflow steps:
 
 1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.
-2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`) and `packaging/server/package.sh <target> <v>` (the server, ad hoc signed, with its README), `packaging/linux/package.sh <target> <v>` (binary, `.desktop`, `icon-512.png`), and on Windows `cargo build --profile dist`, `Compress-Archive`, `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing) and `packaging/server/package.ps1` (the server, static CRT, checked like the app).
+2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, signed as in [macOS signing and notarization](#macos-signing-and-notarization), zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`) and `packaging/server/package.sh <target> <v>` (the server, ad hoc signed, with its README), `packaging/linux/package.sh <target> <v>` (binary, `.desktop`, `icon-512.png`), and on Windows `cargo build --profile dist`, `Compress-Archive`, `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing) and `packaging/server/package.ps1` (the server, static CRT, checked like the app).
 3. `server-linux`: on a native runner per architecture, installs `musl-tools` (ring's C code) and runs `packaging/server/package.sh` for the `*-unknown-linux-musl` target; fails unless `file` says the binary is statically linked (or static-pie linked), and runs it once.
 4. `release`: copies the two install scripts, checks that all fourteen files are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Gentle Shell <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
 
@@ -409,7 +409,25 @@ Therefore: renaming an asset, changing the `SHA256SUMS` format or the binary nam
 
 - `packaging/macos/Info.plist` (identifier `io.github.ismaelosuna7824.gentle-shell-gpui`, `@VERSION@` and `@MIN_MACOS@` replaced by `bundle.sh`; the identifier predates the move to Gentleman-Programming and stays, since changing it makes macOS treat the app as a different one: its permissions and saved state). `GENTLE_BIN=<path>` packages an already built binary.
 - Outside a `.app` (`cargo run`), `platform/icons.rs` (`set_dock_icon`) sets the Dock icon at runtime from `icon-512.png`; inside the bundle it uses `AppIcon.icns`.
-- Ad hoc signing, not notarized: Gatekeeper blocks the first launch ([install](install.md#easiest-download-a-release)). `bundle.sh` clears xattrs before signing because they would break the seal.
+- `bundle.sh` clears xattrs before signing because they would break the seal.
+
+#### macOS signing and notarization
+
+By default `bundle.sh` signs ad hoc, and Gatekeeper blocks the first launch of a downloaded copy ([install](install.md#easiest-download-a-release)). With a Developer ID identity it signs the server and the app with the hardened runtime (`packaging/macos/entitlements.plist`), notarizes and staples the app, makes the zip and the DMG from it, then signs, notarizes and staples the DMG.
+
+`release.yml` does that when the repository has these five Actions secrets. With none of them it falls back to ad hoc signing with a warning; with only some it fails.
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12` | The **Developer ID Application** certificate with its private key, exported as `.p12`, in base64 (`base64 -i certificate.p12`) |
+| `MACOS_CERTIFICATE_PASSWORD` | The password of that `.p12` |
+| `MACOS_NOTARY_KEY_P8` | The text of an App Store Connect **team** API key (`.p8`) |
+| `MACOS_NOTARY_KEY_ID` | That key's ID |
+| `MACOS_NOTARY_ISSUER_ID` | The issuer ID shown with the team keys |
+
+To check them without publishing, run Actions → Release → Run workflow and download the dry run's DMG with a browser. `spctl -a -vv "/Applications/Gentle Shell.app"` must say `source=Notarized Developer ID`.
+
+On a Mac with the certificate in its keychain, set `MACOS_SIGN_IDENTITY`, `NOTARY_KEY_PATH`, `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID` before running `bundle.sh`. The standalone server tarball (`packaging/server/package.sh`) stays ad hoc signed: `install.sh` downloads it with curl, which sets no quarantine.
 
 ### Windows
 
