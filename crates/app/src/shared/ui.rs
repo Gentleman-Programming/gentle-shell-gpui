@@ -646,18 +646,57 @@ pub fn well_box() -> Div {
         .text_size(code_rems(12.))
 }
 
-/// Small pill: language, model, status.
-pub fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
+fn chip_base() -> Div {
     div()
         .px_1p5()
         .py(px(1.))
         .rounded_md()
         .text_size(rems(10.5 / 16.))
+        .border_1()
+}
+
+/// Small pill: language, model, status.
+pub fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
+    chip_base()
         .text_color(color)
         .bg(color.opacity(0.12))
-        .border_1()
         .border_color(color.opacity(0.22))
         .child(text.into())
+}
+
+/// Resolve the selected edge once for a row of chips. The parent owns focus and hover.
+pub fn toggle_chips(rem_size: Pixels, group: &'static str) -> impl Fn(bool) -> Div {
+    use gentle_core::contrast::{AA_UI, Rgb, readable};
+
+    let rgb_value = |color: Hsla| Rgb::hex(u32::from(color.to_rgb()) >> 8);
+    let backings = [rgb_value(raised()), rgb_value(popover_bg())];
+    let tint = rgb_value(accent()).over(0.55, backings[0]);
+    let selected_edge = rgb(readable(tint, &backings, AA_UI).to_hex());
+    // Trade padding for the thicker selected edge so neighbors never shift.
+    let selected_padding = rem_size * 0.375 - px(0.5);
+
+    move |selected| {
+        let chip = chip_base().whitespace_nowrap();
+        if selected {
+            chip.bg(raised())
+                .border(px(1.5))
+                .px(selected_padding)
+                .py(px(0.5))
+                .border_color(selected_edge)
+                .text_color(fg())
+                .shadow(vec![BoxShadow {
+                    color: backdrop().opacity(0.18),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+        } else {
+            chip.border_color(border())
+                .text_color(muted())
+                .group_hover(group, |s| s.bg(surface_hover()).text_color(fg()))
+        }
+    }
 }
 
 /// The scroll thumb's width: the conversation's rail and [`scrollbar`].
