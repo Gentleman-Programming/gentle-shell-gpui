@@ -4525,11 +4525,13 @@ export function conversation(machineId, sessionId) {
     }
   } }, icon('up'));
   const sendError = h('p', { class: 'err', role: 'alert' });
+  const sendNote = h('span', { class: 'sendnote', role: 'status' });
+  let loading = 0; // picks with a photo still being read
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
   } }, thumbs, h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
-    h('div', { class: 'ft' }, attachButton, pasteButton(attach, (why) => { sendError.textContent = why; }), chips, more, act)), sendError, picker);
+    h('div', { class: 'ft' }, attachButton, pasteButton(attach, (why) => { sendError.textContent = why; }), chips, more, sendNote, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
@@ -5021,7 +5023,7 @@ export function conversation(machineId, sessionId) {
   function drawAct() {
     const { machine } = meta();
     const blocked = Boolean(c.ended) || c.gone || machine?.status === 'unreachable';
-    const empty = !input.value.trim() && !images.length && !files.length;
+    const empty = !input.value.trim() && !images.length && !files.length && !loading;
     const working = isWorking() && !blocked;
     // Approve and Deny are the screen's one primary while a question waits.
     const waits = [...c.questions.values()].some((q) => !q.done);
@@ -5030,7 +5032,7 @@ export function conversation(machineId, sessionId) {
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' ? blocked || c.sending || c.switching || Boolean(c.replaced) || c.editing || c.stopping : c.stopping || c.editing;
+    act.disabled = mode === 'send' ? blocked || loading > 0 || c.sending || c.switching || Boolean(c.replaced) || c.editing || c.stopping : c.stopping || c.editing;
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
   }
@@ -5061,7 +5063,7 @@ export function conversation(machineId, sessionId) {
   async function send() {
     const text = input.value.trim();
     const attached = images.length > 0 || files.length > 0;
-    if ((!text && !attached) || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
+    if ((!text && !attached) || loading || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
     // Alone, as on the desktop; with anything more it is a message.
     if (!attached && text === '/resume') return showResume();
     if (!attached && text === '/reload') return reload();
@@ -5399,9 +5401,18 @@ export function conversation(machineId, sessionId) {
 
   // -- images and files
 
-  // An image travels in the message; any other file is saved on Send.
+  // An image travels in the message, which waits until it is read; any other
+  // file is saved on Send.
   async function attach(picked) {
     sendError.textContent = '';
+    loading += 1;
+    drawAct();
+    // Said once it takes more than a moment: a flash would only distract.
+    const slow = setTimeout(() => {
+      if (sendNote.childNodes.length) return;
+      sendNote.replaceChildren(icon('spin', 'spin'), ui('composer_loading'));
+      edge();
+    }, 300);
     const problems = [];
     for (const blob of picked) {
       if (!IMAGE_TYPES.has(blob.type)) {
@@ -5417,6 +5428,10 @@ export function conversation(machineId, sessionId) {
       }
     }
     if (problems.length) sendError.textContent = problems.join(' ');
+    clearTimeout(slow);
+    loading -= 1;
+    if (!loading) sendNote.replaceChildren();
+    edge();
     drawThumbs();
   }
 

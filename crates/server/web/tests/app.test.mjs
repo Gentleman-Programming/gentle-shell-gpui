@@ -5766,6 +5766,56 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
+test('a photo slow to load says so, and Send waits for it and the files picked with it; a quick one shows nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const readers = [];
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,${PNG}`; readers.push(this); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const form = classed(root, 'composer')[0];
+  const [act, note, field] = [classed(form, 'act')[0], classed(form, 'sendnote')[0], byTag(form, 'TEXTAREA')[0]];
+  const photo = { name: 'shot.png', type: 'image/png', size: 8 };
+  const pick = async (...files) => {
+    for (const fn of byTag(form, 'INPUT').find((n) => n.getAttribute('type') === 'file').listeners.change) fn({ target: { files, value: '' } });
+    await settle();
+  };
+  const read = async (how = 'onload') => {
+    readers.shift()[how]();
+    await settle();
+  };
+  const shows = (says, disabled, attached) => {
+    assert.deepEqual([textOf(note), act.disabled, classed(form, 'thumbs')[0].childNodes.length], [says, disabled, attached]);
+    assert.equal(act.getAttribute('aria-label'), 'Send to the running agent', 'never Stop under the finger');
+  };
+  assert.equal(note.getAttribute('role'), 'status', 'read out as it appears');
+  assert.match(rule('.sendnote'), /flex: 0 1 auto; min-width: 0; overflow: hidden/, 'cut short before it pushes Send out');
+  await pick(photo);
+  t.mock.timers.tick(299);
+  shows('', true, 0);
+  await read();
+  t.mock.timers.tick(5000);
+  shows('', false, 1);
+  await pick({ name: 'a.pdf', type: 'application/pdf', size: 8 });
+  t.mock.timers.tick(5000);
+  shows('', false, 2); // a file is read on Send
+  await pick(photo, { name: 'b.pdf', type: 'application/pdf', size: 8 });
+  await pick(photo);
+  t.mock.timers.tick(300);
+  shows('Loading photo…', true, 2);
+  field.value = 'look';
+  await form.fire('submit'); // nor with the keyboard
+  assert.equal(field.value, 'look');
+  assert.equal(globalThis.fetch.mock.calls.some(({ arguments: [, r] }) => /save_file|prompt|steer/.test(r?.body)), false);
+  await read();
+  shows('Loading photo…', true, 4);
+  // One that can't be read holds nothing.
+  await read('onerror');
+  shows('', false, 4);
+  assert.match(textOf(form), /Couldn’t read the image\./);
+});
+
 // The working line says what the Command center says: a session whose agent waits on a
 // subagent or a background process is working, with no turn of its own running.
 test('the working line shows while the Command center says Working with no turn running, the composer still sends a prompt, and the line goes when the Command center stops saying it', async (t) => {
