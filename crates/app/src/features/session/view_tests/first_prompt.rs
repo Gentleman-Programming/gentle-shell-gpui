@@ -188,6 +188,50 @@ fn an_open_the_machine_refuses_drops_its_prompt(cx: &mut TestAppContext) {
     assert_eq!(take(cx), None);
 }
 
+/// The connection drops before the machine answers: the person is told, and
+/// nothing asks again once it is back.
+#[gpui_kit::test]
+fn an_open_lost_with_its_connection_says_its_prompt_was_not_sent(cx: &mut TestAppContext) {
+    let (machine, cx) = connected(cx);
+    cx.update(|_, cx| remote::open_session_with_prompt(KEY, FOLDER, PROMPT.into(), cx))
+        .unwrap();
+    machine.open_sent(cx);
+    // Outside the window's own update, as the connection's loop does it.
+    let hello = json!({"type": "hello", "version": 1});
+    cx.cx.update(|cx| remote::reconnect(KEY, None, &hello, cx));
+    assert_eq!(warnings(cx), 1);
+    assert!(!cx.update(|_, cx| remote::opening_session(KEY, cx)));
+
+    let (app, far) = pair();
+    cx.cx
+        .update(|cx| remote::reconnect(KEY, Some(app), &hello, cx));
+    let incoming = far.incoming();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    let sent: Vec<Value> = std::iter::from_fn(|| incoming.try_recv().ok()).collect();
+    assert!(sent.iter().all(|sent| sent["type"] != "open"), "{sent:?}");
+    assert_eq!(warnings(cx), 1, "said once");
+}
+
+/// Two asked before the machine answers either: each session gets its own.
+#[gpui_kit::test]
+fn overlapping_opens_keep_their_own_prompts(cx: &mut TestAppContext) {
+    let (machine, cx) = connected(cx);
+    let [first, second] = ["first", "second"].map(|prompt| {
+        cx.update(|_, cx| remote::open_session_with_prompt(KEY, FOLDER, prompt.into(), cx))
+            .unwrap();
+        machine.open_sent(cx)["id"].as_str().unwrap().to_string()
+    });
+    machine.far.send(&wire::opened(&first, "s1")).unwrap();
+    machine.answer(wire::opened(&second, "s2"), cx);
+    for (session, prompt) in [("s1", "first"), ("s2", "second")] {
+        let session = session.to_string();
+        let at = SessionRef { session, ..at() };
+        let taken = cx.update(|_, cx| remote::take_first_prompt(&at, cx));
+        assert_eq!(taken.as_deref(), Some(prompt));
+    }
+}
+
 #[gpui_kit::test]
 fn a_held_prompt_goes_with_its_machines_connection(cx: &mut TestAppContext) {
     let (machine, cx) = connected(cx);

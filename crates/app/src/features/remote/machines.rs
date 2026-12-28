@@ -179,11 +179,10 @@ pub struct Machine {
     /// It listed its sessions since it connected: a tab can tell whether
     /// the session it had is still there.
     listed: bool,
-    /// The id of the `open` sent and not answered yet.
-    opening: Option<String>,
-    /// What that `open`'s session is asked first, once its tab follows it
+    /// The `open`s sent and not answered yet, by id, each with what its
+    /// session is asked first, once its tab follows it
     /// ([`open_session_with_prompt`]).
-    opening_prompt: Option<String>,
+    opening: HashMap<String, Option<String>>,
     /// The `browse` requests sent and not answered yet, by id.
     browsing: HashMap<String, async_channel::Sender<Browsed>>,
     /// What waits for a session's answer without a tab that follows it, by
@@ -913,8 +912,7 @@ impl Machine {
             runner,
             last_seen: None,
             listed: false,
-            opening: None,
-            opening_prompt: None,
+            opening: HashMap::new(),
             browsing: HashMap::new(),
             asked: HashMap::new(),
             starting: HashMap::new(),
@@ -2448,15 +2446,15 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             return;
         }
     }
+    let id = message["id"].as_str().unwrap_or_default();
     match message["type"].as_str() {
         Some("sessions") => {
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
             cx.refresh_windows();
             return;
         }
-        Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
-            machine.opening = None;
-            let prompt = machine.opening_prompt.take();
+        Some("opened") if machine.opening.contains_key(id) => {
+            let prompt = machine.opening.remove(id).flatten();
             let session = message["session"].as_str().unwrap_or_default();
             let title = machine
                 .sessions
@@ -2491,9 +2489,8 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             cx.refresh_windows();
             return;
         }
-        Some("error") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
-            machine.opening = None;
-            machine.opening_prompt = None;
+        Some("error") if machine.opening.contains_key(id) => {
+            machine.opening.remove(id);
             machine.open_error = message["message"].as_str().map(str::to_string);
             // Said where the person asked for it too: it may have been
             // asked from the folder explorer, which is gone by now.
@@ -3021,8 +3018,7 @@ fn open(
     cx: &mut App,
 ) -> Result<(), String> {
     if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
-        machine.opening = Some(id);
-        machine.opening_prompt = prompt;
+        machine.opening.insert(id, prompt);
         machine.open_error = None;
         cx.refresh_windows();
     }
@@ -3310,7 +3306,7 @@ pub fn opening(fingerprint: &str, cx: &App) -> bool {
             .machines
             .list
             .iter()
-            .any(|machine| machine.saved.fingerprint == fingerprint && machine.opening.is_some())
+            .any(|machine| machine.saved.fingerprint == fingerprint && !machine.opening.is_empty())
     })
 }
 
@@ -3359,6 +3355,20 @@ fn lost(fingerprint: &str, cx: &mut App) {
     machine.starting.clear();
     for follower in machine.followers() {
         follower.lost();
+    }
+    // The prompt of a session that was opening is held nowhere else: said
+    // with its text, and never asked again on its own.
+    let name = machine.saved.name.clone();
+    let unsent: Vec<String> = machine.opening.drain().filter_map(|(_, p)| p).collect();
+    if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        for prompt in unsent {
+            let why = language::text(cx, "docs.remote.prompt_not_sent")
+                .replace("{machine}", &name)
+                .replace("{prompt}", &prompt);
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::warning(why).autohide(false), cx)
+            });
+        }
     }
     cx.refresh_windows();
 }
@@ -3443,8 +3453,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         runner,
         last_seen: None,
         listed: false,
-        opening: None,
-        opening_prompt: None,
+        opening: HashMap::new(),
         browsing: HashMap::new(),
         asked: HashMap::new(),
         starting: HashMap::new(),

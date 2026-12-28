@@ -4258,6 +4258,7 @@
   "docs.remote.no_files": "{}'s gentle-shell-server doesn't read its files for this app yet, so its documents can't be listed here. Update gentle-shell-server there.",
   "docs.remote.no_folder": "This tab works on {}, but its folder there isn't known yet, so Architecture docs can't open for it. Try again once that machine lists its sessions.",
   "docs.remote.not_connected": "{} isn't connected right now, so this can't be done there yet. It updates once the machine reconnects.",
+  "docs.remote.prompt_not_sent": "The connection to {machine} was lost before the session opened, so this wasn't sent: {prompt}",
   "docs.documents.incomplete": "Some folders under docs/ couldn't be read in full, so this list may be missing documents.",
   "docs.documents.incomplete_on": "Some folders under docs/ on {} couldn't be read in full, so this list may be missing documents.",
   "docs.documents.list_failed_on": "Couldn't list docs/ on {}:",

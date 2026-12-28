@@ -4258,6 +4258,7 @@
   "docs.remote.no_files": "El gentle-shell-server de {} todavía no lee sus archivos para esta aplicación, así que sus documentos no se pueden listar aquí. Actualiza gentle-shell-server allí.",
   "docs.remote.no_folder": "Esta pestaña trabaja en {}, pero todavía no se conoce su carpeta allí, así que la documentación de arquitectura no se puede abrir para ella. Vuelve a intentarlo cuando esa máquina liste sus sesiones.",
   "docs.remote.not_connected": "La máquina {} no está conectada en este momento, así que esto todavía no se puede hacer allí. Se actualiza cuando la máquina vuelva a conectarse.",
+  "docs.remote.prompt_not_sent": "Se perdió la conexión con {machine} antes de que se abriera la sesión, así que esto no se envió: {prompt}",
   "docs.documents.incomplete": "Algunas carpetas de docs/ no se pudieron leer completas, así que a esta lista le pueden faltar documentos.",
   "docs.documents.incomplete_on": "Algunas carpetas de docs/ en {} no se pudieron leer completas, así que a esta lista le pueden faltar documentos.",
   "docs.documents.list_failed_on": "No se pudo listar docs/ en {}:",
