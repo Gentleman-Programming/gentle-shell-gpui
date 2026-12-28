@@ -672,33 +672,95 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "linux")]
+fn access_acl(file: &fs::File) -> io::Result<Option<Vec<u8>>> {
+    use std::os::fd::AsRawFd as _;
+    let key = c"system.posix_acl_access".as_ptr();
+    let mut buf = vec![0u8; 65536]; // Linux XATTR_SIZE_MAX
+    // SAFETY: live descriptor, static key and writable buffer of exactly buf.len() bytes.
+    let n = unsafe { fgetxattr(file.as_raw_fd(), key, buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENODATA)
+            || error.kind() == io::ErrorKind::Unsupported
+        {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    buf.truncate(n as usize);
+    Ok(Some(buf))
+}
+
+#[cfg(target_os = "linux")]
 fn copy_acl(original: &fs::File, copy: &fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    const ENODATA: i32 = 61;
     let key = c"system.posix_acl_access".as_ptr();
     let dst = copy.as_raw_fd();
-    let mut buf = vec![0u8; 65536]; // Linux XATTR_SIZE_MAX
-    // SAFETY: live descriptors, static C string and only the bytes returned by fgetxattr.
-    unsafe {
-        let n = fgetxattr(original.as_raw_fd(), key, buf.as_mut_ptr(), buf.len());
-        if n >= 0 {
-            if fsetxattr(dst, key, buf.as_ptr(), n as usize, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(());
+    if let Some(buf) = access_acl(original)? {
+        // SAFETY: live descriptor, static key and exactly the bytes read from the original.
+        if unsafe { fsetxattr(dst, key, buf.as_ptr(), buf.len(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-        match io::Error::last_os_error() {
-            err if err.kind() == io::ErrorKind::Unsupported => return Ok(()),
-            err if err.raw_os_error() == Some(ENODATA) => (),
-            err => return Err(err),
-        }
+    } else {
         // Remove any ACL inherited from the staging directory.
-        if fremovexattr(dst, key) != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ENODATA) {
-                return Err(err);
+        // SAFETY: live descriptor and static NUL-terminated key.
+        if unsafe { fremovexattr(dst, key) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENODATA)
+                && error.kind() != io::ErrorKind::Unsupported
+            {
+                return Err(error);
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn access_acl(file: &fs::File) -> io::Result<Option<Vec<u8>>> {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::os::fd::AsRawFd as _;
+    unsafe extern "C" {
+        fn acl_get_fd(fd: i32) -> *mut c_void;
+        fn acl_to_text(acl: *mut c_void, len: *mut isize) -> *mut c_char;
+        fn acl_free(obj: *mut c_void) -> i32;
+    }
+    // SAFETY: the descriptor stays live. Darwin owns the ACL and its NUL-terminated
+    // text until acl_free; copy the text before releasing each allocation once.
+    unsafe {
+        let acl = acl_get_fd(file.as_raw_fd());
+        if acl.is_null() {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported => Ok(None),
+                _ => Err(error),
+            };
+        }
+        let text = acl_to_text(acl, std::ptr::null_mut());
+        let result = if text.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            let bytes = CStr::from_ptr(text).to_bytes().to_vec();
+            acl_free(text.cast());
+            Ok(Some(bytes))
+        };
+        acl_free(acl);
+        result
+    }
+}
+
+#[cfg(unix)]
+fn verify_access(current: &fs::File, saved: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let a = current.metadata()?;
+    let b = saved.metadata()?;
+    if (a.uid(), a.gid(), a.mode()) != (b.uid(), b.gid(), b.mode()) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if access_acl(current)? != access_acl(saved)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
     }
     Ok(())
 }
@@ -817,38 +879,246 @@ impl UpgradeTarget {
         let mut original = open_plain_binary(&path)?;
         let mut bytes = Vec::new();
         original.read_to_end(&mut bytes)?;
+        // If another writer edits this file in place it may itself have to
+        // become the replacement during conflict recovery.
+        #[cfg(windows)]
+        let original = pin_binary(original, &path)?;
         Ok(Self {
             path,
             bytes,
             original,
         })
     }
+}
 
-    fn current(&self) -> io::Result<fs::File> {
-        let current = open_plain_binary(&self.path)?;
-        if binary_id(&current)? != binary_id(&self.original)? {
-            return Err(io::ErrorKind::AlreadyExists.into());
+fn open_pinned_binary(path: &Path, pinned: &fs::File) -> io::Result<fs::File> {
+    let current = open_plain_binary(path)?;
+    if binary_id(&current)? != binary_id(pinned)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_REPLACE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    #[cfg(target_os = "linux")]
+    static EXCHANGE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    #[cfg(target_os = "linux")]
+    static ON_VACANCY: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn native_exchange(_staged: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_exchange(staged: &Path, target: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(errno) = EXCHANGE_ERROR.take() {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    let staged = CString::new(staged.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: both paths remain live and NUL-terminated throughout the call.
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            staged.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: both paths remain live and NUL-terminated throughout the call.
+    let status = unsafe { libc::renamex_np(staged.as_ptr(), target.as_ptr(), libc::RENAME_SWAP) };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn exchange_binary(staged: &Path, target: &Path) -> io::Result<PathBuf> {
+    let result = native_exchange(staged, target);
+    #[cfg(target_os = "linux")]
+    if matches!(
+        result.as_ref().err().and_then(io::Error::raw_os_error),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        let spare = staged.with_added_extension("displaced");
+        replace_exclusive(staged, target, &spare)?;
+        return Ok(spare);
+    }
+    result.map(|()| staged.to_path_buf())
+}
+
+// Linux filesystems without exchange (e.g. exFAT): never overwrite a
+// competitor during the vacancy, including when undoing a conflict.
+#[cfg(unix)]
+fn replace_exclusive(from: &Path, target: &Path, spare: &Path) -> io::Result<()> {
+    move_exclusive(target, spare)?;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(intervene) = ON_VACANCY.take() {
+        intervene(target);
+    }
+    if let Err(e) = move_exclusive(from, target) {
+        let _ = move_exclusive(spare, target);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Validate the actual backup name without another fallible move. Even a
+/// failed ReplaceFileW can leave the only copy there (error 1177).
+#[cfg(windows)]
+fn exchange_binary(staged: &Path, target: &Path) -> io::Result<PathBuf> {
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+    use windows::core::HSTRING;
+
+    let displaced = staged.with_added_extension("displaced");
+    match fs::symlink_metadata(&displaced) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    }
+    for path in [staged, target] {
+        if !plain_entry(path)?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(current)
+    }
+    // SAFETY: all paths are live, NUL-terminated strings. The reserved
+    // parameters are null; do not ignore ACL merge errors.
+    let result = unsafe {
+        ReplaceFileW(
+            &HSTRING::from(target),
+            &HSTRING::from(staged),
+            &HSTRING::from(displaced.as_path()),
+            REPLACE_FILE_FLAGS(0),
+            None,
+            None,
+        )
+    };
+    match result {
+        Ok(()) => Ok(displaced),
+        Err(error) => {
+            // Never replace a writer that filled the vacancy. The caller
+            // retains and reports any displaced entry we cannot put back.
+            let _ = move_exclusive(&displaced, target);
+            // windows-rs returns HRESULT_FROM_WIN32, but the installer's
+            // sharing-violation guidance expects a raw Win32 error code.
+            let hr = error.code().0;
+            Err(if hr as u32 >> 16 == 0x8007 {
+                io::Error::from_raw_os_error(hr & 0xffff)
+            } else {
+                error.into()
+            })
+        }
     }
 }
 
-/// Keep the published handle open so a successor cannot recycle its identity.
-/// Restore by one rename under the upgrade lock, never vacating the installed path.
-fn rollback_binary(
-    published: &fs::File,
-    candidate: &Path,
-    path: &Path,
-    backup: &Path,
-) -> io::Result<()> {
-    if path.try_exists()? || path.is_symlink() {
-        let current = open_plain_binary(path)?;
-        if binary_id(&current)? != binary_id(published)? {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        verify_copy(fs::File::open(candidate)?, current)?;
+/// Undo with moves, never reverse ReplaceFileW: it could merge a later
+/// writer's more permissive ACL onto the displaced file.
+#[cfg(windows)]
+fn restore_shared_binary(staged: &Path, target: &Path, displaced: &Path) -> io::Result<()> {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle, RawHandle};
+    use std::ptr::null_mut;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileTransactedW};
+    use windows::core::HSTRING;
+
+    #[link(name = "KtmW32")]
+    unsafe extern "system" {
+        fn CreateTransaction(
+            attributes: RawHandle,
+            guid: RawHandle,
+            options: u32,
+            isolation: u32,
+            flags: u32,
+            timeout: u32,
+            description: *mut u16,
+        ) -> RawHandle;
+        fn CommitTransaction(transaction: RawHandle) -> i32;
     }
-    fs::rename(backup, path)
+
+    let displaced = HSTRING::from(displaced);
+    let staged = HSTRING::from(staged);
+    let target = HSTRING::from(target);
+    // SAFETY: optional inputs are null and all transaction settings use defaults.
+    let tx = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null_mut()) };
+    if tx == std::ptr::without_provenance_mut(usize::MAX) {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the new handle belongs to us. Closing it before commit aborts
+    // all moves, leaving the displaced file at the reported staging path.
+    let _transaction = unsafe { OwnedHandle::from_raw_handle(tx) };
+    for (from, to) in [(&target, &staged), (&displaced, &target)] {
+        // SAFETY: paths and transaction are live; no callback or replacement.
+        unsafe { MoveFileTransactedW(from, to, None, None, MOVE_FILE_FLAGS(0), HANDLE(tx))? };
+    }
+    // SAFETY: _transaction still owns the handle.
+    if unsafe { CommitTransaction(tx) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pin_binary(file: fs::File, path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Keep the identity pinned without a read/write share requirement when
+    // ReplaceFileW opens the replacement for exclusive access.
+    let pin = fs::File::options().access_mode(0).open(path)?;
+    if binary_id(&pin)? != binary_id(&file)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(pin)
+}
+
+fn pending_displacement(staged: &Path) -> Option<PathBuf> {
+    let path = staged.with_added_extension("displaced");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => Some(path),
+    }
+}
+
+/// The lock coordinates our installers, not other writers. Check the entry
+/// actually displaced by the exchange, not just the one we saw beforehand.
+fn replace_binary(
+    staged: &Path,
+    target: &Path,
+    before: impl Fn(&Path) -> io::Result<()>,
+    after: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(intervene) = BEFORE_REPLACE.take() {
+        intervene(target);
+    }
+    let displaced = exchange_binary(staged, target)?;
+    if let Err(conflict) = before(&displaced) {
+        // Never blindly overwrite a second writer during restoration either.
+        // A second exchange keeps even a last-instant arrival at `staged`.
+        after(target)?;
+        #[cfg(test)]
+        if let Some(intervene) = BEFORE_REPLACE.take() {
+            intervene(target);
+        }
+        #[cfg(windows)]
+        restore_shared_binary(staged, target, &displaced)?;
+        #[cfg(unix)]
+        if displaced == staged {
+            native_exchange(staged, target)?;
+        } else {
+            replace_exclusive(&displaced, target, staged)?;
+        }
+        return Err(conflict);
+    }
+    Ok(())
 }
 
 // A stable sibling survives replacement. Closing the handle releases the lock,
@@ -889,7 +1159,7 @@ pub(super) fn upgrade_binary(
         return Err(error);
     }
     let _lock = lock_binary(target).map_err(failure)?;
-    let current = approved.current().map_err(failure)?;
+    let current = open_pinned_binary(target, &approved.original).map_err(failure)?;
     backup_binary(current, &backup).map_err(failure)?;
     let mut options = fs::File::options();
     options.read(true);
@@ -901,24 +1171,95 @@ pub(super) fn upgrade_binary(
     let published = options.open(&next).map_err(failure)?;
     let original = open_plain_binary(&backup).map_err(failure)?;
     copy_access(&original, &published).map_err(failure)?;
+    #[cfg(windows)]
+    let published = pin_binary(published, &next).map_err(failure)?;
+    // The pinned original and the published handle both reflect in-place
+    // chmod/ACL changes. Only the independent backup preserves the old grants.
+    let checked = |path: &Path, pinned: &fs::File| -> io::Result<fs::File> {
+        let current = open_pinned_binary(path, pinned)?;
+        #[cfg(unix)]
+        verify_access(&current, &original)?;
+        Ok(current)
+    };
     let snapshot = || io::Cursor::new(&approved.bytes);
-    verify_copy(snapshot(), original).map_err(failure)?;
-    verify_copy(snapshot(), approved.current().map_err(failure)?).map_err(failure)?;
-    // The destination could have been replaced while comparing the contents.
-    approved.current().map_err(failure)?;
-    fs::rename(&next, target).map_err(|e| {
-        if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
-            format!("{error}: {e}. {}", words.engram_close)
-        } else {
-            failure(e)
+    let installed = |p: &Path| verify_copy(snapshot(), checked(p, &approved.original)?);
+    let update = |p: &Path| verify_copy(fs::File::open(&candidate)?, checked(p, &published)?);
+    verify_copy(snapshot(), checked(&backup, &original).map_err(failure)?).map_err(failure)?;
+    // Reserve and verify the working copy before risking the installed name.
+    let restore = scratch.0.join("restore-copy");
+    backup_binary(
+        open_pinned_binary(&backup, &original).map_err(failure)?,
+        &restore,
+    )
+    .map_err(failure)?;
+    let copy = open_plain_binary(&restore).map_err(failure)?;
+    #[cfg(windows)]
+    let copy = pin_binary(copy, &restore).map_err(failure)?;
+    let saved = |p: &Path| verify_copy(snapshot(), checked(p, &copy)?);
+    saved(&restore).map_err(failure)?;
+    installed(target).map_err(failure)?;
+    if let Err(e) = replace_binary(&next, target, installed, update) {
+        if let Some(displaced) = pending_displacement(&next) {
+            std::mem::forget(scratch);
+            if fs::symlink_metadata(&next).is_ok() && update(&next).is_err() {
+                return Err(format!(
+                    "{error} ({}; {}: {e})",
+                    next.display(),
+                    displaced.display()
+                ));
+            }
+            return Err(format!("{error} ({}: {e})", displaced.display()));
         }
-    })?;
+        if update(&next).is_err() {
+            std::mem::forget(scratch);
+            return Err(format!("{error} ({}: {e})", next.display()));
+        }
+        return Err(
+            if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
+                format!("{error}: {e}. {}", words.engram_close)
+            } else {
+                failure(e)
+            },
+        );
+    }
     if valid(target) {
         return Ok(());
     }
-    if let Err(e) = rollback_binary(&published, &candidate, target, &backup) {
+    // Never exchange the independent backup itself: a second writer can
+    // modify the restored file before we undo a conflicting rollback.
+    let mut recovery = backup.display().to_string();
+    let rollback = (|| -> io::Result<()> {
+        let vacant = match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+            Ok(_) => {
+                update(target)?;
+                false
+            }
+        };
+        saved(&restore)?;
+        if vacant {
+            #[cfg(test)]
+            if let Some(intervene) = BEFORE_REPLACE.take() {
+                intervene(target);
+            }
+            return move_exclusive(&restore, target);
+        }
+        let result = replace_binary(&restore, target, update, saved);
+        if result.is_err()
+            && saved(&restore).is_err()
+            && !matches!(fs::symlink_metadata(&restore), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            recovery = format!("{recovery}; {}", restore.display());
+        }
+        result
+    })();
+    if let Err(e) = rollback {
         std::mem::forget(scratch);
-        return Err(format!("{error} ({}: {e})", backup.display()));
+        if let Some(displaced) = pending_displacement(&restore) {
+            recovery = format!("{recovery}; {}", displaced.display());
+        }
+        return Err(format!("{error} ({recovery}: {e})"));
     }
     Err(error)
 }
@@ -1763,6 +2104,240 @@ mod tests {
     }
 
     #[test]
+    fn publication_preserves_changes_after_the_final_check() {
+        change_after_final_check(false);
+    }
+
+    #[test]
+    fn rollback_preserves_changes_after_the_final_check() {
+        change_after_final_check(true);
+    }
+
+    fn change_after_final_check(rollback: bool) {
+        let dir = binary_test_dir(if rollback {
+            "late-rollback"
+        } else {
+            "late-publish"
+        });
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        let other = dir.0.join("other");
+        fs::write(&found, b"new").unwrap();
+        for replace in [true, false] {
+            fs::write(&target, b"old").unwrap();
+            let identical = if rollback { b"new" } else { b"old" };
+            fs::write(&other, identical).unwrap();
+            let writer = fs::File::open(&other).unwrap();
+            let mut backup = PathBuf::new();
+            let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+                if path != target {
+                    backup = path.with_file_name("previous");
+                }
+                if (path == target) == rollback {
+                    BEFORE_REPLACE.set(Some(if replace {
+                        |path| fs::rename(path.with_file_name("other"), path).unwrap()
+                    } else {
+                        |path| fs::write(path, b"edited").unwrap()
+                    }));
+                }
+                path != target
+            });
+            assert!(BEFORE_REPLACE.take().is_none());
+            if replace {
+                let current = fs::File::open(&target).unwrap();
+                assert_eq!(binary_id(&current).unwrap(), binary_id(&writer).unwrap());
+                assert_eq!(fs::read(&target).unwrap(), identical);
+            } else {
+                assert_eq!(fs::read(&target).unwrap(), b"edited");
+            }
+            let error = result.unwrap_err();
+            assert!(error.contains(&target.display().to_string()), "{error}");
+            if rollback {
+                assert!(error.contains(&backup.display().to_string()), "{error}");
+                assert_eq!(fs::read(&backup).unwrap(), b"old");
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_a_conflict_keeps_a_second_writer_and_reports_its_path() {
+        let dir = binary_test_dir("double-race");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let mut staged = PathBuf::new();
+        let error = upgrade_binary(&found, &target, &Words::english(), |path| {
+            assert_ne!(path, target);
+            staged = path.to_path_buf();
+            BEFORE_REPLACE.set(Some(|path| {
+                let other = path.with_file_name("first");
+                fs::write(&other, b"first").unwrap();
+                fs::rename(other, path).unwrap();
+                BEFORE_REPLACE.set(Some(|path| fs::write(path, b"second").unwrap()));
+            }));
+            true
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert!(error.contains(&staged.display().to_string()), "{error}");
+        assert_eq!(fs::read(staged).unwrap(), b"second");
+    }
+
+    #[test]
+    fn rollback_conflicts_keep_both_writers_and_the_independent_backup() {
+        let dir = binary_test_dir("rollback-double-race");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let mut original = fs::File::options().write(true).open(&target).unwrap();
+        let mut backup = PathBuf::new();
+        let error = upgrade_binary(&found, &target, &Words::english(), |path| {
+            if path != target {
+                backup = path.with_file_name("previous");
+                return true;
+            }
+            original.write_all(b"bad").unwrap();
+            BEFORE_REPLACE.set(Some(|path| {
+                let other = path.with_file_name("first");
+                fs::write(&other, b"first").unwrap();
+                fs::rename(other, path).unwrap();
+                BEFORE_REPLACE.set(Some(|path| fs::write(path, b"second").unwrap()));
+            }));
+            false
+        })
+        .unwrap_err();
+        let restore = backup.with_file_name("restore-copy");
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        assert_eq!(fs::read(&restore).unwrap(), b"second");
+        for path in [&backup, &restore] {
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_and_rollback_preserve_late_permission_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = binary_test_dir("late-permissions");
+        let target = dir.0.join("engram");
+        let found = dir.0.join("download");
+        fs::write(&found, b"new").unwrap();
+        for rollback in [false, true] {
+            fs::write(&target, b"old").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+            let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+                if (path == target) == rollback {
+                    BEFORE_REPLACE.set(Some(|path| {
+                        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                    }));
+                }
+                path != target
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                if rollback { b"new" } else { b"old" }
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_preserves_a_late_acl_change_with_unchanged_mode() {
+        use std::os::{fd::AsRawFd as _, unix::fs::PermissionsExt as _};
+        let dir = binary_test_dir("late-acl");
+        let target = dir.0.join("engram");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(&found, b"new").unwrap();
+        // ACL v2: add user 12345 with rx; the mask keeps mode 0750.
+        const ACL: [u32; 11] = [2, 0x70001, !0, 0x50002, 12345, 4, !0, 0x50010, !0, 32, !0];
+        let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+            assert_ne!(path, target);
+            BEFORE_REPLACE.set(Some(|path| {
+                let file = fs::File::open(path).unwrap();
+                let buf = ACL.map(u32::to_le_bytes);
+                // SAFETY: the live fd, key and initialized bytes outlive the call.
+                let status = unsafe {
+                    fsetxattr(
+                        file.as_raw_fd(),
+                        c"system.posix_acl_access".as_ptr(),
+                        buf.as_ptr().cast(),
+                        std::mem::size_of_val(&buf),
+                        0,
+                    )
+                };
+                assert_eq!(status, 0);
+            }));
+            true
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let file = fs::File::open(&target).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        let mut actual = [[0u8; 4]; ACL.len()];
+        let len = std::mem::size_of_val(&actual);
+        // SAFETY: live descriptor and a writable buffer of exactly len bytes.
+        let n = unsafe {
+            fgetxattr(
+                file.as_raw_fd(),
+                c"system.posix_acl_access".as_ptr(),
+                actual.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        assert_eq!(n, len as isize);
+        assert_eq!(actual, ACL.map(u32::to_le_bytes));
+    }
+
+    #[test]
+    fn publication_does_not_recreate_a_destination_removed_after_the_final_check() {
+        let dir = binary_test_dir("late-remove");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+            assert_ne!(path, target);
+            BEFORE_REPLACE.set(Some(|path| fs::remove_file(path).unwrap()));
+            true
+        });
+        assert!(result.is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn rollback_does_not_replace_a_writer_that_fills_a_vacant_destination() {
+        let dir = binary_test_dir("late-create");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let mut backup = PathBuf::new();
+        let error = upgrade_binary(&found, &target, &Words::english(), |path| {
+            if path != target {
+                backup = path.with_file_name("previous");
+                return true;
+            }
+            fs::remove_file(path).unwrap();
+            BEFORE_REPLACE.set(Some(|path| fs::write(path, b"other").unwrap()));
+            false
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"other");
+        assert!(error.contains(&backup.display().to_string()), "{error}");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+    }
+
+    #[test]
     fn failed_validation_preserves_a_concurrent_upgrade_and_reports_the_backup() {
         let dir = binary_test_dir("concurrent");
         let target = dir.0.join("engram.exe");
@@ -1792,6 +2367,62 @@ mod tests {
             assert!(error.contains(&backup.display().to_string()), "{error}");
             assert_eq!(fs::read(backup).unwrap(), b"old");
         }
+    }
+
+    #[test]
+    fn failed_restore_preparation_never_publishes_the_update() {
+        let dir = binary_test_dir("restore-blocked");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+        #[cfg(unix)]
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(&found, b"new").unwrap();
+        let old = fs::File::open(&target).unwrap();
+        let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+            assert_ne!(path, target);
+            fs::write(path.with_file_name("restore-copy"), b"occupied").unwrap();
+            true
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        #[cfg(unix)]
+        assert_eq!(old.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(
+            binary_id(&old).unwrap(),
+            binary_id(&fs::File::open(target).unwrap()).unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_exchange_preserves_a_competitor_in_the_vacancy() {
+        let dir = binary_test_dir("no-exchange");
+        let target = dir.0.join("engram");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let mut spare = PathBuf::new();
+        EXCHANGE_ERROR.set(Some(libc::EOPNOTSUPP));
+        let error = upgrade_binary(&found, &target, &Words::english(), |path| {
+            assert_ne!(path, target);
+            spare = path.with_added_extension("displaced");
+            BEFORE_REPLACE.set(Some(|path| fs::write(path, b"first").unwrap()));
+            ON_VACANCY.set(Some(|path| {
+                let mut other = fs::File::create_new(path).unwrap();
+                other.write_all(b"second").unwrap();
+            }));
+            true
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_eq!(fs::read(&spare).unwrap(), b"first");
+        assert!(error.contains(&spare.display().to_string()), "{error}");
+        EXCHANGE_ERROR.set(Some(libc::EOPNOTSUPP));
+        upgrade_binary(&found, &target, &Words::english(), |_| true).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"new");
     }
 
     #[test]
