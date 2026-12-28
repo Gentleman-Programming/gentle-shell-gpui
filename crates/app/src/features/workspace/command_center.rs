@@ -346,9 +346,8 @@ impl Workspace {
     ) -> bool {
         match action {
             PaletteAction::SwitchWorkspace(space) => self.pick_space(*space, window, cx),
-            PaletteAction::CreateWorkspace { name } => {
-                let root = self.active_cwd(cx);
-                let space = self.add_workspace(Some(name.clone()), root, cx);
+            PaletteAction::CreateWorkspace { name, root } => {
+                let space = self.add_workspace(Some(name.clone()), root.clone(), cx);
                 self.pick_space(space, window, cx);
             }
             PaletteAction::OpenFolder(folder) => {
