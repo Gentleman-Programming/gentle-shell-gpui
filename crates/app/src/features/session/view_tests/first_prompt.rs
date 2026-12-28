@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
+use super::{composer_text, warnings};
 use crate::features::remote::{self, SavedMachine, SessionRef};
 
 const KEY: &str = "ssh://me@studio";
@@ -249,11 +250,12 @@ impl Played {
         true
     }
 
-    /// The host's snapshot of the conversation, as every attachment gets.
-    fn snapshot(&self) {
+    /// The host's snapshot of the conversation, `messages`, as every
+    /// attachment gets.
+    fn snapshot(&self, messages: Value) {
         self.session.deliver(&wire::snapshot(
             SESSION,
-            json!([]),
+            messages,
             json!({"isStreaming": false}),
             Vec::new(),
         ));
@@ -272,11 +274,13 @@ impl Played {
     }
 }
 
-#[gpui_kit::test]
-fn the_tab_sends_the_first_prompt_once_after_its_first_snapshot(cx: &mut TestAppContext) {
+/// The tab of the session opened for [`PROMPT`], following it through its own
+/// attachment, whose first snapshot hasn't come.
+fn followed(
+    cx: &mut TestAppContext,
+) -> (Machine, Entity<SessionView>, Played, &mut VisualTestContext) {
     let (machine, cx) = connected(cx);
     machine.opened(Some(PROMPT), cx);
-    // The session's tab, following it through its own attachment.
     let (app, host) = pair();
     let (session, items) = RemoteSession::new(SESSION);
     session.attach(Arc::new(app));
@@ -289,23 +293,56 @@ fn the_tab_sends_the_first_prompt_once_after_its_first_snapshot(cx: &mut TestApp
             view
         })
     });
-    let mut played = Played {
+    let played = Played {
         session,
         items,
         host: host.incoming(),
         sent: Vec::new(),
         _host: host,
     };
+    (machine, view, played, cx)
+}
+
+#[gpui_kit::test]
+fn the_tab_sends_the_first_prompt_once_after_its_first_snapshot(cx: &mut TestAppContext) {
+    let (_machine, view, mut played, cx) = followed(cx);
     assert_eq!(take(cx), None, "the tab didn't take its prompt");
     played.settle(&view, cx);
     assert_eq!(played.prompted(), 0, "sent before the session was shown");
 
-    played.snapshot();
+    played.snapshot(json!([]));
     played.settle(&view, cx);
     assert_eq!(played.prompted(), 1, "{:?}", played.sent);
 
     // Reattaching gives a fresh snapshot: the prompt isn't sent again.
-    played.snapshot();
+    played.snapshot(json!([]));
     played.settle(&view, cx);
     assert_eq!(played.prompted(), 1, "{:?}", played.sent);
+}
+
+/// Lost with the connection before the agent answered, it goes by what the
+/// conversation shows once it is back, and is never sent again on its own.
+#[gpui_kit::test]
+fn a_first_prompt_lost_in_flight_returns_only_if_it_did_not_arrive(cx: &mut TestAppContext) {
+    for (messages, left) in [
+        (json!([]), PROMPT),
+        (json!([{"role": "user", "content": PROMPT}]), ""),
+    ] {
+        let (_machine, view, mut played, cx) = followed(cx);
+        played.snapshot(json!([]));
+        played.settle(&view, cx);
+        assert_eq!(played.prompted(), 1);
+
+        played.session.lost();
+        played.settle(&view, cx);
+        let (app, host) = pair();
+        played.host = host.incoming();
+        played._host = host;
+        played.session.attach(Arc::new(app));
+        played.snapshot(messages);
+        played.settle(&view, cx);
+        assert_eq!(composer_text(&view, cx), left);
+        assert_eq!(warnings(cx), usize::from(!left.is_empty()));
+        assert_eq!(played.prompted(), 1, "{:?}", played.sent);
+    }
 }

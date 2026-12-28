@@ -75,6 +75,9 @@ const RETRY: Duration = Duration::from_secs(5);
 /// How long reconnect waits for a fresh session list before using the last one.
 const REATTACH_LIST_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a sleeping session is given to wake before it is taken as silent.
+pub(crate) const WAKE_WAIT: Duration = Duration::from_secs(30);
+
 const BAD_LINK: &str = "That isn't a pairing link. Copy the whole link the other machine \
                         shows, starting with gentle-shell://pair.";
 const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Create a new \
@@ -120,6 +123,11 @@ pub struct Machine {
     terminal_sessions: bool,
     /// Present only on a connection whose hello offers this owner setting.
     pub(crate) idle_timeout: Option<IdleTimeout>,
+    /// The same, for how long a session stays asleep before its server
+    /// closes it.
+    pub(crate) close_asleep: Option<IdleTimeout>,
+    /// Its server takes `hold`, from a tab left on a sleeping session.
+    holds_asleep: bool,
     pub(crate) bots: BotInventory,
     assignments_supported: bool,
     assignments: HashMap<String, AssignmentInbox>,
@@ -879,6 +887,8 @@ impl Machine {
             answers_listed: false,
             terminal_sessions: false,
             idle_timeout: None,
+            close_asleep: None,
+            holds_asleep: false,
             bots: BotInventory::default(),
             assignments_supported: false,
             assignments: HashMap::new(),
@@ -946,14 +956,25 @@ impl Machine {
             return;
         };
         for follower in &mut self.followers {
-            if follower.attachment != Attachment::AwaitingList {
-                continue;
-            }
             let Some(session) = follower.session.upgrade().filter(|s| s.following()) else {
                 continue;
             };
-            if listed_asleep(&self.sessions, &self.closed, session.session()) {
+            let id = session.session();
+            let deferred = match follower.attachment {
+                Attachment::AwaitingList => listed_asleep(&self.sessions, &self.closed, id),
+                Attachment::Deferred => true,
+                _ => continue,
+            };
+            if deferred {
                 follower.attachment = Attachment::Deferred;
+                // Not attached, its server can't see the tab: told, it
+                // doesn't close the session for sleeping too long. One it no
+                // longer lists is gone.
+                let listed = self.sessions.iter().any(|listed| listed.id == id)
+                    || self.closed.iter().any(|(closed, _)| closed == id);
+                if self.holds_asleep && listed {
+                    session.hold(connection.clone());
+                }
             } else {
                 session.attach(connection.clone());
                 follower.attachment = Attachment::Sent;
@@ -991,6 +1012,9 @@ enum Attachment {
     AwaitingList,
     /// Don't attach until shown, even if another client wakes the session first.
     Deferred,
+    /// Sent to a session that slept, [`WAKE_WAIT`] ago: only the user asks
+    /// again, in case nothing came.
+    Expired,
 }
 
 /// The machine whose key is `fingerprint`.
@@ -1013,6 +1037,46 @@ fn terminal_capability(saved: &Saved, hello: &Value) -> bool {
     !saved.is_this_machine() && plain::supports_terminal_sessions(hello)
 }
 
+/// A time of the server's sweep its owner sets, each asked the same way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepSetting {
+    /// How long a session is idle before it is put to sleep.
+    IdleTimeout,
+    /// How long a session sleeps before it is closed.
+    CloseAsleep,
+}
+
+impl SweepSetting {
+    /// Its name in request ids, and the controls' in tests.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::IdleTimeout => "idle-timeout",
+            Self::CloseAsleep => "close-asleep",
+        }
+    }
+
+    fn of(self, machine: &mut Machine) -> &mut Option<IdleTimeout> {
+        match self {
+            Self::IdleTimeout => &mut machine.idle_timeout,
+            Self::CloseAsleep => &mut machine.close_asleep,
+        }
+    }
+
+    fn message(self, id: &str, seconds: Option<u64>) -> Value {
+        match self {
+            Self::IdleTimeout => wire::idle_timeout(id, seconds),
+            Self::CloseAsleep => wire::close_asleep(id, seconds),
+        }
+    }
+
+    fn no_reply(self) -> &'static str {
+        match self {
+            Self::IdleTimeout => "settings.remote.idle_timeout.no_reply",
+            Self::CloseAsleep => "settings.remote.close_asleep.no_reply",
+        }
+    }
+}
+
 /// This connection's last confirmed timeout and any request still waiting for a reply.
 #[derive(Default)]
 pub(crate) struct IdleTimeout {
@@ -1027,7 +1091,12 @@ impl IdleTimeout {
     }
 }
 
-fn request_idle_timeout(fingerprint: &str, seconds: Option<u64>, cx: &mut App) {
+fn request_sweep_setting(
+    fingerprint: &str,
+    which: SweepSetting,
+    seconds: Option<u64>,
+    cx: &mut App,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     const REPLY_WAIT: Duration = Duration::from_secs(10);
@@ -1035,16 +1104,17 @@ fn request_idle_timeout(fingerprint: &str, seconds: Option<u64>, cx: &mut App) {
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
-    let (Some(setting), Some(connection)) = (&mut machine.idle_timeout, &machine.connection) else {
+    let connection = machine.connection.clone();
+    let (Some(setting), Some(connection)) = (which.of(machine), connection) else {
         return;
     };
     // The cached value may have changed on the server through another owner connection.
     if setting.pending.is_some() {
         return;
     }
-    let id = format!("idle-timeout-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let id = format!("{}-{}", which.id(), NEXT.fetch_add(1, Ordering::Relaxed));
     setting.error = None;
-    if let Err(error) = connection.send(&wire::idle_timeout(&id, seconds)) {
+    if let Err(error) = connection.send(&which.message(&id, seconds)) {
         setting.error = Some(format!("{error:#}"));
         return;
     }
@@ -1055,9 +1125,9 @@ fn request_idle_timeout(fingerprint: &str, seconds: Option<u64>, cx: &mut App) {
     cx.spawn(async move |cx| {
         deadline.await;
         cx.update(|cx| {
-            let error = language::text(cx, "settings.remote.idle_timeout.no_reply");
+            let error = language::text(cx, which.no_reply());
             let Some(setting) = self::machine(&fingerprint, cx)
-                .and_then(|machine| machine.idle_timeout.as_mut())
+                .and_then(|machine| which.of(machine).as_mut())
                 .filter(|setting| setting.pending.as_deref() == Some(id.as_str()))
             else {
                 return;
@@ -1072,29 +1142,41 @@ fn request_idle_timeout(fingerprint: &str, seconds: Option<u64>, cx: &mut App) {
     .detach();
 }
 
-pub(crate) fn refresh_idle_timeouts(cx: &mut App) {
+/// Read again what each machine's sweep is set to, where it is offered.
+pub(crate) fn refresh_sweep_settings(cx: &mut App) {
     if let Some(remote) = cx.try_global::<Remote>() {
         let owners: Vec<_> = remote
             .machines
             .list
             .iter()
-            .filter(|machine| machine.idle_timeout.is_some())
+            .filter(|machine| machine.idle_timeout.is_some() || machine.close_asleep.is_some())
             .map(|machine| machine.saved.fingerprint.clone())
             .collect();
         for fingerprint in owners {
-            request_idle_timeout(&fingerprint, None, cx);
+            request_sweep_setting(&fingerprint, SweepSetting::IdleTimeout, None, cx);
+            request_sweep_setting(&fingerprint, SweepSetting::CloseAsleep, None, cx);
         }
     }
 }
 
-pub(crate) fn set_idle_timeout(fingerprint: &str, seconds: u64, cx: &mut App) {
-    request_idle_timeout(fingerprint, Some(seconds), cx);
+pub(crate) fn set_sweep_setting(
+    fingerprint: &str,
+    which: SweepSetting,
+    seconds: u64,
+    cx: &mut App,
+) {
+    request_sweep_setting(fingerprint, which, Some(seconds), cx);
     cx.refresh_windows();
 }
 
-fn receive_idle_timeout(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+fn receive_sweep_setting(
+    fingerprint: &str,
+    which: SweepSetting,
+    message: &Value,
+    cx: &mut App,
+) -> bool {
     let unavailable = language::text(cx, "settings.remote.idle_timeout.unavailable");
-    let Some(setting) = machine(fingerprint, cx).and_then(|machine| machine.idle_timeout.as_mut())
+    let Some(setting) = machine(fingerprint, cx).and_then(|machine| which.of(machine).as_mut())
     else {
         return false;
     };
@@ -1103,7 +1185,7 @@ fn receive_idle_timeout(fingerprint: &str, message: &Value, cx: &mut App) -> boo
     }
     setting.pending = None;
     match (message["type"].as_str(), message["seconds"].as_u64()) {
-        (Some("idle_timeout"), Some(seconds)) => setting.seconds = Some(seconds),
+        (Some("idle_timeout" | "close_asleep"), Some(seconds)) => setting.seconds = Some(seconds),
         _ => {
             setting.error = Some(
                 message["message"]
@@ -2088,7 +2170,7 @@ async fn serve(
                     matches!(kind, Some("bot_assignments" | "bot_assignment_submitted"));
                 let run = kind == Some("bot_assignment_run");
                 let daily = kind == Some("bot_activation_daily");
-                let idle_timeout = kind == Some("idle_timeout");
+                let sweep = matches!(kind, Some("idle_timeout" | "close_asleep"));
                 let error = kind == Some("error");
                 if (kind == Some("intercom") || error)
                     && is_current_connection(fingerprint, source, cx)
@@ -2096,10 +2178,15 @@ async fn serve(
                 {
                     return;
                 }
-                if (assignment || run || daily || idle_timeout || error)
+                if (assignment || run || daily || sweep || error)
                     && is_current_connection(fingerprint, source, cx)
                 {
-                    if (idle_timeout || error) && receive_idle_timeout(fingerprint, &message, cx) {
+                    // The request's id says which of the two it answers.
+                    if (sweep || error)
+                        && [SweepSetting::IdleTimeout, SweepSetting::CloseAsleep]
+                            .into_iter()
+                            .any(|which| receive_sweep_setting(fingerprint, which, &message, cx))
+                    {
                         return;
                     }
                     if (assignment || error) && receive_assignment_reply(fingerprint, &message, cx)
@@ -2189,7 +2276,7 @@ fn attached(
         .runner
         .connect(Some((connection.clone(), execs.clone())));
     for follower in &mut machine.followers {
-        if follower.attachment == Attachment::Sent {
+        if matches!(follower.attachment, Attachment::Sent | Attachment::Expired) {
             follower.attachment = Attachment::AwaitingList;
         }
     }
@@ -2201,6 +2288,8 @@ fn attached(
     // The relay advertises this only to the server's owner. Transport
     // (local, SSH or tailnet) alone does not grant that role.
     machine.idle_timeout = wire::supports_idle_timeout(hello).then(IdleTimeout::default);
+    machine.close_asleep = wire::supports_close_asleep(hello).then(IdleTimeout::default);
+    machine.holds_asleep = wire::supports_hold(hello);
     machine.bots = BotInventory {
         supported: machine.saved.is_server() && wire::supports_bot_definitions(hello),
         ..BotInventory::default()
@@ -2234,7 +2323,8 @@ fn attached(
         .detach();
     }
     find_this_computer(fingerprint, cx);
-    request_idle_timeout(fingerprint, None, cx);
+    request_sweep_setting(fingerprint, SweepSetting::IdleTimeout, None, cx);
+    request_sweep_setting(fingerprint, SweepSetting::CloseAsleep, None, cx);
     super::agents::attached(fingerprint, hello, cx);
     refresh_bots(fingerprint, cx);
     refresh_terminals(fingerprint, cx);
@@ -3057,8 +3147,9 @@ pub fn out_of_reach(fingerprint: &str, cx: &App) -> bool {
 
 /// Attach a shown tab that was left out of a reconnect because its session
 /// slept. Once sent, the snapshot is on its way: other frames must not attach
-/// again, even if the session has meanwhile been listed awake.
-pub(crate) fn attach_deferred(fingerprint: &str, session: &str, cx: &mut App) -> bool {
+/// again, even if the session has meanwhile been listed awake. The user does,
+/// with `again`, once that one expired.
+pub(crate) fn attach_deferred(fingerprint: &str, session: &str, again: bool, cx: &mut App) -> bool {
     let Some(machine) = machine(fingerprint, cx) else {
         return false;
     };
@@ -3066,17 +3157,54 @@ pub(crate) fn attach_deferred(fingerprint: &str, session: &str, cx: &mut App) ->
         return false;
     };
     for follower in &mut machine.followers {
-        if follower.attachment == Attachment::Deferred
+        if (follower.attachment == Attachment::Deferred
+            || again && follower.attachment == Attachment::Expired)
             && let Some(remote) = follower.session.upgrade()
             && remote.following()
             && remote.session() == session
         {
             remote.attach(connection.clone());
             follower.attachment = Attachment::Sent;
+            let (fingerprint, source) = (fingerprint.to_owned(), Arc::downgrade(connection));
+            let follower = follower.session.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(WAKE_WAIT).await;
+                cx.update(|cx| {
+                    // A newer connection attached it by itself, or will.
+                    if is_current_connection(&fingerprint, &source, cx)
+                        && let Some(machine) = self::machine(&fingerprint, cx)
+                        && let Some(sent) = machine
+                            .followers
+                            .iter_mut()
+                            .find(|found| found.session.ptr_eq(&follower))
+                    {
+                        sent.attachment = Attachment::Expired;
+                        cx.refresh_windows();
+                    }
+                });
+            })
+            .detach();
             return true;
         }
     }
     false
+}
+
+/// Whether the user can have the tab of `session` attached again: it was left
+/// out of a reconnect, or its attach expired.
+pub(crate) fn attaches_when_asked(fingerprint: &str, session: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        let mut machines = remote.machines.list.iter();
+        let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint);
+        machine.is_some_and(|machine| {
+            machine.followers.iter().any(|follower| {
+                let waits = [Attachment::Deferred, Attachment::Expired];
+                let remote = follower.session.upgrade();
+                waits.contains(&follower.attachment)
+                    && remote.is_some_and(|it| it.following() && it.session() == session)
+            })
+        })
+    })
 }
 
 /// Stop the session `session` on the machine whose key is `fingerprint`:
@@ -3212,6 +3340,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     machine.runner.connect(None);
     machine.terminal_sessions = false;
     machine.idle_timeout = None;
+    machine.close_asleep = None;
     super::agents::lost(&mut machine.agents);
     machine.terminals = None;
     machine.terminals_error = None;
@@ -3288,6 +3417,8 @@ fn unreached(saved: Saved, state: State) -> Machine {
         answers_listed: false,
         terminal_sessions: false,
         idle_timeout: None,
+        close_asleep: None,
+        holds_asleep: false,
         bots: BotInventory::default(),
         assignments_supported: false,
         assignments: HashMap::new(),
