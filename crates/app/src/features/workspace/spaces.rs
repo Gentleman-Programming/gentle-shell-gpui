@@ -497,7 +497,7 @@ impl Workspace {
         root: PathBuf,
         cx: &mut Context<Self>,
     ) -> usize {
-        let index = self.push_space(name, root);
+        let index = self.push_space(name, root, cx);
         self.record_workspace_visit(index);
         // The first one is the shown one, as in `create_workspace`.
         if self.spaces.len() == 1 {
