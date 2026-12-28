@@ -311,6 +311,22 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
         .collect()
 }
 
+/// Whether the registry lists a WSL distro (a `{GUID}` subkey of `Lxss`);
+/// `None` in doubt. `query` is what `reg query` prints for a key, `None` when
+/// it fails: the same for a missing key and an unreadable one, so then the
+/// parent's listing tells. An answer that doesn't name its key is no answer.
+pub fn has_distros(query: impl Fn(&str) -> Option<String>) -> Option<bool> {
+    const PARENT: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion";
+    let lxss = format!(r"{PARENT}\Lxss");
+    let names = |out: &str, key: &str| out.to_lowercase().contains(&key.to_lowercase());
+    match query(&lxss) {
+        Some(out) => names(&out, &lxss).then(|| names(&out, &format!(r"{lxss}\{{"))),
+        None => query(PARENT)
+            .filter(|out| names(out, PARENT) && !names(out, &lxss))
+            .map(|_| false),
+    }
+}
+
 /// The argv that runs a program (appended after it) inside a backend and
 /// kills it once `deadline` passes, rounded up to whole seconds, through the
 /// backend's `timeout -s KILL <s>` (coreutils' also signals the program's
@@ -674,6 +690,31 @@ mod tests {
             parse_path_probe("__GENTLE_PATH_START____GENTLE_PATH_END__"),
             None
         );
+    }
+
+    #[test]
+    fn the_registry_tells_whether_there_are_distros() {
+        const PARENT: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion";
+        let lxss = format!(r"{PARENT}\Lxss");
+        let without = format!("\r\n{PARENT}\\Explorer\r\n{PARENT}\\Run\r\n");
+        let bare = format!("\r\n{lxss}\r\n    A    REG_SZ    b\r\n\r\n{lxss}\\Cache\r\n");
+        let ubuntu = format!("{bare}{lxss}\\{{e39bbea6-7450-48eb-8871-438e9ea4646c}}\r\n");
+        for (distros, parent, has, case) in [
+            (Some(&*ubuntu), None, Some(true), "a distro"),
+            (Some(&ubuntu.to_uppercase()), None, Some(true), "any case"),
+            (Some(&bare), None, Some(false), "WSL without a distro"),
+            (None, Some(&*without), Some(false), "WSL never set up"),
+            (None, Some(&bare), None, "the distros can't be read"),
+            (None, None, None, "nothing can be read"),
+            (Some(""), None, None, "an empty answer"),
+            (None, Some(""), None, "an empty answer for the parent"),
+        ] {
+            let query = |key: &str| {
+                assert!(key == lxss || distros.is_none(), "{case}: one is enough");
+                if key == lxss { distros } else { parent }.map(str::to_string)
+            };
+            assert_eq!(has_distros(query), has, "{case}");
+        }
     }
 
     #[test]

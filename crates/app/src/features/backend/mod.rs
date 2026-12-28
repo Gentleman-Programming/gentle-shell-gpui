@@ -717,6 +717,9 @@ fn login_path(choice: &Backend) -> Option<String> {
 /// Run `argv` on `choice` from its root folder, within [`PROBE_TIMEOUT`]:
 /// whether it succeeded, and its output.
 fn run_in(choice: &Backend, argv: &[String]) -> Option<(bool, String)> {
+    if matches!(choice, Backend::Wsl { .. }) && !may_have_wsl_distros() {
+        return None;
+    }
     let mut launch = choice.launch("/")?;
     launch.extend(argv.iter().cloned());
     let (program, args) = launch.split_first()?;
@@ -746,7 +749,7 @@ pub fn has_gentle_shell(choice: &Backend) -> bool {
 /// This computer's WSL distros (`wsl.exe --list --verbose`); empty without
 /// WSL, and anywhere but Windows.
 pub fn wsl_distros() -> Vec<Distro> {
-    if !cfg!(windows) {
+    if !cfg!(windows) || !may_have_wsl_distros() {
         return Vec::new();
     }
     let mut command = pi_rpc::command("wsl.exe");
@@ -760,6 +763,29 @@ pub fn wsl_distros() -> Vec<Distro> {
         .filter(|(ok, _)| *ok)
         .map(|(_, out)| backend::parse_distros(&out))
         .unwrap_or_default()
+}
+
+/// Whether `wsl.exe` may find a distro, asked before listing or probing them
+/// (not before starting work in a chosen one): without WSL it is a stub that
+/// opens WSL's installer. A yes is kept once a distro is seen, or in doubt
+/// after waiting `LIMIT` for `reg.exe`, so a hung one isn't waited for again.
+fn may_have_wsl_distros() -> bool {
+    const LIMIT: Duration = Duration::from_secs(5);
+    static MAY: AtomicBool = AtomicBool::new(false);
+    if !cfg!(windows) || MAY.load(Ordering::Relaxed) {
+        return true;
+    }
+    let asked = Instant::now();
+    let found = backend::has_distros(|key| {
+        let mut command = pi_rpc::command("reg.exe");
+        command.args(["query", key]);
+        command.stdin(std::process::Stdio::null());
+        command.stderr(std::process::Stdio::null());
+        let (ok, out) = pi_rpc::output_within(&mut command, LIMIT)?;
+        ok.then_some(out)
+    });
+    MAY.store(found.unwrap_or(asked.elapsed() >= LIMIT), Ordering::Relaxed);
+    found != Some(false)
 }
 
 /// A per-backend cache of a probe asked once ([`login_path`], [`own_shell`]).
