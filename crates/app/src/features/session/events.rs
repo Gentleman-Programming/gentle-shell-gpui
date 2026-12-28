@@ -464,6 +464,24 @@ impl SessionView {
                         self.activity.agents.take(),
                         next,
                     ));
+                } else if gentle_core::extension_panel::is_panel_key(&key) {
+                    // A panel docks in the right sidebar and is never a chip;
+                    // one that doesn't parse (or no lines) is no panel.
+                    if let Some(id) = gentle_core::extension_panel::panel_id(&key) {
+                        match lines
+                            .as_deref()
+                            .and_then(gentle_core::extension_panel::parse)
+                        {
+                            Some(panel) => {
+                                self.extension
+                                    .panels
+                                    .insert(id.to_string(), std::rc::Rc::new(panel));
+                            }
+                            None => {
+                                self.extension.panels.remove(id);
+                            }
+                        }
+                    }
                 } else if let Some(lines) = lines {
                     self.extension.widgets.insert(key, lines);
                 } else {

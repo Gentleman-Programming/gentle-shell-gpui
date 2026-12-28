@@ -4,6 +4,7 @@
 
 pub(in crate::features) mod command_center;
 mod conversation_only;
+mod extension_panels;
 mod lost_message;
 pub(in crate::features) mod profile_switch;
 mod remote_files;

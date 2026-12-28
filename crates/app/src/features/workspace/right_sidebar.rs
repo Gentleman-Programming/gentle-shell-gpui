@@ -30,7 +30,9 @@ impl Workspace {
     }
 
     pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
-        if self.sidebar_history_active {
+        if let Some((_, dock, _)) = &self.extension_panel {
+            Some(dock.clone().into())
+        } else if self.sidebar_history_active {
             self.sidebar_history
                 .as_ref()
                 .map(|(_, view)| view.clone().into())
@@ -105,6 +107,89 @@ impl Workspace {
         let dock = dock.clone();
         let session = shown.then(|| self.tab_session(cx, |_| true)).flatten();
         dock.update(cx, |dock, cx| dock.follow(session, cx));
+    }
+
+    /// The panels the shown tab's agent declared (S2), by id: its id, title
+    /// and icon.
+    fn extension_rail(&self, cx: &App) -> Vec<(String, SharedString, IconName)> {
+        let Some(session) = self.tab_session(cx, |_| true) else {
+            return Vec::new();
+        };
+        session
+            .read(cx)
+            .extension_panels()
+            .map(|(id, panel)| {
+                let icon = crate::features::extension_panels::icon(panel.icon.as_deref());
+                (id.clone(), panel.title.clone().into(), icon)
+            })
+            .collect()
+    }
+
+    fn extension_panel_id(&self) -> Option<&str> {
+        self.extension_panel.as_ref().map(|(id, _, _)| id.as_str())
+    }
+
+    /// Point the docked extension panel at the shown tab's agent; once that
+    /// agent doesn't declare it, it closes and the tool under it is back.
+    fn sync_extension_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, dock, _)) = &self.extension_panel else {
+            return;
+        };
+        let (id, dock) = (id.clone(), dock.clone());
+        let session = self
+            .tab_session(cx, |_| true)
+            .filter(|session| session.read(cx).extension_panel(&id).is_some());
+        if let Some(session) = session {
+            dock.update(cx, |dock, cx| dock.follow(session, &id, cx));
+            return;
+        }
+        self.extension_panel = None;
+        self.refocus_after_sidebar_hide(window, cx);
+        cx.emit(WorkspaceEvent::FilesVisibilityChanged(
+            self.files_sidebar_visible(),
+        ));
+    }
+
+    /// An extension panel's rail icon: dock panel `id` in the right sidebar,
+    /// or hide the sidebar when it already shows it, as a tool's icon does.
+    fn toggle_extension_panel(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.agents_overlay_session(cx) {
+            session.update(cx, |session, cx| session.close_agents_panel(cx));
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        if self.sidebar_visible && self.extension_panel_id() == Some(id.as_str()) {
+            self.request_sidebar(window, cx);
+            return;
+        }
+        self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+        match &mut self.extension_panel {
+            Some((open, _, _)) => *open = id,
+            None => {
+                let dock = cx.new(|_| {
+                    crate::features::extension_panels::ExtensionPanelDock::new(id.clone())
+                });
+                let subscription = cx.subscribe_in(
+                    &dock,
+                    window,
+                    |this, _, _: &crate::features::extension_panels::Close, window, cx| {
+                        if this.extension_panel.is_some() && this.sidebar_visible {
+                            this.toggle_sidebar(window, cx);
+                        }
+                    },
+                );
+                self.extension_panel = Some((id, dock, subscription));
+            }
+        }
+        if self.sidebar_visible {
+            cx.emit(WorkspaceEvent::FilesVisibilityChanged(
+                self.files_sidebar_visible(),
+            ));
+            cx.notify();
+        } else {
+            self.toggle_sidebar(window, cx);
+        }
     }
 
     /// A helper picked in an agent's Helpers card (`pane` is that agent's
@@ -245,6 +330,7 @@ impl Workspace {
     /// machine picked in Memory's picker overrides that while the tab it was
     /// picked in is shown (and that machine still reads its Engram).
     pub(super) fn sync_docked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_extension_panel(window, cx);
         self.follow_focused_shell(cx);
         let remote = self.focused_remote_git(cx);
         let tab = self.tab().map(|tab| tab.id);
@@ -326,6 +412,7 @@ impl Workspace {
     ) {
         self.ensure_sidebar_history(cwd, window, cx);
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+        self.extension_panel = None;
         self.sidebar_history_active = true;
         self.sidebar_memory_active = false;
         self.sidebar_agents_active = false;
@@ -345,6 +432,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.extension_panel = None;
         self.sidebar_history_active = false;
         self.sidebar_memory_active = false;
         self.sidebar_agents_active = false;
@@ -372,6 +460,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let shown = self.right_tool_shown()
+            && self.extension_panel.is_none()
             && match self.active_right_tool(cx) {
                 LayoutTool::History => {
                     tool == LayoutTool::Git && self.layout_profiles.active == LayoutPreset::Expanded
@@ -389,16 +478,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An extension panel over the tool gives way to it.
+        let over = self.extension_panel.take().is_some() && self.sidebar_visible;
         // History is a section of Git in Expanded, including when the dock
         // is closed and reopened with the Git shortcut.
-        if tool == LayoutTool::Git
+        let shown = (tool == LayoutTool::Git
             && self.layout_profiles.active == LayoutPreset::Expanded
-            && self.sidebar_history_active
-        {
-            self.request_sidebar(window, cx);
+            && self.sidebar_history_active)
+            || (self.sidebar_visible && self.active_right_tool(cx) == tool);
+        if shown && over {
+            self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+            cx.emit(WorkspaceEvent::FilesVisibilityChanged(
+                self.files_sidebar_visible(),
+            ));
+            cx.notify();
             return;
         }
-        if self.sidebar_visible && self.active_right_tool(cx) == tool {
+        if shown {
             self.request_sidebar(window, cx);
             return;
         }
@@ -583,6 +679,7 @@ impl Workspace {
             self.tabs_sidebar_motion.retarget(old_nav, true);
         }
         if old_dock != p.dock {
+            self.extension_panel = None;
             self.sidebar_memory_active = p.dock == LayoutTool::Engram;
             self.sidebar_history_active = p.dock == LayoutTool::History;
             self.sidebar_agents_active = p.dock == LayoutTool::Agents;
@@ -627,6 +724,7 @@ impl Workspace {
                 && active == LayoutTool::History;
             return self.sidebar_visible
                 && !self.files_sidebar_motion.suspended
+                && self.extension_panel.is_none()
                 && (active == tool || integrated_history);
         }
         match tool {
@@ -749,6 +847,7 @@ impl Workspace {
         };
         h_flex()
             .id(("layout-shortcut", tool as usize))
+            .debug_selector(move || format!("layout-shortcut-{tool:?}"))
             .role(Role::Button)
             .aria_label(language::text(cx, tool.label_key()))
             .aria_toggled(selected.into())
@@ -786,6 +885,43 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, Some(tool), cx);
             }))
             .child(Icon::new(tool.icon()))
+            .test_support()
+            .into_any_element()
+    }
+
+    /// An extension panel's rail icon, drawn as a tool's; its title is
+    /// what it is called.
+    fn extension_button(
+        &self,
+        id: String,
+        title: SharedString,
+        icon: IconName,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.right_tool_shown() && self.extension_panel_id() == Some(id.as_str());
+        let name = format!("extension-panel-{id}");
+        h_flex()
+            .id(SharedString::from(name.clone()))
+            .debug_selector(move || name)
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_toggled(selected.into())
+            .size(rems(34. / 16.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(ui::raised()).text_color(ui::fg()))
+            .when(!selected, |d| {
+                d.text_color(ui::muted())
+                    .hover(|d| d.bg(ui::surface_hover()))
+            })
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_extension_panel(id.clone(), window, cx)
+            }))
+            .child(Icon::new(icon))
             .test_support()
             .into_any_element()
     }
@@ -886,6 +1022,15 @@ impl Workspace {
         } else {
             "layout-right-scroll"
         };
+        // After the built-in tools, the panels the shown tab's agent declared.
+        let extensions = if placement == ToolPlacement::Right {
+            self.extension_rail(cx)
+                .into_iter()
+                .map(|(id, title, icon)| self.extension_button(id, title, icon, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let profile = self.layout_profiles.current();
         let footer = profile
             .rail_tools(placement, true)
@@ -906,7 +1051,8 @@ impl Workspace {
                     profile
                         .rail_tools(placement, false)
                         .map(|tool| self.shortcut_button(tool, placement, cx)),
-                ),
+                )
+                .children(extensions),
         )
         .when(!footer.is_empty(), |rail| {
             rail.child(
@@ -1642,5 +1788,213 @@ mod memory_follow_tests {
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
         cx.run_until_parked();
         assert_eq!(shown(&workspace, &mut cx), empty, "back to the empty one");
+    }
+}
+
+/// S2: panels the shown tab's extensions declare, in the right rail.
+#[cfg(test)]
+mod extension_panel_tests {
+    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use pi_rpc::{Incoming, UiMethod, UiRequest};
+    use serde_json::json;
+
+    use super::super::command_center::tests::{act, nodes};
+    use super::super::{LayoutTool, Space, Workspace, render::tests::drawn_workspace};
+    use crate::features::session::SessionView;
+
+    /// A wide window in the Expanded layout (every tool in the right rail)
+    /// with Files docked and one agent's tab.
+    fn with_agent(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext, crate::TestDir) {
+        let dir = crate::TestDir::new();
+        let root = dir.0.clone();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1440., 1.);
+        cx.update(|window, cx| {
+            // The dock is on or off at once, not sliding.
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| ws.open_agent_tab(root, window, cx));
+        });
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.apply_presentation(Default::default(), window, cx);
+            ws.reveal_right_tool(LayoutTool::Files, window, cx)
+        });
+        (workspace, cx, dir)
+    }
+
+    fn agent(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<SessionView> {
+        workspace.read_with(cx, |ws, _| ws.active_session().expect("an agent"))
+    }
+
+    /// `session`'s extension declares panel `id` titled `title`, or stops
+    /// declaring it (`None`).
+    fn declare(
+        workspace: &Entity<Workspace>,
+        session: &Entity<SessionView>,
+        cx: &mut VisualTestContext,
+        id: &str,
+        title: Option<&str>,
+    ) {
+        let lines = title.map(|title| {
+            let record = json!({"schema": "gentle-shell.panel/v1", "title": title,
+                "icon": "lock", "sections": [{"items": [{"label": "hml"}]}]});
+            vec![record.to_string()]
+        });
+        let request = UiRequest {
+            id: "w".into(),
+            timeout: None,
+            method: UiMethod::SetWidget {
+                key: format!("gentle-shell.panel:{id}"),
+                lines,
+                placement: None,
+            },
+        };
+        act(workspace, cx, |_, window, cx| {
+            session.update(cx, |session, cx| {
+                session.handle_batch([Incoming::Ui(request)], window, cx)
+            })
+        });
+    }
+
+    fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector).is_some()
+    }
+
+    fn click(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, selector: &'static str) {
+        let at = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} drawn"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        act(workspace, cx, |_, _, _| ());
+    }
+
+    /// Files is what the right sidebar shows, and it is on screen.
+    fn files_shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |ws, cx| {
+            ws.files_sidebar_visible() && ws.shortcut_selected(LayoutTool::Files, cx)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn declared_panels_add_rail_icons_ordered_by_id(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _dir) = with_agent(cx);
+        let session = agent(&workspace, &mut cx);
+        assert!(nodes("extension-panel-", &mut cx).is_empty(), "none yet");
+        declare(&workspace, &session, &mut cx, "zeta", Some("Zeta"));
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        let alpha = cx.debug_bounds("extension-panel-alpha").expect("alpha");
+        let zeta = cx.debug_bounds("extension-panel-zeta").expect("zeta");
+        assert_eq!(alpha.left(), zeta.left(), "one rail");
+        assert!(alpha.top() < zeta.top(), "ordered by id");
+        // Its title is what it is called and its tooltip.
+        let alpha = nodes("extension-panel-alpha", &mut cx);
+        assert_eq!(alpha[0]["aria"]["label"], "Alpha");
+        assert_eq!(alpha[0]["aria"]["role"], "Button");
+        // After the built-in tools: the rail's last one is above them.
+        let last = workspace.read_with(&cx, |ws, _| {
+            let profile = ws.layout_profiles.current();
+            profile
+                .rail_tools(super::ToolPlacement::Right, false)
+                .last()
+        });
+        assert_eq!(last, Some(LayoutTool::Sessions), "the default rail");
+        let built_in = cx
+            .debug_bounds("layout-shortcut-Sessions")
+            .expect("Sessions");
+        let alpha = cx.debug_bounds("extension-panel-alpha").unwrap();
+        assert_eq!(built_in.left(), alpha.left(), "the same rail");
+        assert!(built_in.top() < alpha.top(), "after the built-in tools");
+    }
+
+    /// Its icon docks it like a built-in tool and closes it again; the
+    /// built-in tools and what is saved stay as they were.
+    #[gpui_kit::test]
+    fn a_panel_icon_docks_its_panel_like_a_built_in_tool(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _dir) = with_agent(cx);
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        let saved = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| ws.presentation_snapshot(cx))
+        };
+        let before = saved(&mut cx);
+        assert!(files_shown(&workspace, &mut cx));
+        assert!(!drawn(&mut cx, "extension-panel-dock"));
+
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        assert!(drawn(&mut cx, "extension-panel-dock"), "docked");
+        assert!(!files_shown(&workspace, &mut cx), "in Files' place");
+        assert_eq!(
+            nodes("extension-panel-alpha", &mut cx)[0]["aria"]["toggled"],
+            "True"
+        );
+        assert_eq!(saved(&mut cx), before, "nothing saved changes");
+
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        assert!(
+            !drawn(&mut cx, "extension-panel-dock"),
+            "a second click closes it"
+        );
+        assert!(!workspace.read_with(&cx, |ws, _| ws.sidebar_visible));
+
+        // The rail's toggle hides and shows it, as it does the tools.
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        for shown in [false, true] {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.toggle_rail_panels(window, cx)
+            });
+            assert_eq!(drawn(&mut cx, "extension-panel-dock"), shown);
+        }
+        // Its close button too.
+        click(&workspace, &mut cx, "extension-panel-close");
+        assert!(!drawn(&mut cx, "extension-panel-dock"));
+
+        // A built-in tool takes its place.
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.select_right_tool(LayoutTool::Files, window, cx)
+        });
+        assert!(!drawn(&mut cx, "extension-panel-dock"));
+        assert!(files_shown(&workspace, &mut cx), "Files again");
+        assert_eq!(saved(&mut cx), before);
+    }
+
+    /// The panel follows the shown tab: one that stops declaring it, or
+    /// another tab that doesn't, takes the icon and the open panel away and
+    /// the tool under it comes back.
+    #[gpui_kit::test]
+    fn an_open_panel_closes_when_the_shown_tab_stops_declaring_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, dir) = with_agent(cx);
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        assert!(drawn(&mut cx, "extension-panel-dock"));
+        declare(&workspace, &session, &mut cx, "alpha", None);
+        assert!(!drawn(&mut cx, "extension-panel-dock"));
+        assert!(!drawn(&mut cx, "extension-panel-alpha"));
+        assert!(
+            files_shown(&workspace, &mut cx),
+            "the tool under it is back"
+        );
+
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        assert!(drawn(&mut cx, "extension-panel-dock"));
+        let root = dir.0.clone();
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_agent_tab(root, window, cx)
+        });
+        assert!(!drawn(&mut cx, "extension-panel-alpha"), "not this tab's");
+        assert!(!drawn(&mut cx, "extension-panel-dock"));
+        assert!(files_shown(&workspace, &mut cx));
     }
 }

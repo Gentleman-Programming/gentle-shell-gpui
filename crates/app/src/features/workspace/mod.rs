@@ -660,6 +660,13 @@ pub struct Workspace {
         Entity<crate::features::agents_dock::AgentsDock>,
         Subscription,
     )>,
+    /// The extension panel docked in the right sidebar in place of the tool
+    /// under it, by id, while the shown tab's agent declares it. Never saved.
+    extension_panel: Option<(
+        String,
+        Entity<crate::features::extension_panels::ExtensionPanelDock>,
+        Subscription,
+    )>,
     sidebar_history_active: bool,
     sidebar_history: Option<(
         crate::features::git::Folder,
@@ -963,6 +970,7 @@ impl Workspace {
             sidebar_memory: None,
             sidebar_agents_active: presentation.dock == LayoutTool::Agents,
             sidebar_agents: None,
+            extension_panel: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
             history_choices: Vec::new(),

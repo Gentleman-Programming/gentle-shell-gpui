@@ -400,6 +400,9 @@ pub(super) struct ExtensionUi {
     pub(super) live: bool,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
+    /// Panels declared as `gentle-shell.panel:<id>` widgets, by id: they
+    /// dock in the right sidebar instead of showing as chips.
+    pub(super) panels: BTreeMap<String, std::rc::Rc<gentle_core::extension_panel::Panel>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
     pub(super) rate_limits: BTreeMap<String, view::RateLimit>,
 }

@@ -59,6 +59,7 @@ pub(crate) use extension::write_if_changed;
 pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
+pub(crate) use look::icon as bundled_icon;
 pub use panel::PanelView;
 pub use templates::{TemplatesEvent, TemplatesView};
 

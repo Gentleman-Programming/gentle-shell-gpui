@@ -1136,21 +1136,62 @@ impl SessionView {
                 .any(|command| command.name == name && command.is_soon())
     }
 
-    /// Legacy native-screen fallback: only dispatch a command the backend registered.
-    pub(crate) fn run_registered_extension(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.commands.iter().any(|(command, _)| command == name)
-            && !self
+    /// Whether the backend registered the command `name` (no slash).
+    fn registered_extension(&self, name: &str) -> bool {
+        self.commands.iter().any(|(command, _)| command == name)
+            || self
                 .desktop
                 .sections()
                 .extension_commands()
                 .iter()
                 .any(|command| command.name == name)
-        {
+    }
+
+    /// Legacy native-screen fallback: only dispatch a command the backend registered.
+    pub(crate) fn run_registered_extension(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.registered_extension(name) {
             let not_available = language::text(cx, "session.tab.not_available");
             self.note(format!("/{name} {not_available}"), cx);
             return;
         }
         self.run_extension_command(format!("/{name}"), cx, |result, this, cx| {
+            if let Err(error) = result {
+                this.note(error, cx);
+            }
+        });
+    }
+
+    /// The panels this tab's extensions declared, by id.
+    pub fn extension_panels(
+        &self,
+    ) -> impl Iterator<Item = (&String, &std::rc::Rc<gentle_core::extension_panel::Panel>)> {
+        self.extension.panels.iter()
+    }
+
+    pub fn extension_panel(
+        &self,
+        id: &str,
+    ) -> Option<std::rc::Rc<gentle_core::extension_panel::Panel>> {
+        self.extension.panels.get(id).cloned()
+    }
+
+    /// Whether a panel's action can run `command`: a `/command` the backend
+    /// registered, never text that would go to the model.
+    pub fn panel_command_ready(&self, command: &str) -> bool {
+        gentle_core::extension_panel::command_name(command)
+            .is_some_and(|name| self.registered_extension(name))
+    }
+
+    /// Run a panel action's `command` as an extension command, with the
+    /// same guard and notes as [`Self::run_registered_extension`].
+    pub fn run_panel_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        if !self.panel_command_ready(command) {
+            let not_available = language::text(cx, "session.tab.not_available");
+            let name = command.split_whitespace().next().unwrap_or(command);
+            self.note(format!("{name} {not_available}"), cx);
+            return;
+        }
+        self.run_extension_command(command.to_string(), cx, |result, this, cx| {
             if let Err(error) = result {
                 this.note(error, cx);
             }

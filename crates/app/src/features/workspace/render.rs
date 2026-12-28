@@ -371,7 +371,9 @@ impl Render for Workspace {
         let files_sidebar = self.right_sidebar_view().filter(|_| files_width > 0.);
         let floating_sidebar = self.right_sidebar_view().filter(|_| right_overlay);
         self.sync_agents_dock(
-            self.sidebar_agents_active && (files_sidebar.is_some() || floating_sidebar.is_some()),
+            self.sidebar_agents_active
+                && self.extension_panel.is_none()
+                && (files_sidebar.is_some() || floating_sidebar.is_some()),
             cx,
         );
         let overlay_width = self.files_sidebar_width.min(floating_width);
