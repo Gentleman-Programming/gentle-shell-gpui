@@ -474,11 +474,12 @@ impl Workspace {
                 }
             }
             NavRow::Machine { fingerprint } => {
-                self.selected_machine = match self.selected_machine.take() {
-                    Some(was) if was == fingerprint => None,
-                    _ => Some(fingerprint),
-                };
-                cx.notify();
+                // Enter folds and unfolds the machine, as its chevron does; a
+                // search keeps every machine open whatever its fold.
+                if !self.searching(cx) {
+                    let open = !self.machine_spaces.folded.contains(&fingerprint);
+                    self.fold_machines(std::slice::from_ref(&fingerprint), open, cx);
+                }
             }
             NavRow::MachineSpace { machine, root } => {
                 self.activate_machine_space_row(&machine, &root, cx);
@@ -1554,18 +1555,28 @@ mod tests {
             );
         });
 
-        // Machine row: Enter selects and unselects it.
+        // Machine row: Enter folds and unfolds it, as its chevron does.
         press(cx, "down");
         assert_eq!(highlighted(&ws, cx), machine_key);
         press(cx, "enter");
-        ws.read_with(cx, |ws, _| {
-            assert_eq!(
-                ws.selected_machine.as_deref(),
-                Some(studio.fingerprint.as_str())
+        ws.read_with(cx, |ws, cx| {
+            assert!(ws.machine_spaces.folded.contains(&studio.fingerprint));
+            assert!(
+                !ws.navigable_rows(cx)
+                    .iter()
+                    .any(|row| matches!(row, NavRow::MachineSpace { .. }))
             );
         });
+        assert_eq!(highlighted(&ws, cx), machine_key, "the row stays under it");
         press(cx, "enter");
-        ws.read_with(cx, |ws, _| assert_eq!(ws.selected_machine, None));
+        ws.read_with(cx, |ws, cx| {
+            assert!(!ws.machine_spaces.folded.contains(&studio.fingerprint));
+            assert!(
+                ws.navigable_rows(cx)
+                    .iter()
+                    .any(|row| matches!(row, NavRow::MachineSpace { .. }))
+            );
+        });
 
         // Machine workspace: Enter folds and unfolds its sessions.
         press(cx, "down");
