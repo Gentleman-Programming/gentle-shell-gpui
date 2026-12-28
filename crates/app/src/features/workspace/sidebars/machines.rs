@@ -3492,6 +3492,7 @@ mod tests {
     use gentle_core::remote_machines::SshAddress;
 
     use super::Scratch;
+    use super::launcher_tests::{redraw_until, relay_pair};
 
     fn listed(id: &str, cwd: &std::path::Path) -> SessionInfo {
         SessionInfo {
@@ -3773,7 +3774,7 @@ mod tests {
         let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
         cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
         let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
-        let machine = saved.name.clone();
+        let (fingerprint, machine) = (saved.fingerprint.clone(), saved.name.clone());
         let at = SessionRef {
             machine: saved.fingerprint.clone(),
             machine_name: saved.name.clone(),
@@ -3812,6 +3813,25 @@ mod tests {
             })
         });
         assert_eq!(title, format!("reviewer2 · {machine}"));
+
+        // Renamed by another client, the tab strip says it too.
+        cx.executor().allow_parking();
+        let (desktop, server) = relay_pair();
+        cx.update(|_, cx| remote::reconnect(&fingerprint, Some(desktop), &hello, cx));
+        let renamed = SessionInfo {
+            cwd: Some("/work/project".into()),
+            label: Some("debugger".into()),
+            ..SessionInfo::named("far", "Fix the build")
+        };
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[renamed]))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| {
+                let pane = ws.focused_pane().unwrap();
+                ws.panes[&pane].title == format!("debugger · {machine}")
+            })
+        });
     }
 
     /// Opened from its row under Machines while agents are named after their

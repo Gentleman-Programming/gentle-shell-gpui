@@ -634,6 +634,15 @@ impl SessionView {
                 this.refresh_placeholders(window, cx);
                 this.sync_relay(cx);
             }),
+            // The label its server lists now (another client's rename or clear)
+            // becomes the tab's, for when the session is no longer listed. A
+            // change of its own not sent yet waits for the next snapshot:
+            // sending it here would come back here.
+            cx.observe_global::<crate::features::remote::Remote>(|this, cx| {
+                if !this.label_unsent {
+                    this.reconcile_label(false, cx);
+                }
+            }),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
         let live_layer = cx.new(|_| crate::shared::overlay::LiveLayer::new(live_slots.clone()));
