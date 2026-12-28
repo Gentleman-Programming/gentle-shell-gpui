@@ -2,6 +2,8 @@
 //! follows loopback servers printed by a dev command; the explicit
 //! `gentle-open` tool and `/web` accept any http(s) URL.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
 /// The first `http(s)` URL in `text`, trimmed of the punctuation logs add.
 pub fn http_url(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
@@ -75,6 +77,32 @@ pub fn loopback_url(text: &str) -> Option<String> {
     .flatten()
 }
 
+/// Where a web page of this very computer is served: the addresses to try for
+/// an `http(s)` URL on `localhost` (IPv4 or IPv6) or a loopback IP, with the
+/// scheme's port when it names none. Empty for any other URL. Read from the
+/// parsed URL, so it is the host a web view goes to (`127.1` is `127.0.0.1`).
+pub fn loopback_addresses(url: &str) -> Vec<SocketAddr> {
+    let Ok(url) = url::Url::parse(url) else {
+        return Vec::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    let hosts: Vec<IpAddr> = match url.host() {
+        Some(url::Host::Domain("localhost")) => {
+            vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+        }
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => vec![ip.into()],
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => vec![ip.into()],
+        _ => Vec::new(),
+    };
+    let port = url.port_or_known_default();
+    hosts
+        .into_iter()
+        .filter_map(|host| Some(SocketAddr::new(host, port?)))
+        .collect()
+}
+
 /// Whether two URLs show the same page, so one browser card serves both: the
 /// same scheme, host and port (any letter case) and the same path, query and
 /// fragment, a trailing `/` aside.
@@ -107,7 +135,35 @@ pub fn loadable_url(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{http_url, loadable_url, loopback_url, same_page};
+    use super::{http_url, loadable_url, loopback_addresses, loopback_url, same_page};
+
+    #[test]
+    fn a_page_of_this_computer_names_the_addresses_to_try() {
+        for (url, addresses) in [
+            (
+                "http://localhost:3000/a?b=1",
+                &["127.0.0.1:3000", "[::1]:3000"][..],
+            ),
+            ("HTTPS://LocalHost", &["127.0.0.1:443", "[::1]:443"]),
+            ("http://127.0.0.1/", &["127.0.0.1:80"]),
+            ("https://[::1]/login", &["[::1]:443"]),
+            ("http://[::1]:8080", &["[::1]:8080"]),
+            // Written another way, a browser goes to the same place.
+            ("http://127.1:5173", &["127.0.0.1:5173"]),
+            ("http://user@localhost:81", &["127.0.0.1:81", "[::1]:81"]),
+            ("https://example.com/", &[]),
+            ("http://localhost.example.com:3000", &[]),
+            ("http://10.0.0.5:3000", &[]),
+            ("ftp://localhost/", &[]),
+            ("http://localhost:$", &[]),
+        ] {
+            let found: Vec<String> = loopback_addresses(url)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(found, addresses, "{url}");
+        }
+    }
 
     #[test]
     fn a_web_view_only_gets_urls_it_can_parse() {
