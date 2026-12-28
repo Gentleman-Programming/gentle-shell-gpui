@@ -113,6 +113,9 @@ impl Workspace {
                     true => 0,
                 }
             }
+            // A remote leaf not built yet gives way to its machine's listing,
+            // so the session is listed once and what follows it starts a tab.
+            Found::Saved { pane, .. } if pane.remote.is_some() => 0,
             _ => 1,
         };
         let mut add = |at: Option<(String, String)>, session: Found<'a>| {
@@ -162,7 +165,24 @@ impl Workspace {
                             if pane.kind != PaneKind::Agent {
                                 continue;
                             }
-                            let at = pane.served.clone().map(|id| (THIS_MACHINE.into(), id));
+                            let remote =
+                                pane.remote
+                                    .as_deref()
+                                    .and_then(|remote| match &remote.target {
+                                        MachineItem::Session(id) => {
+                                            Some((remote.machine.as_str(), id.as_str()))
+                                        }
+                                        MachineItem::Terminal(_) => None,
+                                    });
+                            let remote = remote.map(|(machine, id)| match ours(machine) {
+                                true => (THIS_MACHINE.to_owned(), id.to_owned()),
+                                false => (machine.to_owned(), id.to_owned()),
+                            });
+                            let at = pane
+                                .served
+                                .clone()
+                                .map(|id| (THIS_MACHINE.into(), id))
+                                .or(remote);
                             let tab = tab.id;
                             let saved = Found::Saved {
                                 tab,
