@@ -99,6 +99,17 @@ fn snapshot_deadline(seen: &Seen, session: &str) -> Duration {
 /// link that may be slow. As long as the phone has to send it here.
 const FILE_DEADLINE: Duration = Duration::from_secs(120);
 
+/// How long session `session`, as `seen` last listed it, has to answer a
+/// command of `kind`: one that fell asleep with a view open wakes first.
+fn command_deadline(seen: &Seen, session: &str, kind: &str) -> Duration {
+    let base = if kind == "save_file" {
+        FILE_DEADLINE
+    } else {
+        ANSWER_DEADLINE
+    };
+    base.max(snapshot_deadline(seen, session))
+}
+
 /// How long a machine has to say its theme: the phone's list waits for all.
 const THEME_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -998,11 +1009,11 @@ impl Hub {
         let kind = command["type"].clone();
         let viewer = self.viewer(machine, session)?;
         let id = format!("web-{}", viewer.counter.fetch_add(1, Ordering::Relaxed) + 1);
-        let deadline = if kind == "save_file" {
-            FILE_DEADLINE
-        } else {
-            ANSWER_DEADLINE
-        };
+        let deadline = command_deadline(
+            &self.link(machine)?.seen.lock().unwrap(),
+            session,
+            kind.as_str().unwrap_or_default(),
+        );
         let reply = viewer.ask_within(&id, &wire::request(session, &id, command), deadline)?;
         match reply["type"].as_str() {
             Some("response") => Ok(reply["record"].clone()),
@@ -1066,6 +1077,8 @@ impl Hub {
             "method": method,
             "params": params,
         });
+        let deadline =
+            command_deadline(&self.link(machine)?.seen.lock().unwrap(), session, "prompt");
         let (answer, answered) = mpsc::channel();
         let waiting = desktop_key(&request);
         viewer
@@ -1073,7 +1086,11 @@ impl Hub {
             .lock()
             .unwrap()
             .insert(waiting.clone(), answer);
-        let accepted = viewer.ask(&id, &wire::desktop(session, &id, &payload.to_string()));
+        let accepted = viewer.ask_within(
+            &id,
+            &wire::desktop(session, &id, &payload.to_string()),
+            deadline,
+        );
         let reply = match accepted {
             Ok(reply) if reply["type"] == "response" && reply["record"]["success"] != false => {
                 answered.recv_timeout(ANSWER_DEADLINE).map_err(|_| {
@@ -1709,6 +1726,11 @@ mod tests {
         );
         assert_eq!(snapshot_deadline(&seen, "awake"), ANSWER_DEADLINE);
         assert_eq!(snapshot_deadline(&seen, "unlisted"), ANSWER_DEADLINE);
+        // What an open view sends one that fell asleep wakes it first too.
+        assert!(command_deadline(&seen, "asleep", "prompt") >= wake);
+        assert!(command_deadline(&seen, "asleep", "save_file") >= FILE_DEADLINE);
+        assert_eq!(command_deadline(&seen, "awake", "prompt"), ANSWER_DEADLINE);
+        assert_eq!(command_deadline(&seen, "awake", "save_file"), FILE_DEADLINE);
     }
 
     #[test]
