@@ -221,22 +221,30 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Whether `tab` holds an agent, built or not.
+    pub(super) fn tab_has_agent(&self, tab: &Tab) -> bool {
+        match &tab.state {
+            TabState::Built { tree, .. } => {
+                let mut panes = tree.leaves().into_iter().map(|id| self.panes.get(&id));
+                panes.any(|pane| pane.is_some_and(|pane| pane.session.is_some()))
+            }
+            TabState::Unbuilt(saved) => {
+                let mut panes = saved.layout.leaves().into_iter();
+                panes.any(|pane| pane.kind == PaneKind::Agent)
+            }
+        }
+    }
+
     /// Build the current workspace's first unbuilt tab holding an agent when
     /// no built tab has one, so [`Self::active_session`] finds it.
     pub(super) fn ensure_agent_built(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_session().is_some() {
+        // The Command center acts on no agent, so it needs none built.
+        if self.home.is_some() || self.active_session().is_some() {
             return;
         }
         let unbuilt = self.space().and_then(|space| {
-            space.tabs.iter().position(|tab| {
-                tab.state.unbuilt().is_some_and(|saved| {
-                    saved
-                        .layout
-                        .leaves()
-                        .iter()
-                        .any(|pane| pane.kind == PaneKind::Agent)
-                })
-            })
+            let mut tabs = space.tabs.iter();
+            tabs.position(|tab| !tab.is_built() && self.tab_has_agent(tab))
         });
         if let Some(index) = unbuilt {
             self.ensure_tab_built(self.current, index, window, cx);
@@ -305,7 +313,7 @@ impl Workspace {
     }
 
     pub(super) fn snapshot(&self, cx: &App) -> SavedState {
-        let workspaces = self
+        let workspaces: Vec<_> = self
             .spaces
             .iter()
             .map(|space| {
@@ -329,9 +337,11 @@ impl Workspace {
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
+                    project_group: space.project_group.clone(),
                 }
             })
             .collect();
+        let command_center = self.unsent(&workspaces, cx);
         SavedState {
             version: workspaces::VERSION,
             current: self.current,
@@ -344,6 +354,22 @@ impl Workspace {
             tabs_sidebar_hidden: self.tabs_sidebar_hidden,
             presentation: Some(self.presentation_snapshot(cx)),
             recent_folders: self.recent_folders.clone(),
+            collapsed_project_groups: self
+                .collapsed_project_groups
+                .iter()
+                .filter(|name| self.project_group_exists(name))
+                .cloned()
+                .collect(),
+            project_groups: self
+                .project_group_styles
+                .iter()
+                .filter(|style| !style.is_default() && self.project_group_exists(&style.name))
+                .cloned()
+                .collect(),
+            machine_workspaces: self.machine_spaces.list.clone(),
+            machine_pins: self.machine_spaces.pins.clone(),
+            folded_machines: self.machine_spaces.folded.iter().cloned().collect(),
+            command_center,
         }
     }
 
@@ -367,6 +393,7 @@ impl Workspace {
             changed |= pane.sync_chrome(cx);
             renamed |= pane.title != before;
         }
+        self.sync_marks(cx);
         if renamed {
             self.schedule_save(cx);
         }
@@ -375,15 +402,30 @@ impl Workspace {
         }
     }
 
+    pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
+        let state = self.snapshot(cx);
+        let view = self.command_center.as_ref().map(|(view, _)| view.read(cx));
+        if let Some(view) = view {
+            view.keep_images();
+        }
+        workspaces::save(&state)?;
+        if let Some(view) = view {
+            view.drop_images(&state.command_center);
+        }
+        self.group_logos.saved(&state.project_groups, cx);
+        Ok(())
+    }
+
     pub(super) fn save_now(&mut self, cx: &App) {
         self.save_task = None;
-        if let Err(err) = workspaces::save(&self.snapshot(cx)) {
+        if let Err(err) = self.persist_snapshot(cx) {
             eprintln!("gentle-shell-gpui: could not save workspaces: {err}");
         }
     }
 
     /// Save soon, at most once per half second.
     pub(super) fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.forget_unused_groups();
         if self.save_task.is_some() {
             return;
         }
@@ -393,6 +435,20 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| this.save_now(cx));
         }));
+    }
+
+    /// A later group with the same name must not inherit the old badge or fold.
+    fn forget_unused_groups(&mut self) {
+        let spaces = &self.spaces;
+        let exists = |name: &String| {
+            spaces
+                .iter()
+                .any(|s| s.project_group.as_ref() == Some(name))
+        };
+        self.project_group_styles
+            .retain(|style| exists(&style.name));
+        self.group_logos.current.retain(|name, _| exists(name));
+        self.collapsed_project_groups.retain(exists);
     }
 
     // ── Actions ─────────────────────────────────────────────────────────────

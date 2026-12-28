@@ -10,6 +10,14 @@
 //! - With `"idleTimeout": true` ([`supports_idle_timeout`]), the machine's
 //!   owner may read `{"type":"idle_timeout","id":"…"}` or add `"seconds"`
 //!   to set it. Both answer `idle_timeout` with `id` and `seconds`.
+//! - With `"closeAsleep": true` ([`supports_close_asleep`]), the owner may
+//!   read or set, with `close_asleep` and the same fields, how long a session
+//!   stays asleep before the server closes it (`0`: never).
+//! - To a server whose `hello` says `"holdsAsleep": true`
+//!   ([`supports_hold`]), `{"type":"hold","session":"…"}`: a tab of this
+//!   client is on that session, left asleep instead of attached, so the server
+//!   doesn't close it for sleeping too long. It lasts until the client
+//!   attaches, sends `detach`, or its connection ends.
 //! - To a headless server whose `hello` says `"botDefinitions": true`
 //!   ([`supports_bot_definitions`]), the machine's owner may send
 //!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
@@ -66,8 +74,11 @@
 //!   widget record that answers it reaches only this attachment, with its
 //!   `requestId` back as sent. Another client's answers never reach it.
 //! - `{"type":"answer","session":"…","id":"…","confirmed":true}` (or
-//!   `"value":"…"`, or `"cancelled":true`): answers the attached session's
-//!   question `id`. The first answer wins, from any client.
+//!   `"value":"…"`, or `"cancelled":true`): answers the session's question
+//!   `id`, answered `resolved` once its agent was given it. The first answer
+//!   wins, from any client. A server whose `hello` says
+//!   `"answerListed": true` ([`super::plain::answers_listed`]) takes it from
+//!   one that isn't attached too; any other refuses it.
 //! - `{"type":"open","id":"…","cwd":"…"}`: start a session in the host's
 //!   folder `cwd`; the host answers `opened` with the device's `id`. The
 //!   host (`gentle-shell-server`) starts an agent there. A client on its
@@ -80,7 +91,14 @@
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
-//!   and attach again for the new agent's snapshot.
+//!   and attach again for the new agent's snapshot. A client that is not on
+//!   the server's machine may send `resume` here only without `launch`, and
+//!   it is then refused as with `ifIdle`. To a server whose `hello` says
+//!   `"restartIfIdle": true` ([`supports_restart_if_idle`]), with
+//!   `"ifIdle":true` it is answered `error`, nothing stopped or detached,
+//!   while the session works or waits for an answer (as `hibernate` is), or
+//!   when `cwd` and `resume` aren't the folder and conversation it has now. A
+//!   server that doesn't say so ignores `ifIdle` and restarts it at once.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
@@ -90,6 +108,9 @@
 //! - `{"type":"browse","id":"…","path":"…"}`: list the host's folder `path`
 //!   (`~` or empty is the account's home); the host answers `folder` with
 //!   the device's `id`, so a device can pick where to `open`.
+//! - To a server whose `hello` says `"theme": true` ([`supports_theme`]):
+//!   `{"type":"theme","id":"…"}` asks for the theme its machine's desktop
+//!   app wears, answered by the host's `theme`.
 //! - To a server whose `hello` says `"exec": true`
 //!   ([`super::plain::runs_exec`]), from the machine's owner only (its own
 //!   programs, SSH, a paired device, its owner over the tailnet):
@@ -198,16 +219,67 @@
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
 //!   and `closed` while one closed with `undo` waits to stop.
+//!   For the Command center it adds, all of it bounded and optional:
+//!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
+//!   when it was `asked`, and `cut` when it is longer than this says), the one
+//!   it waits on. For the phone's, and read by `gentle-shell-server`
+//!   (`hub/center.rs`), not here: `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
+//!   way as `now`, and `rev`, which changes each time it is written), while it
+//!   works or waits; `failed`, why its last turn failed, while it is idle;
+//!   `subagents` (up to three `shown`, each with `id`, `name`, `agent`,
+//!   `state` and `task`, how many `more` there are, and `rev`), while its
+//!   agent is awake; and `messages`, what it, its subagents, the user and
+//!   other sessions told each other since the last list (`from` and `to`,
+//!   each `{}` for the session itself, `{"you":true}`,
+//!   `{"subagent":"…","name":"…"}` or `{"session":"<Pi id>","name":"…"}`;
+//!   `said`: `task`, `message`, `reply`, `question`, `result` or `failure`;
+//!   `text`; and `id` when both ends know it). Each message goes in one list,
+//!   to the clients there then, and never in the answer to `list`.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
 //!   what `browse` `id` found: the folder's absolute path (with `/`
 //!   between its parts, on any system) and its entries, at most
 //!   [`FOLDER_LIMIT`].
+//! - `{"type":"theme","id":"…","theme":{"name":"Nord","light":false,"vars":{"bg":"#2e3440",…}}}`:
+//!   the theme `theme` `id` asked for, a name and its colors as
+//!   `#rrggbb` ([`THEME_ROLES`]), and `"scene":{"name":"rosefall",
+//!   "sky":["#281622",…],"speed":1,"veil":0.34}` when it has one of the
+//!   scenes the app ships (its name, never code); `"theme":null` when that
+//!   machine has no desktop app.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records).
+//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   attach, large histories carry the newest page and `historyPage`
+//!   (generation, start, total, before/after cursors). Use host-only
+//!   `get_history_page` with a cursor, or `get_history_chunk` with a
+//!   placeholder's historyRef as ref and byte offset (initially 0).
+//!   A fresh history invalidates both. Without negotiation, if history would
+//!   exceed the line limit, the server sends a suffix of whole messages
+//!   and the count `omittedMessages` alongside `messages`. The same applies
+//!   inside `record.data` for a successful `get_messages` response. When
+//!   the conversation's file holds messages before those a snapshot without
+//!   negotiation carries (a compaction summarized them, or the line limit
+//!   left them out), `historyBefore` says where: an opaque cursor for the
+//!   host-only `{"type":"get_earlier_history","before":"…"}`, answered
+//!   `{"messages":[…],"historyBefore":"…"}` with the page before it, oldest
+//!   first (at most 50 messages and 1 MiB; one larger than that alone, its
+//!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
+//!   and the next cursor, or `null` at the first message. It reads the
+//!   file's current branch, so a later compaction doesn't expire a cursor;
+//!   one from another conversation or branch fails. A server also answers
+//!   `{"type":"save_file","name":"report.pdf","data":"<base64>"}` itself,
+//!   without its agent: it keeps the file (at most 15 MiB, under a name safe
+//!   on every system) until it forgets the session, and says where,
+//!   `{"path":"…"}`, absolute as its system spells it, for a prompt to name.
+//!   A server from before it passes it to the agent, which refuses it as an
+//!   unknown command. Other
+//!   oversized session records yield a session error with the request id
+//!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
+//! - `{"type":"agent_replaced","session":"…"}`: a hibernated session woke for
+//!   an attached device and its new agent gave no snapshot. What follows is
+//!   that agent's, from its start: it numbers its Desktop events from 1 again.
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -215,7 +287,11 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops.
+//!   staying attached to nothing), and when the host stops. After a `restart`
+//!   whose new agent could not start, `error` says why. When the backend
+//!   stopped, it may also carry `exitCode` (number, left out when unknown) and
+//!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
+//!   only to clients that may run programs here).
 //! - `{"type":"exec_result","id":"…","code":0,"stdout":"…","stderr":"…","truncated":false}`:
 //!   how exec `id` ended ([`ExecOutput`]): its exit code (`null` when a
 //!   signal ended it) and what it printed, read as UTF-8 with invalid bytes
@@ -245,7 +321,9 @@
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
-//!   message it refuses when it has them; nothing changed.
+//!   message it refuses when it has them; nothing changed. An `attach`
+//!   refused because its backend stopped may also carry the same optional
+//!   `exitCode` and `stderr` as `detached`, with the same gating.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
 //!   a server's machine list while it is the host; not the host, an empty
 //!   list and, once it stepped down, where the host moved (`hostMoved`).
@@ -262,6 +340,9 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub mod listing;
+mod question;
+
+pub use question::Question;
 
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
@@ -271,6 +352,10 @@ const PATH_LIMIT: usize = 4096;
 
 /// The most entries a `folder` or an `fs_list_result` lists.
 pub const FOLDER_LIMIT: usize = 5_000;
+
+/// A `get_image` answer's error when the session has no such image: unlike
+/// a lost connection, asking again won't find it.
+pub const IMAGE_GONE: &str = "that image is no longer here";
 
 /// The most bytes of a file an `fs_read` reads: the file pane's soft size
 /// limit, so what it opens at once comes whole, in one relay line.
@@ -436,9 +521,22 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    /// Linking its agents with another machine's ([`super::intercom`]).
+    Intercom {
+        id: String,
+        ask: super::intercom::Ask,
+    },
     IdleTimeout {
         id: String,
         seconds: Option<u64>,
+    },
+    CloseAsleep {
+        id: String,
+        seconds: Option<u64>,
+    },
+    /// A tab of the client is on this sleeping session, not attached.
+    Hold {
+        session: String,
     },
     BotCreate {
         id: String,
@@ -494,6 +592,7 @@ pub enum DeviceMessage {
     },
     Attach {
         session: String,
+        history_paging: bool,
     },
     Detach {
         session: String,
@@ -529,11 +628,18 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        /// Only while it neither works nor waits, and with the folder and
+        /// conversation it has.
+        if_idle: bool,
     },
     /// `path` may be empty: the home.
     Browse {
         id: String,
         path: String,
+    },
+    /// The theme the machine's desktop app wears.
+    Theme {
+        id: String,
     },
     /// `undo`: seconds the agent keeps running, hidden, before it stops.
     Close {
@@ -605,6 +711,15 @@ pub enum DeviceMessage {
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
         machines: Vec<Value>,
+    },
+    FirstHostApply {
+        id: String,
+        key: String,
+        machines: Vec<Value>,
+    },
+    FirstHostResolve {
+        id: String,
+        key: String,
     },
     Machines,
     PutMachines {
@@ -1862,6 +1977,18 @@ pub struct MachineList {
     pub machines: Vec<Value>,
 }
 
+/// The optional `seconds` of a setting: absent, the message only reads it.
+fn seconds(message: &Value) -> Result<Option<u64>, String> {
+    message
+        .get("seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .ok_or_else(|| "seconds must be a non-negative integer".to_string())
+        })
+        .transpose()
+}
+
 impl DeviceMessage {
     /// Validate a message from a client: every field it needs, with its
     /// type; why not, otherwise.
@@ -1869,16 +1996,20 @@ impl DeviceMessage {
         let kind = message["type"].as_str().ok_or("a message needs a type")?;
         Ok(match kind {
             "list" => Self::List,
+            "intercom" => Self::Intercom {
+                id: id(message, "id")?,
+                ask: super::intercom::Ask::parse(message)?,
+            },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
-                seconds: message
-                    .get("seconds")
-                    .map(|seconds| {
-                        seconds
-                            .as_u64()
-                            .ok_or("seconds must be a non-negative integer")
-                    })
-                    .transpose()?,
+                seconds: seconds(message)?,
+            },
+            "close_asleep" => Self::CloseAsleep {
+                id: id(message, "id")?,
+                seconds: seconds(message)?,
+            },
+            "hold" => Self::Hold {
+                session: id(message, "session")?,
             },
             "bot_create" => {
                 let id = id(message, "id")?;
@@ -2035,6 +2166,7 @@ impl DeviceMessage {
             }
             "attach" => Self::Attach {
                 session: id(message, "session")?,
+                history_paging: message["historyPaging"] == true,
             },
             "detach" => Self::Detach {
                 session: id(message, "session")?,
@@ -2071,6 +2203,7 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                if_idle: message["ifIdle"] == true,
             },
             "browse" => Self::Browse {
                 id: id(message, "id")?,
@@ -2081,6 +2214,9 @@ impl DeviceMessage {
                         return Err(format!("path must be text of up to {PATH_LIMIT} bytes"));
                     }
                 },
+            },
+            "theme" => Self::Theme {
+                id: id(message, "id")?,
             },
             "close" => Self::Close {
                 session: id(message, "session")?,
@@ -2174,6 +2310,31 @@ impl DeviceMessage {
             "make_host" => Self::MakeHost {
                 machines: machine_entries(message)?,
             },
+            "first_host_apply" | "first_host_resolve" => {
+                let request_id = id(message, "id")?;
+                let key = id(message, "key")?;
+                let fields = message.as_object().expect("message has a type");
+                if kind == "first_host_apply" {
+                    if fields.len() != 4 || !fields.contains_key("machines") {
+                        return Err(
+                            "first_host_apply accepts only type, id, key and machines".into()
+                        );
+                    }
+                    Self::FirstHostApply {
+                        id: request_id,
+                        key,
+                        machines: machine_entries(message)?,
+                    }
+                } else {
+                    if fields.len() != 3 {
+                        return Err("first_host_resolve accepts only type, id and key".into());
+                    }
+                    Self::FirstHostResolve {
+                        id: request_id,
+                        key,
+                    }
+                }
+            }
             "machines" => Self::Machines,
             "put_machines" => Self::PutMachines {
                 machines: machine_entries(message)?,
@@ -2442,6 +2603,9 @@ pub fn desktop_record(mut record: Value, tag: u64) -> Option<Value> {
 /// Anything else goes as it is; an event that isn't a JSON object is
 /// refused.
 pub fn tagged_command(mut command: Value, tag: u64) -> Result<Value, String> {
+    if history_read(&command) {
+        return Err("history paging is unavailable".into());
+    }
     let Some(message) = command["message"].as_str() else {
         return Ok(command);
     };
@@ -2564,8 +2728,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since` and `error` are
-/// optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
+/// `sessionFile` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2585,6 +2749,12 @@ pub struct SessionInfo {
     /// It is asleep: it stays listed, its conversation with it, and no agent
     /// of its own runs until a client attaches to it or writes to it.
     pub hibernated: bool,
+    /// Its conversation file on the server's machine: what a tab on that
+    /// machine shows at once while the agent wakes.
+    pub session_file: Option<String>,
+    /// What it waits on, which a client answers without attaching when the
+    /// server takes that ([`super::plain::answers_listed`]).
+    pub question: Option<Question>,
 }
 
 impl SessionInfo {
@@ -2600,6 +2770,8 @@ impl SessionInfo {
             restored: false,
             closed: false,
             hibernated: false,
+            session_file: None,
+            question: None,
         }
     }
 
@@ -2625,6 +2797,12 @@ impl SessionInfo {
         }
         if self.hibernated {
             entry["hibernated"] = json!(true);
+        }
+        if let Some(file) = &self.session_file {
+            entry["sessionFile"] = json!(file);
+        }
+        if let Some(question) = &self.question {
+            entry["question"] = question.to_json();
         }
         entry
     }
@@ -2655,6 +2833,8 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 restored: entry["restored"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
+                session_file: text(entry, "sessionFile"),
+                question: Question::parse(&entry["question"]),
             })
         })
         .collect()
@@ -2681,6 +2861,20 @@ pub fn open_with(id: &str, cwd: &str, launch: &Launch, resume: Option<&str>) -> 
 pub fn restart(session: &str, cwd: &str, launch: Option<&Launch>, resume: Option<&str>) -> Value {
     json!({"type": "restart", "session": session, "cwd": cwd,
         "launch": launch.map(Launch::to_json), "resume": resume})
+}
+
+/// `restart` of a session as it is, in its folder `cwd` with its conversation
+/// `resume`, refused unless it is idle: only to a server that
+/// [`supports_restart_if_idle`].
+pub fn restart_if_idle(session: &str, cwd: &str, resume: &str) -> Value {
+    let mut message = restart(session, cwd, None, Some(resume));
+    message["ifIdle"] = Value::Bool(true);
+    message
+}
+
+/// Whether this server honors `ifIdle` in `restart`.
+pub fn supports_restart_if_idle(hello: &Value) -> bool {
+    hello["restartIfIdle"] == true
 }
 
 /// `close`, from a device: stop the session's agent.
@@ -2717,6 +2911,37 @@ pub fn idle_timeout(id: &str, seconds: Option<u64>) -> Value {
 /// A server's configured idle timeout, in seconds (before applying its sweep floor).
 pub fn idle_timeout_value(id: &str, seconds: u64) -> Value {
     json!({"type": "idle_timeout", "id": id, "seconds": seconds})
+}
+
+/// Whether an owner connection can read and write how long a session stays
+/// asleep before the server closes it.
+pub fn supports_close_asleep(hello: &Value) -> bool {
+    hello["closeAsleep"] == true
+}
+
+/// Query or set how long a session stays asleep before the server closes it.
+/// Zero never closes one.
+pub fn close_asleep(id: &str, seconds: Option<u64>) -> Value {
+    match seconds {
+        Some(seconds) => close_asleep_value(id, seconds),
+        None => json!({"type": "close_asleep", "id": id}),
+    }
+}
+
+/// A server's configured time asleep before a close, in seconds (before
+/// applying its sweep floor).
+pub fn close_asleep_value(id: &str, seconds: u64) -> Value {
+    json!({"type": "close_asleep", "id": id, "seconds": seconds})
+}
+
+/// Whether the server takes `hold`.
+pub fn supports_hold(hello: &Value) -> bool {
+    hello["holdsAsleep"] == true
+}
+
+/// `hold`, from a client: a tab of it is on session `session`, left asleep.
+pub fn hold(session: &str) -> Value {
+    json!({"type": "hold", "session": session})
 }
 
 /// `host`, to a server: set its pairing host, or with `None` ask how it
@@ -2873,6 +3098,84 @@ pub fn parse_notify_tested(message: &Value) -> Option<(NotifyChannel, Result<(),
     Some((channel, outcome))
 }
 
+/// First-host receipts are independent of the current machine role. A receipt
+/// survives a server process restart, not power loss or state-file rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstHostOutcome {
+    Applied,
+    Cancelled,
+    Unknown,
+}
+
+pub fn first_host_apply(id: &str, key: &str, machines: &[Value]) -> Value {
+    json!({"type":"first_host_apply", "id":id, "key":key, "machines":machines})
+}
+pub fn first_host_resolve(id: &str, key: &str) -> Value {
+    json!({"type":"first_host_resolve", "id":id, "key":key})
+}
+pub fn first_host_result(id: &str, key: &str, outcome: FirstHostOutcome) -> Value {
+    let outcome = match outcome {
+        FirstHostOutcome::Applied => "applied",
+        FirstHostOutcome::Cancelled => "cancelled",
+        FirstHostOutcome::Unknown => "unknown",
+    };
+    json!({"type":"first_host_result", "id":id, "key":key, "outcome":outcome})
+}
+/// An applied receipt with a current role snapshot captured under the role lock.
+/// The snapshot describes the role at receipt processing, not the historical receipt.
+pub fn first_host_applied_with_role(id: &str, key: &str, role: &MachineList) -> Value {
+    let mut result = first_host_result(id, key, FirstHostOutcome::Applied);
+    result["role"] = machine_list(role);
+    result
+}
+
+/// Read only an applied receipt carrying a complete, correlated role snapshot.
+/// The caller must also check the active connection and validate machine entries
+/// before using the snapshot; an old or malformed reply must not release a guard.
+pub fn parse_first_host_applied_role(message: &Value, id: &str, key: &str) -> Option<MachineList> {
+    let fields = message.as_object()?;
+    if fields.len() != 5
+        || message["type"] != "first_host_result"
+        || message["id"] != id
+        || message["key"] != key
+        || message["outcome"] != "applied"
+    {
+        return None;
+    }
+    let role = &message["role"];
+    let fields = role.as_object()?;
+    if fields.len() != 4
+        || role["type"] != "machines"
+        || !role["host"].is_boolean()
+        || !(role["hostMoved"].is_null() || role["hostMoved"].is_string())
+        || !role["machines"]
+            .as_array()
+            .is_some_and(|entries| entries.len() <= MACHINES_LIMIT)
+        || !fields.contains_key("hostMoved")
+    {
+        return None;
+    }
+    parse_machine_list(role)
+}
+
+/// Strictly match both request id and attempt key. Malformed or stale replies
+/// are not confirmation; callers must keep the pending state.
+pub fn parse_first_host_result(message: &Value, id: &str, key: &str) -> Option<FirstHostOutcome> {
+    if message.as_object()?.len() != 4
+        || message["type"] != "first_host_result"
+        || message["id"] != id
+        || message["key"] != key
+    {
+        return None;
+    }
+    match message["outcome"].as_str()? {
+        "applied" => Some(FirstHostOutcome::Applied),
+        "cancelled" => Some(FirstHostOutcome::Cancelled),
+        "unknown" => Some(FirstHostOutcome::Unknown),
+        _ => None,
+    }
+}
+
 /// `make_host`, to a server: keep `machines` as the host.
 pub fn make_host(machines: &[Value]) -> Value {
     json!({"type": "make_host", "machines": machines})
@@ -2954,11 +3257,100 @@ pub fn folder(id: &str, path: &str, entries: &[FolderEntry]) -> Value {
     json!({"type": "folder", "id": id, "path": path, "entries": entries})
 }
 
-/// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
+/// The colors of a `theme` answer, as `crates/server/web/app.css` names them.
+pub const THEME_ROLES: [&str; 9] = [
+    "bg", "fg", "muted", "petal", "raised", "warning", "success", "info", "error",
+];
+
+/// The longest theme name taken from another machine, in bytes.
+pub const THEME_NAME_LIMIT: usize = 256;
+
+/// The most colors the sky behind a theme's scene has.
+pub const THEME_SKY_LIMIT: usize = 16;
+
+/// Whether the server whose `hello` this is says what its machine's desktop
+/// app wears (`"theme": true`): one that doesn't say so answers `theme`
+/// "unknown message type".
+pub fn supports_theme(hello: &Value) -> bool {
+    hello["theme"] == true
+}
+
+/// `theme`, to a server: what its machine's desktop app wears, answered
+/// under `id`.
+pub fn theme(id: &str) -> Value {
+    json!({"type": "theme", "id": id})
+}
+
+/// `theme`, from a server: `theme` `id`'s answer, `None` without the app.
+pub fn theme_answer(id: &str, theme: Option<Value>) -> Value {
+    json!({"type": "theme", "id": id, "theme": theme})
+}
+
+/// The theme a server's `theme` answer carries, down to its name and
+/// [`THEME_ROLES`], and its scene when that is whole ([`parse_theme_scene`]):
+/// `Some(None)` when that machine has no app, `None` when `message` isn't a
+/// whole answer.
+pub fn parse_theme(message: &Value) -> Option<Option<Value>> {
+    if message["type"] != "theme" {
+        return None;
+    }
+    let theme = message.get("theme")?;
+    if theme.is_null() {
+        return Some(None);
+    }
+    let name = theme["name"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= THEME_NAME_LIMIT)?;
+    let light = theme["light"].as_bool()?;
+    let mut vars = serde_json::Map::new();
+    for role in THEME_ROLES {
+        vars.insert(role.into(), json!(theme_color(&theme["vars"][role])?));
+    }
+    let mut parsed = json!({"name": name, "light": light, "vars": vars});
+    if let Some(scene) = parse_theme_scene(&theme["scene"]) {
+        parsed["scene"] = scene;
+    }
+    Some(Some(parsed))
+}
+
+/// `value` when it is a `#rrggbb` color.
+fn theme_color(value: &Value) -> Option<&str> {
+    let digits = value.as_str()?.strip_prefix('#')?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.as_str())
+        .flatten()
+}
+
+/// What a theme says of the scene behind it, never its code: the name of one
+/// the app ships, its sky's colors, its speed and its veil. Whether this
+/// server has that scene is its own to check.
+fn parse_theme_scene(scene: &Value) -> Option<Value> {
+    let name = scene["name"].as_str().filter(|name| {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })?;
+    let sky = scene["sky"]
+        .as_array()
+        .filter(|sky| sky.len() <= THEME_SKY_LIMIT)?
+        .iter()
+        .map(theme_color)
+        .collect::<Option<Vec<_>>>()?;
+    let number = |key: &str, most: f64| {
+        scene[key]
+            .as_f64()
+            .filter(|number| (0. ..=most).contains(number))
+    };
+    let (speed, veil) = (number("speed", 16.)?, number("veil", 1.)?);
+    Some(json!({"name": name, "sky": sky, "speed": speed, "veil": veil}))
+}
+
+/// `cwd` as given, with `~` as `home`, when it is a folder: its absolute
 /// path (without Windows' `\\?\` prefix, which tools started there may not
-/// take); why not, otherwise.
+/// take); why not, otherwise. Spaces are part of the path, never trimmed
+/// (a folder may end in one), so a blank `cwd` isn't absolute.
 pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = cwd.trim();
     let path = match (cwd.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -2977,12 +3369,13 @@ pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String>
     }
 }
 
-/// What `browse` answers for `path` (empty is `home`): the folder's
+/// What `browse` answers for `path` (empty is `home`; a blank one is
+/// refused, spaces being part of a path): the folder's
 /// absolute path with `/` between its parts, and its entries, at most
 /// [`FOLDER_LIMIT`], links followed, folders holding a `.git` marked as
 /// repositories.
 pub fn read_folder(path: &str, home: Option<&Path>) -> Result<(String, Vec<FolderEntry>), String> {
-    let path = if path.trim().is_empty() { "~" } else { path };
+    let path = if path.is_empty() { "~" } else { path };
     let dir = resolve_folder(path, home)?;
     let entries = std::fs::read_dir(&dir)
         .map_err(|error| format!("{}: {error}", dir.display()))?
@@ -3027,6 +3420,84 @@ pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
     Some((path, entries))
 }
 
+/// Measure the exact compact JSON encoding without allocating a line or
+/// continuing past the transport limit. The newline is not part of it.
+struct Budget(usize);
+
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let used = bytes.len().min(self.0);
+        self.0 -= used;
+        Ok(used)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact JSON bytes when they fit; stop encoding as soon as the limit is exceeded.
+pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Option<usize> {
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
+}
+
+/// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
+pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
+/// Bound a server attachment's output before it reaches the shared socket.
+/// Only snapshots and successful history requests may lose older messages.
+pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
+    if serde_json::to_writer(Budget(super::LINE_LIMIT), &message).is_ok() {
+        return message;
+    }
+    if history && retain_recent_messages(&mut message) {
+        return message;
+    }
+    error(&message, RECORD_TOO_LARGE)
+}
+
+fn retain_recent_messages(message: &mut Value) -> bool {
+    let path = if message["type"] == "snapshot" {
+        ""
+    } else {
+        "/record/data"
+    };
+    let Some(data) = message.pointer_mut(path) else {
+        return false;
+    };
+    let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut messages = std::mem::take(messages);
+    // Reserve the entire envelope (including state, questions and both
+    // ids) and the widest possible omission count, then fill from newest.
+    let mut omitted = messages.len();
+    data["omittedMessages"] = json!(omitted);
+    let mut budget = Budget(super::LINE_LIMIT);
+    if serde_json::to_writer(&mut budget, &message).is_err() {
+        return false;
+    }
+    for item in messages.iter().rev() {
+        if omitted != messages.len() {
+            if budget.0 == 0 {
+                break;
+            }
+            budget.0 -= 1; // comma
+        }
+        if serde_json::to_writer(&mut budget, item).is_err() {
+            break;
+        }
+        omitted -= 1;
+    }
+    messages.drain(..omitted);
+    let data = message.pointer_mut(path).unwrap();
+    data["messages"] = Value::Array(messages);
+    data["omittedMessages"] = json!(omitted);
+    true
+}
+
 pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {
     json!({"type": "snapshot", "session": session, "messages": messages, "state": state,
         "questions": questions})
@@ -3047,8 +3518,37 @@ pub fn resolved(session: &str, id: &str) -> Value {
     json!({"type": "resolved", "session": session, "id": id})
 }
 
+/// A new agent answers `session` from here on, with no snapshot of it. Older
+/// clients ignore it.
+pub fn agent_replaced(session: &str) -> Value {
+    json!({"type": "agent_replaced", "session": session})
+}
+
 pub fn detached(session: &str, reason: &str) -> Value {
     json!({"type": "detached", "session": session, "reason": reason})
+}
+
+/// `detached` with what a stopped backend left: `exitCode` when known and
+/// `stderr` lines the client may see, each left out when absent. Older
+/// clients ignore both.
+pub fn detached_with_details(
+    session: &str,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
+    let mut message = detached(session, reason);
+    add_stop_details(&mut message, exit_code, stderr);
+    message
+}
+
+fn add_stop_details(message: &mut Value, exit_code: Option<i32>, stderr: &[String]) {
+    if let Some(code) = exit_code {
+        message["exitCode"] = json!(code);
+    }
+    if !stderr.is_empty() {
+        message["stderr"] = json!(stderr);
+    }
 }
 
 pub fn refused(reason: &str) -> Value {
@@ -3058,6 +3558,21 @@ pub fn refused(reason: &str) -> Value {
 /// `attach`, from a device.
 pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
+}
+
+/// Desktop attachments opt in. Older hosts ignore the extra field.
+pub fn paged_attach(session: &str) -> Value {
+    let mut message = attach(session);
+    message["historyPaging"] = Value::Bool(true);
+    message
+}
+
+/// These are host reads, never commands for the agent.
+pub fn history_read(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some("get_history_page" | "get_history_chunk" | "get_earlier_history")
+    )
 }
 
 /// `detach`, from a device.
@@ -3091,6 +3606,17 @@ pub fn answer_to(session: &str, id: &str, answer: &UiAnswer) -> Value {
 /// message's `session` and `id` when they are text. Bot requests carry only
 /// a request id, echoed only if valid.
 pub fn error(message: &Value, reason: &str) -> Value {
+    error_with_details(message, reason, None, &[])
+}
+
+/// [`error`] with the optional `exitCode` and `stderr` of a stopped backend,
+/// each left out when absent.
+pub fn error_with_details(
+    message: &Value,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
     let mut error = json!({"type": "error", "message": reason});
     if matches!(
         message["type"].as_str(),
@@ -3119,12 +3645,23 @@ pub fn error(message: &Value, reason: &str) -> Value {
             error[field] = text.clone();
         }
     }
+    add_stop_details(&mut error, exit_code, stderr);
     error
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_whose_newest_message_is_over_the_line_limit_still_goes_out() {
+        let giant = json!({"role":"toolResult","content":"x".repeat(crate::remote::LINE_LIMIT)});
+        let messages = json!([{"role":"user","content":"hello"}, giant]);
+        let bounded = bounded_session_message(snapshot("s", messages, json!({}), vec![]), true);
+        assert_eq!(bounded["type"], "snapshot");
+        assert_eq!(bounded["messages"], json!([]));
+        assert_eq!(bounded["omittedMessages"], 2);
+    }
 
     #[test]
     fn hosting_carries_the_device_asking_and_the_tailnet_address() {
@@ -3366,6 +3903,59 @@ mod tests {
             parse_notify_tested(&notify_tested(NotifyChannel::Push, &Ok(()))),
             Some((NotifyChannel::Push, Ok(())))
         );
+    }
+
+    #[test]
+    fn first_host_wire_is_strict_and_receipts_are_correlated() {
+        let apply = first_host_apply("request", "attempt", &[]);
+        assert!(matches!(
+            DeviceMessage::parse(&apply),
+            Ok(DeviceMessage::FirstHostApply { .. })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&first_host_resolve("r", "k")),
+            Ok(DeviceMessage::FirstHostResolve { .. })
+        ));
+        for invalid in [
+            json!({"type":"first_host_apply","id":"r","key":"k"}),
+            json!({"type":"first_host_resolve","id":"r","key":"k","extra":true}),
+            json!({"type":"first_host_resolve","id":"r","key":""}),
+        ] {
+            assert!(DeviceMessage::parse(&invalid).is_err());
+        }
+        let role = MachineList {
+            host: false,
+            moved: Some("ssh://host".into()),
+            machines: vec![],
+        };
+        let applied = first_host_applied_with_role("r", "k", &role);
+        assert_eq!(
+            parse_first_host_applied_role(&applied, "r", "k"),
+            Some(role)
+        );
+        assert_eq!(parse_first_host_applied_role(&applied, "old", "k"), None);
+        assert_eq!(parse_first_host_applied_role(&applied, "r", "old"), None);
+        assert_eq!(parse_first_host_result(&applied, "r", "k"), None);
+        for bad in [
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"applied"}),
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"applied","role":{"type":"machines","host":false,"machines":[]}}),
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"cancelled","role":{"type":"machines","host":false,"hostMoved":null,"machines":[]}}),
+        ] {
+            assert_eq!(parse_first_host_applied_role(&bad, "r", "k"), None);
+        }
+        for outcome in [
+            FirstHostOutcome::Applied,
+            FirstHostOutcome::Cancelled,
+            FirstHostOutcome::Unknown,
+        ] {
+            let result = first_host_result("r", "k", outcome);
+            assert_eq!(parse_first_host_result(&result, "r", "k"), Some(outcome));
+            assert_eq!(parse_first_host_result(&result, "old", "k"), None);
+            assert_eq!(parse_first_host_result(&result, "r", "old"), None);
+            let mut extra = result;
+            extra["host"] = json!(true);
+            assert_eq!(parse_first_host_result(&extra, "r", "k"), None);
+        }
     }
 
     #[test]
@@ -3907,6 +4497,9 @@ mod tests {
         assert_eq!(tagged_command(other.clone(), 4).unwrap(), other);
         let broken = json!({"type": "prompt", "message": "/gentle-ui:event nope"});
         assert!(tagged_command(broken, 4).is_err());
+        // A host read never reaches the agent.
+        let read = json!({"type": "get_earlier_history", "before": "e1"});
+        assert!(tagged_command(read, 4).is_err());
 
         let outcome = |line: Value| {
             json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
@@ -4006,6 +4599,29 @@ mod tests {
         assert_eq!(undo(Some(Value::Null)), Ok(None));
         assert_eq!(undo(None), Ok(None));
         assert_eq!(undo(Some(json!(600))), Ok(Some(600)));
+    }
+
+    #[test]
+    fn closing_sleeping_sessions_is_read_or_set_and_a_hold_names_its_session() {
+        for seconds in [None, Some(0), Some(86400)] {
+            assert!(matches!(
+                DeviceMessage::parse(&close_asleep("c", seconds)),
+                Ok(DeviceMessage::CloseAsleep { id, seconds: read }) if id == "c" && read == seconds
+            ));
+        }
+        let bad = json!({"type": "close_asleep", "id": "c", "seconds": "1"});
+        assert_eq!(
+            DeviceMessage::parse(&bad).unwrap_err(),
+            "seconds must be a non-negative integer"
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&hold("s")),
+            Ok(DeviceMessage::Hold { session }) if session == "s"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "hold"})).is_err());
+        // A server from before either says nothing of them.
+        let older = json!({"type": "hello", "idleTimeout": true});
+        assert!(!supports_close_asleep(&older) && !supports_hold(&older));
     }
 
     #[test]
@@ -4112,6 +4728,26 @@ mod tests {
     }
 
     #[test]
+    fn a_session_names_its_conversation_file_and_an_older_list_names_none() {
+        let list = [SessionInfo {
+            session_file: Some("/home/me/.gs/sessions/a.jsonl".into()),
+            ..SessionInfo::named("s", "web")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(
+            sent["sessions"][0]["sessionFile"],
+            "/home/me/.gs/sessions/a.jsonl"
+        );
+        assert_eq!(parse_sessions(&sent), list);
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].session_file, None);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("sessionFile"),
+            None
+        );
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -4125,8 +4761,14 @@ mod tests {
                 restored: true,
                 closed: true,
                 hibernated: false,
+                session_file: None,
+                question: Question::parse(
+                    &json!({"id": "q", "method": "select", "title": "Which?",
+                    "options": ["A", "B"], "asked": 7}),
+                ),
             },
         ];
+        assert!(list[1].question.is_some());
         assert_eq!(parse_sessions(&sessions(&list)), list);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},
@@ -4473,6 +5115,93 @@ mod tests {
                 panic!("{read:?} refused");
             };
             assert_eq!(parsed.path(), path);
+        }
+    }
+
+    #[test]
+    fn a_theme_answer_is_a_name_and_nine_colors_or_nothing() {
+        assert!(!supports_theme(&json!({"type": "hello", "version": 1})));
+        assert!(!supports_theme(&json!({"theme": "yes"})));
+        assert!(supports_theme(&json!({"theme": true})));
+        assert!(matches!(
+            DeviceMessage::parse(&theme("t1")),
+            Ok(DeviceMessage::Theme { id }) if id == "t1"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "theme"})).is_err());
+
+        let vars: serde_json::Map<String, Value> = THEME_ROLES
+            .iter()
+            .map(|role| (role.to_string(), json!("#0a0b0c")))
+            .collect();
+        let nord = json!({"name": "Nord", "light": false, "vars": vars});
+        let read = |theme: &Value| parse_theme(&theme_answer("t1", Some(theme.clone())));
+        assert_eq!(read(&nord), Some(Some(nord.clone())));
+        assert_eq!(parse_theme(&theme_answer("t1", None)), Some(None));
+        // Only what the phone wears is passed on.
+        let mut more = nord.clone();
+        more["path"] = json!("/home/me/.pi");
+        more["vars"]["scene"] = json!("#000000");
+        assert_eq!(read(&more), Some(Some(nord.clone())));
+        let mut longest = nord.clone();
+        longest["name"] = json!("n".repeat(THEME_NAME_LIMIT));
+        assert_eq!(read(&longest), Some(Some(longest.clone())));
+
+        let with = |pointer: &str, value: Value| {
+            let mut theme = nord.clone();
+            *theme.pointer_mut(pointer).unwrap() = value;
+            theme
+        };
+        for bad in [
+            json!("Nord"),
+            with("/name", json!("")),
+            with("/name", json!("n".repeat(THEME_NAME_LIMIT + 1))),
+            with("/light", json!("no")),
+            with("/vars", json!({"bg": "#0a0b0c"})),
+            with("/vars/fg", json!("red")),
+            with("/vars/fg", json!("#fff")),
+            with("/vars/fg", json!("#0a0b0c;x")),
+            with("/vars/fg", json!("#0a0bég")),
+        ] {
+            assert_eq!(read(&bad), None, "{bad}");
+        }
+
+        // A scene is plain data too; one that isn't whole leaves the colors.
+        let scene =
+            json!({"name": "koi-pond", "sky": ["#0a0b0c", "#0d0e0f"], "speed": 1.5, "veil": 0.5});
+        let wearing = |scene: &Value| {
+            let mut theme = nord.clone();
+            theme["scene"] = scene.clone();
+            theme
+        };
+        assert_eq!(read(&wearing(&scene)), Some(Some(wearing(&scene))));
+        let mut more = scene.clone();
+        more["code"] = json!("alert(1)");
+        assert_eq!(read(&wearing(&more)), Some(Some(wearing(&scene))));
+        let with = |key: &str, value: Value| {
+            let mut scene = scene.clone();
+            scene[key] = value;
+            scene
+        };
+        for bad in [
+            json!("koi-pond"),
+            json!({"name": "koi-pond"}),
+            with("name", json!("")),
+            with("name", json!("../koi")),
+            with("name", json!("n".repeat(65))),
+            with("sky", json!("#0a0b0c")),
+            with("sky", json!(["#0a0b0c", "url(x)"])),
+            with("sky", json!(vec!["#0a0b0c"; THEME_SKY_LIMIT + 1])),
+            with("speed", json!(17)),
+            with("speed", json!("1")),
+            with("veil", json!(-0.1)),
+        ] {
+            assert_eq!(read(&wearing(&bad)), Some(Some(nord.clone())), "{bad}");
+        }
+        for other in [
+            json!({"type": "theme", "id": "t1"}),
+            json!({"type": "error", "id": "t1", "message": "no", "theme": nord}),
+        ] {
+            assert_eq!(parse_theme(&other), None, "{other}");
         }
     }
 
