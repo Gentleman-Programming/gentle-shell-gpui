@@ -6406,6 +6406,24 @@ test('queued words come back though the answer that took them out is lost and an
   assert.deepEqual([env.queue(), env.bubbles()], [[], [`important${LEFT}`]]);
 });
 
+for (const [what, first, file] of [['another one, the earlier first', 0, '/a.jsonl'], ['another one, the later first', 1, '/a.jsonl'], ['another conversation shows', null, '/b.jsonl']]) {
+  test(`a Stop answered after ${what}, leaves what was queued meanwhile in sight, and only there`, async (t) => {
+    const env = await sendingFrom(t, { working: true, messages: go, sessionFile: '/a.jsonl' });
+    await env.records(listed('important'));
+    await env.tap('Stop the agent');
+    env.view.leave();
+    env.open();
+    await env.snapshot(go, { sessionFile: file, isStreaming: true, pendingMessageCount: 1 });
+    if (first !== null) {
+      await env.tap('Stop the agent');
+      await env.held[first].give('important');
+    }
+    await env.records(listed(), listed('typed there'));
+    await env.held[first === 0 ? 1 : 0].give(...(first === null ? ['important'] : []));
+    assert.deepEqual([env.queue(), env.bubbles()], [['typed there'], ['go']]);
+  });
+}
+
 test('words taken out while others were queued come back once a second answer shows that they are not there', async (t) => {
   const env = await sendingFrom(t, { working: true, messages: go });
   await env.records(listed('important'));

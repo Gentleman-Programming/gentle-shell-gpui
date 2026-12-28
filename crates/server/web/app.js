@@ -4287,12 +4287,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
 
   // `returned` was taken out of the queue `was`: each message gets the photos of
   // the one still in the conversation that was sent with it, which leaves it.
-  // Another `clear_queue` may have taken out what isn't there.
+  // Another `clear_queue` may have taken out what isn't there. The queue told since
+  // may be another one.
   function takenOut(was, returned) {
     const { added } = queueMoved(was, returned);
-    takenAway(queueMoved(outbox.queue, returned).gone);
+    const { clearing } = outbox; // null once another was answered, or another conversation took its place
+    if (clearing) takenAway(queueMoved(outbox.queue, returned).gone);
     outbox.again = [];
-    const { clearing } = outbox; // null once another conversation took its place
     outbox.clearing = null;
     for (const message of returned) {
       const out = outbox.sent.find((e) => e.out && (!clearing || isHere(outbox, e)) && e.message === message.text);
@@ -4304,7 +4305,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
       outbox.sent = outbox.sent.filter((e) => e !== mine);
     }
     showTaken();
-    outbox.queue = [];
+    if (clearing) outbox.queue = [];
   }
 
   // Of `sent`, what the agent took and never showed may not have been read.
