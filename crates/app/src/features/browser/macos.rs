@@ -41,6 +41,7 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
 
 pub(super) struct NativeView {
     _leader: Option<LeaderMonitor>,
+    _edits: Option<EditMonitor>,
     /// Shared with what waits for WebKit to be done with a page in full
     /// screen: its drop, and showing it where it was asked meanwhile.
     webview: std::rc::Rc<wry::WebView>,
@@ -88,6 +89,7 @@ impl NativeView {
         round_corners(&webview);
         Ok(Self {
             _leader: None,
+            _edits: EditMonitor::install(&webview, host.0),
             webview: std::rc::Rc::new(webview),
             wanted: Default::default(),
             host: host.0,
@@ -319,6 +321,303 @@ impl LeaderMonitor {
     }
 }
 
+/// The page's editing shortcuts (⌘C, ⌘V…; `PageEdit`) while it has the
+/// keyboard. GPUI's view answers ⌘ keys before the page does, by its own
+/// focus, which a click in the page leaves on the composer (#1199); and the
+/// app has no Edit menu to perform them.
+///
+/// So the page is handed the chord itself (`keyDown:`), which its `keydown`
+/// handlers see, and the app never does. WebKit hands a key event the page
+/// didn't use back through `[NSApp sendEvent:]` (WebViewImpl's
+/// `doneWithKeyEvent`), the same event, which comes past this monitor again:
+/// that marks the page didn't use it, so its edit is performed then. A page
+/// that calls `preventDefault` gets nothing more. The edit only ever follows
+/// the user's own chord: a page can't ask for one. WebKit answers key events
+/// in order, and a chord it is handing back must not be handed to the page
+/// again (WebKit would pass it up the responder chain, to GPUI), so every
+/// unanswered chord is kept (`PendingEdits`), not just the last one.
+///
+/// WebKit tells a key the page didn't use by the command it makes (`noop:`
+/// for a chord) reaching the end of the responder chain; GPUI's view, next
+/// after the page, keeps every command, so the chord's goes past it
+/// (`EditRelay`). A chord the page had when the app took the keyboard
+/// (`give_keyboard_to`) is dropped when it comes back.
+///
+/// A chord handed back comes past every card's monitor, in an order AppKit
+/// doesn't define: each looks at what the other cards keep (`EDIT_CARDS`)
+/// and leaves another card's chord to that card's monitor.
+struct EditMonitor {
+    monitor: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    /// A click in the window outside the page: the keyboard moves on
+    /// natively (to another card's page) without `give_keyboard_to`.
+    clicks: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    relay: objc2::rc::Retained<EditRelay>,
+    view: objc2::rc::Retained<wry::WryWebView>,
+    /// Its entry in `EDIT_CARDS`.
+    card: std::rc::Weak<KeptEdits>,
+}
+
+impl EditMonitor {
+    fn install(webview: &wry::WebView, host: NonNull<std::ffi::c_void>) -> Option<Self> {
+        use gentle_core::browser::{PageEdit, PageEditStep, page_edit};
+        use objc2::Message as _;
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
+        use wry::WebViewExtMacOS as _;
+        let mtm = objc2::MainThreadMarker::new()?;
+        let view = webview.webview();
+        let pending: Kept = Default::default();
+        let card = std::rc::Rc::downgrade(&pending);
+        EDIT_CARDS.with_borrow_mut(|cards| cards.push(card.clone()));
+        let relay = EditRelay::new(mtm, pending.clone(), host);
+        let (page, link) = (view.clone(), relay.clone());
+        let (clicked, kept) = (view.clone(), pending.clone());
+        let taken = std::cell::Cell::new(KEYBOARD_TAKEN.get());
+        let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit lends the event for this synchronous callback.
+            let event = unsafe { ptr.as_ref() };
+            // The app took the keyboard since the last key: the chords the
+            // page has are no longer the person's for it.
+            let now_taken = KEYBOARD_TAKEN.get();
+            if taken.replace(now_taken) != now_taken {
+                pending.borrow_mut().lose_keyboard();
+            }
+            let flags = event.modifierFlags();
+            let ready = view.window().is_some_and(|window| {
+                event
+                    .window(mtm)
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, &*window))
+                    && !view.isHiddenOrHasHiddenAncestor()
+                    && page_is_responder(&view, &window)
+                    && !composing(&window)
+            });
+            let chord = event.charactersIgnoringModifiers().and_then(|chars| {
+                page_edit(
+                    &chars.to_string(),
+                    flags.contains(Flags::Command),
+                    flags.contains(Flags::Shift),
+                    flags.contains(Flags::Control),
+                    flags.contains(Flags::Option),
+                )
+            });
+            let is_this = |kept: &objc2::rc::Retained<NSEvent>| std::ptr::eq(&**kept, event);
+            let elsewhere = EDIT_CARDS.with_borrow(|cards| {
+                cards.iter().filter_map(std::rc::Weak::upgrade).any(|card| {
+                    !std::rc::Rc::ptr_eq(&card, &pending) && card.borrow().keeps(is_this)
+                })
+            });
+            // The borrow ends here: handing the page the key may bring
+            // events back into this monitor.
+            let step = pending.borrow_mut().key(
+                is_this,
+                || event.retain(),
+                std::time::Duration::from_secs_f64(event.timestamp()),
+                chord,
+                ready,
+                elsewhere,
+            );
+            match step {
+                PageEditStep::Pass => return ptr.as_ptr(),
+                PageEditStep::Deliver(_) => {
+                    link.follow(&view);
+                    view.keyDown(event);
+                }
+                PageEditStep::Perform(edit) => {
+                    let action = match edit {
+                        PageEdit::Copy => objc2::sel!(copy:),
+                        PageEdit::Cut => objc2::sel!(cut:),
+                        PageEdit::Paste => objc2::sel!(paste:),
+                        PageEdit::SelectAll => objc2::sel!(selectAll:),
+                        PageEdit::Undo => objc2::sel!(undo:),
+                        PageEdit::Redo => objc2::sel!(redo:),
+                    };
+                    // From the page up its responder chain: the page answers
+                    // copy, cut, paste and select all; its window, undo and
+                    // redo (WebKit keeps its undo steps there).
+                    // SAFETY: on the main thread; `action` takes a sender.
+                    unsafe { view.tryToPerform_with(action, None) };
+                }
+                PageEditStep::Discard => {}
+            }
+            // The app never gets the chord: GPUI would paste in the composer.
+            std::ptr::null_mut()
+        });
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        }?;
+        let click = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit lends the event for this synchronous callback.
+            let event = unsafe { ptr.as_ref() };
+            let outside = clicked.window().is_some_and(|window| {
+                event
+                    .window(mtm)
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, &*window))
+                    && {
+                        let at = clicked.convertPoint_fromView(event.locationInWindow(), None);
+                        let bounds = clicked.bounds();
+                        !(at.x >= bounds.origin.x
+                            && at.y >= bounds.origin.y
+                            && at.x < bounds.origin.x + bounds.size.width
+                            && at.y < bounds.origin.y + bounds.size.height)
+                    }
+            });
+            if outside {
+                kept.borrow_mut().lose_keyboard();
+            }
+            ptr.as_ptr()
+        });
+        let clicks = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown
+                    | NSEventMask::RightMouseDown
+                    | NSEventMask::OtherMouseDown,
+                &click,
+            )
+        };
+        let Some(clicks) = clicks else {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+            forget_card(&card);
+            return None;
+        };
+        Some(Self {
+            monitor,
+            clicks,
+            relay,
+            view: page,
+            card,
+        })
+    }
+}
+
+/// The chords handed to a page, kept (so their address isn't reused) until
+/// WebKit answers them; shared by its monitor and relay.
+type KeptEdits = std::cell::RefCell<
+    gentle_core::browser::PendingEdits<objc2::rc::Retained<objc2_app_kit::NSEvent>>,
+>;
+type Kept = std::rc::Rc<KeptEdits>;
+
+thread_local! {
+    /// Every card's kept chords (main thread), so a card's monitor can tell
+    /// a chord handed back to another card.
+    static EDIT_CARDS: std::cell::RefCell<Vec<std::rc::Weak<KeptEdits>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take `card` out of `EDIT_CARDS`, with any card that is gone: a card
+/// whose monitor is removed can't take a chord another card leaves to it.
+fn forget_card(card: &std::rc::Weak<KeptEdits>) {
+    EDIT_CARDS.with_borrow_mut(|cards| {
+        cards.retain(|other| !other.ptr_eq(card) && other.strong_count() > 0)
+    });
+}
+
+struct EditRelayIvars {
+    pending: Kept,
+    /// GPUI's view.
+    host: NonNull<std::ffi::c_void>,
+}
+
+objc2::define_class!(
+    /// The page's next responder once it has been handed a chord: what the
+    /// page passes up goes on to GPUI's view, except a waiting chord's
+    /// `noop:`, which goes past it (`PendingEdits::command`).
+    #[unsafe(super(objc2_app_kit::NSResponder))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = EditRelayIvars]
+    struct EditRelay;
+
+    impl EditRelay {
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, command: objc2::runtime::Sel) {
+            use objc2_app_kit::NSStandardKeyBindingResponding as _;
+            use objc2::DefinedClass as _;
+            // SAFETY: AppKit keeps the chain's responders alive while it
+            // sends along it.
+            let Some(next) = (unsafe { self.nextResponder() }) else {
+                return;
+            };
+            let is_host = std::ptr::eq(
+                objc2::rc::Retained::as_ptr(&next).cast(),
+                self.ivars().host.as_ptr(),
+            );
+            // The command's name (a chord's is `noop:`), and the time on the
+            // clock NSEvent's timestamps use.
+            let name = command.name().to_str().unwrap_or_default();
+            let now = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+            let past = self
+                .ivars()
+                .pending
+                .borrow()
+                .command(name, std::time::Duration::from_secs_f64(now));
+            let to = if is_host && past {
+                // SAFETY: as above.
+                unsafe { next.nextResponder() }
+            } else {
+                Some(next)
+            };
+            if let Some(to) = to {
+                // SAFETY: `command` is the one AppKit is sending.
+                unsafe { to.doCommandBySelector(command) };
+            }
+        }
+    }
+);
+
+impl EditRelay {
+    fn new(
+        mtm: objc2::MainThreadMarker,
+        pending: Kept,
+        host: NonNull<std::ffi::c_void>,
+    ) -> objc2::rc::Retained<Self> {
+        use objc2::MainThreadOnly as _;
+        let this = Self::alloc(mtm).set_ivars(EditRelayIvars { pending, host });
+        // SAFETY: NSResponder's plain initializer.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+
+    /// Be `page`'s next responder, ahead of the one it has (AppKit gives
+    /// a view its superview again when it moves).
+    fn follow(&self, page: &objc2_app_kit::NSView) {
+        // SAFETY: the monitor keeps the relay alive, and takes it out of the
+        // chain when it goes; the page's next responder outlives it there.
+        unsafe {
+            let next = page.nextResponder();
+            if next
+                .as_deref()
+                .is_some_and(|next| std::ptr::eq(next, &**self))
+            {
+                return;
+            }
+            self.setNextResponder(next.as_deref());
+            page.setNextResponder(Some(self));
+        }
+    }
+
+    /// Leave `page`'s responder chain, if it is in it.
+    fn leave(&self, page: &objc2_app_kit::NSView) {
+        // SAFETY: on the main thread; the relay's next responder is the
+        // page's own.
+        unsafe {
+            if page
+                .nextResponder()
+                .is_some_and(|next| std::ptr::eq(&*next, &**self))
+            {
+                page.setNextResponder(self.nextResponder().as_deref());
+            }
+        }
+    }
+}
+
+impl Drop for EditMonitor {
+    fn drop(&mut self) {
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.monitor) };
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.clicks) };
+        forget_card(&self.card);
+        self.relay.leave(&self.view);
+    }
+}
+
 impl Drop for LeaderMonitor {
     fn drop(&mut self) {
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.0) };
@@ -420,6 +719,11 @@ fn after_full_screen<T: objc2::Message + 'static>(
     }
 }
 
+thread_local! {
+    /// How many times `give_keyboard_to` took the keyboard (main thread).
+    static KEYBOARD_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Make GPUI's view (`ns_view`) the window's first responder again. AppKit
 /// sends keys to the first responder; a click in a web page makes the page
 /// it, and GPUI's view never asks for it back on its own clicks, so typing
@@ -433,6 +737,7 @@ fn give_keyboard_to(ns_view: NonNull<std::ffi::c_void>) {
         .as_deref()
         .is_some_and(|responder| std::ptr::eq(responder, &**view));
     if !is_view {
+        KEYBOARD_TAKEN.set(KEYBOARD_TAKEN.get() + 1);
         window.makeFirstResponder(Some(view));
     }
 }

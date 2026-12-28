@@ -21,6 +21,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A web page that had the keyboard gives it up too, as a click in GPUI
+        // takes it: a screen opened by a shortcut would otherwise leave ⌘V and
+        // typing with the page behind it.
+        crate::features::browser::reclaim_keyboard(window);
         self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
@@ -1227,6 +1231,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Shown without `show_overlay`: a page gives up the keyboard here too.
+        crate::features::browser::reclaim_keyboard(window);
         let view = cx.new(|cx| ForkView::new(session, window, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, _: &ForkEvent, window, cx| {
             this.close_overlay(window, cx)
