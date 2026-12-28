@@ -3821,7 +3821,7 @@ pub(crate) fn serve_machine(
 
 /// [`serve_machine`] before its server answers `list`: connected, with no
 /// session or terminal listing yet.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn serve_machine_unlisted(
     saved: Saved,
     connection: Connection,
@@ -3850,7 +3850,7 @@ fn served_machine(saved: Saved, connection: Connection, hello: &Value) -> Machin
 
 /// Take `sessions` as `fingerprint`'s session listing, as its `sessions`
 /// message does.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_session_list(fingerprint: &str, sessions: Vec<SessionInfo>, cx: &mut App) {
     let listed = if let Some(machine) = machine(fingerprint, cx) {
         machine.list(sessions);
