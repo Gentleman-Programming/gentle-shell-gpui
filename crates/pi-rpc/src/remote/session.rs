@@ -33,6 +33,20 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
 
+/// A request whose line would pass [`super::LINE_LIMIT`]: the peer closes the
+/// connection on such a line, so it is refused here and nothing is sent.
+#[derive(Debug)]
+pub struct RequestTooLarge;
+
+impl std::fmt::Display for RequestTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limit = super::LINE_LIMIT / (1024 * 1024);
+        write!(f, "the request is over the {limit} MiB limit")
+    }
+}
+
+impl std::error::Error for RequestTooLarge {}
+
 /// The `detached` reason a host gives when a session's agent stopped on its
 /// own.
 const AGENT_STOPPED: &str = "the session's agent stopped";
@@ -234,14 +248,9 @@ impl RemoteSession {
                 };
                 self.end_with_details_locked(&mut link, why, exit_code, &stderr);
             }
-            // A detach names the session, not the attachment. Before the new
-            // snapshot it may still belong to the previous attachment.
-            _ if !link.snapshot => {}
-            Some("detached") => {
-                let connection = connection.clone();
-                self.attach_locked(&mut link, connection);
-            }
-            Some("event") => self.record(&mut link, &message["record"]),
+            // It names its request, and those of the previous attachment are
+            // gone: one the host answers itself (`save_file`) can come before
+            // the snapshot.
             Some("response") => {
                 let id = message["id"].as_str().unwrap_or_default();
                 if let Some(waiting) = link.pending.remove(id) {
@@ -265,6 +274,14 @@ impl RemoteSession {
                     let _ = waiting.try_send(response);
                 }
             }
+            // A detach names the session, not the attachment. Before the new
+            // snapshot it may still belong to the previous attachment.
+            _ if !link.snapshot => {}
+            Some("detached") => {
+                let connection = connection.clone();
+                self.attach_locked(&mut link, connection);
+            }
+            Some("event") => self.record(&mut link, &message["record"]),
             Some("resolved") => {
                 self.emit(
                     &mut link,
@@ -444,6 +461,9 @@ impl RemoteSession {
             Some(payload) => wire::desktop(&self.session, &id, payload),
             None => wire::request(&self.session, &id, command),
         };
+        if wire::compact_len(&message, super::LINE_LIMIT).is_none() {
+            return Err(RequestTooLarge.into());
+        }
         let mut link = self.state.lock().unwrap();
         let connection = link
             .connection

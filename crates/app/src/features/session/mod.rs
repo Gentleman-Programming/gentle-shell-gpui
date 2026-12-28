@@ -25,6 +25,7 @@ pub mod chat_width;
 pub(crate) mod command_center;
 mod events;
 mod fork;
+mod held;
 mod history;
 mod identity;
 pub mod input_style;
@@ -109,12 +110,13 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
-    /// It is done with the `message` that the Command center gave it, by its
-    /// id ([`SessionView::send_message`]). `refused` is why it didn't go;
+    /// It is done with the `message` that the Command center gave it
+    /// ([`SessionView::send_message`]), or that it started with. `refused` is
+    /// why it didn't go, and then it goes back to where it was written;
     /// none when it did, when it was no message for the agent, and when the
     /// agent or its connection went before it answered.
     Settled {
-        message: u64,
+        message: message::Message,
         refused: Option<command_center::Refused>,
     },
     /// What came of the voice the Command center borrowed
@@ -265,6 +267,14 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// The attachment whose snapshot the tab shows; `None` until one came.
+    shown_attachment: Option<u64>,
+    /// The conversation's messages were read since it last started over.
+    conversation_read: bool,
+    /// The messages sent and not accepted yet, in the order sent, and the
+    /// number of the last one (`held.rs`).
+    held: Vec<held::HeldDraft>,
+    held_seq: u64,
     /// Its server last listed the session asleep: no agent of its own runs,
     /// and a message of this tab would start one (`sleep.rs`).
     asleep: bool,
@@ -279,8 +289,8 @@ pub struct SessionView {
     /// and conversation in its first attachment snapshot.
     awaiting_workspace_snapshot: bool,
     /// What runs now came from outside the composer
-    /// ([`Self::run_from_outside`]), until it goes to the agent: its id.
-    from_outside: Option<u64>,
+    /// ([`Self::run_from_outside`]), until it goes to the agent.
+    from_outside: Option<message::Message>,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -346,6 +356,9 @@ pub struct SessionView {
     /// dropped while its check is out takes the flag with it: nothing else
     /// holds or inherits it.
     checking_files: bool,
+    /// The conversation of each drop being read and uploaded to the session's
+    /// machine: until they end, a message there would go without its files.
+    uploading: Vec<u64>,
     /// Long pastes waiting to go with the next prompt, each sent in place
     /// of its `[Pasted text #N]` token: the N-th is `pasted[N - 1]`.
     pasted: Vec<attachments::PastedText>,
@@ -647,6 +660,10 @@ impl SessionView {
             stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            shown_attachment: None,
+            conversation_read: false,
+            held: Vec::new(),
+            held_seq: 0,
             asleep: false,
             waking: None,
             wake_attempt: 0,
@@ -673,6 +690,7 @@ impl SessionView {
             attachments: Vec::new(),
             files: Vec::new(),
             checking_files: false,
+            uploading: Vec::new(),
             pasted: Vec::new(),
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),
