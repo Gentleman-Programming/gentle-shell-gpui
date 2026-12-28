@@ -666,9 +666,12 @@ struct HeaderTooltip {
 
 impl Render for HeaderTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Inset by the stock tooltip's own margin (`m_3`), to its card.
         div().relative().child(self.tip.clone()).child(
-            self.geometry
-                .measure(|g, bounds| g.tooltip.set(Some(bounds))),
+            div().absolute().inset_3().child(
+                self.geometry
+                    .measure(|g, bounds| g.tooltip.set(Some(bounds))),
+            ),
         )
     }
 }
@@ -2032,6 +2035,9 @@ mod tests {
             .get()
             .expect("drawn tooltip has window bounds");
         assert!(tip.size.width > px(0.) && tip.size.height > px(0.));
+        // One line of text and its padding; the margin around it (12 px a
+        // side) would leave an empty frame in the page.
+        assert!(tip.size.height < px(36.), "only the drawn card: {tip:?}");
         cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(2));

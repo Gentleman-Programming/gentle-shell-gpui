@@ -2,9 +2,9 @@
 //! out. The browser card puts one in its body, the device panel one per
 //! device tab and generative UI one per expanded HTML surface (sandboxed).
 //! The native view sits above everything GPUI draws on Windows and Linux,
-//! where it gives way to a toast over it (see `toasts.rs`); on macOS GPUI
-//! draws over it. It hides while a screen or a dialog covers the window, and
-//! it only exists while the surface is shown: a hidden page costs no web
+//! where it gives way to a toast (see `toasts.rs`) or a header tooltip over
+//! it; on macOS GPUI draws over it. It hides while a screen or a dialog covers
+//! the window, and it only exists while the surface is shown: a hidden page costs no web
 //! process. A page an agent drives keeps running out of sight, until the
 //! agent leaves it alone for [`PARKED_PAGE_IDLE`].
 
@@ -83,9 +83,12 @@ pub struct WebSurface {
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
-    /// The toasts over the page at its last recorded placement.
+    /// The tooltips over the page (see [`Self::set_tooltips`]).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    tooltips: Vec<Bounds<Pixels>>,
+    /// The toasts and tooltips over the page at its last recorded placement.
     #[cfg(test)]
-    pub(crate) under_toasts: Vec<Bounds<Pixels>>,
+    pub(crate) under: Vec<Bounds<Pixels>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -137,8 +140,9 @@ impl WebSurface {
             window: None,
             #[cfg(test)]
             placements: None,
+            tooltips: Vec::new(),
             #[cfg(test)]
-            under_toasts: Vec::new(),
+            under: Vec::new(),
             creating: false,
             failed: None,
             _pump: None,
@@ -406,6 +410,19 @@ impl WebSurface {
         });
     }
 
+    /// The tooltips drawn over the page this frame. It gives way to them as
+    /// it does to a toast: hiding the whole page for one would make it blink.
+    /// A tooltip that shows or leaves refreshes the window, so the placement
+    /// that follows in the same frame reads them.
+    pub fn set_tooltips(&mut self, tooltips: Vec<Bounds<Pixels>>) {
+        self.tooltips = tooltips;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tooltips(&self) -> &[Bounds<Pixels>] {
+        &self.tooltips
+    }
+
     #[cfg(test)]
     pub(crate) fn is_covered(&self) -> bool {
         self.covered
@@ -464,16 +481,19 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
-        // A page under a toast is clipped around it where the system can
-        // (Linux), and hidden on Windows. On macOS the toast floats over it.
+        // A page under a toast or a header tooltip is clipped around it where
+        // the system can (Linux), and hidden on Windows. On macOS they float
+        // over it.
         #[cfg(any(test, not(target_os = "macos")))]
-        let toasts = super::toasts::toasts_over(bounds, window, cx);
+        let mut over = super::toasts::toasts_over(bounds, window, cx);
         #[cfg(any(test, not(target_os = "macos")))]
-        let visible = !self.covered && (!cfg!(target_os = "windows") || toasts.is_empty());
+        over.extend(&self.tooltips);
+        #[cfg(any(test, not(target_os = "macos")))]
+        let visible = !self.covered && (!cfg!(target_os = "windows") || over.is_empty());
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
-            self.under_toasts = toasts;
+            self.under = over;
             return;
         }
         // GPUI places it where it is drawn.
@@ -484,10 +504,10 @@ impl WebSurface {
         #[cfg(not(target_os = "macos"))]
         if let Some(view) = &mut self.view {
             #[cfg(target_os = "linux")]
-            let visible = visible && (toasts.is_empty() || native::can_clip());
+            let visible = visible && (over.is_empty() || native::can_clip());
             view.place(window, bounds, visible);
             #[cfg(target_os = "linux")]
-            view.clip(window.scale_factor(), bounds, &toasts);
+            view.clip(window.scale_factor(), bounds, &over);
             return;
         }
         self.build(bounds, true, window, cx);
