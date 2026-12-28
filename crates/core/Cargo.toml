@@ -14,6 +14,6 @@ name = "gentle_core"
 markdown = "1"
 regex.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # What a web view may load: WebKit aborts the app on a URL it can't parse.
 url = "2.5"
