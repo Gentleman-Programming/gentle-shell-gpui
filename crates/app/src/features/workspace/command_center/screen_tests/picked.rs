@@ -142,6 +142,7 @@ fn a_workspace_it_creates_is_where_the_new_session_goes(cx: &mut TestAppContext)
     home.types("fix");
     home.runs_there(PaletteAction::CreateWorkspace {
         name: "notes".into(),
+        root: home.dir.0.clone(),
     });
     home.writes_on("fix", "New session in notes");
     let folder = home.folder("lab");
