@@ -803,7 +803,12 @@ impl FileView {
                 let buffer = editor.read(cx).text();
                 match outside_write(&text, &edit.saved, buffer) {
                     Outside::Same => {}
-                    Outside::Adopt => edit.saved = buffer.clone(),
+                    Outside::Adopt => {
+                        edit.saved = buffer.clone();
+                        // It holds these edits: a save said to have failed
+                        // (its answer lost) landed.
+                        edit.banner = None;
+                    }
                     Outside::Reload => {
                         replace_buffer(editor, text, window, cx);
                         edit.saved = editor.read(cx).text().clone();
@@ -3609,6 +3614,21 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(text(&view, cx).as_deref(), Some("unsaved\n"));
         assert!(conflicted(&view, cx));
         assert_eq!(fs::read_to_string(&file).unwrap(), "outside\n");
+
+        // A save that landed there but whose answer was lost says it failed
+        // until the file is seen to hold these edits.
+        fs::write(&file, "unsaved\n").unwrap();
+        cx.update(|window, cx| {
+            let stamp = super::stamp_there(&root, &main).expect("its stamp there");
+            let read = super::read_there(&root, &main, false);
+            view.update(cx, |view, cx| {
+                view.edit.as_mut().unwrap().banner =
+                    Some(super::Banner::SaveFailed("connection lost".into()));
+                view.changed_there(stamp, read, window, cx);
+                assert!(!view.has_unsaved());
+                assert!(view.edit.as_ref().unwrap().banner.is_none());
+            });
+        });
         assert!(!there.exists());
         let _ = fs::remove_dir_all(&here);
     }
