@@ -4677,8 +4677,9 @@ export function conversation(machineId, sessionId) {
   // Where the reader was when a new snapshot came, until it is drawn and they
   // are back there: the message the bottom edge cut (its name, and how many of
   // that name come after it), when it was said, the cut as in `anchor`, and
-  // the box's width. While earlier pages are read for it the reader is at the
-  // very top; `pages` were asked for, and `over` says it was given up.
+  // the box's width; `open` ends the names of what they had open in it. While
+  // earlier pages are read for it the reader is at the very top; `pages` were
+  // asked for, `over` says it was given up, and `still` that none is to be read.
   let reading = null;
   // What moves the page then is never the reader's scroll.
   const searching = () => Boolean(reading) && !reading.over && !c.reset;
@@ -4713,6 +4714,7 @@ export function conversation(machineId, sessionId) {
         name, after: c.items.slice(at + 1).filter((item) => nameOf(item) === name).length,
         time: c.items.slice(0, at + 1).findLast((item) => item.time != null)?.time, // a call's, its message's
         into, size: r.bottom - r.top, below: Math.max(0, edge - r.bottom), width: tx.clientWidth, pages: 0, over: false,
+        open: [...expanded].filter((key) => `${key}-`.startsWith(`${c.items[at].id}-`)).map((key) => key.slice(c.items[at].id.length)),
       };
       return;
     }
@@ -4722,9 +4724,14 @@ export function conversation(machineId, sessionId) {
     let { after } = reading;
     return c.items.findLastIndex((item) => nameOf(item) === reading.name && after-- === 0);
   };
-  // The reader moved, or did something else: they stay where they are.
+  // The reader moved, or did something else: they stay where they are. With a
+  // new snapshot not drawn yet, that is their line, if it has it.
   const letGo = () => {
-    if (!reading || c.reset) return;
+    if (!reading) return;
+    if (c.reset) {
+      reading.still = true;
+      return;
+    }
     reading = null;
     nearTop();
   };
@@ -4788,7 +4795,7 @@ export function conversation(machineId, sessionId) {
     if (!boxed() || settling) return hold();
     // A late event at the clamped top is not a new reader position.
     if (pending && tx.scrollTop === 0 && noInput) return;
-    if (tx.scrollTop > 0) letGo();
+    if (tx.scrollTop > 0 && !c.reset) letGo(); // before the redraw it may be the banner's
     height = tx.clientHeight;
     measure();
     c.stick = !reading && gap < 80; // a short snapshot's top is not its end
@@ -4886,6 +4893,7 @@ export function conversation(machineId, sessionId) {
     const short = lacks > 0 && cut === reading && Boolean(c.before);
     if (at >= 0 && !short) reading = null;
     else if (tx.scrollTop > 0) tx.scrollTop = 0;
+    if (reading?.still) reading = null;
     measure();
     if (!reading || (c.page && !c.page.error)) return;
     reading.over = (passed && !short) || !c.before || Boolean(c.page) || reading.pages >= READING_PAGES;
@@ -4910,7 +4918,7 @@ export function conversation(machineId, sessionId) {
     if (c.page?.error) {
       append(earlier, [h('p', { class: 'err', role: 'alert' }, ui('history_failed', { error: c.page.error })),
         h('button', { class: 'btn sec small', type: 'button', onclick: () => {
-          reading = null;
+          letGo();
           loadEarlier();
         } }, ui('history_retry'))]);
     } else if (c.page) {
@@ -4962,6 +4970,9 @@ export function conversation(machineId, sessionId) {
 
   function flush() {
     frame = 0;
+    // Their message may have another name in this snapshot.
+    const read = reading && c.items[readingAt()];
+    if (read) for (const key of reading.open) expanded.add(read.id + key);
     if (c.reset) {
       c.stick = !reading;
       // The images above the reader take their room before they load, as in an

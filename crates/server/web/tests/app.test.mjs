@@ -5637,6 +5637,108 @@ test('a thought the reader is in the middle of stays whole, though the snapshot 
   assert.match(at(), /^Thought.*\+500$/);
 });
 
+test('a touch, a wheel, a key or a message sent before the new snapshot is drawn ends the search too', async (t) => {
+  const acts = {
+    'Send now': ({ root }) => buttonNamed(root, 'Send now').click(),
+    'a touch': ({ touch }) => touch(),
+    'a wheel': ({ tx }) => tx.fire('wheel'),
+    'a key': ({ tx }) => tx.fire('keydown'),
+    'a message': ({ submit }) => submit('go on'),
+    'a touch between two snapshots': async ({ touch, send }) => {
+      await touch();
+      send(talk(80, 100), 'e80');
+    },
+  };
+  for (const [name, act] of Object.entries(acts)) {
+    await t.test(name, async (t) => {
+      const env = await readingPhone(t, { messages: talk(0, 100), pages: [pageOf(talk(60, 80), 'e60'), pageOf(talk(40, 60), 'e40')] });
+      const { asked, sent, stream, send, scrollTo, at, drawn, rest } = env;
+      if (name === 'Send now') {
+        stream().fire('record', { type: 'agent_start' });
+        stream().fire('record', { type: 'queue_update', steering: ['go on'], followUp: [] });
+        await rest();
+      }
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      send(talk(80, 100), 'e80');
+      await act(env);
+      await drawn();
+      const oldest = `m82+${ROW}`; // three rows from the top
+      assert.equal(at(), oldest, 'by the oldest one, not at the end');
+      await rest(8);
+      assert.equal(at(), oldest);
+      assert.deepEqual(asked, ['e80'], 'the page a reader near the top reads, and no more');
+      assert.deepEqual(sent, /message|Send/.test(name) ? ['go on'] : []);
+    });
+  }
+});
+
+test('a touch before a snapshot with the reader’s message is drawn leaves them on their line', async (t) => {
+  const { asked, touch, send, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100) });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  send(talk(0, 102));
+  await touch();
+  await drawn();
+  await rest();
+  assert.equal(at(), 'm50+100');
+  assert.deepEqual(asked, []);
+});
+
+test('Try again as a new snapshot comes doesn’t take the reader to its end', async (t) => {
+  let arrive;
+  const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(60, 80), 'e60'))); });
+  const { tx, asked, send, snapshot, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [failure('could not read it'), () => late] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  await snapshot(talk(80, 100), 'e80');
+  await rest(6);
+  send(talk(80, 100), 'e80');
+  await buttonNamed(tx, 'Try again').click();
+  await drawn();
+  const was = at();
+  assert.match(was, /^m82/, 'by the oldest one still');
+  arrive();
+  await rest(6);
+  assert.equal(at(), was);
+  assert.deepEqual(asked, ['e80', 'e80']);
+});
+
+test('the scroll the banner made as the snapshot came doesn’t end the search', async (t) => {
+  const { tx, size, resize, asked, send, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [pageOf(talk(60, 80), 'e60'), pageOf(talk(40, 60), 'e40')] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  size.box = 640;
+  resize();
+  await rest();
+  size.box = 700; // it goes, not observed yet
+  send(talk(80, 100), 'e80');
+  await tx.fire('scroll');
+  await drawn();
+  await rest(8);
+  assert.equal(at(), 'm50+100');
+  assert.deepEqual(asked, ['e80', 'e60']);
+});
+
+test('what the reader opened in their message stays open though the snapshot starts at another place', async (t) => {
+  const mulled = { role: 'assistant', timestamp: 1500, content: [{ type: 'text', text: 'first' }, { type: 'thinking', thinking: 'mull '.repeat(400) }] };
+  const ran = { role: 'bashExecution', timestamp: 1500, command: 'ls', output: 'one\ntwo', exitCode: 0 };
+  for (const [name, message, opened, into] of [['a thought', mulled, 'thought', 500], ['a command', ran, 'tool-line', 30]]) {
+    for (const [where, from, before] of [['in it', 5, 'e5'], ['in an earlier page', 11, 'e600']]) {
+      await t.test(`${name} ${where}`, async (t) => {
+        const messages = [...talk(0, 10), message, ...talk(600, 620)];
+        const { tx, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages, pages: [pageOf(messages.slice(0, from), null)] });
+        const row = () => classed(tx, opened)[0];
+        assert.equal(row().getAttribute('aria-expanded'), 'false');
+        await row().click();
+        await scrollTo(16 + 10 * ROW + into - 700);
+        const was = at();
+        assert.ok(was.endsWith(`+${into}`));
+        await snapshot(messages.slice(from), before);
+        await rest(4);
+        assert.equal(row().getAttribute('aria-expanded'), 'true');
+        assert.equal(at(), was);
+      });
+    }
+  }
+});
+
 // What the agent thinks, and what it says between its tools (providers send
 // that as a thought too): left out, a long turn read as a stuck one.
 const thinking = (text) => ({ role: 'assistant', content: [{ type: 'thinking', thinking: text }] });
