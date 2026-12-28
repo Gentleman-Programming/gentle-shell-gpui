@@ -34,6 +34,7 @@ How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | Devices (Android emulators, iOS simulators) | `features/devices/`, `features/settings/devices.rs`, `features/setup/devices.rs`, `gentle_core::devices` | Expo's device hub (Node child, loopback HTTP and its web viewer), `agent-device`, `gentle-device` |
 | Generative UI (`gentle_ui`) | `features/genui/` (`extension.rs`, `gentle-ui.ts`), `gentle_core::genui` | Pi extension the app writes and passes with `--extension`; `gentle_ui` tool results, `gentle-ui.event` custom messages and `gentle-ui.outcome` widget lines in; `/gentle-ui:event` prompt out |
 | Extension panels (`gentle-shell.panel/v1`) | `features/extension_panels/`, `workspace/right_sidebar.rs`, `gentle_core::extension_panel` | `setWidget("gentle-shell.panel:<id>", [json])` in; the actions' registered `/` commands out through `run_extension_command` (see [Extension panels](#extension-panels)) |
+| Panel providers (`panelProviders`) | `features/panel_providers/`, `features/extension_panels/`, `settings/pages/integrations.rs`, `gentle_core::panel_provider` | Programs the app starts from `settings.json`: panel JSON lines on their stdout in, `{"type":"action","id":…}` lines on their stdin out (see [Panel providers](#panel-providers)) |
 
 Common rule: every child process is created with `pi_rpc::command` (never `std::process::Command::new` directly) and, if it needs to find the user's tools, it gets `pi_rpc::child_path()` as `PATH`.
 
@@ -695,16 +696,56 @@ ctx.ui.setWidget("gentle-shell.panel:runeguard", [JSON.stringify({
       actions: [{ label: "Cerrar", command: "/runeguard close hml" }], // optional
     }],
   }],
+  description: "Credenciales fuera del alcance", // optional, under the title
 })]);
 ctx.ui.setWidget("gentle-shell.panel:runeguard", undefined); // removes it
 ```
 
 - `<id>` matches `[a-z0-9][a-z0-9._-]{0,63}`. A key with the prefix is never a composer chip, whatever its id or content; every other widget keeps its chip.
 - Bad JSON, another `schema`, an unknown `kind`, a missing or empty title, a wrong type or more than one line declare no panel (and remove one the key declared before), as do no lines or an empty list. A record over 1 MiB isn't read.
-- Bounds: the title, section titles, labels and action labels are cut at 80 characters, details at 200 (an ellipsis ends a cut one; terminal styling is removed); past 20 sections, 100 items per section and 4 actions per item the rest is dropped.
+- Bounds: the title, section titles, labels and action labels are cut at 80 characters, details and the `description` at 200 (an ellipsis ends a cut one; terminal styling is removed); past 20 sections, 100 items per section and 4 actions per item the rest is dropped.
 - The rail shows one icon per panel the shown tab's agent declares, after the built-in tools and ordered by id, with the title as its name and tooltip; it needs the layout's right rail. The icon docks the panel in the right sidebar in place of the tool there, and closes it like a tool's icon does (the rail's toggle and the panel's ✕ too); choosing a built-in tool replaces it. The panel follows the shown tab like the Agents panel: when that tab's agent stops declaring it (or another tab without it is shown), the icon goes and an open panel closes, leaving the tool under it. The open panel is never saved: the layout, its tools' order and placement and the saved dock stay as they were.
-- An action runs its `command` only when it starts with `/` and its name is a command the session's backend registered (the guard of `/` native-screen fallbacks), through `run_extension_command`, never as a prompt to the model; any other action's button is disabled. A failure shows the tab's usual note.
+- An action runs its `command` only when it starts with `/` and its name is a command the session's backend registered (the guard of `/` native-screen fallbacks), through `run_extension_command`, never as a prompt to the model; any other action's button is disabled, including one that names only an `id` (a provider's form, below). An action needs a `command` or an `id` (at most 200 characters): one with neither, or a longer id, makes the record invalid. A failure shows the tab's usual note.
 - A later kind (a page shown in the built-in browser) is another `kind` with its own fields; a v1 app ignores it.
+
+### Panel providers
+
+A panel provider is a program the app itself runs, so its panel doesn't depend on any agent tab: its icon is in the right rail of every window, after the built-in tools and before the panels agents declare, in config order, whether or not an agent tab exists. Provider ids and agent panel ids are separate namespaces (the same id gives two icons).
+
+The app's `settings.json` (data dir) lists them under `panelProviders`; the key's presence is the opt-in, and it is read once at launch (restart the app after editing it). Example:
+
+```json
+"panelProviders": [
+  {
+    "id": "runeguard",
+    "command": ["runeguard", "panel"],
+    "cwd": "/Users/me",
+    "icon": "/Users/me/runeguard/recursos/runa.svg",
+    "logo": "/Users/me/runeguard/recursos/logo-132.png"
+  }
+]
+```
+
+- `id` follows the panel id rule (`[a-z0-9][a-z0-9._-]{0,63}`); `command` is the program and its arguments (a non-empty list of strings); `cwd`, `icon` and `logo` are optional. Entries without a valid id or command are skipped, and a repeated id keeps the first.
+- `icon` is the rail icon: an absolute path to an SVG of at most 64 KiB that starts with `<svg` or `<?xml` and parses, painted as a mask tinted like the built-in icons. Missing, relative or invalid: the puzzle piece.
+- `logo` is shown in full color in the panel's header next to the title and description: an absolute path to a PNG, JPEG or SVG of at most 1 MiB and 4096 px per side, sniffed by its bytes and checked as project group logos are (`workspace::checked_logo`; an SVG loses external references). Missing or invalid: the icon.
+- Icon and logo come only from this config, never from what a provider prints; they are read once, off the main thread.
+
+Lifecycle (`features/panel_providers/`): one `Providers` entity for the whole app, shared by every window. At launch each provider is started with `pi_rpc::command` and `pi_rpc::child_path()` as `PATH`, in its own process group (on Windows, the app's job), with stdin, stdout and stderr piped. When it exits it starts again after 1 s, 2 s, 4 s… up to 60 s (a run of a minute or more starts the wait over at 1 s); after 5 exits within 60 s it stays failed until the app restarts. A program that can't start counts as an exit. Quitting closes each provider's stdin and stops its process group (SIGTERM, then a kill after 1.5 s; quitting waits at most 2 s). The rail icon stays while a provider starts, restarts or has failed, and its panel says which (a failed one shows its last stderr line). Configuration → Integrations → Panel providers lists them read-only with their state and command.
+
+Protocol (`gentle_core::panel_provider`, `extension_panel::parse_provider_line`): JSON lines, UTF-8, one object per line.
+
+- Provider → app, stdout: `{"type":"panel","schema":"gentle-shell.panel/v1","kind":"items","title":…,"description"?:…,"sections":[…]}` with the shape and bounds of [Extension panels](#extension-panels). Each valid line replaces that provider's panel; an invalid line, or one over 1 MiB (skipped without being kept), is ignored and the last good panel stays. Its actions are `{"label": …, "id": …}` (id at most 200 characters); one with only a `command` is shown disabled, as are all its buttons while it isn't running.
+- App → provider, stdin, on a click: `{"type":"action","id":"<action id>"}` and a newline, exactly.
+- stderr is read line by line (a line over 64 KiB is skipped), cleaned of terminal styling, cut at 200 characters and logged to the app's stderr as `panel provider <id>: <line>`; it is never shown as panel content, only as a failed provider's reason.
+
+A minimal provider in `sh`:
+
+```sh
+#!/bin/sh
+printf '%s\n' '{"type":"panel","schema":"gentle-shell.panel/v1","title":"Hello","description":"A provider","sections":[{"items":[{"label":"Ping","actions":[{"label":"Ping","id":"ping"}]}]}]}'
+while read -r line; do echo "got $line" >&2; done
+```
 
 ## `/` commands and native screens
 

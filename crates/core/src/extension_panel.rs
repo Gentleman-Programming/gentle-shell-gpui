@@ -16,6 +16,8 @@ pub const DETAIL_MAX: usize = 200;
 pub const SECTIONS_MAX: usize = 20;
 pub const ITEMS_MAX: usize = 100;
 pub const ACTIONS_MAX: usize = 4;
+/// The longest action id a panel provider may name (chars).
+pub const ID_MAX: usize = 200;
 /// A larger record is not read at all.
 pub const RECORD_MAX: usize = 1 << 20;
 
@@ -24,6 +26,8 @@ pub const RECORD_MAX: usize = 1 << 20;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Panel {
     pub title: String,
+    /// A line under the title (at most [`DETAIL_MAX`] chars).
+    pub description: Option<String>,
     /// A bundled icon's name (`lock`, `key-round`…), as the extension sent it.
     pub icon: Option<String>,
     pub body: Body,
@@ -61,8 +65,12 @@ pub enum Tone {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
     pub label: String,
-    /// What the button runs: a `/command` the session's backend registered.
-    pub command: String,
+    /// What an agent-declared panel's button runs: a `/command` the
+    /// session's backend registered.
+    pub command: Option<String>,
+    /// What a provider panel's button sends back to its provider. An action
+    /// has one or both; the panel's origin decides which one it uses.
+    pub id: Option<String>,
 }
 
 /// Whether `key` names a panel (valid or not): such a widget is never a chip.
@@ -70,16 +78,22 @@ pub fn is_panel_key(key: &str) -> bool {
     key.starts_with(KEY_PREFIX)
 }
 
-/// The panel id in `key`, when it is a valid one
-/// (`[a-z0-9][a-z0-9._-]{0,63}`).
+/// The panel id in `key`, when it is a valid one ([`valid_id`]).
 pub fn panel_id(key: &str) -> Option<&str> {
     let id = key.strip_prefix(KEY_PREFIX)?;
+    valid_id(id).then_some(id)
+}
+
+/// Whether `id` names a panel or a panel provider:
+/// `[a-z0-9][a-z0-9._-]{0,63}`.
+pub fn valid_id(id: &str) -> bool {
     let mut chars = id.chars();
-    let first = chars.next()?;
-    let valid = id.len() <= 64
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    id.len() <= 64
         && (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
-    valid.then_some(id)
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
 }
 
 /// The panel a widget's lines declare: one JSON record of this schema. An
@@ -90,49 +104,68 @@ pub fn parse(lines: &[String]) -> Option<Panel> {
     let [line] = lines else {
         return None;
     };
+    record(line, false)
+}
+
+/// A provider's stdout line as a panel (`docs/integrations.md#panel-providers`):
+/// a record of this schema with `"type": "panel"`. Anything else, or a line
+/// over [`RECORD_MAX`], is none.
+pub fn parse_provider_line(line: &str) -> Option<Panel> {
+    record(line.strip_suffix('\r').unwrap_or(line), true)
+}
+
+/// One record as [`parse`] reads it; a provider's also says `type: panel`.
+fn record(line: &str, provider: bool) -> Option<Panel> {
     if line.len() > RECORD_MAX {
         return None;
     }
     let raw: RawPanel = serde_json::from_str(line).ok()?;
+    if provider && raw.record.as_deref() != Some("panel") {
+        return None;
+    }
     if raw.schema != SCHEMA || raw.kind.as_deref().is_some_and(|kind| kind != "items") {
         return None;
     }
     let title = clip(&raw.title, LABEL_MAX).filter(|title| !title.is_empty())?;
-    let sections = raw
-        .sections
-        .into_iter()
-        .take(SECTIONS_MAX)
-        .map(|section| Section {
+    let mut sections = Vec::new();
+    for section in raw.sections.into_iter().take(SECTIONS_MAX) {
+        let mut items = Vec::new();
+        for item in section.items.into_iter().take(ITEMS_MAX) {
+            let mut actions = Vec::new();
+            for action in item.actions.into_iter().take(ACTIONS_MAX) {
+                let id_ok = |id: &String| !id.is_empty() && id.chars().count() <= ID_MAX;
+                if (action.command.is_none() && action.id.is_none())
+                    || action.id.as_ref().is_some_and(|id| !id_ok(id))
+                {
+                    return None;
+                }
+                actions.push(Action {
+                    label: clip(&action.label, LABEL_MAX).unwrap_or_default(),
+                    command: action.command,
+                    id: action.id,
+                });
+            }
+            items.push(Item {
+                label: clip(&item.label, LABEL_MAX).unwrap_or_default(),
+                detail: item.detail.and_then(|d| clip(&d, DETAIL_MAX)),
+                tone: match item.tone.as_deref() {
+                    Some("muted") => Tone::Muted,
+                    Some("success") => Tone::Success,
+                    Some("warning") => Tone::Warning,
+                    Some("danger") => Tone::Danger,
+                    _ => Tone::Normal,
+                },
+                actions,
+            });
+        }
+        sections.push(Section {
             title: section.title.and_then(|t| clip(&t, LABEL_MAX)),
-            items: section
-                .items
-                .into_iter()
-                .take(ITEMS_MAX)
-                .map(|item| Item {
-                    label: clip(&item.label, LABEL_MAX).unwrap_or_default(),
-                    detail: item.detail.and_then(|d| clip(&d, DETAIL_MAX)),
-                    tone: match item.tone.as_deref() {
-                        Some("muted") => Tone::Muted,
-                        Some("success") => Tone::Success,
-                        Some("warning") => Tone::Warning,
-                        Some("danger") => Tone::Danger,
-                        _ => Tone::Normal,
-                    },
-                    actions: item
-                        .actions
-                        .into_iter()
-                        .take(ACTIONS_MAX)
-                        .map(|action| Action {
-                            label: clip(&action.label, LABEL_MAX).unwrap_or_default(),
-                            command: action.command,
-                        })
-                        .collect(),
-                })
-                .collect(),
-        })
-        .collect();
+            items,
+        });
+    }
     Some(Panel {
         title,
+        description: raw.description.and_then(|d| clip(&d, DETAIL_MAX)),
         icon: raw.icon.filter(|icon| !icon.is_empty()),
         body: Body::Items(sections),
     })
@@ -162,9 +195,12 @@ fn clip(text: &str, max: usize) -> Option<String> {
 
 #[derive(Deserialize)]
 struct RawPanel {
+    #[serde(rename = "type")]
+    record: Option<String>,
     schema: String,
     kind: Option<String>,
     title: String,
+    description: Option<String>,
     icon: Option<String>,
     sections: Vec<RawSection>,
 }
@@ -187,7 +223,8 @@ struct RawItem {
 #[derive(Deserialize)]
 struct RawAction {
     label: String,
-    command: String,
+    command: Option<String>,
+    id: Option<String>,
 }
 
 #[cfg(test)]
@@ -224,7 +261,8 @@ mod tests {
             open.actions,
             [Action {
                 label: "Cerrar".into(),
-                command: "/runeguard close hml".into()
+                command: Some("/runeguard close hml".into()),
+                id: None,
             }]
         );
         let closed = &sections[0].items[1];
@@ -363,5 +401,92 @@ mod tests {
         for not in ["runeguard open", "", "/", "/ runeguard", " /runeguard"] {
             assert_eq!(command_name(not), None, "{not:?}");
         }
+    }
+
+    /// S9: `description` is read for agent-declared panels too, cut at 200.
+    #[test]
+    fn a_description_is_read_and_bounded() {
+        let panel = parse(&record(json!({"schema": SCHEMA, "title": "t",
+            "description": "Credenciales fuera del alcance", "sections": []})))
+        .unwrap();
+        assert_eq!(
+            panel.description.as_deref(),
+            Some("Credenciales fuera del alcance")
+        );
+        let long = "d".repeat(300);
+        let panel = parse(&record(
+            json!({"schema": SCHEMA, "title": "t", "description": long, "sections": []}),
+        ))
+        .unwrap();
+        assert_eq!(panel.description.unwrap().chars().count(), DETAIL_MAX);
+        let none = parse(&record(
+            json!({"schema": SCHEMA, "title": "t", "sections": []}),
+        ));
+        assert_eq!(none.unwrap().description, None);
+    }
+
+    /// S9: an action names a `command`, an `id` (≤ 200 chars) or both; one
+    /// with neither, or a longer id, is no panel.
+    #[test]
+    fn an_action_names_a_command_or_an_id() {
+        let with = |action: Value| {
+            parse(&record(json!({"schema": SCHEMA, "title": "t",
+                "sections": [{"items": [{"label": "x", "actions": [action]}]}]})))
+            .map(|panel| items(&panel)[0].items[0].actions[0].clone())
+        };
+        let id = with(json!({"label": "Abrir", "id": "open:hml"})).unwrap();
+        assert_eq!((id.command, id.id.as_deref()), (None, Some("open:hml")));
+        let both = with(json!({"label": "A", "id": "a", "command": "/a"})).unwrap();
+        assert_eq!(
+            (both.command.as_deref(), both.id.as_deref()),
+            (Some("/a"), Some("a"))
+        );
+        let longest = "i".repeat(ID_MAX);
+        assert_eq!(
+            with(json!({"label": "A", "id": longest})).unwrap().id,
+            Some(longest)
+        );
+        for broken in [
+            json!({"label": "A"}),
+            json!({"label": "A", "id": "i".repeat(ID_MAX + 1)}),
+            json!({"label": "A", "id": ""}),
+            json!({"label": "A", "id": 3}),
+        ] {
+            assert_eq!(with(broken.clone()), None, "{broken}");
+        }
+    }
+
+    const PROVIDER_LINE: &str = r#"{"type":"panel","schema":"gentle-shell.panel/v1","kind":"items","title":"runeguard","description":"Credenciales","sections":[{"title":"Candados","items":[{"label":"hml","actions":[{"label":"Cerrar","id":"close:hml"}]}]}]}"#;
+
+    /// S9: a provider line is a panel record with `type: panel`.
+    #[test]
+    fn a_provider_line_is_a_panel_record() {
+        let panel = parse_provider_line(PROVIDER_LINE).unwrap();
+        assert_eq!(panel.title, "runeguard");
+        assert_eq!(panel.description.as_deref(), Some("Credenciales"));
+        let action = &items(&panel)[0].items[0].actions[0];
+        assert_eq!(action.id.as_deref(), Some("close:hml"));
+        // A trailing CR (a Windows provider) is fine.
+        assert!(parse_provider_line(&format!("{PROVIDER_LINE}\r")).is_some());
+        let mut value: Value = serde_json::from_str(PROVIDER_LINE).unwrap();
+        for broken in [json!(null), json!("action"), json!("Panel")] {
+            if broken.is_null() {
+                value.as_object_mut().unwrap().remove("type");
+            } else {
+                value["type"] = broken;
+            }
+            assert_eq!(parse_provider_line(&value.to_string()), None, "{value}");
+        }
+        for broken in ["", "{", "[]", "null", "{\"type\":\"panel\"}"] {
+            assert_eq!(parse_provider_line(broken), None, "{broken:?}");
+        }
+        let huge = PROVIDER_LINE.replace(
+            "\"title\":\"runeguard\"",
+            &format!(
+                "\"pad\":\"{}\",\"title\":\"runeguard\"",
+                "x".repeat(RECORD_MAX)
+            ),
+        );
+        assert_eq!(parse_provider_line(&huge), None, "over 1 MiB");
     }
 }

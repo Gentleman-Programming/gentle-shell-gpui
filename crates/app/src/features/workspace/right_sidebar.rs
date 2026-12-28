@@ -1,6 +1,7 @@
 //! Workspace tools share the existing sidebar slot and its resize/slide state.
 
 use super::*;
+use crate::features::extension_panels::{self, PanelRef};
 use crate::shared::language;
 
 pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
@@ -109,39 +110,65 @@ impl Workspace {
         dock.update(cx, |dock, cx| dock.follow(session, cx));
     }
 
-    /// The panels the shown tab's agent declared (S2), by id: its id, title
-    /// and icon.
-    fn extension_rail(&self, cx: &App) -> Vec<(String, SharedString, IconName)> {
-        let Some(session) = self.tab_session(cx, |_| true) else {
-            return Vec::new();
-        };
-        session
-            .read(cx)
-            .extension_panels()
-            .map(|(id, panel)| {
-                let icon = crate::features::extension_panels::icon(panel.icon.as_deref());
-                (id.clone(), panel.title.clone().into(), icon)
+    /// The extension panels' rail icons, in rail order: the panel
+    /// providers', in their config order and whether or not any agent tab
+    /// exists, then the panels the shown tab's agent declared, by id.
+    fn extension_rail(&self, cx: &App) -> Vec<(PanelRef, SharedString, Icon)> {
+        let mut rail: Vec<_> = crate::features::panel_providers::providers(cx)
+            .map(|providers| {
+                providers
+                    .read(cx)
+                    .list()
+                    .iter()
+                    .map(|provider| {
+                        let icon = extension_panels::provider_icon(provider.icon().as_ref());
+                        let id = PanelRef::Provider(provider.id().to_string());
+                        (id, provider.title(), icon)
+                    })
+                    .collect()
             })
-            .collect()
+            .unwrap_or_default();
+        if let Some(session) = self.tab_session(cx, |_| true) {
+            rail.extend(session.read(cx).extension_panels().map(|(id, panel)| {
+                let icon = Icon::new(extension_panels::icon(panel.icon.as_deref()));
+                let id = PanelRef::Session(id.clone());
+                (id, panel.title.clone().into(), icon)
+            }));
+        }
+        rail
     }
 
-    fn extension_panel_id(&self) -> Option<&str> {
-        self.extension_panel.as_ref().map(|(id, _, _)| id.as_str())
+    fn extension_panel_ref(&self) -> Option<&PanelRef> {
+        self.extension_panel.as_ref().map(|(panel, _, _)| panel)
     }
 
-    /// Point the docked extension panel at the shown tab's agent; once that
-    /// agent doesn't declare it, it closes and the tool under it is back.
+    /// Point the docked extension panel at what it shows: a provider's
+    /// stays whatever tab is shown; an agent's follows the shown tab, and
+    /// once that tab's agent doesn't declare it, it closes and the tool
+    /// under it is back.
     fn sync_extension_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, dock, _)) = &self.extension_panel else {
+        let Some((panel, dock, _)) = &self.extension_panel else {
             return;
         };
-        let (id, dock) = (id.clone(), dock.clone());
-        let session = self
-            .tab_session(cx, |_| true)
-            .filter(|session| session.read(cx).extension_panel(&id).is_some());
-        if let Some(session) = session {
-            dock.update(cx, |dock, cx| dock.follow(session, &id, cx));
-            return;
+        let (panel, dock) = (panel.clone(), dock.clone());
+        match &panel {
+            PanelRef::Provider(id) => {
+                let providers = crate::features::panel_providers::providers(cx)
+                    .filter(|providers| providers.read(cx).get(id).is_some());
+                if let Some(providers) = providers {
+                    dock.update(cx, |dock, cx| dock.follow_provider(providers, id, cx));
+                    return;
+                }
+            }
+            PanelRef::Session(id) => {
+                let session = self
+                    .tab_session(cx, |_| true)
+                    .filter(|session| session.read(cx).extension_panel(id).is_some());
+                if let Some(session) = session {
+                    dock.update(cx, |dock, cx| dock.follow(session, id, cx));
+                    return;
+                }
+            }
         }
         self.extension_panel = None;
         self.refocus_after_sidebar_hide(window, cx);
@@ -150,36 +177,40 @@ impl Workspace {
         ));
     }
 
-    /// An extension panel's rail icon: dock panel `id` in the right sidebar,
+    /// An extension panel's rail icon: dock `panel` in the right sidebar,
     /// or hide the sidebar when it already shows it, as a tool's icon does.
-    fn toggle_extension_panel(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_extension_panel(
+        &mut self,
+        panel: PanelRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(session) = self.agents_overlay_session(cx) {
             session.update(cx, |session, cx| session.close_agents_panel(cx));
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
         }
-        if self.sidebar_visible && self.extension_panel_id() == Some(id.as_str()) {
+        if self.sidebar_visible && self.extension_panel_ref() == Some(&panel) {
             self.request_sidebar(window, cx);
             return;
         }
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         match &mut self.extension_panel {
-            Some((open, _, _)) => *open = id,
+            Some((open, _, _)) => *open = panel,
             None => {
-                let dock = cx.new(|_| {
-                    crate::features::extension_panels::ExtensionPanelDock::new(id.clone())
-                });
+                let dock =
+                    cx.new(|_| extension_panels::ExtensionPanelDock::new(panel.id().to_string()));
                 let subscription = cx.subscribe_in(
                     &dock,
                     window,
-                    |this, _, _: &crate::features::extension_panels::Close, window, cx| {
+                    |this, _, _: &extension_panels::Close, window, cx| {
                         if this.extension_panel.is_some() && this.sidebar_visible {
                             this.toggle_sidebar(window, cx);
                         }
                     },
                 );
-                self.extension_panel = Some((id, dock, subscription));
+                self.extension_panel = Some((panel, dock, subscription));
             }
         }
         if self.sidebar_visible {
@@ -893,13 +924,16 @@ impl Workspace {
     /// what it is called.
     fn extension_button(
         &self,
-        id: String,
+        panel: PanelRef,
         title: SharedString,
-        icon: IconName,
+        icon: Icon,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selected = self.right_tool_shown() && self.extension_panel_id() == Some(id.as_str());
-        let name = format!("extension-panel-{id}");
+        let selected = self.right_tool_shown() && self.extension_panel_ref() == Some(&panel);
+        let name = match &panel {
+            PanelRef::Provider(id) => format!("panel-provider-{id}"),
+            PanelRef::Session(id) => format!("extension-panel-{id}"),
+        };
         h_flex()
             .id(SharedString::from(name.clone()))
             .debug_selector(move || name)
@@ -919,9 +953,9 @@ impl Workspace {
             })
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_extension_panel(id.clone(), window, cx)
+                this.toggle_extension_panel(panel.clone(), window, cx)
             }))
-            .child(Icon::new(icon))
+            .child(icon)
             .test_support()
             .into_any_element()
     }
@@ -1022,11 +1056,12 @@ impl Workspace {
         } else {
             "layout-right-scroll"
         };
-        // After the built-in tools, the panels the shown tab's agent declared.
+        // After the built-in tools, the panel providers' then the panels
+        // the shown tab's agent declared.
         let extensions = if placement == ToolPlacement::Right {
             self.extension_rail(cx)
                 .into_iter()
-                .map(|(id, title, icon)| self.extension_button(id, title, icon, cx))
+                .map(|(panel, title, icon)| self.extension_button(panel, title, icon, cx))
                 .collect()
         } else {
             Vec::new()
@@ -1996,5 +2031,252 @@ mod extension_panel_tests {
         assert!(!drawn(&mut cx, "extension-panel-alpha"), "not this tab's");
         assert!(!drawn(&mut cx, "extension-panel-dock"));
         assert!(files_shown(&workspace, &mut cx));
+    }
+
+    #[cfg(unix)]
+    /// A wide window in the Expanded layout with Files docked, the panel
+    /// providers `configs` running, and an agent's tab when `agent`.
+    fn with_providers(
+        cx: &mut TestAppContext,
+        configs: Vec<gentle_core::panel_provider::ProviderConfig>,
+        agent: bool,
+    ) -> (
+        Entity<Workspace>,
+        Entity<crate::features::panel_providers::Providers>,
+        VisualTestContext,
+        crate::TestDir,
+    ) {
+        let providers = crate::features::panel_providers::tests::start(cx, configs);
+        let dir = crate::TestDir::new();
+        let root = dir.0.clone();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1440., 1.);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            if agent {
+                workspace.update(cx, |ws, cx| ws.open_agent_tab(root, window, cx));
+            }
+        });
+        // Tall enough that the rail's icons all fit above its footer.
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.apply_presentation(Default::default(), window, cx);
+            ws.reveal_right_tool(LayoutTool::Files, window, cx)
+        });
+        (workspace, providers, cx, dir)
+    }
+
+    #[cfg(unix)]
+    /// A provider that prints nothing and reads its stdin to its end.
+    fn idle(id: &str) -> gentle_core::panel_provider::ProviderConfig {
+        crate::features::panel_providers::tests::sh(id, "exec cat >/dev/null", "/".as_ref())
+    }
+
+    #[cfg(unix)]
+    /// Run and redraw until `selector` is drawn (real provider threads).
+    fn until_drawn(cx: &mut VisualTestContext, selector: &'static str) {
+        for _ in 0..500 {
+            if drawn(cx, selector) {
+                return;
+            }
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{selector} never drawn");
+    }
+
+    #[cfg(unix)]
+    fn stop(
+        providers: &Entity<crate::features::panel_providers::Providers>,
+        cx: &mut VisualTestContext,
+    ) {
+        providers.update(cx, |providers, _| providers.quit());
+    }
+
+    /// S11: with no agent tab at all, the providers' icons are in the rail
+    /// after the built-in tools, in config order (not id order), and dock
+    /// their panel, which says the provider is starting.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn provider_icons_show_without_any_agent_tab(cx: &mut TestAppContext) {
+        let (workspace, providers, mut cx, _dir) =
+            with_providers(cx, vec![idle("zeta"), idle("alpha")], false);
+        assert!(workspace.read_with(&cx, |ws, _| ws.active_session().is_none()));
+        let zeta = cx.debug_bounds("panel-provider-zeta").expect("zeta");
+        let alpha = cx.debug_bounds("panel-provider-alpha").expect("alpha");
+        let built_in = cx.debug_bounds("layout-shortcut-Sessions").unwrap();
+        assert_eq!(
+            (zeta.left(), alpha.left()),
+            (built_in.left(), built_in.left())
+        );
+        assert!(built_in.top() < zeta.top(), "after the built-in tools");
+        assert!(zeta.top() < alpha.top(), "in config order");
+        // Before it prints a panel it is called by its id.
+        assert_eq!(
+            nodes("panel-provider-zeta", &mut cx)[0]["aria"]["label"],
+            "zeta"
+        );
+
+        click(&workspace, &mut cx, "panel-provider-zeta");
+        assert!(drawn(&mut cx, "extension-panel-dock"));
+        assert!(drawn(&mut cx, "panel-provider-state"), "starting");
+        assert!(!files_shown(&workspace, &mut cx), "in Files' place");
+        click(&workspace, &mut cx, "panel-provider-zeta");
+        assert!(
+            !drawn(&mut cx, "extension-panel-dock"),
+            "a second click closes it"
+        );
+        stop(&providers, &mut cx);
+    }
+
+    /// S9/S11: a running provider's panel shows its logo, title and
+    /// description; an action writes exactly its line to the provider's
+    /// stdin, and an agent-style `command` action is disabled.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_provider_panel_shows_its_header_and_sends_actions(cx: &mut TestAppContext) {
+        let files = crate::TestDir::new();
+        let out = files.0.join("stdin");
+        let logo = files.0.join("logo.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 16)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&logo, png.into_inner()).unwrap();
+        let icon = files.0.join("runa.svg");
+        std::fs::write(
+            &icon,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2v20" stroke="black"/></svg>"#,
+        )
+        .unwrap();
+        let line = json!({"type": "panel", "schema": "gentle-shell.panel/v1",
+            "title": "runeguard", "description": "Credenciales fuera del alcance",
+            "sections": [{"title": "Candados", "items": [{"label": "hml", "actions": [
+                {"label": "Cerrar", "id": "close:hml"},
+                {"label": "Agente", "command": "/runeguard close hml"}]}]}]});
+        let script = format!("printf '%s\\n' '{line}'; exec cat > \"$0\"");
+        let mut config = crate::features::panel_providers::tests::sh("rune", &script, &out);
+        config.icon = Some(icon);
+        config.logo = Some(logo);
+        let (workspace, providers, mut cx, _dir) = with_providers(cx, vec![config], true);
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "rune", Some("Agent rune"));
+        // The same id in both namespaces: two icons, the provider's first.
+        let provider = cx.debug_bounds("panel-provider-rune").expect("provider");
+        let declared = cx.debug_bounds("extension-panel-rune").expect("agent's");
+        assert!(
+            provider.top() < declared.top(),
+            "providers before agents' panels"
+        );
+
+        click(&workspace, &mut cx, "panel-provider-rune");
+        until_drawn(&mut cx, "extension-panel-description");
+        assert!(drawn(&mut cx, "extension-panel-logo"));
+        assert!(!drawn(&mut cx, "panel-provider-state"), "running");
+        assert_eq!(
+            nodes("panel-provider-rune", &mut cx)[0]["aria"]["label"],
+            "runeguard",
+            "named by its panel's title"
+        );
+        // The agent-style action is disabled: clicking it sends nothing.
+        click(&workspace, &mut cx, "extension-panel-action-0-0-1");
+        click(&workspace, &mut cx, "extension-panel-action-0-0-0");
+        crate::features::panel_providers::tests::wait_for_file(
+            &out,
+            "{\"type\":\"action\",\"id\":\"close:hml\"}\n",
+        );
+        stop(&providers, &mut cx);
+    }
+
+    /// S10/S11: a provider's panel stays open whatever tab is shown, while
+    /// an agent's still follows its tab (S2, unchanged).
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_provider_panel_stays_across_tabs(cx: &mut TestAppContext) {
+        let (workspace, providers, mut cx, dir) = with_providers(cx, vec![idle("rune")], true);
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        click(&workspace, &mut cx, "panel-provider-rune");
+        assert!(drawn(&mut cx, "extension-panel-dock"));
+        let root = dir.0.clone();
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_agent_tab(root, window, cx)
+        });
+        assert!(drawn(&mut cx, "extension-panel-dock"), "still open");
+        assert!(drawn(&mut cx, "panel-provider-rune"));
+        assert!(!drawn(&mut cx, "extension-panel-alpha"), "not this tab's");
+        stop(&providers, &mut cx);
+    }
+
+    /// S1-S3 unchanged next to providers: an agent's panel docks from its
+    /// icon, runs nothing that isn't a registered command, and closes when
+    /// its tab stops declaring it, leaving the tool under it.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn agent_panels_behave_as_before_next_to_providers(cx: &mut TestAppContext) {
+        let (workspace, providers, mut cx, _dir) = with_providers(cx, vec![idle("rune")], true);
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        assert!(drawn(&mut cx, "extension-panel-dock"));
+        assert_eq!(
+            nodes("extension-panel-alpha", &mut cx)[0]["aria"]["toggled"],
+            "True"
+        );
+        assert!(
+            !drawn(&mut cx, "extension-panel-description"),
+            "none declared"
+        );
+        declare(&workspace, &session, &mut cx, "alpha", None);
+        assert!(!drawn(&mut cx, "extension-panel-dock"));
+        assert!(
+            files_shown(&workspace, &mut cx),
+            "the tool under it is back"
+        );
+        assert!(
+            drawn(&mut cx, "panel-provider-rune"),
+            "the provider's stays"
+        );
+        stop(&providers, &mut cx);
+    }
+
+    /// S10: a provider that failed keeps its icon, and its panel says so
+    /// with its last stderr line.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_failed_provider_keeps_its_icon_and_shows_why(cx: &mut TestAppContext) {
+        let failing = crate::features::panel_providers::tests::sh(
+            "boom",
+            "echo 'agent down' >&2; exit 1",
+            "/".as_ref(),
+        );
+        let (workspace, providers, mut cx, _dir) = with_providers(cx, vec![failing], false);
+        for wait in [1, 2, 4, 8] {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                let restarting = providers.read_with(&cx, |p, _| {
+                    p.list()[0].state() == &crate::features::panel_providers::State::Restarting
+                });
+                if restarting {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(wait));
+        }
+        click(&workspace, &mut cx, "panel-provider-boom");
+        until_drawn(&mut cx, "panel-provider-stderr");
+        assert!(drawn(&mut cx, "panel-provider-boom"), "the icon stays");
+        let failed = providers.read_with(&cx, |p, _| p.list()[0].state().clone());
+        assert_eq!(
+            failed,
+            crate::features::panel_providers::State::Failed(Some("agent down".into()))
+        );
     }
 }

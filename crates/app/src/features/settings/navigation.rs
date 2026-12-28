@@ -142,6 +142,7 @@ pub(super) enum SettingsPage {
     IntegrationsMaestro,
     IntegrationsMusic,
     IntegrationsTower,
+    IntegrationsPanels,
     RemoteAccess,
     NotificationsAlerts,
     NotificationsWater,
@@ -166,7 +167,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -190,6 +191,7 @@ impl SettingsPage {
         Self::IntegrationsMaestro,
         Self::IntegrationsMusic,
         Self::IntegrationsTower,
+        Self::IntegrationsPanels,
         Self::RemoteAccess,
         Self::NotificationsAlerts,
         Self::NotificationsWater,
@@ -365,6 +367,13 @@ impl SettingsPage {
                 "settings.nav.integrations.tower",
                 "settings.nav.integrations.tower.description",
                 "tower gentle tower sessions building floors",
+            ),
+            Self::IntegrationsPanels => (
+                C::Integrations,
+                "settings-nav-integrations-panels",
+                "settings.nav.integrations.panels",
+                "settings.nav.integrations.panels.description",
+                "panel providers panelproviders rail icon right sidebar extension panels runeguard",
             ),
             Self::RemoteAccess => (
                 C::RemoteAccess,
@@ -871,6 +880,7 @@ mod tests {
             ("maestro", SettingsPage::IntegrationsMaestro),
             ("soundfont", SettingsPage::IntegrationsMusic),
             ("tower", SettingsPage::IntegrationsTower),
+            ("panel providers", SettingsPage::IntegrationsPanels),
             ("terminal theme", SettingsPage::AppearanceTerminal),
             ("banner", SettingsPage::AppearanceTerminal),
             ("scene motion", SettingsPage::AppearanceEffects),

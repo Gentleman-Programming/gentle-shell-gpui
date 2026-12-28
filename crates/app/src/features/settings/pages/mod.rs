@@ -76,6 +76,7 @@ impl SettingsView {
             SettingsPage::IntegrationsMaestro => Some(integrations::maestro(self, cx)),
             SettingsPage::IntegrationsMusic => Some(page_.child(self.music_section(cx))),
             SettingsPage::IntegrationsTower => Some(page_.child(self.tower_section(cx))),
+            SettingsPage::IntegrationsPanels => Some(page_.child(integrations::panels(cx))),
             SettingsPage::RemoteAccess => Some(remote_access::render(self, cx)),
             SettingsPage::NotificationsAlerts => Some(page_.child(self.notifications_section(cx))),
             SettingsPage::NotificationsWater => Some(page_.child(self.hydration_section(cx))),
