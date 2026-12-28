@@ -2,8 +2,9 @@
 //! ⌘S and follows outside writes, or a file's read-only working-tree diff
 //! against HEAD. Markdown files also render: in place of the buffer, or
 //! beside it, live as you type. Another machine's file (a remote tab's
-//! Files) shows the same way but read-only, read there, following its
-//! writes there.
+//! Files) shows the same way, read there and following its writes there; it
+//! saves there when that machine's server changes files, and is read-only
+//! otherwise.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
@@ -37,7 +38,7 @@ use crate::features::git::{self, Folder};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
-use pi_rpc::remote::relay::{FS_READ_LIMIT, FsFile};
+use pi_rpc::remote::relay::{FS_READ_LIMIT, FsFile, FsStamp};
 
 actions!(file_view, [Save]);
 
@@ -92,7 +93,8 @@ pub struct FileView {
     commit: Option<String>,
     body: Body,
     meta: Meta,
-    /// File mode with an editable buffer; `None` for diffs and notices.
+    /// File mode with an editable buffer; `None` for diffs, notices and
+    /// another machine's file that can't be saved there.
     edit: Option<Editing>,
     /// A Markdown file's view mode and rendered preview; `None` otherwise.
     markdown: Option<Markdown>,
@@ -105,8 +107,8 @@ pub struct FileView {
     /// Long diff lines wrap; `None` follows the mode (Split wraps, so the
     /// new side stays in view) until the header's wrap button picks.
     diff_wrap: Option<bool>,
-    /// Another machine's file, shown read-only ([`Self::machine_file`]);
-    /// `None` for this computer's.
+    /// Another machine's file ([`Self::machine_file`]); `None` for this
+    /// computer's.
     remote: Option<Remote>,
 }
 
@@ -115,7 +117,8 @@ struct Remote {
     /// The folder there it was opened from (a remote tab's Files root):
     /// the pane belongs to that machine's folder.
     root: Folder,
-    /// The file's stamp there when last read.
+    /// The file's stamp there when last seen, so a write is read once. What
+    /// a save expects is [`Editing::stamp`]: the write whose text was read.
     stamp: Option<Stamp>,
     _poll: Task<()>,
 }
@@ -262,11 +265,11 @@ impl FileView {
     }
 
     /// Show `path`, a file of `root`, a folder on another machine (a remote
-    /// tab's Files), read there and shown read-only: its text, binary and
-    /// size notices and Markdown as for a file here, following writes there.
+    /// tab's Files), read there: its text, binary and size notices and
+    /// Markdown as for a file here, following writes there. It is edited and
+    /// saved there when that machine's server changes files, else read-only.
     /// Nothing of it is read from, written to or opened on this computer:
-    /// its path there isn't one here. Editing it is that tab's agent's or a
-    /// terminal's job there.
+    /// its path there isn't one here.
     pub fn machine_file(
         root: Folder,
         path: PathBuf,
@@ -426,36 +429,38 @@ impl FileView {
             .default_value(text)
         });
         self.meta.lines = Some(rope_lines(editor.read(cx).text()));
-        // Another machine's file has no edits to keep: it follows the file
-        // there.
+        // Another machine's file is edited only where it can be saved, and
+        // when all of it was read: saving a part would lose the rest.
         let there = self.remote.as_ref().map(|remote| remote.root.clone());
-        match there {
+        let (editable, poll) = match there {
             Some(root) => {
+                let whole = stamp.is_some_and(|stamp| stamp.len == size);
+                let editable = whole && writes_there(&root, cx);
                 let poll = Self::watch_there(root, path.clone(), asked, window, cx);
                 if let Some(remote) = self.remote.as_mut() {
                     remote.stamp = stamp;
                     remote._poll = poll;
                 }
+                (editable, Task::ready(()))
             }
-            None => {
-                self.edit = Some(Editing {
-                    saved: editor.read(cx).text().clone(),
-                    dirty: stamp.is_none(),
-                    stamp,
-                    saving: false,
-                    just_saved: false,
-                    banner: None,
-                    _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.refresh_dirty(cx);
-                            this.schedule_preview(cx);
-                        }
-                    }),
-                    _poll: Self::watch(path.clone(), asked, window, cx),
-                    _flash: Task::ready(()),
-                });
-            }
-        }
+            None => (true, Self::watch(path.clone(), asked, window, cx)),
+        };
+        self.edit = editable.then(|| Editing {
+            saved: editor.read(cx).text().clone(),
+            dirty: stamp.is_none(),
+            stamp,
+            saving: false,
+            just_saved: false,
+            banner: None,
+            _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_dirty(cx);
+                    this.schedule_preview(cx);
+                }
+            }),
+            _poll: poll,
+            _flash: Task::ready(()),
+        });
         let there = self
             .remote
             .as_ref()
@@ -813,7 +818,7 @@ impl FileView {
 
     /// Check another machine's file for writes there while the window is in
     /// front, as [`Self::watch`] checks one here: its stamp read there, and
-    /// its text only when it changed. Shown read-only, it simply follows.
+    /// its text only when it changed. What a save overtook is dropped.
     fn watch_there(
         root: Folder,
         path: PathBuf,
@@ -845,10 +850,13 @@ impl FileView {
                     .background_executor()
                     .spawn(async move { stamp_there(&job_root, &job_path) })
                     .await;
-                let Ok(changed) = this.update(cx, |this, _| this.stale_there(stamp)) else {
+                let Ok(changed) = this.update(cx, |this, _| {
+                    this.stale_there(stamp)
+                        .then(|| this.remote.as_ref().and_then(|remote| remote.stamp))
+                }) else {
                     break;
                 };
-                let (true, Some(stamp)) = (changed, stamp) else {
+                let (Some(seen), Some(stamp)) = (changed, stamp) else {
                     continue;
                 };
                 let (job_root, job_path) = (root.clone(), path.clone());
@@ -858,7 +866,10 @@ impl FileView {
                     .await;
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.changed_there(stamp, read, window, cx)
+                        let now = this.remote.as_ref().and_then(|remote| remote.stamp);
+                        if now == seen && !this.edit.as_ref().is_some_and(|e| e.saving) {
+                            this.changed_there(stamp, read, window, cx)
+                        }
                     })
                     .is_err()
                 {
@@ -876,8 +887,10 @@ impl FileView {
     }
 
     /// Another machine's file changed there, to `stamp`: show it as it is
-    /// now. One that can no longer be read or shown as text keeps what was
-    /// shown, and isn't read again until it changes again.
+    /// now, or ask when it has unsaved edits. One that can no longer be read
+    /// or shown as text keeps what was shown, and isn't read again until it
+    /// changes again; saving over it is refused, since what it holds now
+    /// was never shown.
     fn changed_there(
         &mut self,
         stamp: Stamp,
@@ -891,8 +904,16 @@ impl FileView {
         let (Body::Code(editor), Ok((text, size, stamp))) = (&self.body, read) else {
             return;
         };
+        // Written while it was read: only part of it came.
+        if self.edit.is_some() && stamp.len != size {
+            return;
+        }
         if let Some(remote) = self.remote.as_mut() {
             remote.stamp = Some(stamp);
+        }
+        if self.edit.is_some() {
+            self.on_disk_change(Some(stamp), Some(Ok((text, size))), window, cx);
+            return;
         }
         self.meta.size = Some(size);
         replace_buffer(editor, text, window, cx);
@@ -912,8 +933,14 @@ impl FileView {
         cx.notify();
     }
 
-    /// Write the buffer to disk off the UI thread.
-    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+    /// Write the buffer to disk off the UI thread; another machine's file,
+    /// to that machine's.
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(remote) = &self.remote {
+            let root = remote.root.clone();
+            self.save_there(root, window, cx);
+            return;
+        }
         let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
             return;
         };
@@ -932,6 +959,74 @@ impl FileView {
                 .spawn(async move { save_rope(&path, &job_text) })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_save(text, result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Save another machine's file there, through `root`'s machine, only
+    /// while it is still as it was read. Written there meanwhile, nothing is
+    /// saved and the conflict banner asks; until it is answered, saving
+    /// again does nothing: that write was never seen by who edits here.
+    fn save_there(&mut self, root: Folder, window: &mut Window, cx: &mut Context<Self>) {
+        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+            return;
+        };
+        if edit.saving || !edit.dirty || matches!(edit.banner, Some(Banner::Conflict(_))) {
+            return;
+        }
+        let (Some(expect), Some(machine)) = (edit.stamp, root.machine().cloned()) else {
+            return;
+        };
+        if !writes_there(&root, cx) {
+            let why = crate::features::remote::read_only(machine.name(), cx);
+            edit.banner = Some(Banner::SaveFailed(why.into()));
+            cx.notify();
+            return;
+        }
+        edit.banner = None;
+        edit.saving = true;
+        let text = editor.read(cx).text().clone();
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let job_text = text.clone();
+            let (saved, now) = cx
+                .background_executor()
+                .spawn(async move {
+                    let data = job_text.to_string();
+                    let saved = machine.write(&path, data.as_bytes(), wire_stamp(expect));
+                    // Written meanwhile: what it holds now, for the banner.
+                    let now = matches!(&saved, Err(why) if why.conflict.is_some())
+                        .then(|| read_there(&root, &path, true));
+                    (saved, now)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match (saved, now) {
+                (Ok(stamp), _) => {
+                    let stamp = Some(stamp_of_there(stamp));
+                    if let Some(remote) = this.remote.as_mut() {
+                        remote.stamp = stamp;
+                    }
+                    this.finish_save(text, Ok(stamp), cx);
+                }
+                (Err(why), now) => {
+                    if let Some(edit) = this.edit.as_mut() {
+                        edit.saving = false;
+                    }
+                    if let (Some(stamp), Some(read)) = (why.conflict, now) {
+                        this.changed_there(stamp_of_there(stamp), read, window, cx);
+                    }
+                    // Not saved, and nothing says so yet: the write there
+                    // left the same text, or one that can't be shown.
+                    if let Some(edit) = this.edit.as_mut()
+                        && edit.dirty
+                        && edit.banner.is_none()
+                    {
+                        edit.banner = Some(Banner::SaveFailed(why.message.into()));
+                    }
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -1281,10 +1376,12 @@ impl FileView {
                 let label = change_label.as_deref().unwrap_or_default();
                 budget.take(chars(&counts) * 7. + chars(label) * 6. + 42.)
             });
-        // Another machine's file says it is read-only, and why.
+        // Another machine's file that can't be saved there says it is
+        // read-only, and why.
         let read_only = self
             .remote
             .as_ref()
+            .filter(|_| self.edit.is_none())
             .and_then(|remote| remote.root.machine())
             .map(|machine| crate::features::remote::read_only(machine.name(), cx));
         let read_only_label = language::text(cx, "files.viewer.read_only");
@@ -1685,7 +1782,7 @@ impl Render for FileView {
                 .child(Spinner::new().small().color(ui::muted()))
                 .into_any_element(),
             Body::Code(editor) => {
-                let read_only = self.remote.is_some();
+                let read_only = self.remote.is_some() && self.edit.is_none();
                 let code = || {
                     Editor::new(editor)
                         .readonly(read_only)
@@ -1983,7 +2080,7 @@ fn read_there(root: &Folder, path: &Path, asked: bool) -> Result<(String, u64, S
     let limit = if asked { limits.hard } else { limits.soft };
     let file = machine.read(path, limit).map_err(unreadable)?;
     fits(file.len, limits, asked)?;
-    let stamp = stamp_of_there(&file);
+    let stamp = stamp_read_there(&file);
     let (text, size) = text_of(file.data)?;
     Ok((text, size, stamp))
 }
@@ -1993,16 +2090,42 @@ fn stamp_there(root: &Folder, path: &Path) -> Option<Stamp> {
     root.machine()?
         .read(path, 0)
         .ok()
-        .map(|file| stamp_of_there(&file))
+        .map(|file| stamp_read_there(&file))
+}
+
+/// Whether `root`'s machine is in the list and its server saves files.
+fn writes_there(root: &Folder, cx: &App) -> bool {
+    root.machine().is_some_and(|machine| {
+        crate::features::remote::offers_file_writes(machine, cx) == Some(true)
+    })
 }
 
 /// What a read there says of the file's metadata.
-fn stamp_of_there(file: &FsFile) -> Stamp {
+fn stamp_read_there(file: &FsFile) -> Stamp {
+    stamp_of_there(FsStamp {
+        len: file.len,
+        modified: file.modified,
+    })
+}
+
+/// A file's stamp as its machine says it.
+fn stamp_of_there(stamp: FsStamp) -> Stamp {
     Stamp {
-        modified: file
+        modified: stamp
             .modified
             .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
-        len: file.len,
+        len: stamp.len,
+    }
+}
+
+/// `stamp`, read there ([`stamp_of_there`]), as a save tells it back.
+fn wire_stamp(stamp: Stamp) -> FsStamp {
+    FsStamp {
+        len: stamp.len,
+        modified: stamp
+            .modified
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_millis() as u64),
     }
 }
 
@@ -3373,9 +3496,10 @@ Binary files a/logo.png and b/logo.png differ
     /// S3: on a machine whose server changes its files (`fileWrites`), an
     /// opened file is edited as one here is and saved there, expecting the
     /// size and last write it was read with. Written there meanwhile, the
-    /// save is refused and the conflict banner shows, the file there kept:
-    /// Reload reads it again; Keep mine saves over it, unless it was
-    /// written yet again. A write there under unsaved edits asks too.
+    /// save is refused and the conflict banner shows, the file there kept
+    /// until it is answered: Reload shows it; Keep mine lets a save replace
+    /// it, unless it was written yet again. A write there under unsaved
+    /// edits asks too, and one that can't be shown is never replaced.
     #[cfg(unix)]
     #[gpui::test]
     fn a_machine_that_changes_its_files_saves_an_opened_one_there(
@@ -3422,6 +3546,10 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(fs::read_to_string(&file).unwrap(), "theirs, longer\n");
         assert!(conflicted(&view, cx));
         view.read_with(cx, |view, _| assert!(view.has_unsaved()));
+        // Saving again without an answer writes nothing either.
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs, longer\n");
+        assert!(conflicted(&view, cx));
         // Reload: what is there now, editable still.
         cx.update(|window, cx| view.update(cx, |view, cx| view.reload_from_disk(window, cx)));
         assert_eq!(text(&view, cx).as_deref(), Some("theirs, longer\n"));
@@ -3429,20 +3557,37 @@ Binary files a/logo.png and b/logo.png differ
             assert!(view.edit.is_some() && !view.has_unsaved());
         });
 
-        // Keep mine saves over the write, but not over a third one.
+        // Keep mine keeps the edits, and saving then replaces the write it
+        // was asked about, but not one made since.
         type_over(&view, "mine again\n", cx);
         fs::write(&file, "a third party\n").unwrap();
         save_now(&view, cx);
         assert!(conflicted(&view, cx));
         fs::write(&file, "and a fourth one\n").unwrap();
         view.update(cx, |view, cx| view.keep_mine(cx));
-        cx.run_until_parked();
+        save_now(&view, cx);
         assert!(conflicted(&view, cx), "written again since");
         assert_eq!(fs::read_to_string(&file).unwrap(), "and a fourth one\n");
         view.update(cx, |view, cx| view.keep_mine(cx));
-        cx.run_until_parked();
+        save_now(&view, cx);
         assert_eq!(fs::read_to_string(&file).unwrap(), "mine again\n");
         view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+
+        // Written there as something it can't show: refused still, however
+        // often it is saved.
+        type_over(&view, "over a binary\n", cx);
+        fs::write(&file, [0u8, 1, 2, 3]).unwrap();
+        for _ in 0..2 {
+            save_now(&view, cx);
+            assert_eq!(fs::read(&file).unwrap(), [0u8, 1, 2, 3]);
+            view.read_with(cx, |view, _| {
+                assert!(view.has_unsaved());
+                assert!(matches!(
+                    view.edit.as_ref().unwrap().banner,
+                    Some(super::Banner::SaveFailed(_))
+                ));
+            });
+        }
 
         // Written there under unsaved edits: they stay, and it asks.
         type_over(&view, "unsaved\n", cx);

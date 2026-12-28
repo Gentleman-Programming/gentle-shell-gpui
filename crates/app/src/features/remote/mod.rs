@@ -131,8 +131,8 @@ pub struct OpenDiff {
 }
 
 /// Show `path`, a file of the folder `root` on another machine (a remote
-/// tab's Files), read there, read-only: no file of this computer's is
-/// read, written or opened for it.
+/// tab's Files), read there, and saved there when its server changes
+/// files: no file of this computer's is read, written or opened for it.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
 pub struct OpenFile {
@@ -189,7 +189,8 @@ pub fn opens_later(machine: &str, cx: &App) -> String {
 
 /// Why a file of `machine`'s, shown in a remote tab's Files or a pane,
 /// can't be edited, saved, created, renamed, moved, copied, deleted or
-/// opened in an app here: it is read there and shown read-only, and
+/// opened in an app here while its server doesn't change files: it is read
+/// there and shown read-only, and
 /// changing it is the job of that tab's agent or a terminal there.
 pub fn read_only(machine: &str, cx: &App) -> String {
     crate::shared::language::text(cx, "remote.files_read_only").replace("{}", machine)

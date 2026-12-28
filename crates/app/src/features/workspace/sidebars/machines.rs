@@ -4797,6 +4797,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(repo.path());
     }
 
+    /// Edits typed in a file of a machine that changes its files are kept
+    /// as a local file's are: opening another file there leaves that pane
+    /// be, and closing it asks first.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn unsaved_edits_of_a_machines_file_are_kept_and_asked_about(cx: &mut TestAppContext) {
+        use crate::features::files::FileView;
+        use crate::features::git;
+
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-unsaved-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("app");
+        std::fs::create_dir_all(&here).unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(here.join(name), "text\n").unwrap();
+        }
+        let there =
+            std::path::PathBuf::from(format!("/gs-unsaved-nowhere-{}/app", std::process::id()));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), here.clone()), 1280., 1.);
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@far").unwrap());
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, _) = recorded();
+        let (played, _) = git::tests::connection_at(&there, &here);
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let folder = cx.update(|_, cx| {
+            crate::features::files::init(cx);
+            let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+            remote::load(Some(store), Some(dir), false, cx);
+            remote::serve_machine(saved, connection, &hello, vec![listed("far", &there)], cx);
+            remote::run_over(&at.machine, played, cx);
+            remote::files_folder(&at, cx).expect("its files are listed there")
+        });
+        let open = |name: &str, cx: &mut VisualTestContext| {
+            let file = remote::OpenFile {
+                root: folder.clone(),
+                path: there.join(name),
+            };
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.on_open_machine_file(&file, window, cx))
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, _| ws.focused_pane().unwrap())
+        };
+        let one = open("one.txt", &mut cx);
+        cx.simulate_input("mine ");
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, cx| {
+            let view = ws.panes[&one].item.view.clone();
+            assert!(view.downcast::<FileView>().unwrap().read(cx).has_unsaved());
+        });
+
+        let two = open("two.txt", &mut cx);
+        assert_ne!(one, two, "the edited file's pane was taken");
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.unsaved_titles([one, two], cx), ["one.txt •"]);
+        });
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_pane(one, window, cx)));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.panes.contains_key(&one), "closed without asking");
+        });
+    }
+
     /// A remote tab with the sidebar on `root`, following session "far" of
     /// a machine whose server says `hello`, listed in `session` there and
     /// played over `here` for `there`; with the tree and the machine's key.

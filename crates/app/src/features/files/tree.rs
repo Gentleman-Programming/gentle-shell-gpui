@@ -270,7 +270,7 @@ pub struct FileTreeView {
     /// The window's workspace: another machine's Git pane opens docked
     /// through it.
     workspace: Option<WeakEntity<crate::features::workspace::Workspace>>,
-    /// The folder on another machine Files lists, read-only, while the
+    /// The folder on another machine Files lists while the
     /// focused tab works there and its server reads files
     /// ([`Self::follow_files`]): `root` and the listings are that folder's
     /// then, and this computer's tree waits in `parked`.

@@ -3500,7 +3500,7 @@ pub fn engram_folder(at: &SessionRef, cx: &App) -> Option<crate::features::backe
 }
 
 /// Where Files lists for a tab following `at`: its session's folder on
-/// that machine, whose server lists and reads its files, read-only, when
+/// that machine, whose server lists and reads its files, when
 /// that server says it does and listed the folder; `None` otherwise, and
 /// the tab's Files keeps saying why it shows nothing.
 pub fn files_folder(at: &SessionRef, cx: &App) -> Option<crate::features::backend::Folder> {

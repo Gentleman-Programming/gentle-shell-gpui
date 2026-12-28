@@ -27,7 +27,7 @@
 //! the owner over the tailnet) may also run a program here ([`crate::exec`])
 //! and, on Unix, open a terminal here ([`crate::terminal`]), read this
 //! machine's Engram the way the app's Memory does ([`crate::engram`]), and
-//! list and read its files, read-only, the way the app's Files does
+//! list, read and change its files the way the app's Files does
 //! ([`crate::files`]), and sign in to model providers here, on this
 //! machine's `auth.json`, the way the app's Sign in does ([`crate::login`]);
 //! anyone else is refused all of them
@@ -3274,8 +3274,8 @@ impl Server {
                 .map(|()| None)
                 .map_err(|error| Refusal::from(format!("could not read Engram: {error}")))
             }
-            // This machine's files are its owner's too: listed and read,
-            // never written, on a thread of their own.
+            // This machine's files are its owner's too: listed and read on
+            // a thread of their own.
             DeviceMessage::FsList {
                 id,
                 path,

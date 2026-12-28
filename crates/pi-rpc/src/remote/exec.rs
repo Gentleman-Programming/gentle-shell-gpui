@@ -173,6 +173,11 @@ impl Execs {
             message,
             conflict: None,
         };
+        // The server would refuse it, or drop the connection over its line.
+        if data.len() as u64 > wire::FS_READ_LIMIT {
+            let limit = wire::FS_READ_LIMIT / (1024 * 1024);
+            return Err(refused(format!("{path} is larger than {limit} MB")));
+        }
         let answer = self
             .ask(
                 connection,
@@ -533,6 +538,15 @@ mod tests {
                 .unwrap();
             server
         });
+        // Past what a save carries: refused here, and nothing is sent.
+        let large = vec![b'x'; wire::FS_READ_LIMIT as usize + 1];
+        assert_eq!(
+            execs.write_file(&client, "/w/f", &large, read_as),
+            Err(FsWriteRefusal {
+                message: "/w/f is larger than 8 MB".into(),
+                conflict: None
+            })
+        );
         assert_eq!(execs.write_file(&client, "/w/f", b"new!", read_as), Ok(now));
         assert_eq!(
             execs.write_file(&client, "/w/f", b"mine", read_as),

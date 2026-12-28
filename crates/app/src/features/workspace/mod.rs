@@ -1325,7 +1325,7 @@ impl Workspace {
     /// git only runs once the folder differs.
     /// A tab following another machine's session whose server runs git
     /// shows its Changes and Branches there instead; its Files list its
-    /// folder there, read-only, when that server reads files, and say why
+    /// folder there when that server reads files, and say why
     /// they don't otherwise. Files there without git there: Files list and
     /// only Git says why it shows nothing.
     pub(super) fn sync_sidebar_cwd(&mut self, cx: &mut App) {
