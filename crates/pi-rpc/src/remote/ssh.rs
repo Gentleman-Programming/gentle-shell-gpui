@@ -17,6 +17,7 @@ use super::{Connection, Unreachable};
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 use std::io::Read as _;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +49,12 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The most of ssh's stderr kept to say why it failed.
 const STDERR_LIMIT: usize = 8 * 1024;
+
+/// How long an idle OpenSSH control master stays behind after the last
+/// connection it carried, in seconds. A machine's first ssh this window
+/// logs in and runs the key exchange; every later one (another terminal, a
+/// terminal list while typing) rides its socket instead of paying that
+/// again over a high-latency link.
 
 /// Connect to the server of the SSH login `destination` (`[user@]host`, or
 /// a `Host` of the person's ssh config) on `port` (ssh's own choice when
@@ -108,6 +115,9 @@ fn attempt(
         "-o",
         "ServerAliveCountMax=3",
     ]);
+    if let Some(mux) = mux_options() {
+        command.args(mux);
+    }
     if let Some(port) = port {
         command.arg("-p").arg(port.to_string());
     }
@@ -164,6 +174,83 @@ fn attempt(
             Ok(Err(said))
         }
     }
+}
+
+const MUX_PERSIST_SECS: u32 = 600;
+
+/// The `-o` pairs that reuse one ssh connection per machine. They come after
+/// the app's own options and before the destination, so they decide only
+/// `ControlMaster`, `ControlPath` and `ControlPersist`: the person's keys,
+/// agent, `known_hosts`, `ProxyJump` and the rest of their ssh config still
+/// apply, and nothing outside this app is touched.
+fn mux_options_for(dir: &Path) -> Vec<String> {
+    let socket = dir.join("%C");
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={}", socket.display()),
+        "-o".into(),
+        format!("ControlPersist={MUX_PERSIST_SECS}"),
+    ]
+}
+
+/// Whether the person left connection reuse on: only an explicit false word
+/// turns it off (`GENTLE_SHELL_SSH_MUX=0`).
+fn mux_enabled(setting: Option<&str>) -> bool {
+    !matches!(
+        setting
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// The options for this ssh, or none when the socket directory is unusable
+/// (plain ssh then, as before).
+#[cfg(unix)]
+fn mux_options() -> Option<Vec<String>> {
+    let setting = std::env::var("GENTLE_SHELL_SSH_MUX").ok();
+    if !mux_enabled(setting.as_deref()) {
+        return None;
+    }
+    Some(mux_options_for(&mux_socket_dir()?))
+}
+
+/// Windows' OpenSSH has no control master: there, every attempt is plain ssh.
+#[cfg(not(unix))]
+fn mux_options() -> Option<Vec<String>> {
+    None
+}
+
+/// The directory, private to this user, where the control sockets live.
+/// `/tmp` and not the user's cache: ssh refuses a control socket whose path
+/// is longer than a Unix socket allows, and `~` paths here are long while
+/// `%C` adds a 40-character hash.
+#[cfg(unix)]
+fn mux_socket_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    // Safe: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let dir = std::path::PathBuf::from("/tmp").join(format!("gentle-ssh-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    // Anybody else's directory under our name, or a symlink, is never ours
+    // to use: plain ssh instead.
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return None;
+    }
+    if meta.permissions().mode() & 0o077 != 0
+        && std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err()
+    {
+        return None;
+    }
+    Some(dir)
 }
 
 /// Why ssh to `destination` ended before the server said `hello`, from what
@@ -231,6 +318,43 @@ mod tests {
             assert!(missed(windows), "{windows}");
         }
         assert!(!missed("me@box: Permission denied (publickey)."));
+    }
+
+    #[test]
+    fn the_app_reuses_one_ssh_connection_per_machine() {
+        assert_eq!(
+            mux_options_for(Path::new("/tmp/gentle-ssh-501")),
+            vec![
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPath=/tmp/gentle-ssh-501/%C",
+                "-o",
+                "ControlPersist=600",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_false_word_turns_the_reuse_off() {
+        for off in ["0", "false", "off", "no", " OFF ", "False"] {
+            assert!(!mux_enabled(Some(off)), "{off}");
+        }
+        for on in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+            assert!(mux_enabled(on), "{on:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_control_sockets_live_in_a_directory_only_this_user_enters() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = mux_socket_dir().expect("socket directory");
+        let mode = std::fs::symlink_metadata(&dir)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

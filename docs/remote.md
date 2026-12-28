@@ -194,6 +194,8 @@ sequenceDiagram
 
 Nothing listens on the network but sshd. The person's keys, agent, `~/.ssh/config` and `known_hosts` apply; batch mode means a login that would prompt fails with a reason instead. If the POSIX command can't run (a Windows host), the app tries `gentle-shell-server stdio` from the PATH and then the Windows install folder.
 
+**Connection reuse:** on macOS and Linux every `ssh` the app starts for a machine also passes `-o ControlMaster=auto`, a `ControlPath` under `/tmp/gentle-ssh-<uid>/%C` (a directory only that user can enter) and `-o ControlPersist=600`. The first connection logs in and runs the key exchange; later ones (another terminal, a terminal list, a refresh while typing) ride its socket instead of paying that again, which is what opening a remote terminal mostly waits for on a high-latency link. Nothing in the person's `~/.ssh/config` changes: the options only decide the multiplexing of the app's own `ssh` children, and keys, agent, `known_hosts` and `ProxyJump` still apply. `GENTLE_SHELL_SSH_MUX=0` turns it off, and a socket directory the app cannot use falls back to plain ssh. Windows' OpenSSH has no control master, so there every attempt is unchanged.
+
 ### Over Tailscale
 
 ```mermaid
