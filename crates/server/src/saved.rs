@@ -30,6 +30,9 @@ pub struct Saved {
     /// with no agent of its own, until a client attaches to it or writes to
     /// it. A server from before this field loads it as one that was awake.
     pub hibernated: bool,
+    /// When it went to sleep (Unix ms), while it sleeps. A list from before
+    /// this field doesn't say.
+    pub asleep_since: Option<u64>,
 }
 
 impl Saved {
@@ -47,6 +50,9 @@ impl Saved {
         }
         if self.hibernated {
             value["hibernated"] = json!(true);
+        }
+        if let Some(since) = self.asleep_since {
+            value["asleepSince"] = json!(since);
         }
         value
     }
@@ -75,6 +81,7 @@ impl Saved {
             label: text("label"),
             bot_id,
             hibernated: value["hibernated"] == true,
+            asleep_since: value["asleepSince"].as_u64(),
         })
     }
 }
@@ -190,6 +197,7 @@ mod tests {
                 label: Some("reviewer".into()),
                 bot_id: None,
                 hibernated: true,
+                asleep_since: Some(1_700_000_000_000),
             },
             Saved {
                 id: "b2".into(),
@@ -200,6 +208,7 @@ mod tests {
                 label: None,
                 bot_id: Some("0123456789abcdef".into()),
                 hibernated: false,
+                asleep_since: None,
             },
         ];
         write(&path, &list).unwrap();
