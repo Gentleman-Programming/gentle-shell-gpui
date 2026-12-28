@@ -3493,4 +3493,42 @@ mod tests {
             assert!(!ws.panes.values().any(|pane| pane.running));
         });
     }
+
+    /// The open alert's title, as a screen reader gets it.
+    fn alert_title(cx: &mut VisualTestContext) -> String {
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree: serde_json::Value = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .expect("an accessibility tree");
+        tree["nodes"]
+            .as_object()
+            .expect("nodes")
+            .values()
+            .find(|node| node["aria"]["role"] == "AlertDialog")
+            .and_then(|node| node["aria"]["label"].as_str())
+            .expect("an alert dialog title")
+            .to_owned()
+    }
+
+    /// S5: the close modal names what closes with exactly one pair of quotes.
+    #[gpui::test]
+    fn closing_asks_with_the_name_quoted_once(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                agent_tab(ws, window, cx);
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        draw(&mut cx);
+        let title = alert_title(&mut cx);
+        assert_eq!(title.matches('“').count(), 1, "{title:?}");
+        assert_eq!(title.matches('”').count(), 1, "{title:?}");
+        assert_eq!(title, "Close “Quiet agent”?");
+    }
 }

@@ -2064,7 +2064,7 @@
   "workspace.close.busy.working": "working or waiting for your answer; closing stops",
   "workspace.close.cancel": "Cancel",
   "workspace.close.confirm_body": "Its session ends and whatever it was doing stops.",
-  "workspace.close.confirm_title": "Close “{}”?",
+  "workspace.close.confirm_title": "Close {}?",
   "workspace.close.kept": "The conversation is kept",
   "workspace.close.mixed": "Close unsaved files and working agents?",
   "workspace.close.ok_busy": "Stop and close",

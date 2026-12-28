@@ -484,7 +484,7 @@ impl Workspace {
             PaletteAction::Devices => self.toggle_devices(cx),
             PaletteAction::Screen(Screen::Tower) if self.shown_tower().is_some() => {
                 if let Some(id) = self.shown_tower() {
-                    self.close_pane(id, window, cx);
+                    self.request_pane_close(id, window, cx);
                 }
             }
             _ if !selected => self.run_palette_action(action, window, cx),
@@ -1642,5 +1642,109 @@ mod memory_follow_tests {
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
         cx.run_until_parked();
         assert_eq!(shown(&workspace, &mut cx), empty, "back to the empty one");
+    }
+}
+
+/// Closing Gentle Tower from its rail shortcut asks first (#1516).
+#[cfg(test)]
+mod tower_close_tests {
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gentle_core::commands::Screen;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, Window};
+
+    use super::super::render::tests::drawn_workspaces;
+    use super::super::{Invisible, PaneKind, Space};
+    use crate::features::palette::PaletteAction;
+    use crate::shared::pane::{PaneFactories, PaneItem};
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn answer(cx: &mut VisualTestContext, key: &str) {
+        draw(cx);
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw(cx);
+    }
+
+    #[gpui::test]
+    fn the_tower_toggle_asks_before_closing_the_tower_pane(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);
+        cx.update(|window, cx| {
+            window.activate_window();
+            let factory = |kind: PaneKind,
+                           title: &'static str|
+             -> crate::shared::pane::PaneFactory {
+                Rc::new(
+                    move |_: std::path::PathBuf, _: &mut Window, cx: &mut gpui_kit::App| PaneItem {
+                        kind,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(move |_| title.into()),
+                        unsaved: None,
+                    },
+                )
+            };
+            cx.set_global(PaneFactories {
+                terminal: Some(factory(PaneKind::Terminal, "Terminal")),
+                tower: Some(factory(PaneKind::Tower, "Tower")),
+                ..Default::default()
+            });
+        });
+        let (other_tab, tower_tab, tower) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let root = ws.root();
+                ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                let other_tab = ws.tab().unwrap().id;
+                ws.open_tab(PaneKind::Tower, root, None, None, window, cx);
+                let tower_tab = ws.tab().unwrap().id;
+                let tower = ws.shown_tower().expect("the Tower pane is shown");
+                (other_tab, tower_tab, tower)
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.toggle_rail_command(PaletteAction::Screen(Screen::Tower), true, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx), "the Tower toggle asks first");
+            let ws = workspace.read(cx);
+            assert!(ws.panes.contains_key(&tower), "the Tower pane stays");
+            assert!(ws.spaces[0].tabs.iter().any(|t| t.id == tower_tab));
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "Esc closed the modal");
+            let ws = workspace.read(cx);
+            assert!(ws.panes.contains_key(&tower), "the Tower pane stays");
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.toggle_rail_command(PaletteAction::Screen(Screen::Tower), true, window, cx)
+            })
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "one answer closes it");
+            let ws = workspace.read(cx);
+            assert!(!ws.panes.contains_key(&tower), "the Tower pane closed");
+            assert!(ws.spaces[0].tabs.iter().any(|t| t.id == other_tab));
+        });
     }
 }
