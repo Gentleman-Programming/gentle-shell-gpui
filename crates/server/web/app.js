@@ -4612,19 +4612,20 @@ export function conversation(machineId, sessionId) {
   };
   // Put the bottom edge back where `cut` says, on `el`: after a new width
   // (`turned`) at the same share of its new height, plus the same px below it.
-  // False when it takes no room.
+  // The px it lacks above for that, or null when `el` takes no room.
   const edgeOn = (el, cut, turned) => {
     const r = boxOf(el);
-    if (!r) return false;
+    if (!r) return null;
     const top = r.top - origin() + tx.scrollTop;
     const size = r.bottom - r.top;
     const into = turned ? (cut.into * size) / cut.size : Math.min(cut.into, size);
-    tx.scrollTop = Math.round(top + into + cut.below - tx.clientHeight);
+    const to = Math.round(top + into + cut.below - tx.clientHeight);
+    tx.scrollTop = to;
     place();
-    return true;
+    return Math.max(0, -to);
   };
   // After a new width, on the anchor. False when it is gone too.
-  const restore = () => anchor?.el.parentNode === tx && edgeOn(anchor.el, anchor, true);
+  const restore = () => anchor?.el.parentNode === tx && edgeOn(anchor.el, anchor, true) != null;
   // What was appended since the content was last measured went below the
   // reader: lines that arrived while it all fitted were not seen.
   const grown = () => {
@@ -4648,6 +4649,10 @@ export function conversation(machineId, sessionId) {
   const hold = () => {
     const turned = tx.clientWidth !== width;
     height = tx.clientHeight;
+    if (searching()) {
+      tx.scrollTop = 0;
+      return measure();
+    }
     width = tx.clientWidth;
     if (!scrolls()) pending = true;
     else if (c.stick) seen = tx.scrollHeight;
@@ -4675,6 +4680,8 @@ export function conversation(machineId, sessionId) {
   // the box's width. While earlier pages are read for it the reader is at the
   // very top; `pages` were asked for, and `over` says it was given up.
   let reading = null;
+  // What moves the page then is never the reader's scroll.
+  const searching = () => Boolean(reading) && !reading.over && !c.reset;
   // Before the snapshot takes their messages away. A place still looked
   // for, or not drawn yet, stays the one to go back to, also after a page lost
   // with the connection.
@@ -4697,6 +4704,10 @@ export function conversation(machineId, sessionId) {
       const name = at < 0 ? null : nameOf(c.items[at]);
       const r = name == null ? null : boxOf(el);
       if (!r) continue;
+      // A thought that was being written may come back written: it stays whole.
+      for (const thought of el.querySelectorAll('.thought')) {
+        if (thought.getAttribute('aria-expanded') === 'true') expanded.add(thought.getAttribute('data-key').slice('thought-'.length));
+      }
       const into = Math.min(edge, r.bottom) - r.top;
       reading = {
         name, after: c.items.slice(at + 1).filter((item) => nameOf(item) === name).length,
@@ -4780,7 +4791,7 @@ export function conversation(machineId, sessionId) {
     if (tx.scrollTop > 0) letGo();
     height = tx.clientHeight;
     measure();
-    c.stick = gap < 80;
+    c.stick = !reading && gap < 80; // a short snapshot's top is not its end
     nearTop();
   });
   // An image that loads makes its message taller, with no scroll to say so.
@@ -4850,7 +4861,8 @@ export function conversation(machineId, sessionId) {
 
   // Back to the message the reader was on, in the snapshot just drawn. One older
   // than it is looked for in the pages before, READING_PAGES at most and none
-  // past its time; without it the reader stays by the oldest message read.
+  // past its time; without it the reader stays by the oldest message read. So
+  // is what they saw above it, when it is among the first of the snapshot.
   function resumeReading() {
     let at = readingAt();
     let cut = reading;
@@ -4866,15 +4878,17 @@ export function conversation(machineId, sessionId) {
       cut = end;
     }
     height = tx.clientHeight;
-    while (at >= 0 && !edgeOn(c.items[at].el, cut, cut === reading && reading.width !== tx.clientWidth)) {
+    let lacks = null;
+    while (at >= 0 && (lacks = edgeOn(c.items[at].el, cut, cut === reading && reading.width !== tx.clientWidth)) == null) {
       at -= 1;
       cut = end;
     }
-    if (at >= 0) reading = null;
+    const short = lacks > 0 && cut === reading && Boolean(c.before);
+    if (at >= 0 && !short) reading = null;
     else if (tx.scrollTop > 0) tx.scrollTop = 0;
     measure();
     if (!reading || (c.page && !c.page.error)) return;
-    reading.over = passed || !c.before || Boolean(c.page) || reading.pages >= READING_PAGES;
+    reading.over = (passed && !short) || !c.before || Boolean(c.page) || reading.pages >= READING_PAGES;
     if (reading.over) return;
     loadEarlier();
     if (c.page) reading.pages += 1;
@@ -4987,7 +5001,7 @@ export function conversation(machineId, sessionId) {
     if (c.replaced === 'loaded') c.replaced = null;
     groupTools();
     drawChrome();
-    if (reading && !reading.over) resumeReading();
+    if (searching()) resumeReading();
     nearTop();
   }
 
@@ -5315,6 +5329,7 @@ export function conversation(machineId, sessionId) {
   // new prompt instead, once the turn has stopped.
   async function stop(sendQueued = false) {
     if (c.stopping || c.editing || c.sending) return;
+    if (sendQueued) letGo();
     c.stopping = true;
     stopError.textContent = '';
     drawChrome();

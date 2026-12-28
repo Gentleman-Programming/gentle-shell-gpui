@@ -5168,7 +5168,7 @@ const said = (n, { chars = 400, name = `m${n}`, role = n % 2 ? 'assistant' : 'us
 const talk = (from, to, extra) => Array.from({ length: to - from }, (_, i) => said(from + i, extra));
 const ROW = 228; // from one row of 400 characters to the next
 const FIRST_FILE = '/s/first.jsonl';
-async function readingPhone(t, { messages, pages = [], before } = {}) {
+async function readingPhone(t, { messages, pages = [], before, streaming } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
   const asked = [];
   const sent = [];
@@ -5177,6 +5177,7 @@ async function readingPhone(t, { messages, pages = [], before } = {}) {
     if (body.method === 'list_sessions') return answer(listing(past('b')));
     if (body.method === 'switch_session') return answer({ ok: true, data: { id: 'b', changed: true } });
     if (body.command?.type === 'prompt') sent.push(body.command.message);
+    if (body.command?.type === 'clear_queue') return answer({ type: 'response', success: true, data: { steering: ['go on'], followUp: [] } });
     if (body.command?.type !== 'get_earlier_history') return answer({ ok: true, success: true, data: {} });
     asked.push(body.command.before);
     const next = pages.length > 1 ? pages.shift() : pages[0];
@@ -5189,6 +5190,7 @@ async function readingPhone(t, { messages, pages = [], before } = {}) {
   let tx = null;
   const heightOf = (el) => {
     if (el.hidden || (hasClass(el, 'tool') && hasClass(el, 'collapsed'))) return 0;
+    if (classed(el, 'thought')[0]?.getAttribute('aria-expanded') === 'false') return 5 * 20 + 16;
     if (hasClass(el, 'earlier')) return el.childNodes.length ? 30 : 0;
     if (hasClass(el, 'tool')) return 44;
     if (hasClass(el, 'steps') || hasClass(el, 'worked')) return 30;
@@ -5265,7 +5267,7 @@ async function readingPhone(t, { messages, pages = [], before } = {}) {
     await settle();
   };
   resize();
-  await snapshot(messages, before);
+  await snapshot(messages, before, { streaming });
   await rest();
   return { ...env, tx, size, asked, sent, stream, send, snapshot, resize: () => resize(), drawn, rest, touch, scrollTo, at, end, submit };
 }
@@ -5490,6 +5492,13 @@ test('a page that fails while looking for the reader’s message leaves them at 
 
 test('the reader or a message they send ends the search, and nothing moves them', async (t) => {
   const acts = {
+    'Send now': async ({ root, stream }) => {
+      stream().fire('record', { type: 'agent_start' });
+      stream().fire('record', { type: 'queue_update', steering: ['go on'], followUp: [] });
+      await settle();
+      await buttonNamed(root, 'Send now').click();
+      await settle();
+    },
     'a touch': ({ touch }) => touch(),
     'a wheel': ({ tx }) => tx.fire('wheel'),
     'a scroll no finger made': async ({ tx, drawn }) => {
@@ -5516,7 +5525,7 @@ test('the reader or a message they send ends the search, and nothing moves them'
       // The line that said it loads was above them too.
       assert.equal(at(), was);
       assert.deepEqual(asked, ['e80'], 'no page more');
-      assert.deepEqual(sent, name === 'a message' ? ['go on'] : []);
+      assert.deepEqual(sent, /message|Send/.test(name) ? ['go on'] : []);
     });
   }
 });
@@ -5559,6 +5568,73 @@ test('a second reconnection while the reader’s message is looked for still fin
       assert.deepEqual(asked, ['e80', 'e80', 'e60']);
     });
   }
+});
+
+test('a message among the first of the snapshot is back at its height once the page above it comes', async (t) => {
+  const { tx, asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [pageOf(talk(79, 80, { chars: 40 }), 'e79'), pageOf(talk(60, 79), 'e60')] });
+  await scrollTo(16 + 82 * ROW + 100 - 700);
+  assert.equal(at(), 'm82+100');
+  await snapshot(talk(80, 100), 'e80');
+  assert.equal(tx.scrollTop, 0, 'as near as it goes meanwhile');
+  await rest(6);
+  assert.equal(at(), 'm82+100');
+  assert.deepEqual(asked, ['e80', 'e79']);
+});
+
+test('the banner or the working line coming or going while the reader’s message is looked for doesn’t end the search', async (t) => {
+  for (const [name, boxes] of Object.entries({ 'one comes': [656], 'both come and one goes': [656, 616, 660] })) {
+    await t.test(name, async (t) => {
+      let arrive;
+      const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(60, 80), 'e60'))); });
+      const { tx, size, resize, asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [() => late, pageOf(talk(40, 60), 'e40')] });
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      await snapshot(talk(80, 100), 'e80');
+      await rest();
+      for (const box of boxes) {
+        size.box = box;
+        resize();
+        assert.equal(tx.scrollTop, 0, 'by the oldest one still');
+        await rest(); // a busy phone tells of a scroll late
+      }
+      arrive();
+      await rest(6);
+      assert.equal(at(), 'm50+100');
+      assert.deepEqual(asked, ['e80', 'e60']);
+    });
+  }
+});
+
+test('a snapshot barely taller than the screen doesn’t take the reader for one at its end', async (t) => {
+  let arrive;
+  const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(40, 97), 'e40'))); });
+  const { tx, size, resize, stream, end, snapshot, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [() => late] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  size.box = 670;
+  resize();
+  await rest();
+  const was = at();
+  await snapshot(talk(97, 100), 'e97');
+  assert.ok(end() > 0 && end() < 80);
+  await rest();
+  stream().fire('resolved', { id: 'q1' }); // draws what is around the transcript
+  await drawn();
+  assert.equal(tx.scrollTop, 0, 'by the oldest one still');
+  arrive();
+  await rest(4);
+  assert.equal(at(), was);
+});
+
+test('a thought the reader is in the middle of stays whole, though the snapshot has it written', async (t) => {
+  const thought = { role: 'assistant', timestamp: 1500, content: [{ type: 'thinking', thinking: 'mull '.repeat(400) }] };
+  const { tx, stream, snapshot, rest, scrollTo, at } = await readingPhone(t, { messages: talk(0, 10), streaming: true });
+  stream().fire('record', { type: 'message_start', message: { ...thought, content: [] } });
+  stream().fire('record', { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: thought.content[0].thinking } });
+  await rest();
+  await scrollTo(16 + 10 * ROW + 500 - 700);
+  assert.match(at(), /^Thinking.*\+500$/);
+  await snapshot([...talk(0, 10), thought, ...talk(600, 620)]);
+  await rest();
+  assert.match(at(), /^Thought.*\+500$/);
 });
 
 // What the agent thinks, and what it says between its tools (providers send
