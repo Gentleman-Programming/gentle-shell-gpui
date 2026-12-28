@@ -307,10 +307,8 @@ fn launch(
                 && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
-            if !launched.allows(w.pid) {
-                launched.pids.push(w.pid);
-                launched.save();
-            }
+            launched.keep(w.pid);
+            launched.save();
             return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
         }
     }
@@ -411,7 +409,38 @@ impl Launched {
         let _ = std::fs::write(path, serde_json::to_string(&self.pids).unwrap_or_default());
     }
 
+    /// Remember the process of the window `launch` found, also when it is
+    /// already allowed as a child: the command that started it may exit
+    /// (Windows 11's `notepad.exe` does), and `load` drops ended processes.
+    fn keep(&mut self, pid: u32) {
+        if !self.pids.contains(&pid) {
+            self.pids.push(pid);
+        }
+    }
+
     fn allows(&self, pid: u32) -> bool {
         may_drive(pid, &self.pids, native::parent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_launched_window_stays_drivable_after_its_launcher_exits() {
+        // This process stands for the window's, its parent for the command
+        // that started it and exits (Windows 11's `notepad.exe` stub).
+        let window = std::process::id();
+        let launcher = native::parent(window).expect("the test runner");
+        let mut launched = Launched {
+            pids: vec![launcher],
+        };
+        assert!(launched.allows(window));
+        launched.keep(window);
+        // The next command loads the list without the launcher.
+        launched.pids.retain(|pid| *pid != launcher);
+        assert!(launched.allows(window));
+        assert!(!launched.allows(launcher));
     }
 }
