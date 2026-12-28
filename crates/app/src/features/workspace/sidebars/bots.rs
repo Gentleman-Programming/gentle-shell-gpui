@@ -196,6 +196,74 @@ impl Workspace {
         }
     }
 
+    /// Every actionable bots row on `target`, in drawn order.
+    pub(super) fn bots_nav_rows(&self, target: &str, query: &str, cx: &App) -> Vec<NavRow> {
+        let machine = bots::machine(target, cx);
+        let searching = !query.is_empty();
+        let listed: Vec<String> = machine
+            .and_then(|m| m.bots.listed.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|bot| !searching || bot.spec.name.to_lowercase().contains(query))
+            .map(|bot| bot.id.clone())
+            .collect();
+        if searching && listed.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        for id in listed {
+            let key: BotKey = (target.to_owned(), id);
+            rows.push(NavRow::Bot {
+                target: target.to_owned(),
+                bot: key.1.clone(),
+            });
+            if self.bots.expanded.contains(&key) {
+                rows.extend(self.assignment_nav_rows(&key, cx));
+            }
+        }
+        rows
+    }
+
+    fn assignment_nav_rows(&self, key: &BotKey, cx: &App) -> Vec<NavRow> {
+        let (target, bot) = (&key.0, &key.1);
+        let Some(machine) = bots::machine(target, cx) else {
+            return Vec::new();
+        };
+        if !machine.assignments_online() {
+            return Vec::new();
+        }
+        let inbox = machine.assignments(bot);
+        let all = self.bots.show_all.contains(key);
+        let count = inbox.map_or(0, |inbox| inbox.records.len());
+        let shown = if all {
+            count
+        } else {
+            count.min(bots::VISIBLE_ASSIGNMENTS)
+        };
+        let mut rows: Vec<NavRow> = inbox
+            .into_iter()
+            .flat_map(|inbox| inbox.records.iter().rev().take(shown))
+            .map(|record| NavRow::Assignment {
+                target: target.clone(),
+                bot: bot.clone(),
+                assignment: record.id.clone(),
+            })
+            .collect();
+        if shown < count {
+            rows.push(NavRow::ShowAll {
+                target: target.clone(),
+                bot: bot.clone(),
+            });
+        }
+        if !self.bots.composer.as_ref().is_some_and(|c| c.key == *key) {
+            rows.push(NavRow::NewAssignment {
+                target: target.clone(),
+                bot: bot.clone(),
+            });
+        }
+        rows
+    }
+
     /// "Bots · <machine>" and, where a bot can be made, its ＋; the new-bot
     /// sheet hangs below it.
     fn bots_header(
@@ -331,6 +399,11 @@ impl Workspace {
             })
             .map(|(sheet, _)| Self::hang(sheet.clone().into_any_element()));
         let selector = format!("bot-{target}-{bot}");
+        let nav_key = NavRow::Bot {
+            target: target.clone(),
+            bot: bot.clone(),
+        }
+        .key();
         let (open, menu, keys, gear) = (key.clone(), key.clone(), row.clone(), key.clone());
         let settings_label = language::text(cx, "bots.settings.open");
         v_flex()
@@ -343,6 +416,7 @@ impl Workspace {
                     .debug_selector(move || selector)
                     .group("sidebar-bot")
                     .track_focus(&focus)
+                    .relative()
                     .flex_none()
                     .w_full()
                     .h(rems(ROW / 16.))
@@ -355,6 +429,10 @@ impl Workspace {
                     .focus_visible(|s| s.border_color(ui::petal()))
                     .cursor_pointer()
                     .hover(|d| d.bg(ui::surface_hover()))
+                    .when(self.is_nav_highlighted(&nav_key), |d| {
+                        d.bg(ui::petal().opacity(0.18))
+                            .child(self.reveal_highlight(None))
+                    })
                     .when(!self.popups_open(), |d| {
                         d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
@@ -522,9 +600,18 @@ impl Workspace {
             let selector = format!("bot-show-all-{target}-{bot}");
             let label =
                 language::text(cx, "bots.assignments.show_all").replace("{}", &count.to_string());
+            let nav_key = NavRow::ShowAll {
+                target: target.clone(),
+                bot: bot.clone(),
+            }
+            .key();
             rows.push(
                 Self::bots_action_row(selector, &focus)
                     .aria_label(label.clone())
+                    .when(self.is_nav_highlighted(&nav_key), |d| {
+                        d.bg(ui::petal().opacity(0.18))
+                            .child(self.reveal_highlight(None))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bots.show_all.insert(more.clone());
                         cx.notify();
@@ -578,6 +665,12 @@ impl Workspace {
         };
         let selector = format!("bot-assignment-{id}");
         let tag = format!("bot-assignment-{id}-{}", doing.tag());
+        let nav_key = NavRow::Assignment {
+            target: key.0.clone(),
+            bot: key.1.clone(),
+            assignment: id.clone(),
+        }
+        .key();
         let (click, keys) = (key.clone(), row.clone());
         h_flex()
             .id(SharedString::from(selector.clone()))
@@ -586,6 +679,7 @@ impl Workspace {
             .aria_toggled(shown.into())
             .debug_selector(move || selector)
             .track_focus(&focus)
+            .relative()
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -599,6 +693,10 @@ impl Workspace {
             .cursor_pointer()
             .when(shown, |d| d.bg(ui::raised()))
             .when(!shown, |d| d.hover(|d| d.bg(ui::surface_hover())))
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
@@ -703,8 +801,17 @@ impl Workspace {
         let can = bots::machine(target, cx).is_some_and(|m| m.assignments_online());
         let (open, keys) = (key.clone(), row.clone());
         let label = language::text(cx, "bots.assignments.new");
+        let nav_key = NavRow::NewAssignment {
+            target: target.clone(),
+            bot: bot.clone(),
+        }
+        .key();
         Self::bots_action_row(format!("bot-new-assignment-{target}-{bot}"), &focus)
             .aria_label(label.clone())
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(can, |d| {
                 d.on_click(
                     cx.listener(move |this, _, window, cx| this.open_composer(&open, window, cx)),
@@ -728,6 +835,7 @@ impl Workspace {
             .role(Role::Button)
             .debug_selector(move || selector)
             .track_focus(focus)
+            .relative()
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -816,7 +924,7 @@ impl Workspace {
         });
     }
 
-    fn toggle_bot(&mut self, key: &BotKey, cx: &mut Context<Self>) {
+    pub(super) fn toggle_bot(&mut self, key: &BotKey, cx: &mut Context<Self>) {
         if !self.bots.expanded.remove(key) {
             self.bots.expanded.insert(key.clone());
             // Opening reads its assignments now (listing starts nothing).
@@ -893,6 +1001,9 @@ impl Workspace {
     ) {
         let keystroke = &event.keystroke;
         let shift = keystroke.modifiers.shift;
+        if self.tab_list.browsing() {
+            return;
+        }
         if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt {
             return;
         }
@@ -947,7 +1058,7 @@ impl Workspace {
     /// A click on an assignment: its session opens (attaching, never
     /// starting another agent); one whose start didn't go through, or that
     /// waits for one, starts, and its session opens once it is there.
-    fn activate_assignment(
+    pub(super) fn activate_assignment(
         &mut self,
         key: &BotKey,
         assignment: &str,
@@ -975,7 +1086,12 @@ impl Workspace {
 
     /// The new-assignment field under bot `key`, with the keyboard; a
     /// submission the server refused comes back in it.
-    fn open_composer(&mut self, key: &BotKey, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_composer(
+        &mut self,
+        key: &BotKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.bots.composer.as_ref().is_some_and(|c| c.key == *key) {
             if let Some(composer) = &self.bots.composer {
                 composer

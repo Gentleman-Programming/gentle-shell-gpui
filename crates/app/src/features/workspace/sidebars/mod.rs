@@ -19,7 +19,7 @@ mod machines;
 pub(super) mod parts;
 
 pub use keys::bind_keys;
-pub(super) use keys::{TabList, TabListKind};
+pub(super) use keys::{NavRow, TabList, TabListKind};
 pub(super) use machine_spaces::MachineSpaces;
 
 /// One tab as the sidebar draws it.

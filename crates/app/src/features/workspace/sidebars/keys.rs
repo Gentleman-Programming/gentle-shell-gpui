@@ -5,8 +5,97 @@
 
 use std::cell::{Cell, RefCell};
 
+use super::machines::Detached;
 use super::*;
 use crate::features::palette::TabRow;
+use crate::features::remote::{OpenSession, SessionRef, StartTerminal};
+use gentle_core::remote_machines::{Placement, THIS_MACHINE};
+
+/// One actionable row of the expanded navigator, in the order it is drawn.
+/// The keyboard highlight names a row by [`NavRow::key`], so a row that
+/// stays on screen keeps the highlight when other rows come and go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in super::super) enum NavRow {
+    CommandCenter,
+    Workspace(usize),
+    Tab {
+        id: usize,
+    },
+    Split {
+        tab: usize,
+        pane: Option<PaneId>,
+        index: usize,
+    },
+    Session {
+        at: SessionRef,
+    },
+    RemoteFolder {
+        key: String,
+    },
+    Machine {
+        fingerprint: String,
+    },
+    MachineSpace {
+        machine: String,
+        root: String,
+    },
+    OpenTerminal {
+        pane: PaneId,
+    },
+    DetachedTerminal {
+        machine: String,
+        terminal: String,
+    },
+    Bot {
+        target: String,
+        bot: String,
+    },
+    Assignment {
+        target: String,
+        bot: String,
+        assignment: String,
+    },
+    ShowAll {
+        target: String,
+        bot: String,
+    },
+    NewAssignment {
+        target: String,
+        bot: String,
+    },
+}
+
+impl NavRow {
+    /// A stable identity for the row across renders.
+    pub(in super::super) fn key(&self) -> String {
+        match self {
+            NavRow::CommandCenter => "command-center".into(),
+            NavRow::Workspace(index) => format!("workspace:{index}"),
+            NavRow::Tab { id } => format!("tab:{id}"),
+            NavRow::Split { tab, index, .. } => format!("split:{tab}:{index}"),
+            NavRow::Session { at } => format!("session:{}\u{1}{}", at.machine, at.session),
+            NavRow::RemoteFolder { key } => format!("folder:{key}"),
+            NavRow::Machine { fingerprint } => format!("machine:{fingerprint}"),
+            NavRow::MachineSpace { machine, root } => {
+                format!("machine-space:{machine}\u{1}{root}")
+            }
+            NavRow::OpenTerminal { pane } => format!("open-terminal:{pane}"),
+            NavRow::DetachedTerminal { machine, terminal } => {
+                format!("detached-terminal:{machine}\u{1}{terminal}")
+            }
+            NavRow::Bot { target, bot } => format!("bot:{target}:{bot}"),
+            NavRow::Assignment {
+                target,
+                bot,
+                assignment,
+            } => {
+                format!("assignment:{target}:{bot}:{assignment}")
+            }
+            NavRow::ShowAll { target, bot } => format!("all:{target}:{bot}"),
+            NavRow::NewAssignment { target, bot } => format!("new:{target}:{bot}"),
+        }
+    }
+}
 
 actions!(
     tab_list,
@@ -40,8 +129,10 @@ pub(in super::super) struct TabList {
     focus: FocusHandle,
     /// The list's scroll, which its scrollbar in the sidebar tracks too.
     pub(super) scroll: ScrollHandle,
-    /// While browsing: the highlighted tab's id, and where focus was.
-    browsing: Option<(Option<usize>, Option<FocusHandle>)>,
+    /// While browsing: the highlighted row's key, and where focus was.
+    browsing: Option<(Option<String>, Option<FocusHandle>)>,
+    /// Where the highlighted row last sat, for when it disappears.
+    highlight_ix: Option<usize>,
     /// The highlight moved: scroll it into view when it is next laid out.
     reveal: Rc<Cell<bool>>,
     /// Each workspace's own tab list, which scrolls inside the Accordion
@@ -96,6 +187,7 @@ impl TabList {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             browsing: None,
+            highlight_ix: None,
             reveal: Default::default(),
             groups: Default::default(),
             strip: ScrollHandle::new(),
@@ -116,8 +208,12 @@ impl TabList {
         self.browsing.is_some()
     }
 
-    fn highlighted(&self) -> Option<usize> {
-        self.browsing.as_ref().and_then(|(tab, _)| *tab)
+    fn highlighted_key(&self) -> Option<&str> {
+        self.browsing.as_ref().and_then(|(row, _)| row.as_deref())
+    }
+
+    fn highlighted(&self) -> Option<String> {
+        self.highlighted_key().map(str::to_owned)
     }
 }
 
@@ -153,21 +249,103 @@ impl Workspace {
         }
         let back = window.focused(cx);
         self.tab_list.browsing = Some((None, back));
-        let tabs = self.listed_tabs(cx);
-        let start = tabs.iter().find(|tab| tab.shown).or(tabs.first());
-        self.highlight_tab(start.map(|tab| tab.id), cx);
+        let rows = self.navigable_rows(cx);
+        let shown_tab = self.tab().map(|tab| tab.id);
+        let start = rows
+            .iter()
+            .position(|row| matches!(row, NavRow::Tab { id } if Some(*id) == shown_tab))
+            .or_else(|| {
+                rows.iter().position(
+                    |row| matches!(row, NavRow::Workspace(index) if *index == self.current),
+                )
+            })
+            .or_else(|| (!rows.is_empty()).then_some(0));
+        let key = start.map(|ix| rows[ix].key());
+        self.highlight_row(key, start, cx);
         self.tab_list.focus.focus(window, cx);
     }
 
-    /// The tabs on screen, in the order the Accordion draws them.
-    fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
+    /// Every actionable row of the expanded navigator, in drawn order.
+    pub(super) fn navigable_rows(&self, cx: &App) -> Vec<NavRow> {
         let searching = self.searching(cx);
-        self.sidebar_project_sections()
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        let detached = self.detached_sessions(cx);
+        let mut spaces = self.sidebar_spaces(cx);
+        for space in &mut spaces {
+            space.tabs = self.accordion_tab_count(space.index, cx);
+        }
+        let mut rows = vec![NavRow::CommandCenter];
+        let sections = self.sidebar_project_sections();
+        for section in &sections {
+            let members = self.section_members(section, searching);
+            let listed = members
+                .iter()
+                .filter_map(|&index| {
+                    let space = &spaces[index];
+                    let tabs = self.accordion_tabs(index, cx);
+                    let named = space.name.to_lowercase().contains(&query);
+                    let sessions: Vec<&Detached> = detached
+                        .iter()
+                        .filter(|d| d.placement == Placement::Workspace(index))
+                        .filter(|d| {
+                            !searching || named || d.at.title.to_lowercase().contains(&query)
+                        })
+                        .collect();
+                    (!searching || !tabs.is_empty() || !sessions.is_empty() || named)
+                        .then_some((space, tabs, sessions))
+                })
+                .collect::<Vec<_>>();
+            for (space, tabs, sessions) in listed {
+                rows.push(NavRow::Workspace(space.index));
+                let open = searching || self.sidebar_space_listed(space.index);
+                if !open {
+                    continue;
+                }
+                for tab in &tabs {
+                    rows.push(NavRow::Tab { id: tab.id });
+                    if tab.panes > 1 {
+                        rows.extend(self.split_nav_rows(tab, cx));
+                    }
+                }
+                for session in sessions {
+                    rows.push(NavRow::Session {
+                        at: session.at.clone(),
+                    });
+                }
+            }
+        }
+        for d in detached
             .iter()
-            .flat_map(|section| self.section_members(section, searching))
-            .copied()
-            .filter(|space| searching || self.sidebar_space_listed(*space))
-            .flat_map(|space| self.accordion_tabs(space, cx))
+            .filter(|d| d.placement == Placement::Elsewhere)
+            .filter(|d| query.is_empty() || d.at.title.to_lowercase().contains(&query))
+        {
+            rows.push(NavRow::Session { at: d.at.clone() });
+        }
+        rows.extend(self.bots_nav_rows(THIS_MACHINE, &query, cx));
+        rows.extend(self.machines_nav_rows(cx));
+        rows
+    }
+
+    /// The split pane rows under a tab, as [`Self::split_sidebar_rows`] draws them.
+    fn split_nav_rows(&self, tab: &TabEntry, cx: &App) -> Vec<NavRow> {
+        let state = &self.spaces[tab.space].tabs[tab.index].state;
+        let panes: Vec<Option<PaneId>> = match state {
+            TabState::Built { tree, .. } => tree
+                .leaves()
+                .into_iter()
+                .filter_map(|id| self.panes.contains_key(&id).then_some(Some(id)))
+                .collect(),
+            TabState::Unbuilt(saved) => saved.layout.leaves().iter().map(|_| None).collect(),
+        };
+        let _ = cx;
+        panes
+            .into_iter()
+            .enumerate()
+            .map(|(index, pane)| NavRow::Split {
+                tab: tab.id,
+                pane,
+                index,
+            })
             .collect()
     }
 
@@ -193,42 +371,156 @@ impl Workspace {
         self.sidebar_space_open(index) || (self.tab_list.browsing() && index == self.current)
     }
 
-    fn highlight_tab(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
-        if let Some((tab, _)) = &mut self.tab_list.browsing {
-            *tab = id;
+    fn highlight_row(&mut self, key: Option<String>, ix: Option<usize>, cx: &mut Context<Self>) {
+        if let Some((row, _)) = &mut self.tab_list.browsing {
+            *row = key;
+            self.tab_list.highlight_ix = ix;
             self.tab_list.reveal.set(true);
             cx.notify();
         }
     }
 
-    /// Every listed tab can be highlighted, so `step` gets the highlighted
+    /// Every navigable row can be highlighted, so `step` gets the highlighted
     /// position and the last one, and clamps at the ends.
     fn move_highlight(
         &mut self,
         step: impl Fn(Option<usize>, usize) -> usize,
         cx: &mut Context<Self>,
     ) {
-        let tabs = self.listed_tabs(cx);
+        let rows = self.navigable_rows(cx);
         let at = self.tab_list.highlighted();
-        let at = tabs.iter().position(|tab| Some(tab.id) == at);
-        let next = tabs
-            .len()
-            .checked_sub(1)
-            .map(|last| tabs[step(at, last)].id);
-        self.highlight_tab(next, cx);
+        let at = at
+            .as_deref()
+            .and_then(|key| rows.iter().position(|row| row.key() == key));
+        let next = rows.len().checked_sub(1).map(|last| {
+            let ix = step(at, last);
+            (rows[ix].key(), ix)
+        });
+        match next {
+            Some((key, ix)) => self.highlight_row(Some(key), Some(ix), cx),
+            None => self.highlight_row(None, None, cx),
+        }
+    }
+
+    /// When the highlighted row disappears (a fold, a search), keep the
+    /// keyboard on the nearest row left, else the shown tab or workspace.
+    fn settle_highlight(&mut self, cx: &App) {
+        if self.tab_list.browsing.is_none() {
+            return;
+        }
+        let Some(current) = self.tab_list.highlighted() else {
+            return;
+        };
+        let rows = self.navigable_rows(cx);
+        if let Some(ix) = rows.iter().position(|row| row.key() == current) {
+            self.tab_list.highlight_ix = Some(ix);
+            return;
+        }
+        let next_ix = self
+            .tab_list
+            .highlight_ix
+            .map(|ix| ix.min(rows.len().saturating_sub(1)))
+            .or_else(|| {
+                let shown = self.tab().map(|tab| tab.id);
+                rows.iter()
+                    .position(|row| matches!(row, NavRow::Tab { id } if Some(*id) == shown))
+                    .or_else(|| {
+                        rows.iter().position(
+                            |row| matches!(row, NavRow::Workspace(index) if *index == self.current),
+                        )
+                    })
+                    .or_else(|| (!rows.is_empty()).then_some(0))
+            });
+        let next = next_ix.and_then(|ix| rows.get(ix)).map(NavRow::key);
+        if let Some((row, _)) = &mut self.tab_list.browsing {
+            *row = next;
+            self.tab_list.highlight_ix = next_ix;
+            self.tab_list.reveal.set(true);
+        }
     }
 
     fn open_highlighted(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.tab_list.highlighted();
-        let Some(tab) = self
-            .listed_tabs(cx)
-            .into_iter()
-            .find(|tab| Some(tab.id) == at)
-        else {
+        let Some(key) = self.tab_list.highlighted() else {
             return;
         };
-        self.tab_list.browsing = None;
-        self.go_to_tab(tab.id, window, cx);
+        let Some(row) = self
+            .navigable_rows(cx)
+            .into_iter()
+            .find(|row| row.key() == key)
+        else {
+            self.settle_highlight(cx);
+            return;
+        };
+        match row {
+            NavRow::CommandCenter => self.show_command_center(window, cx),
+            NavRow::Workspace(index) => self.select_workspace(index, window, cx),
+            NavRow::Tab { id } => {
+                self.tab_list.browsing = None;
+                self.tab_list.highlight_ix = None;
+                self.go_to_tab(id, window, cx);
+            }
+            NavRow::Split { tab, pane, index } => {
+                self.activate_split_row(tab, index, pane, window, cx);
+            }
+            NavRow::Session { at } => {
+                self.on_open_remote_session(&OpenSession(at), window, cx);
+            }
+            NavRow::RemoteFolder { key } => {
+                if !self.searching(cx) {
+                    if !self.remote_closed.remove(&key) {
+                        self.remote_closed.insert(key);
+                    }
+                    cx.notify();
+                }
+            }
+            NavRow::Machine { fingerprint } => {
+                self.selected_machine = match self.selected_machine.take() {
+                    Some(was) if was == fingerprint => None,
+                    _ => Some(fingerprint),
+                };
+                cx.notify();
+            }
+            NavRow::MachineSpace { machine, root } => {
+                self.activate_machine_space_row(&machine, &root, cx);
+            }
+            NavRow::OpenTerminal { pane } => {
+                self.activate_open_terminal_row(pane, window, cx);
+            }
+            NavRow::DetachedTerminal { machine, terminal } => {
+                self.open_relay_terminal(
+                    &machine,
+                    StartTerminal::Attach(terminal),
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            NavRow::Bot { target, bot } => {
+                self.toggle_bot(&(target, bot), cx);
+            }
+            NavRow::Assignment {
+                target,
+                bot,
+                assignment,
+            } => {
+                self.activate_assignment(&(target, bot), &assignment, window, cx);
+            }
+            NavRow::ShowAll { target, bot } => {
+                self.bots.show_all.insert((target, bot));
+                cx.notify();
+            }
+            NavRow::NewAssignment { target, bot } => {
+                let key = (target, bot);
+                let can = crate::features::bots::machine(&key.0, cx)
+                    .is_some_and(|m| m.assignments_online());
+                if can {
+                    self.open_composer(&key, window, cx);
+                }
+            }
+        }
+        if self.tab_list.browsing() {
+            self.settle_highlight(cx);
+        }
     }
 
     /// Show a tab of any workspace. Nothing happens when it closed meanwhile.
@@ -287,6 +579,7 @@ impl Workspace {
 
     fn cancel_browsing(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, back)) = self.tab_list.browsing.take() {
+            self.tab_list.highlight_ix = None;
             match back {
                 Some(back) => back.focus(window, cx),
                 None => self.focus_active(window, cx),
@@ -308,8 +601,11 @@ impl Workspace {
         }
         if !self.tab_list.focus.is_focused(window) {
             self.tab_list.browsing = None;
+            self.tab_list.highlight_ix = None;
         } else if !drawn {
             self.cancel_browsing(&Cancel, window, cx);
+        } else {
+            self.settle_highlight(cx);
         }
     }
 
@@ -346,8 +642,12 @@ impl Workspace {
             .on_action(cx.listener(Self::cancel_browsing))
     }
 
+    pub(in super::super) fn is_nav_highlighted(&self, key: &str) -> bool {
+        self.tab_list.highlighted_key() == Some(key)
+    }
+
     pub(super) fn is_tab_highlighted(&self, id: usize) -> bool {
-        self.tab_list.highlighted() == Some(id)
+        self.is_nav_highlighted(&NavRow::Tab { id }.key())
     }
 
     /// An invisible layer over the highlighted row that scrolls the list just
@@ -487,24 +787,30 @@ impl Workspace {
         }));
     }
 
-    /// The row of workspace `space` first scrolls into its own tab list, then
-    /// the whole list scrolls to that.
-    pub(super) fn reveal_highlight(&self, space: usize) -> impl IntoElement {
+    /// The highlighted row of workspace `space` first scrolls into its own
+    /// tab list, then the whole list scrolls to that.
+    pub(in super::super) fn reveal_highlight(&self, space: Option<usize>) -> impl IntoElement {
         let (scroll, reveal) = (self.tab_list.scroll.clone(), self.tab_list.reveal.clone());
-        let group = self.tab_list.group_scroll(space);
+        let group = space.map(|space| self.tab_list.group_scroll(space));
         canvas(
             move |mut row, window, _| {
                 if !reveal.take() {
                     return;
                 }
                 let mut moved = false;
-                for list in [&group, &scroll] {
-                    let Some(by) = reveal_by(row, list.bounds()) else {
-                        continue;
-                    };
-                    let mut offset = list.offset();
+                if let Some(group) = &group
+                    && let Some(by) = reveal_by(row, group.bounds())
+                {
+                    let mut offset = group.offset();
                     offset.y += by;
-                    list.set_offset(offset);
+                    group.set_offset(offset);
+                    row.origin.y += by;
+                    moved = true;
+                }
+                if let Some(by) = reveal_by(row, scroll.bounds()) {
+                    let mut offset = scroll.offset();
+                    offset.y += by;
+                    scroll.set_offset(offset);
                     row.origin.y += by;
                     moved = true;
                 }
@@ -534,11 +840,17 @@ pub(super) fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pix
 #[cfg(test)]
 mod tests {
     use super::super::super::view::tests::workspace_window;
+    use super::super::machines::launcher_tests::{next_record, redraw_until};
     use super::*;
     use crate::features::palette::PaletteView;
+    use crate::features::remote::{self, SavedMachine};
     // `super::*` brings gpui's `test` too.
     use core::prelude::v1::test;
+    use gentle_core::remote_machines::SshAddress;
     use gpui_kit::{TestAppContext, VisualTestContext};
+    use pi_rpc::remote::relay::{self as wire, BotDefinition, BotSpec, SessionInfo};
+    use pi_rpc::remote::{Connection, Stream};
+    use serde_json::{Value, json};
 
     /// A pane that holds the keyboard, as the real ones do.
     struct Pane(FocusHandle);
@@ -564,6 +876,7 @@ mod tests {
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
             crate::features::files::init(cx);
+            remote::load(None, None, false, cx);
             bind_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-alt-w", BrowseTabs, None),
@@ -768,7 +1081,13 @@ mod tests {
         draw(cx);
         let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
             ws.read_with(cx, |ws, cx| {
-                ws.listed_tabs(cx).iter().map(|t| t.id).collect::<Vec<_>>()
+                ws.navigable_rows(cx)
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        NavRow::Tab { id } => Some(id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
             })
         };
         // Stored A1, solo, A2; drawn A1, A2 under group A, then solo.
@@ -994,8 +1313,77 @@ mod tests {
         ws.read_with(cx, |ws, _| ws.tab().unwrap().id)
     }
 
-    fn highlighted(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<usize> {
+    fn highlighted(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
         ws.read_with(cx, |ws, _| ws.tab_list.highlighted())
+    }
+
+    const STUDIO: &str = "ssh://me@studio";
+    const BOT: &str = "0000000000000001";
+
+    fn ipc() -> (Connection, Connection) {
+        let (desktop, relay) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            Connection::plain(Stream::Unix(desktop), "relay".into()).unwrap(),
+            Connection::plain(Stream::Unix(relay), "desktop".into()).unwrap(),
+        )
+    }
+
+    /// `saved` connected with `hello`, over a fresh relay connection.
+    fn attach(cx: &mut VisualTestContext, saved: &SavedMachine, hello: &Value) -> Connection {
+        let (placeholder, _peer) = ipc();
+        let (desktop, relay) = ipc();
+        cx.update(|_, cx| {
+            remote::serve_machine(saved.clone(), placeholder, hello, Vec::new(), cx);
+            remote::reconnect(&saved.fingerprint, Some(desktop), hello, cx);
+        });
+        relay
+    }
+
+    /// Answer `target`'s bot list with `bots`.
+    fn listed_bots(
+        cx: &mut VisualTestContext,
+        relay: &Connection,
+        target: &str,
+        bots: &[BotDefinition],
+    ) {
+        let request = loop {
+            let record = next_record(cx, relay);
+            if record["type"] == "bot_list" {
+                break record;
+            }
+        };
+        relay
+            .send(&wire::bots(request["id"].as_str().unwrap(), bots))
+            .unwrap();
+        redraw_until(cx, |cx| {
+            cx.update(|_, cx| {
+                crate::features::bots::machine(target, cx)
+                    .is_some_and(|machine| machine.bots.listed.is_some())
+            })
+        });
+    }
+
+    fn bot_definition(id: &str, name: &str, cwd: &str) -> BotDefinition {
+        BotDefinition {
+            id: id.into(),
+            spec: BotSpec {
+                name: name.into(),
+                instructions: "Review the notes".into(),
+                cwd: cwd.into(),
+            },
+        }
+    }
+
+    fn tab_row(id: usize) -> Option<String> {
+        Some(NavRow::Tab { id }.key())
+    }
+
+    fn workspace_row(index: usize) -> Option<String> {
+        Some(NavRow::Workspace(index).key())
+    }
+
+    fn command_center_row() -> Option<String> {
+        Some(NavRow::CommandCenter.key())
     }
 
     /// Arrows cross workspaces without opening or building a tab, Esc gives
@@ -1006,18 +1394,20 @@ mod tests {
         let cx = &mut cx;
         let before = cx.update(|window, cx| window.focused(cx));
         press(cx, "ctrl-alt-w");
-        assert_eq!(highlighted(&ws, cx), Some(11));
+        assert_eq!(highlighted(&ws, cx), tab_row(11));
         press(cx, "up");
-        assert_eq!(highlighted(&ws, cx), Some(11));
-        press(cx, "down down");
-        assert_eq!(highlighted(&ws, cx), Some(21));
+        assert_eq!(highlighted(&ws, cx), workspace_row(0));
+        press(cx, "up");
+        assert_eq!(highlighted(&ws, cx), command_center_row());
+        press(cx, "down down down down down");
+        assert_eq!(highlighted(&ws, cx), tab_row(21));
         assert_eq!(shown(&ws, cx), 11);
         ws.read_with(cx, |ws, _| assert!(!ws.spaces[1].tabs[0].is_built()));
         press(cx, "escape");
         assert_eq!(highlighted(&ws, cx), None);
         assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
 
-        press(cx, "ctrl-alt-w down down enter");
+        press(cx, "ctrl-alt-w down down down enter");
         assert_eq!(shown(&ws, cx), 21);
         ws.read_with(cx, |ws, _| {
             assert_eq!(ws.current, 1);
@@ -1029,24 +1419,231 @@ mod tests {
         assert_eq!(shown(&ws, cx), 22);
     }
 
+    /// Down walks every actionable row kind in drawn order, including bots
+    /// and another machine's rows, and Enter does what a click does on each.
+    #[::gpui::test]
+    fn walk_every_row_kind_and_enter_activates(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        cx.executor().allow_parking();
+        let local = attach(
+            cx,
+            &SavedMachine::this_machine(),
+            &json!({
+                "botDefinitions": true,
+                "botAssignments": true,
+                "botAssignmentRuns": true,
+            }),
+        );
+        listed_bots(
+            cx,
+            &local,
+            THIS_MACHINE,
+            &[bot_definition(BOT, "Notes", "/srv")],
+        );
+        let studio = SavedMachine::over_ssh(&SshAddress::parse(STUDIO).unwrap());
+        let (placeholder, _peer) = ipc();
+        let inside = SessionInfo {
+            cwd: Some("/srv/app".into()),
+            ..SessionInfo::named("inside", "Inside")
+        };
+        cx.update(|_, cx| {
+            remote::serve_machine(studio.clone(), placeholder, &json!({}), vec![inside], cx);
+        });
+        ws.update(cx, |ws, cx| {
+            ws.add_machine_space(&studio.fingerprint, "/srv/app", cx)
+        });
+        redraw_until(cx, |cx| {
+            cx.debug_bounds("machine-workspace-0-0").is_some()
+                && cx.debug_bounds("sidebar-remote-session-0-w0-0").is_some()
+                && cx
+                    .debug_bounds(Box::leak(
+                        format!("bot-{THIS_MACHINE}-{BOT}").into_boxed_str(),
+                    ))
+                    .is_some()
+        });
+
+        let bot_key = Some(
+            NavRow::Bot {
+                target: THIS_MACHINE.into(),
+                bot: BOT.into(),
+            }
+            .key(),
+        );
+        let machine_key = Some(
+            NavRow::Machine {
+                fingerprint: studio.fingerprint.clone(),
+            }
+            .key(),
+        );
+        let space_key = Some(
+            NavRow::MachineSpace {
+                machine: studio.fingerprint.clone(),
+                root: "/srv/app".into(),
+            }
+            .key(),
+        );
+        let at = SessionRef {
+            machine: studio.fingerprint.clone(),
+            machine_name: studio.name.clone(),
+            session: "inside".into(),
+            title: "Inside".into(),
+        };
+        let session_key = Some(NavRow::Session { at }.key());
+        let expected = vec![
+            NavRow::CommandCenter.key(),
+            NavRow::Workspace(0).key(),
+            NavRow::Tab { id: 11 }.key(),
+            NavRow::Tab { id: 12 }.key(),
+            NavRow::Workspace(1).key(),
+            NavRow::Tab { id: 21 }.key(),
+            NavRow::Tab { id: 22 }.key(),
+            NavRow::Bot {
+                target: THIS_MACHINE.into(),
+                bot: BOT.into(),
+            }
+            .key(),
+            NavRow::Machine {
+                fingerprint: studio.fingerprint.clone(),
+            }
+            .key(),
+            space_key.clone().unwrap(),
+            session_key.clone().unwrap(),
+        ];
+        ws.read_with(cx, |ws, cx| {
+            let rows: Vec<String> = ws.navigable_rows(cx).iter().map(NavRow::key).collect();
+            assert_eq!(rows, expected);
+        });
+
+        // Workspace row: Enter selects that workspace.
+        press(cx, "ctrl-alt-w up");
+        assert_eq!(highlighted(&ws, cx), workspace_row(0));
+        press(cx, "down down down");
+        assert_eq!(highlighted(&ws, cx), workspace_row(1));
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(ws.current, 1);
+            assert!(!ws.tab_list.browsing());
+        });
+
+        // Tab row: Enter opens the tab across the list.
+        press(cx, "ctrl-alt-w down");
+        assert_eq!(highlighted(&ws, cx), tab_row(22));
+        press(cx, "enter");
+        assert_eq!(shown(&ws, cx), 22);
+        ws.read_with(cx, |ws, _| assert!(!ws.tab_list.browsing()));
+
+        // Bot row: Enter expands and collapses it, keeping the highlight.
+        press(cx, "ctrl-alt-w down");
+        assert_eq!(highlighted(&ws, cx), bot_key);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert!(
+                ws.bots
+                    .expanded
+                    .contains(&(THIS_MACHINE.to_string(), BOT.to_string()))
+            );
+        });
+        assert_eq!(highlighted(&ws, cx), bot_key);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert!(
+                !ws.bots
+                    .expanded
+                    .contains(&(THIS_MACHINE.to_string(), BOT.to_string()))
+            );
+        });
+
+        // Machine row: Enter selects and unselects it.
+        press(cx, "down");
+        assert_eq!(highlighted(&ws, cx), machine_key);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.selected_machine.as_deref(),
+                Some(studio.fingerprint.as_str())
+            );
+        });
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| assert_eq!(ws.selected_machine, None));
+
+        // Machine workspace: Enter folds and unfolds its sessions.
+        press(cx, "down");
+        assert_eq!(highlighted(&ws, cx), space_key);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, cx| {
+            assert!(
+                !ws.machine_spaces
+                    .find(&studio.fingerprint, "/srv/app")
+                    .unwrap()
+                    .sidebar_expanded
+            );
+            assert!(
+                !ws.navigable_rows(cx)
+                    .iter()
+                    .any(|row| matches!(row, NavRow::Session { .. }))
+            );
+        });
+        assert_eq!(highlighted(&ws, cx), space_key);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert!(
+                ws.machine_spaces
+                    .find(&studio.fingerprint, "/srv/app")
+                    .unwrap()
+                    .sidebar_expanded
+            );
+        });
+
+        // Machine session: Enter opens its tab.
+        press(cx, "down");
+        assert_eq!(highlighted(&ws, cx), session_key);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, cx| {
+            assert!(
+                ws.remote_session_pane(&studio.fingerprint, "inside", cx)
+                    .is_some()
+            );
+        });
+    }
+
+    /// A search that hides the highlighted row keeps the keyboard on the
+    /// nearest row left rather than dropping the highlight.
+    #[::gpui::test]
+    fn highlight_falls_back_when_its_row_disappears(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        press(cx, "ctrl-alt-w down");
+        assert_eq!(highlighted(&ws, cx), tab_row(12));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("no such tab", window, cx))
+            })
+        });
+        draw(cx);
+        assert_eq!(highlighted(&ws, cx), command_center_row());
+        ws.read_with(cx, |ws, _| assert!(ws.tab_list.browsing()));
+    }
+
     /// j and k move only with the Vim keys on.
     #[::gpui::test]
     fn vim_keys_are_opt_in(cx: &mut TestAppContext) {
         let (ws, mut cx) = fixture(cx);
         let cx = &mut cx;
         press(cx, "ctrl-alt-w j");
-        assert_eq!(highlighted(&ws, cx), Some(11));
+        assert_eq!(highlighted(&ws, cx), tab_row(11));
         cx.update(|_, cx| crate::shared::vim_keys::set_for_test(true, cx));
         ws.update(cx, |_, cx| cx.notify());
         draw(cx);
         press(cx, "j");
-        assert_eq!(highlighted(&ws, cx), Some(12));
+        assert_eq!(highlighted(&ws, cx), tab_row(12));
         press(cx, "shift-g");
-        assert_eq!(highlighted(&ws, cx), Some(22));
+        assert_eq!(highlighted(&ws, cx), tab_row(22));
         press(cx, "k");
-        assert_eq!(highlighted(&ws, cx), Some(21));
+        assert_eq!(highlighted(&ws, cx), tab_row(21));
         press(cx, "g g");
-        assert_eq!(highlighted(&ws, cx), Some(11));
+        assert_eq!(highlighted(&ws, cx), command_center_row());
     }
 
     /// The shown workspace, folded, opens only while browsing; a folded one
@@ -1060,11 +1657,20 @@ mod tests {
                 .iter_mut()
                 .for_each(|s| s.sidebar_expanded = false)
         });
-        press(cx, "ctrl-alt-w down down");
-        assert_eq!(highlighted(&ws, cx), Some(12));
-        ws.read_with(cx, |ws, _| {
+        press(cx, "ctrl-alt-w down");
+        assert_eq!(highlighted(&ws, cx), tab_row(12));
+        ws.read_with(cx, |ws, cx| {
             assert!(ws.sidebar_space_listed(0));
             assert!(!ws.sidebar_space_listed(1));
+            let tabs: Vec<usize> = ws
+                .navigable_rows(cx)
+                .into_iter()
+                .filter_map(|row| match row {
+                    NavRow::Tab { id } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tabs, vec![11, 12]);
         });
         press(cx, "escape");
         ws.read_with(cx, |ws, _| {
@@ -1087,7 +1693,7 @@ mod tests {
             ws.collapsed_project_groups = vec!["G".into()];
         });
         press(cx, "ctrl-alt-w");
-        assert_eq!(highlighted(&ws, cx), Some(11));
+        assert_eq!(highlighted(&ws, cx), tab_row(11));
         press(cx, "enter");
         ws.read_with(cx, |ws, _| assert_eq!(ws.current, 0));
         assert_eq!(shown(&ws, cx), 11);
@@ -1229,7 +1835,7 @@ mod tests {
         assert!(ws.read_with(cx, |ws, _| ws.leader.is_some()));
         press(cx, "w");
         press(cx, "down");
-        assert_eq!(highlighted(&ws, cx), Some(12));
+        assert_eq!(highlighted(&ws, cx), tab_row(12));
         press(cx, "escape");
         assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
     }

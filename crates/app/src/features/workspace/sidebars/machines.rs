@@ -69,6 +69,12 @@ type Listed = (
     bool,
 );
 
+struct ListedMachines {
+    query: String,
+    searching: bool,
+    machines: Vec<Listed>,
+}
+
 impl Workspace {
     fn relay_terminal<'a>(&self, pane: PaneId, cx: &'a App) -> Option<(&'a str, &'a TerminalView)> {
         let terminal = self.panes.get(&pane)?.terminal_view()?.read(cx);
@@ -91,9 +97,9 @@ impl Workspace {
         })
     }
 
-    /// The Machines section, while another machine is saved; while
-    /// searching, only the machines and sessions that match.
-    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// The machines and listings the section draws, while another machine is
+    /// saved; while searching, only the machines and sessions that match.
+    fn listed_machines(&self, cx: &App) -> Option<ListedMachines> {
         let state = remote::get(cx)?;
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -180,7 +186,22 @@ impl Workspace {
         if machines.is_empty() {
             return None;
         }
-        let searching = !query.is_empty();
+        Some(ListedMachines {
+            searching: !query.is_empty(),
+            query,
+            machines,
+        })
+    }
+
+    /// The Machines section, while another machine is saved; while
+    /// searching, only the machines and sessions that match.
+    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let ListedMachines {
+            query,
+            searching,
+            machines,
+        } = self.listed_machines(cx)?;
+        let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
         let shown: Vec<String> = machines
             .iter()
             .map(|(saved, ..)| saved.fingerprint.clone())
@@ -306,6 +327,7 @@ impl Workspace {
                         at,
                         session.status,
                         None,
+                        None,
                         cx,
                     ));
                 }
@@ -317,6 +339,7 @@ impl Workspace {
                     format!("{ix}-loose-{n}"),
                     at,
                     session.status,
+                    None,
                     None,
                     cx,
                 ));
@@ -349,6 +372,109 @@ impl Workspace {
         Some(section)
     }
 
+    /// Every actionable row of the Machines section, in drawn order.
+    pub(super) fn machines_nav_rows(&self, cx: &App) -> Vec<NavRow> {
+        let Some(ListedMachines {
+            query,
+            searching,
+            machines,
+        }) = self.listed_machines(cx)
+        else {
+            return Vec::new();
+        };
+        let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
+        let mut rows = Vec::new();
+        for (
+            saved,
+            connection,
+            _total,
+            listing,
+            _can_terminal,
+            _inventory_known,
+            _terminals_error,
+            ignore_case,
+        ) in machines
+        {
+            let unfolded = searching || !self.machine_spaces.folded.contains(&saved.fingerprint);
+            rows.push(NavRow::Machine {
+                fingerprint: saved.fingerprint.clone(),
+            });
+            if !unfolded {
+                continue;
+            }
+            let search = (query.as_str(), found(&saved.name));
+            let (
+                views,
+                MachineList {
+                    sessions,
+                    open,
+                    detached,
+                },
+            ) = self.machine_space_views(&saved, &connection, listing, search, cx);
+            for view in views {
+                let machine = view.space.machine.clone();
+                let root = view.space.root.clone();
+                rows.push(NavRow::MachineSpace {
+                    machine: machine.clone(),
+                    root,
+                });
+                if view.open && !view.bare {
+                    for session in &view.inside.sessions {
+                        rows.push(NavRow::Session {
+                            at: session.at(&saved),
+                        });
+                    }
+                    for (pane, _) in &view.inside.open {
+                        rows.push(NavRow::OpenTerminal { pane: *pane });
+                    }
+                    for info in &view.inside.detached {
+                        rows.push(NavRow::DetachedTerminal {
+                            machine: machine.clone(),
+                            terminal: info.terminal.clone(),
+                        });
+                    }
+                }
+            }
+            let (folders, loose) = machines::group_by_folder(
+                sessions
+                    .into_iter()
+                    .map(|session| (session.cwd.clone(), session))
+                    .collect(),
+                ignore_case,
+            );
+            for group in folders {
+                let key = format!("{}\u{1}{}", saved.fingerprint, group.folder.key);
+                let folder_open = searching || !self.remote_closed.contains(&key);
+                rows.push(NavRow::RemoteFolder { key: key.clone() });
+                if !folder_open {
+                    continue;
+                }
+                for session in group.sessions {
+                    rows.push(NavRow::Session {
+                        at: session.at(&saved),
+                    });
+                }
+            }
+            for session in loose {
+                rows.push(NavRow::Session {
+                    at: session.at(&saved),
+                });
+            }
+            for (pane, _) in open {
+                rows.push(NavRow::OpenTerminal { pane });
+            }
+            for info in detached {
+                rows.push(NavRow::DetachedTerminal {
+                    machine: saved.fingerprint.clone(),
+                    terminal: info.terminal,
+                });
+            }
+            let bot_query = if found(&saved.name) { "" } else { &query };
+            rows.extend(self.bots_nav_rows(&saved.fingerprint, bot_query, cx));
+        }
+        rows
+    }
+
     /// A relay terminal open in pane `pane`, titled `title`: a click shows
     /// it, or attaches it again when its connection dropped.
     pub(super) fn open_terminal_row(
@@ -369,32 +495,52 @@ impl Workspace {
             cx,
         )
         .debug_selector(|| "open-relay-terminal".into())
+        .when(
+            self.is_nav_highlighted(&NavRow::OpenTerminal { pane }.key()),
+            |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            },
+        )
         .map(|d| match dragged {
             Some((owner, item)) => Self::drag_machine_item(d, owner, item, title),
             None => d,
         })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            let attach = this.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
-                if !terminal.can_reattach() {
-                    return None;
-                }
-                remote::get(cx)?
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
-                    .terminals
-                    .as_ref()?
-                    .iter()
-                    .find(|info| terminal.follows_terminal(owner, &info.terminal))
-                    .map(|info| (owner.to_owned(), info.terminal.clone()))
-            });
-            if let Some((owner, id)) = attach {
-                this.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
-            } else {
-                this.reveal_pane(pane, window, cx);
-            }
-        }))
+        .on_click(
+            cx.listener(move |this, _, window, cx| {
+                this.activate_open_terminal_row(pane, window, cx)
+            }),
+        )
         .test_support()
+    }
+
+    /// A click on a relay terminal row: attaches it again when its
+    /// connection dropped, else shows its pane.
+    pub(super) fn activate_open_terminal_row(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let attach = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
+            if !terminal.can_reattach() {
+                return None;
+            }
+            remote::get(cx)?
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
+                .terminals
+                .as_ref()?
+                .iter()
+                .find(|info| terminal.follows_terminal(owner, &info.terminal))
+                .map(|info| (owner.to_owned(), info.terminal.clone()))
+        });
+        if let Some((owner, id)) = attach {
+            self.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
+        } else {
+            self.reveal_pane(pane, window, cx);
+        }
     }
 
     /// This machine's sessions no tab holds, each with where it lists, in
@@ -552,12 +698,14 @@ impl Workspace {
         // Folded, its sessions' most urgent state stays visible on the row.
         let tone = tone.filter(|_| !open);
         let indicator = super::tone_status(tone, cx.reduce_motion());
+        let nav_key = NavRow::RemoteFolder { key: key.clone() }.key();
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
             .role(Role::Button)
             .aria_label(folder.name.clone())
             .aria_description(super::folder_description(&folder.path, tone, cx))
             .aria_expanded(open)
+            .relative()
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -567,6 +715,10 @@ impl Workspace {
             .rounded_md()
             .cursor_pointer()
             .hover(|d| d.bg(ui::surface_hover()))
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
@@ -612,11 +764,16 @@ impl Workspace {
 
     /// One of this machine's detached sessions as a row.
     pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> impl IntoElement {
+        let reveal_space = match d.placement {
+            Placement::Workspace(index) => Some(index),
+            _ => None,
+        };
         self.remote_session_row(
             format!("here-{}", d.at.session),
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
+            reveal_space,
             cx,
         )
     }
@@ -698,6 +855,10 @@ impl Workspace {
         let can_start = *connection == MachineState::Connected;
         let fingerprint = saved.fingerprint.clone();
         let machine_name = saved.name.clone();
+        let nav_key = NavRow::Machine {
+            fingerprint: saved.fingerprint.clone(),
+        }
+        .key();
         h_flex()
             .id(("sidebar-machine", ix))
             .role(Role::Button)
@@ -705,6 +866,7 @@ impl Workspace {
             .when_some(state, |d, state| d.aria_description(state))
             .aria_toggled(selected.into())
             .debug_selector(|| format!("sidebar-machine-{ix}"))
+            .relative()
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -715,6 +877,10 @@ impl Workspace {
             .cursor_pointer()
             .when(selected, |d| d.bg(ui::raised()))
             .when(!selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
@@ -972,6 +1138,11 @@ impl Workspace {
     ) -> impl IntoElement {
         let fingerprint = machine.to_owned();
         let terminal = info.terminal.clone();
+        let nav_key = NavRow::DetachedTerminal {
+            machine: fingerprint.clone(),
+            terminal: terminal.clone(),
+        }
+        .key();
         let label: SharedString = format!("{} · {}", info.cwd, terminal).into();
         let id = SharedString::from(format!("detached-relay-terminal-{machine}-{terminal}"));
         let owner = fingerprint.clone();
@@ -997,6 +1168,10 @@ impl Workspace {
             cx,
         )
         .debug_selector(|| "detached-relay-terminal".into())
+        .when(self.is_nav_highlighted(&nav_key), |d| {
+            d.bg(ui::petal().opacity(0.18))
+                .child(self.reveal_highlight(None))
+        })
         .map(|d| Self::drag_machine_item(d, dragged.0, dragged.1, label))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_relay_terminal(
@@ -1024,6 +1199,7 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(label.clone())
             .aria_toggled(shown.into())
+            .relative()
             .h(rems(ROW / 16.))
             .min_w_0()
             .gap_1p5()
@@ -1086,8 +1262,10 @@ impl Workspace {
         at: SessionRef,
         status: Option<SessionStatus>,
         folder: Option<&str>,
+        reveal_space: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let nav_key = NavRow::Session { at: at.clone() }.key();
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
         let open = pane.is_some();
         let shown = pane.is_some()
@@ -1140,6 +1318,7 @@ impl Workspace {
             .aria_label(title.clone())
             .aria_toggled(shown.into())
             .flex_none()
+            .relative()
             .w_full()
             .h(rems(ROW / 16.))
             // The padding a terminal's row has, so their icons line up.
@@ -1150,6 +1329,10 @@ impl Workspace {
             .cursor_pointer()
             .when(shown, |d| d.bg(ui::raised()))
             .when(!shown, |d| d.hover(|d| d.bg(ui::surface_hover())))
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(reveal_space))
+            })
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
