@@ -28,18 +28,18 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
-use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView};
+use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
-use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView};
+use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView, resolved_open_paths};
 use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
-    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement,
+    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedMessage, SavedPane, SavedRecipient,
+    SavedState, SavedTab, SavedWorkspace, TabLayout, ToolPlacement,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -50,10 +50,14 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+mod all_sessions;
 mod badge;
 mod browser_pane;
+mod close_session;
 mod closed;
+mod command_center;
 mod commands;
+mod continue_last;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -77,12 +81,15 @@ mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+
+pub(crate) use all_sessions::SessionKey;
+pub(crate) use tab_panel::keyed_menu_item;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
 pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
 
-use menu::{OpenMenu, WorkspaceRename};
+use menu::{AddMenu, AddMenuAction, OpenMenu, SpaceMenuItem, WorkspaceRename, deferred_item};
 
 use leader::LeaderSelection;
 
@@ -109,11 +116,13 @@ actions!(
         NewTerminalPane,
         ClosePane,
         ReopenClosed,
+        ContinueLastSession,
         FocusNextPane,
         FocusPrevPane,
         ToggleSidebar,
         ToggleCompactSidebar,
         BrowseTabs,
+        ShowCommandCenter,
         OpenProviders,
         OpenSessions,
         OpenPalette,
@@ -222,6 +231,15 @@ struct Pane {
     running: bool,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// The same as last known, also while its session is out of reach.
+    asked: bool,
+    /// The agent's last finished run is of the conversation shown and isn't
+    /// `seen_run` (issue #586), as of the last [`Pane::sync_mark`].
+    done_unseen: bool,
+    /// The last finished run (`SessionView::last_finished`) seen here: the
+    /// window stores it while drawing the pane, and a failure of the agent
+    /// counts as seeing it.
+    seen_run: u64,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
     _subscriptions: Vec<Subscription>,
@@ -261,7 +279,11 @@ impl Pane {
         let title = (self.item.title)(cx);
         let (running, needs_you, todo) = self.session.as_ref().map_or((false, false, None), |s| {
             let s = s.read(cx);
-            (s.is_running(), s.needs_you(), s.todo_brief(cx))
+            let reached = !s.out_of_reach(cx);
+            if reached {
+                self.asked = s.needs_you();
+            }
+            (s.is_running(), s.needs_you() && reached, s.todo_brief(cx))
         });
         let changed = title != self.title
             || running != self.running
@@ -272,6 +294,22 @@ impl Pane {
         self.needs_you = needs_you;
         self.todo = todo;
         changed
+    }
+
+    /// Work out `done_unseen` anew; whether it changed. A session known to
+    /// have failed has no success to report, however its failure ends: only
+    /// a run it finishes later does.
+    fn sync_mark(&mut self, cx: &App) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let session = session.read(cx);
+        let (run, finished_in) = session.last_finished();
+        if session.failed(cx) {
+            self.seen_run = run;
+        }
+        let done_unseen = self.seen_run != run && finished_in == session.conversation();
+        std::mem::replace(&mut self.done_unseen, done_unseen) != done_unseen
     }
 }
 
@@ -433,8 +471,18 @@ impl Tab {
     }
 }
 
+/// A per-space identity that survives reordering and renaming while the app
+/// runs; tabs, panes and menus that look a workspace up later compare it.
+static NEXT_SPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_space_id() -> u64 {
+    NEXT_SPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One named workspace.
 struct Space {
+    /// Stable while the app runs, across reorder and rename; not saved.
+    id: u64,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -447,11 +495,13 @@ struct Space {
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
+    project_group: Option<String>,
 }
 
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
         Self {
+            id: next_space_id(),
             name,
             root,
             last_active: workspaces::now(),
@@ -460,6 +510,7 @@ impl Space {
             previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
+            project_group: None,
         }
     }
 }
@@ -485,6 +536,14 @@ struct SidebarDrag {
     owner: gpui::EntityId,
     revision: std::rc::Rc<std::cell::Cell<u64>>,
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
+}
+
+struct SidebarGitCheck {
+    source: crate::features::git::Folder,
+    next: Option<(
+        crate::features::git::Observation,
+        Vec<crate::features::git::Folder>,
+    )>,
 }
 
 impl SidebarDrag {
@@ -575,6 +634,15 @@ pub struct Workspace {
     current: usize,
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
+    /// When the Command center went on screen, while it is there
+    /// ([`Self::show_command_center`]). Never saved: every launch shows it.
+    home: Option<std::time::Instant>,
+    /// Its screen, made the first time it shows and kept: what is chosen and
+    /// written there outlives leaving it.
+    command_center: Option<(
+        Entity<crate::features::command_center::CommandCenter>,
+        Subscription,
+    )>,
     overlay: Option<(Overlay, Subscription)>,
     floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
@@ -597,6 +665,9 @@ pub struct Workspace {
         crate::features::git::Folder,
         Entity<crate::features::history::HistoryView>,
     )>,
+    /// The docked history's scope and graph mode per repository, kept across
+    /// sidebar re-mounts (workspace switches).
+    history_choices: crate::features::history::Choices,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -610,7 +681,7 @@ pub struct Workspace {
     /// Width of the right Files sidebar (px at 100 % interface size).
     files_sidebar_width: f32,
     /// The workspace whose badge picker is open, and where it opened.
-    badge_picker: Option<(usize, Point<Pixels>)>,
+    badge_picker: Option<(badge::BadgeTarget, Point<Pixels>)>,
     /// The sidebar's bots: which show their assignments, what is being
     /// typed or started, and their sheets.
     bots: crate::features::bots::Bots,
@@ -646,9 +717,9 @@ pub struct Workspace {
     /// open opens a tab, one open only once.
     canvas_outside: gentle_core::web_browsers::OutsideCanvas,
     /// The docked browser column's divider is being dragged: where the
-    /// pointer went down (x), the column's width then, and the room it
-    /// shares with the conversation.
-    browser_dock_drag: Option<(f32, f32, f32)>,
+    /// pointer went down (x), the column's width then, the room it shares
+    /// with the conversation, and the saved width then.
+    browser_dock_drag: Option<(f32, f32, f32, f32)>,
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
     browser_dock_room: Rc<stages::BrowserDockRoom>,
@@ -675,6 +746,10 @@ pub struct Workspace {
     /// show it instead of its own folder there while its focus is on that
     /// machine, until it closes or another folder is picked.
     tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
+    /// The folders of other machines the sidebar shows closed, their
+    /// machine's key then the folder's (`remote_machines::Folder::key`):
+    /// open by default, and kept for as long as the app runs.
+    remote_closed: std::collections::HashSet<String>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -685,6 +760,14 @@ pub struct Workspace {
     /// Folders last opened or closed as workspaces (canonical), most recent
     /// first; saved with the workspaces.
     recent_folders: Vec<PathBuf>,
+    collapsed_project_groups: Vec<String>,
+    /// Each project group's badge or logo, by group name.
+    project_group_styles: Vec<workspaces::ProjectGroupStyle>,
+    group_logos: badge::GroupLogos,
+    /// The inline rename field of a project group being renamed.
+    group_rename: Option<menu::GroupRename>,
+    /// Workspaces added by hand on other machines; saved with the others.
+    machine_spaces: sidebars::MachineSpaces,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -715,11 +798,17 @@ impl Workspace {
     /// A screen's field that took the keyboard can vanish when it closes
     /// (Profiles' model search when its picker closes, its name field):
     /// nothing in the window has focus then, so the screen's own handle takes
-    /// the keyboard back and Esc still reaches CloseOverlay.
+    /// the keyboard back and Esc still reaches CloseOverlay. So can the
+    /// Command center's answer field, when its question goes.
     fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.overlay.is_some() {
                 this.focus.focus(window, cx);
+            } else if this.home.is_some() && this.selected_machine.is_none() {
+                this.focus_active(window, cx);
+                // Focus moved from here draws nothing by itself, and a field
+                // takes text only once it is drawn with it.
+                window.defer(cx, |window, _| window.refresh());
             }
         })
     }
@@ -744,6 +833,7 @@ impl Workspace {
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
                 Space {
+                    id: next_space_id(),
                     name: w.name,
                     root: w.root,
                     last_active: w.last_active,
@@ -752,6 +842,7 @@ impl Workspace {
                     previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
+                    project_group: w.project_group,
                 }
             })
             .collect();
@@ -770,7 +861,10 @@ impl Workspace {
                 // on to Pi before the exit closes its stdin (GPUI caps it).
                 let mut signalled = false;
                 for session in this.sessions() {
-                    signalled |= session.read(cx).shutdown_backend();
+                    signalled |= session.update(cx, |session, _| {
+                        session.close_lent_voice();
+                        session.shutdown_backend()
+                    });
                 }
                 let settle =
                     signalled.then(|| cx.background_executor().timer(Duration::from_millis(100)));
@@ -787,6 +881,9 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
+            // A machine removed from the list takes its workspaces along, and
+            // a listed failure clears the agent's "finished" mark.
+            Self::follow_machines(cx),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -826,7 +923,12 @@ impl Workspace {
                 },
             ),
             // Back from a terminal where Gentle Shell may have been updated.
-            cx.observe_window_activation(window, |this, window, cx| this.check_shell(window, cx)),
+            // Activation also changes which pane is seen: redraw so a run
+            // that ended while the window was away clears its "done" dot.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.check_shell(window, cx);
+                cx.notify();
+            }),
         ];
         lifecycle.push(
             cx.subscribe_in(&tab_search, window, |_, _, _: &InputEvent, _, cx| {
@@ -850,6 +952,8 @@ impl Workspace {
             next_id: 0,
             tab_stamps: HashMap::new(),
             last_stamp: 0,
+            home: None,
+            command_center: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
@@ -861,6 +965,7 @@ impl Workspace {
             sidebar_agents: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
+            history_choices: Vec::new(),
             sidebar_visible: presentation.sidebar_visible,
             layout_profiles,
             tabs_sidebar_motion: Default::default(),
@@ -898,10 +1003,20 @@ impl Workspace {
             leader: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
+            remote_closed: Default::default(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
+            collapsed_project_groups: saved.collapsed_project_groups,
+            group_logos: badge::GroupLogos::restored(&saved.project_groups),
+            project_group_styles: saved.project_groups,
+            group_rename: None,
+            machine_spaces: sidebars::MachineSpaces::restored(
+                saved.machine_workspaces,
+                saved.machine_pins,
+                saved.folded_machines,
+            ),
             music,
             devices,
             focus: cx.focus_handle(),
@@ -939,10 +1054,14 @@ impl Workspace {
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
         }
+        this.restore_unsent(saved.command_center, window, cx);
         this.show_launch(folder, prompt, window, cx);
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
         }
+        // A machine removed in a run that stopped before saving without its
+        // workspaces: they go now ([`remote::Remote::forgot_machine`]).
+        this.forget_removed_machine_spaces(cx);
         this.schedule_save(cx);
         // First run: the welcome screen, from the very first frame (it looks
         // at the machine itself while its banner writes in), so the chat
@@ -1021,7 +1140,15 @@ impl Workspace {
             device,
         } = request;
         if let Some(folder) = folder {
+            // Only a folder opens nothing to type in: `gsd` typed in the
+            // floating terminal leaves the keyboard there.
+            let typed_in = (prompt.is_none() && url.is_none() && device.is_none())
+                .then(|| self.focused_floating_terminal(window, cx))
+                .flatten();
             self.show_folder(folder, window, cx);
+            if let Some(terminal) = typed_in {
+                terminal.focus(window, cx);
+            }
         }
         if let Some(prompt) = prompt {
             let root = self.root();
@@ -1069,10 +1196,49 @@ impl Workspace {
             tree.select_sidebar_tool(git, window, cx);
             tree.set_visible(visible, cx);
         });
+        // One running verification and at most one successor per source.
+        let checks = Rc::new(std::cell::RefCell::new(Vec::<SidebarGitCheck>::new()));
+        cx.subscribe(
+            &view,
+            move |this, tree, read: &crate::features::git::Observation, cx| {
+                if this.sidebar.as_ref() != Some(&tree) {
+                    return;
+                }
+                let mut folders = Vec::new();
+                for session in this.sessions() {
+                    session.update(cx, |tab, cx| {
+                        tab.observe_sidebar_git(read, cx);
+                        if let Some(cwd) = tab.sidebar_git_candidate(read, cx)
+                            && !folders.contains(&cwd)
+                        {
+                            folders.push(cwd);
+                        }
+                    });
+                }
+                let mut pending = checks.borrow_mut();
+                if let Some(active) = pending.iter_mut().find(|check| check.source == read.cwd) {
+                    active.next = Some((read.clone(), folders));
+                } else if !folders.is_empty() {
+                    pending.push(SidebarGitCheck {
+                        source: read.cwd.clone(),
+                        next: None,
+                    });
+                    drop(pending);
+                    this.verify_sidebar_git(
+                        tree.entity_id(),
+                        read.clone(),
+                        folders,
+                        checks.clone(),
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
-        self.sidebar_history = None;
+        self.drop_sidebar_history(cx);
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
@@ -1081,6 +1247,75 @@ impl Workspace {
             self.ensure_sidebar_agents(window, cx);
         }
         cx.notify();
+    }
+
+    /// Resolve each distinct candidate once, off the UI thread, without
+    /// requesting another inventory. A subfolder may now be its own repo.
+    fn verify_sidebar_git(
+        &self,
+        tree: EntityId,
+        read: crate::features::git::Observation,
+        mut folders: Vec<crate::features::git::Folder>,
+        checks: Rc<std::cell::RefCell<Vec<SidebarGitCheck>>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let (read, folders) = cx
+                .background_executor()
+                .spawn(async move {
+                    folders.retain(|cwd| read.still_covers(cwd));
+                    (read, folders)
+                })
+                .await;
+            let next = {
+                let mut pending = checks.borrow_mut();
+                let Some(index) = pending.iter().position(|check| check.source == read.cwd) else {
+                    return;
+                };
+                let next = pending[index].next.take();
+                if next
+                    .as_ref()
+                    .is_none_or(|(_, candidates)| candidates.is_empty())
+                {
+                    pending.swap_remove(index);
+                }
+                next
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar.as_ref().is_none_or(|s| s.entity_id() != tree) {
+                    return;
+                }
+                // Never reuse a folder check for a newer observation. The
+                // folder can become a nested repo between the two polls.
+                if let Some((newer, candidates)) = &next {
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    this.verify_sidebar_git(tree, newer.clone(), candidates.clone(), checks, cx);
+                    if !read.same_inventory(newer) {
+                        return;
+                    }
+                }
+                if folders.is_empty() || !read.matches_backend(&read.cwd) {
+                    return;
+                }
+                for session in this.sessions() {
+                    let Some(cwd) = session.read(cx).sidebar_git_candidate(&read, cx) else {
+                        continue;
+                    };
+                    if folders.contains(&cwd)
+                        && next
+                            .as_ref()
+                            .is_none_or(|(_, candidates)| candidates.contains(&cwd))
+                    {
+                        let mut verified = read.clone();
+                        verified.cwd = cwd;
+                        session.update(cx, |tab, cx| tab.observe_sidebar_git(&verified, cx));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Point the sidebar's Changes and Branches at the focused tab's folder
@@ -1273,6 +1508,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The Command center gives way only to an agent that takes the text.
+        let takes = |space: &Space| space.tabs.iter().any(|tab| self.tab_has_agent(tab));
+        if self.home.is_some() && !self.space().is_some_and(takes) {
+            return false;
+        }
+        self.leave_command_center(window, cx);
         self.ensure_agent_built(window, cx);
         let Some(session) = self.active_session() else {
             return false;

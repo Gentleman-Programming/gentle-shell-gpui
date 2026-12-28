@@ -197,6 +197,8 @@ impl Workspace {
     ) -> impl IntoElement {
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
             .flex_1()
             .min_w_0()
             .h(rems(34. / 16.))
@@ -214,6 +216,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).small())
             .child(div().min_w_0().truncate().child(label))
+            .test_support()
     }
 
     /// Pin, rename, move and close one tab of the shown workspace. Sidebar
@@ -610,6 +613,7 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
+                    && this.home.is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -621,7 +625,7 @@ impl Workspace {
             });
             self.schedule_save(cx);
             cx.notify();
-        } else if space == self.current {
+        } else if space == self.current && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             self.schedule_save(cx);
@@ -946,15 +950,17 @@ pub(super) fn after_removal(space: &mut Space, index: usize) {
 
 /// A menu entry with the keys bound to `action` on its right, read when the
 /// menu opens (`ui::action_keys`).
-pub(super) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
+pub(crate) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         h_flex()
+            .debug_selector(|| format!("menu-{}", action.name()))
             .w_full()
             .gap_3()
             .justify_between()
             .child(label.clone())
             .when_some(ui::action_keys(action, None, cx), |d, keys| {
-                d.child(div().text_xs().text_color(ui::muted()).child(keys))
+                let keys = div().text_xs().text_color(ui::muted()).child(keys);
+                d.child(keys.debug_selector(|| format!("menu-{}-keys", action.name())))
             })
     })
 }
@@ -1403,18 +1409,17 @@ pub(super) mod tests {
                 unsaved: None,
             }
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                cx.set_global(PaneFactories {
-                    terminal: Some(Rc::new(terminal)),
-                    ..Default::default()
-                });
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let view = cx.new(|_| Invisible);
-                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(terminal)),
+                ..Default::default()
+            });
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|_| Invisible);
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
             })
-            .unwrap();
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
@@ -1425,6 +1430,8 @@ pub(super) mod tests {
                         next_id: 100,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        home: None,
+                        command_center: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -1436,6 +1443,7 @@ pub(super) mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        history_choices: Vec::new(),
                         sidebar_visible: false,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                             &crate::features::workspaces::SavedState {
@@ -1478,10 +1486,16 @@ pub(super) mod tests {
                         leader: None,
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
+                        remote_closed: Default::default(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
+                        collapsed_project_groups: Vec::new(),
+                        project_group_styles: Vec::new(),
+                        group_logos: Default::default(),
+                        group_rename: None,
+                        machine_spaces: Default::default(),
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
@@ -1629,6 +1643,9 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    asked: false,
+                    done_unseen: false,
+                    seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
                 },
@@ -1881,11 +1898,26 @@ pub(super) mod tests {
             assert_eq!(sel.space, 1);
             assert_eq!(sorted(ws.selected_tab_ids(1)), [5, 6]);
 
-            ws.move_workspace(0, 1, window, cx);
+            ws.drop_workspace_on_row(0, 1, window, cx);
             assert_eq!(ws.spaces[0].name, "C");
             assert_eq!(ws.current, 0);
             assert_eq!(ws.tab_selection.as_ref().unwrap().space, 0);
             assert_eq!(sorted(ws.selected_tab_ids(0)), [5, 6]);
+        });
+    }
+
+    #[gpui::test]
+    fn dropping_out_of_a_project_without_moving_keeps_the_selection(cx: &mut TestAppContext) {
+        let spaces = vec![space_with("A", &[1, 2]), space_with("B", &[3])];
+        with_workspace(cx, spaces, 0, |ws, window, cx| {
+            ws.spaces[0].project_group = Some("P".into());
+            ws.tab_selection = Some(selection(0, 1, &[1, 2]));
+            ws.drop_workspace_on_row(0, 1, window, cx);
+            let saved = ws.snapshot(cx);
+            assert_eq!(saved.workspaces[0].name, "A");
+            assert_eq!(saved.workspaces[0].project_group, None);
+            assert_eq!(saved.current, 0);
+            assert_eq!(sorted(ws.selected_tab_ids(0)), [1, 2]);
         });
     }
 
