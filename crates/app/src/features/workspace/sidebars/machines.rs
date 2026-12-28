@@ -1113,10 +1113,20 @@ impl Workspace {
         .into();
         // The same slot as a tab's: a spinner while it works, an amber dot
         // while it waits for you, a red one once it stopped failing, a green
-        // one while its open tab finished a run unseen.
+        // one for an unseen run or a manual reminder on its tab.
         let tone = status.as_ref().map(|status| status.tone);
-        let finished = self.finished_unseen(pane);
-        let indicator = super::session_status(tone, finished, cx.reduce_motion());
+        let marked = !self.tab_list.unread.is_empty()
+            && pane.is_some_and(|id| {
+                self.pane_location(id).is_some_and(|(space, index)| {
+                    let tab = &self.spaces[space].tabs[index];
+                    tab.focused() == Some(id) && self.tab_list.unread.contains(&tab.id)
+                })
+            });
+        let indicator = super::session_status(
+            tone,
+            marked || self.finished_unseen(pane),
+            cx.reduce_motion(),
+        );
         let title = at.title.clone();
         let close_tip: SharedString = match folder {
             Some(_) => {
@@ -2975,6 +2985,16 @@ pub(super) mod launcher_tests {
         cx.run_until_parked();
         layout(TabLayout::Horizontal, &mut cx);
         assert!(cx.debug_bounds("tab-asleep").is_some(), "then asleep");
+
+        // A manual reminder also follows the session into Machines.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.mark_tab_unread(ws.tab().unwrap().id, cx);
+        });
+        layout(TabLayout::Vertical, &mut cx);
+        assert!(
+            cx.debug_bounds("agent-status-done").is_some(),
+            "manual reminder"
+        );
     }
 
     /// Issue #586 (review): an agent that finished unseen fails while idle,

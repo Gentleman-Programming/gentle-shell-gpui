@@ -1659,6 +1659,40 @@ pub(super) mod tests {
         });
     }
 
+    #[gpui::test]
+    fn compact_split_tabs_show_manual_reminders(cx: &mut TestAppContext) {
+        if isolated("features::workspace::view::tests::compact_split_tabs_show_manual_reminders") {
+            return;
+        }
+        let (workspace, mut cx, _, _) = covered_agent(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+                ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                assert_eq!(ws.spaces[0].tabs[0].leaves().len(), 2);
+                ws.activate(1, window, cx);
+            });
+        });
+        for restored in [false, true] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if restored {
+                        let saved = ws.snapshot(cx).workspaces[0].tabs.remove(0);
+                        ws.spaces[0].tabs[0].state = TabState::Unbuilt(saved);
+                    }
+                    ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+                });
+                let _ = window.draw(cx);
+            });
+            assert!(
+                cx.debug_bounds("compact-agent-done").is_some(),
+                "restored: {restored}"
+            );
+        }
+    }
+
     /// Issue #586 (review): only a run that finished is finished. A backend
     /// that dies mid-run and a run the person stopped leave no mark, whether
     /// or not the window saw them running; a run that settles does.

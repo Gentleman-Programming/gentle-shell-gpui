@@ -50,7 +50,8 @@ fn compact_agent_status(
                 .inset_0()
                 .rounded(rems(6. / 16.))
                 .border_1()
-                .border_color(ui::success().opacity(0.65)),
+                .border_color(ui::success().opacity(0.65))
+                .debug_selector(|| "compact-agent-done".into()),
         ),
     }
 }
@@ -202,6 +203,9 @@ impl Workspace {
             for tab in tabs {
                 if tab.panes > 1 {
                     let model = &self.spaces[index].tabs[tab.index];
+                    // A manual tab reminder belongs on the focused tile, not
+                    // every sibling of a pane that finished out of view.
+                    let marked = self.tab_list.unread.contains(&tab.id);
                     let entries: Vec<_> = match &model.state {
                         TabState::Built { tree, .. } => tree
                             .leaves()
@@ -214,7 +218,7 @@ impl Workspace {
                                     pane.item.kind,
                                     pane.running,
                                     pane.needs_you,
-                                    pane.done_unseen,
+                                    pane.done_unseen || (marked && tab.pane == Some(id)),
                                 ))
                             })
                             .collect(),
@@ -222,10 +226,12 @@ impl Workspace {
                             .layout
                             .leaves()
                             .iter()
-                            .map(|pane| {
+                            .enumerate()
+                            .map(|(leaf, pane)| {
                                 let needs_you = saved_needs_you(pane, cx);
                                 let title = saved_title(pane, cx);
-                                (None, title, pane.kind, false, needs_you, false)
+                                let unread = marked && leaf == saved.focused.min(tab.panes - 1);
+                                (None, title, pane.kind, false, needs_you, unread)
                             })
                             .collect(),
                     };
