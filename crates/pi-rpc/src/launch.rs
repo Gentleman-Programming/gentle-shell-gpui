@@ -226,20 +226,23 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
-    /// A user's Engram hidden by a GPUI installation. The toolchain can also
-    /// be on the inherited PATH, so searching the base PATH alone isn't enough.
+    /// Prefer the user's Engram on the base PATH, falling back to the app's
+    /// extra directories only when no independent copy is found.
     pub fn user_engram(&self) -> Option<PathBuf> {
         let exe = if cfg!(windows) {
             "engram.exe"
         } else {
             "engram"
         };
-        let bin = self
+        let managed = self
             .extra_path
             .iter()
-            .find(|dir| dir.ends_with("toolchain/bin") && dir.join(exe).is_file())?;
-        let managed = dunce::canonicalize(bin.join(exe)).ok()?;
+            .filter(|dir| dir.is_absolute() && dir.ends_with("toolchain/bin"))
+            .find_map(|dir| dunce::canonicalize(dir.join(exe)).ok());
         find_on_path_in(base_path, |path| {
+            // An empty or relative entry would let the working directory pick Engram.
+            let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+            let path = std::env::join_paths(dirs).ok()?;
             if path.is_empty() {
                 return None;
             }
@@ -247,7 +250,17 @@ impl LaunchOptions {
             // executable itself can be a link back to the toolchain.
             which::which_in_all("engram", Some(path), std::env::temp_dir())
                 .ok()?
-                .find(|candidate| dunce::canonicalize(candidate).is_ok_and(|real| real != managed))
+                .find(|candidate| {
+                    dunce::canonicalize(candidate).is_ok_and(|real| Some(&real) != managed.as_ref())
+                })
+        })
+        .or_else(|| {
+            let dirs = self.extra_path.iter().filter(|dir| dir.is_absolute());
+            let path = std::env::join_paths(dirs).ok()?;
+            if path.is_empty() {
+                return None;
+            }
+            which::which_in("engram", Some(path), std::env::temp_dir()).ok()
         })
     }
 
@@ -1471,12 +1484,6 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     find_program_on(search_path, name)
 }
 
-/// `name` on the base PATH alone (the login PATH and the inherited one,
-/// without the app's extra dirs): the one a terminal or another tool resolves.
-pub fn find_program_outside_app(name: &str) -> Option<PathBuf> {
-    find_program_on(base_path, name)
-}
-
 fn find_program_on(path: impl Fn() -> OsString, name: &str) -> Option<PathBuf> {
     let cwd = std::env::temp_dir();
     find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
@@ -1487,14 +1494,13 @@ fn find_program_on(path: impl Fn() -> OsString, name: &str) -> Option<PathBuf> {
 /// program trusted to vouch for something (the Tailscale CLI that names a
 /// tailnet caller), not just run.
 pub fn find_program_unaided(name: &str) -> Option<PathBuf> {
-    let cwd = std::env::temp_dir();
     let path = || {
         // Computed first, as `find_program` would.
         let _ = base_path();
         let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
         with_extra(&extra, unaided_base(&BASE_PATH))
     };
-    find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
+    find_program_on(path, name)
 }
 
 /// A PATH searched in place of the login PATH while the login shell can't
@@ -3094,6 +3100,75 @@ mod managed_tests {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, value)| value.as_os_str())
+    }
+
+    #[test]
+    fn launch_skips_empty_and_relative_engram_path_entries() {
+        const CHILD: &str = "PI_RPC_ENGRAM_PATH_TEST";
+        let name = format!("engram{}", std::env::consts::EXE_SUFFIX);
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let options = LaunchOptions {
+                extra_path: vec![root.join("toolchain/bin")],
+                ..Default::default()
+            };
+            let spec = resolve_backend_with(&root, &options).unwrap();
+            let user = root.join("user").join(name);
+            assert_eq!(env_of(&spec, "ENGRAM_BIN"), Some(user.as_os_str()));
+
+            let spec = resolve_backend_with(&root, &LaunchOptions::default()).unwrap();
+            let selected = env_of(&spec, "ENGRAM_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    which::which_in("engram", env_of(&spec, "PATH"), &root).unwrap()
+                });
+            assert_eq!(selected, user);
+            return;
+        }
+
+        // Both the process cwd and the lookup's temporary directory contain
+        // decoys. Keep the PATH and login-path cache private to this child.
+        let layout = layout("engram-path");
+        let root = &layout.dir;
+        for dir in ["", "relative", "user", "toolchain/bin"] {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(&name);
+            std::fs::write(&exe, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let path = std::env::join_paths([Path::new(""), Path::new("relative"), &root.join("user")]);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::managed_tests::launch_skips_empty_and_relative_engram_path_entries",
+                "--nocapture",
+            ])
+            .current_dir(root)
+            .env_clear()
+            .env(CHILD, root)
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("TMPDIR", root)
+            .env("TMP", root)
+            .env("TEMP", root)
+            .env("SHELL", root.join("no-shell"))
+            .env("SystemRoot", root)
+            .env("GENTLE_SHELL_BIN", root.join("gentle-shell.cmd"))
+            .env("PATHEXT", ".EXE")
+            .env("PATH", path.unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
