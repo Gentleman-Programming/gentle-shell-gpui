@@ -600,7 +600,7 @@ A bot's agent has 60 seconds to start; past that, its assignment ends as not del
 
 - **macOS (launchd):** `launchctl setenv GENTLE_SHELL_SERVER_BOT_START_TIMEOUT 180`, then `launchctl kickstart -k gui/$UID/dev.gentle-shell.server`. It lasts until the Mac restarts.
 - **Windows:** `setx GENTLE_SHELL_SERVER_BOT_START_TIMEOUT 180`, then sign out and in.
-- **Started by hand:** `GENTLE_SHELL_SERVER_BOT_START_TIMEOUT=180 gentle-shell-server start`.
+- **Started by hand (Linux and macOS):** `gentle-shell-server stop && GENTLE_SHELL_SERVER_BOT_START_TIMEOUT=180 gentle-shell-server start`. `start` leaves a server already running as it is.
 
 If you start bots from your phone, set it on the phone's host too, at least as high as on the machine that runs the bot: the host waits by its own value. A longer timeout also means a longer wait for an agent that hangs, during which that machine answers the phone's other requests late and `gentle-shell-server stop` may say the server did not answer or did not stop in time.
 
