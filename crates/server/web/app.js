@@ -3526,6 +3526,7 @@ const AGENT_WAKE = '[System-generated Gentle Agents notification, not written by
 const PATH_TOOLS = new Set(['edit', 'write', 'read', 'ls']);
 const OUTPUT_LINES = 400;
 const GONE_AFTER = 3; // refused session streams before asking whether it still exists
+const READING_PAGES = 10; // read at most, looking for the message a reconnection left the reader without
 
 function toolTitle(name) {
   if (TOOL_TITLES[name]) return TOOL_TITLES[name];
@@ -4099,7 +4100,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   // Its place in the history names it, the same in every snapshot, counted
   // from the snapshot's first item: those of earlier pages are below 0.
   function customItem(m) {
-    return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+    return { kind: 'custom', time: m.timestamp, id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
 
   // The agent's messages are named too, for the thoughts the reader opens in
@@ -4141,11 +4142,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       switch (m?.role) {
         case 'user': {
           const text = userText(m);
-          if (text != null) items.push({ kind: 'user', text, images: imagesOf(m.content) });
+          if (text != null) items.push({ kind: 'user', time: m.timestamp, text, images: imagesOf(m.content) });
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4161,7 +4162,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'bashExecution':
-          items.push({ kind: 'shell', command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
+          items.push({ kind: 'shell', time: m.timestamp, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
           break;
         case 'custom':
           if (m.display !== false && textOf(m.content).trim()) items.push(customItem(m));
@@ -4293,10 +4294,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'user') {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
+          if (text != null) push({ kind: 'user', time: m.timestamp, text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', time: m.timestamp, id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -4305,7 +4306,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const update = r.assistantMessageEvent || {};
         if (c.streamIx == null) {
           // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
+          push({ kind: 'assistant', time: r.message?.timestamp, id: sayId(), blocks: [], streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         const item = c.items[c.streamIx];
@@ -4340,6 +4341,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           item.blocks = blocksOf(m.content);
           item.streaming = false;
           item.error = assistantError(m);
+          item.time ??= m.timestamp;
           touch(item);
           c.streamIx = null;
           const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim();
@@ -4414,6 +4416,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   return { c, loadSnapshot, applyRecord, answered, prepend };
 }
+
+// What names `item` in every snapshot of its conversation: a call its id, the
+// others when they were said, which several may share. Nothing names what only
+// this page shows (a notice, how long a turn took).
+const nameOf = (item) => (item.kind === 'tool' || item.time == null ? item.id : `${item.kind}-${item.time}`);
 
 // The messages waiting behind a turn, as Pi's `queue_update` and `clear_queue`
 // list them, in delivery order; `type` is the command that queues each again.
@@ -4603,18 +4610,21 @@ export function conversation(machineId, sessionId) {
     place();
     if (!pending) anchor = cutAt();
   };
-  // After a new width: the anchor cut at the same share of its new height,
-  // plus the same px below it. False when it is gone or takes no room.
-  const restore = () => {
-    if (anchor?.el.parentNode !== tx) return false;
-    const r = boxOf(anchor.el);
+  // Put the bottom edge back where `cut` says, on `el`: after a new width
+  // (`turned`) at the same share of its new height, plus the same px below it.
+  // False when it takes no room.
+  const edgeOn = (el, cut, turned) => {
+    const r = boxOf(el);
     if (!r) return false;
     const top = r.top - origin() + tx.scrollTop;
     const size = r.bottom - r.top;
-    tx.scrollTop = Math.round(top + (anchor.into * size) / anchor.size + anchor.below - tx.clientHeight);
+    const into = turned ? (cut.into * size) / cut.size : Math.min(cut.into, size);
+    tx.scrollTop = Math.round(top + into + cut.below - tx.clientHeight);
     place();
     return true;
   };
+  // After a new width, on the anchor. False when it is gone too.
+  const restore = () => anchor?.el.parentNode === tx && edgeOn(anchor.el, anchor, true);
   // What was appended since the content was last measured went below the
   // reader: lines that arrived while it all fitted were not seen.
   const grown = () => {
@@ -4659,6 +4669,54 @@ export function conversation(machineId, sessionId) {
     if (fitted) measure();
     else seen += grew;
   };
+  // Where the reader was when a new snapshot came, until it is drawn and they
+  // are back there: the message the bottom edge cut (its name, and how many of
+  // that name come after it), when it was said, the cut as in `anchor`, and
+  // the box's width. While earlier pages are read for it the reader is at the
+  // very top; `pages` were asked for, and `over` says it was given up.
+  let reading = null;
+  // Before the snapshot takes their messages away. A place still looked
+  // for, or not drawn yet, stays the one to go back to, also after a page lost
+  // with the connection.
+  const keepReading = () => {
+    if (reading && (!reading.over || c.page?.error)) {
+      Object.assign(reading, { pages: 0, over: false });
+      return;
+    }
+    reading = null;
+    if (c.stick) return;
+    if (!boxed()) hold(); // the banner that said it was reconnecting just went
+    const cut = pending && anchor?.el.parentNode === tx ? anchor : cutAt();
+    if (!cut) return;
+    // On a row that is no message, the nearest one: above, or else below.
+    const kids = [...tx.children];
+    const from = kids.indexOf(cut.el);
+    const edge = cut.el.getBoundingClientRect().top + cut.into + cut.below;
+    for (const el of [...kids.slice(0, from + 1).reverse(), ...kids.slice(from + 1)]) {
+      const at = c.items.findIndex((item) => item.el === el);
+      const name = at < 0 ? null : nameOf(c.items[at]);
+      const r = name == null ? null : boxOf(el);
+      if (!r) continue;
+      const into = Math.min(edge, r.bottom) - r.top;
+      reading = {
+        name, after: c.items.slice(at + 1).filter((item) => nameOf(item) === name).length,
+        time: c.items.slice(0, at + 1).findLast((item) => item.time != null)?.time, // a call's, its message's
+        into, size: r.bottom - r.top, below: Math.max(0, edge - r.bottom), width: tx.clientWidth, pages: 0, over: false,
+      };
+      return;
+    }
+  };
+  // Where their message is among the items, or -1.
+  const readingAt = () => {
+    let { after } = reading;
+    return c.items.findLastIndex((item) => nameOf(item) === reading.name && after-- === 0);
+  };
+  // The reader moved, or did something else: they stay where they are.
+  const letGo = () => {
+    if (!reading || c.reset) return;
+    reading = null;
+    nearTop();
+  };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
     const top = first.getBoundingClientRect().top;
@@ -4696,6 +4754,7 @@ export function conversation(machineId, sessionId) {
     const pointer = name.startsWith('pointer');
     tx.addEventListener(name, (e) => {
       touchedAt = Date.now();
+      letGo();
       if (pointer && e?.pointerType === 'touch') return;
       if (down) {
         dragging = true;
@@ -4718,6 +4777,7 @@ export function conversation(machineId, sessionId) {
     if (!boxed() || settling) return hold();
     // A late event at the clamped top is not a new reader position.
     if (pending && tx.scrollTop === 0 && noInput) return;
+    if (tx.scrollTop > 0) letGo();
     height = tx.clientHeight;
     measure();
     c.stick = gap < 80;
@@ -4756,9 +4816,10 @@ export function conversation(machineId, sessionId) {
   // -- earlier messages
 
   // Within a screen of the first item, read the page before it. Nothing is
-  // read before that, nor again by itself once it failed.
+  // read before that, nor again by itself once it failed, nor while the
+  // reader is there only because their message is looked for.
   function nearTop() {
-    if (c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
+    if (!reading && c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
   }
 
   async function loadEarlier() {
@@ -4787,6 +4848,38 @@ export function conversation(machineId, sessionId) {
     schedule();
   }
 
+  // Back to the message the reader was on, in the snapshot just drawn. One older
+  // than it is looked for in the pages before, READING_PAGES at most and none
+  // past its time; without it the reader stays by the oldest message read.
+  function resumeReading() {
+    let at = readingAt();
+    let cut = reading;
+    // Of the agent's messages if there are: one of the person's that waited in
+    // the queue says when it was written, not when it was delivered.
+    const oldest = c.items.find((item) => item.kind === 'assistant' && item.time != null) ?? c.items.find((item) => item.time != null);
+    const passed = oldest?.time < reading.time;
+    const end = { into: Infinity, below: 0 };
+    if (at < 0 && passed && !reading.pages) {
+      // The snapshot goes further back without it (an answer that failed and
+      // was tried again): after the one before it.
+      at = c.items.findLastIndex((item) => item.time <= reading.time);
+      cut = end;
+    }
+    height = tx.clientHeight;
+    while (at >= 0 && !edgeOn(c.items[at].el, cut, cut === reading && reading.width !== tx.clientWidth)) {
+      at -= 1;
+      cut = end;
+    }
+    if (at >= 0) reading = null;
+    else if (tx.scrollTop > 0) tx.scrollTop = 0;
+    measure();
+    if (!reading || (c.page && !c.page.error)) return;
+    reading.over = passed || !c.before || Boolean(c.page) || reading.pages >= READING_PAGES;
+    if (reading.over) return;
+    loadEarlier();
+    if (c.page) reading.pages += 1;
+  }
+
   // What it says, '' when it isn't there.
   function earlierMark() {
     if (!c.before || c.ended || c.gone) return '';
@@ -4802,7 +4895,10 @@ export function conversation(machineId, sessionId) {
     earlier.replaceChildren();
     if (c.page?.error) {
       append(earlier, [h('p', { class: 'err', role: 'alert' }, ui('history_failed', { error: c.page.error })),
-        h('button', { class: 'btn sec small', type: 'button', onclick: loadEarlier }, ui('history_retry'))]);
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+          reading = null;
+          loadEarlier();
+        } }, ui('history_retry'))]);
     } else if (c.page) {
       append(earlier, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('history_loading')));
     }
@@ -4853,7 +4949,10 @@ export function conversation(machineId, sessionId) {
   function flush() {
     frame = 0;
     if (c.reset) {
-      c.stick = true;
+      c.stick = !reading;
+      // The images above the reader take their room before they load, as in an
+      // earlier page: nothing moves the line they are put back on.
+      if (reading) for (const item of c.items.slice(0, readingAt() + 1)) item.held = true;
       const focused = focusedThought(tx);
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
@@ -4888,6 +4987,7 @@ export function conversation(machineId, sessionId) {
     if (c.replaced === 'loaded') c.replaced = null;
     groupTools();
     drawChrome();
+    if (reading && !reading.over) resumeReading();
     nearTop();
   }
 
@@ -5062,6 +5162,7 @@ export function conversation(machineId, sessionId) {
     const text = input.value.trim();
     const attached = images.length > 0 || files.length > 0;
     if ((!text && !attached) || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
+    letGo();
     // Alone, as on the desktop; with anything more it is a message.
     if (!attached && text === '/resume') return showResume();
     if (!attached && text === '/reload') return reload();
@@ -5790,6 +5891,9 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        // Another conversation starts at its end.
+        if (c.replaced || snap?.state?.sessionFile !== c.state?.sessionFile) reading = null;
+        else keepReading();
         if (c.replaced) c.replaced = 'loaded';
         loadSnapshot(snap);
         schedule();
