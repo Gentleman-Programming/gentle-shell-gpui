@@ -35,6 +35,9 @@ pub struct UserImage {
     pub data: std::sync::Arc<str>,
     /// [`image_key`] of `data`, computed once: the view's decode-cache key.
     pub key: u64,
+    /// What the server named a large image by instead of sending it in the
+    /// history (`data` is then empty): fetched with `get_image` when shown.
+    pub reference: Option<std::sync::Arc<str>>,
 }
 
 impl UserImage {
@@ -43,19 +46,28 @@ impl UserImage {
             mime_type: mime_type.into(),
             key: image_key(&data),
             data,
+            reference: None,
         }
     }
 
-    /// Pi's `ImageContent` block: `{"type":"image","data":…,"mimeType":…}`.
+    /// Pi's `ImageContent` block: `{"type":"image","data":…,"mimeType":…}`,
+    /// or the server's `{"type":"image","ref":…,"mimeType":…}` for one it
+    /// kept out of a history.
     fn parse(block: &Value) -> Option<Self> {
         if block["type"] != "image" {
             return None;
         }
-        let data = block["data"].as_str()?;
-        Some(Self::new(
-            block["mimeType"].as_str().unwrap_or_default(),
-            data.into(),
-        ))
+        let mime_type = block["mimeType"].as_str().unwrap_or_default();
+        if let Some(data) = block["data"].as_str() {
+            return Some(Self::new(mime_type, data.into()));
+        }
+        let reference = block["ref"].as_str()?;
+        Some(Self {
+            mime_type: mime_type.into(),
+            data: "".into(),
+            key: image_key(reference),
+            reference: Some(reference.into()),
+        })
     }
 }
 
@@ -297,6 +309,18 @@ impl Transcript {
                 self.message_update(&event["assistantMessageEvent"]);
             }
             "message_end" => self.message_end(&event["message"]),
+            // A call the history brought already ([`Self::resume`]).
+            "tool_execution_start"
+                if matches!(
+                    self.tool_mut(&str_field(event, "toolCallId")),
+                    Some((
+                        _,
+                        Item::Tool {
+                            status: ToolStatus::Running,
+                            ..
+                        }
+                    ))
+                ) => {}
             "tool_execution_start" => {
                 self.running_tools += 1;
                 self.push(Item::Tool {
@@ -370,22 +394,30 @@ impl Transcript {
                     self.touch(ix);
                 }
             }
-            "auto_retry_start" => self.notice(
-                NoticeLevel::Warning,
-                format!(
-                    "Retrying ({}/{}): {}",
-                    event["attempt"].as_u64().unwrap_or(0),
-                    event["maxAttempts"].as_u64().unwrap_or(0),
-                    event["errorMessage"].as_str().unwrap_or("provider error")
-                ),
-            ),
-            "auto_retry_end" if event["success"] == false => self.notice(
-                NoticeLevel::Error,
-                event["finalError"]
-                    .as_str()
-                    .unwrap_or("Retries exhausted")
-                    .to_string(),
-            ),
+            "auto_retry_start" => {
+                // The failed attempt before it reads differently once it is
+                // retried (the view leaves explanations to the last word).
+                self.touch(self.items.len().saturating_sub(1));
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Retrying ({}/{}): {}",
+                        event["attempt"].as_u64().unwrap_or(0),
+                        event["maxAttempts"].as_u64().unwrap_or(0),
+                        event["errorMessage"].as_str().unwrap_or("provider error")
+                    ),
+                )
+            }
+            "auto_retry_end" if event["success"] == false => {
+                self.touch(self.items.len().saturating_sub(1));
+                self.notice(
+                    NoticeLevel::Error,
+                    event["finalError"]
+                        .as_str()
+                        .unwrap_or("Retries exhausted")
+                        .to_string(),
+                )
+            }
             "compaction_start" => self.notice(NoticeLevel::Info, "Compacting context…".into()),
             "compaction_end" => {
                 if let Some(error) = event["errorMessage"].as_str() {
@@ -483,6 +515,24 @@ impl Transcript {
         self.running_tools = 0;
     }
 
+    pub fn reject_shell(&mut self, index: usize, error: String) {
+        self.finish_shell(index, None, None);
+        if let Some(Item::Shell {
+            command, output, ..
+        }) = self.items.get_mut(index)
+        {
+            let mut notices = Vec::new();
+            if !output.is_empty() {
+                notices.push((NoticeLevel::Info, std::mem::take(output)));
+            }
+            notices.push((NoticeLevel::Error, error));
+            self.items[index] = Item::CommandOutput {
+                command: std::mem::take(command),
+                notices,
+            };
+        }
+    }
+
     pub fn finish_shell(&mut self, index: usize, code: Option<i64>, final_output: Option<String>) {
         if let Some(Item::Shell {
             output,
@@ -503,8 +553,45 @@ impl Transcript {
         }
     }
 
+    /// Replace only the persisted prefix. Live tools and a streaming answer
+    /// retain their identities even as the user loads earlier messages.
+    pub fn replace_history(&mut self, old_len: usize, mut history: Transcript) {
+        let start = old_len.min(self.items.len());
+        // The events heard since say more of a call than its messages, read
+        // while it was open.
+        for old in &self.items[..start] {
+            let Item::Tool {
+                call_id, status, ..
+            } = old
+            else {
+                continue;
+            };
+            if *status != ToolStatus::Failed
+                && let Some((_, new)) = history.tool_mut(call_id)
+                && matches!(new, Item::Tool { status, .. } if *status != ToolStatus::Done)
+            {
+                *new = old.clone();
+            }
+        }
+        self.streaming = self
+            .streaming
+            .and_then(|ix| ix.checked_sub(start))
+            .map(|ix| history.items.len() + ix);
+        history.items.extend(self.items.drain(start..));
+        self.items = history.items;
+        self.dirty = Some(Dirty {
+            from: 0,
+            reset: true,
+        });
+    }
+
     /// Replace the conversation with persisted messages (`get_messages`).
     pub fn load_messages(&mut self, messages: &[Value]) {
+        self.load_window(messages, false);
+    }
+
+    /// In a partial window a result can outlive its evicted call.
+    pub fn load_window(&mut self, messages: &[Value], paged: bool) {
         self.items.clear();
         self.streaming = None;
         self.running_shells = 0;
@@ -514,8 +601,15 @@ impl Transcript {
             reset: true,
         });
         let mut results = std::collections::HashMap::new();
+        let mut paired = std::collections::HashSet::new();
         for message in messages {
             if message["role"] == "toolResult" {
+                if message["historyRef"].is_string() {
+                    results
+                        .entry(str_field(message, "toolCallId"))
+                        .or_insert(message);
+                    continue;
+                }
                 results.insert(str_field(message, "toolCallId"), message);
             }
         }
@@ -531,6 +625,9 @@ impl Transcript {
                         }
                         let id = str_field(block, "id");
                         let result = results.get(&id);
+                        if result.is_some_and(|r| paged || r["historyRef"].is_string()) {
+                            paired.insert(id.clone());
+                        }
                         let failed = result.is_some_and(|r| r["isError"] == true);
                         self.items.push(Item::Tool {
                             name: str_field(block, "name"),
@@ -552,6 +649,25 @@ impl Transcript {
                         });
                     }
                 }
+                Some("toolResult") if paged || message["historyRef"].is_string() => {
+                    let id = str_field(message, "toolCallId");
+                    if paired.remove(&id) {
+                        continue;
+                    }
+                    self.items.push(Item::Tool {
+                        name: str_field(message, "toolName"),
+                        args: Value::Null,
+                        status: match message["isError"].as_bool() {
+                            Some(true) => ToolStatus::Failed,
+                            _ => ToolStatus::Done,
+                        },
+                        output: content_text(&message["content"]),
+                        images: content_images(&message["content"]),
+                        details: message["details"].clone(),
+                        duration_ms: None,
+                        call_id: id,
+                    });
+                }
                 Some("custom") => self.push_custom(message),
                 Some("bashExecution") => self.items.push(Item::Shell {
                     command: str_field(message, "command"),
@@ -560,6 +676,32 @@ impl Transcript {
                     running: false,
                 }),
                 _ => {}
+            }
+        }
+    }
+
+    /// The turn of the conversation just loaded from `messages` is running:
+    /// the calls of its last answer with no result yet are at work, not cut.
+    pub fn resume(&mut self, messages: &[Value]) {
+        self.running = true;
+        let Some(last) = messages.iter().rposition(|m| m["role"] == "assistant") else {
+            return;
+        };
+        let calls = messages[last]["content"].as_array();
+        for call in calls.into_iter().flatten() {
+            let id = str_field(call, "id");
+            let answered = messages[last..]
+                .iter()
+                .any(|m| m["role"] == "toolResult" && m["toolCallId"] == id.as_str());
+            if call["type"] != "toolCall" || answered {
+                continue;
+            }
+            if let Some((ix, Item::Tool { status, .. })) = self.tool_mut(&id)
+                && *status == ToolStatus::Failed
+            {
+                *status = ToolStatus::Running;
+                self.running_tools += 1;
+                self.touch(ix);
             }
         }
     }
@@ -743,7 +885,7 @@ const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not writ
 
 /// Whether a user message is that wake: [`AGENT_WAKE`] alone, or followed by
 /// its session's identity, ` [gentle-agents wake: <uuid>]`.
-fn is_agent_wake(text: &str) -> bool {
+pub fn is_agent_wake(text: &str) -> bool {
     let Some(rest) = text.strip_prefix(AGENT_WAKE) else {
         return false;
     };
@@ -799,6 +941,21 @@ pub fn format_tokens(tokens: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_image_the_server_sent_by_reference_is_kept_to_fetch() {
+        let images = content_images(&json!([
+            {"type": "image", "mimeType": "image/png", "ref": "ab12-300000"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBO"},
+        ]));
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].reference.as_deref(), Some("ab12-300000"));
+        assert_eq!(images[0].mime_type, "image/png");
+        assert!(images[0].data.is_empty());
+        assert_eq!(images[1].reference, None);
+        assert_eq!(&*images[1].data, "iVBO");
+        assert_ne!(images[0].key, images[1].key);
+    }
 
     #[test]
     fn the_agent_wake_is_not_a_user_message() {
@@ -1134,6 +1291,8 @@ mod tests {
     #[test]
     fn history_pairs_tool_calls_with_results() {
         let mut t = Transcript::default();
+        t.load_messages(&[json!({"role":"toolResult","toolCallId":"c1","content":"done"})]);
+        assert!(t.items.is_empty());
         t.load_messages(&[
             json!({"role":"user","content":[{"type":"text","text":"go"},{"type":"image","data":"AAAA","mimeType":"image/png"}]}),
             json!({"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"ok"},{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"a.rs"}}]}),
@@ -1165,6 +1324,67 @@ mod tests {
         };
         assert_eq!((*status, output.as_str()), (ToolStatus::Done, "done"));
         assert_eq!(details["diff"], "+x");
+    }
+
+    fn call(ids: &[&str]) -> Value {
+        let calls: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"type":"toolCall","id":id,"name":"ask_user_question","arguments":{}}))
+            .collect();
+        json!({"role":"assistant","stopReason":"toolUse","content":calls})
+    }
+
+    fn statuses(t: &Transcript) -> Vec<(&str, ToolStatus)> {
+        let tools = t.items.iter().filter_map(|item| match item {
+            Item::Tool {
+                call_id, status, ..
+            } => Some((call_id.as_str(), *status)),
+            _ => None,
+        });
+        tools.collect()
+    }
+
+    /// S47: loaded while its turn runs, a call with no result is still at
+    /// work; one an earlier turn left without a result was cut.
+    #[test]
+    fn a_running_turn_loaded_from_history_keeps_its_open_calls_running() {
+        use ToolStatus::{Done, Failed, Running};
+        let messages = [
+            json!({"role":"user","content":"go"}),
+            call(&["cut"]),
+            json!({"role":"user","content":"again"}),
+            call(&["read", "ask"]),
+            json!({"role":"toolResult","toolCallId":"read","isError":true,"content":[]}),
+        ];
+        let mut t = Transcript::default();
+        t.load_messages(&messages);
+        let cut = [("cut", Failed), ("read", Failed), ("ask", Failed)];
+        assert_eq!(statuses(&t), cut, "with no turn running");
+        t.resume(&messages);
+        assert!(t.running);
+        let open = [("cut", Failed), ("read", Failed), ("ask", Running)];
+        assert_eq!(statuses(&t), open);
+        assert_eq!(t.running_tools(), 1);
+        // The start of a call the history brought adds no second row.
+        t.apply(&json!({"type":"tool_execution_start","toolCallId":"ask","toolName":"ask_user_question","args":{}}));
+        assert_eq!((statuses(&t).len(), t.running_tools()), (3, 1));
+        t.apply(&json!({"type":"tool_execution_end","toolCallId":"ask","result":{"content":[]}}));
+        assert_eq!(statuses(&t)[2], ("ask", Done));
+        assert_eq!(t.running_tools(), 0);
+
+        // The same messages read again (earlier ones loaded with them) are
+        // from before the call ended.
+        let mut again = Transcript::default();
+        again.load_messages(&messages);
+        t.replace_history(t.items.len(), again);
+        assert_eq!(statuses(&t)[2], ("ask", Done));
+
+        // The turn that ends with a call still open cut it.
+        let mut t = Transcript::default();
+        t.load_messages(&messages);
+        t.resume(&messages);
+        t.apply(&json!({"type":"agent_settled"}));
+        assert_eq!(statuses(&t), cut);
     }
 
     #[test]
