@@ -99,19 +99,13 @@ impl GroupLogos {
     }
 }
 
-/// Copy the image at `path` into [`group_logo_dir`] under a name taken from
-/// its contents; the file name to save. Not an image, or too large: an error,
-/// and nothing is written.
-pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::{Read as _, Write as _};
-
-    let source = std::fs::File::open(path)?;
-    anyhow::ensure!(source.metadata()?.is_file(), "not a regular file");
-    let mut bytes = Vec::new();
-    source
-        .take(gentle_core::workspaces::LOGO_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+/// `bytes` as a logo may be: its extension and the bytes to show, an SVG's
+/// normalized without external references. Not a supported image, larger
+/// than [`gentle_core::workspaces::LOGO_MAX_BYTES`] or
+/// [`gentle_core::workspaces::LOGO_MAX_SIDE`] per side, or animated: an
+/// error. Project group logos and panel providers' logos share it.
+pub(crate) fn checked_logo(bytes: Vec<u8>) -> anyhow::Result<(&'static str, Vec<u8>)> {
+    let mut bytes = bytes;
     let extension = gentle_core::workspaces::logo_extension(&bytes)
         .ok_or_else(|| anyhow::anyhow!("not a supported logo"))?;
     // A signature identifies the format, not a decodable replacement.
@@ -187,6 +181,23 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
             }
         }
     }
+    Ok((extension, bytes))
+}
+
+/// Copy the image at `path` into [`group_logo_dir`] under a name taken from
+/// its contents; the file name to save. Not an image, or too large: an error,
+/// and nothing is written.
+pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    let source = std::fs::File::open(path)?;
+    anyhow::ensure!(source.metadata()?.is_file(), "not a regular file");
+    let mut bytes = Vec::new();
+    source
+        .take(gentle_core::workspaces::LOGO_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let (extension, bytes) = checked_logo(bytes)?;
     let hash: String = Sha256::digest(&bytes)[..12]
         .iter()
         .map(|b| format!("{b:02x}"))
