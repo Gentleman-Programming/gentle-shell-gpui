@@ -657,6 +657,24 @@ impl CardGeometry {
     }
 }
 
+/// Drops the header's tooltip, shown or pending, as the pointer leaves the
+/// window from the header. Entering the page does that (it is a native view),
+/// and GPUI only drops tooltips and hovers on a mouse move, so it gets one
+/// outside the window.
+fn drop_tooltip_on_exit(exit: &MouseExitEvent, window: &mut Window, cx: &mut App) {
+    if exit.pressed_button.is_some() || cx.has_active_drag() {
+        return;
+    }
+    let outside = MouseMoveEvent {
+        position: point(px(-1.), px(-1.)),
+        pressed_button: None,
+        modifiers: exit.modifiers,
+    };
+    window.defer(cx, move |window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(outside), cx);
+    });
+}
+
 /// Keep GPUI's tooltip placement and lifetime; measure the element it actually
 /// draws (including when the window edge forces it to the other side).
 struct HeaderTooltip {
@@ -1298,6 +1316,7 @@ impl BrowserPanel {
             .unwrap_or_else(|| language::text(cx, profile.label_key()));
         h_flex()
             .id("browser-header")
+            .on_mouse_exit(drop_tooltip_on_exit)
             .min_h(rems(floating::HEADER / 16.))
             .flex_shrink_0()
             .px_2()
@@ -2043,6 +2062,70 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    /// Rest `millis` on a header button and go into the page (a native view):
+    /// the pointer leaves the window with no mouse move after it.
+    fn leave_the_header_after(millis: u64, shown: bool, cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseExitEvent};
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let geometry = panel.read_with(cx, |panel, _| panel.geometry.clone());
+        let reload = cx.debug_bounds("Reload").expect("reload button").center();
+        let page = geometry.page.get().expect("drawn page").center();
+        let wait = |cx: &mut gpui_kit::VisualTestContext, millis| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(millis));
+            cx.run_until_parked();
+        };
+        // The exit can be reported over the page or still on the button.
+        for position in [page, reload] {
+            cx.simulate_mouse_move(reload, None, Modifiers::none());
+            wait(cx, millis);
+            assert_eq!(geometry.tooltip.get().is_some(), shown);
+            cx.simulate_event(MouseExitEvent {
+                position,
+                ..Default::default()
+            });
+            wait(cx, 2000);
+            assert!(geometry.tooltip.get().is_none(), "the page is free");
+        }
+        cx.simulate_mouse_move(reload, None, Modifiers::none());
+        wait(cx, 2000);
+        assert!(geometry.tooltip.get().is_some(), "coming back shows it");
+    }
+
+    #[gpui::test]
+    fn leaving_the_header_into_the_page_closes_its_tooltip(cx: &mut TestAppContext) {
+        leave_the_header_after(2000, true, cx);
+    }
+
+    #[gpui::test]
+    fn leaving_the_header_into_the_page_cancels_a_pending_tooltip(cx: &mut TestAppContext) {
+        leave_the_header_after(100, false, cx);
+    }
+
+    /// Leaving the window from elsewhere, or with something held, moves
+    /// nothing: only a tooltip of the header needs dropping.
+    #[gpui::test]
+    fn leaving_the_window_moves_the_pointer_only_from_the_header(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, MouseExitEvent};
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let geometry = panel.read_with(cx, |panel, _| panel.geometry.clone());
+        let reload = cx.debug_bounds("Reload").expect("reload button").center();
+        let page = geometry.page.get().expect("drawn page").center();
+        for (from, pressed_button) in [(page, None), (reload, Some(MouseButton::Left))] {
+            cx.simulate_mouse_move(from, pressed_button, Modifiers::none());
+            cx.simulate_event(MouseExitEvent {
+                position: page,
+                pressed_button,
+                ..Default::default()
+            });
+            assert_eq!(cx.update(|window, _| window.mouse_position()), from);
+        }
     }
 
     /// A link the page opens in a new window loads in the card, and the

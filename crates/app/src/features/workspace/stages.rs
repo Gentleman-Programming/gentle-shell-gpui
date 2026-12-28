@@ -2417,6 +2417,31 @@ mod tests {
         assert!(under.is_empty(), "the page is whole again");
     }
 
+    /// The pointer goes into the page (a native view), which ends the mouse
+    /// moves: the page must not stay cut out around a stuck tooltip.
+    #[gpui::test]
+    fn browser_occlusion_idle_page_after_leaving_a_tooltip_into_it(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseExitEvent};
+        let (mut cx, panel, placements) = idle_page(cx);
+        let under = |cx: &gpui_kit::VisualTestContext| {
+            panel.read_with(cx, |p, cx| p.surface().read(cx).under.len())
+        };
+        let reload = cx.debug_bounds("Reload").unwrap();
+        cx.simulate_mouse_move(reload.center(), None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(under(&cx), 1, "the tooltip is over the page");
+        let before = placements.get().0;
+        let page = panel.read_with(&cx, |p, _| p.geometry.page.get().unwrap());
+        cx.simulate_event(MouseExitEvent {
+            position: page.center(),
+            ..Default::default()
+        });
+        assert_revealed_then_idle(&mut cx, &placements, before);
+        assert_eq!(under(&cx), 0, "the page is whole again");
+    }
+
     #[gpui::test]
     fn browser_occlusion_idle_page_after_dialog(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
