@@ -6617,6 +6617,44 @@ test('Retry waits for a message, a Stop or an edit on its way', async (t) => {
   await waits(['prompt', 'clear_queue', 'clear_queue']);
 });
 
+for (const [by, words, photos, sent] of [
+  ['Stop the agent', 'other\n\nlook', 1, { type: 'abort' }],
+  ['Send now', '', 0, { type: 'prompt', message: 'other\n\nlook', images: [pic()] }],
+  ['Edit queued message: other', 'other', 0, { type: 'steer', message: 'look', images: [pic()] }],
+]) {
+  test(`Edit of a lost message waits while “${by}” takes the queue out, so its words are in one place; Discard doesn’t`, async (t) => {
+    const env = await sendingFrom(t, { working: true });
+    await env.pick();
+    await env.send('look');
+    await env.records(listed('other', 'look'));
+    await env.held[0].lose();
+    const edit = buttonNamed(env.root, 'Edit');
+    await env.tap(by);
+    assert.deepEqual([env.off('Edit'), env.off('Discard')], [true, false]);
+    edit.click(); // a tap that began before it was drawn again
+    await env.held[1].give('other', 'look');
+    await env.held[2].reply({ success: true });
+    assert.deepEqual([env.field().value, env.attached().length, env.bubbles(), env.held.at(-1).command], [words, photos, [], sent]);
+  });
+}
+
+test('Edit is back once a Stop is refused and, though its answer never comes, once the screen is opened again', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.send('look');
+  await env.held[0].lose();
+  await env.tap('Stop the agent');
+  await env.held[1].refuse('no');
+  await env.held[2].refuse('no');
+  assert.equal(env.off('Edit'), false);
+  await env.tap('Stop the agent');
+  assert.equal(env.off('Edit'), true);
+  env.view.leave();
+  env.open();
+  await env.snapshot([], { isStreaming: true });
+  await env.tap('Edit');
+  assert.deepEqual([env.field().value, env.bubbles()], ['look', []]);
+});
+
 test('Retry waits for the conversation /resume chose: nothing goes into another one', async (t) => {
   let answered;
   const env = await slashOf(t, { desktop: (method, params) => (method === 'list_sessions' ? listing(past('a', { current: true }), past('b'))

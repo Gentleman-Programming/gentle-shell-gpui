@@ -5005,6 +5005,8 @@ export function conversation(machineId, sessionId) {
   const closed = () => c.reloading || Boolean(c.ended) || c.gone || meta().machine?.status === 'unreachable';
   // Nor is a message sent again before the session told what it has.
   const cannotRetry = () => held() || closed() || !c.told;
+  // Nor edited while the queue is being taken out: its words may come with the rest.
+  const cannotEdit = () => closed() || c.editing || c.stopping;
 
   // -- earlier messages
 
@@ -5152,7 +5154,7 @@ export function conversation(machineId, sessionId) {
     const first = tx.querySelector(':scope > .line.first');
     if (first) first.hidden = sent.length > 0;
     if (!sent.length) return outboxEl.remove();
-    const acts = { retry, edit: editSent, discard, blocked: cannotRetry(), closed: closed() };
+    const acts = { retry, edit: editSent, discard, blocked: cannotRetry(), closed: cannotEdit() };
     const saving = outbox.going?.message === null ? outbox.going : null;
     const drawn = JSON.stringify([acts.blocked, acts.closed, saving?.id, sent.map((e) => [e.id, e.taken, e.error, e.refused, isHere(outbox, e)])]);
     if (drawn !== outboxEl.dataset.drawn) {
@@ -5459,7 +5461,7 @@ export function conversation(machineId, sessionId) {
 
   // Put a message not sent back in the composer, ahead of the draft.
   function editSent(e) {
-    if (closed()) return;
+    if (cannotEdit()) return;
     takeBack(e);
     images.unshift(...e.images);
     files.unshift(...e.files);
