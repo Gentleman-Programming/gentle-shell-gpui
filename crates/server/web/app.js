@@ -146,6 +146,7 @@ export const state = {
   filter: null, // the machine the session views show, or all
   unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
   unsentImages: new Map(), // the same, of the images pasted for a session before it was there
+  outboxes: new Map(), // the same key -> what was sent to it and isn't known to have got there, `newOutbox`
   profileEdits: new Map(), // `${machine}\n${profile}` -> its edits (`editOf`) and what came of them, kept until the page closes
   latest: new Map(), // `${machine}\n${session}` -> {lead, code} seen in its records
 };
@@ -177,7 +178,7 @@ const SILENT = 25000;
 // it was locked do: one that doesn't open in time gives way to a new one, and
 // so does any that isn't open when the phone comes back online or to the
 // foreground. A connection can also die without a word, and looks open for
-// good: one that goes silent gives way too.
+// good: one that goes silent gives way too, which is a loss as any other.
 // `onLink(up, refusals)` counts the refusals since the stream last opened.
 function stream(url, handlers, onLink) {
   let source = null;
@@ -187,14 +188,16 @@ function stream(url, handlers, onLink) {
   let stopped = false;
   let alive = false; // whether its host says `alive`
   let heard = 0; // when it last said something, from its first news on
+  let asked = 0; // when it was last asked for
   const open = () => {
     clearTimeout(timer);
     if (stopped) return;
     source?.close();
     alive = false;
     heard = 0;
+    asked = Date.now();
     source = new EventSource(url);
-    timer = setTimeout(revive, OPEN_WITHIN);
+    timer = setTimeout(revive, OPEN_WITHIN, true);
     source.addEventListener('open', () => {
       clearTimeout(timer);
       retry = 0;
@@ -214,7 +217,7 @@ function stream(url, handlers, onLink) {
       if (stopped) return;
       heard = Date.now();
       clearTimeout(timer);
-      timer = setTimeout(open, SILENT);
+      timer = setTimeout(startOver, SILENT);
     };
     // The first `alive` comes as it opens. What follows may be a long
     // conversation on a slow network, which is heard only once it is whole.
@@ -235,10 +238,17 @@ function stream(url, handlers, onLink) {
       });
     }
   };
-  const revive = () => {
+  const startOver = () => {
+    if (!stopped) onLink(false, refusals);
+    open();
+  };
+  // One asked for just now is only on its way, unless it is `late`: no loss to tell.
+  const revive = (late = false) => {
     // Asleep, its timer slept too.
     const silent = heard && Date.now() - heard > SILENT;
-    if (!stopped && (silent || source?.readyState !== EventSource.OPEN)) open();
+    if (stopped || !(silent || source?.readyState !== EventSource.OPEN)) return;
+    if (silent || late || Date.now() - asked >= OPEN_WITHIN) startOver();
+    else open();
   };
   open();
   return {
@@ -338,6 +348,8 @@ function showBanner() {
 // ---------------------------------------------------------------------------
 // POSTs and GETs, with the host's refusal as the error
 
+const unreached = () => new Error(`Couldn't reach ${hostName()}. Check the connection and try again.`);
+
 async function request(url, body) {
   let response;
   try {
@@ -345,7 +357,7 @@ async function request(url, body) {
       ? { headers: { accept: 'application/json' } }
       : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   } catch {
-    throw new Error(`Couldn't reach ${hostName()}. Check the connection and try again.`);
+    throw unreached();
   }
   let data = null;
   try {
@@ -4009,11 +4021,63 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
   }
 }
 
+// A message sent from this phone that neither its session nor the queue shows
+// yet: its state under it, or why it may not have got there and what to do.
+// `here`: it was sent from the conversation on screen; `saving`: its files are
+// being saved, nothing of it was sent yet, so it can be taken back.
+function sentBubble(e, { retry, edit, discard, blocked, closed, here, saving }) {
+  const button = (name, act, disabled = false) =>
+    h('button', { class: 'btn sec small', type: 'button', disabled, 'data-key': `${name}-${e.id}`, onclick: () => act(e) }, ui(name));
+  const { text, files } = splitFiles(e.text);
+  return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, text),
+    sentFiles([...files, ...e.files.map((file) => file.path || file.name)]), imageStrip(e.images),
+    e.error
+      ? [h('p', { class: 'line bad', role: 'alert' }, ui(e.refused ? 'send_not_sent' : 'send_unconfirmed', { error: e.error })),
+        here ? null : h('p', { class: 'line' }, ui('send_elsewhere'))]
+      : h('p', { class: 'line', role: 'status' }, icon('spin', 'spin'), ui(e.taken ? 'send_waiting' : 'ask_sending')),
+    e.error || saving
+      ? h('div', { class: 'acts' }, e.error ? button('send_retry', retry, blocked || !here) : null, button('queue_edit', edit, closed), button('send_discard', discard))
+      : null));
+}
+
+// What this phone sent to a session, until the conversation or the queue shows
+// it. It outlives the screen, so leaving a conversation loses no message.
+const newOutbox = () => ({
+  sent: [], // the messages, `newSent`, in order
+  going: null, // the one whose answer is awaited
+  seen: null, // the times of the user messages the session showed, which name them; null before the first look
+  file: null, // the conversation shown last, null when the host doesn't say
+  queue: [], // the queue as last told
+  photos: false, // one sent from here with photos may be in it
+  due: [], // what left it and may not have been shown yet: {text, at}
+  again: [], // the texts an edit is queueing again: a message with the same words is none of them
+  clearing: null, // 'asked' while the answer to `clear_queue` is awaited; 'lost' once it won't come, while the queue has what it had
+  changed: null, // tells the screen on show that a send moved on
+});
+let sentId = 0;
+const newSent = (e) => ({
+  id: ++sentId, images: [], files: [],
+  message: null, // `text` with its files' block; null until they are saved and it leaves
+  steer: false, // the queue may be where it goes
+  file: null, // the conversation it was sent from, null before the first look
+  taken: false, // the host has it
+  starts: false, // and said that a turn starts with it
+  until: 0, // when to doubt it, if the agent rests
+  error: '', // why it may not have got there
+  refused: false, // it didn't, for sure
+  unsure: false, // sent before, and that one may have got there
+  shown: '', // its words did show, 'maybe' when that is a guess
+  listed: false, // the queue got words that may be its own: written out if a command, or without its photos
+  out: '', // it left the queue with a `clear_queue` nobody answered: 'awaited' while its answer may still bring it, so it isn't drawn yet, or 'gone'
+  ...e,
+});
+const isHere = (outbox, e) => e.file == null || e.file === outbox.file;
+
 // A session transcript, built from its snapshot and live records. The
 // conversation screen renders `items` (re-rendering those in `dirty`, or all
-// of them after `reset`); `session()` is its entry in the list and `onLatest(latest)`
-// gets the latest action for its row in the Command center.
-export function transcriptModel({ session = () => null, onLatest = () => {} } = {}) {
+// of them after `reset`); `session()` is its entry in the list, `onLatest(latest)`
+// gets the latest action for its row in the Command center and `outbox` is what was sent to it.
+export function transcriptModel({ session = () => null, onLatest = () => {}, outbox = newOutbox() } = {}) {
   const c = {
     items: [],
     tools: new Map(),
@@ -4112,6 +4176,169 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   function userText(message) {
     const text = textOf(message.content);
     return text.startsWith(AGENT_WAKE) ? null : text;
+  }
+
+  // Whether the session's `shown` text is the one sent as `words`: Gentle Shell
+  // writes `/skill:…` out, its name and then what follows it, and may add notes on
+  // its `photos` at the end.
+  const plain = (text) => text.replace(/^<skill name="([^"]*)"[^]*<\/skill>/, '/skill:$1').replace(/^(\/skill:\S+) \s*/, '$1\n\n').trimEnd();
+  function sameWords(shown, words, photos = true) {
+    const [a, b] = [plain(shown), plain(words)];
+    return a === b || (photos && a.startsWith(b) && /^\s*\[Image[: ]/.test(a.slice(b.length)));
+  }
+  // How any other command is written out nobody knows.
+  const command = (e) => /^\/(?!skill:)/.test(e.text);
+
+  // Which of `sent`, from this conversation, `text` is: the one with its words
+  // and one of its `photos`, else the oldest with its words, one with an error only
+  // when no other has them, first one that left the queue; else the oldest command
+  // that `may` be it. The queue doesn't say its photos. One sent with photos is none
+  // that comes without them, but for a note on each left out, nor the other way
+  // round; of one that left the queue nobody knows whether it had any.
+  function whose(text, sent, may, photos) {
+    const some = photos?.length > 0;
+    const had = (e) => e.images.length > 0;
+    const ours = sent.filter((e) => e.message != null && !e.refused && isHere(outbox, e));
+    const same = ours.filter((e) => sameWords(text, e.message, had(e) || (e.out && some))
+      && (!photos || e.out || had(e) === some || (had(e) && plain(text) !== plain(e.message))));
+    return same.find((e) => e.images.some(({ data }) => photos?.some((photo) => photo.data === data)))
+      || same.find((e) => !e.error) || same.find((e) => e.out) || same.find((e) => had(e) === some) || same[0]
+      || ours.find((e) => command(e) && may(e));
+  }
+
+  // The session shows a user message: it takes the place of the one sent. That
+  // is a guess for a command written out, only made of one a turn starts with,
+  // and on the `first` look at a conversation, as an older one may have the same
+  // words. One a `later` snapshot brings may have left the queue unseen. One that
+  // waited there is not the one sent later, unless that is a `listed` one with
+  // photos.
+  function arrived(message, look = '') {
+    const text = userText(message);
+    if (text == null) return;
+    const may = outbox.sent.filter((e) => look !== 'first' || !e.error);
+    const mine = whose(text, may, (e) => !e.steer && !e.error, imagesOf(message.content));
+    const waited = look === 'later' ? outbox.queue.findIndex((x) => sameWords(text, x.text)) : -1;
+    const due = waited < 0 ? outbox.due.findIndex((x) => x.at > (mine || may[0])?.id && sameWords(text, x.text)) : -1;
+    if (waited >= 0) outbox.queue.splice(waited, 1);
+    if (due >= 0) outbox.due.splice(due, 1);
+    if (!mine || ((waited >= 0 || due >= 0) && !(mine.listed && mine.images.length))) return;
+    mine.shown = look === 'first' || (command(mine) && text !== mine.message) ? 'maybe' : 'yes';
+    outbox.sent = outbox.sent.filter((e) => e !== mine);
+  }
+
+  // The queue lists `text`, new in it: the message sent with it is there from
+  // now on, and only there. Returns that message, if any. The queue lists no
+  // photos, so `text` may be another's: one with photos the host isn't known to
+  // have stays, unless `text` was `taken` out, and its photos can go with it.
+  function claim(text, taken = false) {
+    const again = outbox.again.indexOf(text);
+    if (again >= 0) {
+      outbox.again.splice(again, 1);
+      return null;
+    }
+    const mine = whose(text, outbox.sent.filter((e) => e.steer), (e) => e.taken);
+    if (!mine) {
+      for (const e of outbox.sent) if (e.steer && !e.error && command(e)) e.listed = true;
+      return null;
+    }
+    if (mine.images.length && !taken) {
+      outbox.photos = true;
+      mine.listed = true;
+      if (!mine.taken) return null;
+    }
+    mine.shown = 'yes';
+    outbox.sent = outbox.sent.filter((e) => e !== mine);
+    return mine;
+  }
+
+  // The queue is `now`: what it got since it was last told, and what left it.
+  function queueTold(now) {
+    const { gone, added } = queueMoved(outbox.queue, now);
+    if (outbox.clearing) takenAway(gone);
+    else outbox.due = outbox.sent.length ? [...outbox.due, ...gone.map(({ text }) => ({ text, at: ++sentId }))] : [];
+    outbox.queue = [...now];
+    for (const { text } of added) claim(text);
+    if (now.length) return;
+    outbox.photos = false;
+    if (outbox.clearing === 'lost') outbox.clearing = null;
+  }
+
+  // `gone` left the queue, maybe for the `clear_queue` whose answer isn't known:
+  // each is kept as one whose answer was lost, until the conversation shows it.
+  // One sent from here with photos is there already.
+  const lostPhotos = (e) => e.listed && e.error && !e.refused && e.images.length > 0 && isHere(outbox, e);
+  function takenAway(gone) {
+    const there = outbox.sent.filter(lostPhotos);
+    for (const { text } of gone) {
+      const at = there.findIndex((e) => sameWords(text, e.message));
+      if (at >= 0) there.splice(at, 1);
+      else outbox.sent.push(newSent({ text, message: text, steer: true, file: outbox.file, error: ui('send_left_queue'), out: outbox.clearing === 'asked' ? 'awaited' : 'gone' }));
+    }
+  }
+  const showTaken = () => outbox.sent.forEach((e) => { if (e.out) e.out = 'gone'; });
+
+  // No answer to `clear_queue` will come. `clearing` is what is known of the
+  // queue then: 'lost', or what it was before one that was refused. The queue may
+  // have had one sent from here that it is still to tell of.
+  function notCleared(clearing) {
+    outbox.clearing = outbox.queue.length || outbox.sent.some((e) => e.steer && !e.refused && !e.out && isHere(outbox, e)) ? clearing : null;
+    showTaken();
+  }
+
+  // `returned` was taken out of the queue `was`: each message gets the photos of
+  // the one still in the conversation that was sent with it, which leaves it.
+  // Another `clear_queue` may have taken out what isn't there.
+  function takenOut(was, returned) {
+    const { added } = queueMoved(was, returned);
+    takenAway(queueMoved(outbox.queue, returned).gone);
+    outbox.again = [];
+    const { clearing } = outbox; // null once another conversation took its place
+    outbox.clearing = null;
+    for (const message of returned) {
+      const out = outbox.sent.find((e) => e.out && (!clearing || isHere(outbox, e)) && e.message === message.text);
+      outbox.sent = outbox.sent.filter((e) => e !== out);
+      const mine = added.includes(message) ? claim(message.text, true)
+        : outbox.sent.find((e) => lostPhotos(e) && sameWords(message.text, e.message));
+      if (!mine) continue;
+      message.images = mine.images;
+      outbox.sent = outbox.sent.filter((e) => e !== mine);
+    }
+    showTaken();
+    outbox.queue = [];
+  }
+
+  // Of `sent`, what the agent took and never showed may not have been read.
+  function unread(sent = outbox.sent) {
+    for (const e of sent) if (e.taken) Object.assign(e, { taken: false, error: ui('send_unread') });
+  }
+
+  // Take out of the outbox what the snapshot shows. Only a message this phone
+  // hadn't seen can be one just sent.
+  function recognize(snap, messages) {
+    const users = messages.filter((m) => m?.role === 'user');
+    const file = snap?.state?.sessionFile ?? null;
+    const moved = outbox.file != null && file !== outbox.file; // another conversation
+    if (moved && outbox.clearing) takenAway(outbox.queue);
+    // An empty conversation has no file on the machine: one that slept wakes with
+    // another, which has nothing but what was sent from here.
+    if (moved && !outbox.seen.size && !c.replaced
+      && users.every((m) => outbox.sent.some((e) => sameWords(userText(m) ?? '', e.message ?? '')))) {
+      for (const e of outbox.sent) if (isHere(outbox, e)) e.file = null;
+      outbox.seen = null;
+    }
+    outbox.file = file;
+    outbox.again = [];
+    if (moved) Object.assign(outbox, { queue: [], photos: false, due: [], clearing: null });
+    for (const e of outbox.sent) e.file ??= file;
+    const news = outbox.seen ? users.filter((m) => m.timestamp != null && !outbox.seen.has(m.timestamp))
+      : users.slice(Math.max(0, users.length - outbox.sent.length));
+    for (const m of news) arrived(m, outbox.seen ? 'later' : 'first');
+    outbox.seen = new Set([...outbox.seen || [], ...users.map((m) => m.timestamp)]);
+    // It counts the queue but doesn't list it: the oldest went first.
+    const left = outbox.queue.length - (snap?.state?.pendingMessageCount ?? outbox.queue.length);
+    if (left >= 0) queueTold(outbox.queue.slice(left));
+    showTaken();
+    c.queue = [...outbox.queue];
   }
 
   function assistantError(message) {
@@ -4231,11 +4458,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       noteTool(item);
     }
     c.working = streaming;
-    // The host says how many wait, not which: none left is all it can tell.
-    if (snap?.state?.pendingMessageCount === 0) {
-      c.queue = [];
-      c.queuedPhotos = false;
-    }
+    recognize(snap, messages);
     const entry = session();
     c.startedAt = c.working ? (entry?.state === 'working' && validTime(entry.since) && entry.since) || Date.now() : null;
     c.model = snap?.state?.model?.id || null;
@@ -4293,6 +4516,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'user') {
           const text = userText(m);
+          if (m.timestamp != null) outbox.seen?.add(m.timestamp);
+          arrived(m);
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
@@ -4393,7 +4618,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         break;
       case 'queue_update':
         c.queue = queueOf(r);
-        if (!c.queue.length) c.queuedPhotos = false;
+        queueTold(c.queue);
         break;
       case 'auto_retry_start':
         push({ kind: 'notice', tone: 'warn', text: `Retrying (${r.attempt || 0}/${r.maxAttempts || 0}): ${r.errorMessage || 'provider error'}` });
@@ -4412,7 +4637,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered, prepend };
+  return { c, loadSnapshot, applyRecord, answered, prepend, takenOut, notCleared, unread };
 }
 
 // The messages waiting behind a turn, as Pi's `queue_update` and `clear_queue`
@@ -4433,17 +4658,35 @@ function findQueued(returned, shown, at) {
   return now[was.indexOf(at) - gone] ?? -1;
 }
 
+// What `now` has that the queue `was` hadn't, and what left it, by the same rule.
+function queueMoved(was, now) {
+  const gone = [];
+  const added = [];
+  for (const type of ['steer', 'follow_up']) {
+    const [before, after] = [was, now].map((list) => list.filter((x) => x.type === type));
+    let n = 0;
+    while (!before.slice(n).every((x, i) => after[i]?.text === x.text)) n += 1;
+    gone.push(...before.slice(0, n));
+    added.push(...after.slice(before.length - n));
+  }
+  return { gone, added };
+}
+
 export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered, prepend } = transcriptModel({
+  const id = key(machineId, sessionId);
+  if (!state.outboxes.has(id)) state.outboxes.set(id, newOutbox());
+  const outbox = state.outboxes.get(id);
+  const { c, loadSnapshot, applyRecord, answered, prepend, takenOut, notCleared, unread } = transcriptModel({
+    outbox,
     session: () => meta().session,
-    onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
+    onLatest: (latest) => state.latest.set(id, latest),
   });
   Object.assign(c, {
     linked: true,
-    sending: false,
+    told: false, // the session told what it has, since its stream opened
     reloading: false, // `/reload` is restarting its agent
     switching: false, // `/resume` asked for another conversation
     replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
@@ -4453,7 +4696,6 @@ export function conversation(machineId, sessionId) {
     queueDrawn: null, // and the queue
     editing: false, // an edit took the queue out and is putting the rest back
     stopping: false, // Stop or Send now is on its way
-    queuedPhotos: false, // a photo sent from here may be in the queue
     stick: true, // the transcript follows its end until the reader scrolls up
   });
   const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
@@ -4464,7 +4706,6 @@ export function conversation(machineId, sessionId) {
   const bar = { model: null, thinking: null, levels: null, percent: null, stats: null, agents: null, jobs: null, changes: null, profile: null };
   const images = []; // {type, mimeType, data, url} waiting to be sent
   const files = []; // {name, size, blob, path} waiting too; `path` once the session's machine has it
-  let sending = []; // those of them on their way
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
@@ -4754,6 +4995,15 @@ export function conversation(machineId, sessionId) {
   // -- model
 
   const isWorking = () => (c.loaded ? c.working : meta().session?.state === 'working');
+  // A message, or `/reload`, on its way: the next one waits, so they keep their
+  // order, and so does the queue.
+  const sending = () => c.reloading || Boolean(outbox.going);
+  // Nor does one go while the queue or the conversation is being changed.
+  const held = () => sending() || c.switching || Boolean(c.replaced) || c.editing || c.stopping;
+  // Nobody would read what the composer had, or `/reload` is still in it.
+  const closed = () => c.reloading || Boolean(c.ended) || c.gone || meta().machine?.status === 'unreachable';
+  // Nor is a message sent again before the session told what it has.
+  const cannotRetry = () => held() || closed() || !c.told;
 
   // -- earlier messages
 
@@ -4880,7 +5130,7 @@ export function conversation(machineId, sessionId) {
           item.el.replaceWith(node);
           focusThought(node, focused);
         } else {
-          tx.append(node);
+          tx.insertBefore(node, outboxEl.parentNode === tx ? outboxEl : null);
         }
         item.el = node;
       }
@@ -4891,6 +5141,24 @@ export function conversation(machineId, sessionId) {
     groupTools();
     drawChrome();
     nearTop();
+  }
+
+  // What was sent and neither the conversation nor the queue shows yet, last in
+  // the transcript; drawn again only when it changes, so a tap isn't lost.
+  const outboxEl = h('div', { class: 'outbox' });
+  function drawOutbox() {
+    const sent = outbox.sent.filter((e) => e.out !== 'awaited');
+    const first = tx.querySelector(':scope > .line.first');
+    if (first) first.hidden = sent.length > 0;
+    if (!sent.length) return outboxEl.remove();
+    const acts = { retry, edit: editSent, discard, blocked: cannotRetry(), closed: closed() };
+    const saving = outbox.going?.message === null ? outbox.going : null;
+    const drawn = JSON.stringify([acts.blocked, acts.closed, saving?.id, sent.map((e) => [e.id, e.taken, e.error, e.refused, isHere(outbox, e)])]);
+    if (drawn !== outboxEl.dataset.drawn) {
+      outboxEl.dataset.drawn = drawn;
+      refill(outboxEl, sent.map((e) => sentBubble(e, { ...acts, here: isHere(outbox, e), saving: e === saving })));
+    }
+    if (outboxEl.parentNode !== tx) tx.append(outboxEl);
   }
 
   function drawHeader() {
@@ -4972,6 +5240,7 @@ export function conversation(machineId, sessionId) {
     if (stripLabel.textContent !== label) stripLabel.textContent = label;
     const running = [...c.tools.values()].reverse().find((t) => t.status === 'running');
     stripNow.textContent = waits ? ui('strip_waiting_answer') : running ? toolLine(running).subject : '';
+    drawOutbox();
     tick();
     tx.setAttribute('aria-busy', String(working));
 
@@ -4999,8 +5268,8 @@ export function conversation(machineId, sessionId) {
 
   // Redrawn only when it changes: a tap isn't lost while records stream in.
   function drawQueue(live) {
-    const can = live && !c.stopping && !c.editing && !c.sending;
-    const drawn = JSON.stringify([c.queue, can, c.queuedPhotos]);
+    const can = live && !c.stopping && !c.editing && !sending();
+    const drawn = JSON.stringify([c.queue, can, outbox.photos]);
     if (drawn === c.queueDrawn) return;
     c.queueDrawn = drawn;
     const shown = c.queue; // what a tap edits, though records move the queue before the next draw
@@ -5008,7 +5277,7 @@ export function conversation(machineId, sessionId) {
     refill(queued, n ? [
       h('div', { class: 'qhead' }, h('span', {}, ui('queue_count', { n })),
         can ? h('button', { class: 'ghost', type: 'button', 'data-key': 'queue-send', onclick: () => stop(true) }, icon('up'), ui('queue_send_now')) : null),
-      can && c.queuedPhotos ? h('p', { class: 'hint' }, ui('queue_photos')) : null,
+      can && outbox.photos ? h('p', { class: 'hint' }, ui('queue_photos')) : null,
       h('ul', {}, shown.map(({ text }, at) => {
         const sent = splitFiles(text);
         const says = firstLine(sent.text || sent.files.map(sentName).join(', '), 120);
@@ -5021,24 +5290,25 @@ export function conversation(machineId, sessionId) {
   }
 
   function drawAct() {
-    const { machine } = meta();
-    const blocked = Boolean(c.ended) || c.gone || machine?.status === 'unreachable';
+    const blocked = closed();
     const empty = !input.value.trim() && !images.length && !files.length && !loading;
     const working = isWorking() && !blocked;
     // Approve and Deny are the screen's one primary while a question waits.
     const waits = [...c.questions.values()].some((q) => !q.done);
-    const mode = working && empty && !waits ? 'stop' : 'send';
+    // Nor is Stop, which waits for a message on its way, under the finger that sent it.
+    const mode = working && empty && !waits && !sending() ? 'stop' : 'send';
     if (act.dataset.mode !== mode) {
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' ? blocked || loading > 0 || c.sending || c.switching || Boolean(c.replaced) || c.editing || c.stopping : c.stopping || c.editing;
+    act.disabled = mode === 'send' ? blocked || loading > 0 || held() : c.stopping || c.editing;
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
   }
 
   function tick() {
     takeUnsent();
+    doubt();
     elapsedText.textContent = isWorking() && c.startedAt ? elapsed(Date.now() - c.startedAt) : '';
   }
 
@@ -5060,59 +5330,142 @@ export function conversation(machineId, sessionId) {
     drawChrome();
   }
 
+  // The message shows at once, and the composer is free for the next one.
   async function send() {
     const text = input.value.trim();
     const attached = images.length > 0 || files.length > 0;
-    if ((!text && !attached) || loading || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
+    if ((!text && !attached) || loading || held() || input.disabled) return;
     // Alone, as on the desktop; with anything more it is a message.
     if (!attached && text === '/resume') return showResume();
     if (!attached && text === '/reload') return reload();
-    // Those of a send that failed and those added meanwhile.
+    // Those of a message being edited and those of the draft.
     if (tooMuch(files)) {
       sendError.textContent = ui('files_limit', { name: files.at(-1).name });
       return;
     }
-    c.sending = true;
-    c.sendingText = text;
+    input.value = '';
     sendError.textContent = '';
-    drawChrome();
-    const sent = images.slice();
-    sending = files.slice();
+    const message = { text, images: images.splice(0), files: files.splice(0) };
+    grow();
     drawThumbs();
+    c.stick = true;
+    return dispatch(message);
+  }
+
+  // Send a message, whichever screen is open when its answer comes. `unsure`: it
+  // was sent before, and that one may have got there.
+  async function dispatch({ text, images, files, unsure = false }) {
+    const e = newSent({ text, images, files, file: outbox.file, unsure });
+    outbox.sent.push(e);
+    outbox.going = e;
+    const saved = commandOf(e);
+    drawChrome();
+    let limit = 0;
     try {
-      for (const file of sending) {
-        if (!files.includes(file)) continue;
-        try {
-          file.path ??= await saveFile(file);
-        } catch (error) {
-          if (files.includes(file)) throw error; // removed meanwhile, it isn't missed
-        }
-      }
-      sending = sending.filter((file) => files.includes(file)); // one may have been removed meanwhile
-      if (text || sent.length || sending.length) {
-        // Asked once they are saved: the turn may have ended, or begun, while
-        // they were.
-        const steer = !left && isWorking();
-        const cmd = { type: steer ? 'steer' : 'prompt', message: sending.length ? withFiles(text, sending.map(({ path }) => path)) : text };
-        // Nobody tells a page that left whether a turn runs: Pi decides.
-        if (left) cmd.streamingBehavior = 'steer';
-        if (sent.length) cmd.images = sentImages(sent);
-        await command(cmd);
-        if (steer && sent.length) c.queuedPhotos = true;
-      }
-      if (input.value.trim() === text) input.value = '';
-      images.splice(0, images.length, ...images.filter((x) => !sent.includes(x)));
-      files.splice(0, files.length, ...files.filter((x) => !sending.includes(x)));
-      grow();
+      const cmd = await saved;
+      if (!cmd) return;
+      if (e.files.length) outbox.changed?.(); // no way back from here
+      // The host answers well within that; a dead connection may never do.
+      const late = new Promise((_, lose) => { limit = setTimeout(() => lose(new Error()), 180_000); });
+      const reply = await Promise.race([command(cmd), late]);
+      if (!reply) throw new Error(); // cut short: it may say anything
+      took(e, reply);
     } catch (error) {
-      sendError.textContent = error.message;
-      if (left) keepUnsent(text, sending.filter((file) => files.includes(file)));
+      if (outbox.going !== e) return;
+      missed(e, error);
     }
-    sending = [];
-    drawThumbs();
-    c.sending = false;
-    c.sendingText = null;
+    clearTimeout(limit);
+    outbox.going = null;
+    outbox.changed?.();
+  }
+
+  // Save the files of `e` the machine hasn't got, and say how it is sent: null
+  // once the reader took it back.
+  async function commandOf(e) {
+    for (const file of e.files) {
+      if (file.path) continue;
+      const path = await saveFile(file);
+      if (outbox.going !== e) return null;
+      file.path = path;
+    }
+    if (!isHere(outbox, e)) throw new Error(ui('send_moved'));
+    // Asked once they are saved: the turn may have ended, or begun, while they
+    // were. It joins the turn that runs, or starts one if that is over by then: Pi
+    // decides. Nobody tells a page that left whether one runs, nor yet one that has
+    // just connected or whose message is about to start it.
+    const cmd = { type: 'prompt', message: e.files.length ? withFiles(e.text, e.files.map(({ path }) => path)) : e.text };
+    if (left || !c.told || isWorking() || outbox.sent.some((x) => x.taken && x.starts)) cmd.streamingBehavior = 'steer';
+    if (e.images.length) cmd.images = sentImages(e.images);
+    Object.assign(e, { message: cmd.message, steer: Boolean(cmd.streamingBehavior) });
+    return cmd;
+  }
+
+  // The host took `e`, unless the conversation or the queue showed it before.
+  function took(e, reply) {
+    const how = reply.data?.disposition;
+    if (how) e.steer = how === 'queued';
+    // A command that ran is no message (an older Gentle Shell doesn't say so),
+    // and one the queue has written out is there.
+    if (how === 'handled' || (!how && e.message.startsWith('/')) || (e.steer && e.listed)) {
+      outbox.sent = outbox.sent.filter((x) => x !== e);
+      return;
+    }
+    Object.assign(e, { taken: true, starts: how === 'started', until: Date.now() + 180_000 });
+  }
+
+  // `e` never left, the host refused it, or its answer was lost. Shown meanwhile,
+  // the agent has it, unless the host is sure it doesn't or that was a guess: then
+  // another's was taken for it.
+  function missed(e, error) {
+    const refused = !e.unsure && (e.message === null || wasAnswered(error));
+    if (e.shown === 'maybe' || (e.shown && refused)) outbox.sent.push(e);
+    Object.assign(e, { refused, error: refused || error.status ? error.message : ui('send_no_answer'), shown: '' });
+  }
+
+  // An answer came, maybe asked for before this screen: once the session is over
+  // nothing will show what the host took.
+  function onAnswer() {
+    if (c.ended || c.gone) unread();
+    if (c.loaded) c.queue = [...outbox.queue];
     drawChrome();
+  }
+
+  // What the host took and the session still doesn't show, with its agent at
+  // rest, once it has had plenty of time to start.
+  function doubt() {
+    if (left || c.working || !c.told) return;
+    const late = outbox.sent.filter((e) => e.taken && Date.now() >= e.until);
+    if (!late.length) return;
+    unread(late);
+    drawChrome();
+  }
+
+  function takeBack(e) {
+    outbox.sent = outbox.sent.filter((x) => x !== e);
+    if (outbox.going === e) outbox.going = null; // its files still being saved
+  }
+
+  function discard(e) {
+    takeBack(e);
+    drawChrome();
+  }
+
+  function retry(e) {
+    if (cannotRetry() || !isHere(outbox, e)) return;
+    takeBack(e);
+    dispatch({ ...e, unsure: !e.refused });
+  }
+
+  // Put a message not sent back in the composer, ahead of the draft.
+  function editSent(e) {
+    if (closed()) return;
+    takeBack(e);
+    images.unshift(...e.images);
+    files.unshift(...e.files);
+    putAhead([e.text]);
+    drawThumbs();
+    drawChrome();
+    input.focus();
   }
 
   // Keep `file` on the session's machine for its agent: its path there.
@@ -5131,7 +5484,6 @@ export function conversation(machineId, sessionId) {
   // the screen left, they wait for the session's next one.
   function putAhead(texts) {
     if (left) {
-      const id = key(machineId, sessionId);
       if (texts.length) state.unsent.set(id, [...(state.unsent.get(id) || []), ...texts]);
       return;
     }
@@ -5149,10 +5501,9 @@ export function conversation(machineId, sessionId) {
   // What this session's last screen was left with, unsent. It may still arrive
   // while this one is open: Pi refuses a text after the other was left.
   function takeUnsent() {
-    const id = key(machineId, sessionId);
     const texts = state.unsent.get(id) || [];
     const pasted = state.unsentImages.get(id) || [];
-    if (left || !(texts.length || pasted.length) || c.sending) return; // the text on its way is still in the composer
+    if (left || !(texts.length || pasted.length) || c.reloading) return; // `/reload` is still in the composer
     state.unsent.delete(id);
     state.unsentImages.delete(id);
     putAhead(texts);
@@ -5161,29 +5512,58 @@ export function conversation(machineId, sessionId) {
     drawAct();
   }
 
-  // Take every queued message out: Pi can't take one, and gives texts only.
-  const clearQueue = async () => queueOf((await command({ type: 'clear_queue' }))?.data);
+  // Take every queued message out: Pi can't take one, and gives texts only. One
+  // still in the conversation goes with the rest, and its photos with it.
+  async function clearQueue() {
+    const { queue, clearing } = outbox;
+    outbox.clearing = 'asked';
+    let returned;
+    try {
+      const reply = await command({ type: 'clear_queue' });
+      if (!reply) throw unreached(); // cut short
+      returned = queueOf(reply.data);
+    } catch (error) {
+      notCleared(wasAnswered(error) ? clearing : 'lost');
+      outbox.changed?.();
+      throw error;
+    }
+    takenOut(queue, returned);
+    outbox.changed?.();
+    return returned;
+  }
 
-  // Queue `messages` again in their order; the texts refused are returned.
+  // Queue `messages` again in their order; those refused are returned.
   async function requeue(messages) {
     const refused = [];
-    for (const { type, text } of messages) {
+    for (const message of messages) {
+      const { type, text, images = [] } = message;
+      outbox.again.push(text);
       try {
-        await command({ type, message: text });
+        await command({ type, message: text, ...(images.length && { images: sentImages(images) }) });
+        if (images.length) outbox.photos = true;
       } catch (error) {
-        refused.push(text);
+        refused.push(message);
+        outbox.again.splice(outbox.again.lastIndexOf(text), 1);
         stopError.textContent = error.message;
       }
     }
     return refused;
   }
 
+  const photosOf = (messages) => messages.flatMap((message) => message.images || []);
+
+  // Put `messages` taken out of the queue in the composer.
+  function giveBack(messages) {
+    putAhead(messages.map(({ text }) => text));
+    images.unshift(...photosOf(messages));
+    drawThumbs();
+  }
+
   // Edit message `at` of the queue `shown` without stopping the turn, as the desktop
   // does: it goes to the composer and the others are queued again. Once the
   // turn is over nothing is sent unasked, so they all wait in the composer.
   async function editQueued(shown, at) {
-    if (c.editing || c.stopping || c.sending || c.switching || c.replaced) return;
-    const before = c.queue;
+    if (held()) return;
     c.editing = true;
     c.queue = [];
     stopError.textContent = '';
@@ -5193,18 +5573,17 @@ export function conversation(machineId, sessionId) {
       const found = findQueued(returned, shown, at);
       const others = returned.filter((_, i) => i !== found);
       if (left) {
-        putAhead(await requeue(returned)); // no composer left to edit it in
+        giveBack(await requeue(returned)); // no composer left to edit it in
         return;
       }
       if (found < 0) stopError.textContent = ui('queue_gone');
-      const edited = found < 0 ? [] : [returned[found].text];
+      const edited = found < 0 ? [] : [returned[found]];
       if (isWorking()) {
-        putAhead(edited);
-        putAhead(await requeue(others));
-      } else putAhead([...edited, ...others.map(({ text }) => text)]);
+        giveBack(edited);
+        giveBack(await requeue(others));
+      } else giveBack([...edited, ...others]);
       if (edited.length) input.focus();
     } catch (error) {
-      if (!c.queue.length && isWorking()) c.queue = before;
       stopError.textContent = error.message;
     }
     c.editing = false;
@@ -5215,7 +5594,7 @@ export function conversation(machineId, sessionId) {
   // with it, and waits in the composer; `sendQueued` (Send now) sends it as a
   // new prompt instead, once the turn has stopped.
   async function stop(sendQueued = false) {
-    if (c.stopping || c.editing || c.sending) return;
+    if (c.stopping || c.editing || sending()) return;
     c.stopping = true;
     stopError.textContent = '';
     drawChrome();
@@ -5224,20 +5603,22 @@ export function conversation(machineId, sessionId) {
       if (sendQueued) stopError.textContent = error.message;
       return [];
     });
-    const texts = messages.map(({ text }) => text);
-    let kept = texts;
+    let kept = messages;
     let stopped = false;
     try {
       await command({ type: 'abort' });
       stopped = true;
-      if (sendQueued && texts.length) {
-        await command({ type: 'prompt', message: joined(texts) });
+      if (sendQueued && messages.length) {
+        const text = joined(messages.map((message) => message.text));
+        const photos = photosOf(messages);
+        outbox.due.push({ text, at: ++sentId }); // its copy is not one of those sent before
+        await command({ type: 'prompt', message: text, ...(photos.length && { images: sentImages(photos) }) });
         kept = [];
       }
     } catch (error) {
       stopError.textContent = stopped ? error.message : `Couldn't stop it: ${error.message}`;
     }
-    putAhead(left && kept.length ? await requeue(messages) : kept);
+    giveBack(left && kept.length ? await requeue(messages) : kept);
     c.stopping = false;
     drawChrome();
   }
@@ -5256,19 +5637,16 @@ export function conversation(machineId, sessionId) {
       sendError.textContent = ui('busy');
       return;
     }
-    c.sending = true;
-    c.sendingText = '/reload';
     c.reloading = true;
     drawChrome();
     try {
       await request('api/restart', { machine: machineId, session: sessionId });
       ran('/reload');
+      c.told = false;
       live.reopen();
     } catch (error) {
       sendError.textContent = ui('reload_failed', { error: error.message });
     }
-    c.sending = false;
-    c.sendingText = null;
     c.reloading = false;
     drawChrome();
   }
@@ -5417,7 +5795,7 @@ export function conversation(machineId, sessionId) {
     for (const blob of picked) {
       if (!IMAGE_TYPES.has(blob.type)) {
         const file = { name: blob.name || 'file', size: blob.size, blob };
-        if (tooMuch([...files.filter((x) => !sending.includes(x)), file])) problems.push(ui('files_limit', { name: file.name }));
+        if (tooMuch([...files, file])) problems.push(ui('files_limit', { name: file.name }));
         else files.push(file);
         continue;
       }
@@ -5449,7 +5827,7 @@ export function conversation(machineId, sessionId) {
       drawThumbs();
     })), ...files.map((file) => h('li', { class: 'doc' },
       icon('file'),
-      h('span', { class: 'dn' }, h('b', { title: file.name }, file.name), h('span', {}, sending.includes(file) ? ui('file_sending') : sizeText(file.size))),
+      h('span', { class: 'dn' }, h('b', { title: file.name }, file.name), h('span', {}, sizeText(file.size))),
       h('button', { class: 'x', type: 'button', 'aria-label': ui('file_remove', { name: file.name }), onclick: () => {
         files.splice(files.indexOf(file), 1);
         drawThumbs();
@@ -5809,6 +6187,7 @@ export function conversation(machineId, sessionId) {
         loadSnapshot(snap);
         schedule();
         refreshAll();
+        c.told = true;
       },
       record(r) {
         if (!c.loaded) return;
@@ -5827,6 +6206,7 @@ export function conversation(machineId, sessionId) {
         c.ended = data?.reason || true;
         c.working = false;
         c.replaced = null;
+        unread();
         live.close();
         c.linked = true;
         showBanner();
@@ -5842,9 +6222,11 @@ export function conversation(machineId, sessionId) {
     },
     (up, refusals) => {
       c.linked = up;
+      c.told = false; // it opened again, or was lost: its snapshot says it
       c.refusals = refusals;
       showBanner();
       checkGone();
+      drawOutbox();
     },
   );
 
@@ -5857,6 +6239,7 @@ export function conversation(machineId, sessionId) {
     live.close();
     c.linked = true;
     c.replaced = null;
+    unread();
     showBanner();
     if (c.loaded) {
       c.ended = true;
@@ -5871,6 +6254,7 @@ export function conversation(machineId, sessionId) {
     drawChrome();
   }
 
+  outbox.changed = onAnswer;
   drawChrome();
   drawThumbs();
   takeUnsent();
@@ -5887,14 +6271,14 @@ export function conversation(machineId, sessionId) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     machine: machineId,
-    session: key(machineId, sessionId),
+    session: id,
     usesProfile,
     readProfile,
     drawBar,
     leave() {
       left = true;
-      // Not the text on its way: it comes back only if it is refused.
-      keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
+      if (outbox.changed === onAnswer) outbox.changed = null;
+      keepUnsent(c.reloading && input.value.trim() === '/reload' ? '' : input.value, files);
       live.close();
       stopTick();
       stopPoll();

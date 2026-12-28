@@ -2632,7 +2632,7 @@ function page(t, machines = [], route) {
   const bar = new Dom('p');
   app.useShell(root, bar);
   app.useTexts(botCatalog);
-  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), unfolded: new Set() });
+  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), outboxes: new Map(), profileEdits: new Map(), unfolded: new Set() });
   t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
     for (const leave of leaves) leave();
@@ -5590,7 +5590,7 @@ test('a send and the queue wait for each other, so no message is taken twice', a
   row.click();
   now.click();
   await settle();
-  assert.deepEqual(sent, [{ type: 'steer', message: 'two' }]);
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'two', streamingBehavior: 'steer' }]);
   release();
   await sending;
   await settle();
@@ -5646,11 +5646,11 @@ test('a text refused after its conversation was opened again reaches that screen
   assert.equal(classed(root, 'act')[0].dataset.mode, 'send');
 });
 
-test('a text that comes back while another is being sent waits for it, so the one sent is not kept', async (t) => {
+test('a text that comes back while another is being sent reaches the composer without it; while /reload is there it waits', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const { root } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
   let answered;
-  t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/command' ? new Promise((resolve) => { answered = () => resolve(answer({ success: true })); }) : answer({})));
+  t.mock.method(globalThis, 'fetch', async (path) => (['api/command', 'api/restart'].includes(path) ? new Promise((resolve) => { answered = () => resolve(answer({ success: true })); }) : answer({})));
   const composer = classed(root, 'composer')[0];
   const field = byTag(composer, 'TEXTAREA')[0];
   field.value = 'new';
@@ -5658,12 +5658,22 @@ test('a text that comes back while another is being sent waits for it, so the on
   await settle();
   app.state.unsent.set('m\ns1', ['old']);
   t.mock.timers.tick(1000);
-  assert.equal(field.value, 'new');
+  assert.equal(field.value, 'old');
   answered();
   await sending;
   await settle();
-  t.mock.timers.tick(1000);
   assert.equal(field.value, 'old');
+  field.value = '/reload';
+  const reloading = composer.fire('submit');
+  await settle();
+  app.state.unsent.set('m\ns1', ['older']);
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, '/reload');
+  answered();
+  await reloading;
+  await settle();
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'older');
 });
 
 test('a draft typed while the agent restarts is kept on leaving, and the command is not', async (t) => {
@@ -5691,7 +5701,7 @@ test('Send now says why when the queue can’t be taken out', async (t) => {
   assert.match(root.textContent, /not now/);
 });
 
-test('what is typed and not sent waits for the next visit, and what was sent does not', async (t) => {
+test('what is typed and not sent waits for the next visit, and what was sent does not: refused, it waits in the conversation', async (t) => {
   let answered;
   const { root, view } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
   const composer = () => classed(root, 'composer')[0];
@@ -5702,7 +5712,8 @@ test('what is typed and not sent waits for the next visit, and what was sent doe
   let visit = app.conversation('m', 's1');
   assert.equal(field().value, 'half a thought');
   assert.equal(classed(root, 'act')[0].className.includes('idle'), false, 'ready to send');
-  for (const [reply, kept] of [[refusal('no'), 'half a thought'], [answer({ success: true }), '']]) {
+  for (const [reply, kept] of [[refusal('no'), ['half a thoughtNot sent: noRetryEditDiscard']], [answer({ success: true }), ['half a thoughtWaiting for the agent…']]]) {
+    field().value = 'half a thought';
     send(reply);
     const sending = composer().fire('submit');
     await settle();
@@ -5711,7 +5722,9 @@ test('what is typed and not sent waits for the next visit, and what was sent doe
     await sending;
     await settle();
     visit = app.conversation('m', 's1');
-    assert.equal(field().value, kept);
+    assert.equal(field().value, '');
+    assert.deepEqual(classed(root, 'prompt').map(textOf), kept);
+    app.state.outboxes.get('m\ns1').sent = [];
   }
   visit.leave();
 });
@@ -5757,7 +5770,7 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   await Promise.all(act.listeners.click.map((fn) => fn({ type: 'click', currentTarget: act, preventDefault() { stopped = true; } })));
   if (!stopped) await classed(root, 'composer')[0].fire('submit');
   await settle();
-  assert.deepEqual(commands().slice(before), [{ type: 'steer', message: '', images: [pic()] }]);
+  assert.deepEqual(commands().slice(before), [{ type: 'prompt', message: '', streamingBehavior: 'steer', images: [pic()] }]);
   assert.equal(commands().some((x) => x.type === 'abort'), false, 'the agent is not stopped');
   // Removing the last photo, with nothing typed, gives Stop back.
   await attach();
@@ -5814,6 +5827,908 @@ test('a photo slow to load says so, and Send waits for it and the files picked w
   await read('onerror');
   shows('', false, 4);
   assert.match(textOf(form), /Couldn’t read the image\./);
+});
+
+// ---------------------------------------------------------------------------
+// A message shows at once, until the conversation or the queue has it
+
+// A conversation whose sends, saves, Stops and queue reads the test answers one
+// by one, in `held`.
+const HELD = ['prompt', 'steer', 'follow_up', 'abort', 'clear_queue', 'save_file'];
+async function sendingFrom(t, { working = false, messages = [], load = true, ...state } = {}) {
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,${file.data || PNG}`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const held = [];
+  t.after(() => Promise.all(held.map((x) => x.lose()))); // before the page goes: what they answer still draws
+  const env = page(t, [studio([{ id: 'out', state: working ? 'working' : 'idle', title: 'Out', cwd: '/work/x' }])]);
+  const real = globalThis.fetch;
+  globalThis.fetch = (path, request) => {
+    const command = path === 'api/command' && JSON.parse(request.body).command;
+    if (!HELD.includes(command?.type)) return real(path, request);
+    return new Promise((resolve, reject) => {
+      const say = (data, status) => {
+        resolve(answer(data, status));
+        return settle();
+      };
+      held.push({
+        command,
+        take: (disposition = command.streamingBehavior ? 'queued' : 'started') => say({ success: true, data: { disposition } }),
+        reply: say,
+        give: (...steering) => say({ success: true, data: { steering, followUp: [] } }),
+        save: (at) => say({ success: true, data: { path: at } }),
+        refuse: (error) => say({ success: false, error }),
+        lose: () => {
+          reject(new Error('no network'));
+          return settle();
+        },
+      });
+    });
+  };
+  const open = () => {
+    const view = app.conversation('m', 'out');
+    env.leaves.push(() => view.leave());
+    return view;
+  };
+  const stream = () => env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  const snapshot = async (shown, more = {}) => {
+    stream().fire('snapshot', { messages: shown, state: { isStreaming: false, ...state, ...more }, questions: [] });
+    await settle();
+  };
+  const view = open();
+  if (load) await snapshot(messages, { isStreaming: working });
+  const form = () => classed(env.root, 'composer')[0];
+  const field = () => byTag(form(), 'TEXTAREA')[0];
+  return {
+    ...env, view, open, held, stream, snapshot, field,
+    act: () => classed(form(), 'act')[0],
+    bubbles: () => classed(classed(env.root, 'tx')[0], 'prompt').map(textOf),
+    queue: () => byTag(classed(env.root, 'queued')[0], 'LI').map((li) => textOf(li).replace(/Edit$/, '')),
+    attached: () => byTag(classed(form(), 'thumbs')[0], 'LI').map(textOf),
+    off: (name) => buttonNamed(env.root, name).hasAttribute('disabled'),
+    async records(...list) {
+      for (const r of list) stream().fire('record', r);
+      await settle();
+    },
+    async pick(...files) {
+      for (const fn of byTag(form(), 'INPUT').find((n) => n.getAttribute('type') === 'file').listeners.change) fn({ target: { files: files.length ? files : [photo()], value: '' } });
+      await settle();
+    },
+    async send(text) {
+      field().value = text;
+      await field().fire('input');
+      form().fire('submit');
+      await settle();
+    },
+    async tap(name) {
+      buttonNamed(env.root, name).click(); // not awaited: its command waits
+      await settle();
+    },
+  };
+}
+const photo = (data) => ({ name: 'shot.png', type: 'image/png', size: 8, data });
+const withPhoto = (text, data) => [{ type: 'text', text }, pic('image/png', data)];
+const user = (content, timestamp) => ({ role: 'user', content, timestamp });
+const shows = (content, timestamp) => ({ type: 'message_start', message: user(content, timestamp) });
+const listed = (...steering) => ({ type: 'queue_update', steering, followUp: [] });
+const SETTLED = [{ type: 'agent_end' }, { type: 'agent_settled' }];
+const SENDING = 'Sending…';
+const WAITING = 'Waiting for the agent…';
+const FAILED = 'RetryEditDiscard';
+const LOST = `Couldn’t confirm that it arrived: there was no answer${FAILED}`;
+const UNREAD = `Couldn’t confirm that it arrived: the conversation doesn’t show it${FAILED}`;
+const LEFT = `Couldn’t confirm that it arrived: it left the queue and the conversation doesn’t show it${FAILED}`;
+const ELSEWHERE = `Written in another conversation of this session. Edit brings it here.${FAILED}`;
+const go = [user('go', 1)];
+const mocked = (t) => t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+
+test('a message sent shows at once, last, with its photo and its state, until the session’s own copy takes its place', async (t) => {
+  const env = await sendingFrom(t);
+  await env.pick();
+  await env.send('look');
+  assert.deepEqual(env.held[0].command, { type: 'prompt', message: 'look', images: [pic()] });
+  assert.deepEqual(env.bubbles(), [`look${SENDING}`]);
+  assert.equal(byTag(classed(env.root, 'prompt')[0], 'IMG').length, 1);
+  // The composer is free to write the next one, sent once this one has its answer.
+  assert.deepEqual([env.field().value, env.attached()], ['', []]);
+  await env.send('next');
+  assert.deepEqual([env.act().disabled, env.held.length], [true, 1]);
+  await env.held[0].take();
+  assert.deepEqual([env.bubbles(), env.act().disabled, env.field().value], [[`look${WAITING}`], false, 'next']);
+  await env.records({ type: 'agent_start' }, shows(withPhoto('look'), 10), { type: 'message_start', message: { role: 'assistant', content: 'I see' } });
+  assert.deepEqual(env.bubbles(), ['look']);
+});
+
+for (const first of ['the queue', 'its answer']) {
+  test(`a message sent while the agent works leaves the conversation once the queue lists it, though ${first} comes first`, async (t) => {
+    const env = await sendingFrom(t, { working: true, messages: go });
+    await env.pick();
+    await env.send('and the docs');
+    assert.deepEqual(env.held[0].command, { type: 'prompt', message: 'and the docs', streamingBehavior: 'steer', images: [pic()] });
+    // What the agent does goes above it, and no Stop is under the finger that sent it.
+    await env.records({ type: 'tool_execution_start', toolCallId: 'a', toolName: 'read', args: { path: 'a.rs' } });
+    assert.ok(hasClass(classed(env.root, 'tx')[0].children.at(-1), 'outbox'));
+    assert.deepEqual([env.act().getAttribute('aria-label'), env.act().disabled], ['Send to the running agent', true]);
+    const queued = () => env.records(listed('typed there', 'and the docs'));
+    if (first === 'the queue') await queued();
+    await env.held[0].take();
+    if (first === 'its answer') {
+      assert.deepEqual([env.bubbles(), env.queue()], [['go', `and the docs${WAITING}`], []]);
+      await queued();
+    }
+    assert.deepEqual([env.bubbles(), env.queue()], [['go'], ['typed there', 'and the docs']]);
+    assert.match(env.root.textContent, /Queued photos are lost/);
+    assert.equal(env.act().getAttribute('aria-label'), 'Stop the agent');
+    await env.records(listed('and the docs'), shows('typed there', 2), listed(), shows(withPhoto('and the docs'), 3), ...SETTLED);
+    assert.deepEqual([env.bubbles(), env.queue()], [['go', 'typed there', 'and the docs'], []]);
+  });
+}
+
+test('a message sent as the turn ends starts another, and one sent before that shows lets Pi decide', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.send('one');
+  await env.held[0].take('started'); // its answer overtakes the end of the turn before it
+  await env.records(...SETTLED);
+  assert.deepEqual(env.bubbles(), [`one${WAITING}`]);
+  await env.send('two');
+  assert.equal(env.held[1].command.streamingBehavior, 'steer');
+  await env.records({ type: 'agent_start' }, shows('one', 1), listed('two'));
+  await env.held[1].take();
+  assert.deepEqual([env.bubbles(), env.queue()], [['one'], ['two']]);
+});
+
+test('a message not sent says why: Retry sends it, Edit puts it back ahead of the draft, Discard drops it; nothing is sent by itself', async (t) => {
+  const env = await sendingFrom(t);
+  await env.pick();
+  await env.send('look');
+  await env.held[0].refuse('No model selected.');
+  assert.deepEqual(env.bubbles(), [`lookNot sent: No model selected.${FAILED}`]);
+  await env.snapshot([]);
+  assert.equal(env.held.length, 1);
+  await env.tap('Retry');
+  assert.deepEqual([env.held[1].command, env.bubbles()], [env.held[0].command, [`look${SENDING}`]]);
+  await env.held[1].refuse('No model selected.');
+  // Refused, it stays though another's has its words.
+  await env.records(shows(withPhoto('look'), 2));
+  env.field().value = 'and this';
+  await env.tap('Edit');
+  assert.deepEqual([env.bubbles(), env.field().value, env.attached().length], [['look'], 'look\n\nand this', 1]);
+  await env.send('look');
+  await env.held[2].refuse('No model selected.');
+  await env.tap('Discard');
+  assert.deepEqual([env.bubbles(), env.field().value, env.held.length], [['look'], '', 3]);
+});
+
+test('only a refusal says Not sent; an answer lost, cut short or that never comes says it couldn’t be confirmed, a Retry’s refusal too', async (t) => {
+  mocked(t);
+  const env = await sendingFrom(t);
+  await env.send('a');
+  await env.held[0].reply({ error: 'there is no such session' }, 404);
+  await env.send('b');
+  await env.held[1].reply({ error: 'the machine did not answer' }, 502);
+  await env.send('c');
+  await env.held[2].reply(null);
+  // The time counts from when its file is saved.
+  await env.pick(doc('a.pdf'));
+  await env.send('d');
+  t.mock.timers.tick(200_000);
+  await settle();
+  await env.held[3].save('/up/a.pdf');
+  t.mock.timers.tick(179_999);
+  await settle();
+  assert.deepEqual(env.bubbles(), [`aNot sent: there is no such session${FAILED}`, `bCouldn’t confirm that it arrived: the machine did not answer${FAILED}`,
+    `c${LOST}`, `da.pdf${SENDING}`]);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(env.bubbles()[3], `da.pdf${LOST}`);
+  await env.tap('Discard');
+  await env.tap('Retry');
+  await env.held[5].refuse('Agent is already processing.');
+  assert.equal(env.bubbles().at(-1), `bCouldn’t confirm that it arrived: Agent is already processing.${FAILED}`, 'the first one may have got there');
+});
+
+test('a lost message goes once the session or the queue shows it, and Retry waits for the snapshot, not just the stream', async (t) => {
+  const env = await sendingFrom(t, { messages: go });
+  await env.send('deploy');
+  env.stream().fire('error', {});
+  await env.held[0].lose();
+  assert.deepEqual([env.bubbles(), env.off('Retry')], [['go', `deploy${LOST}`], true]);
+  env.stream().fire('open', {});
+  await env.tap('Retry');
+  assert.deepEqual([env.held.length, env.off('Retry')], [1, true]);
+  await env.snapshot(go);
+  assert.equal(env.off('Retry'), false);
+  await env.snapshot([...go, user('deploy', 2)], { isStreaming: true });
+  assert.deepEqual(env.bubbles(), ['go', 'deploy']);
+  // The copy first, the lost answer later.
+  await env.send('and test');
+  await env.records(shows('and test', 3));
+  await env.held[1].lose();
+  assert.deepEqual(env.bubbles(), ['go', 'deploy', 'and test']);
+  await env.pick();
+  await env.send('and this');
+  await env.records(listed('and this'), listed(), shows(withPhoto('and this'), 4));
+  await env.held[2].lose();
+  assert.deepEqual(env.bubbles(), ['go', 'deploy', 'and test', 'and this'], 'with a photo, by way of the queue');
+  // The queue tells too; its count alone doesn't.
+  await env.send('then rest');
+  await env.held[3].lose();
+  await env.snapshot([...go, user('deploy', 2), user('and test', 3), user('and this', 4)], { isStreaming: true, pendingMessageCount: 1 });
+  assert.equal(env.bubbles().at(-1), `then rest${LOST}`);
+  await env.records(listed('then rest'));
+  assert.deepEqual([env.bubbles().length, env.queue()], [4, ['then rest']]);
+});
+
+test('a silent stream says so, has Retry wait and lets Pi decide how a message goes, until the snapshot; /reload has it wait too', async (t) => {
+  mocked(t);
+  const env = await sendingFrom(t, { messages: go });
+  await env.send('deploy');
+  await env.held[0].lose();
+  assert.equal(env.off('Retry'), false);
+  env.stream().fire('alive', {});
+  env.stream().fire('alive', {});
+  t.mock.timers.tick(25_000);
+  await settle();
+  assert.equal(env.off('Retry'), true);
+  await env.send('and now?');
+  assert.deepEqual(env.held[1].command, { type: 'prompt', message: 'and now?', streamingBehavior: 'steer' });
+  await env.held[1].lose();
+  await env.snapshot([...go, user('deploy', 2)]);
+  assert.deepEqual([env.bubbles(), env.off('Retry')], [['go', 'deploy', `and now?${LOST}`], false]);
+  await env.send('/reload');
+  assert.equal(env.off('Retry'), true);
+});
+
+for (const how of ['live', 'snapshot']) {
+  test(`two equal messages are two: one read from the queue is not taken for the one lost (${how})`, async (t) => {
+    const env = await sendingFrom(t, { working: true, messages: go });
+    await env.send('more');
+    await env.records(listed('more'));
+    await env.held[0].take();
+    await env.send('more');
+    await env.records(listed('more'));
+    await env.held[1].lose();
+    assert.deepEqual([env.bubbles(), env.queue()], [['go', `more${LOST}`], ['more']]);
+    if (how === 'live') await env.records(listed(), shows('more', 2));
+    await env.snapshot([...go, user('more', 2)], { isStreaming: true, pendingMessageCount: 0 });
+    assert.deepEqual(env.bubbles(), ['go', 'more', `more${LOST}`]);
+    // Its own copy, which has a time of its own.
+    await env.snapshot([...go, user('more', 2), user('more', 3)], { isStreaming: true });
+    assert.deepEqual(env.bubbles(), ['go', 'more', 'more']);
+  });
+}
+
+for (const when of ['before', 'after']) {
+  test(`a message sent before the conversation loads is not doubled by the one it brings, nor lost to an older one (its answer lost ${when})`, async (t) => {
+    const env = await sendingFrom(t, { load: false });
+    await env.send('start');
+    if (when === 'before') await env.held[0].lose();
+    await env.snapshot([user('start', 1)]);
+    if (when === 'after') assert.deepEqual(env.bubbles(), ['start']);
+    if (when === 'after') await env.held[0].lose();
+    assert.deepEqual(env.bubbles(), ['start', `start${LOST}`], 'the older one was another');
+    await env.snapshot([user('start', 1), user('start', 3)], { isStreaming: true });
+    assert.deepEqual(env.bubbles(), ['start', 'start']);
+  });
+}
+
+test('the same words with another photo, or with none, are not the message lost, in the conversation or in the queue', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  const lost = () => byTag(classed(env.root, 'outbox')[0], 'IMG').map((img) => img.getAttribute('src').split(',')[1]);
+  for (const data of ['AAAA', 'BBBB']) {
+    await env.pick(photo(data));
+    await env.send('look');
+    await env.held.at(-1).lose();
+  }
+  await env.records(listed('look')); // it lists no photos
+  assert.deepEqual([env.queue(), lost()], [['look'], ['AAAA', 'BBBB']]);
+  await env.records(listed(), shows('look', 2));
+  assert.deepEqual(lost(), ['AAAA', 'BBBB']);
+  // As Pi writes it down when it made the photo smaller.
+  await env.records(shows(withPhoto('look\n\n[Image: original 3000x3000, displayed at 2000x2000.]', 'BBBB'), 3));
+  assert.deepEqual(lost(), ['AAAA']);
+});
+
+test('a photo read from the queue while the connection was lost is not taken for the one sent meanwhile, both without a word', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.pick(photo('AAAA'));
+  await env.send('');
+  await env.records(listed(''));
+  await env.held[0].take();
+  env.stream().fire('error', {});
+  await env.pick(photo('BBBB'));
+  await env.send('');
+  await env.held[1].lose();
+  await env.snapshot([user(withPhoto('', 'AAAA'), 2)], { pendingMessageCount: 0 });
+  assert.deepEqual(env.bubbles(), ['', LOST]);
+});
+
+test('leaving the conversation loses no message: back in it, it says what came of it, and the next one still waits for its answer', async (t) => {
+  const env = await sendingFrom(t, { messages: go });
+  await env.send('one');
+  env.view.leave();
+  const next = env.open();
+  await env.snapshot(go);
+  assert.deepEqual([env.bubbles(), env.field().value], [['go', `one${SENDING}`], ''], 'and not in the composer too');
+  await env.send('two');
+  assert.equal(env.held.length, 1);
+  await env.held[0].refuse('No model selected.');
+  assert.deepEqual([env.bubbles(), env.act().disabled], [['go', `oneNot sent: No model selected.${FAILED}`], false]);
+  next.leave();
+  env.open();
+  await env.snapshot(go);
+  await env.tap('Retry');
+  assert.deepEqual(env.held[1].command, env.held[0].command);
+});
+
+test('a message the host took never waits for ever: the agent stays at rest, the session ends or it is gone', async (t) => {
+  mocked(t);
+  const env = await sendingFrom(t);
+  await env.send('one');
+  await env.held[0].take();
+  t.mock.timers.tick(179_000);
+  assert.deepEqual(env.bubbles(), [`one${WAITING}`]);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(env.bubbles(), [`one${UNREAD}`]);
+  await env.send('two');
+  await env.held[1].take();
+  await env.send('three');
+  env.stream().fire('ended', { reason: 'the machine stopped' });
+  await settle();
+  assert.deepEqual(env.bubbles(), [`one${UNREAD}`, `two${UNREAD}`, `three${SENDING}`]);
+  await env.held[2].take();
+  assert.equal(env.bubbles().at(-1), `three${UNREAD}`);
+  assert.deepEqual([env.off('Retry'), env.off('Edit')], [true, true], 'nobody would see it there');
+  env.view.leave();
+  env.open();
+  await env.send('four');
+  await env.held[3].take();
+  app.state.machines = [studio([])];
+  env.stream().readyState = 2;
+  for (let n = 0; n < 3; n++) env.stream().fire('error', {});
+  await settle();
+  assert.equal(env.bubbles().at(-1), `four${UNREAD}`);
+});
+
+test('a message belongs to the conversation it was sent from: in another one only Edit brings it, and equal words are not it', async (t) => {
+  const env = await sendingFrom(t, { messages: go, sessionFile: '/a.jsonl' });
+  await env.pick(doc('a.pdf'));
+  await env.send('look');
+  await env.snapshot([user('hi', 5)], { sessionFile: '/b.jsonl' });
+  await env.held[0].save('/up/a.pdf');
+  assert.equal(env.held.length, 1, 'never sent there by surprise');
+  assert.equal(env.bubbles()[1], `looka.pdfNot sent: the session changed its conversation${ELSEWHERE}`);
+  assert.equal(env.off('Retry'), true);
+  await env.tap('Edit');
+  assert.deepEqual([env.bubbles(), env.field().value, env.attached()], [['hi'], 'look', ['a.pdf8 B']]);
+  await env.send('continue');
+  await env.held[1].lose();
+  const there = [...go, user('continue\n\nAttached files:\n- /up/a.pdf', 6)];
+  await env.snapshot(there);
+  assert.match(env.bubbles().at(-1), new RegExp(`${ELSEWHERE}$`));
+  // A tap that finds the button of the conversation just changed, not drawn yet.
+  await env.snapshot([user('hi', 5)], { sessionFile: '/b.jsonl' });
+  const retry = buttonNamed(env.root, 'Retry');
+  env.stream().fire('snapshot', { messages: there, state: { sessionFile: '/a.jsonl' } });
+  retry.click();
+  await settle();
+  assert.equal(env.held.length, 2);
+});
+
+test('a command that runs is no message; one written out for the agent gives its place to that', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('/gentle:status');
+  assert.deepEqual(env.bubbles(), [`/gentle:status${SENDING}`]);
+  await env.held[0].take('handled');
+  await env.send('/old');
+  await env.held[1].reply({ success: true });
+  assert.deepEqual(env.bubbles(), [], 'nor for a Gentle Shell that doesn’t say it ran');
+  await env.send('/skill:review the diff');
+  await env.held[2].take();
+  await env.records({ type: 'agent_start' }, shows('<skill name="review">…</skill>\n\nthe docs', 1), shows('<skill name="review">…</skill>\n\nthe diff', 2), ...SETTLED);
+  assert.equal(env.bubbles().length, 2);
+  // How any other is written out nobody knows: it is the one its turn starts with, or the queue gets.
+  await env.send('/fix the tests');
+  await env.records({ type: 'agent_start' }, shows('Fix this: the tests', 3));
+  await env.held[3].take();
+  await env.send('/fix the docs');
+  await env.records(listed('Fix this: the docs'));
+  await env.held[4].take();
+  assert.deepEqual([env.bubbles().length, env.queue()], [3, ['Fix this: the docs']]);
+});
+
+for (const back of [false, true]) {
+  test(`a file save that hangs is no lock${back ? ', also after coming back' : ''}: Discard and Edit take the message back, and what the save says later sends nothing`, async (t) => {
+    const env = await sendingFrom(t);
+    await env.pick(doc('a.pdf'));
+    await env.send('look');
+    if (back) {
+      env.view.leave();
+      env.open();
+      await env.snapshot([]);
+    }
+    assert.deepEqual(env.bubbles(), [`looka.pdf${SENDING}EditDiscard`]);
+    await env.tap('Discard');
+    await env.pick(photo(), doc('b.pdf'));
+    await env.send('see');
+    env.field().value = 'and this';
+    await env.tap('Edit');
+    assert.deepEqual([env.bubbles(), env.field().value, env.attached()], [[], 'see\n\nand this', ['', 'b.pdf8 B']]);
+    await env.send('see here');
+    await env.held[0].refuse('no');
+    await env.held[1].save('/up/1/b.pdf');
+    await env.held[2].save('/up/2/b.pdf');
+    assert.deepEqual(env.held.slice(3).map((x) => x.command), [{ type: 'prompt', message: 'see here\n\nAttached files:\n- /up/2/b.pdf', images: [pic()] }]);
+    assert.deepEqual(env.bubbles(), [`see hereb.pdf${SENDING}`], 'on its way it can’t be taken back');
+  });
+}
+
+test('Stop gives a message still in the conversation back to the composer, photo and all; Send now sends it, and no Retry stays', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  for (const [by, n] of [['Stop the agent', 0], ['Send now', 3]]) {
+    await env.records({ type: 'agent_start' }, listed('typed there'));
+    await env.pick();
+    await env.send('look');
+    await env.held[n].lose();
+    await env.tap(by);
+    await env.held[n + 1].give('typed there', 'look');
+    await env.held[n + 2].reply({ success: true });
+    assert.deepEqual(env.held.slice(n + 1, n + 3).map((x) => x.command.type), ['clear_queue', 'abort']);
+    assert.deepEqual(env.bubbles(), []);
+    if (!n) assert.deepEqual([env.field().value, env.attached().length], ['typed there\n\nlook', 1]);
+    else assert.deepEqual(env.held[6].command, { type: 'prompt', message: 'typed there\n\nlook', images: [pic()] });
+    await env.records(listed(), ...SETTLED);
+    if (!n) await env.tap('Remove image 1');
+  }
+});
+
+test('what Send now sends, or an edit queues again with its photo, is not taken for a lost one with its words', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.records(listed('more', 'other'));
+  await env.send('more');
+  await env.held[0].lose();
+  await env.pick();
+  await env.send('look');
+  await env.held[1].lose();
+  await env.tap('Edit queued message: other');
+  await env.records(listed());
+  await env.held[2].give('more', 'other', 'look');
+  await env.records(listed('more'));
+  await env.held[3].take();
+  assert.deepEqual(env.held[4].command, { type: 'steer', message: 'look', images: [pic()] });
+  await env.held[4].refuse('no');
+  assert.deepEqual([env.queue(), env.bubbles(), env.field().value, env.attached().length], [['more'], [`more${LOST}`], 'look\n\nother', 1]);
+  await env.tap('Send now');
+  await env.held[5].give('more');
+  await env.held[6].reply({ success: true });
+  await env.records(listed(), ...SETTLED, { type: 'agent_start' }, shows('more', 5));
+  assert.deepEqual(env.bubbles(), ['more', `more${LOST}`]);
+});
+
+test('back in a conversation its queue shows as last told, less the oldest when fewer wait, and nothing in another one', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go, sessionFile: '/a.jsonl' });
+  await env.records(listed('one', 'two', 'three'));
+  env.view.leave();
+  env.open();
+  assert.deepEqual(env.queue(), [], 'not before the session says how many wait');
+  await env.snapshot([...go, user('one', 2)], { isStreaming: true, pendingMessageCount: 2 });
+  assert.deepEqual([env.bubbles(), env.queue()], [['go', 'one'], ['two', 'three']]);
+  await env.tap('Edit queued message: two');
+  await env.held[0].give('two', 'three');
+  await env.held[1].take();
+  await env.records(listed('three'));
+  env.field().value = '';
+  await env.field().fire('input');
+  await env.tap('Stop the agent');
+  await env.held[2].lose();
+  await env.snapshot([user('hi', 5)], { sessionFile: '/b.jsonl', isStreaming: true, pendingMessageCount: 1 });
+  assert.deepEqual([env.queue(), env.bubbles()], [[], ['hi', `three${LEFT.replace(FAILED, ELSEWHERE)}`]], 'what a lost answer took out stays with its own');
+  await env.records(listed('new'), listed());
+  assert.equal(env.bubbles().length, 2, 'and says nothing of what is queued here');
+});
+
+for (const by of ['Stop the agent', 'Edit queued message: important']) {
+  const taking = async (t, lose = true) => {
+    const env = await sendingFrom(t, { working: true, messages: go });
+    await env.records(listed('important', 'other'));
+    await env.tap(by);
+    if (lose) await env.held[0].lose();
+    if (lose) await env.held[1]?.lose();
+    return env;
+  };
+
+  test(`queued words come back when the answer that took them out is lost (${by})`, async (t) => {
+    const env = await taking(t);
+    assert.deepEqual([env.queue(), env.bubbles()], [['important', 'other'], ['go']], 'not known yet');
+    // Another try that is refused says nothing of the first one.
+    await env.tap(by);
+    await env.held.at(-1).refuse('no');
+    await env.held.at(-1).refuse('no');
+    await env.snapshot(go, { pendingMessageCount: 0 });
+    assert.deepEqual([env.queue(), env.bubbles()], [[], ['go', `important${LEFT}`, `other${LEFT}`]]);
+    assert.ok(!env.held.some((x) => /prompt|steer/.test(x.command.type)), 'nothing goes by itself');
+    // One that the conversation shows after all.
+    await env.snapshot([...go, user('other', 2)]);
+    assert.deepEqual(env.bubbles(), ['go', 'other', `important${LEFT}`]);
+  });
+
+  test(`a queue nobody took out stays, and what the agent reads of it is not doubted, photo and all (${by})`, async (t) => {
+    const env = await taking(t);
+    await env.snapshot(go, { isStreaming: true, pendingMessageCount: 2 });
+    assert.deepEqual([env.queue(), env.bubbles()], [['important', 'other'], ['go']]);
+    const noted = 'important\n\n[Image: original 3000x3000, displayed at 2000x2000.]';
+    await env.records(listed('other'), shows(withPhoto(noted), 2));
+    assert.equal(env.bubbles().length, 2);
+    assert.doesNotMatch(env.bubbles().join(), /Retry/);
+    await env.snapshot([...go, user(withPhoto(noted), 2), user('other', 3)], { pendingMessageCount: 0 });
+    assert.deepEqual([env.queue(), env.bubbles().length], [[], 3]);
+  });
+
+  test(`an answer slower than the queue, or than a snapshot, still takes the words out once (${by})`, async (t) => {
+    const env = await taking(t, false);
+    await env.records(listed());
+    assert.deepEqual(env.bubbles(), ['go'], 'its answer brings them');
+    await env.snapshot(go, { pendingMessageCount: 0 });
+    assert.equal(env.bubbles().length, 3);
+    await env.held[0].give('important', 'other');
+    await env.held[1]?.reply({ success: true });
+    assert.deepEqual([env.queue(), env.bubbles(), env.field().value], [[], ['go'], 'important\n\nother']);
+  });
+}
+
+test('queued words come back once: those of a photo still in sight stay there, and equal ones of another message do not', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.pick();
+  await env.send('look');
+  await env.records(listed('look'));
+  await env.held[0].lose();
+  await env.records(listed('look', 'see'));
+  await env.pick();
+  await env.send('see'); // the queue never tells of this one
+  await env.held[1].lose();
+  await env.tap('Stop the agent');
+  await env.held[2].lose();
+  await env.records(listed());
+  assert.deepEqual(env.bubbles(), [`look${LOST}`, `see${LOST}`, `see${LEFT}`]);
+  await env.records(shows(withPhoto('see', 'AAAA'), 2));
+  assert.deepEqual(env.bubbles(), ['see', `look${LOST}`, `see${LOST}`], 'the one that left the queue');
+});
+
+test('queued words come back though the answer that took them out is lost and an earlier Stop’s says that there were none', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.records(listed('important'));
+  await env.tap('Stop the agent');
+  env.view.leave();
+  env.open();
+  await env.snapshot([], { isStreaming: true, pendingMessageCount: 1 });
+  await env.tap('Stop the agent');
+  await env.held[1].lose();
+  await env.held[0].give();
+  assert.deepEqual([env.queue(), env.bubbles()], [[], [`important${LEFT}`]]);
+});
+
+test('words taken out while others were queued come back once a second answer shows that they are not there', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go });
+  await env.records(listed('important'));
+  await env.tap('Edit queued message: important');
+  await env.held[0].lose();
+  // Typed there meanwhile: as many wait as before.
+  await env.snapshot(go, { isStreaming: true, pendingMessageCount: 1 });
+  await env.tap('Edit queued message: important');
+  await env.held[1].give('typed there');
+  assert.deepEqual(env.bubbles(), ['go', `important${LEFT}`]);
+  assert.deepEqual(env.held.slice(2).map((x) => x.command.message), ['typed there']);
+});
+
+test('an empty conversation that slept wakes with another file: a message sent from it can still be sent again', async (t) => {
+  const env = await sendingFrom(t, { sessionFile: '/a.jsonl' });
+  await env.send('hello');
+  await env.held[0].refuse('No model selected.');
+  await env.snapshot([], { sessionFile: '/b.jsonl' });
+  assert.deepEqual([env.bubbles(), env.off('Retry')], [[`helloNot sent: No model selected.${FAILED}`], false]);
+  await env.tap('Retry');
+  await env.held[1].lose();
+  await env.snapshot([user('hello', 1)], { sessionFile: '/c.jsonl' });
+  assert.deepEqual(env.bubbles(), ['hello', `hello${LOST}`], 'an older one may be another');
+  await env.records({ type: 'agent_start' }, shows('hello', 2));
+  assert.deepEqual(env.bubbles(), ['hello', 'hello']);
+});
+
+for (const how of ['the computer', '/resume']) {
+  test(`a message sent from an empty conversation stays with it when ${how} opens another one`, async (t) => {
+    const env = await sendingFrom(t, { sessionFile: '/a.jsonl' });
+    await env.send('hello');
+    await env.held[0].refuse('No model selected.');
+    if (how === '/resume') {
+      const real = globalThis.fetch;
+      globalThis.fetch = async (path, request) => (path !== 'api/desktop' ? real(path, request)
+        : answer(JSON.parse(request.body).method === 'list_sessions' ? listing(past('b')) : { ok: true, data: { changed: true } }));
+      await env.send('/resume');
+      byTag(sheetBodyOf(env), 'BUTTON').find((b) => textOf(b).startsWith('Talk b')).click();
+      await settle();
+    }
+    const there = how === '/resume' ? 'hello' : 'hi'; // the one chosen may have the same words
+    await env.snapshot([user(there, 5)], { sessionFile: '/b.jsonl' });
+    assert.deepEqual([env.bubbles(), env.off('Retry')], [[there, `helloNot sent: No model selected.${ELSEWHERE}`], true]);
+  });
+}
+
+test('a message sent while the reader is further up is in sight, and why it was not sent with it', async (t) => {
+  const env = await sendingFrom(t, { messages: go });
+  const tx = classed(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 2000, clientHeight: 400 });
+  Object.defineProperty(tx, 'scrollTop', { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, 1600)); } });
+  await tx.fire('scroll');
+  await tx.fire('touchstart');
+  top = 500;
+  await tx.fire('scroll');
+  await tx.fire('touchend');
+  await env.records({ type: 'agent_start' });
+  assert.equal(top, 500);
+  await env.send('look');
+  await env.held[0].refuse('No model selected.');
+  assert.equal(top, 1600);
+});
+
+test('an empty conversation says so again once what was sent is discarded, or was a command that ran', async (t) => {
+  const env = await sendingFrom(t);
+  const hidden = () => classed(env.root, 'first')[0].hidden;
+  await env.send('look');
+  assert.equal(hidden(), true);
+  await env.held[0].refuse('No model selected.');
+  await env.tap('Discard');
+  assert.equal(hidden(), false);
+  await env.send('/gentle:status');
+  assert.equal(hidden(), true);
+  await env.held[1].take('handled');
+  assert.equal(hidden(), false);
+});
+
+test('a lost Stop is forgotten once a snapshot shows that its queue was read', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.records(listed('a'));
+  await env.tap('Stop the agent');
+  await env.held[0].lose();
+  await env.held[1].lose();
+  await env.snapshot([user('a', 2)], { isStreaming: true, pendingMessageCount: 0 });
+  await env.records(listed('typed there'), listed());
+  assert.deepEqual(env.bubbles(), ['a'], 'what somebody else took back is not offered here');
+});
+
+test('words that left the queue of a conversation stay with it though a Stop in another one brings the same', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go, sessionFile: '/a.jsonl' });
+  await env.records(listed('more'));
+  await env.tap('Stop the agent');
+  await env.held[0].lose();
+  await env.held[1].reply({ success: true });
+  await env.snapshot([user('hi', 5)], { sessionFile: '/b.jsonl', isStreaming: true });
+  await env.records(listed('more'));
+  await env.tap('Stop the agent');
+  await env.held[2].give('more');
+  await env.held[3].reply({ success: true });
+  assert.deepEqual([env.bubbles(), env.field().value], [['hi', `more${LEFT.replace(FAILED, ELSEWHERE)}`], 'more']);
+});
+
+for (const how of ['taken', 'lost']) {
+  for (const read of [false, true]) {
+    test(`a message queued before the stream tells so ${read ? 'and read by the agent does not come back' : 'comes back'} when Stop’s answer is lost (its own ${how})`, async (t) => {
+      const env = await sendingFrom(t, { working: true, messages: go });
+      const send = async (text) => {
+        await env.send(text);
+        await (how === 'taken' ? env.held.at(-1).take() : env.held.at(-1).lose());
+      };
+      await send('important');
+      await env.pick();
+      await send('look');
+      await env.tap('Stop the agent');
+      await env.held[2].lose();
+      await env.held[3].reply({ success: true });
+      await env.records(listed('important'), listed('important', 'look'));
+      if (read) await env.records(listed('look'), shows('important', 2), listed(), shows(withPhoto('look'), 3));
+      else await env.records(listed());
+      // The one with a photo whose answer was lost never left the conversation.
+      const back = how === 'taken' ? [`important${LEFT}`, `look${LEFT}`] : [`look${LOST}`, `important${LEFT}`];
+      assert.deepEqual(env.bubbles(), ['go', ...(read ? ['important', 'look'] : back)]);
+    });
+  }
+}
+
+test('a lost Stop is forgotten when no message in sight can be in the queue: one refused, one that left it, one of another conversation', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go, sessionFile: '/a.jsonl' });
+  const lostStop = async () => {
+    await env.tap('Stop the agent');
+    await env.held.at(-1).lose();
+    await env.held.at(-1).reply({ success: true });
+  };
+  await env.send('one');
+  await env.held[0].take();
+  await env.snapshot([user('hi', 5)], { sessionFile: '/b.jsonl', isStreaming: true });
+  await env.records(listed('two'));
+  await lostStop();
+  await env.records(listed());
+  await env.send('three');
+  await env.held.at(-1).refuse('no');
+  assert.equal(env.bubbles().length, 4);
+  await lostStop();
+  await env.records(listed('typed there'), listed());
+  assert.equal(env.bubbles().length, 4, 'what somebody else took back is not offered here');
+});
+
+test('what Stop gives back once another conversation shows is in the composer, not in a bubble too', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go, sessionFile: '/a.jsonl' });
+  await env.records(listed('more'));
+  await env.tap('Stop the agent');
+  await env.snapshot([user('hi', 5)], { sessionFile: '/b.jsonl', isStreaming: true });
+  await env.held[0].give('more');
+  await env.held[1].reply({ success: true });
+  assert.deepEqual([env.bubbles(), env.field().value], [['hi'], 'more']);
+});
+
+test('a photo an edit queues again is still said to be lost with the queue', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.pick();
+  await env.send('look');
+  await env.records(listed('other', 'look'));
+  await env.held[0].lose();
+  await env.tap('Edit queued message: other');
+  await env.held[1].give('other', 'look');
+  await env.records(listed());
+  await env.held[2].take();
+  await env.records(listed('look'));
+  assert.deepEqual([env.queue(), env.held[2].command.images], [['look'], [pic()]]);
+  assert.match(env.root.textContent, /Queued photos are lost/);
+});
+
+test('Retry waits for a message, a Stop or an edit on its way', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.send('a');
+  await env.held[0].lose();
+  const waits = async (sent) => {
+    assert.equal(env.off('Retry'), true);
+    await env.tap('Retry');
+    assert.deepEqual(env.held.slice(1).map((x) => x.command.type), sent);
+  };
+  await env.send('b');
+  await waits(['prompt']);
+  await env.held[1].take();
+  await env.records(listed('b'));
+  await env.tap('Edit queued message: b');
+  await waits(['prompt', 'clear_queue']);
+  await env.held[2].refuse('no');
+  await env.tap('Stop the agent');
+  await waits(['prompt', 'clear_queue', 'clear_queue']);
+});
+
+test('Retry waits for the conversation /resume chose: nothing goes into another one', async (t) => {
+  let answered;
+  const env = await slashOf(t, { desktop: (method, params) => (method === 'list_sessions' ? listing(past('a', { current: true }), past('b'))
+    : new Promise((resolve) => { answered = () => resolve({ ok: true, data: { id: params.id, changed: true } }); })) });
+  const real = globalThis.fetch;
+  let sent = 0;
+  globalThis.fetch = (path, request) => {
+    if (path !== 'api/command' || JSON.parse(request.body).command.type !== 'prompt') return real(path, request);
+    sent += 1;
+    return Promise.reject(new Error('no network'));
+  };
+  await env.submit('deploy');
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => textOf(b).startsWith('Talk b')).click();
+  for (const step of [() => {}, () => answered()]) {
+    step();
+    await settle();
+    buttonNamed(env.root, 'Retry').click();
+    await settle();
+    assert.deepEqual([sent, buttonNamed(env.root, 'Retry').hasAttribute('disabled')], [1, true]);
+  }
+});
+
+test('words that left the queue show as soon as the answer that took them is lost, one of two equal ones too', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.pick();
+  await env.send('look');
+  await env.records(listed('look'));
+  await env.held[0].lose();
+  await env.records(listed('look', 'look'));
+  await env.tap('Stop the agent');
+  await env.records(listed());
+  await env.held[1].lose();
+  assert.deepEqual(env.bubbles(), [`look${LOST}`, `look${LEFT}`]);
+});
+
+test('Stop takes a lost message with a photo the queue listed with it, and not with other words', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.pick();
+  await env.send('look');
+  await env.records(listed('look'));
+  await env.held[0].lose();
+  for (const [words, photos, left] of [['other', 0, [`look${LOST}`]], ['look', 1, []]]) {
+    await env.records(listed(words));
+    await env.tap('Stop the agent');
+    await env.held.at(-1).give(words);
+    await env.held.at(-1).reply({ success: true });
+    assert.deepEqual([env.field().value, env.attached().length, env.bubbles()], [words, photos, left]);
+    env.field().value = '';
+    await env.field().fire('input');
+  }
+});
+
+test('an older message with the same words is not the one lost', async (t) => {
+  const env = await sendingFrom(t, { messages: [user('deploy', 1), user('go', 2)] });
+  await env.snapshot([user('go', 2), user('test', 3)]);
+  for (const text of ['deploy', 'test']) {
+    await env.send(text);
+    await env.held.at(-1).lose();
+  }
+  await env.snapshot([user('deploy', 1), user('go', 2), user('test', 3)]);
+  assert.deepEqual(env.bubbles(), ['deploy', 'go', 'test', `deploy${LOST}`, `test${LOST}`]);
+});
+
+test('another’s message takes the place of none sent here: a lost command, a lost photo, one waiting or with its file being saved', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('/fix it');
+  await env.held[0].lose();
+  await env.pick(photo('AAAA'));
+  await env.send('look');
+  await env.held[1].lose();
+  await env.send('hello');
+  await env.held[2].take();
+  await env.pick(doc('a.pdf'));
+  await env.send('read');
+  await env.records({ type: 'agent_start' }, shows('typed there', 2), shows(withPhoto('look at this', 'BBBB'), 3));
+  assert.deepEqual(env.bubbles(), ['typed there', 'look at this', `/fix it${LOST}`, `look${LOST}`, `hello${WAITING}`, `reada.pdf${SENDING}EditDiscard`]);
+});
+
+test('a message comes back when it is refused, or a command’s answer lost, though another showed meanwhile', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('go on');
+  await env.records({ type: 'agent_start' }, shows('go on', 2));
+  await env.held[0].refuse('busy');
+  await env.records(...SETTLED);
+  await env.send('/fix it');
+  await env.records({ type: 'agent_start' }, shows('typed there', 3));
+  await env.held[1].lose();
+  assert.deepEqual(env.bubbles(), ['go on', 'typed there', `go onNot sent: busy${FAILED}`, `/fix it${LOST}`]);
+});
+
+test('a command that started waits for its message', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('/fix it');
+  await env.held[0].take();
+  assert.deepEqual(env.bubbles(), [`/fix it${WAITING}`]);
+});
+
+test('Discard of an old message doesn’t let go of the one on its way', async (t) => {
+  const env = await sendingFrom(t);
+  await env.send('a');
+  await env.held[0].lose();
+  await env.send('b');
+  await env.tap('Discard');
+  await env.send('c');
+  assert.equal(env.held.length, 2);
+  await env.held[1].refuse('no');
+  assert.deepEqual(env.bubbles(), [`bNot sent: no${FAILED}`]);
+});
+
+test('what the host took is not doubted during a long turn, nor with the connection lost', async (t) => {
+  mocked(t);
+  const env = await sendingFrom(t, { working: true, messages: go });
+  await env.send('two');
+  await env.held[0].take();
+  t.mock.timers.tick(600_000);
+  assert.deepEqual(env.bubbles(), ['go', `two${WAITING}`]);
+  env.stream().fire('error', {});
+  await env.records(...SETTLED);
+  t.mock.timers.tick(600_000);
+  assert.deepEqual(env.bubbles(), ['go', `two${WAITING}`]);
+});
+
+test('the buttons under a message stay the same ones while records stream in, so a tap isn’t lost', async (t) => {
+  const env = await sendingFrom(t, { working: true });
+  await env.send('a');
+  await env.held[0].lose();
+  const button = buttonNamed(env.root, 'Discard');
+  await env.records({ type: 'tool_execution_start', toolCallId: 'a', toolName: 'read', args: { path: 'a.rs' } });
+  assert.ok(buttonNamed(env.root, 'Discard') === button);
 });
 
 // The working line says what the Command center says: a session whose agent waits on a
@@ -7201,6 +8116,22 @@ test('an open stream whose host goes silent gives way to a new one', (t) => {
   assert.equal(streams().length, 2);
 });
 
+test('a stream only asked for is no loss to tell; one that goes silent, or never opens, is', (t) => {
+  const { view, streams } = streamsOf(t);
+  streams()[0].readyState = 0;
+  view.revive();
+  assert.deepEqual([streams().length, view.streamDown()], [2, false], 'on its way');
+  streams()[1].readyState = 0;
+  t.mock.timers.tick(10000);
+  assert.deepEqual([streams().length, view.streamDown()], [3, true], 'it never opened');
+  streams()[2].fire('open', {});
+  assert.equal(view.streamDown(), false);
+  streams()[2].fire('alive', {});
+  streams()[2].fire('alive', {});
+  t.mock.timers.tick(25000);
+  assert.deepEqual([streams().length, view.streamDown()], [4, true], 'it went silent');
+});
+
 // A long conversation takes its time on a slow network, and the page hears
 // nothing until all of it came.
 test('a conversation still on its way is not taken for silence', (t) => {
@@ -8266,7 +9197,7 @@ test('any file is attached with its name, size and a remove button, and an image
   assert.deepEqual(sent, [
     saveOf('report.pdf'),
     saveOf('data'),
-    { type: 'steer', message: 'look\n\nAttached files:\n- /up/1/report.pdf\n- /up/2/data', images: [pic('image/png', btoa('shot.png'))] },
+    { type: 'prompt', streamingBehavior: 'steer', message: 'look\n\nAttached files:\n- /up/1/report.pdf\n- /up/2/data', images: [pic('image/png', btoa('shot.png'))] },
   ]);
   assert.deepEqual(attached(), []);
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
@@ -8367,25 +9298,28 @@ test('queued messages with files joined with others or a draft keep one block, a
   assert.deepEqual(sent.at(-1), { type: 'prompt', message: `one\n\n${block('/up/a.pdf', '/up/b.pdf')}` });
 });
 
-test('a failed send keeps the text and the files, and the next one saves only what is missing', async (t) => {
+test('a failed send keeps the text and the files in its message, and Retry saves only what is missing', async (t) => {
   let broken = 'save';
-  const { attach, submit, attached, field, error, sent } = await filesOf(t, {
+  const { root, attach, submit, attached, field, error, sent } = await filesOf(t, {
     save: (x) => (broken === 'save' && x.name === 'b.pdf' ? answer({ success: false, error: 'the disk is full' }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
     message: () => (broken === 'send' ? refusal('the agent said no') : answer({ success: true })),
   });
   await attach(doc('a.pdf'), doc('b.pdf'));
   const names = () => sent.splice(0).map((x) => x.name || x.type);
+  const bubble = () => classed(root, 'prompt').map(textOf).join();
+  const retry = async () => {
+    await buttonNamed(root, 'Retry').click();
+    await settle();
+  };
   await submit('look');
   assert.deepEqual(names(), ['a.pdf', 'b.pdf']);
-  assert.equal(error(), 'the disk is full');
+  assert.equal(bubble(), 'looka.pdfb.pdfNot sent: the disk is fullRetryEditDiscard');
   broken = 'send';
-  await submit();
+  await retry();
   assert.deepEqual(names(), ['b.pdf', 'prompt']);
-  assert.equal(error(), 'the agent said no');
-  assert.equal(field.value, 'look');
-  assert.deepEqual(attached(), ['a.pdf8 B', 'b.pdf8 B']);
+  assert.equal(bubble(), 'looka.pdfb.pdfNot sent: the agent said noRetryEditDiscard');
   broken = '';
-  await submit();
+  await retry();
   assert.deepEqual(sent, [{ type: 'prompt', message: 'look\n\nAttached files:\n- /up/a.pdf\n- /up/b.pdf' }]);
   assert.deepEqual([field.value, error(), attached()], ['', '', []]);
 });
@@ -8410,11 +9344,9 @@ test('files attached while a send is on its way stay for the next message, with 
   assert.deepEqual(attached(), ['b.mov10.0 MB']);
 });
 
-test('leaving the screen while its files are saved still sends the message, steering a turn that runs', async (t) => {
+test('leaving the screen while its files are saved still sends the message, and lets Pi decide', async (t) => {
   let saved;
   const { attach, submit, sent, view } = await filesOf(t, {
-    working: true,
-    machine: (entry) => studio([{ ...entry, state: 'idle' }]),
     save: (x) => new Promise((resolve) => { saved = () => resolve(answer({ success: true, data: { path: `/up/${x.name}` } })); }),
   });
   await attach(doc('a.mov'));
@@ -8427,37 +9359,23 @@ test('leaving the screen while its files are saved still sends the message, stee
   assert.deepEqual(sent.at(-1), { type: 'prompt', streamingBehavior: 'steer', message: 'one\n\nAttached files:\n- /up/a.mov' });
 });
 
-test('a file removed while the message is on its way is not in it, and those left say they are being sent', async (t) => {
+test('files on their way show in their message, not in the composer, where those of the next one go', async (t) => {
   const waiting = [];
   const { root, attach, submit, attached, sent } = await filesOf(t, {
     save: (x) => new Promise((resolve) => { waiting.push(() => resolve(answer({ success: true, data: { path: `/up/${x.name}` } }))); }),
   });
-  await attach(doc('a.pdf'), doc('b.pdf'), doc('c.pdf'));
+  await attach(doc('a.pdf'), doc('b.pdf'));
   const sending = submit('look');
   await settle();
-  assert.deepEqual(attached(), ['a.pdfSending…', 'b.pdfSending…', 'c.pdfSending…']);
-  await buttonNamed(root, 'Remove a.pdf').click();
-  await buttonNamed(root, 'Remove b.pdf').click();
+  assert.deepEqual([attached(), classed(root, 'prompt').map(textOf)], [[], ['looka.pdfb.pdfSending…EditDiscard']]);
+  await attach(doc('c.pdf'));
   waiting.shift()();
   await settle();
   waiting.shift()();
   await sending;
   await settle();
-  assert.deepEqual(sent.map((x) => x.name || x.message), ['a.pdf', 'c.pdf', 'look\n\nAttached files:\n- /up/c.pdf']);
-});
-
-test('a file removed while it was being saved does not stop the message when that fails', async (t) => {
-  let fail;
-  const { root, attach, submit, sent, error } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
-  await attach(doc('a.pdf'));
-  const sending = submit('look');
-  await settle();
-  await buttonNamed(root, 'Remove a.pdf').click();
-  fail();
-  await sending;
-  await settle();
-  assert.deepEqual(sent.at(-1), { type: 'prompt', message: 'look' });
-  assert.equal(error(), '');
+  assert.deepEqual(sent.map((x) => x.name || x.message), ['a.pdf', 'b.pdf', 'look\n\nAttached files:\n- /up/a.pdf\n- /up/b.pdf']);
+  assert.deepEqual(attached(), ['c.pdf8 B']);
 });
 
 test('a message refused after leaving waits for the next visit with the files it had saved', async (t) => {
@@ -8471,32 +9389,40 @@ test('a message refused after leaving waits for the next visit with the files it
   await sending;
   await settle();
   const visit = app.conversation('m', 's1');
-  const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  assert.deepEqual(classed(root, 'prompt').map(textOf), ['looka.pdfNot sent: noRetryEditDiscard']);
+  assert.equal(byTag(classed(root, 'composer')[0], 'TEXTAREA')[0].value, '', 'only there');
   visit.leave();
-  assert.equal(value, 'look\n\nAttached files:\n- /up/1/a.pdf');
 });
 
-test('files already saved wait with the text when a send fails after leaving, without one removed', async (t) => {
+test('files already saved are not saved again when a send that failed after leaving is tried again', async (t) => {
   let fail;
-  const { root, view, attach, submit } = await filesOf(t, {
-    save: (x) => (x.name === 'c.pdf' ? new Promise((resolve) => { fail = () => resolve(refusal('no')); }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
+  const { root, view, attach, submit, sent, sources, leaves } = await filesOf(t, {
+    save: (x) => (x.name === 'c.pdf' && !fail ? new Promise((resolve) => { fail = () => resolve(refusal('no')); }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
   });
-  await attach(doc('a.pdf'), doc('b.pdf'), doc('c.pdf'));
+  await attach(doc('b.pdf'), doc('c.pdf'));
   const sending = submit('look');
   await settle();
-  await buttonNamed(root, 'Remove a.pdf').click();
   view.leave();
   assert.equal(app.state.unsent.size, 0, 'on its way');
   fail();
   await sending;
   await settle();
-  assert.deepEqual(app.state.unsent.get('m\ns1'), ['look\n\nAttached files:\n- /up/b.pdf']);
+  assert.equal(app.state.unsent.size, 0, 'and it stays in the conversation');
+  const visit = app.conversation('m', 's1');
+  leaves.push(() => visit.leave());
+  sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  await settle();
+  sent.length = 0;
+  await buttonNamed(root, 'Retry').click();
+  await settle();
+  assert.deepEqual(sent.map((x) => x.name || x.message), ['c.pdf', 'look\n\nAttached files:\n- /up/b.pdf\n- /up/c.pdf']);
 });
 
-test('files saved for a message that was refused wait with its text when the screen is left later', async (t) => {
+test('files saved for a message that was refused and edited wait with its text when the screen is left later', async (t) => {
   const { root, view, attach, submit } = await filesOf(t, { message: () => refusal('no') });
   await attach(doc('a.pdf'));
   await submit('look');
+  await buttonNamed(root, 'Edit').click();
   view.leave();
   const visit = app.conversation('m', 's1');
   const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
@@ -8504,22 +9430,9 @@ test('files saved for a message that was refused wait with its text when the scr
   assert.equal(value, 'look\n\nAttached files:\n- /up/1/a.pdf');
 });
 
-test('a message left with nothing once its files are removed is not sent', async (t) => {
-  let saved;
-  const { root, attach, submit, sent } = await filesOf(t, { save: () => new Promise((resolve) => { saved = () => resolve(answer({ success: true, data: { path: '/up/a' } })); }) });
-  await attach(doc('a.pdf'));
-  const sending = submit('');
-  await settle();
-  await buttonNamed(root, 'Remove a.pdf').click();
-  saved();
-  await sending;
-  await settle();
-  assert.deepEqual(sent.map((x) => x.type), ['save_file']);
-});
-
 test('attaching more while a send fails keeps the reason it failed', async (t) => {
   let fail;
-  const { attach, submit, error } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
+  const { root, attach, submit, attached } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
   await attach(doc('a.pdf'));
   const sending = submit('look');
   await settle();
@@ -8531,12 +9444,13 @@ test('attaching more while a send fails keeps the reason it failed', async (t) =
   await settle();
   read();
   await settle();
-  assert.equal(error(), 'the disk is full');
+  assert.deepEqual(classed(root, 'prompt').map(textOf), ['looka.pdfNot sent: the disk is fullRetryEditDiscard']);
+  assert.equal(attached().length, 1);
 });
 
-test('the files of a send that failed and those added meanwhile are not sent together past 15 MB', async (t) => {
+test('the files of a send that failed, edited, and those added meanwhile are not sent together past 15 MB', async (t) => {
   let fail;
-  const { attach, submit, attached, error, sent } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('no')); }) });
+  const { root, attach, submit, attached, error, sent } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('no')); }) });
   await attach(doc('a.mov', 10 * MB));
   const sending = submit('one');
   await settle();
@@ -8544,6 +9458,7 @@ test('the files of a send that failed and those added meanwhile are not sent tog
   fail();
   await sending;
   await settle();
+  await buttonNamed(root, 'Edit').click();
   sent.length = 0;
   await submit();
   assert.deepEqual(sent, []);
@@ -8552,12 +9467,12 @@ test('the files of a send that failed and those added meanwhile are not sent tog
 });
 
 test('a machine whose server is too old to take files says to update it', async (t) => {
-  const { attach, submit, attached, error, field } = await filesOf(t, { save: () => answer({ type: 'response', success: false, error: 'Unknown command: save_file' }) });
+  const { root, attach, submit } = await filesOf(t, { save: () => answer({ type: 'response', success: false, error: 'Unknown command: save_file' }) });
   await attach(doc('a.pdf'));
   await submit('look');
-  assert.match(error(), /Update .*server/);
-  assert.doesNotMatch(error(), /Unknown command/);
-  assert.deepEqual([field.value, attached()], ['look', ['a.pdf8 B']]);
+  const [bubble] = classed(root, 'prompt').map(textOf);
+  assert.match(bubble, /^looka\.pdfNot sent: Update .*server.*RetryEditDiscard$/);
+  assert.doesNotMatch(bubble, /Unknown command/);
 });
 
 test('a sent message shows its text and the names of its files, each with its whole path', async (t) => {
