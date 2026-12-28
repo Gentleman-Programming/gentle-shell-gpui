@@ -26,7 +26,7 @@ pub(super) const ARROW_HALF: f32 = 4.5;
 pub(super) const EDGE_WIDTH: f32 = 1.5;
 
 /// The bundled icon a diagram element names (`gentle_core::genui::style::ICONS`).
-pub(super) fn icon(name: &str) -> Option<IconName> {
+pub(crate) fn icon(name: &str) -> Option<IconName> {
     let path = format!("icons/{name}.svg");
     IconName::ALL
         .iter()

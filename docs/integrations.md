@@ -33,6 +33,7 @@ How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | Web apps (`gentle-open`, `/web`, dev-server URLs) | `features/browser/`, `gentle_core::web`, `gentle_core::web_browsers`, `platform/browsers.rs` | Single-instance request, system web view; with Configuration › Devices › Browser › Open pages on In my browser, agents' pages start the chosen browser (`open -a`, or its program with the URL as one argument) or the system's default |
 | Devices (Android emulators, iOS simulators) | `features/devices/`, `features/settings/devices.rs`, `features/setup/devices.rs`, `gentle_core::devices` | Expo's device hub (Node child, loopback HTTP and its web viewer), `agent-device`, `gentle-device` |
 | Generative UI (`gentle_ui`) | `features/genui/` (`extension.rs`, `gentle-ui.ts`), `gentle_core::genui` | Pi extension the app writes and passes with `--extension`; `gentle_ui` tool results, `gentle-ui.event` custom messages and `gentle-ui.outcome` widget lines in; `/gentle-ui:event` prompt out |
+| Extension panels (`gentle-shell.panel/v1`) | `features/extension_panels/`, `workspace/right_sidebar.rs`, `gentle_core::extension_panel` | `setWidget("gentle-shell.panel:<id>", [json])` in; the actions' registered `/` commands out through `run_extension_command` (see [Extension panels](#extension-panels)) |
 
 Common rule: every child process is created with `pi_rpc::command` (never `std::process::Command::new` directly) and, if it needs to find the user's tools, it gets `pi_rpc::child_path()` as `PATH`.
 
@@ -657,7 +658,7 @@ The same for native windows. Unlike `gentle-browser`, the command does the work 
 | `select`, `confirm`, `input`, `editor` | `extension.dialogs` queue; the first one is drawn (`session/view/dialogs.rs`) and answered with `answer_dialog` → `respond_ui`. Triggers the `NeedsYou` alert. If it has a `timeout`, it is removed from the queue when it expires (the agent already resolved it). Esc answers `Cancelled`. |
 | `notify` | `notifyType` → `NoticeLevel` (`error`, `warning`, everything else `Info`). "Design canvas…" text → `browser::canvas_notice` → canvas, unless `design_canvas` events are the source (see Design canvas). Usage limit notices (`parse_rate_limit`, "`N% used (window)`") → chip in `extension.rate_limits`. Everything else: capture for the running `/` command (`builtins::Capture`); only `error` toasts and sends `SessionEvent::Notice` to the notification center (`features/notices/`), while `warning` and info reach neither a toast nor the bell (a running command's result card and the usage chip carry them). A session's notices turn read once you see it (its pane focused in the shown tab while the window is active and nothing covers the panes, a maximized card included) or once it no longer waits on you (its dialog answered here or from a paired device, cancelled or expired) (`Workspace::read_notices_of`). |
 | `setStatus` | `extension.statuses[key] = text`; empty or missing text removes the key. |
-| `setWidget` | `gentle-agents` → `gentle_core::activity::parse` + `retain_finished`: the helper list and status until `list_subagents` seeds, and in both modes the activity thread joined by task id (see “Agents and jobs”). Any other key → `extension.widgets` (one chip per widget with its lines). `widgetPlacement` is ignored. |
+| `setWidget` | `gentle-agents` → `gentle_core::activity::parse` + `retain_finished`: the helper list and status until `list_subagents` seeds, and in both modes the activity thread joined by task id (see “Agents and jobs”). `gentle-shell.panel:<id>` → `gentle_core::extension_panel` (see [Extension panels](#extension-panels)), never a chip. Any other key → `extension.widgets` (one chip per widget with its lines). `widgetPlacement` is ignored. |
 | `setTitle` | Tab title. |
 | `set_editor_text` | Replaces the composer text. |
 
@@ -669,10 +670,41 @@ Known keys:
 | `gentle:yolo` | status and widget | Hidden: the permissions chip already shows the mode. |
 | `gentle-jobs` | status | Hidden: jobs have their own chip, built from `details.gentleJobs`. |
 | `gentle-agents` | widget | Helper activity model, not a generic chip. |
+| `gentle-shell.panel:<id>` | widget | An extension panel docked from the right rail, not a chip, valid or not. |
 | `engram` | status | gentle-engram's `🧠 <project> · <state>`: a brain button next to the review's `±` (with `#id` when the state names a memory) that opens the Memory screen on that project and memory (`gentle_core::engram::status_target`; `unknown` is no project, a deleted memory or a saved prompt no memory). Folds with the others in minimal panels, and when the text isn't that shape (`🧠 memory disabled`). |
 | Any other | status / widget | Generic text next to the composer (`view/activity.rs`); in narrow panels only an icon with a tooltip, in minimal panels it collapses into "+N". |
 
-The filters are in `session/view/activity.rs` (`statuses` and `render_widget_chips`). `lifecycle.rs` `start` clears statuses, widgets and dialogs on every start.
+The filters are in `session/view/activity.rs` (`statuses` and `render_widget_chips`). `lifecycle.rs` `start` clears statuses, widgets, panels and dialogs on every start.
+
+### Extension panels
+
+Any Pi extension can add its own icon to the right activity rail that docks a native panel in the right sidebar, as Files, Git, Engram and Agents do. It declares the panel through the widget channel, with one JSON line (`gentle_core::extension_panel`):
+
+```ts
+ctx.ui.setWidget("gentle-shell.panel:runeguard", [JSON.stringify({
+  schema: "gentle-shell.panel/v1",
+  kind: "items",            // optional; the only kind in v1
+  title: "runeguard",
+  icon: "lock",             // optional; a bundled Lucide name, else a puzzle piece
+  sections: [{
+    title: "Candados",      // optional
+    items: [{
+      label: "hml",
+      detail: "abierto · 3 keys",                    // optional
+      tone: "success",      // optional: normal (default), muted, success, warning, danger
+      actions: [{ label: "Cerrar", command: "/runeguard close hml" }], // optional
+    }],
+  }],
+})]);
+ctx.ui.setWidget("gentle-shell.panel:runeguard", undefined); // removes it
+```
+
+- `<id>` matches `[a-z0-9][a-z0-9._-]{0,63}`. A key with the prefix is never a composer chip, whatever its id or content; every other widget keeps its chip.
+- Bad JSON, another `schema`, an unknown `kind`, a missing or empty title, a wrong type or more than one line declare no panel (and remove one the key declared before), as do no lines or an empty list. A record over 1 MiB isn't read.
+- Bounds: the title, section titles, labels and action labels are cut at 80 characters, details at 200 (an ellipsis ends a cut one; terminal styling is removed); past 20 sections, 100 items per section and 4 actions per item the rest is dropped.
+- The rail shows one icon per panel the shown tab's agent declares, after the built-in tools and ordered by id, with the title as its name and tooltip; it needs the layout's right rail. The icon docks the panel in the right sidebar in place of the tool there, and closes it like a tool's icon does (the rail's toggle and the panel's ✕ too); choosing a built-in tool replaces it. The panel follows the shown tab like the Agents panel: when that tab's agent stops declaring it (or another tab without it is shown), the icon goes and an open panel closes, leaving the tool under it. The open panel is never saved: the layout, its tools' order and placement and the saved dock stay as they were.
+- An action runs its `command` only when it starts with `/`, has no line break or other control character, and its name is a command an extension registered (`get_commands` with `source: "extension"`, or the Desktop feed's extension commands), through `run_extension_command`, never as a prompt to the model: prompt templates (`source: "prompt"`) and skills (`skill:<name>`) are listed as commands too but run the model, so their buttons are disabled; any other action's button is disabled. A failure shows the tab's usual note.
+- A later kind (a page shown in the built-in browser) is another `kind` with its own fields; a v1 app ignores it.
 
 ## `/` commands and native screens
 

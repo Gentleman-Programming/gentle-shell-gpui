@@ -497,6 +497,7 @@ impl SessionView {
         self.extension.asked_before.clear();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
+        self.extension.panels.clear();
         self.activity.agents = None;
         self.activity.jobs.clear();
         self.activity.job_commands.clear();

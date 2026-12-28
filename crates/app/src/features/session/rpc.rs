@@ -84,6 +84,18 @@ fn parse_commands(data: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The names Pi's `get_commands` data lists with `source: "extension"`;
+/// prompt templates (`prompt`) and skills (`skill`) are left out.
+fn extension_names(data: &Value) -> std::collections::HashSet<String> {
+    data["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|command| command["source"] == "extension")
+        .filter_map(|command| Some(command["name"].as_str()?.to_string()))
+        .collect()
+}
+
 /// A remote snapshot's conversation, as one hash: its session id, offset and
 /// `messages`, so a later snapshot can tell whether it starts with them.
 fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
@@ -1043,6 +1055,13 @@ impl SessionView {
         self.sync_voice(cx);
     }
 
+    /// Keep the commands of Pi's `get_commands` answer `data`, and which of
+    /// them extensions registered.
+    pub(super) fn take_commands(&mut self, data: &Value) {
+        self.commands = parse_commands(data);
+        self.extension_names = extension_names(data);
+    }
+
     /// Pi's command list: what the `/` menu offers, and the discovery that
     /// decides whether Gentle Desktop's extension is there at all. The prompt
     /// carrying a Desktop record must never be sent on a guess, because a Shell
@@ -1053,7 +1072,7 @@ impl SessionView {
             // channel closed, and `report` puts that error in the conversation.
             let registered = discovers_desktop(&result);
             if let Some(data) = this.report(result) {
-                this.commands = parse_commands(&data);
+                this.take_commands(&data);
                 // Where each skill lives: `SKILL.md`, or its folder.
                 this.skill_dirs = data["commands"]
                     .as_array()

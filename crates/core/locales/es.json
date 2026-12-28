@@ -4448,6 +4448,8 @@
   "agents_dock.title": "Agentes",
   "agents_dock.hide": "Ocultar el panel",
   "agents_dock.empty": "Abre una pestaña de agente para ver sus ayudantes.",
+  "extension_panel.hide": "Ocultar el panel",
+  "extension_panel.empty": "Este panel no tiene nada para mostrar.",
   "session.state.still_loading": "Gentle Desktop todavía está cargando; prueba de nuevo en un rato.",
   "session.state.desktop.missing_extension": "Este Gentle Shell no ofrece Gentle Desktop. Actualiza gentle-pi y después recarga la pestaña.",
   "session.state.desktop.not_handled_prefix": "Gentle Shell no ejecutó",

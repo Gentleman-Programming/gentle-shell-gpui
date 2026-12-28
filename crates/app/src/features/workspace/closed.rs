@@ -543,6 +543,7 @@ mod tests {
                     sidebar_memory: None,
                     sidebar_agents_active: false,
                     sidebar_agents: None,
+                    extension_panel: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
                     history_choices: Vec::new(),

@@ -4448,6 +4448,8 @@
   "agents_dock.title": "Agents",
   "agents_dock.hide": "Hide panel",
   "agents_dock.empty": "Open an agent tab to see its helpers.",
+  "extension_panel.hide": "Hide panel",
+  "extension_panel.empty": "This panel has nothing to show.",
   "session.state.still_loading": "Gentle Desktop is still loading; try again in a moment.",
   "session.state.desktop.missing_extension": "This Gentle Shell does not provide Gentle Desktop. Update gentle-pi, then reload the tab.",
   "session.state.desktop.not_handled_prefix": "Gentle Shell did not run",
