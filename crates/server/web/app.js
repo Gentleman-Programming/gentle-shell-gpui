@@ -4286,20 +4286,20 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
   function notCleared(op, refused) {
     outbox.clearing = outbox.clearing.filter((x) => x !== op);
     outbox.lost = (outbox.lost || !refused) && (outbox.queue.length > 0 || outbox.sent.some((e) => e.steer && !e.refused && !e.out && isHere(outbox, e)));
-    showTaken();
+    if (!outbox.clearing.length) showTaken();
   }
 
   // `returned` was taken out by `op`, a `clear_queue`: each message gets the photos of
   // the one still in the conversation that was sent with it, which leaves it.
-  // Another one may have taken out what isn't there, but for what the queue got
-  // since it was asked: that stays, for the later ones.
+  // Another one, lost or awaited, may have taken out what isn't there, but for
+  // what the queue got since it was asked: that stays, for the later ones.
   function takenOut(op, returned) {
     const { added } = queueMoved(op.queue, returned);
     const at = outbox.clearing.indexOf(op); // -1 once a later one was answered, or another conversation took its place
     if (at >= 0) {
       const since = queueMoved(op.queue, outbox.queue).added;
       const { gone } = queueMoved(outbox.queue, returned);
-      takenAway(gone.filter((x) => !since.includes(x)));
+      if (outbox.lost || outbox.clearing.length > 1) takenAway(gone.filter((x) => !since.includes(x)));
       outbox.queue = gone.filter((x) => since.includes(x));
       outbox.lost &&= outbox.queue.length > 0;
     }
@@ -4314,7 +4314,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {}, out
       message.images = mine.images;
       outbox.sent = outbox.sent.filter((e) => e !== mine);
     }
-    showTaken();
+    if (!outbox.clearing.length) showTaken();
   }
 
   // Of `sent`, what the agent took and never showed may not have been read.

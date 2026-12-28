@@ -6486,6 +6486,35 @@ test('a Stop that is answered forgets a lost one, though the stream tells of its
   assert.deepEqual([env.queue(), env.bubbles(), env.field().value], [[], ['go'], 'one\n\ntwo']);
 });
 
+for (const [end, first] of [['refused', 1], ['lost', 1], ['that took nothing', 0]]) {
+  test(`words that left the queue show nowhere after one Stop ${end} while the answer to another may still bring them`, async (t) => {
+    const env = await sendingFrom(t, { working: true, messages: go });
+    await env.records(listed('important'));
+    await env.tap('Stop the agent');
+    env.view.leave();
+    env.open();
+    await env.snapshot(go, { isStreaming: true, pendingMessageCount: 1 });
+    await env.tap('Stop the agent');
+    if (first === 1) await env.records(listed()); // otherwise its answer says so first
+    if (first === 0) await env.held[0].give();
+    else await (end === 'lost' ? env.held[1].lose() : env.held[1].refuse('no'));
+    assert.deepEqual([env.queue(), env.bubbles()], [[], ['go']], 'a Retry here could send them twice');
+    await env.held[1 - first].lose();
+    assert.deepEqual(env.bubbles(), ['go', `important${LEFT}`], 'nobody brings them now');
+  });
+}
+
+test('what an answered Stop did not bring was read by the agent, and is not doubted', async (t) => {
+  const env = await sendingFrom(t, { working: true, messages: go });
+  await env.records(listed('read', 'waits'));
+  await env.tap('Stop the agent');
+  await env.held[0].give('waits');
+  await env.held[1].reply({ success: true });
+  assert.deepEqual([env.queue(), env.bubbles(), env.field().value], [[], ['go'], 'waits']);
+  await env.records(listed('waits'), shows('read', 2), listed());
+  assert.deepEqual(env.bubbles(), ['go', 'read']);
+});
+
 test('words taken out while others were queued come back once a second answer shows that they are not there', async (t) => {
   const env = await sendingFrom(t, { working: true, messages: go });
   await env.records(listed('important'));
