@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// The machine whose key is `machine`, when it is this one or a WSL
+/// distro's server.
+fn implicit_machine<'a>(
+    machine: &str,
+    cx: &'a App,
+) -> Option<&'a crate::features::remote::Machine> {
+    let mut machines = crate::features::remote::get(cx)?.machines().iter();
+    machines.find(|m| m.saved.fingerprint == machine && m.saved.is_implicit())
+}
+
 impl Workspace {
     /// `handler` for a shortcut that acts on what a screen covers: it does
     /// nothing while one is open, so nothing behind the screen reacts
@@ -107,26 +117,8 @@ impl Workspace {
             self.reveal_pane(pane, window, cx);
             return;
         }
-        let implicit = crate::features::remote::get(cx).and_then(|remote| {
-            remote
-                .machines()
-                .iter()
-                .find(|m| m.saved.fingerprint == at.machine && m.saved.is_implicit())
-        });
-        let here = implicit.is_some();
-        let distro = implicit.and_then(|m| m.saved.wsl()).map(str::to_string);
-        // A distro's server reports its own paths: the tab needs the ones
-        // this computer reaches.
-        let listed = implicit.and_then(|machine| {
-            let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
-            let here =
-                |path: &String| gentle_core::remote_machines::host_folder(&machine.saved, path);
-            Some((
-                listed.cwd.as_ref().map(here),
-                listed.session_file.as_ref().map(here),
-            ))
-        });
-        let (listed_cwd, listed_file) = listed.unwrap_or_default();
+        let here = implicit_machine(&at.machine, cx).is_some();
+        let (listed_cwd, listed_file) = self.listed_place(&at, cx);
         match self.workspace_holding(listed_cwd.as_deref()) {
             Some(index) if index != self.current => self.switch_workspace(index, window, cx),
             Some(_) => {}
@@ -139,9 +131,49 @@ impl Workspace {
         if self.ask_for_workspace(window, cx) {
             return;
         }
-        let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
-        let session = if here && !attach_only {
-            let file = listed_file.map(PathBuf::from);
+        let served = here && !attach_only;
+        let pane = self.relay_pane(at, listed_cwd, listed_file, served, window, cx);
+        self.close_overlay(window, cx);
+        self.push_pane_tab(pane, window, cx);
+    }
+
+    /// The folder and the conversation file of session `at`, as this
+    /// computer reads what its server, or a WSL distro's, lists; none for
+    /// another machine's.
+    pub(super) fn listed_place(
+        &self,
+        at: &crate::features::remote::SessionRef,
+        cx: &App,
+    ) -> (Option<String>, Option<String>) {
+        let listed = implicit_machine(&at.machine, cx).and_then(|machine| {
+            let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
+            let here =
+                |path: &String| gentle_core::remote_machines::host_folder(&machine.saved, path);
+            Some((
+                listed.cwd.as_ref().map(here),
+                listed.session_file.as_ref().map(here),
+            ))
+        });
+        listed.unwrap_or_default()
+    }
+
+    /// A pane that follows session `at`, or, `served` by this computer's
+    /// server or a WSL distro's, is on its agent.
+    fn relay_pane(
+        &mut self,
+        at: crate::features::remote::SessionRef,
+        cwd: Option<String>,
+        file: Option<String>,
+        served: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let cwd = cwd.map_or_else(|| self.root(), PathBuf::from);
+        let session = if served {
+            let file = file.map(PathBuf::from);
+            let distro = implicit_machine(&at.machine, cx)
+                .and_then(|machine| machine.saved.wsl())
+                .map(str::to_string);
             cx.new(|cx| {
                 let mut session =
                     SessionView::new_served(cwd.clone(), at.session, file, window, cx);
@@ -158,9 +190,31 @@ impl Workspace {
             // launch tab can start a different agent if its listing is stale.
             cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx))
         };
-        let pane = self.agent_pane(session, cwd, None, window, cx);
-        self.close_overlay(window, cx);
-        self.push_pane_tab(pane, window, cx);
+        self.agent_pane(session, cwd, None, window, cx)
+    }
+
+    /// Give session `at`, which no tab has, one that waits behind what is
+    /// shown: in the workspace that holds its folder, else in the shown one.
+    /// False with no workspace.
+    pub(super) fn open_relay_session_behind(
+        &mut self,
+        at: crate::features::remote::SessionRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.spaces.is_empty() {
+            return false;
+        }
+        let (cwd, file) = self.listed_place(&at, cx);
+        let space = self.workspace_holding(cwd.as_deref());
+        let served = implicit_machine(&at.machine, cx).is_some();
+        let pane = self.relay_pane(at, cwd, file, served, window, cx);
+        let shown = self.current;
+        self.current = space.unwrap_or(shown);
+        self.add_pane_tab(pane, window, cx);
+        self.current = shown;
+        self.schedule_save(cx);
+        true
     }
 
     pub(super) fn on_new_canvas_tab(
@@ -182,7 +236,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.space().map(|space| space.active) else {
+        // The tab behind the Command center isn't the one on screen.
+        let Some(active) = self
+            .space()
+            .filter(|_| self.home.is_none())
+            .map(|space| space.active)
+        else {
             return;
         };
         self.close_tab(active, window, cx);
@@ -277,6 +336,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.home.is_some()
+            && self.selected_machine.is_none()
+            && let Some((view, _)) = &self.command_center
+        {
+            view.update(cx, |view, cx| view.focus_message(window, cx));
+            return;
+        }
         // For other pane kinds this focuses the active pane.
         self.focus_active(window, cx);
         // An agent hands the keyboard to a waiting question; this asks for
@@ -609,7 +675,23 @@ impl Workspace {
         }
     }
 
+    /// Show or hide the right tool. One that was on before it was shown over
+    /// the panes, for lack of room, only goes from there: it is back once
+    /// there is room.
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let motion = &mut self.files_sidebar_motion;
+        if self.sidebar_visible && motion.asked() && !motion.turned_on {
+            motion.settled_at = motion.requested_at;
+            motion.suspended = true;
+            self.refocus_after_sidebar_hide(window, cx);
+            cx.notify();
+        } else {
+            self.switch_sidebar(window, cx);
+        }
+    }
+
+    /// Turn the right tool on or off: the saved preference.
+    pub(super) fn switch_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hiding = self.sidebar_visible;
         self.files_sidebar_motion
             .retarget(self.sidebar_visible, cx.reduce_motion());
@@ -617,6 +699,7 @@ impl Workspace {
         if self.sidebar_visible {
             self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         }
+        self.files_sidebar_motion.turned_on = self.sidebar_visible;
         self.files_sidebar_motion.suspended = false;
         if hiding {
             // Hiding the panel must not leave focus on an element that is no
@@ -635,7 +718,11 @@ impl Workspace {
     /// When the right sidebar closes, move focus out of it (if it was inside
     /// any view the sidebar shows) to the active pane. The container's own
     /// focus handle covers every focusable child, present and future.
-    fn refocus_after_sidebar_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refocus_after_sidebar_hide(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.right_sidebar_focus.contains_focused(window, cx) {
             self.focus_active(window, cx);
         }
@@ -871,6 +958,7 @@ impl Workspace {
             _ => false,
         };
         self.overlay = None;
+        self.no_folder_chosen(cx);
         if retry {
             self.retry_failed_sessions(window, cx);
         }
