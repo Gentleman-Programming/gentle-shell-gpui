@@ -1506,6 +1506,7 @@ mod tests {
         cx.debug_bounds(sel(selector.into())).is_some()
     }
 
+    #[track_caller]
     fn click(cx: &mut VisualTestContext, selector: &str) {
         let selector = sel(selector.into());
         redraw_until(cx, |cx| cx.debug_bounds(selector).is_some());
@@ -1580,6 +1581,7 @@ mod tests {
 
     /// `bots` listed on the machine whose server is `relay`, their rows
     /// drawn.
+    #[track_caller]
     fn listed(
         cx: &mut VisualTestContext,
         relay: &Connection,

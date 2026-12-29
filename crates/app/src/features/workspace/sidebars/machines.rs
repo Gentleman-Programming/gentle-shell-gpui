@@ -3432,6 +3432,7 @@ pub(super) mod launcher_tests {
         }
     }
 
+    #[track_caller]
     pub(in crate::features::workspace::sidebars) fn redraw_until(
         cx: &mut VisualTestContext,
         mut ready: impl FnMut(&mut VisualTestContext) -> bool,
