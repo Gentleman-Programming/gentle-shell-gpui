@@ -1,7 +1,7 @@
 //! The water reminder: from the moment the app opens, every so often a
 //! shower of pixel drops falls over the window and fills a glass. On or
-//! off and how often live in Configuration → Water reminder and in the
-//! app's `settings.json` (`hydration`); the timing rules are
+//! off, how often and the drop color live in Configuration → Water reminder
+//! and in the app's `settings.json` (`hydration`); the timing rules are
 //! `gentle_core::hydration`.
 
 use std::time::{Duration, Instant};
@@ -82,11 +82,14 @@ pub fn playing(cx: &App) -> Option<u64> {
     cx.global::<Hydration>().playing
 }
 
-/// Save new settings and re-time the next reminder. The clock keeps its
-/// start: a new interval counts from when the app opened.
+/// Save settings, re-timing the next reminder only when the schedule changes.
+/// A new interval still counts from when the app opened.
 pub fn set(reminder: Reminder, cx: &mut App) {
+    let previous = self::reminder(cx);
     cx.update_global::<Hydration, _>(|h, _| h.reminder = reminder);
-    schedule(cx);
+    if reminder.enabled != previous.enabled || reminder.every_minutes != previous.every_minutes {
+        schedule(cx);
+    }
     if let Some(path) = themes::store_path() {
         cx.background_executor()
             .spawn(async move {
@@ -137,5 +140,5 @@ fn schedule(cx: &mut App) {
 
 /// The reminder's paint for run `run`, over the whole window.
 pub fn overlay(run: u64, cx: &App) -> impl IntoElement {
-    drops::overlay(run, reminder(cx).every_minutes, cx.reduce_motion(), cx)
+    drops::overlay(run, reminder(cx), cx.reduce_motion(), cx)
 }

@@ -387,6 +387,8 @@
   "settings.notifications.hydration.reminder": "Reminder",
   "settings.notifications.hydration.every": "Every",
   "settings.notifications.hydration.hint": "Drops fall over the window and fill a glass. The clock starts when the app opens; changing how often keeps counting from then.",
+  "settings.notifications.hydration.theme_drop_color": "Use theme color for drops",
+  "settings.notifications.hydration.drop_color_hint": "When off, the drops stay light blue in every theme.",
   "settings.notifications.hydration.show_now": "Show it now",
   "settings.integrations.mcp.section": "MCP servers",
   "settings.integrations.mcp.configured": "Configured servers",

@@ -729,7 +729,7 @@ From the moment the app opens, every so often (20 min to 2 hours, 1 hour by defa
 
 <br>
 
-On by default; Configuration → Water reminder turns it off, changes how often (it keeps counting from when the app opened) and has Show it now. Saved in the app's `settings.json` (`hydration`). With reduced motion only the card shows.
+On by default; Configuration → Water reminder turns it off, changes how often (it keeps counting from when the app opened) and has Show it now. The water is light blue in every theme by default. Turn on **Use theme color for drops** to use the theme's informational color in both scheduled reminders and the preview. Saved in the app's `settings.json` (`hydration`). With reduced motion only the card shows.
 
 </details>
 

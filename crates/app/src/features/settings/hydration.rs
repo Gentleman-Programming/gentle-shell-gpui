@@ -1,4 +1,4 @@
-//! The Water reminder section: on or off, how often, and a preview.
+//! The Water reminder section: on or off, how often, drop color, and a preview.
 
 use crate::shared::button::ActionButton;
 use gentle_core::hydration::{INTERVALS, Reminder};
@@ -55,6 +55,25 @@ impl SettingsView {
                     hydration::set(
                         Reminder {
                             every_minutes: INTERVALS[*index],
+                            ..reminder
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                }),
+            ),
+        ))
+        .child(setting(
+            language::text(cx, "settings.notifications.hydration.theme_drop_color"),
+            Some(language::text(cx, "settings.notifications.hydration.drop_color_hint").into()),
+            switch(
+                "hydration-theme-drop-color",
+                reminder.use_theme_drop_color,
+                cx.listener(|_, on: &bool, _, cx| {
+                    let reminder = hydration::reminder(cx);
+                    hydration::set(
+                        Reminder {
+                            use_theme_drop_color: *on,
                             ..reminder
                         },
                         cx,

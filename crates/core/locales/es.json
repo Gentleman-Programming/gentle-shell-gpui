@@ -387,6 +387,8 @@
   "settings.notifications.hydration.reminder": "Recordatorio",
   "settings.notifications.hydration.every": "Cada",
   "settings.notifications.hydration.hint": "Las gotas caen sobre la ventana y llenan un vaso. El reloj arranca cuando abres la app; cambiar la frecuencia sigue contando desde ahí.",
+  "settings.notifications.hydration.theme_drop_color": "Usar el color del tema para las gotas",
+  "settings.notifications.hydration.drop_color_hint": "Si esta opción está desactivada, las gotas son celestes en todos los temas.",
   "settings.notifications.hydration.show_now": "Mostrarlo ahora",
   "settings.integrations.mcp.section": "Servidores MCP",
   "settings.integrations.mcp.configured": "Servidores configurados",
