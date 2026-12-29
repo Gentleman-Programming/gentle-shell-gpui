@@ -296,11 +296,8 @@ pub struct SessionView {
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
     /// The next start only follows `served` again (it already runs there),
-    /// instead of starting it again.
+    /// instead of starting it again. Kept until it is followed.
     attach_served: bool,
-    /// The conversation file of `served` on this machine, as its server
-    /// listed it: shown at the next start while the agent wakes.
-    served_file: Option<PathBuf>,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
@@ -673,7 +670,6 @@ impl SessionView {
             from_outside: None,
             served: None,
             attach_served: false,
-            served_file: None,
             keep_running: false,
             end_remote: false,
             remote_shown: None,
@@ -808,7 +804,7 @@ impl SessionView {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.served = Some(id);
         this.attach_served = true;
-        this.served_file = file;
+        this.backend.pending_session = file;
         this
     }
 
@@ -1052,7 +1048,10 @@ impl SessionView {
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
     pub fn has_conversation(&self) -> bool {
-        self.transcript.running || !self.hero_shown() || self.backend.pending_session.is_some()
+        self.transcript.running
+            || !self.hero_shown()
+            || self.backend.pending_session.is_some()
+            || self.backend.launching_session.is_some()
     }
 
     /// A dialog (a question, a confirmation) waits for an answer.
@@ -1178,6 +1177,14 @@ impl SessionView {
             .pending_session
             .clone()
             .or_else(|| self.session_file.clone())
+    }
+
+    /// The tab's conversation, whatever became of its start: also the one a
+    /// start on its way, or that failed, is to resume.
+    pub(crate) fn conversation_file(&self) -> Option<PathBuf> {
+        let launching = self.backend.launching_session.clone();
+        let pending = self.backend.pending_session.clone();
+        pending.or(launching).or_else(|| self.session_file.clone())
     }
 
     /// The conversation a start is launching to resume, while that launch is

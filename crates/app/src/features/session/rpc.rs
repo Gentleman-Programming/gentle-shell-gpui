@@ -1821,8 +1821,14 @@ impl SessionView {
     /// `new_session` or `clone` (`/new`, `/clone` from the session feed's
     /// command list): Pi replaces the session on the same backend.
     pub(super) fn replace_session(&mut self, command: Value, cx: &mut Context<Self>) {
-        self.switch(command, false, cx, |this, replaced, cx| {
+        let fresh = command["type"] == "new_session";
+        self.switch(command, false, cx, move |this, replaced, cx| {
             if replaced {
+                // Its file comes with the state asked for: until then, a
+                // restart must not go back to the conversation it left.
+                if fresh {
+                    this.session_file = None;
+                }
                 this.refresh_git(cx);
             }
         });

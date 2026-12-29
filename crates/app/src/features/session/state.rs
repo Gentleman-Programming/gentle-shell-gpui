@@ -132,8 +132,9 @@ pub(super) struct Backend {
     pub(super) prompt_for: u64,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
-    /// The file the current start is resuming, kept after `pending_session` is
-    /// taken until the launch succeeds (`session_file` takes over) or fails.
+    /// The file the last start was to resume, kept after `pending_session` is
+    /// taken until the launch succeeds (`session_file` takes over): one that
+    /// failed is tried again on it.
     pub(super) launching_session: Option<PathBuf>,
     /// This computer's server was asked to run its agent, and hasn't said in
     /// which session yet ([`super::SessionView::opening_here`]).
