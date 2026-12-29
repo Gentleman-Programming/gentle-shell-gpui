@@ -1,20 +1,20 @@
 //! Running one `gentle-screen` op: the launched-apps list, finding windows,
 //! scaling captures, the input rule, and the JSON answer.
 
-use std::fs::{self, File};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
-    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, parse_args,
-    parse_keys, pick, picture_size, run_steps,
+    Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, handed_off, matches, may_drive, ok,
+    on_top, parse_args, parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
 
-use super::native;
+use super::elements::{self, Place};
+use super::{NO_ELEMENTS, native, numbers};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -38,7 +38,18 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 fn answer(op: Op) -> Result<Value, Value> {
+    if op.needs_elements() && !cfg!(target_os = "macos") {
+        return Err(error("unsupported", NO_ELEMENTS));
+    }
     let mut launched = Launched::load();
+    // Not before an input, which has nothing to wait for.
+    if op.input_window().is_none()
+        && let Some(dir) = numbers::dir()
+    {
+        numbers::forget(&dir, |window, pid| {
+            super::owner(window).is_ok_and(|owner| owner != Some(pid))
+        });
+    }
     match op {
         Op::Windows { app, pid } => {
             let list: Vec<Value> = windows()?
@@ -73,6 +84,11 @@ fn answer(op: Op) -> Result<Value, Value> {
             let picture = native::capture_window(&found).map_err(|e| error("failed", e))?;
             save(picture, Some(&found))
         }
+        Op::Elements { window } => {
+            let w = drivable(&launched, window)?;
+            native::input_ready().map_err(|e| error("permission", e))?;
+            with_elements(json!({ "window": w.id }), &w).map(ok)
+        }
         Op::Quit { pid } => {
             if !launched.pids.contains(&pid) {
                 return Err(error(
@@ -80,10 +96,12 @@ fn answer(op: Op) -> Result<Value, Value> {
                     "gentle-screen only quits apps it launched",
                 ));
             }
-            // Before it ends: its children are found through it.
-            let saved = launched.forget(pid);
+            if let Some(dir) = numbers::dir() {
+                numbers::forget(&dir, |_, of| may_drive(of, &[pid], native::parent));
+            }
             stop(pid);
-            saved.map_err(|e| error("failed", format!("couldn't save that {pid} quit: {e}")))?;
+            launched.pids.retain(|p| *p != pid);
+            launched.save();
             Ok(ok(json!({ "quit": pid })))
         }
         Op::Plan { window, steps } => plan(&launched, window, &steps),
@@ -132,7 +150,143 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         return Ok(ok(answer));
     }
     std::thread::sleep(SETTLE);
-    Ok(ok(with_picture(answer, id)))
+    Ok(ok(with_picture(with_changes(answer, id), id)))
+}
+
+/// The numbers window `w`'s last `elements` gave, if it was asked for them.
+fn numbers(w: &Window) -> Option<Numbering> {
+    numbers::load(&numbers::dir()?, w)
+}
+
+/// A window's elements, numbered.
+struct Numbered {
+    listed: Vec<Listed>,
+    numbers: Vec<u32>,
+    changes: String,
+    truncated: bool,
+}
+
+/// Read window `w`'s elements, number them after `last`, and keep that as
+/// its last answer.
+fn number(w: &Window, mut last: Numbering) -> Result<Numbered, Value> {
+    let reading = elements::read(w).map_err(|e| error("failed", e))?;
+    let (listed, cut) = list(&reading.nodes);
+    let truncated = reading.truncated || cut;
+    let (numbers, changes) = last.number(&listed, truncated);
+    let dir = numbers::dir().ok_or_else(|| error("failed", "no data folder to number them in"))?;
+    numbers::save(&dir, w, &last).map_err(|e| {
+        error(
+            "failed",
+            format!("couldn't keep the elements' numbers: {e}"),
+        )
+    })?;
+    Ok(Numbered {
+        listed,
+        numbers,
+        changes,
+        truncated,
+    })
+}
+
+/// `answer` with window `w`'s elements as numbered text.
+fn with_elements(mut answer: Value, w: &Window) -> Result<Value, Value> {
+    let last = numbers(w).unwrap_or_else(|| Numbering::new(w.pid));
+    let read = number(w, last)?;
+    let mut text = outline(&read.listed, &read.numbers);
+    if is_bare(&read.listed) {
+        text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
+    }
+    answer["elements"] = text.trim_start().into();
+    if read.truncated {
+        answer["truncated"] = true.into();
+    }
+    Ok(answer)
+}
+
+/// After this long a new window's elements are answered as they are: VS Code
+/// takes about 3 s to have them.
+const FILL: Duration = Duration::from_secs(4);
+
+/// `launch`'s answer: the new window `w`, and its elements once it has some
+/// and their count holds. The app did start: what fails here says so beside
+/// the window. `None` when the window went away meanwhile (a splash).
+fn opened(launched: &Launched, started: u32, mut w: Window) -> Option<Value> {
+    // The pid as of the answer: a script that started the app may have ended.
+    let answer = |w: &Window| {
+        json!({
+            "pid": app_pid(started, w.pid, native::parent),
+            "window": describe(w, launched),
+        })
+    };
+    if !cfg!(target_os = "macos") {
+        return Some(answer(&w));
+    }
+    let unread = |w: &Window, e: Value| {
+        let mut answer = answer(w);
+        answer["elements_error"] = e["error"].clone();
+        answer
+    };
+    if let Err(e) = native::input_ready() {
+        return Some(unread(&w, error("permission", e)));
+    }
+    let until = Instant::now() + FILL;
+    let mut last = None;
+    loop {
+        // It may move while it opens.
+        match find(w.id) {
+            Ok(now) => w = now?,
+            Err(e) => return Some(unread(&w, e)),
+        }
+        let count = elements::read(&w)
+            .map(|reading| list(&reading.nodes).0)
+            .ok()
+            .filter(|listed| !is_bare(listed))
+            .map(|listed| listed.len());
+        if (count.is_some() && count == last) || Instant::now() >= until {
+            return match with_elements(answer(&w), &w) {
+                Ok(answer) => Some(answer),
+                Err(_) if matches!(find(w.id), Ok(None)) => None,
+                Err(e) => Some(unread(&w, e)),
+            };
+        }
+        last = count;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `answer` with what changed in window `id` since its last answer, when
+/// its elements were asked for. As with the picture, the input happened:
+/// what fails here says so beside `done`.
+fn with_changes(mut answer: Value, id: u64) -> Value {
+    if let Ok(Some(w)) = find(id)
+        && let Some(last) = numbers(&w)
+    {
+        match number(&w, last) {
+            Ok(read) => answer["changes"] = read.changes.into(),
+            Err(e) => answer["changes_error"] = e["error"].clone(),
+        }
+    }
+    answer
+}
+
+/// The element of window `w` its last answer numbered `n`, as it is now.
+fn place(w: &Window, n: u32) -> Result<Place, Value> {
+    let stale = |why: &str| error("stale", format!("{why}; nothing was sent"));
+    let last = numbers(w)
+        .ok_or_else(|| stale("this window's elements have no numbers yet: ask `elements` first"))?;
+    let reading = elements::read(w).map_err(|e| error("failed", e))?;
+    if reading.truncated {
+        return Err(stale(&format!(
+            "the window couldn't be read whole, so element {n} can't be told from one like it: try again, or use x and y"
+        )));
+    }
+    last.find(n, &list_all(&reading.nodes))
+        .and_then(|el| reading.place(el.node))
+        .ok_or_else(|| {
+            stale(&format!(
+                "element {n} is gone, or can't be told from another like it: ask `elements` again, or use x and y for one of several alike"
+            ))
+        })
 }
 
 /// `answer` with window `id`'s picture. The input happened: a picture that
@@ -178,7 +332,7 @@ fn plan(launched: &Launched, window: u64, steps: &[Value]) -> Result<Value, Valu
     if let Some(failed) = ran.failed {
         answer["failed"] = failed;
     }
-    Ok(ok(with_picture(answer, ran.window)))
+    Ok(ok(with_picture(with_changes(answer, window), ran.window)))
 }
 
 /// Wait until what `wait` names happens, or fail at its limit. `seen` are
@@ -218,12 +372,22 @@ fn wait_for(
                     return Ok((json!({ "closed": wait.window }), None));
                 }
             }
+            Until::Text => {
+                let w = drivable(launched, wait.window)?;
+                native::input_ready().map_err(|e| error("permission", e))?;
+                let text = wait.text.as_deref().unwrap_or_default();
+                // A window that can't be read now (it's moving) may be later.
+                if elements::read(&w).is_ok_and(|reading| shows(&reading.nodes, text)) {
+                    return Ok((json!({ "text": text }), None));
+                }
+            }
         }
         if Instant::now() >= until {
             let what = match wait.until {
                 Until::Stable => "the window kept changing",
                 Until::Opened => "no such window opened",
                 Until::Closed => "the window is still open",
+                Until::Text => "no element showed the text",
             };
             let limit = wait.limit().as_secs_f64();
             return Err(error("timeout", format!("{what} after {limit} s")));
@@ -253,37 +417,44 @@ fn drivable(launched: &Launched, id: u64) -> Result<Window, Value> {
 fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
     let w = &drivable(launched, op.input_window().unwrap_or_default())?;
     native::input_ready().map_err(|e| error("permission", e))?;
-    let op = match op {
-        Op::Click { x, y, .. } => {
-            inside(w, x, y)?;
+    let on = op.element().map(|n| place(w, n)).transpose()?;
+    let op = match (&on, op) {
+        (Some(on), op @ (Op::Type { .. } | Op::Key { .. })) => {
+            // Bad keys send nothing, not even the focus.
+            if let Op::Key { keys, .. } = &op {
+                parse_keys(keys).map_err(|e| error("failed", e))?;
+            }
+            on.focus().map_err(|e| error("failed", e))?;
             op
         }
-        Op::Scroll {
-            window,
-            x,
-            y,
-            dy,
-            foreground,
-            screenshot,
-        } => {
-            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
-            inside(w, x, y)?;
-            Op::Scroll {
-                window,
-                x: Some(x),
-                y: Some(y),
-                dy,
-                foreground,
-                screenshot,
+        (on, op) => match on
+            .as_ref()
+            .map(Place::point)
+            .or_else(|| op.point(w.width, w.height))
+        {
+            Some((x, y)) => {
+                inside(w, x, y)?;
+                op.at((x, y))
             }
-        }
-        op => op,
+            None => op,
+        },
     };
-    let mode = if !op.foreground_only() && background(w, &op).map_err(|e| error("failed", e))? {
+    let on = on.as_ref();
+    let mode = if !op.foreground_only() && background(w, &op, on).map_err(|e| error("failed", e))? {
         Mode::Background
     } else {
         // The window as it is once in front: bringing it there can move it.
-        let w = &native::focus(w, op.point(w.width, w.height)).map_err(|e| error("failed", e))?;
+        let point = op.point(w.width, w.height);
+        let w = &native::focus(w, point).map_err(|e| error("failed", e))?;
+        // The element is this window's: a click on another one there isn't it.
+        if let (Some(_), Some(point)) = (on, point)
+            && !on_top(&windows()?, w.id, point)
+        {
+            return Err(error(
+                "failed",
+                "another window of the app covers the element; nothing was sent",
+            ));
+        }
         foreground(w, op).map_err(|e| error("failed", e))?;
         Mode::Foreground
     };
@@ -292,13 +463,13 @@ fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
 
 /// The op without bringing the app forward: whether it was done.
 #[cfg(target_os = "macos")]
-fn background(w: &Window, op: &Op) -> Result<bool, String> {
-    native::background(w, op)
+fn background(w: &Window, op: &Op, on: Option<&Place>) -> Result<bool, String> {
+    native::background(w, op, on)
 }
 
 /// Windows and Linux have no background path.
 #[cfg(not(target_os = "macos"))]
-fn background(_: &Window, _: &Op) -> Result<bool, String> {
+fn background(_: &Window, _: &Op, _: Option<&Place>) -> Result<bool, String> {
     Ok(false)
 }
 
@@ -307,8 +478,8 @@ fn background(_: &Window, _: &Op) -> Result<bool, String> {
 fn foreground(w: &Window, op: Op) -> Result<(), String> {
     match op {
         Op::Click {
-            x,
-            y,
+            x: Some(x),
+            y: Some(y),
             button,
             count,
             ..
@@ -379,6 +550,8 @@ fn launch(
     wait: f64,
 ) -> Result<Value, Value> {
     let before: Vec<u64> = windows().unwrap_or_default().iter().map(|w| w.id).collect();
+    let running = app.map(|_| running()).unwrap_or_default();
+    let mut theirs = false;
     let mut process = std::process::Command::new(&command[0]);
     process
         .args(&command[1..])
@@ -393,18 +566,8 @@ fn launch(
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
-    let unsaved = |e: io::Error| {
-        let program = &command[0];
-        error(
-            "failed",
-            format!("{program} started (pid {pid}) but input may not reach it: {e}"),
-        )
-    };
-    // Not the list `update` reloads: a window of an app that another command
-    // is launching meanwhile isn't this one's.
-    let mut known = launched.pids.clone();
-    known.push(pid);
-    launched.update(|pids| pids.push(pid)).map_err(unsaved)?;
+    launched.pids.push(pid);
+    launched.save();
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
         // Checked every 50 ms: a new window shows up within a frame or two
@@ -415,23 +578,43 @@ fn launch(
         };
         // The app's first new window: from the process started or a child
         // of it, or (when the command hands off, `open -a`) from `app`.
-        let found = list.into_iter().find(|w| {
-            !before.contains(&w.id)
-                && (may_drive(w.pid, &known, native::parent)
-                    || app.is_some_and(|app| matches(w, Some(app), None)))
+        let mut new = list.into_iter().filter(|w| !before.contains(&w.id));
+        let found = new.find(|w| {
+            let ours = launched.allows(w.pid) || handed_off(w, app, &running);
+            theirs |= !ours && app.is_some() && matches(w, app, None);
+            ours
         });
         if let Some(w) = found {
-            launched.keep(pid, w.pid).map_err(unsaved)?;
-            return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
+            // Even a child of the process started, which may end before it.
+            if !launched.pids.contains(&w.pid) {
+                launched.pids.push(w.pid);
+                launched.save();
+            }
+            if let Some(answer) = opened(launched, pid, w) {
+                return Ok(ok(answer));
+            }
         }
     }
+    let why = if theirs {
+        "; its window opened in a copy that was already running, which may be the user's and stays out of reach: start a separate one (`open -n` on macOS)"
+    } else {
+        "; `gentle-screen windows` lists them"
+    };
     Err(error(
         "timeout",
         format!(
-            "{} started (pid {pid}) but showed no window in {wait} s; `gentle-screen windows` lists them",
+            "{} started (pid {pid}) but showed no window of its own in {wait} s{why}",
             command[0]
         ),
     ))
+}
+
+/// Every process there is now.
+fn running() -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+    system.processes().keys().map(|pid| pid.as_u32()).collect()
 }
 
 #[cfg(unix)]
@@ -491,7 +674,6 @@ fn stop(pid: u32) {
 /// The processes `launch` started (`<data dir>/screen/launched.json`),
 /// the only ones input may reach.
 struct Launched {
-    path: Option<PathBuf>,
     pids: Vec<u32>,
 }
 
@@ -504,181 +686,26 @@ impl Launched {
         )
     }
 
+    /// The list, without processes that ended.
     fn load() -> Self {
-        let path = Self::path();
-        let pids = path.as_deref().and_then(|p| Self::read(p).ok());
+        let pids: Vec<u32> = Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         Self {
-            path,
-            pids: pids.unwrap_or_default(),
+            pids: pids.into_iter().filter(|p| native::alive(*p)).collect(),
         }
     }
 
-    /// The saved list, without processes that ended.
-    fn read(path: &Path) -> io::Result<Vec<u32>> {
-        let saved = match fs::read(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            saved => saved?,
-        };
-        let pids: Vec<u32> = serde_json::from_slice(&saved).unwrap_or_default();
-        Ok(pids.into_iter().filter(|p| native::alive(*p)).collect())
-    }
-
-    /// Change the list as it is saved now, not as this command read it:
-    /// `launch` waits for its window while other commands save theirs.
-    fn update(&mut self, change: impl FnOnce(&mut Vec<u32>)) -> io::Result<()> {
-        let path = self.path.as_deref().ok_or(io::ErrorKind::NotFound)?;
+    fn save(&self) {
+        let Some(path) = Self::path() else { return };
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            let _ = std::fs::create_dir_all(dir);
         }
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_extension("lock"))?;
-        lock.lock()?;
-        self.pids = Self::read(path)?;
-        change(&mut self.pids);
-        fs::write(path, serde_json::to_string(&self.pids)?)
-    }
-
-    /// Remember the process of the window `launch` found, also when it is
-    /// already allowed as a child: the command that started it may exit
-    /// (Windows 11's `notepad.exe` does), and `read` drops ended processes.
-    /// Not when `quit` took a `launcher` still running off the list meanwhile.
-    fn keep(&mut self, launcher: u32, window: u32) -> io::Result<()> {
-        self.update(|pids| {
-            let quit = !pids.contains(&launcher) && native::alive(launcher);
-            if !quit && !pids.contains(&window) {
-                pids.push(window);
-            }
-        })
-    }
-
-    /// Take `pid` off the list, and the windows' processes it started.
-    fn forget(&mut self, pid: u32) -> io::Result<()> {
-        self.update(|pids| pids.retain(|p| !may_drive(*p, &[pid], native::parent)))
+        let _ = std::fs::write(path, serde_json::to_string(&self.pids).unwrap_or_default());
     }
 
     fn allows(&self, pid: u32) -> bool {
         may_drive(pid, &self.pids, native::parent)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A list in its own temporary folder. This process stands for the
-    /// window's, its parent for the command that started it.
-    struct Fixture {
-        dir: PathBuf,
-        launcher: u32,
-        window: u32,
-    }
-
-    impl Fixture {
-        fn new(name: &str) -> Self {
-            let window = std::process::id();
-            let dir = std::env::temp_dir().join(format!("gsg-screen-{name}-{window}"));
-            fs::create_dir_all(&dir).unwrap();
-            let launcher = native::parent(window).expect("the test runner");
-            Self {
-                dir,
-                launcher,
-                window,
-            }
-        }
-
-        /// What one more command reads.
-        fn load(&self) -> Launched {
-            let path = self.dir.join("launched.json");
-            Launched {
-                pids: Launched::read(&path).unwrap_or_default(),
-                path: Some(path),
-            }
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    #[test]
-    fn a_launched_window_stays_drivable_after_its_launcher_exits() {
-        let test = Fixture::new("handoff");
-        // No process has this pid, as after Windows 11's `notepad.exe` stub
-        // exits.
-        let exited = u32::MAX;
-        let mut launched = test.load();
-        launched.update(|pids| pids.push(exited)).unwrap();
-        // Another command saves the list, without the launcher.
-        test.load().update(|_| {}).unwrap();
-        launched.keep(exited, test.window).unwrap();
-        assert_eq!(test.load().pids, [test.window]);
-    }
-
-    #[test]
-    fn a_change_waits_for_the_command_that_holds_the_list() {
-        let test = Fixture::new("lock");
-        let lock = File::create(test.dir.join("launched.lock")).unwrap();
-        lock.lock().unwrap();
-        std::thread::scope(|scope| {
-            let change = scope.spawn(|| test.load().update(|pids| pids.push(test.window)));
-            // Time for a change that doesn't wait to read the list too early.
-            std::thread::sleep(Duration::from_millis(100));
-            let saved = format!("[{}]", test.launcher);
-            fs::write(test.dir.join("launched.json"), saved).unwrap();
-            drop(lock);
-            change.join().unwrap().unwrap();
-        });
-        assert_eq!(test.load().pids, [test.launcher, test.window]);
-    }
-
-    #[test]
-    fn a_damaged_list_is_replaced() {
-        let test = Fixture::new("damaged");
-        fs::write(test.dir.join("launched.json"), b"\xff\xfe[").unwrap();
-        test.load().update(|pids| pids.push(test.window)).unwrap();
-        assert_eq!(test.load().pids, [test.window]);
-    }
-
-    #[test]
-    fn launches_that_overlap_keep_each_others_processes() {
-        let test = Fixture::new("overlap");
-        let (mut first, mut second) = (test.load(), test.load());
-        first.update(|pids| pids.push(test.launcher)).unwrap();
-        second.update(|pids| pids.push(test.window)).unwrap();
-        assert_eq!(test.load().pids, [test.launcher, test.window]);
-    }
-
-    #[test]
-    fn quitting_the_launcher_takes_its_window_off_the_list() {
-        let test = Fixture::new("quit");
-        let mut launched = test.load();
-        launched.update(|pids| pids.push(test.launcher)).unwrap();
-        launched.keep(test.launcher, test.window).unwrap();
-        test.load().forget(test.launcher).unwrap();
-        assert!(!test.load().allows(test.window));
-    }
-
-    #[test]
-    fn a_window_found_after_its_launcher_quit_stays_off_the_list() {
-        let test = Fixture::new("late");
-        let mut waiting = test.load();
-        waiting.update(|pids| pids.push(test.launcher)).unwrap();
-        test.load().forget(test.launcher).unwrap();
-        waiting.keep(test.launcher, test.window).unwrap();
-        assert!(!waiting.allows(test.window));
-        assert!(test.load().pids.is_empty());
-    }
-
-    #[test]
-    fn a_list_that_cannot_be_read_is_an_error() {
-        let test = Fixture::new("unread");
-        // A folder where the file goes fails on every OS.
-        fs::create_dir(test.dir.join("launched.json")).unwrap();
-        assert!(test.load().keep(test.launcher, test.window).is_err());
     }
 }
