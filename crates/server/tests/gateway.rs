@@ -6202,6 +6202,11 @@ fn the_phone_gets_links_as_this_machine_does_and_names_the_page_that_goes() {
     ]);
     assert_eq!(full["pages"], open);
     assert!(shows(gateway, &one) && shows(gateway + 1, &two));
+    // Nor for a port nothing answers on, with one named to go.
+    let named = json!({"port": nobody, "replace": two.port});
+    let why = format!("nothing answers on port {nobody} of this machine");
+    assert_eq!(ask(named), json!({"error": why}));
+    assert_eq!(ask(json!({"port": three.port}))["pages"], open);
     // The one named goes, once the new one is opened, and no other.
     let named = json!({"port": three.port, "path": "/", "replace": two.port});
     let link = target(&ask(named), 1);
