@@ -556,8 +556,11 @@ mod tests {
                 ),
             ]
         );
+        let rendered_banner = sent_message(banner_case);
+        assert!(rendered_banner.contains("Base: APP-DB-1  \nConexion: EXITOSA  \nTablas: 25"));
+        assert!(rendered_banner.contains("Base: APP_DB_2  \nConexion: EXITOSA  \nTablas: 25"));
         assert_eq!(
-            summarize(&sent_message(banner_case)),
+            summarize(&rendered_banner),
             vec![
                 ("hr".to_string(), String::new()),
                 (
