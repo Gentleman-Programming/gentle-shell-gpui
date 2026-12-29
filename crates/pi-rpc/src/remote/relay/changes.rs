@@ -150,7 +150,9 @@ pub fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Copy a file, or a folder with everything in it, to `to`. Symlinks are
-/// copied as links on Unix. A device, a pipe or a socket is refused, naming
+/// copied as links on Unix. A folder going into itself, through a link too,
+/// is refused before anything is made: it would copy its own copy over and
+/// over. A device, a pipe or a socket is refused, naming
 /// it, and never opened.
 pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
@@ -159,6 +161,15 @@ pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
         return std::os::unix::fs::symlink(fs::read_link(from)?, to);
     }
     if meta.is_dir() {
+        if let (Ok(folder), Some(Ok(into))) =
+            (fs::canonicalize(from), to.parent().map(fs::canonicalize))
+            && into.starts_with(folder)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} can't go into itself", from.display()),
+            ));
+        }
         // Never more open than the original, and its owner can write in it.
         #[cfg(unix)]
         {
@@ -559,6 +570,34 @@ mod tests {
                 set_mode(folder, 0o700);
             }
         }
+    }
+
+    /// A folder copied into itself through a link, which would copy its own
+    /// copy over and over, is refused before anything is made; a link to it
+    /// is still copied as a link, and a folder beside it as any other.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_not_copied_into_itself_through_a_link() {
+        let scratch = Scratch::new("own-link");
+        let folder = scratch.0.join("folder");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("a"), "a").unwrap();
+        let (own, inner) = (scratch.0.join("own"), scratch.0.join("deeper"));
+        std::os::unix::fs::symlink(&folder, &own).unwrap();
+        std::os::unix::fs::symlink(folder.join("inner"), &inner).unwrap();
+        for link in [&own, &inner] {
+            let refused = copy_all(&folder, &link.join("copy")).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                refused.to_string(),
+                format!("{} can't go into itself", folder.display())
+            );
+            assert!(!link.join("copy").exists());
+        }
+        copy_all(&own, &own.join("link")).unwrap();
+        assert_eq!(fs::read_link(folder.join("link")).unwrap(), folder);
+        copy_all(&folder, &scratch.0.join("folder copy")).unwrap();
+        assert!(scratch.0.join("folder copy/a").is_file());
     }
 
     /// A pipe is refused by name without opening it (which would wait for
