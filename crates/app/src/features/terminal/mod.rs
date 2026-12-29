@@ -1764,8 +1764,10 @@ impl TerminalView {
             if self.kept_press {
                 match event.pressed_button {
                     Some(MouseButton::Left) => {
-                        let (point, side) = self.grid_point(event.position);
-                        self.forget_click_off_cell(point, side);
+                        // Off its cell it is no click; either half is
+                        // the same cell.
+                        let (point, _) = self.grid_point(event.position);
+                        self.pressed_link.take_if(|(_, _, at, _)| *at != point);
                         return;
                     }
                     // Released where the pane never heard it.
@@ -1818,15 +1820,7 @@ impl TerminalView {
             return;
         }
         let (point, side) = self.grid_point(event.position);
-        self.forget_click_off_cell(point, side);
-        if let Some(selection) = self.term.lock().selection.as_mut() {
-            selection.update(point, side);
-        }
-        cx.notify();
-    }
-
-    /// A drag off the cell the press went down on is not a click on a link.
-    fn forget_click_off_cell(&mut self, point: Pos, side: Side) {
+        // A drag off the cell the press went down on is not a click on a link.
         if self
             .pressed_link
             .as_ref()
@@ -1834,6 +1828,10 @@ impl TerminalView {
         {
             self.pressed_link = None;
         }
+        if let Some(selection) = self.term.lock().selection.as_mut() {
+            selection.update(point, side);
+        }
+        cx.notify();
     }
 
     /// A release: the program's when the press was, else the selection's end.
@@ -8114,6 +8112,32 @@ bind '"\C-v": "handed\n"'
                 "{modes:?}: {heard:?}"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click that drifts across the middle of its cell is still a click:
+    /// it has not left the cell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_kept_click_that_stays_in_its_cell_opens_the_link(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx) = web_pane(cx, &dir, "https://e.com/a");
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        let middle = cell_point(&view, &cx, 1, 10);
+        let width = view.read_with(&cx, |view, _| view.geometry.borrow().cell.width);
+        let at = middle - gpui_kit::point(width * 0.1, px(0.));
+        let across = middle + gpui_kit::point(width * 0.1, px(0.));
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        reports(&rx);
+
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(across, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(across, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://e.com/a"));
+        assert!(reports(&rx).is_empty(), "the click was kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
