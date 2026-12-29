@@ -10,6 +10,7 @@
 //! A session's row opens it; only the current workspace has the button to
 //! add one.
 
+use super::super::command_center::Entry;
 use super::super::menu::WorkspaceMenuSource;
 use super::*;
 use crate::shared::language;
@@ -22,22 +23,35 @@ const TILE_HEIGHT: f32 = 28.;
 const SESSION_HEIGHT: f32 = 24.;
 const GROUP_GAP: f32 = 6.;
 
-/// Compact tiles use the perimeter for both working and attention states.
-/// Attention takes priority: a steady warning outline, without a dot.
-fn compact_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> Option<Div> {
-    if needs_you {
-        Some(
+/// Compact tiles use the perimeter for working, attention and finished
+/// states. Attention takes priority: a steady warning outline, without a
+/// dot; a run ended unseen keeps a steady success outline (issue #586).
+fn compact_agent_status(
+    running: bool,
+    needs_you: bool,
+    done_unseen: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    match gentle_core::tab_attention::tab_status(needs_you, running, done_unseen)? {
+        gentle_core::tab_attention::TabStatus::NeedsYou => Some(
             div()
                 .absolute()
                 .inset_0()
                 .rounded(rems(6. / 16.))
                 .border_1()
                 .border_color(ui::warning()),
-        )
-    } else if running {
-        Some(ui::tab_work_orbit(rems(6. / 16.), reduce_motion))
-    } else {
-        None
+        ),
+        gentle_core::tab_attention::TabStatus::Running => {
+            Some(ui::tab_work_orbit(rems(6. / 16.), reduce_motion))
+        }
+        gentle_core::tab_attention::TabStatus::DoneUnseen => Some(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(rems(6. / 16.))
+                .border_1()
+                .border_color(ui::success().opacity(0.65)),
+        ),
     }
 }
 
@@ -102,6 +116,7 @@ impl Workspace {
             let folded = (!open).then_some(&space.activity);
             let row = h_flex()
                 .id(("compact-workspace", index))
+                .debug_selector(move || format!("compact-workspace-{index}"))
                 .role(Role::Button)
                 .aria_label(space.name.clone())
                 .aria_expanded(open)
@@ -146,6 +161,7 @@ impl Workspace {
                     compact_agent_status(
                         activity.working > 0,
                         activity.needs_you > 0,
+                        activity.done > 0,
                         cx.reduce_motion(),
                     )
                 }))
@@ -154,6 +170,8 @@ impl Workspace {
                         ui::warning()
                     } else if activity.working > 0 {
                         ui::accent()
+                    } else if activity.done > 0 {
+                        ui::success()
                     } else {
                         ui::muted()
                     };
@@ -199,6 +217,7 @@ impl Workspace {
                                     pane.item.kind,
                                     pane.work,
                                     pane.needs_you,
+                                    pane.done_unseen,
                                 ))
                             })
                             .collect(),
@@ -207,31 +226,31 @@ impl Workspace {
                             .leaves()
                             .iter()
                             .map(|pane| {
+                                let needs_you = saved_needs_you(pane, cx);
                                 let title = saved_title(pane, cx);
-                                (None, title, pane.kind, Default::default(), false)
+                                (None, title, pane.kind, Default::default(), needs_you, false)
                             })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, work, needs_you)) in
+                    for (leaf, (pane, title, kind, work, needs_you, done_unseen)) in
                         entries.into_iter().enumerate()
                     {
+                        use gentle_core::tab_attention::{TabStatus, tab_status};
                         number += 1;
                         let work: gentle_core::work::Work = work;
                         let running = work.any();
                         let what = super::work_text(work, cx);
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
                         let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
-                        let color = if needs_you {
-                            ui::warning()
-                        } else if running {
-                            ui::accent()
-                        } else if asleep {
-                            ui::faint()
-                        } else if selected {
-                            ui::fg()
-                        } else {
-                            ui::muted()
+                        let color = match tab_status(needs_you, running, done_unseen) {
+                            Some(TabStatus::NeedsYou) => ui::warning(),
+                            Some(TabStatus::Running) => ui::accent(),
+                            Some(TabStatus::DoneUnseen) => ui::success(),
+                            None if pane.is_some_and(|id| self.pane_failed(id, cx)) => ui::danger(),
+                            None if asleep => ui::faint(),
+                            None if selected => ui::fg(),
+                            None => ui::muted(),
                         };
                         let mut tip = format!("{} · {} · {}", space.name, number, title);
                         if let Some(what) = &what {
@@ -275,6 +294,7 @@ impl Workspace {
                                 .children(compact_agent_status(
                                     running,
                                     needs_you,
+                                    done_unseen,
                                     cx.reduce_motion(),
                                 ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -330,6 +350,7 @@ impl Workspace {
                     .children(compact_agent_status(
                         tab.work.any(),
                         tab.needs_you,
+                        tab.done_unseen,
                         cx.reduce_motion(),
                     ))
                     .when_some(
@@ -400,6 +421,7 @@ impl Workspace {
             .when(can_expand, |d| {
                 d.child(self.sidebar_compact_button(true, cx).test_support())
             })
+            .child(self.command_center_entry(Entry::Tile { width: TILE_WIDTH }, cx))
             .child(list)
             .child(Self::new_workspace_button(
                 "compact-new-workspace",

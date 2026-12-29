@@ -2,6 +2,7 @@
 //! in place with its tabs (`accordion`), built from the shared pieces in
 //! `parts`. It acts through the same operations as the horizontal strip.
 
+use super::all_sessions::saved_needs_you;
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
 use super::*;
@@ -16,7 +17,7 @@ mod compact;
 mod keys;
 mod machine_spaces;
 mod machines;
-mod parts;
+pub(super) mod parts;
 #[cfg(test)]
 mod work_tests;
 
@@ -42,7 +43,10 @@ pub(super) struct TabEntry {
     pub pinned: bool,
     pub work: Work,
     pub needs_you: bool,
-    /// This machine's server lists one of its agents as stopped, failing.
+    /// A run ended in a pane nobody has seen since (issue #586).
+    pub done_unseen: bool,
+    /// The server of one of its agents, this machine's or another's, lists it
+    /// as stopped, failing.
     pub failed: bool,
     /// One of the tab's server sessions is listed asleep.
     pub asleep: bool,
@@ -54,13 +58,18 @@ pub(super) struct TabEntry {
 
 impl TabEntry {
     /// The kind icon carries the tab's state, like the horizontal strip:
-    /// amber when an agent needs you, the accent while one works, faint
-    /// while it sleeps (calm, never a warning).
+    /// amber when an agent needs you, the accent while one works, red when it
+    /// failed, success when a run ended unseen, faint while it sleeps (calm,
+    /// never a warning).
     pub fn tone(&self) -> Hsla {
         if self.needs_you {
             ui::warning()
         } else if self.work.any() {
             ui::accent()
+        } else if self.failed {
+            ui::danger()
+        } else if self.done_unseen {
+            ui::success()
         } else if self.asleep {
             ui::faint()
         } else if self.shown {
@@ -73,11 +82,14 @@ impl TabEntry {
     /// The expanded navigator's inline work, attention or failure
     /// indicator.
     pub fn status_dot(&self, reduce_motion: bool) -> Option<Div> {
+        use gentle_core::tab_attention::{RowStatus, row_status};
         let row = format!("sidebar-tab-{}-{}", self.space, self.index);
-        let rest = self
-            .failed
-            .then(failed_agent_status)
-            .or_else(|| self.asleep.then(asleep_agent_status));
+        // What the row says when nothing works; a failure outranks a success.
+        let rest = match row_status(false, false, self.failed, self.done_unseen) {
+            Some(RowStatus::Failed) => Some(failed_agent_status()),
+            Some(RowStatus::Tab(_)) => expanded_agent_status(false, false, true, reduce_motion),
+            None => self.asleep.then(asleep_agent_status),
+        };
         work_status(self.work, self.needs_you, reduce_motion, &row, rest)
     }
 
@@ -106,27 +118,37 @@ impl TabEntry {
     }
 }
 
-/// Keep the loading indicator in the same slot as the attention dot.
+/// Keep the loading indicator in the same slot as the attention dot:
+/// needs you > running > finished unseen (issue #586).
 /// No perimeter animation in expanded rows.
-fn expanded_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> Option<Div> {
-    if !running && !needs_you {
-        return None;
-    }
+fn expanded_agent_status(
+    running: bool,
+    needs_you: bool,
+    done_unseen: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    let status = gentle_core::tab_attention::tab_status(needs_you, running, done_unseen)?;
     let slot = h_flex()
         .flex_none()
         .size(rems(12. / 16.))
         .items_center()
         .justify_center();
-    Some(if needs_you {
-        slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::warning()))
-    } else if reduce_motion {
-        slot.child(
+    Some(match status {
+        gentle_core::tab_attention::TabStatus::NeedsYou => {
+            slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::warning()))
+        }
+        gentle_core::tab_attention::TabStatus::DoneUnseen => slot
+            .debug_selector(|| "agent-status-done".into())
+            .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::success())),
+        gentle_core::tab_attention::TabStatus::Running if reduce_motion => slot.child(
             Icon::new(IconName::Loader)
                 .xsmall()
-                .text_color(ui::accent()),
-        )
-    } else {
-        slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
+                .text_color(ui::accent_icon()),
+        ),
+        gentle_core::tab_attention::TabStatus::Running => slot.child(ui::spinner(
+            gpui_kit::component::Size::XSmall,
+            ui::accent_icon(),
+        )),
     })
 }
 
@@ -142,17 +164,18 @@ fn work_status(
 ) -> Option<Div> {
     if needs_you {
         let name = format!("{row}-needs-you");
-        return expanded_agent_status(false, true, reduce_motion)
+        return expanded_agent_status(false, true, false, reduce_motion)
             .map(|dot| dot.debug_selector(|| name));
     }
     let rest = rest.filter(|_| !work.any()).map(|mark| {
         let name = format!("{row}-rest");
-        mark.debug_selector(|| name)
+        // Wrapped, so the mark keeps its own selector.
+        h_flex().flex_none().child(mark).debug_selector(|| name)
     });
     if !work.any() && work.services == 0 {
         return rest;
     }
-    let turn = expanded_agent_status(work.turn, false, reduce_motion).map(|spinner| {
+    let turn = expanded_agent_status(work.turn, false, false, reduce_motion).map(|spinner| {
         let name = format!("{row}-work-turn");
         spinner.debug_selector(|| name)
     });
@@ -183,7 +206,11 @@ pub(super) fn kind_marks(work: Work, reduce_motion: bool, row: &str) -> Vec<Div>
     .filter(|(count, ..)| *count > 0)
     .map(|(_, icon, kind, pending)| {
         let name = format!("{row}-work-{kind}");
-        let color = if pending { ui::accent() } else { ui::muted() };
+        let color = if pending {
+            ui::accent_icon()
+        } else {
+            ui::muted()
+        };
         let mark = h_flex()
             .flex_none()
             .size(rems(12. / 16.))
@@ -255,7 +282,22 @@ fn failed_agent_status() -> Div {
         .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::danger()))
 }
 
-/// What another machine's session row, or the folded row over several
+/// What another machine's session row shows in the same slot: `tone`, as
+/// its server lists it, and over a quiet or sleeping one the run its open
+/// tab finished unseen ([`Workspace::finished_unseen`]).
+fn session_status(
+    tone: Option<gentle_core::remote_machines::Tone>,
+    finished: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    use gentle_core::remote_machines::Tone;
+    if finished && matches!(tone, None | Some(Tone::Asleep | Tone::Quiet)) {
+        return expanded_agent_status(false, false, true, reduce_motion);
+    }
+    tone_status(tone, reduce_motion)
+}
+
+/// What a session's `tone`, or that of the folded row over several
 /// ([`gentle_core::remote_machines::folder_tone`]), shows in the same slot.
 fn tone_status(
     tone: Option<gentle_core::remote_machines::Tone>,
@@ -263,8 +305,8 @@ fn tone_status(
 ) -> Option<Div> {
     use gentle_core::remote_machines::Tone;
     match tone? {
-        Tone::Working => expanded_agent_status(true, false, reduce_motion),
-        Tone::Waiting => expanded_agent_status(false, true, reduce_motion),
+        Tone::Working => expanded_agent_status(true, false, false, reduce_motion),
+        Tone::Waiting => expanded_agent_status(false, true, false, reduce_motion),
         Tone::Error => Some(failed_agent_status()),
         Tone::Asleep => Some(asleep_agent_status()),
         Tone::Quiet => None,
@@ -310,7 +352,7 @@ pub(super) struct SpaceEntry {
 
 impl SpaceEntry {
     /// The workspace switcher's dot: amber when an agent needs you, the
-    /// accent while one works.
+    /// accent while one works, success when a run ended unseen.
     pub fn dot(&self, cx: &App) -> Option<(Hsla, String)> {
         if self.activity.needs_you > 0 {
             Some((
@@ -321,6 +363,11 @@ impl SpaceEntry {
             Some((
                 ui::accent(),
                 language::text(cx, "workspace.sidebar.entry.working"),
+            ))
+        } else if self.activity.done > 0 {
+            Some((
+                ui::success(),
+                language::text(cx, "workspace.sidebar.entry.done"),
             ))
         } else {
             None
@@ -393,9 +440,13 @@ impl Workspace {
         }
     }
 
-    /// The workspaces as the sidebar lists them. While a machine is
-    /// selected none shows as current: there is one selection, and the
-    /// shortcuts act on it.
+    /// Whether workspace `index` is the selection. While a machine is
+    /// selected, or the Command center shows, none is: there is one.
+    pub(super) fn workspace_selected(&self, index: usize) -> bool {
+        index == self.current && self.selected_machine.is_none() && self.home.is_none()
+    }
+
+    /// The workspaces as the sidebar lists them.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
@@ -404,8 +455,8 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                current: index == self.current && self.selected_machine.is_none(),
-                activity: self.space_activity(space),
+                current: self.workspace_selected(index),
+                activity: self.space_activity(space, cx),
                 tabs: space
                     .tabs
                     .iter()
@@ -454,6 +505,7 @@ impl Workspace {
         let hover: SharedString = format!("sidebar-project-{title}").into();
         let working = members.iter().any(|&i| spaces[i].activity.working > 0);
         let needs_you = members.iter().any(|&i| spaces[i].activity.needs_you > 0);
+        let done = members.iter().any(|&i| spaces[i].activity.done > 0);
         // A folded group shows the current workspace's highlight for it.
         let holds_current = !expanded && members.iter().any(|&i| spaces[i].current);
         let mark = Mark::group(name, self.project_group_style(name));
@@ -542,7 +594,7 @@ impl Workspace {
                 })
             })
             .children(
-                expanded_agent_status(working, needs_you, cx.reduce_motion()).map(|dot| {
+                expanded_agent_status(working, needs_you, done, cx.reduce_motion()).map(|dot| {
                     if compact {
                         dot.absolute().top(px(-2.)).right(px(-2.))
                     } else {
@@ -611,16 +663,22 @@ impl Workspace {
         session.remote_session().map(|at| at.machine.clone())
     }
 
+    /// Whether open pane `id` shows a run finished unseen.
+    fn finished_unseen(&self, id: Option<PaneId>) -> bool {
+        id.and_then(|id| self.pane_status(id))
+            == Some(gentle_core::tab_attention::TabStatus::DoneUnseen)
+    }
+
     /// The tabs of workspace `index`: built ones with their panes' titles and
-    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
+    /// state, unbuilt ones from what was saved (no live pane; idle, unless
+    /// their server lists them waiting for the user, or failed). Tabs
     /// following another machine's session list under that machine.
     /// They come in the order they are drawn ([`tab_order`]).
     pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
-        let current = index == self.current && self.selected_machine.is_none();
-        let failed = self.failed_here(cx);
+        let current = self.workspace_selected(index);
         let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
@@ -642,8 +700,13 @@ impl Workspace {
                             shown,
                             pinned: tab.pinned,
                             work: Work::default(),
-                            needs_you: false,
-                            failed: false,
+                            needs_you: saved
+                                .layout
+                                .leaves()
+                                .iter()
+                                .any(|pane| saved_needs_you(pane, cx)),
+                            done_unseen: false,
+                            failed: self.tab_failed(tab, cx),
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
                             todo: None,
@@ -667,13 +730,10 @@ impl Workspace {
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
-                            failed: leaves.iter().any(|pane| {
-                                self.panes
-                                    .get(pane)
-                                    .and_then(|p| p.session.as_ref())
-                                    .and_then(|session| session.read(cx).served())
-                                    .is_some_and(|served| failed.iter().any(|id| id == served))
-                            }),
+                            done_unseen: leaves
+                                .iter()
+                                .any(|pane| self.panes.get(pane).is_some_and(|p| p.done_unseen)),
+                            failed: self.tab_failed(tab, cx),
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
@@ -856,7 +916,12 @@ impl Workspace {
 
     /// A tab's kind icon in its state's tone.
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+        let color = if tab.work.any() && !tab.needs_you {
+            ui::accent_icon()
+        } else {
+            tab.tone()
+        };
+        Icon::new(tab.kind.icon()).small().text_color(color)
     }
 
     /// A New workspace button: the workspace switcher, like Search

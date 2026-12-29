@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use gentle_core::tab_attention::TabStatus;
 use gentle_core::work::Work;
 use gpui_kit::{
     AppContext as _, Context, IntoElement, ParentElement as _, Render, TestAppContext,
@@ -220,6 +221,34 @@ fn a_failed_or_asleep_mark_stays_beside_a_service(cx: &mut TestAppContext) {
             "{failed}"
         );
         assert!(cx.debug_bounds("sidebar-tab-0-0-work-services").is_some());
+    }
+}
+
+/// A run that ended unseen reads as done only once its helpers and jobs end.
+#[gpui::test]
+fn done_waits_for_helpers_and_jobs_and_shows_beside_a_service(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = one_tab(TabLayout::Vertical, cx);
+    workspace.update(&mut cx, |ws, _| {
+        let id = ws.focused_pane().unwrap();
+        ws.panes.get_mut(&id).unwrap().done_unseen = true;
+    });
+    let cases = [
+        (HELPER, false, TabStatus::Running),
+        (JOB, false, TabStatus::Running),
+        (SERVICE, true, TabStatus::DoneUnseen),
+        (REST, true, TabStatus::DoneUnseen),
+    ];
+    for (work, done, status) in cases {
+        at_work(&workspace, work, false, &mut cx);
+        assert_eq!(
+            cx.debug_bounds("agent-status-done").is_some(),
+            done,
+            "{work:?}"
+        );
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = &ws.spaces[0].tabs[ws.spaces[0].active];
+            assert_eq!(ws.strip_status(tab, cx), Some(status), "{work:?}");
+        });
     }
 }
 

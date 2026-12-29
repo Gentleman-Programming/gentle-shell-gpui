@@ -8,7 +8,7 @@ use super::*;
 use crate::shared::language;
 
 /// A row, as tall as a Files tree row.
-pub(super) const ROW: f32 = 26.;
+pub(in super::super) const ROW: f32 = 26.;
 /// A tab row's indent under its workspace row: the chevron and its gap, so
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
@@ -315,6 +315,7 @@ impl Workspace {
                         pane.item.kind,
                         pane.work,
                         pane.needs_you,
+                        pane.done_unseen,
                     ))
                 })
                 .collect(),
@@ -323,80 +324,96 @@ impl Workspace {
                 .leaves()
                 .iter()
                 .map(|pane| {
+                    let needs_you = saved_needs_you(pane, cx);
                     let title = saved_title(pane, cx);
-                    (None, title, pane.kind, Default::default(), false)
+                    (None, title, pane.kind, Default::default(), needs_you, false)
                 })
                 .collect(),
         };
         items
             .into_iter()
             .enumerate()
-            .map(|(index, (pane, title, kind, work, needs_you))| {
-                let work: gentle_core::work::Work = work;
-                let selected = entry.shown && pane.is_some() && pane == entry.pane;
-                let color = if needs_you {
-                    ui::warning()
-                } else if work.any() {
-                    ui::accent()
-                } else {
-                    ui::muted()
-                };
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "sidebar-split-{tab_id}-{index}"
-                    )))
-                    .role(Role::Tab)
-                    .aria_label(title.clone())
-                    .when_some(super::work_text(work, cx), |d, what| {
-                        d.aria_description(what)
-                    })
-                    .aria_selected(selected)
-                    .relative()
-                    .h(rems(ROW / 16.))
-                    .pl(rems(30. / 16.))
-                    .pr_2()
-                    .gap_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(ui::raised()))
-                    .hover(|d| d.bg(ui::surface_hover()))
-                    .child(Icon::new(kind.icon()).small().text_color(color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::fg())
-                            .child(title),
-                    )
-                    .children(super::work_status(
-                        work,
-                        needs_you,
-                        cx.reduce_motion(),
-                        &format!("sidebar-split-{tab_id}-{index}"),
-                        None,
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(pane) = pane {
-                            this.reveal_pane(pane, window, cx);
-                        } else if let Some(tab_index) = this
-                            .spaces
-                            .get(space)
-                            .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
-                        {
-                            if let TabState::Unbuilt(saved) =
-                                &mut this.spaces[space].tabs[tab_index].state
+            .map(
+                |(index, (pane, title, kind, work, needs_you, done_unseen))| {
+                    let work: gentle_core::work::Work = work;
+                    let running = work.any();
+                    use gentle_core::tab_attention::{TabStatus, tab_status};
+                    let selected = entry.shown && pane.is_some() && pane == entry.pane;
+                    let status = tab_status(needs_you, running, done_unseen);
+                    // It outranks a success, as in a tab's row.
+                    let failed = matches!(status, None | Some(TabStatus::DoneUnseen))
+                        && pane.is_some_and(|id| self.pane_failed(id, cx));
+                    let color = match status {
+                        _ if failed => ui::danger(),
+                        Some(TabStatus::NeedsYou) => ui::warning(),
+                        Some(TabStatus::Running) => ui::accent_icon(),
+                        Some(TabStatus::DoneUnseen) => ui::success(),
+                        None => ui::muted(),
+                    };
+                    let name = format!("sidebar-split-{tab_id}-{index}");
+                    let rest = if failed {
+                        Some(failed_agent_status())
+                    } else {
+                        let done = status == Some(TabStatus::DoneUnseen);
+                        expanded_agent_status(false, false, done, cx.reduce_motion())
+                    };
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "sidebar-split-{tab_id}-{index}"
+                        )))
+                        .role(Role::Tab)
+                        .aria_label(title.clone())
+                        .when_some(super::work_text(work, cx), |d, what| {
+                            d.aria_description(what)
+                        })
+                        .aria_selected(selected)
+                        .relative()
+                        .h(rems(ROW / 16.))
+                        .pl(rems(30. / 16.))
+                        .pr_2()
+                        .gap_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(ui::raised()))
+                        .hover(|d| d.bg(ui::surface_hover()))
+                        .child(Icon::new(kind.icon()).small().text_color(color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ui::fg())
+                                .child(title),
+                        )
+                        .children(super::work_status(
+                            work,
+                            needs_you,
+                            cx.reduce_motion(),
+                            &name,
+                            rest,
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(pane) = pane {
+                                this.reveal_pane(pane, window, cx);
+                            } else if let Some(tab_index) = this
+                                .spaces
+                                .get(space)
+                                .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
                             {
-                                saved.focused = index;
+                                if let TabState::Unbuilt(saved) =
+                                    &mut this.spaces[space].tabs[tab_index].state
+                                {
+                                    saved.focused = index;
+                                }
+                                this.spaces[space].active = tab_index;
+                                this.switch_workspace(space, window, cx);
                             }
-                            this.spaces[space].active = tab_index;
-                            this.switch_workspace(space, window, cx);
-                        }
-                    }))
-                    .test_support()
-                    .into_any_element()
-            })
+                        }))
+                        .test_support()
+                        .into_any_element()
+                },
+            )
             .collect()
     }
 
