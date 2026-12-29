@@ -171,16 +171,29 @@ pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Copy the file `from` to a new file `to`, with its permissions; an
 /// entry already at `to`, even one made since it was looked for, is left
-/// as it is (`fs::copy` would write over it).
+/// as it is (`fs::copy` would write over it). Only its owner's until it is
+/// whole.
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut source = fs::File::open(from)?;
     let permissions = source.metadata()?.permissions();
-    let mut copy = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
+    let mut copy = new_file(true).open(to)?;
     io::copy(&mut source, &mut copy)?;
     copy.set_permissions(permissions)
+}
+
+/// How a new file is opened to be written, never one already there; `private`
+/// to its owner from the start, not only once its permissions are set (Unix:
+/// elsewhere it takes its folder's).
+fn new_file(private: bool) -> OpenOptions {
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    open
 }
 
 /// Into the platform trash (the macOS Trash, the freedesktop trash, the
@@ -198,8 +211,9 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
 }
 
 /// Replace the file at `path` with what `write` produces. The bytes go to a
-/// sibling temp file that takes the file's permissions and is renamed over
-/// it, so a failed write leaves the file as it was. A symlink is followed:
+/// sibling temp file, only its owner's until it is written, that takes the
+/// file's permissions and is renamed over it, so a failed write leaves the
+/// file as it was. A symlink is followed:
 /// the link stays and its target is replaced.
 pub fn atomic_write(
     path: &Path,
@@ -241,10 +255,8 @@ pub fn atomic_write_if(
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        // A new file has nobody's permissions to keep: the usual ones.
+        let file = new_file(permissions.is_some()).open(&temp)?;
         let mut out = BufWriter::new(file);
         write(&mut out)?;
         let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
@@ -393,5 +405,87 @@ mod tests {
             .collect();
         assert_eq!(names, ["notes.md"]);
         assert_eq!(fs::read_to_string(&spelled).unwrap(), "notes");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> io::Result<u32> {
+        use std::os::unix::fs::PermissionsExt as _;
+        Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A save's temporary file is only its owner's while it is written, and
+    /// has the file's own permissions when it takes its place; a new file
+    /// gets the ones any new file here gets.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_is_never_more_open_than_the_file() {
+        let scratch = Scratch::new("private-save");
+        let temp = || {
+            fs::read_dir(&scratch.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().ends_with(".saving"))
+                .expect("a temporary file")
+        };
+        for own in [0o600, 0o640, 0o644, 0o755] {
+            let path = scratch.0.join(format!("{own:o}"));
+            fs::write(&path, "old").unwrap();
+            set_mode(&path, own);
+            atomic_write_if(
+                &path,
+                |out| {
+                    assert_eq!(mode(&temp()).unwrap(), 0o600, "while {own:o} is written");
+                    out.write_all(b"new")
+                },
+                || {
+                    assert_eq!(mode(&temp()).unwrap(), own);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert_eq!(mode(&path).unwrap(), own);
+        }
+        let plain = scratch.0.join("plain");
+        fs::write(&plain, "").unwrap();
+        let new = scratch.0.join("new");
+        atomic_write(&new, |out| out.write_all(b"new")).unwrap();
+        assert_eq!(mode(&new).unwrap(), mode(&plain).unwrap());
+    }
+
+    /// A copy is only its owner's until it is whole, then has the
+    /// original's permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_never_more_open_than_the_file() {
+        let scratch = Scratch::new("private-copy");
+        let (from, to) = (scratch.0.join("secret"), scratch.0.join("secret copy"));
+        // Large enough to be seen while it is copied.
+        fs::write(&from, vec![7; 64 << 20]).unwrap();
+        for own in [0o600, 0o640] {
+            set_mode(&from, own);
+            let seen = std::thread::scope(|scope| {
+                let copy = scope.spawn(|| copy_all(&from, &to));
+                let mut seen = std::collections::BTreeSet::new();
+                while !copy.is_finished() {
+                    seen.extend(mode(&to));
+                }
+                copy.join().unwrap().unwrap();
+                seen
+            });
+            assert!(
+                seen.iter().all(|mode| [0o600, own].contains(mode)),
+                "{own:o} was seen as {seen:?}"
+            );
+            assert_eq!(mode(&to).unwrap(), own);
+            assert_eq!(fs::metadata(&to).unwrap().len(), 64 << 20);
+            fs::remove_file(&to).unwrap();
+        }
     }
 }
