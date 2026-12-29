@@ -124,6 +124,10 @@ while IFS= read -r line; do
           left='"cancelled":false'
           [ -f refuses ] && left='"cancelled":true'
           [ -n "$tag" ] || left='"disposition":"handled"'
+          if [ -z "$tag" ] && [ -f refuses ]; then
+            request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
+            printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"id\\":\\"held-id\\",\\"changed\\":false,\\"cancelled\\":true}}"]}\n' "$request"
+          fi
           printf '{"type":"response","id":"%s","command":"x","success":true,"data":{%s}}\n' "$id" "$left"
         fi
         : > moved
@@ -8559,6 +8563,79 @@ fn an_agent_that_moved_on_and_does_not_say_where_yet_is_not_given_for_the_one_it
 }
 
 #[test]
+fn an_agent_refused_a_conversation_of_the_list_is_given_for_its_own_before_it_says_so() {
+    let scratch = Scratch::new("onev5");
+    let left = leaving(&scratch, 4);
+    std::fs::write(left.project.join("refuses"), "").unwrap();
+    // It says where it is only two seconds after each time it is asked.
+    std::fs::write(state_dir(&scratch).join("slow-state"), "").unwrap();
+    release_the_move(&left.project);
+    let launch = relay::Launch::default();
+    let given = opened_file(&left.client, &left.project, &launch, &left.file);
+    assert_eq!(given, left.session);
+    attached(&left.client, &given);
+    assert_eq!(agents_started(&scratch).len(), 1);
+}
+
+#[test]
+fn an_agent_that_says_another_conversation_when_asked_if_it_works_is_left_on_it() {
+    let launch = relay::Launch::default();
+    for (name, works) in [("onep", true), ("onep2", false)] {
+        let scratch = Scratch::new(name);
+        let (client, project, file) = conversation_project(&scratch);
+        let elsewhere = scratch.0.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let session = opened_file(&client, &project, &launch, &file);
+        attached(&client, &session);
+        waiting_for_its_file(&scratch);
+        detached(&client, &session);
+        quiet();
+        // It went on by itself, with no command nor run that tells the server.
+        let now = project.join("now.jsonl");
+        std::fs::write(&now, "").unwrap();
+        std::fs::write(project.join("own-file"), now.to_str().unwrap()).unwrap();
+        if works {
+            std::fs::write(project.join("queued"), "").unwrap();
+        }
+
+        let other = scratch.client();
+        let fresh = opened_file(&other, &elsewhere, &launch, &file);
+        assert_ne!(fresh, session, "{name}: given on another conversation");
+        attached(&other, &fresh);
+        let given = opened_file(&client, &project, &launch, &now);
+        assert_eq!(given, session, "{name}: ended on another conversation");
+        assert_eq!(running_agents(&scratch), 2, "{name}");
+    }
+}
+
+#[test]
+fn agents_doubled_on_a_conversation_that_froze_cost_an_open_one_wait() {
+    let scratch = Scratch::new("oned2");
+    let (client, project, file) = conversation_project(&scratch);
+    let launch = relay::Launch::default();
+    let doubled: Vec<_> = (0..6)
+        .map(|_| {
+            let client = scratch.client();
+            let session = opened_file(&client, &project, &launch, &file);
+            attached(&client, &session);
+            (client, session)
+        })
+        .collect();
+    for (client, session) in &doubled {
+        detached(client, session);
+    }
+    quiet();
+    std::fs::write(project.join("stall-state"), "").unwrap();
+    let since = std::time::Instant::now();
+    assert_eq!(opened_file(&client, &project, &launch, &file), doubled[0].1);
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    let asked = std::fs::read_to_string(project.join("state-probes")).unwrap();
+    assert_eq!(asked.lines().count(), 5, "each one but the one given, once");
+    assert_eq!(running_agents(&scratch), 6, "they may be working");
+}
+
+#[test]
 fn an_agent_that_froze_by_itself_delays_one_open_for_another_launch() {
     let scratch = Scratch::new("onez");
     let (client, project, file) = conversation_project(&scratch);
@@ -13535,6 +13612,54 @@ fn entry_where(connection: &Connection, id: &str, holds: impl Fn(&Value) -> bool
 /// The sessions the server saved, as text.
 fn saved_sessions(scratch: &Scratch) -> String {
     std::fs::read_to_string(state_dir(scratch).join("sessions.json")).unwrap_or_default()
+}
+
+/// Its files are named in the conversation by their path, so the session that
+/// keeps them goes on, where the conversation is opened now.
+#[test]
+fn a_sleeping_conversation_with_files_opens_after_its_folder_moved() {
+    let scratch = Scratch::new("onef");
+    let client = scratch.client();
+    let root = std::fs::canonicalize(&scratch.0).unwrap();
+    let (old, new) = (root.join("old"), root.join("new"));
+    std::fs::create_dir_all(&old).unwrap();
+    let file = root.join("conversation.jsonl");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(old.join("own-file"), file.to_str().unwrap()).unwrap();
+    let launch = relay::Launch::default();
+    let session = opened_file(&client, &old, &launch, &file);
+    attached(&client, &session);
+    let sent = saved_file(&client, &session);
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    detached(&client, &session);
+    std::fs::rename(&old, &new).unwrap();
+    let again = opened_file(&client, &new, &launch, &file);
+    attached(&client, &again);
+    assert!(sent.exists(), "the files sent to it are gone");
+}
+
+/// Two sessions on a conversation, from before there was one agent for each:
+/// the one that isn't given ends, unless files sent to it would go with it.
+#[test]
+fn files_sent_to_a_doubled_session_outlive_an_open() {
+    let scratch = Scratch::new("onef2");
+    let (first, project, file) = conversation_project(&scratch);
+    let second = scratch.client();
+    let launch = relay::Launch::default();
+    let a = opened_file(&first, &project, &launch, &file);
+    attached(&first, &a);
+    let b = opened_file(&second, &project, &launch, &file);
+    attached(&second, &b);
+    let sent = saved_file(&second, &b);
+    waiting_for_its_file(&scratch);
+    detached(&first, &a);
+    detached(&second, &b);
+    quiet();
+    opened_file(&first, &project, &launch, &file);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(sent.exists(), "the files sent to it are gone");
 }
 
 /// Wait for its conversation file to be saved before it goes to sleep.
