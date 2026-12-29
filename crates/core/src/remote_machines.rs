@@ -161,7 +161,7 @@ pub enum Placement {
 /// server lists them) lists, in their order: as the tab that holds it when
 /// its id is in `open`, else detached under the workspace whose root
 /// (`roots`, by index) holds its folder. `ignore_case`: the file system
-/// doesn't tell `Repo` from `repo` apart.
+/// doesn't tell `Repo` from `repo` apart; a WSL distro's always does.
 pub fn place_sessions(
     sessions: &[(&str, Option<&str>)],
     open: &[&str],
@@ -186,7 +186,7 @@ pub fn place_sessions(
             roots
                 .iter()
                 .enumerate()
-                .filter(|(_, root)| crate::paths::within(&cwd, root, ignore_case))
+                .filter(|(_, root)| crate::backend::within(&cwd, root, ignore_case))
                 // The deepest; the first of equal ones.
                 .rev()
                 .max_by_key(|(_, root)| crate::paths::normalize(root).len())
@@ -1022,6 +1022,36 @@ mod tests {
                 Placement::Elsewhere,
                 Placement::Elsewhere
             ]
+        );
+    }
+
+    /// Inside a distro `Repo` and `repo` are two folders, whichever alias
+    /// each root is spelled with and also where this computer ignores case;
+    /// the distro's own name has none. A drive's folders still ignore it.
+    #[test]
+    fn a_distro_s_folders_differ_by_case_and_its_name_does_not() {
+        let place =
+            |cwd: &str, roots: &[&str]| place_sessions(&[("s", Some(cwd))], &[], roots, true)[0];
+        let roots = [
+            r"\\wsl$\Ubuntu\home\ana\Repo",
+            r"\\wsl.localhost\Ubuntu\home\ana\repo",
+        ];
+        assert_eq!(
+            place(r"\\wsl.localhost\Ubuntu\home\ana\repo\src", &roots),
+            Placement::Workspace(1)
+        );
+        assert_eq!(
+            place(r"\\wsl.localhost\Ubuntu\home\ana\Repo\src", &roots),
+            Placement::Workspace(0)
+        );
+        let distro = [r"\\wsl$\ubuntu\"];
+        assert_eq!(
+            place(r"\\wsl.localhost\Ubuntu\home\ana", &distro),
+            Placement::Workspace(0)
+        );
+        assert_eq!(
+            place(r"c:\work\Site", &[r"C:\Work"]),
+            Placement::Workspace(0)
         );
     }
 

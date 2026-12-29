@@ -215,16 +215,18 @@ impl Backend {
     }
 }
 
-/// The WSL distros in use, each once: `saved`'s (the backend new agent
-/// tabs use), then those of the workspace `roots` under
-/// `\\wsl.localhost\<distro>\`, in order. Their servers hold the sessions
-/// of the tabs there.
+/// The WSL distros in use, each once (as first spelled, whatever its case):
+/// `saved`'s (the backend new agent tabs use), then those of the workspace
+/// `roots` under `\\wsl.localhost\<distro>\`, in order. Their servers hold
+/// the sessions of the tabs there.
 pub fn distros_in_use(saved: &Backend, roots: &[&str]) -> Vec<String> {
     let mut distros: Vec<String> = Vec::new();
     let folders = roots.iter().filter_map(|root| Backend::for_folder(root));
     for backend in std::iter::once(saved.clone()).chain(folders) {
         if let Backend::Wsl { distro } = backend
-            && !distros.contains(&distro)
+            && !distros
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&distro))
         {
             distros.push(distro);
         }
@@ -240,6 +242,20 @@ pub(crate) fn canonical_share(path: &str) -> String {
     match wsl_share(path) {
         Some((distro, rest)) => format!(r"\\wsl.localhost\{distro}\{rest}"),
         None => path.to_string(),
+    }
+}
+
+/// Whether `path` is `folder` or lies inside it ([`crate::paths::within`]).
+/// Two folders in WSL shares are the distro's own: they differ by case
+/// whatever `ignore_case` says, but its name doesn't.
+pub(crate) fn within(path: &str, folder: &str, ignore_case: bool) -> bool {
+    match (wsl_share(path), wsl_share(folder)) {
+        (Some((distro, path)), Some((of, folder))) => {
+            let inside = |rest: &str| format!("/{}", rest.replace('\\', "/"));
+            distro.eq_ignore_ascii_case(of)
+                && crate::paths::within(&inside(path), &inside(folder), false)
+        }
+        _ => crate::paths::within(path, folder, ignore_case),
     }
 }
 
@@ -600,6 +616,12 @@ mod tests {
             distros_in_use(&Backend::Local, &roots),
             ["Debian", "Ubuntu"]
         );
+        // One distro however its name's case is spelled, as first seen.
+        let roots = [
+            r"\\wsl$\ubuntu\home\ana",
+            r"\\wsl.localhost\Debian\home\ana",
+        ];
+        assert_eq!(distros_in_use(&wsl(), &roots), ["Ubuntu", "Debian"]);
         let orb = Backend::Command {
             prefix: vec!["orb".into()],
         };
