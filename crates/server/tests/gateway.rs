@@ -1306,10 +1306,17 @@ struct Held(std::process::Child);
 
 impl Held {
     fn open(port: u16, count: usize) -> Self {
+        Self::asking(port, count, "")
+    }
+
+    /// As [`Held::open`], each having sent `request`.
+    fn asking(port: u16, count: usize, request: &str) -> Self {
         let script = "for ((n = 10; n < 10 + $2; n++)); do \
-             eval \"exec $n<>/dev/tcp/127.0.0.1/$1\" || exit 1; done; echo held; read -r _";
+             eval \"exec $n<>/dev/tcp/127.0.0.1/$1\" || exit 1; \
+             printf %s \"$3\" >&$n; done; echo held; read -r _";
         let mut child = Command::new("bash")
             .args(["-c", script, "held", &port.to_string(), &count.to_string()])
+            .arg(request)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1417,10 +1424,28 @@ fn a_request_given_up_while_it_waits_never_reaches_the_page() {
 fn a_page_with_every_connection_of_its_address_leaves_the_others_theirs() {
     let scratch = Scratch::new("gwcaps");
     let (phone, gateway) = (free_port(), free_port());
-    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    // However long they take to open, none is let go meanwhile: what is served
+    // waits for a page that never answers, and what waits has two minutes.
+    let wait = [("GENTLE_SHELL_SERVER_TEST_GATEWAY_WAIT_MS", "120000".into())];
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &wait);
+    let key = key_of(&scratch);
     let health = |listener: u16| status(&get_at(listener, "/__gentle/health", ""));
+    let (listener, up) = bind_free();
+    // The system holds the rest: it keeps 128 at most.
+    let (_until_over, over) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let taken: Vec<_> = listener.incoming().take(40).collect();
+        let _ = over.recv();
+        drop((taken, listener));
+    });
+    open_page(&client, gateway, up);
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nCookie: {}\r\n\r\n",
+        cookies_of(&key, gateway, up)
+    );
     // 128 served, 384 waiting.
-    let _held: Vec<Held> = (0..4).map(|_| Held::open(gateway, 128)).collect();
+    let _served = Held::asking(gateway, 128, &request);
+    let _waiting: Vec<Held> = (0..3).map(|_| Held::open(gateway, 128)).collect();
     let asked = Instant::now();
     assert_eq!(health(gateway), 503);
     for listener in gateway + 1..gateway + 4 {
