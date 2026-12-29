@@ -38,9 +38,13 @@ impl Drop for TestDir {
 }
 
 fn main() {
-    // First, while this is the only thread: it may set `XAUTHORITY`.
+    // First, while this is the only thread: these may set `XAUTHORITY`
+    // and the variable the in-app browser's WebKitGTK reads.
     #[cfg(target_os = "linux")]
-    platform::display::ensure_x11_authority();
+    {
+        platform::display::ensure_x11_authority();
+        platform::display::prepare_webkit();
+    }
     // Before anything can panic: a crash leaves its trace in `crash.log`,
     // marked when it is one of the commands dispatched below, not the app.
     let first = std::env::args().nth(1);
