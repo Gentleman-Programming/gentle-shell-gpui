@@ -1958,7 +1958,7 @@ test('a Bots tab right after Spaces lists every connected machine’s bots as se
   fakeDom();
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
   const tabs = app.sectionLinks(botCatalog);
-  assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/stats', '#/settings']);
+  assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/stats', '#/pages', '#/settings']);
   assert.equal(tabs[0].textContent, 'Bots', 'the icon keeps its visible text label');
   assert.equal(tabs[0].className, 'tab');
 
@@ -2823,13 +2823,13 @@ test('phone views: one Sections landmark in Spanish routes to every page', async
   const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const expected = [['#/', 'Centro'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
-    ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
+    ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/pages', 'Páginas'], ['#/settings', 'Ajustes']];
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
     const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
-    const icons = ['grid', 'folder', 'agents', 'server', 'chart', 'gear'];
+    const icons = ['grid', 'folder', 'agents', 'server', 'chart', 'desk', 'gear'];
     assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
     assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
@@ -2855,7 +2855,7 @@ test('phone views: one Sections landmark in Spanish routes to every page', async
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
   checkMenu('#/', 'Centro de mando');
-  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
+  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/pages', 'Páginas'], ['#/settings', 'Settings']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
@@ -2863,8 +2863,11 @@ test('phone views: one Sections landmark in Spanish routes to every page', async
   }
 });
 
-test('phone views: the compact menu gives its six columns 44 px each, below the scroll area, inside the shell safe area', () => {
-  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(44px, auto\)\)/);
+test('phone views: the compact menu gives its seven columns 44 px each, below the scroll area, inside the shell safe area', () => {
+  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(7, minmax\(44px, auto\)\)/);
+  // On a 320 px screen that leaves the longest names 12 px more, all of it theirs.
+  assert.match(rule('.session-menu'), /padding: 3px 0;/);
+  assert.match(rule('.session-menu a'), /padding: 4px 0;/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
@@ -2880,7 +2883,7 @@ test('phone views: the compact menu gives its six columns 44 px each, below the 
   assert.match(rule('.workspace-detail > .navbar'), /grid-template-columns: 44px minmax\(0, 1fr\) 44px/);
 });
 
-test('phone views: empty and live workspace detail each keep the same six Sections destinations', async (t) => {
+test('phone views: empty and live workspace detail each keep the same seven Sections destinations', async (t) => {
   const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
   const { root, sources, go, follow } = await phoneViews(t, 'es-MX', (path) => {
     if (path === 'api/workspaces') return answer({ workspaces: [saved] });
@@ -2889,7 +2892,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
     ['#/', 'Centro', 'Centro de mando'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
-    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
+    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/pages', 'Páginas', 'Páginas'], ['#/settings', 'Ajustes', 'Settings'],
   ];
   const checkSections = () => {
     const navs = byTag(root, 'NAV').filter((nav) => !nav.hidden);
@@ -10063,4 +10066,269 @@ test('Command center: what was written for a new session waits, unsent, in the o
   assert.deepEqual(posts, ['api/open'], 'nothing was sent');
   v.go('#/');
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
+});
+
+// Pages: what the host's projects serve, each opened through a link of its own.
+const vite = { project: 'coffee-shop', command: 'vite', port: 5173 };
+const LINK = 'https://studio.tail.ts.net:8444/__gentle/open?code=c0de';
+// The host's own words while the setting is off (`Web::no_links`).
+const LINKS_OFF = "links aren't shared from this machine: start its server with --web-gateway, or switch on Share links between my devices in Gentle Shell Desktop under Configuration > Remote access";
+
+// The Pages screen of a phone in `language`. `list` answers `GET /api/pages`
+// and `link` each `POST /api/page-link`; `tabs` are those opened, with where
+// each was sent. `blocked`: the browser opens none.
+async function pagesOn(t, language, { list = () => answer({ pages: [vite], why: null }), link = () => answer({ url: LINK }), blocked = false } = {}) {
+  const asked = [];
+  const v = await phoneViews(t, language, async (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    asked.push(path);
+    if (path === 'api/pages') return list();
+    assert.equal(path, 'api/page-link');
+    assert.equal(options.method, 'POST');
+    asked.push(JSON.parse(options.body));
+    return link(JSON.parse(options.body));
+  });
+  const tabs = [];
+  globalThis.window.open = (url, target, features) => {
+    if (blocked) return null;
+    const sent = [];
+    const tab = { url, target, features, opener: globalThis.window, sent, closed: false, close() { this.closed = true; }, location: { replace: (to) => sent.push(to) } };
+    tabs.push(tab);
+    return tab;
+  };
+  v.sources[0].fire('machines', [studio([])]);
+  v.go('#/pages');
+  await settled();
+  const fields = () => byTag(v.root, 'INPUT');
+  return { ...v, asked, tabs, searches: () => asked.filter((path) => path === 'api/pages').length,
+    rows: () => byTag(v.root, 'BUTTON').filter((b) => hasClass(b, 'opt')),
+    sheet: () => ofClass(v.appEl, 'sheet')[0],
+    alert: () => all(v.root).filter((n) => n.getAttribute?.('role') === 'alert').map(textOf).filter(Boolean).join('\n'),
+    async type(port, path = '') {
+      [fields()[0].value, fields()[1].value] = [port, path];
+      await byTag(v.root, 'FORM')[0].fire('submit');
+    } };
+}
+
+test('Pages lists each page by project, command and port, and searches only on opening and on asking again', async (t) => {
+  let give;
+  const pages = [vite, { project: 'docs', command: null, port: 8000 }];
+  const v = await pagesOn(t, 'en-x-pages-list', { list: () => new Promise((done) => { give = done; }) });
+  assert.equal(headingOf(v.root), 'Pages');
+  assert.match(v.root.textContent, /Looking for pages…/);
+  give(answer({ pages, why: null }));
+  await settled();
+  assert.doesNotMatch(v.root.textContent, /Looking for pages…/);
+  assert.deepEqual(v.rows().map((row) => [textOf(byTag(row, 'B')[0]), textOf(ofClass(row, 'ol')[0].children[1])]),
+    [['coffee-shop', 'vite · :5173'], ['docs', ':8000']]);
+  assert.deepEqual(v.rows().map((row) => row.getAttribute('aria-label')),
+    ['Open coffee-shop · vite · :5173 in a new tab', 'Open docs · :8000 in a new tab']);
+  // Neither coming back to the app nor what the machines do searches.
+  await document.fire('visibilitychange');
+  v.sources[0].fire('machines', [studio([])]);
+  await settled();
+  assert.deepEqual([v.asked, v.tabs], [['api/pages'], []], 'no link is asked for while listing');
+  buttonNamed(v.root, 'Search again').click();
+  assert.equal(v.searches(), 2);
+  assert.match(v.root.textContent, /Looking for pages…/);
+  assert.equal(v.rows().length, 2, 'those known stay meanwhile');
+  buttonNamed(v.root, 'Search again').click();
+  assert.equal(v.searches(), 2, 'one search at a time');
+  give(answer({ pages: [], why: null }));
+  await settled();
+  assert.deepEqual(v.rows(), []);
+  assert.match(v.root.textContent, /No pages running/);
+});
+
+test('Pages always says why some are missing, in either language, and how to switch links on', async (t) => {
+  const why = 'a folder here doesn’t answer';
+  let said = { pages: [vite], why };
+  const v = await pagesOn(t, 'es-x-pages-why', { list: () => (said ? answer(said) : answer({ error: 'this server is stopping' }, 503)) });
+  assert.equal(headingOf(v.root), 'Páginas');
+  assert.equal(v.root.getAttribute('lang'), 'es');
+  assert.equal(v.rows().length, 1);
+  assert.ok(v.root.textContent.includes(why), 'beside the pages too');
+  const again = async (next) => {
+    said = next;
+    await buttonNamed(v.root, 'Buscar de nuevo').click();
+    await settled();
+  };
+  await again({ pages: [], why });
+  assert.ok(v.root.textContent.includes(why));
+  assert.doesNotMatch(v.root.textContent, /No hay páginas en marcha/, 'it isn’t known');
+  await again({ pages: [], why: LINKS_OFF });
+  assert.ok(v.root.textContent.includes(LINKS_OFF));
+  assert.match(v.root.textContent, /Compartir enlaces entre mis dispositivos.*Configuración → Acceso remoto → Tailnet/);
+  await again(null);
+  assert.match(v.alert(), /No se pudieron buscar las páginas: this server is stopping/);
+  await again({ pages: [vite], why: null });
+  assert.equal(v.alert(), '');
+  assert.equal(v.rows().length, 1);
+});
+
+test('a page opens in a tab opened by the tap itself, with no opener, sent to its link once it comes', async (t) => {
+  let give;
+  const v = await pagesOn(t, 'en-x-pages-open', { link: () => new Promise((done) => { give = done; }) });
+  const entries = history.entries.length;
+  v.rows()[0].click();
+  assert.equal(v.tabs.length, 1, 'opened before anything is waited for');
+  const [tab] = v.tabs;
+  assert.deepEqual([tab.url, tab.target, tab.features, tab.opener, tab.sent], ['', '_blank', undefined, null, []]);
+  assert.deepEqual(v.asked, ['api/pages', 'api/page-link', { port: 5173, path: '/' }]);
+  assert.match(v.root.textContent, /Asking for a link to coffee-shop · vite · :5173…/);
+  v.rows()[0].click();
+  assert.equal(v.tabs.length, 1, 'one at a time');
+  give(answer({ url: LINK }));
+  await settled();
+  assert.deepEqual([tab.sent, tab.closed], [[LINK], false]);
+  assert.doesNotMatch(v.root.textContent, /Asking for a link|c0de/);
+  assert.equal(byTag(v.root, 'A').some((a) => a.getAttribute('href') === LINK), false);
+  assert.equal(history.entries.length, entries);
+  assert.doesNotMatch(JSON.stringify(history.entries), /c0de/);
+  // Opened again: another link.
+  v.rows()[0].click();
+  assert.equal(v.tabs.length, 2);
+  assert.equal(v.searches(), 1);
+});
+
+test('a refused link leaves no empty tab and says why', async (t) => {
+  const refusals = [answer({ error: 'port 5173 is phone access’s' }), answer({ error: LINKS_OFF })];
+  const v = await pagesOn(t, 'en-x-pages-refused', { link: () => refusals.shift() ?? Promise.reject(new TypeError('gone')) });
+  const refused = async () => {
+    await v.rows()[0].click();
+    await settled();
+    assert.deepEqual([v.tabs.at(-1).closed, v.tabs.at(-1).sent], [true, []]);
+    return v.alert();
+  };
+  assert.equal(await refused(), 'Couldn’t open coffee-shop · vite · :5173: port 5173 is phone access’s');
+  assert.doesNotMatch(v.root.textContent, /Share links between my devices/);
+  assert.ok((await refused()).includes(LINKS_OFF));
+  assert.match(v.root.textContent, /turn on “Share links between my devices” in Configuration → Remote access → Tailnet/);
+  assert.match(await refused(), /Couldn't reach studio/);
+});
+
+test('a port and a path are typed by hand, on every system, and a wrong port asks for nothing', async (t) => {
+  const why = 'On Windows your projects’ pages aren’t looked for: type the port by hand';
+  const v = await pagesOn(t, 'en-x-pages-typed', { list: () => answer({ pages: [], why }) });
+  assert.ok(v.root.textContent.includes(why));
+  const [port, path] = byTag(v.root, 'INPUT');
+  const labelOf = (field) => textOf(byTag(v.root, 'LABEL').find((label) => label.contains(field)));
+  assert.deepEqual([port, path].map(labelOf), ['Port', 'Path (optional)']);
+  assert.equal(port.getAttribute('inputmode'), 'numeric');
+  for (const wrong of ['', '0', '65536', '5173x', '-1', '80.5']) {
+    await v.type(wrong);
+    assert.deepEqual([v.alert(), port.getAttribute('aria-invalid'), document.activeElement === port], ['Type a port from 1 to 65535.', 'true', true], wrong);
+  }
+  assert.deepEqual([v.asked, v.tabs], [['api/pages'], []]);
+  for (const [typed, sent] of [[[' 65535 '], { port: 65535, path: '/' }], [['3000', '/docs?q=1'], { port: 3000, path: '/docs?q=1' }], [['3000', 'docs'], { port: 3000, path: '/docs' }]]) {
+    const opening = v.type(...typed);
+    assert.equal(v.tabs.at(-1).sent.length, 0, 'opened in the tap');
+    await opening;
+    await settled();
+    assert.deepEqual([v.asked.at(-1), v.tabs.at(-1).sent, v.alert()], [sent, [LINK], '']);
+  }
+  assert.equal(port.getAttribute('aria-invalid'), 'false');
+});
+
+test('with no tab, the link is there to tap for its 60 seconds, once, and another can be asked for', async (t) => {
+  let made = 0;
+  const v = await pagesOn(t, 'en-x-pages-blocked', { blocked: true, link: () => answer({ url: `${LINK}${++made}` }) });
+  v.sources[0].fire('open', {}); // its timer isn't one of those below
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const link = () => byTag(v.root, 'A').find((a) => a.getAttribute('href')?.startsWith(LINK));
+  await v.rows()[0].click();
+  await settled();
+  assert.equal(link().getAttribute('href'), `${LINK}1`);
+  assert.deepEqual([link().getAttribute('target'), link().getAttribute('rel')], ['_blank', 'noopener noreferrer']);
+  assert.equal(textOf(link()), 'Open coffee-shop · vite · :5173');
+  assert.match(v.root.textContent, /opens once, within 60 seconds/);
+  t.mock.timers.tick(59_999);
+  assert.ok(link());
+  t.mock.timers.tick(1);
+  assert.equal(Boolean(link()), false);
+  assert.match(v.root.textContent, /was used or its 60 seconds are over/);
+  await buttonNamed(v.root, 'Get another link').click();
+  await settled();
+  assert.equal(link().getAttribute('href'), `${LINK}2`);
+  // Tapped, it is spent; the tap itself still finds it.
+  await link().fire('click');
+  assert.ok(link());
+  t.mock.timers.tick(1);
+  assert.equal(Boolean(link()), false);
+  await buttonNamed(v.root, 'Get another link').click();
+  await settled();
+  // The minute of the one before doesn't end this one's.
+  t.mock.timers.tick(59_999);
+  assert.equal(link().getAttribute('href'), `${LINK}3`);
+  assert.deepEqual(v.asked.filter((what) => what.port), Array(3).fill({ port: 5173, path: '/' }));
+});
+
+test('with every address taken, the owner chooses which page goes, in the phone’s words', async (t) => {
+  const taken = [{ port: 3000, url: 'https://studio.tail.ts.net:8444' }, { port: 8000, url: 'https://studio.tail.ts.net:8445' }];
+  let gone = false;
+  const v = await pagesOn(t, 'es-x-pages-full', {
+    list: () => answer({ pages: [{ project: 'docs', command: 'hugo', port: 3000 }, vite], why: null }),
+    link: ({ replace }) => (replace ? answer(gone ? { error: `no address links open at has a page on port ${replace} to replace: leave --replace out` } : { url: LINK }) : answer({ error: 'every address links open at has a page: --replace=3000', pages: taken })),
+  });
+  const full = async () => {
+    await v.rows()[1].click();
+    await settled();
+  };
+  await full();
+  assert.deepEqual([v.tabs[0].closed, v.tabs[0].sent], [true, []], 'no empty tab waits for the choice');
+  assert.equal(v.sheet().getAttribute('aria-label'), '¿Qué página se va?');
+  assert.match(textOf(v.sheet()), /dirección a coffee-shop · vite · :5173: lo que esté abierto ahí mostrará la página nueva/);
+  assert.doesNotMatch(v.appEl.textContent + v.root.textContent, /--replace/);
+  const choices = () => ofClass(v.sheet(), 'opt');
+  assert.deepEqual(choices().map((b) => b.getAttribute('aria-label')), ['Reemplazar docs · hugo · :3000', 'Reemplazar Puerto 8000']);
+  assert.match(textOf(choices()[1]), /studio\.tail\.ts\.net:8445/);
+  // Closed, nothing goes.
+  await buttonNamed(v.sheet(), 'Cerrar').click();
+  await settled();
+  assert.equal(Boolean(v.sheet()), false);
+  assert.deepEqual(v.asked.filter((what) => what.port), [{ port: 5173, path: '/' }]);
+  await full();
+  choices()[1].click();
+  assert.equal(v.tabs.length, 3, 'opened in the tap that chooses');
+  await settled();
+  assert.equal(Boolean(v.sheet()), false);
+  assert.deepEqual(v.asked.at(-1), { port: 5173, path: '/', replace: 8000 });
+  assert.deepEqual(v.tabs[2].sent, [LINK]);
+  // The page chosen went meanwhile: said in the phone's words too.
+  gone = true;
+  await full();
+  await choices()[0].click();
+  await settled();
+  assert.equal(v.tabs.at(-1).closed, true);
+  assert.equal(v.alert(), 'Lo que está abierto cambió mientras tanto y no se reemplazó nada. Abre coffee-shop · vite · :5173 de nuevo.');
+});
+
+test('leaving Pages drops what comes late, and leaves no empty tab nor sheet', async (t) => {
+  const waiting = [];
+  const later = () => new Promise((done) => { waiting.push(done); });
+  let list = later;
+  const v = await pagesOn(t, 'en-x-pages-left', { list: () => list(), link: later });
+  v.go('#/stats');
+  waiting.shift()(answer({ pages: [vite], why: null }));
+  await settled();
+  assert.equal(headingOf(v.root), 'Stats');
+  assert.doesNotMatch(v.root.textContent, /coffee-shop/);
+  list = () => answer({ pages: [vite], why: null });
+  v.go('#/pages');
+  await settled();
+  assert.equal(v.searches(), 2, 'opened again, it searches again');
+  v.rows()[0].click();
+  v.go('#/stats');
+  assert.equal(v.tabs[0].closed, true);
+  waiting.shift()(answer({ url: LINK }));
+  await settled();
+  assert.deepEqual(v.tabs[0].sent, []);
+  v.go('#/pages');
+  await settled();
+  v.rows()[0].click();
+  waiting.shift()(answer({ error: 'full', pages: [{ port: 3000, url: 'https://studio.tail.ts.net:8444' }] }));
+  await settled();
+  assert.ok(v.sheet());
+  v.go('#/');
+  assert.equal(Boolean(v.sheet()), false);
 });
