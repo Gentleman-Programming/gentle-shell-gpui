@@ -13616,10 +13616,11 @@ fn saved_sessions(scratch: &Scratch) -> String {
 
 /// Its files are named in the conversation by their path, so the session that
 /// keeps them goes on, where the conversation is opened now, asleep or idle:
-/// its agent couldn't start again in a folder that is gone.
+/// its agent couldn't start again in a folder that is gone. One closed with
+/// `undo` too.
 #[test]
 fn a_conversation_with_files_opens_after_its_folder_moved() {
-    for asleep in [true, false] {
+    for (asleep, closed) in [(true, false), (false, false), (true, true), (false, true)] {
         let scratch = Scratch::new("onef");
         let client = scratch.client();
         let root = std::fs::canonicalize(&scratch.0).unwrap();
@@ -13637,15 +13638,81 @@ fn a_conversation_with_files_opens_after_its_folder_moved() {
         if asleep {
             hibernated(&client, &session);
         }
+        if closed {
+            client.send(&relay::close_undoable(&session, 60)).unwrap();
+        }
         detached(&client, &session);
         std::fs::rename(&old, &new).unwrap();
         let again = opened_file(&client, &new, &launch, &file);
+        if closed {
+            // Its close is undone, so it is saved, once a client attaches.
+            attached(&client, &again);
+        }
         // A server that stops now brings it back there.
         let saved = saved_sessions(&scratch);
         assert!(saved.contains(new.to_str().unwrap()), "{saved}");
         assert!(!saved.contains(old.to_str().unwrap()), "{saved}");
-        attached(&client, &again);
+        if !closed {
+            attached(&client, &again);
+        }
         assert!(sent.exists(), "the files sent to it are gone");
+    }
+}
+
+/// A client it was given to that never attached doesn't keep it asleep in a
+/// folder that is gone, where nobody could wake it.
+#[test]
+fn a_sleeping_conversation_nobody_attached_to_opens_after_its_folder_moved() {
+    let scratch = Scratch::new("onef3");
+    let client = scratch.client();
+    let root = std::fs::canonicalize(&scratch.0).unwrap();
+    let (old, new) = (root.join("old"), root.join("new"));
+    std::fs::create_dir_all(&old).unwrap();
+    let file = root.join("conversation.jsonl");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(old.join("own-file"), file.to_str().unwrap()).unwrap();
+    let launch = relay::Launch::default();
+    let session = opened_file(&client, &old, &launch, &file);
+    attached(&client, &session);
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    detached(&client, &session);
+    assert_eq!(opened_file(&client, &old, &launch, &file), session);
+    std::fs::rename(&old, &new).unwrap();
+    let other = scratch.client();
+    let again = opened_file(&other, &new, &launch, &file);
+    attached(&other, &again);
+    only_the_last_runs(&scratch);
+}
+
+/// Where it goes isn't known in time, so its agent ends; the files the
+/// conversation it was on names don't, and it can be opened again.
+#[test]
+fn files_sent_to_a_session_on_its_way_elsewhere_outlive_an_open() {
+    let launch = relay::Launch::default();
+    for opens_target in [false, true] {
+        let scratch = Scratch::new(&format!("onef4{}", u8::from(opens_target)));
+        // `switch_session`, whose destination is known.
+        let left = leaving(&scratch, 3);
+        attached(&left.client, &left.session);
+        let sent = saved_file(&left.client, &left.session);
+        detached(&left.client, &left.session);
+        let other = scratch.client();
+        let open = |file| {
+            let session = opened_file(&other, &left.project, &launch, file);
+            let snapshot = attached(&other, &session);
+            let resumed = snapshot["messages"][0]["content"].clone();
+            assert_eq!(resumed, format!("resumed {}", file.display()));
+            session
+        };
+        if opens_target {
+            assert_ne!(open(&left.to), left.session);
+            only_the_last_runs(&scratch);
+        }
+        assert_eq!(open(&left.file), left.session);
+        assert!(sent.exists(), "the files sent to it are gone");
+        assert_eq!(running_agents(&scratch), 1 + usize::from(opens_target));
     }
 }
 
@@ -13654,24 +13721,30 @@ fn a_conversation_with_files_opens_after_its_folder_moved() {
 /// with it, so one agent is left.
 #[test]
 fn files_sent_to_a_doubled_session_outlive_an_open() {
-    let scratch = Scratch::new("onef2");
-    let (first, project, file) = conversation_project(&scratch);
-    let second = scratch.client();
-    let launch = relay::Launch::default();
-    let a = opened_file(&first, &project, &launch, &file);
-    attached(&first, &a);
-    let b = opened_file(&second, &project, &launch, &file);
-    attached(&second, &b);
-    let sent = [saved_file(&first, &a), saved_file(&second, &b)];
-    waiting_for_its_file(&scratch);
-    detached(&first, &a);
-    detached(&second, &b);
-    quiet();
-    let given = opened_file(&first, &project, &launch, &file);
-    let other = if given == a { &b } else { &a };
-    entry_where(&second, other, |entry| entry["hibernated"] == true);
-    for sent in sent {
-        assert!(sent.exists(), "the files sent to one are gone");
+    for closed in [false, true] {
+        let scratch = Scratch::new(&format!("onef2{}", u8::from(closed)));
+        let (first, project, file) = conversation_project(&scratch);
+        let second = scratch.client();
+        let launch = relay::Launch::default();
+        let a = opened_file(&first, &project, &launch, &file);
+        attached(&first, &a);
+        let b = opened_file(&second, &project, &launch, &file);
+        attached(&second, &b);
+        let sent = [saved_file(&first, &a), saved_file(&second, &b)];
+        waiting_for_its_file(&scratch);
+        for (client, session) in [(&first, &a), (&second, &b)] {
+            if closed {
+                client.send(&relay::close_undoable(session, 60)).unwrap();
+            }
+            detached(client, session);
+        }
+        quiet();
+        let given = opened_file(&first, &project, &launch, &file);
+        let other = if given == a { &b } else { &a };
+        entry_where(&second, other, |entry| entry["hibernated"] == true);
+        for sent in sent {
+            assert!(sent.exists(), "the files sent to one are gone");
+        }
     }
 }
 

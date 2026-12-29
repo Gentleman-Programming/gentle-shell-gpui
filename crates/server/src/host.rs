@@ -4091,11 +4091,6 @@ impl Server {
         } else {
             gate.lock().unwrap()
         };
-        self.hibernate_held(id, sweep)
-    }
-
-    /// [`Self::hibernate`], by a caller that holds its wake lock.
-    fn hibernate_held(self: &Arc<Self>, id: &str, sweep: bool) -> Result<(), String> {
         {
             let launching = self.assignment_writes.lock().unwrap();
             let mut state = self.state.lock().unwrap();
@@ -4135,61 +4130,68 @@ impl Server {
         if busy {
             return Err("that session is running a turn".into());
         }
-        let process = {
-            let launching = self.assignment_writes.lock().unwrap();
-            let mut state = self.state.lock().unwrap();
-            // Checked again under the lock it shares with `request` and
-            // `answer`, which also hold its wake lock: nothing written in
-            // between is lost.
-            state.may_hibernate(&launching, id, sweep)?;
-            drop(launching);
-            if state.session(id).is_none() {
-                // Gone meanwhile: a client closed it.
-                return Err(NO_SESSION.into());
-            }
-            // What its agent said of its conversation and name just now,
-            // applied only because it goes.
-            if let Some(session) = state.session(id) {
-                if let Some(name) = name.as_deref() {
-                    session.rename(name);
+        let launching = self.assignment_writes.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        // Checked again under the lock it shares with `request` and
+        // `answer`, which also hold its wake lock: nothing written in
+        // between is lost.
+        state.may_hibernate(&launching, id, sweep)?;
+        drop(launching);
+        // Gone meanwhile: a client closed it.
+        let session = state.session(id).ok_or(NO_SESSION)?;
+        // What its agent said of its conversation and name just now,
+        // applied only because it goes.
+        if let Some(name) = name.as_deref() {
+            session.rename(name);
+        }
+        if file.is_some() {
+            session.session_file = file;
+        }
+        self.sleep(state, id);
+        Ok(())
+    }
+
+    /// End session `id`'s agent and leave the session asleep on the
+    /// conversation it was last known on, under the state lock its caller
+    /// decided it with. The caller holds its wake lock.
+    fn sleep(&self, mut state: MutexGuard<'_, State>, id: &str) {
+        // Everyone that follows it keeps following: its forwarder parks
+        // until a wake starts the agent again.
+        for client in &mut state.clients {
+            for attachment in &mut client.attached {
+                if attachment.session == id
+                    && let Some(forwarding) = &attachment.forwarding
+                {
+                    forwarding.gate.park();
                 }
-                if file.is_some() {
-                    session.session_file = file;
-                }
             }
-            // Everyone that follows it keeps following: its forwarder parks
-            // until a wake starts the agent again.
-            for client in &mut state.clients {
-                for attachment in &mut client.attached {
-                    if attachment.session == id
-                        && let Some(forwarding) = &attachment.forwarding
-                    {
-                        forwarding.gate.park();
-                    }
-                }
-            }
-            let process = state.session(id).and_then(|session| session.process.take());
-            if let Some(session) = state.session(id) {
-                // The exit of the agent it just lost is neither its failure
-                // nor its end: its follower is of a generation it left.
-                session.generation += 1;
-                session.work = Work::default();
-                session.asleep_since = Some(now_ms());
-                // Asleep, it holds no images: a fetch reads them from its file.
-                session.images = Images::default();
-            }
-            state.refresh(id);
-            state.persist(&self.saved_path());
-            state.announce();
-            process
+        }
+        let Some(session) = state.session(id) else {
+            return;
         };
+        let process = session.process.take();
+        // The exit of the agent it just lost is neither its failure
+        // nor its end: its follower is of a generation it left.
+        session.generation += 1;
+        session.work = Work::default();
+        // What it did, if anything, ends with its agent.
+        session.running = false;
+        session.background.clear();
+        session.cancels.clear();
+        session.questions.clear();
+        session.asleep_since = Some(now_ms());
+        // Asleep, it holds no images: a fetch reads them from its file.
+        session.images = Images::default();
+        state.refresh(id);
+        state.persist(&self.saved_path());
+        state.announce();
+        drop(state);
         let Some(process) = process else {
-            return Ok(());
+            return;
         };
         eprintln!("session {id}: hibernated");
         // Before a wake may start another agent on the same conversation.
         end(&process);
-        Ok(())
     }
 
     /// Delete the files sent to session `id`, unless the server still has it:
@@ -4307,11 +4309,11 @@ impl Server {
     /// window open, left in the background, asleep or just started. In another
     /// folder or by another launch than `launch` (when stated) it is given as
     /// it is while it works ([`Self::works`]) or waits for the client it was
-    /// given to; idle with files sent to it, it is put to sleep and wakes as
-    /// asked. The others are ended, so the caller has the only agent on the
+    /// given to. The others are ended, so the caller has the only agent on the
     /// file: an idle one, one still on its way to or from it ([`Switch`]), and
-    /// one ending already. The caller holds the file's lock
-    /// ([`Self::file_lock`]).
+    /// one ending already. One that keeps files sent to it is put to sleep
+    /// instead, on the conversation it was last known on, and wakes as asked.
+    /// The caller holds the file's lock ([`Self::file_lock`]).
     fn kept_running(
         self: &Arc<Self>,
         number: u64,
@@ -4339,7 +4341,9 @@ impl Server {
                     continue;
                 }
                 let leaving = matches!(&session.work.switch, Some(s) if s.done.is_none());
-                let awaited = clients.iter().any(|c| session.awaited.contains(&c.number));
+                // Asleep in a folder that is gone, nobody could wake it.
+                let awaited = clients.iter().any(|c| session.awaited.contains(&c.number))
+                    && (session.awake() || session.cwd.is_dir());
                 let as_asked = session.cwd == cwd
                     && launch.is_none_or(|l| *l == session.launch.clone().unwrap_or_default());
                 let spared = followed(clients, id) || !leaving && awaited;
@@ -4349,10 +4353,8 @@ impl Server {
             let works = || self.works(id, doubled.iter().map(|(id, ..)| id.as_str()));
             let mut stays = !ending && (spared || !leaving && (first && as_asked || works()));
             // Its conversation names the files sent to it, and its end deletes
-            // them: it sleeps instead, to start again as asked. One that can't
-            // sleep now is given as it is.
-            let files = !(stays || ending || leaving) && crate::uploads::kept(&self.paths.dir, id);
-            let sleeps = files && self.hibernate_held(id, false).is_ok();
+            // them: it sleeps instead, to start again as asked.
+            let files = !(stays || ending) && crate::uploads::kept(&self.paths.dir, id);
             stays |= files;
             let mut state = self.state.lock().unwrap();
             let Some(session) = state.session(id) else {
@@ -4362,6 +4364,13 @@ impl Server {
             if !session.conversations().contains(known) {
                 continue;
             }
+            // Unless it began to work just now. Then it is looked at again:
+            // it may be on another conversation than the one asked for.
+            let idle = leaving || session.current() == Activity::Idle;
+            if files && idle && session.awake() && session.available() {
+                self.sleep(state, id);
+                continue;
+            }
             decided.push(id.clone());
             if stays && session.available() {
                 if !first {
@@ -4369,7 +4378,8 @@ impl Server {
                 }
                 session.awaited.push(number);
                 session.given = Some(Instant::now());
-                if sleeps {
+                let moves = files && !session.awake();
+                if moves {
                     session.cwd = cwd.into();
                     session.launch = launch.cloned().or(session.launch.take());
                 }
@@ -4381,7 +4391,7 @@ impl Server {
                     self.close_later(id, cancelled, *window);
                 }
                 given = Some(id.clone());
-                if sleeps {
+                if moves {
                     state.refresh(id);
                     state.persist(&self.saved_path());
                     state.announce();
@@ -6783,6 +6793,7 @@ mod tests {
 
     /// Its conversation names the files a device sent to a session by their
     /// path, and ending it deletes them.
+    #[cfg(unix)]
     #[test]
     fn an_open_in_another_folder_keeps_the_files_sent_to_the_session() {
         let server = test_server("given-files", None);
