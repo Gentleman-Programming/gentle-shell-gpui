@@ -977,6 +977,16 @@ impl Gate {
         cookies(request, KEY_COOKIE).any(|given| self.is_key(given))
     }
 
+    /// Whether what this machine serves on `port` may be opened, by the rule
+    /// links are made and opened by.
+    pub fn opens(&self, port: u16) -> bool {
+        let target = Target {
+            machine: THIS.into(),
+            port,
+        };
+        self.previewable(&target).is_ok()
+    }
+
     /// Whether `target` may be previewed; why not.
     fn previewable(&self, target: &Target) -> Result<(), Refused> {
         let own = match target.port {
@@ -3076,6 +3086,19 @@ mod tests {
     }
 
     const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The pages found on this machine are only those a link can open.
+    #[test]
+    fn only_a_port_no_service_of_this_machine_has_opens() {
+        let gate = Gate {
+            own: Arc::new(Box::new(|port| {
+                (port == 47471).then(|| (Reason::Tailnet, "for the tailnet".into()))
+            })),
+            ..gate()
+        };
+        let opens = [0, 47471, 47472, 47474, 47477, 47478, 5173].map(|port| gate.opens(port));
+        assert_eq!(opens, [false, false, false, false, false, true, true]);
+    }
 
     /// A link opens once, until its minute ends, and then only for who has
     /// its target already; making more than are kept forgets the oldest.

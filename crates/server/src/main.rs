@@ -53,12 +53,10 @@ mod intercom;
 mod local;
 mod login;
 mod notify;
-#[expect(dead_code, reason = "nothing asks for them yet")]
 mod pages_found;
 mod pairing;
 mod paths;
 #[cfg(unix)]
-#[expect(dead_code, reason = "nothing asks for them yet")]
 mod previews;
 mod push;
 mod role;
