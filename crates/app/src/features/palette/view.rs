@@ -131,7 +131,7 @@ impl PaletteView {
                     .text_color(if pending {
                         ui::faint()
                     } else if selected || row.current {
-                        ui::accent()
+                        ui::accent_icon()
                     } else {
                         ui::muted()
                     })
