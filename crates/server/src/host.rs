@@ -2315,6 +2315,11 @@ impl Server {
                 port: web.links.port,
                 on: web.gateway.is_some(),
                 error: web.gateway_error.clone(),
+                ports: web
+                    .gateway
+                    .as_ref()
+                    .map(|gateway| gateway.listeners.clone())
+                    .unwrap_or_default(),
                 left_out: web
                     .gateway
                     .as_ref()

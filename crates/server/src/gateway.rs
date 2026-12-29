@@ -24,12 +24,12 @@
 //!   the gateway's key: [`Target::cookie`]), keeps the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
 //!   and 303 to the path; or, when another preview had the listener, or this
-//!   browser had one there, 200 with a page that has the browser clear what
-//!   that one stored (`Clear-Site-Data: "storage"`, which WebKit ignores on
+//!   browser hasn't the cookies of this one, 200 with a page that has the browser clear what
+//!   another stored (`Clear-Site-Data: "storage"`, which WebKit ignores on
 //!   a redirect) and goes on to the path in its own place in the history
 //!   ([`go_on`]). A request that isn't let in, can't be read, isn't a `GET`
-//!   or another origin's page makes before anyone opens it (`Sec-Purpose`)
-//!   doesn't spend the code; one that is does, also when its
+//!   or that another origin's page makes, but to open it whole
+//!   ([`from_elsewhere`]), doesn't spend the code; one that is does, also when its
 //!   port, checked again then, is refused. Spent or late, it still takes the
 //!   browser that has the cookies of that same preview to its page, which
 //!   they open already. Refused for
@@ -107,8 +107,8 @@
 //! gets 403, a WebSocket's too; so does one the browser says another origin
 //! made (`Sec-Fetch-Site`), a page at another listener's address too, which is
 //! the same site and gets its cookies sent, but for a whole page opened from
-//! there, not loaded ahead (`Sec-Purpose`). Never previewed (403): port 0, phone
-//! access's port and the gateway's own four, so it never forwards to itself or
+//! there, not loaded ahead ([`from_elsewhere`]). Never previewed (403): port 0, phone
+//! access's port and those the gateway serves on, so it never forwards to itself or
 //! around phone access's prefix. A machine other than this one
 //! ([`crate::hub::THIS`]) gets 404, before anything is forwarded. A proxy's
 //! request (another host's URL, `CONNECT`, `*`) and a header value that
@@ -205,11 +205,12 @@ pub enum Reason {
     Pairing,
     Devices,
     DevicesUnread,
+    Elsewhere,
     Stopping,
 }
 
 impl Reason {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::NotLetIn,
         Self::Code,
         Self::Request,
@@ -226,6 +227,7 @@ impl Reason {
         Self::Pairing,
         Self::Devices,
         Self::DevicesUnread,
+        Self::Elsewhere,
         Self::Stopping,
     ];
 
@@ -320,6 +322,12 @@ impl Reason {
                 403,
                 "This link wasn't opened: which port the desktop app's device hub has can't be \
                  read (devices/hub.json in the app's data), so no port is opened.",
+            ),
+            Self::Elsewhere => (
+                "elsewhere",
+                403,
+                "This link wasn't opened: it opens only as a page of its own, never inside \
+                 another nor before you open it.",
             ),
             Self::Stopping => (
                 "stopping",
@@ -634,6 +642,24 @@ impl Bound {
             links: Links::default(),
         }));
         let hosts = proxy.gateway_hosts();
+        // While the device hub's port can't be read, one stays: the hub would
+        // hold it.
+        let mut left_out = self.left_out;
+        let (listeners, _): (Vec<_>, Vec<_>) =
+            self.listeners
+                .into_iter()
+                .partition(|(port, _)| match own(*port) {
+                    Some((reason, why))
+                        if *port != self.port
+                            && !matches!(reason, Reason::DevicesUnread | Reason::Stopping) =>
+                    {
+                        left_out.push((*port, format!("port {port} isn't used: {why}")));
+                        false
+                    }
+                    _ => true,
+                });
+        left_out.sort();
+        let ports: Vec<u16> = listeners.iter().map(|(port, _)| *port).collect();
         let gate = |listener: u16| {
             // The owner's proxy serves each under a name of its own.
             let at = usize::from(listener - self.port);
@@ -643,7 +669,7 @@ impl Bound {
             };
             Arc::new(Gate {
                 port: listener,
-                first: self.port,
+                ports: ports.clone(),
                 phone,
                 own: own.clone(),
                 door: Door::new(local, door),
@@ -655,8 +681,8 @@ impl Bound {
         };
         let mut running = Running {
             port: self.port,
-            listeners: Vec::new(),
-            left_out: self.left_out,
+            listeners: ports.clone(),
+            left_out,
             phone,
             proxy: proxy.clone(),
             gate: gate(self.port),
@@ -664,18 +690,7 @@ impl Bound {
             threads: Vec::new(),
             spliced: Arc::default(),
         };
-        for (port, listeners) in self.listeners {
-            // While the device hub's port can't be read, this one stays: the
-            // hub would hold it.
-            if port != self.port
-                && let Some((reason, why)) = own(port)
-                && !matches!(reason, Reason::DevicesUnread | Reason::Stopping)
-            {
-                let why = format!("port {port} isn't used: {why}");
-                running.left_out.push((port, why));
-                continue;
-            }
-            running.listeners.push(port);
+        for (port, listeners) in listeners {
             let gate = gate(port);
             let open = Arc::new(AtomicUsize::new(0));
             let busy = Arc::new(Busy::default());
@@ -699,7 +714,6 @@ impl Bound {
                 }
             }
         }
-        running.left_out.sort();
         let ports: Vec<String> = running.listeners.iter().map(u16::to_string).collect();
         eprintln!(
             "preview gateway: listening on {} port {}",
@@ -895,8 +909,8 @@ impl NoLink {
 pub struct Gate {
     /// Its listener's.
     port: u16,
-    /// The gateway's first ([`gateway_ports`]).
-    first: u16,
+    /// Every one the gateway serves on.
+    ports: Vec<u16>,
     phone: u16,
     own: Arc<OwnPort>,
     door: Door,
@@ -959,7 +973,7 @@ impl Gate {
             port if port == self.phone => {
                 Some((Reason::PhoneAccess, "it is phone access's".into()))
             }
-            port if gateway_ports(self.first).any(|own| own == port) => Some((
+            port if self.ports.contains(&port) => Some((
                 Reason::Links,
                 "it is one of those links open through".into(),
             )),
@@ -1765,9 +1779,8 @@ struct Opened {
 /// that page's from then on; a link spent or late only takes the browser to
 /// the page while it still is.
 fn open(request: &Request, gate: &Gate) -> Result<Opened, Refused> {
-    if from_elsewhere(request) && ahead(request) {
-        let why = "the gateway answers only its own pages";
-        return Err((Reason::NotLetIn, why.to_string()));
+    if from_elsewhere(request) {
+        return Err((Reason::Elsewhere, NOT_ITS_OWN.to_string()));
     }
     let has = gate
         .keyed(request)
@@ -1775,19 +1788,20 @@ fn open(request: &Request, gate: &Gate) -> Result<Opened, Refused> {
         .flatten();
     let not_found = || (Reason::Code, "not found".to_string());
     let code = request.query("code").ok_or_else(not_found)?;
-    let link = {
-        let links = &mut gate.book.lock().unwrap().links;
-        links.open(code, gate.port, now(), has.as_ref())
-    };
+    // One step for who makes a link meanwhile ([`Gate::link`]), or it could be
+    // given this address. [`Gate::own`] never waits for the book.
+    let mut book = gate.book.lock().unwrap();
+    let link = book.links.open(code, gate.port, now(), has.as_ref());
     let (target, path, opens) = link.ok_or_else(not_found)?;
     gate.previewable(&target)?;
-    let pages = &mut gate.book.lock().unwrap().pages;
-    if !opens && pages.get(gate.port) != Some(&target) {
+    if !opens && book.pages.get(gate.port) != Some(&target) {
         return Err(not_found());
     }
-    let changed = pages.put(gate.port, &target);
+    let changed = book.pages.put(gate.port, &target);
     Ok(Opened {
-        clear: changed || has.is_some_and(|had| had != target),
+        // Without the cookies of this same page (those of the session go
+        // first), what is stored there may be another's.
+        clear: changed || has.as_ref() != Some(&target),
         target,
         path,
     })
@@ -1845,36 +1859,34 @@ fn go_on(
     stream.flush()
 }
 
+/// Why what another origin's page asks for isn't served.
+const NOT_ITS_OWN: &str = "the gateway answers only its own pages";
+
 /// Whether `request`'s header `name` says `wanted`.
 fn says(request: &Request, name: &str, wanted: &str) -> bool {
     let said = request.header(name);
     said.is_some_and(|said| said.trim().eq_ignore_ascii_case(wanted))
 }
 
-/// Whether the browser says a page of another origin made `request`.
+/// Whether the browser says (`Sec-Fetch-*`) that a page of another origin made
+/// `request`, but for a whole page opened from there; or that it loads it
+/// before anyone opens it (`Sec-Purpose`: a prefetch, a prerender) and not
+/// from the gateway's own page: Chromium says `none` of another origin's.
 fn from_elsewhere(request: &Request) -> bool {
-    ["same-site", "cross-site"]
-        .iter()
-        .any(|site| says(request, "sec-fetch-site", site))
-}
-
-/// Whether the browser loads what `request` asks for before anyone opens it
-/// (a prefetch, a prerender).
-fn ahead(request: &Request) -> bool {
-    request.header("sec-purpose").is_some()
+    let site = |site| says(request, "sec-fetch-site", site);
+    let whole =
+        says(request, "sec-fetch-mode", "navigate") && says(request, "sec-fetch-dest", "document");
+    let ahead = request.header("sec-purpose").is_some();
+    (site("same-site") || site("cross-site")) && !whole || ahead && !site("same-origin")
 }
 
 /// Whether `request`, when it names an `Origin`, comes from a page of the
 /// gateway itself as the browser sees it: `scheme` ([`Gate::scheme`]) and
-/// its `Host`. Nor, when the browser says so (`Sec-Fetch-*`), from a page of
-/// another origin, which another listener's is, on the same site: only a
-/// whole page opened from there is let in, not one loaded ahead ([`ahead`]).
+/// its `Host`. Nor from a page of another origin, which another listener's is,
+/// on the same site ([`from_elsewhere`]).
 fn same_origin(request: &Request, scheme: &str) -> Result<(), String> {
-    let refused = || Err("the gateway answers only its own pages".to_string());
-    let opens = says(request, "sec-fetch-mode", "navigate")
-        && says(request, "sec-fetch-dest", "document")
-        && !ahead(request);
-    if from_elsewhere(request) && !opens {
+    let refused = || Err(NOT_ITS_OWN.to_string());
+    if from_elsewhere(request) {
         return refused();
     }
     let Some(origin) = request.header("origin") else {
@@ -2954,7 +2966,7 @@ mod tests {
     fn gate() -> Gate {
         Gate {
             port: 47474,
-            first: 47474,
+            ports: vec![47474, 47475, 47476, 47477],
             phone: 47472,
             own: Arc::new(Box::new(|_| None)),
             door: Door::new(true, WebProxy::default()),
@@ -3018,6 +3030,51 @@ mod tests {
         for code in &made[1..] {
             assert_eq!(open(code, now, None), page("/d"));
         }
+    }
+
+    /// While a link opens, its port still looked at, its address is free for
+    /// no link made meanwhile.
+    #[test]
+    fn an_address_is_given_to_no_other_page_while_its_link_opens() {
+        let (looked, looking) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let mut gate = gate();
+        // As a slow look at the port the link opens.
+        gate.own = Arc::new(Box::new(move |port| {
+            if port == 5173 {
+                looked.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+            None
+        }));
+        let of = |port| Target {
+            machine: THIS.into(),
+            port,
+        };
+        let code = {
+            let links = &mut gate.book.lock().unwrap().links;
+            links.make(47474, of(5173), "/", now()).unwrap()
+        };
+        let published = vec![
+            (47474, "https://a".to_string()),
+            (47475, "https://b".into()),
+        ];
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| {
+                let asked = format!("GET {OPEN}?code={code} HTTP/1.1\r\n\r\n");
+                open(&request(&asked), &gate).is_ok()
+            });
+            looking.recv().unwrap();
+            let making = scope.spawn(|| gate.link(3000, "/", None, || Ok(published)).ok().unwrap());
+            // Time to take the address, if it could.
+            std::thread::sleep(Duration::from_millis(300));
+            go.send(()).unwrap();
+            assert!(opening.join().unwrap());
+            let link = making.join().unwrap();
+            assert!(link.starts_with("https://b/"), "{link}");
+        });
+        assert_eq!(gate.book.lock().unwrap().pages.get(47474), Some(&of(5173)));
     }
 
     /// Every reason has a name of its own, which finds it back, and a page

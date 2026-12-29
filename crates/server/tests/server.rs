@@ -12865,6 +12865,7 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
         port: 47474,
         on: false,
         error: None,
+        ports: Vec::new(),
         left_out: Vec::new(),
     });
     let off = relay::WebStatus {

@@ -232,6 +232,7 @@ fn sharing_links_says_it_needs_phone_access_and_how_it_stands(cx: &mut TestAppCo
             port: 47474,
             on,
             error: error.map(str::to_owned),
+            ports: Vec::new(),
             left_out: Vec::new(),
         }),
         ..status(phone, None)

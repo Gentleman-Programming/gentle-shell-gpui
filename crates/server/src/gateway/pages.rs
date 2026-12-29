@@ -1,9 +1,10 @@
 //! Which page each of the gateway's listeners has, kept owner-only in
 //! `<state>/gateway-pages.json`, so a page keeps its address on every device
 //! and across restarts, for whom it was: with another identity let in, or a
-//! file that can't be read whole, no listener has any.
+//! file that can't be read, or not whole, no listener has any.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use pi_rpc::remote::proxy::Identity;
@@ -16,11 +17,14 @@ pub(super) struct Pages {
     whose: Identity,
     /// By the listener's port.
     on: BTreeMap<u16, Target>,
+    /// The file couldn't be read this time: it is left as it is.
+    unread: bool,
 }
 
 impl Pages {
     /// The pages kept in `state` for `whose`; none, kept so, when what is
-    /// there isn't theirs or can't be read.
+    /// there isn't theirs or makes no sense. None either when it can't be read
+    /// now, but then the file stays, for the next time.
     pub(super) fn load(state: &Path, whose: Identity) -> Self {
         let file = state.join("gateway-pages.json");
         let saved = std::fs::read_to_string(&file);
@@ -28,9 +32,22 @@ impl Pages {
             file,
             whose,
             on: BTreeMap::new(),
+            unread: false,
         };
-        if matches!(&saved, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
-            return pages;
+        if let Err(error) = &saved {
+            match error.kind() {
+                ErrorKind::NotFound => return pages,
+                // Not text.
+                ErrorKind::InvalidData => {}
+                _ => {
+                    eprintln!(
+                        "preview gateway: could not read which page each address has: {error}; \
+                         until it is served again, make their links again"
+                    );
+                    pages.unread = true;
+                    return pages;
+                }
+            }
         }
         match saved.ok().and_then(|text| parse(&text, &pages.whose)) {
             Some(on) => pages.on = on,
@@ -65,6 +82,9 @@ impl Pages {
     /// Not saved, the pages of before are there after a restart: the cookies
     /// of those opened since don't agree with them, so they open nothing.
     fn save(&self) {
+        if self.unread {
+            return;
+        }
         let pages: serde_json::Map<String, Value> = self
             .on
             .iter()

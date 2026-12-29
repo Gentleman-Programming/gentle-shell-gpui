@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pi_rpc::remote::phone_serve::gateway_ports;
 use pi_rpc::remote::relay;
 use pi_rpc::remote::{Connection, Stream, plain};
 use serde_json::{Value, json};
@@ -718,11 +719,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
         "{said}"
     );
     let answer = get(&link_on(&client, up, "/app/?x=1"), owner);
-    assert!(
-        text(&answer).contains("\r\nLocation: /app/?x=1\r\n"),
-        "{}",
-        text(&answer)
-    );
+    assert_eq!(goes_to(&answer), "/app/?x=1");
     // Never somewhere else.
     for bad in ["//evil.example", "/\\evil.example", "evil", "", "/a\r\nX:1"] {
         assert_eq!(
@@ -1392,6 +1389,7 @@ fn the_gateway_follows_phone_access_to_another_port() {
             port: gateway,
             on: true,
             error: None,
+            ports: gateway_ports(gateway).collect(),
             left_out: Vec::new(),
         })
     );
@@ -1495,6 +1493,7 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
             port: gateway,
             on: true,
             error: None,
+            ports: gateway_ports(gateway).collect(),
             left_out: Vec::new(),
         })
     );
@@ -1512,6 +1511,7 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
             port: gateway,
             on: false,
             error: Some("sharing links needs phone access, which is off: switch it on too".into()),
+            ports: Vec::new(),
             left_out: Vec::new(),
         })
     );
@@ -1552,6 +1552,7 @@ fn the_gateway_does_not_serve_while_its_port_is_taken_on_ipv6() {
             port: gateway,
             on: true,
             error: None,
+            ports: gateway_ports(gateway).collect(),
             left_out: Vec::new(),
         })
     );
@@ -1605,6 +1606,7 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
                 "port {gateway} is phone access's too: start the server with \
                  --web-gateway=PORT to give links another"
             )),
+            ports: Vec::new(),
             left_out: Vec::new(),
         })
     );
@@ -1625,6 +1627,7 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
             port: phone,
             on: true,
             error: None,
+            ports: gateway_ports(phone).collect(),
             left_out: Vec::new(),
         })
     );
@@ -2987,6 +2990,7 @@ fn the_gateway_takes_up_its_key_changed_in_place() {
             port: gateway,
             on: true,
             error: None,
+            ports: gateway_ports(gateway).collect(),
             left_out: Vec::new(),
         })
     );
@@ -3665,6 +3669,7 @@ fn phone_access_moved_off_the_gateway_s_port_lets_previews_serve_at_once() {
             port: gateway,
             on: true,
             error: None,
+            ports: gateway_ports(gateway).collect(),
             left_out: Vec::new(),
         })
     );
@@ -3802,6 +3807,7 @@ fn phone_access_moved_onto_the_gateway_s_port_serves_at_once() {
                 "port {gateway} is phone access's too: start the server with \
                  --web-gateway=PORT to give links another"
             )),
+            ports: Vec::new(),
             left_out: Vec::new(),
         })
     );
@@ -3852,7 +3858,13 @@ fn links_are_shared_only_while_switched_on_and_need_phone_access() {
     };
     let serves = || TcpStream::connect(("127.0.0.1", gateway)).is_ok();
     let stop = || assert!(scratch.command("stop").output().unwrap().status.success());
-    let says = |enabled: bool, port: u16, on: bool, error: Value| json!({"enabled": enabled, "port": port, "on": on, "error": error});
+    let says = |enabled: bool, port: u16, on: bool, error: Value| {
+        let mut said = json!({"enabled": enabled, "port": port, "on": on, "error": error});
+        if on {
+            said["ports"] = gateway_ports(port).collect();
+        }
+        said
+    };
 
     // Phone access alone: off, on its default port.
     let (links, client) = start(&[format!("--web={phone}")]);
@@ -4804,11 +4816,12 @@ fn four_listeners_serve_and_one_taken_is_left_out_and_said() {
     assert_eq!(left_out[0]["port"], gateway + 2);
     let held = format!("could not listen on 127.0.0.1 port {}: ", gateway + 2);
     assert!(why(0).starts_with(&held), "{stands}");
+    assert_eq!(stands["ports"], json!([gateway, gateway + 1]));
     let own = format!("port {pairing} isn't used: it is this server's own, for devices that pair");
     assert_eq!(left_out[1], json!({"port": pairing, "why": own}));
 
-    // None of the four is a page, serving or not.
-    for own in [gateway, gateway + 1, gateway + 2] {
+    // None it serves on is a page, nor a service's; one a dev server has is.
+    for own in [gateway, gateway + 1] {
         assert_eq!(
             ask_link(&client, own, "/"),
             Err(format!(
@@ -4816,6 +4829,14 @@ fn four_listeners_serve_and_one_taken_is_left_out_and_said() {
             ))
         );
     }
+    assert_eq!(
+        ask_link(&client, pairing, "/"),
+        Err(format!(
+            "port {pairing} can't be opened as a page: it is this server's own, for devices \
+             that pair"
+        ))
+    );
+    assert_eq!(open_link(&client, gateway, gateway + 2, "").0, gateway);
 
     let phone_url = || {
         let url = scratch
@@ -4863,14 +4884,28 @@ fn four_listeners_serve_and_one_taken_is_left_out_and_said() {
         )),
         "{printed}"
     );
-    // One left out is no address, though it is published.
+    // One left out is no address, though it is published: its route, on
+    // whatever port, is to be turned off.
     publish(&scratch, &[gateway, gateway + 1, gateway + 2, gateway + 3]);
     let printed = phone_url();
     let both = open(&format!("{}, {}", address(0), address(1)));
+    let off = |https: u16| {
+        format!(
+            "  Tailscale Serve still sends it what comes to HTTPS port {https}, the cookies that \
+             open your pages too: turn that off with `tailscale serve --https={https} off`\n"
+        )
+    };
+    let not_used = format!(
+        "Not used for links: {}\n{}Not used for links: {own}\n{}",
+        why(0),
+        off(8446),
+        off(8447)
+    );
     assert!(printed.ends_with(&format!("{both}{not_used}")), "{printed}");
     let (one, two, three) = (free_port(), free_port(), free_port());
-    assert_eq!(open_link(&client, gateway, one, "").0, gateway);
-    assert_eq!(open_link(&client, gateway, two, "").0, gateway + 1);
+    assert_eq!(open_link(&client, gateway, one, "").0, gateway + 1);
+    let replace = json!({"replace": gateway + 2});
+    assert!(asked(&client, two, replace)["url"].is_string());
     assert!(ask_link(&client, three, "/").is_err());
     drop(taken);
 }
@@ -4925,8 +4960,25 @@ fn a_page_keeps_its_address_until_it_cant_be_known() {
     let kept = ask_link(&client, two.port, "/").unwrap();
     assert!(kept.starts_with(&address(1)), "{kept}");
 
-    // Not one that can be read whole: none, never another's.
+    // Not read for now: none has a page, why is logged and the file left as
+    // it was, whatever is opened meanwhile; read again, they are back.
     let saved = std::fs::read_to_string(&file).unwrap();
+    let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
+    mode(0o000).unwrap();
+    let client = restart(client);
+    let cookies = cookies_of(&key, gateway, one.port);
+    let answer = get_at(gateway, "/", &format!("Cookie: {cookies}\r\n"));
+    assert_eq!(text(&answer), no_preview());
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let why = "preview gateway: could not read which page each address has: Permission denied";
+    assert!(log.contains(why), "{log}");
+    open_link(&client, gateway, two.port, "");
+    mode(0o600).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let client = restart(client);
+    both();
+
+    // Not one that can be read whole: none, never another's.
     let mut client = client;
     for broken in ["", "{}", &saved.replace(&two.port.to_string(), "70000")] {
         std::fs::write(&file, broken).unwrap();
@@ -5244,7 +5296,8 @@ fn a_page_at_another_address_asks_nothing_of_this_one() {
         get_at(gateway, target, &format!("Cookie: {cookies}\r\n{said}"))
     };
     let link = link_to(&client, page.port);
-    for site in ["same-site", "cross-site"] {
+    // Chromium says `none` of another address's.
+    for site in ["same-site", "cross-site", "none"] {
         for purpose in ["prefetch", "prefetch;prerender"] {
             assert_eq!(
                 text(&ahead("/", site, purpose)),
@@ -5252,18 +5305,32 @@ fn a_page_at_another_address_asks_nothing_of_this_one() {
                 "{site} {purpose}"
             );
             assert_eq!(
-                turned_away(&ahead(&link, site, purpose), "not-let-in"),
+                turned_away(&ahead(&link, site, purpose), "elsewhere"),
                 "the gateway answers only its own pages"
             );
         }
     }
-    page.untouched();
-    for site in ["same-origin", "none"] {
-        assert_eq!(ahead("/", site, "prefetch"), CLOSED_ANSWER, "{site}");
-        page.next();
+    // Nor opens a link anywhere but as a whole page: not in a frame.
+    for site in ["same-site", "cross-site"] {
+        for (mode, dest) in [
+            ("navigate", "iframe"),
+            ("no-cors", "image"),
+            ("cors", "empty"),
+        ] {
+            let said = format!(
+                "Sec-Fetch-Site: {site}\r\nSec-Fetch-Mode: {mode}\r\nSec-Fetch-Dest: {dest}\r\n"
+            );
+            turned_away(&get_at(gateway, &link, &said), "elsewhere");
+        }
     }
-    // Unspent: it opens, without the cookies that would open it anyway.
-    assert_eq!(goes_to(&get_at(gateway, &link, "")), "/");
+    page.untouched();
+    assert_eq!(ahead("/", "same-origin", "prefetch"), CLOSED_ANSWER);
+    page.next();
+    // Unspent: it opens, followed from another site, without the cookies that
+    // would open it anyway.
+    let followed =
+        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+    assert_eq!(goes_to(&get_at(gateway, &link, followed)), "/");
 }
 
 /// What the last page left in the browser at an address is cleared when
@@ -5285,9 +5352,10 @@ fn what_the_last_page_stored_is_cleared_when_another_takes_its_address() {
         assert_eq!(clearing, answer.contains("Clear-Site-Data"), "{answer}");
         clearing
     };
-    clears(one, None);
+    assert!(clears(one, None));
     assert!(!clears(one, Some(one)));
-    assert!(!clears(one, None));
+    // Its cookies may be gone, and what the last page stored not.
+    assert!(clears(one, None));
     assert!(clears(two, Some(one)));
     assert!(!clears(two, Some(two)));
     // Another browser, which had the first one.
@@ -5304,6 +5372,50 @@ fn what_the_last_page_stored_is_cleared_when_another_takes_its_address() {
     let had = format!("Cookie: {}\r\n", cookies_of(&key, gateway, one));
     let again = get_at(gateway, &link, &had);
     assert_eq!((status(&again), goes_to(&again)), (303, path.to_string()));
+}
+
+/// A host name stays its own listener's when one before it is left out.
+#[test]
+fn a_host_name_keeps_its_listener_with_a_middle_one_left_out() {
+    let scratch = Scratch::new("gwmiddle");
+    let gateway = free_port();
+    let _taken = TcpListener::bind(("127.0.0.1", gateway + 1)).unwrap();
+    let client = serve(
+        &scratch,
+        free_port(),
+        gateway,
+        &[
+            "--web-identity-header=X-Auth-Email",
+            "--web-owner=me@example.com",
+            "--web-host=phone.example.com",
+            "--web-gateway-host=a.example.com,b.example.com,c.example.com",
+        ],
+        &[],
+    );
+    for (at, name) in [(0, "a"), (2, "c")] {
+        let url = ask_link(&client, free_port(), "/").expect("a link");
+        let target = url
+            .strip_prefix(&format!("https://{name}.example.com"))
+            .expect(&url);
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {name}.example.com\r\n\
+             X-Auth-Email: me@example.com\r\n\r\n"
+        );
+        assert_eq!(goes_to(&closed(gateway + at, request.as_bytes())), "/");
+    }
+    let refused = asked(&client, free_port(), json!({}));
+    let urls: Vec<_> = refused["pages"].as_array().unwrap().iter().collect();
+    assert_eq!(urls.len(), 2, "{refused}");
+    let url = scratch.command("phone-url").output().unwrap();
+    let printed = text(&url.stdout);
+    assert!(
+        printed.contains(&format!(
+            "https://c.example.com/ to http://127.0.0.1:{}/ too. They open at \
+             https://a.example.com/, https://c.example.com/ through",
+            gateway + 2
+        )),
+        "{printed}"
+    );
 }
 
 /// Behind the owner's own proxy each address is a host name, in the order of

@@ -14,7 +14,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use pi_rpc::remote::phone_serve::{GATEWAY_LISTENERS, GatewayRoute, gateway_ports, gateway_routes};
+use pi_rpc::remote::phone_serve::{
+    GATEWAY_LISTENERS, GatewayRoute, gateway_ports, gateway_routes, https_ports_to,
+};
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::{Connection, plain, relay};
 use serde_json::json;
@@ -414,7 +416,8 @@ pub fn status(paths: &Paths) -> Result<()> {
 /// else the command that does, or
 /// why there is none: it doesn't serve, its route is unsafe, or what
 /// `tailscale serve` publishes can't be read; then the commands for its other
-/// listeners, and which it doesn't use; behind the owner's own proxy,
+/// listeners, and which it doesn't use, with what turns off the routes that
+/// still reach those; behind the owner's own proxy,
 /// what to forward ([`proxied_links`]). It fails when no server answers, and
 /// never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
@@ -451,13 +454,25 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         Some(relay::GatewayStatus {
             error: Some(error), ..
         }) => println!("Links to this machine's pages are not available: {error}"),
+        Some(gateway) if gateway.ports.is_empty() => {}
         Some(gateway) => {
-            let listeners: Vec<u16> = gateway_ports(gateway.port)
-                .filter(|port| !gateway.left_out.iter().any(|(left, _)| left == port))
-                .collect();
-            println!("{}", links_text(&web.proxy, &listeners));
-            for (_, why) in &gateway.left_out {
+            println!("{}", links_text(&web.proxy, &gateway.ports));
+            // Behind the owner's own proxy links have other names, which
+            // Tailscale's routes get no cookies of.
+            let serve = (!gateway.left_out.is_empty()
+                && proxied_links(&web.proxy, &gateway.ports).is_none())
+            .then(|| crate::tailnet::Tailscale::find()?.serve_status())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            for (port, why) in &gateway.left_out {
                 println!("Not used for links: {why}");
+                for https in https_ports_to(&serve, *port) {
+                    println!(
+                        "  Tailscale Serve still sends it what comes to HTTPS port {https}, the \
+                         cookies that open your pages too: turn that off with `tailscale serve \
+                         --https={https} off`"
+                    );
+                }
             }
         }
     }

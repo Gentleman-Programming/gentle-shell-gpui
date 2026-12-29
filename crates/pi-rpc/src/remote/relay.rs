@@ -195,7 +195,7 @@
 //!   pages this machine serves from the owner's other devices, or no longer;
 //!   answered `hosting`, whose `web` is [`WebStatus`], with how the preview
 //!   gateway beside it stands (`gateway`: `{"enabled","port","on","error"}`
-//!   and, when it has any, `leftOut`, [`GatewayStatus`]; left out by servers
+//!   and, when it has any, `ports` and `leftOut`, [`GatewayStatus`]; left out by servers
 //!   from before it).
 //!   `{"type":"page_link","id":"…","port":5173,"path":"/docs"}` (`path`
 //!   optional, `/` without it) makes a link that opens that page once,
@@ -1869,14 +1869,17 @@ pub struct WebStatus {
 /// sharing links is switched on (`enabled`), on which port, whether it
 /// serves (`on`), and why it doesn't although it is switched on (phone
 /// access doesn't serve, its port is taken, or is phone access's too).
-/// While it serves, which of the next ports it has too it doesn't serve on,
-/// each with why (`leftOut`: `[{"port","why"}]`; not said when none).
+/// While it serves, on which ports (`ports`: that one first, and those of the
+/// next ones it could take; an older server doesn't say, and has that one
+/// alone), and which of the next ones it doesn't serve on, each with why
+/// (`leftOut`: `[{"port","why"}]`; not said when none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayStatus {
     pub enabled: bool,
     pub port: u16,
     pub on: bool,
     pub error: Option<String>,
+    pub ports: Vec<u16>,
     pub left_out: Vec<(u16, String)>,
 }
 
@@ -1888,6 +1891,9 @@ impl GatewayStatus {
             "on": self.on,
             "error": self.error,
         });
+        if !self.ports.is_empty() {
+            gateway["ports"] = json!(self.ports);
+        }
         if !self.left_out.is_empty() {
             let left_out = self.left_out.iter();
             gateway["leftOut"] = left_out
@@ -1899,14 +1905,19 @@ impl GatewayStatus {
 
     /// `web`'s `gateway`; `None` when it isn't one.
     fn parse(gateway: &Value) -> Option<Self> {
+        let port = |port: &Value| u16::try_from(port.as_u64()?).ok().filter(|port| *port > 0);
+        let first = port(&gateway["port"])?;
+        let on = gateway["on"].as_bool()?;
         Some(Self {
             enabled: gateway["enabled"].as_bool()?,
-            port: gateway["port"]
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port > 0)?,
-            on: gateway["on"].as_bool()?,
+            port: first,
+            on,
             error: gateway["error"].as_str().map(str::to_string),
+            ports: match gateway["ports"].as_array() {
+                Some(ports) => ports.iter().filter_map(port).collect(),
+                None if on => vec![first],
+                None => Vec::new(),
+            },
             left_out: gateway["leftOut"]
                 .as_array()
                 .into_iter()
@@ -4004,6 +4015,20 @@ mod tests {
                 ..
             })
         ));
+        // No link: why, and the open pages when that is why.
+        let open = [OpenPage {
+            port: 3000,
+            url: "https://box:8444".into(),
+        }];
+        assert_eq!(
+            page_link_refused("l1", "all taken", &open),
+            json!({"type": "error", "id": "l1", "message": "all taken",
+                "pages": [{"port": 3000, "url": "https://box:8444"}]})
+        );
+        assert_eq!(
+            page_link_refused("l1", "no", &[]),
+            json!({"type": "error", "id": "l1", "message": "no"})
+        );
         // Behind the owner's own proxy, checked as it is read.
         let proxy = super::super::proxy::WebProxy {
             identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
@@ -4071,13 +4096,21 @@ mod tests {
                 port: 47474,
                 on: true,
                 error: None,
+                ports: vec![47474, 47475],
                 left_out: Vec::new(),
             }),
         };
-        let mut said = json!({"enabled": true, "port": 47474, "on": true, "error": null});
+        let mut said = json!({"enabled": true, "port": 47474, "on": true, "error": null,
+            "ports": [47474, 47475]});
         assert_eq!(serving.to_json()["gateway"], said);
         let hosting = json!({"type": "hosting", "web": serving.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
+        // An older server doesn't say on which: its one port.
+        let mut quiet = hosting.clone();
+        let gateway = quiet["web"]["gateway"].as_object_mut().unwrap();
+        gateway.remove("ports");
+        let ports = WebStatus::parse(&quiet).and_then(|web| Some(web.gateway?.ports));
+        assert_eq!(ports, Some(vec![47474]));
         let mut one_taken = serving.clone();
         one_taken.gateway.as_mut().unwrap().left_out = vec![(47476, "taken".into())];
         said["leftOut"] = json!([{"port": 47476, "why": "taken"}]);
@@ -4090,6 +4123,7 @@ mod tests {
                 port: 47474,
                 on: false,
                 error: Some("could not listen on 127.0.0.1 port 47474".into()),
+                ports: Vec::new(),
                 left_out: Vec::new(),
             }),
             ..serving.clone()
