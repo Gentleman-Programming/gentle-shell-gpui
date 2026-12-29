@@ -55,6 +55,9 @@ mod login;
 mod notify;
 mod pairing;
 mod paths;
+#[cfg(unix)]
+#[expect(dead_code, reason = "nothing asks for them yet")]
+mod previews;
 mod push;
 mod role;
 mod rpc;
