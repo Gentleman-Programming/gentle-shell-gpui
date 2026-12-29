@@ -75,6 +75,157 @@ impl Workspace {
         Some((terminal.relay_machine()?, terminal))
     }
 
+    /// The other machine pane `id` runs on: its agent's (a canvas's
+    /// floating one too), its shell's, or the one its file or diff reads;
+    /// `None` for a pane of this computer.
+    fn pane_machine(&self, id: PaneId, cx: &App) -> Option<String> {
+        if let Some(agent) = self.pane_agent(id, cx)
+            && let Some(at) = agent.read(cx).remote_session()
+        {
+            return Some(at.machine.clone());
+        }
+        if let Some((owner, _)) = self.relay_terminal(id, cx) {
+            return Some(owner.to_owned());
+        }
+        let folder = self.panes.get(&id)?.machine_folder(cx)?;
+        folder
+            .machine()
+            .map(|runner| runner.fingerprint().to_owned())
+    }
+
+    /// The machine a split tab belongs to: the one all its panes run on,
+    /// when one of them is that machine's agent. Such a tab lists under
+    /// that machine whichever pane is focused, its panes nested under its
+    /// session; a tab that also holds panes of this computer or of another
+    /// machine gets `None`.
+    pub(super) fn split_tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
+        let TabState::Built { tree, .. } = state else {
+            return None;
+        };
+        let leaves = tree.leaves();
+        if leaves.len() < 2 {
+            return None;
+        }
+        let mut machine: Option<String> = None;
+        let mut agent = false;
+        for id in leaves {
+            let on = self.pane_machine(id, cx)?;
+            if machine.as_ref().is_some_and(|machine| *machine != on) {
+                return None;
+            }
+            agent |= self.pane_agent(id, cx).is_some();
+            machine = Some(on);
+        }
+        machine.filter(|_| agent)
+    }
+
+    /// The split tab of one machine whose panes nest under `machine`'s
+    /// session `session`: the one whose first agent follows it, so a tab
+    /// with two of that machine's agents nests once.
+    pub(super) fn split_session_tab(
+        &self,
+        machine: &str,
+        session: &str,
+        cx: &App,
+    ) -> Option<(usize, usize)> {
+        let pane = self.remote_session_pane(machine, session, cx)?;
+        let (space, index) = self.pane_location(pane)?;
+        let tab = &self.spaces[space].tabs[index];
+        let first_agent = tab
+            .leaves()
+            .into_iter()
+            .find(|id| self.pane_agent(*id, cx).is_some());
+        (self.split_tab_machine(&tab.state, cx).as_deref() == Some(machine)
+            && first_agent == Some(pane))
+        .then_some((space, index))
+    }
+
+    /// Whether split tab `state` of one machine nests under its session's
+    /// row in Machines: its machine lists that session and the search
+    /// keeps its row ([`Workspace::session_row_shown`]).
+    pub(super) fn split_tab_nested(&self, state: &TabState, cx: &App) -> bool {
+        let Some(machine) = self.split_tab_machine(state, cx) else {
+            return false;
+        };
+        let TabState::Built { tree, .. } = state else {
+            return false;
+        };
+        let Some(listed) = remote::get(cx).and_then(|state| {
+            state.machines().iter().find(|listed| {
+                listed.saved.fingerprint == machine && machines::in_machines(&listed.saved)
+            })
+        }) else {
+            return false;
+        };
+        let Some(at) = tree
+            .leaves()
+            .into_iter()
+            .find_map(|id| self.pane_agent(id, cx)?.read(cx).remote_session().cloned())
+        else {
+            return false;
+        };
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        listed
+            .sessions
+            .iter()
+            .find(|info| info.id == at.session)
+            .is_some_and(|info| {
+                let session = ListedSession {
+                    id: info.id.clone(),
+                    title: info.title.clone(),
+                    status: None,
+                    cwd: info.cwd.clone(),
+                };
+                self.session_row_shown(&listed.saved, &session, &query, cx)
+            })
+    }
+
+    /// The panes of the split tab following `machine`'s session `session`,
+    /// nested under its row as Workspaces nests a split tab's.
+    pub(super) fn split_session_rows(
+        &self,
+        machine: &str,
+        session: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some((space, index)) = self.split_session_tab(machine, session, cx) else {
+            return Vec::new();
+        };
+        let tab = &self.spaces[space].tabs[index];
+        let TabState::Built { focused, .. } = &tab.state else {
+            return Vec::new();
+        };
+        // `split_sidebar_rows` reads only where the tab is, its id, its
+        // focused pane and whether it is shown; the rest is inert here.
+        let entry = TabEntry {
+            space,
+            index,
+            id: tab.id,
+            pane: Some(*focused),
+            title: SharedString::default(),
+            kind: PaneKind::Agent,
+            shown: space == self.current && index == self.spaces[space].active,
+            pinned: tab.pinned,
+            running: false,
+            needs_you: false,
+            done_unseen: false,
+            failed: false,
+            asleep: false,
+            panes: tab.leaves().len(),
+            todo: None,
+        };
+        self.split_sidebar_rows(&entry, cx)
+            .into_iter()
+            .map(|row| {
+                div()
+                    .w_full()
+                    .debug_selector(|| "sidebar-machine-split-pane".into())
+                    .child(row)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     /// Move only a standalone relay terminal's row, and only while its
     /// owner actually has a Machines group. Mixed tabs remain navigable.
     pub(super) fn tab_lists_under_machine(&self, tab: &TabState, cx: &App) -> bool {
@@ -132,6 +283,20 @@ impl Workspace {
                 let open = open_terminals
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
+                // The panes of a split tab of this machine nest under its
+                // session's row while that row is drawn; its shells don't
+                // list again on their own.
+                let shown: Vec<String> = sessions
+                    .iter()
+                    .filter(|session| self.session_row_shown(&machine.saved, session, &query, cx))
+                    .map(|session| session.id.clone())
+                    .collect();
+                let nested: Vec<PaneId> = sessions
+                    .iter()
+                    .filter(|session| shown.contains(&session.id))
+                    .filter_map(|session| self.split_session_tab(fingerprint, &session.id, cx))
+                    .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
+                    .collect();
                 let detached: Vec<_> = machine
                     .terminals
                     .iter()
@@ -147,13 +312,17 @@ impl Workspace {
                     sessions,
                     open: open
                         .iter()
+                        .filter(|(pane, _)| !nested.contains(pane))
                         .map(|(pane, _)| (*pane, self.pane_title(*pane)))
                         .collect(),
                     detached,
                 };
                 (named
                     || self.machine_spaces.named_on(fingerprint, found)
-                    || !listing.clone().matching(found).is_empty()
+                    || !listing
+                        .clone()
+                        .matching(found, |session| shown.contains(&session.id))
+                        .is_empty()
                     || machine
                         .bots
                         .listed
@@ -301,25 +470,31 @@ impl Workspace {
                 let mut nested = Self::indent_guide();
                 for (m, session) in group.sessions.into_iter().enumerate() {
                     let at = session.at(&saved);
-                    nested = nested.child(self.remote_session_row(
-                        format!("{ix}-{n}-{m}"),
-                        at,
-                        session.status,
-                        None,
-                        cx,
-                    ));
+                    let split = self.split_session_rows(&at.machine, &at.session, cx);
+                    nested = nested
+                        .child(self.remote_session_row(
+                            format!("{ix}-{n}-{m}"),
+                            at,
+                            session.status,
+                            None,
+                            cx,
+                        ))
+                        .children(split);
                 }
                 guide = guide.child(nested);
             }
             for (n, session) in loose.into_iter().enumerate() {
                 let at = session.at(&saved);
-                guide = guide.child(self.remote_session_row(
-                    format!("{ix}-loose-{n}"),
-                    at,
-                    session.status,
-                    None,
-                    cx,
-                ));
+                let split = self.split_session_rows(&at.machine, &at.session, cx);
+                guide = guide
+                    .child(self.remote_session_row(
+                        format!("{ix}-loose-{n}"),
+                        at,
+                        session.status,
+                        None,
+                        cx,
+                    ))
+                    .children(split);
             }
             for (pane, title) in open {
                 guide = guide.child(self.open_terminal_row(pane, title, cx));
@@ -374,27 +549,38 @@ impl Workspace {
             None => d,
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            let attach = this.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
-                if !terminal.can_reattach() {
-                    return None;
-                }
-                remote::get(cx)?
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
-                    .terminals
-                    .as_ref()?
-                    .iter()
-                    .find(|info| terminal.follows_terminal(owner, &info.terminal))
-                    .map(|info| (owner.to_owned(), info.terminal.clone()))
-            });
-            if let Some((owner, id)) = attach {
-                this.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
-            } else {
-                this.reveal_pane(pane, window, cx);
-            }
+            this.reveal_or_reattach(pane, window, cx);
         }))
         .test_support()
+    }
+
+    /// Shows pane `pane`, or attaches it again when it is a relay terminal
+    /// whose connection dropped and its machine still lists it.
+    pub(super) fn reveal_or_reattach(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let attach = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
+            if !terminal.can_reattach() {
+                return None;
+            }
+            remote::get(cx)?
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
+                .terminals
+                .as_ref()?
+                .iter()
+                .find(|info| terminal.follows_terminal(owner, &info.terminal))
+                .map(|info| (owner.to_owned(), info.terminal.clone()))
+        });
+        if let Some((owner, id)) = attach {
+            self.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
+        } else {
+            self.reveal_pane(pane, window, cx);
+        }
     }
 
     /// This machine's sessions no tab holds, each with where it lists, in
@@ -674,8 +860,8 @@ impl Workspace {
         // its sessions, whose row has it then.
         let selected = self.selected_machine.as_deref() == Some(saved.fingerprint.as_str())
             && self
-                .shown_remote(cx)
-                .is_none_or(|at| at.machine != saved.fingerprint);
+                .shown_machine(cx)
+                .is_none_or(|machine| machine != saved.fingerprint);
         let tip: SharedString = match why {
             Some(why) => format!("{} · {status} · {address}\n{why}", saved.name),
             None => format!("{} · {status} · {address}", saved.name),
@@ -1069,10 +1255,9 @@ impl Workspace {
             )
     }
 
-    /// The remote session the tab shown follows, if it does.
-    fn shown_remote(&self, cx: &App) -> Option<SessionRef> {
-        let pane = self.panes.get(&self.focused_pane()?)?;
-        pane.session.as_ref()?.read(cx).remote_session().cloned()
+    /// The other machine the tab shown lists under, if it does.
+    fn shown_machine(&self, cx: &App) -> Option<String> {
+        self.tab_machine(&self.tab()?.state, cx)
     }
 
     /// One of a machine's sessions as a 26 px row: bright while a tab
@@ -2535,6 +2720,327 @@ pub(super) mod launcher_tests {
             next_record(&mut cx, &relay),
             json!({"type":"terminal_open", "id":"open", "cwd":"/srv/box",
                 "rows":24, "cols":80})
+        );
+    }
+
+    /// A tab of another machine split with a shell of that same machine
+    /// stays under it, its panes nested under its session there, whichever
+    /// pane is focused; one that also holds a pane of this computer lists
+    /// under its workspace while that pane is focused, as before.
+    #[gpui_kit::test]
+    fn a_split_tab_of_one_machine_lists_under_it(cx: &mut TestAppContext) {
+        split_tab_of_one_machine_lists_under_it(cx, None);
+    }
+
+    /// The same, for a session its machine lists in a folder group.
+    #[gpui_kit::test]
+    fn a_split_tab_of_one_machine_lists_under_its_folder(cx: &mut TestAppContext) {
+        split_tab_of_one_machine_lists_under_it(cx, Some("/home/me/app"));
+    }
+
+    fn split_tab_of_one_machine_lists_under_it(cx: &mut TestAppContext, cwd: Option<&str>) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-split-tab-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("app".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let mut app = SessionInfo::named("s1", "app");
+        app.cwd = cwd.map(str::to_owned);
+        let (studio, _hello, _follower) = studio_with_terminals(&mut cx, &dir, vec![app]);
+        let (desktop, _shell) = relay_pair();
+        let (agent, shell, tab) = cx.update(|window, cx| {
+            // The relay lists the split tab's shell among its own.
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/home/me".into(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                let at = SessionRef {
+                    machine: studio.fingerprint.clone(),
+                    machine_name: studio.name.clone(),
+                    session: "s1".into(),
+                    title: "app".into(),
+                };
+                ws.on_open_remote_session(&OpenSession(at), window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let (fingerprint, title) = (studio.fingerprint.clone(), "studio".into());
+                ws.show_relay_terminal(fingerprint, title, terminal, Some(agent), window, cx);
+                (agent, ws.focused_pane().unwrap(), ws.tab().unwrap().id)
+            })
+        });
+        for focused in [shell, agent] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.reveal_pane(focused, window, cx))
+            });
+            redraw_until(&mut cx, |cx| {
+                cx.debug_bounds("sidebar-machine-split-pane").is_some()
+            });
+            workspace.read_with(&cx, |ws, cx| {
+                assert_eq!(ws.pane_location(shell), ws.pane_location(agent));
+                assert!(
+                    !ws.sidebar_tabs(ws.current, cx).iter().any(|t| t.id == tab),
+                    "split tab of studio listed under Workspaces"
+                );
+                assert_eq!(ws.accordion_tab_count(ws.current, cx), 0);
+                assert_eq!(ws.selected_machine.as_deref(), Some("SHA256:studio"));
+            });
+            assert!(cx.debug_bounds("sidebar-tab-0-0").is_none());
+            assert!(
+                cx.debug_bounds("open-relay-terminal").is_none(),
+                "the split tab's shell also listed on its own"
+            );
+            assert!(
+                cx.debug_bounds("detached-relay-terminal").is_none(),
+                "the split tab's shell also listed detached"
+            );
+        }
+
+        // A pane of this computer beside them: focused, the tab lists under
+        // its workspace, as it did.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let root = ws.root();
+                ws.tile(Some((PaneKind::Terminal, root)), window, cx);
+            })
+        });
+        redraw_until(&mut cx, |cx| cx.debug_bounds("sidebar-tab-0-0").is_some());
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.sidebar_tabs(ws.current, cx).iter().any(|t| t.id == tab));
+        });
+    }
+
+    /// A disconnected shell nested under its machine's session attaches
+    /// again on click, as its standalone row does, instead of only showing
+    /// its old screen.
+    #[gpui_kit::test]
+    fn a_split_tabs_disconnected_shell_reattaches_on_click(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-split-reattach-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("app".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (studio, hello, _follower) =
+            studio_with_terminals(&mut cx, &dir, vec![SessionInfo::named("s1", "app")]);
+        let (desktop, shell_peer) = relay_pair();
+        let (shell, view) = cx.update(|window, cx| {
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/home/me".into(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                let at = SessionRef {
+                    machine: studio.fingerprint.clone(),
+                    machine_name: studio.name.clone(),
+                    session: "s1".into(),
+                    title: "app".into(),
+                };
+                ws.on_open_remote_session(&OpenSession(at), window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let (fingerprint, title) = (studio.fingerprint.clone(), "studio".into());
+                ws.show_relay_terminal(fingerprint, title, terminal, Some(agent), window, cx);
+                let shell = ws.focused_pane().unwrap();
+                let view = ws.panes[&shell].terminal_view().unwrap();
+                ws.reveal_pane(agent, window, cx);
+                (shell, view)
+            })
+        });
+        drop(shell_peer);
+        redraw_until(&mut cx, |cx| view.read_with(cx, |v, _| v.can_reattach()));
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("sidebar-machine-split-pane").is_some()
+        });
+        let view = view.entity_id();
+        let relay = queue_terminal(&mut cx, &hello);
+        // Several nested rows share the selector; its bounds are the last
+        // one's, the shell's.
+        let at = cx
+            .debug_bounds("sidebar-machine-split-pane")
+            .unwrap()
+            .center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.panes[&shell].item.view.entity_id(), view);
+            assert!(
+                cx.global::<remote::TestTerminalConnections>().0.is_empty(),
+                "clicking the disconnected nested shell revealed stale scrollback instead of attaching"
+            );
+        });
+        assert_eq!(
+            next_record(&mut cx, &relay),
+            json!({"type":"terminal_attach", "id":"attach", "terminal":"shell"})
+        );
+    }
+
+    /// Studio's session `s1` (`app`, running in `cwd`; listed by studio
+    /// when `listed`) split with its shell `build-shell`, in a workspace of
+    /// this computer named `local`; with `machine_space`, studio also has a
+    /// workspace named `storefront` at that folder.
+    #[allow(clippy::type_complexity)]
+    fn studio_split_tab(
+        cx: &mut TestAppContext,
+        listed: bool,
+        cwd: &str,
+        machine_space: Option<&str>,
+    ) -> (
+        Scratch,
+        gpui_kit::Entity<crate::features::workspace::Workspace>,
+        VisualTestContext,
+        usize,
+        (Connection, Connection),
+    ) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-split-search-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("local".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let mut app = SessionInfo::named("s1", "app");
+        app.cwd = Some(cwd.to_owned());
+        let sessions = if listed { vec![app] } else { Vec::new() };
+        let (studio, _hello, follower) = studio_with_terminals(&mut cx, &dir, sessions);
+        let (desktop, shell) = relay_pair();
+        let tab = cx.update(|window, cx| {
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: cwd.to_owned(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                if let Some(root) = machine_space {
+                    // Named apart from its folder: only its name matches.
+                    ws.machine_spaces.add(&studio.fingerprint, root);
+                    ws.machine_spaces.list.last_mut().unwrap().name = "storefront".into();
+                }
+                let at = SessionRef {
+                    machine: studio.fingerprint.clone(),
+                    machine_name: studio.name.clone(),
+                    session: "s1".into(),
+                    title: "app".into(),
+                };
+                ws.on_open_remote_session(&OpenSession(at), window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let (fingerprint, title) = (studio.fingerprint.clone(), "build-shell".into());
+                ws.show_relay_terminal(fingerprint, title, terminal, Some(agent), window, cx);
+                ws.tab().unwrap().id
+            })
+        });
+        (dir, workspace, cx, tab, (follower, shell))
+    }
+
+    fn search(
+        workspace: &gpui_kit::Entity<crate::features::workspace::Workspace>,
+        cx: &mut VisualTestContext,
+        text: &str,
+    ) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value(text, window, cx))
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// A split tab whose session its machine doesn't list has no row to
+    /// nest under there, so it keeps its row under its workspace.
+    #[gpui_kit::test]
+    fn a_split_tab_of_an_unlisted_session_stays_under_its_workspace(cx: &mut TestAppContext) {
+        let (_dir, workspace, mut cx, tab, _peers) =
+            studio_split_tab(cx, false, "/home/me/app", None);
+        search(&workspace, &mut cx, "");
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.sidebar_tabs(ws.current, cx).iter().any(|t| t.id == tab),
+                "the split tab of an unlisted session left every list"
+            );
+        });
+    }
+
+    /// Searching for this computer's workspace keeps its split tab of
+    /// another machine whose session's row the search hides.
+    #[gpui_kit::test]
+    fn a_search_for_the_workspace_keeps_its_split_machine_tab(cx: &mut TestAppContext) {
+        let (_dir, workspace, mut cx, tab, _peers) =
+            studio_split_tab(cx, true, "/home/me/app", None);
+        search(&workspace, &mut cx, "loca");
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.visible_tabs(ws.current, cx).iter().any(|t| t.id == tab),
+                "searching for its workspace hid the split tab"
+            );
+        });
+    }
+
+    /// Searching for a nested pane's title shows the session's row with
+    /// the tab's panes nested, and the shell not again on its own.
+    #[gpui_kit::test]
+    fn a_search_for_a_nested_pane_keeps_its_session_row(cx: &mut TestAppContext) {
+        let (_dir, _workspace, mut cx, _tab, _peers) =
+            studio_split_tab(cx, true, "/home/me/app", None);
+        search(&_workspace, &mut cx, "build-sh");
+        assert!(
+            cx.debug_bounds("sidebar-machine-split-pane").is_some(),
+            "searching for a nested pane's title hid its session's row"
+        );
+        assert!(cx.debug_bounds("open-relay-terminal").is_none());
+    }
+
+    /// Searching for a machine workspace's name lists its split tab's
+    /// shell once: nested under its session.
+    #[gpui_kit::test]
+    fn a_search_for_a_machine_workspace_lists_its_split_shell_once(cx: &mut TestAppContext) {
+        let (_dir, workspace, mut cx, _tab, _peers) =
+            studio_split_tab(cx, true, "/srv/shop", Some("/srv/shop"));
+        search(&workspace, &mut cx, "storef");
+        assert!(cx.debug_bounds("sidebar-machine-split-pane").is_some());
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split tab's shell listed twice"
         );
     }
 
