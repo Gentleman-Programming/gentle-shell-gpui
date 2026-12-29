@@ -421,7 +421,7 @@ fn an_agents_board_is_still_edited(cx: &mut TestAppContext) {
     click(cx, "genui-card-b");
     cx.simulate_keystrokes("backspace");
     assert_eq!(pending(&host, cx), 3, "deleted by a key");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(pending(&host, cx), 2, "undone");
     let card = bounds(cx, "genui-card-c").center();
     let done = bounds(cx, "genui-column-done").center();
