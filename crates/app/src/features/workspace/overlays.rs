@@ -1153,18 +1153,10 @@ impl Workspace {
             .panes
             .iter()
             .filter_map(|(id, pane)| match &pane.session {
-                Some(session) => {
-                    let file = {
-                        let agent = session.read(cx);
-                        agent
-                            .session_file()
-                            .or_else(|| agent.launching_session().cloned())
-                    };
-                    file.map(|file| {
-                        let session = Some(session.clone());
-                        (SessionKey::Pane(*id), OpenTab { file, session })
-                    })
-                }
+                Some(session) => session.read(cx).conversation_file().map(|file| {
+                    let session = Some(session.clone());
+                    (SessionKey::Pane(*id), OpenTab { file, session })
+                }),
                 None => pane.session_file.clone().map(|file| {
                     let session = None;
                     (SessionKey::Pane(*id), OpenTab { file, session })

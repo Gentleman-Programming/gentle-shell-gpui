@@ -1739,10 +1739,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// While a resume is launching, the tab exposes the conversation it is
-    /// launching separately from `session_file` (which is still empty after
-    /// `pending_session` is taken); the launch identity clears once the launch
-    /// succeeds and `session_file` takes over.
+    /// While a resume is launching, `conversation_file` names what it resumes
+    /// (`session_file` is still empty after `pending_session` is taken); the
+    /// launch identity clears once the launch succeeds and `session_file`
+    /// takes over.
     #[cfg(unix)]
     #[gpui::test]
     fn a_resuming_tab_keeps_its_launching_session_until_the_launch_ends(
@@ -1758,7 +1758,7 @@ mod tests {
             view.backend.pending_session = Some(conversation.clone());
             view.start(window, cx);
             assert_eq!(view.session_file(), None);
-            assert_eq!(view.launching_session(), Some(&conversation));
+            assert_eq!(view.conversation_file(), Some(conversation.clone()));
         });
         let started = within(|| {
             cx.run_until_parked();
@@ -1767,20 +1767,20 @@ mod tests {
         assert!(started, "the resuming tab never started");
         view.read_with(cx, |view, _| {
             assert_eq!(view.session_file(), Some(conversation.clone()));
-            assert_eq!(view.launching_session(), None);
+            assert_eq!(view.backend.launching_session, None);
         });
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A resume launch abandoned without finishing (its task dropped, the
-    /// backend not running) no longer reports the conversation as launching,
-    /// so the open-tab checks don't count a tab that never launched it. A
-    /// `shutdown_backend` during the launch does not abandon it: it only stops
-    /// a running backend, and the launch still ends on its own.
+    /// backend not running) leaves the tab on its conversation, which Try
+    /// again resumes. A `shutdown_backend` during the launch does not abandon
+    /// it: it only stops a running backend, and the launch still ends on its
+    /// own.
     #[cfg(unix)]
     #[gpui::test]
-    fn an_abandoned_resume_launch_stops_reporting_its_session(cx: &mut gpui::TestAppContext) {
+    fn an_abandoned_resume_launch_keeps_its_session(cx: &mut gpui::TestAppContext) {
         use super::BackendStatus;
 
         let dir = temp_dir("launch-abandoned");
@@ -1792,22 +1792,22 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.backend.pending_session = Some(conversation.clone());
             view.start(window, cx);
-            assert_eq!(view.launching_session(), Some(&conversation));
+            assert_eq!(view.conversation_file(), Some(conversation.clone()));
             assert!(!view.shutdown_backend(), "nothing runs yet to shut down");
-            assert_eq!(view.launching_session(), Some(&conversation));
+            assert_eq!(view.conversation_file(), Some(conversation.clone()));
             // The launch task goes and the tab is left with no backend.
             view._io = gpui_kit::Task::ready(());
             view.backend.status = BackendStatus::Exited(None);
-            assert_eq!(view.launching_session(), None);
+            assert_eq!(view.conversation_file(), Some(conversation.clone()));
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A failed startup clears the launch identity too, so a session that
-    /// failed to launch does not stay blocked as open in its tab.
+    /// A failed startup keeps the conversation too: the tab says why, and Try
+    /// again resumes it. Opened meanwhile from Sessions, it shows this tab.
     #[cfg(unix)]
     #[gpui::test]
-    fn a_failed_resume_launch_clears_its_launching_session(cx: &mut gpui::TestAppContext) {
+    fn a_failed_resume_launch_keeps_its_session(cx: &mut gpui::TestAppContext) {
         use super::BackendStatus;
 
         let dir = temp_dir("launch-fail");
@@ -1819,7 +1819,6 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.backend.pending_session = Some(conversation.clone());
             view.start(window, cx);
-            assert_eq!(view.launching_session(), Some(&conversation));
         });
         let failed = within(|| {
             cx.run_until_parked();
@@ -1829,7 +1828,7 @@ mod tests {
         });
         assert!(failed, "the tab with a missing launcher did not fail");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.launching_session(), None);
+            assert_eq!(view.conversation_file(), Some(conversation.clone()));
             assert_eq!(view.session_file(), None);
         });
         std::fs::remove_dir_all(&dir).unwrap();

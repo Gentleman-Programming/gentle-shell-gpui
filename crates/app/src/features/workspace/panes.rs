@@ -304,7 +304,7 @@ impl Workspace {
             SessionEvent::ChromeChanged => {
                 let (file, conversation) = {
                     let session = session.read(cx);
-                    (session.session_file(), session.conversation())
+                    (session.conversation_file(), session.conversation())
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
@@ -3045,6 +3045,12 @@ mod tests {
             cx.run_until_parked();
         }
         workspace.read_with(cx, |workspace, cx| {
+            // Opened from Sessions it shows this tab, not a second one on it.
+            let open = workspace.open_conversations(cx);
+            let open: Vec<_> = open.into_iter().map(|tab| Some(tab.file)).collect();
+            assert_eq!(open, [expected.session.clone()]);
+            // What a canvas saves of its agent's.
+            assert_eq!(workspace.panes[&id].session_file, expected.session);
             assert_eq!(workspace.saved_pane(id, cx), Some(expected));
         });
         std::fs::remove_dir_all(&root).unwrap();
