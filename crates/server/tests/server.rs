@@ -11849,11 +11849,32 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
             "{phone_lines}\
              Links to this machine's pages are not available: Tailscale Serve reaches the gateway they open through by a route \
              that isn't its alone over private HTTPS (another path on its port, plain HTTP, \
-             Funnel or a foreground `tailscale serve`), or its configuration can't be read. \
+             or Funnel), or its configuration can't be read. \
              Look for it in `tailscale serve status`, turn it off (`tailscale serve \
              --https=<port> off`), then run `gentle-shell-server phone-url` again.\n"
         )
     );
+    // A foreground `tailscale serve` on another port changes nothing; on the
+    // gateway's, it is what is in the way, not the gateway's route.
+    let mut aside = published.clone();
+    aside["Foreground"] = json!({"abc": {"TCP": {"8443": {"HTTPS": true}}}});
+    std::fs::write(&serve, aside.to_string()).unwrap();
+    assert_eq!(
+        said_by(phone_url()),
+        format!(
+            "{phone_lines}\
+             Links to this machine's pages open at https://box.tail1234.ts.net:9443. \
+             `gentle-shell-server link PORT [PATH]` makes one.\n{}",
+            others(8444)
+        )
+    );
+    aside["Foreground"] = json!({"abc": {"TCP": {"9443": {"HTTPS": true}}}});
+    std::fs::write(&serve, aside.to_string()).unwrap();
+    let covered = "Links to this machine's pages are not available: a foreground `tailscale \
+                   serve` (one without --bg, running in some terminal) has HTTPS port 9443, the \
+                   one they open on. Stop that one, then run `gentle-shell-server phone-url` \
+                   again; leave the routes `tailscale serve status` lists besides it as they are.";
+    assert_eq!(said_by(phone_url()), format!("{phone_lines}{covered}\n"));
     std::fs::remove_file(scratch.0.join("serve.json")).unwrap();
     let said = status();
     assert!(

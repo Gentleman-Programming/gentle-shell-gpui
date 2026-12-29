@@ -91,7 +91,8 @@ pub fn use_installed_path() {
 }
 
 /// The files the server may have open: the links gateway alone takes some 8
-/// for each of the 128 connections of its 4 ports. A program starts with 256
+/// for each of the 128 connections of its 4 ports, and one for each of the 384
+/// that wait at each. A program starts with 256
 /// on macOS, 1024 on Linux.
 #[cfg(unix)]
 const OPEN_FILES: libc::rlim_t = 8192;
@@ -555,7 +556,7 @@ fn links_text(proxy: &WebProxy, listeners: &[u16]) -> String {
             urls.join(", ")
         )
     };
-    if urls.is_empty() && routes[0] == GatewayRoute::Unsafe {
+    if urls.is_empty() && routes[0].command(listeners[0]).is_none() {
         return text;
     }
     let commands: String = others
@@ -570,11 +571,16 @@ fn links_text(proxy: &WebProxy, listeners: &[u16]) -> String {
         ));
     }
     for (listener, route) in others {
-        if *route == GatewayRoute::Unsafe {
-            text.push_str(&format!(
+        match route {
+            GatewayRoute::Unsafe => text.push_str(&format!(
                 "\nNot used for links: Tailscale Serve reaches port {listener} by a route that \
                  isn't its alone over private HTTPS; look for it in `tailscale serve status`"
-            ));
+            )),
+            GatewayRoute::Foreground { https } => text.push_str(&format!(
+                "\nNot used for links: a foreground `tailscale serve` has HTTPS port {https}, \
+                 the one port {listener} opens on, until it stops"
+            )),
+            GatewayRoute::Published { .. } | GatewayRoute::Missing { .. } => {}
         }
     }
     text
@@ -657,6 +663,14 @@ fn hosts_of<'a>(proxy: &'a WebProxy, listeners: &[u16]) -> Vec<(u16, &'a str)> {
 /// What to do for the gateway on `listener` to be published, `route` being
 /// none that can be used.
 fn unpublished(route: &GatewayRoute, listener: u16) -> String {
+    if let GatewayRoute::Foreground { https } = route {
+        return format!(
+            "Links to this machine's pages are not available: a foreground `tailscale serve` \
+             (one without --bg, running in some terminal) has HTTPS port {https}, the one they \
+             open on. Stop that one, then run `gentle-shell-server phone-url` again; leave the \
+             routes `tailscale serve status` lists besides it as they are."
+        );
+    }
     match route.command(listener) {
         Some(command) => format!(
             "For links to this machine's pages (what your projects and agents serve), \
@@ -665,7 +679,7 @@ fn unpublished(route: &GatewayRoute, listener: u16) -> String {
         None => {
             "Links to this machine's pages are not available: Tailscale Serve reaches \
              the gateway they open through by a route that isn't its alone over private HTTPS (another path on its port, \
-             plain HTTP, Funnel or a foreground `tailscale serve`), or its configuration \
+             plain HTTP, or Funnel), or its configuration \
              can't be read. Look for it in `tailscale serve status`, turn it off \
              (`tailscale serve --https=<port> off`), then run `gentle-shell-server \
              phone-url` again."

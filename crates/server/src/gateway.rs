@@ -103,7 +103,8 @@
 //! [`COOKIE`] of their own for a path of theirs, which the browser would
 //! send first: they can't sign it. A request
 //! that names an `Origin` other than the gateway's own as the browser sees
-//! it (the scheme `X-Forwarded-Proto` says, else `http`, and its `Host`)
+//! it (the scheme `X-Forwarded-Proto` says, else `http`, and its `Host`; or
+//! `null` when the browser says `Sec-Fetch-Site: same-origin`)
 //! gets 403, a WebSocket's too; so does one the browser says another origin
 //! made (`Sec-Fetch-Site`), a page at another listener's address too, which is
 //! the same site and gets its cookies sent, but for a whole page opened from
@@ -116,13 +117,14 @@
 //!
 //! Limits: [`CONNECTIONS`] at once on each of its ports, apart from phone
 //! access's, so a page that uses up its own leaves the others theirs: one more
+//! waits its turn, and only past [`WAITING`] of those, or [`WAIT`],
 //! gets 503 with `Retry-After: 1` and is closed (past [`REFUSING`] such
 //! answers under way, closed at once), and the server's log says so once
 //! for each burst, which ends only once a connection is taken with at most
 //! [`REARM`] open; a request's head within phone access's read deadline (a
 //! later one on a kept connection begins within [`KEEP_IDLE`]), with as
-//! many headers and bytes (431 past them), and a target whose
-//! escapes decode as UTF-8 (400 otherwise); a body whose length can't be
+//! many headers and bytes (431 past them); a target goes on byte for byte,
+//! but one of the gateway's own must decode as UTF-8 (400 otherwise); a body whose length can't be
 //! told (both framings, another coding, differing lengths) gets 400, and an
 //! upgrade carries none; the dev server reached within [`CONNECT_DEADLINE`]
 //! on `127.0.0.1` or `::1`, answering HTTP/1.x with a head of at most
@@ -427,8 +429,17 @@ const LINKS: usize = 64;
 /// included.
 const CONNECTIONS: usize = 128;
 
-/// The most connections past [`CONNECTIONS`] being told so (503) at once;
-/// more are closed at once.
+/// The most connections past [`CONNECTIONS`] that wait for one to end at
+/// each of its ports: with those, two browsers with the 250 requests at once
+/// that Go's HTTP/2, `tailscale serve`'s, lets each make, a connection for
+/// each.
+const WAITING: usize = 384;
+
+/// How long one waits; then, or past [`WAITING`], it is told so (503).
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The most connections being told so at once; one more waits for that, or,
+/// past [`WAITING`], is closed at once.
 const REFUSING: usize = 16;
 
 /// The connections open at or below which a connection taken ends a burst
@@ -1342,7 +1353,9 @@ fn watch(watched: &Watch, cut: &dyn Fn(), deadline: Duration, tick: Duration) {
             Err(error) if !nothing_yet(&error) => {}
             // What it sent, unread: there; looked at again in a while.
             Ok(_) => {
-                std::thread::sleep(tick);
+                let state = watched.state.lock().unwrap();
+                let going = |state: &mut Watched| !state.over;
+                drop(watched.changed.wait_timeout_while(state, tick, going));
                 continue;
             }
             // Nothing within the tick: still there.
@@ -1355,9 +1368,12 @@ fn watch(watched: &Watch, cut: &dyn Fn(), deadline: Duration, tick: Duration) {
     }
 }
 
-/// How the gateway stands past its cap, [`CONNECTIONS`].
+/// How a port of the gateway stands past its cap, [`CONNECTIONS`].
 #[derive(Default)]
 struct Busy {
+    /// The connections waiting for another to end, the oldest first, each
+    /// since when.
+    waiting: Mutex<VecDeque<(TcpStream, SocketAddr, Instant)>>,
     /// The connections past it being told so.
     refusing: Arc<AtomicUsize>,
     /// Whether this burst past it was logged: until a connection is taken
@@ -1366,14 +1382,14 @@ struct Busy {
 }
 
 impl Busy {
-    /// Tell `client`, one connection past the cap, to come back in a
+    /// Tell `client`, whose turn didn't come, to come back in a
     /// second, on a thread of its own; past [`REFUSING`] of those under
     /// way, close it at once. Only the first of a burst is logged.
     fn refuse(&self, client: TcpStream) {
         if !self.said.swap(true, Ordering::SeqCst) {
             eprintln!(
-                "preview gateway: busy, {CONNECTIONS} connections at once: answering 503 \
-                 until one ends"
+                "preview gateway: busy, {CONNECTIONS} connections at once and none ended for \
+                 those that wait: answering 503 until one ends"
             );
         }
         let slot = Slot(self.refusing.clone());
@@ -1446,6 +1462,10 @@ fn request_line(client: &mut TcpStream) -> Vec<u8> {
     came
 }
 
+/// Take `listener`'s connections and serve them in the order they came, at
+/// most [`CONNECTIONS`] at once with those of the port's other listener
+/// (`open`, `busy`): one more waits its turn for up to [`WAIT`], on no thread
+/// of its own.
 fn accept(
     listener: &Listener,
     gate: &Arc<Gate>,
@@ -1454,31 +1474,74 @@ fn accept(
     busy: &Busy,
     spliced: &Arc<Spliced>,
 ) {
+    let wait = limit("WAIT", WAIT);
     while !stop.load(Ordering::SeqCst) {
-        let Ok((socket, peer)) = listener.0.accept() else {
-            std::thread::sleep(web::ACCEPT_PAUSE);
-            continue;
+        let came = listener.0.accept();
+        let mut waiting = busy.waiting.lock().unwrap();
+        let quiet = match came {
+            Ok((socket, peer)) => {
+                waiting.push_back((socket, peer, Instant::now()));
+                None
+            }
+            Err(error) => Some(error),
         };
-        // Past the cap, told so.
-        let slot = Slot(open.clone());
-        let before = open.fetch_add(1, Ordering::SeqCst);
-        if before >= CONNECTIONS {
-            drop(slot);
+        // Only added to under the lock.
+        while open.load(Ordering::SeqCst) < CONNECTIONS
+            && let Some((socket, peer, _)) = waiting.pop_front()
+        {
+            let slot = Slot(open.clone());
+            busy.taken(open.fetch_add(1, Ordering::SeqCst) + 1);
+            if socket.set_nonblocking(false).is_err() {
+                continue;
+            }
+            let (gate, stop, spliced) = (gate.clone(), stop.clone(), spliced.clone());
+            let _ = std::thread::Builder::new()
+                .name("gateway-request".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    serve(socket, peer, &gate, &stop, &spliced);
+                });
+        }
+        if waiting.len() > WAITING
+            && let Some((socket, ..)) = waiting.pop_back()
+        {
             busy.refuse(socket);
-            continue;
         }
-        busy.taken(before + 1);
-        if socket.set_nonblocking(false).is_err() {
-            continue;
+        while busy.refusing.load(Ordering::SeqCst) < REFUSING
+            && let Some((socket, ..)) = waiting.pop_front_if(|(.., since)| since.elapsed() >= wait)
+        {
+            busy.refuse(socket);
         }
-        let (gate, stop, spliced) = (gate.clone(), stop.clone(), spliced.clone());
-        let _ = std::thread::Builder::new()
-            .name("gateway-request".into())
-            .spawn(move || {
-                let _slot = slot;
-                serve(socket, peer, &gate, &stop, &spliced);
-            });
+        drop(waiting);
+        if let Some(error) = quiet {
+            until_one_comes(&listener.0, &error);
+        }
     }
+}
+
+/// Wait for a connection to `listener`, which had none as `error` says, for
+/// [`web::ACCEPT_PAUSE`] at most, and no longer than it takes one to come: the
+/// system keeps only 128 not taken yet and refuses the rest, fewer than a page
+/// opens at once.
+fn until_one_comes(listener: &TcpListener, error: &std::io::Error) {
+    #[cfg(unix)]
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        use std::os::fd::AsRawFd as _;
+        let mut coming = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pause = web::ACCEPT_PAUSE.as_millis() as libc::c_int;
+        // SAFETY: one initialized pollfd, of a listener open throughout.
+        if unsafe { libc::poll(&mut coming, 1, pause) } >= 0 {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (listener, error);
+    // Any other error would come back at once.
+    std::thread::sleep(web::ACCEPT_PAUSE);
 }
 
 /// Answer with the status and why, as JSON.
@@ -1688,8 +1751,10 @@ fn answer(
     let request = &request;
     if let Err(why) = gate.door.admit(peer.ip(), request) {
         eprintln!(
-            "preview gateway: refused {} {}: {why}",
-            request.method, request.path
+            "preview gateway: refused {} {}: {}",
+            web::for_log(&request.method),
+            web::for_log(&request.path),
+            web::for_log(&why)
         );
         turn_away(client, &request.target, (Reason::NotLetIn, why));
         return Next::Close(None);
@@ -1716,6 +1781,14 @@ fn answer(
             failed(client, (404, "not found".into()));
         }
         None => return proxy(client, request, rest, persistent, gate, stop, spliced),
+        // A page's goes on as sent: only its own need it read.
+        Some(_) if request.undecoded => {
+            turn_away(
+                client,
+                &request.target,
+                (Reason::Request, web::BAD_TARGET.into()),
+            );
+        }
         Some(_) if request.method != "GET" => {
             let why = "that method is not served there".to_string();
             turn_away(client, &request.target, (Reason::Method, why));
@@ -1882,8 +1955,11 @@ fn from_elsewhere(request: &Request) -> bool {
 
 /// Whether `request`, when it names an `Origin`, comes from a page of the
 /// gateway itself as the browser sees it: `scheme` ([`Gate::scheme`]) and
-/// its `Host`. Nor from a page of another origin, which another listener's is,
-/// on the same site ([`from_elsewhere`]).
+/// its `Host`; or `null`, which a page that hides its address
+/// (`Referrer-Policy: no-referrer`) sends of its own forms too, when the
+/// browser says it is the same origin: a sandboxed frame's never is. Nor from
+/// a page of another origin, which another listener's is, on the same site
+/// ([`from_elsewhere`]).
 fn same_origin(request: &Request, scheme: &str) -> Result<(), String> {
     let refused = || Err(NOT_ITS_OWN.to_string());
     if from_elsewhere(request) {
@@ -1893,10 +1969,12 @@ fn same_origin(request: &Request, scheme: &str) -> Result<(), String> {
         return Ok(());
     };
     let host = request.header("host").unwrap_or_default().trim();
-    if !host.is_empty()
-        && origin
-            .trim()
-            .eq_ignore_ascii_case(&format!("{scheme}://{host}"))
+    let hidden = origin.trim() == "null" && says(request, "sec-fetch-site", "same-origin");
+    if hidden
+        || !host.is_empty()
+            && origin
+                .trim()
+                .eq_ignore_ascii_case(&format!("{scheme}://{host}"))
     {
         Ok(())
     } else {
@@ -3230,6 +3308,20 @@ mod tests {
         thread.join().unwrap();
         drop(near);
         assert_eq!(cut(&cuts, &watched), (0, None));
+
+        // Over with the next request come already: ended at once, not a tick
+        // later, with the files it holds.
+        let (mut near, far) = pair();
+        let watched = Watch::new(far, false);
+        near.write_all(b"GET /next HTTP/1.1\r\n\r\n").unwrap();
+        std::thread::scope(|scope| {
+            let watching = scope.spawn(|| watch(&watched, &|| {}, long, Duration::from_secs(5)));
+            std::thread::sleep(tick * 3);
+            let over = Instant::now();
+            watched.over();
+            watching.join().unwrap();
+            assert!(over.elapsed() < Duration::from_secs(2), "{over:?}");
+        });
 
         // Its body being sent: not looked at; its leaving seen once sent.
         let (near, far) = pair();

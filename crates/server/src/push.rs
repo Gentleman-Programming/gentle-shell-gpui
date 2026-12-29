@@ -494,7 +494,13 @@ impl Sender {
                     eprintln!("phone access: a push subscription is gone; dropped");
                     let _ = self.store.remove(&subscription.endpoint);
                 }
-                Delivery::Failed(why) => eprintln!("phone access: could not push: {why}"),
+                // It may name the address the phone gave.
+                Delivery::Failed(why) => {
+                    eprintln!(
+                        "phone access: could not push: {}",
+                        crate::web::for_log(&why)
+                    );
+                }
             }
         }
         sent

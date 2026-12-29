@@ -1150,6 +1150,33 @@ fn the_gateway_refuses_other_sites_proxy_requests_and_binary_headers() {
         assert_eq!(status(&answer), 403, "{request}: {}", text(&answer));
     }
     upstream.untouched();
+    // `Origin: null` with nothing that says whose it is, or another's: a page
+    // of another site's form, a sandboxed frame's, one that says nothing.
+    let whole = "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+    let framed = "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n";
+    for site in ["cross-site", "same-site", "none", "same-origin, cross-site"] {
+        for how in ["", whole, framed] {
+            let request = format!(
+                "POST /form HTTP/1.1\r\n{host}{cookie}Origin: null\r\n\
+                 Sec-Fetch-Site: {site}\r\n{how}Content-Length: 2\r\n\r\nhi"
+            );
+            let answer = closed(gateway, request.as_bytes());
+            assert_eq!(status(&answer), 403, "{request}: {}", text(&answer));
+        }
+    }
+    upstream.untouched();
+    // Its own page's form, with `Referrer-Policy: no-referrer`: the browser
+    // hides its origin, and says it is the same.
+    let form = format!(
+        "POST /form HTTP/1.1\r\n{host}{cookie}Origin: null\r\n\
+         Sec-Fetch-Site: same-origin\r\n{whole}Content-Length: 2\r\n\r\nhi"
+    );
+    assert_eq!(closed(gateway, form.as_bytes()), CLOSED_ANSWER);
+    let sent = upstream.next();
+    assert!(
+        sent.contains(&format!("\r\nOrigin: http://localhost:{up}\r\n")) && sent.ends_with("hi"),
+        "{sent}"
+    );
     // Its own page, over http here or https behind tailscale serve.
     for (more, origin) in [
         (String::new(), format!("http://127.0.0.1:{gateway}")),
@@ -1189,7 +1216,8 @@ fn the_gateway_refuses_other_sites_proxy_requests_and_binary_headers() {
     upstream.untouched();
 }
 
-/// At most 128 connections at once: one more is told so, 503 with
+/// At most 128 connections at once: one more that waited its turn for
+/// nothing (300 ms here) is told so, 503 with
 /// `Retry-After: 1`, and closed, and the server's log says so once per
 /// burst, not once per connection: one connection taken while still at the
 /// cap (one left, another came) is the same burst; only back to at most 112
@@ -1197,7 +1225,9 @@ fn the_gateway_refuses_other_sites_proxy_requests_and_binary_headers() {
 #[test]
 fn the_gateway_caps_its_connections() {
     let scratch = Scratch::new("gwcap");
-    let (_client, gateway) = serve_local(&scratch);
+    let gateway = free_port();
+    let wait = [("GENTLE_SHELL_SERVER_TEST_GATEWAY_WAIT_MS", "300".into())];
+    let _client = serve(&scratch, free_port(), gateway, &["--web-local"], &wait);
     let get = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
     let open = format!(
         "GET /__gentle/open?code=c HTTP/1.1\r\n\
@@ -1222,8 +1252,10 @@ fn the_gateway_caps_its_connections() {
             .collect();
         std::thread::sleep(Duration::from_millis(500));
         for _ in 0..3 {
+            let asked = Instant::now();
             let answer = closed(gateway, get.as_bytes());
             assert_eq!(text(&answer), busy);
+            assert!(asked.elapsed() >= Duration::from_millis(300));
         }
         // Nor is a link's own address left on the screen then.
         assert_eq!(
@@ -1268,21 +1300,107 @@ fn the_gateway_caps_its_connections() {
     }
 }
 
-/// Each listener has a cap of its own: a page that uses up its address's
-/// leaves the others theirs.
+/// `count` connections to loopback `port`, open until it is killed, in a
+/// program of their own: a test may have only 256 files open.
+struct Held(std::process::Child);
+
+impl Held {
+    fn open(port: u16, count: usize) -> Self {
+        let script = "for ((n = 10; n < 10 + $2; n++)); do \
+             eval \"exec $n<>/dev/tcp/127.0.0.1/$1\" || exit 1; done; echo held; read -r _";
+        let mut child = Command::new("bash")
+            .args(["-c", script, "held", &port.to_string(), &count.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0u8; 5];
+        let held = child.stdout.as_mut().unwrap().read_exact(&mut said);
+        assert!(held.is_ok(), "{count} connections could not be held");
+        Self(child)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A page with more modules than its address has free places, each on a
+/// connection of its own, as `tailscale serve` opens them, and slow: all
+/// load, those past the cap once others end.
+#[test]
+fn a_page_with_more_modules_than_connections_loads_whole() {
+    const HELD: usize = 98;
+    const MODULES: usize = 90;
+    let scratch = Scratch::new("gwpage");
+    let (client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let (listener, up) = bind_free();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                if read_request(&mut socket, &mut Vec::new()).is_some() {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let _ = socket.write_all(KEEP_ALIVE_HEAD.as_bytes());
+                    let _ = socket.write_all(b"ok");
+                }
+            });
+        }
+    });
+    open_page(&client, gateway, up);
+    let _held = Held::open(gateway, HELD);
+    let request = format!(
+        "GET /module.js HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nCookie: {}\r\n\r\n",
+        cookies_of(&key, gateway, up)
+    );
+    let loading: Vec<_> = (0..MODULES)
+        .map(|_| {
+            let request = request.clone();
+            std::thread::spawn(move || {
+                let mut socket = connect(gateway);
+                socket.write_all(request.as_bytes()).unwrap();
+                read_some(&mut socket, "\r\n\r\nok")
+            })
+        })
+        .collect();
+    let failed: Vec<String> = loading
+        .into_iter()
+        .map(|module| module.join().unwrap())
+        .filter(|answer| !answer.starts_with("HTTP/1.1 200 "))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {MODULES}: {failed:?}",
+        failed.len()
+    );
+}
+
+/// Each listener has a cap of its own, and a line of its own for what waits
+/// past it: a page that uses up both at its address leaves the others theirs,
+/// and phone access and stopping go on as ever. Past the line, 503 at once.
 #[test]
 fn a_page_with_every_connection_of_its_address_leaves_the_others_theirs() {
     let scratch = Scratch::new("gwcaps");
-    let (_client, gateway) = serve_local(&scratch);
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
     let health = |listener: u16| status(&get_at(listener, "/__gentle/health", ""));
-    let _held: Vec<TcpStream> = (0..128)
-        .map(|_| TcpStream::connect(("127.0.0.1", gateway)).unwrap())
-        .collect();
-    std::thread::sleep(Duration::from_millis(500));
+    // 128 served, 384 waiting.
+    let _held: Vec<Held> = (0..4).map(|_| Held::open(gateway, 128)).collect();
+    let asked = Instant::now();
     assert_eq!(health(gateway), 503);
     for listener in gateway + 1..gateway + 4 {
         assert_eq!(health(listener), 200, "{listener}");
     }
+    assert_eq!(status(&get_at(phone, "/", "")), 404);
+    assert!(asked.elapsed() < Duration::from_secs(5), "none waited");
+    let stopping = Instant::now();
+    client.send(&relay::share_links(false)).unwrap();
+    assert_eq!(links_of(&client)["on"], false);
+    assert!(stopping.elapsed() < Duration::from_secs(5), "{stopping:?}");
+    assert!(TcpStream::connect(("127.0.0.1", gateway)).is_err());
 }
 
 /// Started where few files may be open (as macOS's 256), it takes more
@@ -4676,6 +4794,19 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
         &[&up, "docs"],
         "a link's path must be one on the page's server",
     );
+    // A foreground `tailscale serve` is in the way only on the gateway's port.
+    let serve_json = scratch.0.join("serve.json");
+    let mut served: Value = serde_json::from_slice(&std::fs::read(&serve_json).unwrap()).unwrap();
+    served["Foreground"] = json!({"abc": {"TCP": {"8443": {"HTTPS": true}}}});
+    std::fs::write(&serve_json, served.to_string()).unwrap();
+    assert!(link(&[&up]).status.success());
+    served["Foreground"] = json!({"abc": {"TCP": {"8444": {"HTTPS": true}}}});
+    std::fs::write(&serve_json, served.to_string()).unwrap();
+    refused(
+        &[&up],
+        "a foreground `tailscale serve` (one without --bg, running in some terminal) has HTTPS \
+         port 8444, the one they open on. Stop that one",
+    );
     std::fs::write(scratch.0.join("serve.json"), "{}").unwrap();
     refused(
         &[&up],
@@ -5569,4 +5700,113 @@ fn each_address_has_a_host_name_of_its_own_behind_the_owners_proxy() {
         )),
         "{printed}"
     );
+}
+
+/// A page's path and query reach its server byte for byte, also what doesn't
+/// decode; the gateway's own paths, however they are encoded, never do, and
+/// must decode, as phone access's.
+#[test]
+fn a_page_s_address_goes_on_as_it_came() {
+    let scratch = Scratch::new("gwraw");
+    let upstream = Upstream::start();
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    let key = key_of(&scratch);
+    open_page(&client, gateway, upstream.port);
+    let cookies = format!("Cookie: {}\r\n", cookies_of(&key, gateway, upstream.port));
+    for target in [
+        "/?q=50%",
+        "/?q=50%&r=%zz&s=%ff+a%20b",
+        "/100%/a%zz/%FF%fe?%",
+        "/a%2Fb/../c%2e%2E/./d;x?a[]=<\"'|\\^`{}>#h",
+        "/caf\u{e9}?q=\u{f1}",
+        "/%255F_gentle/health%",
+    ] {
+        let answer = get_at(gateway, target, &cookies);
+        assert_eq!(answer, CLOSED_ANSWER, "{target}: {}", text(&answer));
+        let sent = upstream.next();
+        assert!(
+            sent.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+            "{target}: {sent}"
+        );
+    }
+    // Its own, however written: 400 when it doesn't decode, else as ever.
+    for (target, failure) in [
+        ("/__gentle/%", 400),
+        ("/__gentle/health?q=50%", 400),
+        ("/%5f%5Fgentle%2Fhealth%zz", 400),
+        ("/%5F_gentl%65/%ff", 400),
+        ("/__gentle/health%00", 404),
+        ("//__gentle/%zz", 404),
+        ("/%2f%5f_gentle%2F%ff?%", 404),
+        ("/%5f%5Fgentle%2Fhealth", 200),
+    ] {
+        let answer = get_at(gateway, target, &cookies);
+        assert_eq!(status(&answer), failure, "{target}: {}", text(&answer));
+    }
+    // Every check goes first, whatever the address.
+    let origin = "Origin: https://other.example\r\n";
+    let worker = "Service-Worker: script\r\n";
+    for (more, failure) in [
+        (String::new(), 404),
+        (format!("{cookies}{origin}"), 403),
+        (format!("{cookies}{worker}"), 403),
+    ] {
+        let answer = get_at(gateway, "/a%zz?q=50%", &more);
+        assert_eq!(status(&answer), failure, "{more}: {}", text(&answer));
+    }
+    upstream.untouched();
+    client.send(&relay::web(None)).unwrap();
+    let prefix = web_of(&client).prefix;
+    for target in ["/?q=50%", "/%zz", "/api/theme?machine=%ff"] {
+        let answer = get_at(phone, &format!("/{prefix}{target}"), "");
+        assert_eq!(status(&answer), 400, "{target}: {}", text(&answer));
+    }
+}
+
+/// What a client that isn't let in sends can't write lines of its own in the
+/// server's log, nor what a terminal obeys, nor fill it: neither its path nor
+/// the login it gives, in phone access and in the gateway.
+#[test]
+fn what_a_client_sends_is_logged_on_one_line_and_cut() {
+    let scratch = Scratch::new("gwlog");
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &[], &[]);
+    client.send(&relay::web(None)).unwrap();
+    let prefix = web_of(&client).prefix;
+    let long = "a".repeat(8000);
+    for (port, base) in [(gateway, String::new()), (phone, format!("/{prefix}"))] {
+        for (path, login) in [
+            ("/%0Aforged%1b[31m%C2%9b%E2%80%A8", "you@example.com"),
+            ("/x", "you\u{9b}31m\tforged\u{2028}"),
+            (&*format!("/{long}"), "you@example.com"),
+            ("/x", &long),
+        ] {
+            let login = format!("Tailscale-User-Login: {login}\r\n");
+            let answer = get_at(port, &format!("{base}{path}"), &login);
+            assert_eq!(status(&answer), 403, "{}", text(&answer));
+        }
+        let method = format!("{long} {base}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert_eq!(status(&closed(port, method.as_bytes())), 403);
+    }
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let refused: Vec<&str> = log
+        .split('\n')
+        .filter(|line| line.contains(": refused "))
+        .collect();
+    assert_eq!(refused.len(), 10, "{log}");
+    for own in ["preview gateway", "phone access"] {
+        let first = format!(
+            "{own}: refused GET /\\nforged\\u{{1b}}[31m\\u{{9b}}\\u{{2028}}: you@example.com is \
+             not this machine's owner in Tailscale"
+        );
+        assert!(refused.contains(&first.as_str()), "{log}");
+        let second = format!(
+            "{own}: refused GET /x: you\\u{{9b}}31m\\tforged\\u{{2028}} is not this machine's \
+             owner in Tailscale"
+        );
+        assert!(refused.contains(&second.as_str()), "{log}");
+    }
+    assert!(log.lines().all(|line| line.len() < 1000), "{log}");
+    assert!(!log.contains("\nforged"), "{log}");
 }
