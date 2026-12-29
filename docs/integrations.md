@@ -8,6 +8,7 @@ How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | --- | --- | --- |
 | Backend of each tab | `crates/pi-rpc/src/lib.rs` (`PiProcess`), `crates/app/src/features/session/` | Child process, JSONL over stdin/stdout |
 | Linux desktop entry | `crates/app/src/platform/desktop_entry/` | Install and Remove manage `applications/gentle-shell-gpui.desktop` and `icons/hicolor/512x512/apps/gentle-shell-gpui.png` under `$XDG_DATA_HOME` (default `~/.local/share`); `update-desktop-database` refreshes the cache when available. When changing the packaged template, retain each published format unchanged so Install and Remove still recognize intact older launchers without claiming edited ones. |
+| Windows Explorer menu | `crates/app/src/platform/explorer_menu.rs`, `packaging/windows/installer.iss` | "Open with Gentle Shell" on folders, folder backgrounds and drives: a `GentleShell` key under `Directory\shell`, `Directory\Background\shell` and `Drive\shell` in `HKCU\Software\Classes`, running `"<app>" "%V\."` (the `\.` keeps a drive root's `\` from escaping the closing quote). The installer and ⌘K write the same keys; the uninstaller removes the ones that start its own copy |
 | Launcher and PATH resolution | `crates/pi-rpc/src/launch.rs` | File system, login shell |
 | Homes and config folder | `crates/pi-rpc/src/home.rs` | File system |
 | Provider sign-in | `crates/pi-rpc/src/login.rs`, `login-helper.mjs`, `features/providers/` | Node process, JSONL |

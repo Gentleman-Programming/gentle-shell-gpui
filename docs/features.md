@@ -182,6 +182,8 @@ With another machine added (Configuration → Remote access), the vertical sideb
 
 In the app, ⌘O (Ctrl+O elsewhere) opens an explorer in the style of [oil.nvim](https://github.com/stevearc/oil.nvim) to pick a folder from the keyboard and open Gentle Shell in it.
 
+On Windows, right-click a folder, the background of an open folder or a drive in File Explorer and choose **Open with Gentle Shell** to open it as a workspace, like `gsd <folder>`. Windows 11 lists it under **Show more options**. The installer adds it (a checkbox); ⌘K → **Add “Open with Gentle Shell” to File Explorer** does it for an app that was updated from inside or runs from the zip, and **Remove “Open with Gentle Shell” from File Explorer** takes it out.
+
 <details>
 <summary><kbd>More</kbd> <strong>The <code>gsd</code> command and the explorer's keys</strong></summary>
 

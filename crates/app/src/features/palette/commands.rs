@@ -161,6 +161,20 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             t("palette.commands.desktop_entry_remove_why"),
             PaletteAction::DesktopEntry { install: false },
         ),
+        #[cfg(windows)]
+        row(
+            IconName::Folder,
+            t("palette.commands.explorer_menu_add"),
+            t("palette.commands.explorer_menu_add_why"),
+            PaletteAction::ExplorerMenu { install: true },
+        ),
+        #[cfg(windows)]
+        row(
+            IconName::Folder,
+            t("palette.commands.explorer_menu_remove"),
+            t("palette.commands.explorer_menu_remove_why"),
+            PaletteAction::ExplorerMenu { install: false },
+        ),
         row(
             IconName::Plus,
             t("palette.commands.new_session"),
