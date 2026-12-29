@@ -14,6 +14,8 @@ use std::str::FromStr;
 
 use serde_json::{Value, json};
 
+use super::phone_serve::GATEWAY_LISTENERS;
+
 /// How phone access sits behind the owner's own proxy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebProxy {
@@ -30,9 +32,11 @@ pub struct WebProxy {
     /// The name the proxy serves it as, let in as `Host` like the machine's
     /// own MagicDNS name; lowercase, without a port.
     pub host: Option<String>,
-    /// The name the proxy serves the links of this machine's pages as, on
-    /// HTTPS (the server's gateway); another than `host`, since those pages
-    /// would share its origin. Lowercase, without a port.
+    /// The names the proxy serves the links of this machine's pages as, on
+    /// HTTPS (the server's gateway), split by commas: one for each of its
+    /// listeners, in their order ([`Self::gateway_hosts`]); others than
+    /// `host`, since those pages would share its origin. Lowercase, without a
+    /// port.
     pub gateway_host: Option<String>,
 }
 
@@ -197,6 +201,14 @@ impl WebProxy {
         }
     }
 
+    /// The names in `gateway_host`, in order.
+    pub fn gateway_hosts(&self) -> Vec<&str> {
+        let hosts = self.gateway_host.iter();
+        hosts
+            .flat_map(|hosts| hosts.split(',').map(str::trim))
+            .collect()
+    }
+
     /// Why these settings can't be used together; none when they can.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(bind) = self.bind {
@@ -244,13 +256,22 @@ impl WebProxy {
         {
             return Err("the public host must be a host name, without scheme or port".into());
         }
-        if let Some(host) = &self.gateway_host {
+        let links = self.gateway_hosts();
+        if links.len() > usize::from(GATEWAY_LISTENERS) {
+            return Err(format!(
+                "links have at most {GATEWAY_LISTENERS} public hosts, one for each page open at once"
+            ));
+        }
+        for (at, host) in links.iter().enumerate() {
             if !is_host_name(host) {
                 return Err(
                     "the public host for links must be a host name, without scheme or port".into(),
                 );
             }
-            if self.host.as_ref() == Some(host) {
+            if links[..at].contains(host) {
+                return Err("each public host for links must be another than the rest".into());
+            }
+            if self.host.as_deref() == Some(host) {
                 return Err(
                     "the public host for links must be another than phone access's: the pages \
                      opened there could act as you on it"
@@ -501,6 +522,29 @@ mod tests {
                     .into()
             )
         );
+        // Up to four, one for each page open at once, all different.
+        assert_eq!(links("a.example.com, b.example.com,c.x,d.x"), Ok(()));
+        for (hosts, why) in [
+            (
+                "a.x,b.x,c.x,d.x,e.x",
+                "links have at most 4 public hosts, one for each page open at once",
+            ),
+            (
+                "a.x,b.x,a.x",
+                "each public host for links must be another than the rest",
+            ),
+            (
+                "a.x,",
+                "the public host for links must be a host name, without scheme or port",
+            ),
+            (
+                "a.x,phone.example.com",
+                "the public host for links must be another than phone access's: the pages opened \
+                 there could act as you on it",
+            ),
+        ] {
+            assert_eq!(links(hosts), Err(why.into()), "{hosts}");
+        }
         // Loopback named explicitly needs no trusted proxy.
         let loopback = WebProxy {
             bind: Some("::1".parse().unwrap()),

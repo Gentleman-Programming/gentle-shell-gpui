@@ -1,7 +1,6 @@
 //! Bounded, read-only query of the local Tailscale Serve configuration, and
-//! the rule the server's `phone-url` reads the preview gateway's route by
-//! ([`gateway_route`]), with the HTTPS port to publish it on
-//! ([`gateway_https_port`]).
+//! the rule the server's `phone-url` reads the preview gateway's routes by
+//! ([`gateway_routes`]), with the HTTPS ports to publish them on.
 
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -101,6 +100,15 @@ pub fn probe_with(
     (verify(&status, &node_after).as_deref() == Some(before.as_str())).then_some(before)
 }
 
+/// How many listeners the preview gateway has, each with one page at a time.
+pub const GATEWAY_LISTENERS: u16 = 4;
+
+/// The loopback ports of the preview gateway on `gateway`: that one and the
+/// next ones up, [`GATEWAY_LISTENERS`] in all.
+pub fn gateway_ports(gateway: u16) -> impl Iterator<Item = u16> {
+    gateway..=gateway.saturating_add(GATEWAY_LISTENERS - 1)
+}
+
 /// The HTTPS port suggested to publish the preview gateway on, beside phone
 /// access's route, unless something else is served there
 /// ([`gateway_https_port`]).
@@ -117,6 +125,14 @@ const PHONE_HTTPS_PORT: u16 = 443;
 /// `tailscale serve --https=<port>` replaces the route a port has. With
 /// every one taken, [`GATEWAY_HTTPS_PORT`].
 pub fn gateway_https_port(status: &Value) -> u16 {
+    free_https_ports(status)
+        .next()
+        .unwrap_or(GATEWAY_HTTPS_PORT)
+}
+
+/// The HTTPS ports from [`GATEWAY_HTTPS_PORT`] up that nothing uses in
+/// `status`, as [`gateway_https_port`] says.
+fn free_https_ports(status: &Value) -> impl Iterator<Item = u16> {
     let sessions = status["Foreground"].as_object();
     let used: HashSet<u16> = sessions
         .into_iter()
@@ -129,9 +145,23 @@ pub fn gateway_https_port(status: &Value) -> u16 {
         // `<port>`, or `<host>:<port>`.
         .filter_map(|(name, _)| name.rsplit(':').next()?.parse().ok())
         .collect();
-    (GATEWAY_HTTPS_PORT..=u16::MAX)
-        .find(|port| !used.contains(port))
-        .unwrap_or(GATEWAY_HTTPS_PORT)
+    (GATEWAY_HTTPS_PORT..=u16::MAX).filter(move |port| !used.contains(port))
+}
+
+/// Where `status` publishes each of the preview gateway's `listeners`, as
+/// [`gateway_route`] reads it; those with no route each to be published on
+/// another free HTTPS port.
+pub fn gateway_routes(status: &Value, listeners: &[u16], host: &str) -> Vec<GatewayRoute> {
+    let mut free = free_https_ports(status);
+    listeners
+        .iter()
+        .map(|listener| match gateway_route(status, *listener, host) {
+            GatewayRoute::Missing { https } => GatewayRoute::Missing {
+                https: free.next().unwrap_or(https),
+            },
+            route => route,
+        })
+        .collect()
 }
 
 /// Where a `tailscale serve` configuration publishes the preview gateway,
@@ -255,7 +285,7 @@ pub fn gateway_route(status: &Value, gateway: u16, host: &str) -> GatewayRoute {
 }
 
 /// `status` without the web routes that are the preview gateway's alone (only
-/// `/`, proxying to loopback `gateway`), so the phone's route is verified
+/// `/`, proxying to one of its [`gateway_ports`]), so the phone's route is verified
 /// beside it (the desktop's phone check takes one route per node). What
 /// isn't a configuration is returned as it came.
 pub fn without_gateway_routes(status: &str, gateway: u16) -> String {
@@ -268,7 +298,7 @@ pub fn without_gateway_routes(status: &str, gateway: u16) -> String {
     let gateways: Vec<String> = web
         .iter()
         .filter(|(_, server)| {
-            gateway_root(server, gateway)
+            gateway_ports(gateway).any(|port| gateway_root(server, port))
                 && server["Handlers"].as_object().map(|h| h.len()) == Some(1)
         })
         .map(|(name, _)| name.clone())
@@ -612,6 +642,22 @@ mod tests {
         }
     }
 
+    /// Each listener by its own port; those not published each on another
+    /// free HTTPS port, so the commands don't replace one another.
+    #[test]
+    fn each_listener_is_published_on_an_https_port_of_its_own() {
+        let four: Vec<u16> = gateway_ports(47474).collect();
+        assert_eq!(four, [47474, 47475, 47476, 47477]);
+        assert_eq!(gateway_ports(65534).last(), Some(65535));
+        let mut status = both();
+        status["TCP"]["8446"] = json!({"HTTPS": true});
+        let missing = |https| GatewayRoute::Missing { https };
+        assert_eq!(
+            gateway_routes(&status, &four, HOST),
+            [published(8444), missing(8445), missing(8447), missing(8448)]
+        );
+    }
+
     #[test]
     fn only_routes_that_are_the_gateway_s_alone_are_left_out() {
         let status = both().to_string();
@@ -623,6 +669,15 @@ mod tests {
                 "Web": {"studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}}}
             })
         );
+        // Those of its other three listeners too.
+        let mut four = both();
+        for (https, port) in [(8445, 47475), (8446, 47476), (9000, 47477)] {
+            four["TCP"][https.to_string()] = json!({"HTTPS": true});
+            four["Web"][format!("studio.example.ts.net:{https}")] =
+                json!({"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{port}")}}});
+        }
+        let four = without_gateway_routes(&four.to_string(), 47474);
+        assert_eq!(serde_json::from_str::<Value>(&four).unwrap(), left);
         // Another gateway port, or a route with more than the gateway's
         // root: kept, with its port's TCP entry.
         let kept = |status: &str, gateway| {

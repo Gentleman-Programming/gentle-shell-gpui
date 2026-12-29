@@ -73,7 +73,8 @@ impl Drop for Scratch {
     }
 }
 
-/// A loopback port nothing listens on, from 10000-12499: below every
+/// A loopback port nothing listens on, nor on the next three, which a
+/// gateway there takes too: from 10000-12499, below every
 /// system's ephemeral range (Linux 32768-60999, macOS 49152-65535), where
 /// port 0 and outgoing connections take theirs, so none of those lands on
 /// it meanwhile. The other test files pick theirs apart: server.rs
@@ -82,10 +83,10 @@ impl Drop for Scratch {
 fn free_port() -> u16 {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let start = ((std::process::id() + call * 101) % 2_500) as u16;
-    (0..2_500)
-        .map(|step| 10_000 + (start + step * 7) % 2_500)
-        .find(|port| TcpStream::connect(("127.0.0.1", *port)).is_err())
+    let start = ((std::process::id() + call * 101) % 625) as u16;
+    (0..625)
+        .map(|step| 10_000 + (start + step * 7) % 625 * 4)
+        .find(|port| (0..4).all(|at| TcpStream::connect(("127.0.0.1", port + at)).is_err()))
         .expect("a free port")
 }
 
@@ -243,6 +244,19 @@ fn link_to(client: &Connection, port: u16) -> String {
     link_on(client, port, "/")
 }
 
+/// Open the page on `port` at `gateway`'s address, as its owner.
+fn open_page(client: &Connection, gateway: u16, port: u16) {
+    let target = link_to(client, port);
+    let answer = raw(
+        gateway,
+        &format!(
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
+             Tailscale-User-Login: me@example.com\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&answer), 303, "{}", text(&answer));
+}
+
 /// Where the server keeps the gateway's key.
 fn key_file(scratch: &Scratch) -> PathBuf {
     scratch.0.join("state/gateway-key")
@@ -259,16 +273,16 @@ fn key_of(scratch: &Scratch) -> String {
     key
 }
 
-/// The `__gentle_target` value that names `port` on `machine`, signed as the
-/// gateway signs it with its `key`: `<machine>:<port>:<signature>`, the signature
-/// HMAC-SHA256 of `<machine>:<port>` keyed by the key's text, in lowercase
-/// hex.
-fn signed_target(key: &str, machine: &str, port: u16) -> String {
+/// The `__gentle_target_<listener>` value that names `port` on `machine`,
+/// signed as the gateway signs it with its `key`: `<machine>:<port>:<signature>`,
+/// the signature HMAC-SHA256 of `<listener>:<machine>:<port>` keyed by the
+/// key's text, in lowercase hex.
+fn signed_target(key: &str, listener: u16, machine: &str, port: u16) -> String {
     use ring::hmac;
     let named = format!("{machine}:{port}");
     let signature = hmac::sign(
         &hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()),
-        named.as_bytes(),
+        format!("{listener}:{named}").as_bytes(),
     );
     let hex: String = signature
         .as_ref()
@@ -633,8 +647,8 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     };
 
     // Nobody without tailscale serve's header, nor anyone but the owner.
-    let chosen = signed_target(&key, "this", up);
-    let cookie = format!("Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n");
+    let chosen = signed_target(&key, gateway, "this", up);
+    let cookie = format!("Cookie: __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n");
     let answer = get("/", &cookie);
     assert_eq!(status(&answer), 403, "{}", text(&answer));
     assert_eq!(
@@ -667,7 +681,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     assert!(said.contains("\r\nLocation: /\r\n"), "{said}");
     assert!(
         said.contains(&format!(
-            "\r\nSet-Cookie: __gentle_target={chosen}; Path=/; HttpOnly; SameSite=Lax\r\n"
+            "\r\nSet-Cookie: __gentle_target_{gateway}={chosen}; Path=/; HttpOnly; SameSite=Lax\r\n"
         )),
         "{said}"
     );
@@ -705,7 +719,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
              {owner}Tailscale-User-Name: Me\r\nX-Forwarded-Proto: https\r\n\
              X-Forwarded-Host: box.tail1234.ts.net:8443\r\nX-Forwarded-For: 100.101.1.2\r\n\
              Origin: https://box.tail1234.ts.net:8443\r\n\
-             Cookie: a=1; __gentle_target={chosen}; __gentle_key={key}; b=2\r\n\
+             Cookie: a=1; __gentle_target_{gateway}={chosen}; __gentle_key={key}; b=2\r\n\
              X-Custom: kept\r\nConnection: keep-alive\r\n\r\n"
         )
         .as_bytes(),
@@ -806,7 +820,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     for (port, why) in [
         (0, "no page is on it"),
         (phone, "it is phone access's"),
-        (gateway, "it is the one links open through"),
+        (gateway, "it is one of those links open through"),
     ] {
         assert_eq!(
             ask_link(&client, port, "/"),
@@ -815,8 +829,8 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
         let answer = get(
             "/",
             &format!(
-                "{owner}Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-                signed_target(&key, "this", port)
+                "{owner}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+                signed_target(&key, gateway, "this", port)
             ),
         );
         assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
@@ -825,8 +839,8 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     let answer = get(
         "/",
         &format!(
-            "{owner}Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-            signed_target(&key, "box", up)
+            "{owner}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+            signed_target(&key, gateway, "box", up)
         ),
     );
     assert_eq!(status(&answer), 404, "{}", text(&answer));
@@ -846,6 +860,10 @@ fn the_gateway_serves_only_while_phone_access_does() {
         .arg(format!("--web={phone}"))
         .arg(format!("--web-gateway={gateway}"))
         .arg("--web-local")
+        .env(
+            "GENTLE_SHELL_TAILSCALE",
+            stand_in_tailscale(&scratch, gateway),
+        )
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");
@@ -860,13 +878,13 @@ fn the_gateway_serves_only_while_phone_access_does() {
     let up = upstream.port;
     let key = key_of(&scratch);
     let host = format!("Host: localhost:{gateway}\r\n");
-    let chosen = signed_target(&key, "this", up);
+    let chosen = signed_target(&key, gateway, "this", up);
     // No preview chosen, or none the gateway signed.
     for cookie in [
         format!("Cookie: __gentle_key={key}\r\n"),
         format!("Cookie: a=1; __gentle_key={key}\r\n"),
-        format!("Cookie: __gentle_key={key}; __gentle_target=this\r\n"),
-        format!("Cookie: __gentle_key={key}; __gentle_target=this:{up}\r\n"),
+        format!("Cookie: __gentle_key={key}; __gentle_target_{gateway}=this\r\n"),
+        format!("Cookie: __gentle_key={key}; __gentle_target_{gateway}=this:{up}\r\n"),
     ] {
         let answer = raw(gateway, &format!("GET / HTTP/1.1\r\n{host}{cookie}\r\n"));
         assert_eq!(status(&answer), 409, "{cookie}: {}", text(&answer));
@@ -877,10 +895,11 @@ fn the_gateway_serves_only_while_phone_access_does() {
         );
     }
     upstream.untouched();
+    open_page(&client, gateway, up);
     let answer = raw(
         gateway,
         &format!(
-            "GET /page HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n\r\n"
+            "GET /page HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n\r\n"
         ),
     );
     assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
@@ -898,7 +917,7 @@ fn the_gateway_serves_only_while_phone_access_does() {
         .unwrap();
     write!(
         socket,
-        "GET /hmr HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n\
+        "GET /hmr HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n\
          Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
     )
     .unwrap();
@@ -953,20 +972,21 @@ fn serve_local(scratch: &Scratch) -> (Connection, u16) {
 fn the_gateway_checks_every_request_behind_another_and_never_lets_one_skip() {
     let scratch = Scratch::new("gwone");
     let upstream = Upstream::start();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let up = upstream.port;
     let key = key_of(&scratch);
-    let chosen = signed_target(&key, "this", up);
+    open_page(&client, gateway, up);
+    let chosen = signed_target(&key, gateway, "this", up);
     let head = |method: &str, path: &str, more: &str| {
         format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n{more}\r\n"
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n{more}\r\n"
         )
     };
     // Without the gateway's key: never let in alone.
     let smuggled = format!(
         "GET /x HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-         Cookie: __gentle_target={chosen}\r\n\r\n"
+         Cookie: __gentle_target_{gateway}={chosen}\r\n\r\n"
     );
     let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
     let refused = refusal(404, "not found");
@@ -1080,12 +1100,13 @@ fn the_gateway_checks_every_request_behind_another_and_never_lets_one_skip() {
 fn the_gateway_refuses_other_sites_proxy_requests_and_binary_headers() {
     let scratch = Scratch::new("gwrefuse");
     let upstream = Upstream::start();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let up = upstream.port;
     let key = key_of(&scratch);
+    open_page(&client, gateway, up);
     let cookie = format!(
-        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", up)
+        "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", up)
     );
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
 
@@ -1230,7 +1251,7 @@ fn the_gateway_caps_its_connections() {
 #[test]
 fn the_gateway_lets_go_of_requests_their_clients_left() {
     let scratch = Scratch::new("gwleft");
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
     // Takes requests and never answers; counts those to `/left` (not
     // another server's probes) and their connections closed.
@@ -1255,10 +1276,11 @@ fn the_gateway_lets_go_of_requests_their_clients_left() {
             });
         }
     });
+    open_page(&client, gateway, up);
     let request = format!(
         "GET /left HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-         Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
-        signed_target(&key, "this", up)
+         Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\r\n",
+        signed_target(&key, gateway, "this", up)
     );
     let left: Vec<TcpStream> = (0..128)
         .map(|_| {
@@ -1307,9 +1329,9 @@ fn the_gateway_follows_phone_access_to_another_port() {
         closed(
             gateway,
             format!(
-                "GET /moved HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+                "GET /moved HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\
                  Connection: close\r\n\r\n",
-                signed_target(&key, "this", port)
+                signed_target(&key, gateway, "this", port)
             )
             .as_bytes(),
         )
@@ -1326,7 +1348,8 @@ fn the_gateway_follows_phone_access_to_another_port() {
             enabled: true,
             port: gateway,
             on: true,
-            error: None
+            error: None,
+            left_out: Vec::new(),
         })
     );
     let answer = raw(
@@ -1353,7 +1376,7 @@ fn the_gateway_follows_phone_access_to_another_port() {
             }
         }
     });
-    assert!(ask_link(&client, old, "/").is_ok());
+    open_page(&client, gateway, old);
     assert_eq!(
         text(&proxied(old)),
         "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nold"
@@ -1428,7 +1451,8 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
             enabled: true,
             port: gateway,
             on: true,
-            error: None
+            error: None,
+            left_out: Vec::new(),
         })
     );
     let answer = raw(
@@ -1444,7 +1468,8 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
             enabled: true,
             port: gateway,
             on: false,
-            error: Some("sharing links needs phone access, which is off: switch it on too".into())
+            error: Some("sharing links needs phone access, which is off: switch it on too".into()),
+            left_out: Vec::new(),
         })
     );
 }
@@ -1483,7 +1508,8 @@ fn the_gateway_does_not_serve_while_its_port_is_taken_on_ipv6() {
             enabled: true,
             port: gateway,
             on: true,
-            error: None
+            error: None,
+            left_out: Vec::new(),
         })
     );
     for address in ["127.0.0.1", "::1"] {
@@ -1536,6 +1562,7 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
                 "port {gateway} is phone access's too: start the server with \
                  --web-gateway=PORT to give links another"
             )),
+            left_out: Vec::new(),
         })
     );
     // Phone access is what answers there.
@@ -1554,7 +1581,8 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
             enabled: true,
             port: phone,
             on: true,
-            error: None
+            error: None,
+            left_out: Vec::new(),
         })
     );
 }
@@ -1566,9 +1594,10 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
 fn the_gateway_passes_pages_on_as_they_came() {
     let scratch = Scratch::new("gwpage");
     let upstream = Upstream::start();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
-    let chosen = signed_target(&key, "this", upstream.port);
+    open_page(&client, gateway, upstream.port);
+    let chosen = signed_target(&key, gateway, "this", upstream.port);
     for (method, path) in [
         ("GET", "/doc"),
         ("GET", "/doc-chunked"),
@@ -1580,7 +1609,7 @@ fn the_gateway_passes_pages_on_as_they_came() {
             gateway,
             format!(
                 "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-                 Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n\
+                 Cookie: __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n\
                  Sec-Fetch-Dest: document\r\nAccept: text/html,*/*;q=0.8\r\n\
                  Accept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n"
             )
@@ -1626,14 +1655,15 @@ fn the_gateway_checks_origins_as_tailscale_serve_sends_them() {
     let scratch = Scratch::new("gworigin");
     let upstream = Upstream::start();
     let (phone, gateway) = (free_port(), free_port());
-    let _client = serve(&scratch, phone, gateway, &[], &[]);
+    let client = serve(&scratch, phone, gateway, &[], &[]);
     let up = upstream.port;
     let key = key_of(&scratch);
+    open_page(&client, gateway, up);
     let base = format!(
         "Host: box.tail1234.ts.net:8443\r\nX-Forwarded-Proto: https\r\n\
          Tailscale-User-Login: me@example.com\r\n\
-         Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", up)
+         Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", up)
     );
     let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: k\r\n";
     for origin in [
@@ -1743,8 +1773,8 @@ fn the_gateway_lets_in_only_with_its_key() {
     assert_eq!(status(&answer), 303, "{said}");
     assert!(
         said.contains(&format!(
-            "\r\nSet-Cookie: __gentle_target={}; Path=/; HttpOnly; SameSite=Lax\r\n",
-            signed_target(&key, "this", up)
+            "\r\nSet-Cookie: __gentle_target_{gateway}={}; Path=/; HttpOnly; SameSite=Lax\r\n",
+            signed_target(&key, gateway, "this", up)
         )),
         "{said}"
     );
@@ -1766,7 +1796,10 @@ fn the_gateway_lets_in_only_with_its_key() {
 
     // A preview chosen, but no key, or another: nothing forwarded, by any
     // method, a WebSocket neither.
-    let target = format!("__gentle_target={}", signed_target(&key, "this", up));
+    let target = format!(
+        "__gentle_target_{gateway}={}",
+        signed_target(&key, gateway, "this", up)
+    );
     for cookie in [
         format!("Cookie: {target}\r\n"),
         format!("Cookie: {target}; __gentle_key={wrong}\r\n"),
@@ -1838,8 +1871,8 @@ fn the_gateway_lets_in_only_with_its_key() {
     assert_eq!(key_of(&scratch), key);
     let with = |key: &str| {
         format!(
-            "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-            signed_target(key, "this", up)
+            "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+            signed_target(key, gateway, "this", up)
         )
     };
     assert_eq!(get("/x", &with(&key)), CLOSED_ANSWER);
@@ -1878,8 +1911,9 @@ fn the_gateway_lets_in_only_with_its_key() {
 fn the_gateway_previews_only_what_it_signed() {
     let scratch = Scratch::new("gwsign");
     let (real, other) = (Upstream::start(), Upstream::start());
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, real.port);
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
     let get = |cookies: &str| {
         closed(
@@ -1888,7 +1922,7 @@ fn the_gateway_previews_only_what_it_signed() {
                 .as_bytes(),
         )
     };
-    let chosen = signed_target(&key, "this", real.port);
+    let chosen = signed_target(&key, gateway, "this", real.port);
     let (_, signature) = chosen.rsplit_once(':').unwrap();
     let last = if key.ends_with('0') { '1' } else { '0' };
     let wrong = format!("{}{last}", &key[..63]);
@@ -1898,14 +1932,18 @@ fn the_gateway_previews_only_what_it_signed() {
         // The real signature on another port.
         format!("this:{}:{signature}", other.port),
         // Signed with another key.
-        signed_target(&wrong, "this", other.port),
+        signed_target(&wrong, gateway, "this", other.port),
     ];
 
     // A forged one first, the gateway's own after it: the gateway's.
     for forged in &forged {
         for cookies in [
-            format!("Cookie: __gentle_target={forged}; __gentle_target={chosen}\r\n"),
-            format!("Cookie: __gentle_target={forged}\r\nCookie: __gentle_target={chosen}\r\n"),
+            format!(
+                "Cookie: __gentle_target_{gateway}={forged}; __gentle_target_{gateway}={chosen}\r\n"
+            ),
+            format!(
+                "Cookie: __gentle_target_{gateway}={forged}\r\nCookie: __gentle_target_{gateway}={chosen}\r\n"
+            ),
         ] {
             let answer = get(&cookies);
             assert_eq!(answer, CLOSED_ANSWER, "{cookies}: {}", text(&answer));
@@ -1924,12 +1962,12 @@ fn the_gateway_previews_only_what_it_signed() {
 
     // Only forged ones: no preview chosen, and nothing forwarded.
     let all = format!(
-        "Cookie: __gentle_target={}\r\n",
-        forged.join("; __gentle_target=")
+        "Cookie: __gentle_target_{gateway}={}\r\n",
+        forged.join(&format!("; __gentle_target_{gateway}="))
     );
     for cookies in forged
         .iter()
-        .map(|forged| format!("Cookie: __gentle_target={forged}\r\n"))
+        .map(|forged| format!("Cookie: __gentle_target_{gateway}={forged}\r\n"))
         .chain([all])
     {
         let answer = get(&cookies);
@@ -1953,8 +1991,9 @@ fn the_gateway_previews_only_what_it_signed() {
 fn the_gateway_checks_origin_before_key_and_signatures_strictly() {
     let scratch = Scratch::new("gwstrict");
     let (real, other) = (Upstream::start(), Upstream::start());
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, real.port);
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
     let get = |h: &str| {
         closed(
@@ -1964,8 +2003,8 @@ fn the_gateway_checks_origin_before_key_and_signatures_strictly() {
     };
     assert_eq!(status(&get("Origin: https://evil.example\r\n")), 403);
     assert_eq!(status(&get("")), 404);
-    let chosen = signed_target(&key, "this", real.port);
-    let sig = signed_target(&key, "this", other.port);
+    let chosen = signed_target(&key, gateway, "this", real.port);
+    let sig = signed_target(&key, gateway, "this", other.port);
     let (_, sig) = sig.rsplit_once(':').unwrap();
     for forged in [
         format!("this:{}:{}", other.port, sig.to_ascii_uppercase()),
@@ -1975,18 +2014,18 @@ fn the_gateway_checks_origin_before_key_and_signatures_strictly() {
         format!("this:0{}:{sig}", other.port),
     ] {
         let a = get(&format!(
-            "Cookie: __gentle_key={key}; __gentle_target={forged}\r\n"
+            "Cookie: __gentle_key={key}; __gentle_target_{gateway}={forged}\r\n"
         ));
         assert_eq!(status(&a), 409, "{forged}: {}", text(&a));
     }
     other.untouched();
     let a = get(&format!(
-        "Cookie: a=1;__gentle_key={key};__gentle_target={chosen};b=2\r\n"
+        "Cookie: a=1;__gentle_key={key};__gentle_target_{gateway}={chosen};b=2\r\n"
     ));
     assert_eq!(a, CLOSED_ANSWER);
     assert!(real.next().contains("\r\nCookie: a=1; b=2\r\n"));
     let a = get(&format!(
-        "Cookie: __gentle_key ={key}; __gentle_target ={chosen}; __gentle_key\r\n"
+        "Cookie: __gentle_key ={key}; __gentle_target_{gateway} ={chosen}; __gentle_key\r\n"
     ));
     assert_eq!(a, CLOSED_ANSWER);
     assert!(!real.next().to_ascii_lowercase().contains("cookie"));
@@ -2002,17 +2041,18 @@ fn the_gateway_checks_origin_before_key_and_signatures_strictly() {
 fn the_gateway_runs_no_service_worker() {
     let scratch = Scratch::new("gwsw");
     let upstream = Upstream::start();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, upstream.port);
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
-    let target = signed_target(&key, "this", upstream.port);
+    let target = signed_target(&key, gateway, "this", upstream.port);
     let get = |headers: &str| {
         closed(
             gateway,
             format!("GET /sw.js HTTP/1.1\r\n{host}{headers}\r\n").as_bytes(),
         )
     };
-    let keyed = format!("Cookie: __gentle_key={key}; __gentle_target={target}\r\n");
+    let keyed = format!("Cookie: __gentle_key={key}; __gentle_target_{gateway}={target}\r\n");
     for worker in [
         "Service-Worker: script\r\n",
         "service-worker: script\r\n",
@@ -2040,7 +2080,9 @@ fn the_gateway_runs_no_service_worker() {
         body(&answer),
         r#"{"error":"the gateway answers only its own pages"}"#
     );
-    let answer = get(&format!("Cookie: __gentle_target={target}\r\n{worker}"));
+    let answer = get(&format!(
+        "Cookie: __gentle_target_{gateway}={target}\r\n{worker}"
+    ));
     assert_eq!(status(&answer), 404, "{}", text(&answer));
     let answer = get(&format!("Cookie: __gentle_key={key}\r\n{worker}"));
     assert_eq!(status(&answer), 409, "{}", text(&answer));
@@ -2071,12 +2113,13 @@ fn the_gateway_keeps_a_connection_and_checks_every_request_on_it() {
     let scratch = Scratch::new("gwkeep");
     let upstream = Upstream::start();
     let (phone, gateway) = (free_port(), free_port());
-    let _client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
     let up = upstream.port;
     let key = key_of(&scratch);
-    let chosen = signed_target(&key, "this", up);
+    open_page(&client, gateway, up);
+    let chosen = signed_target(&key, gateway, "this", up);
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
-    let keyed = format!("Cookie: a=1; __gentle_key={key}; __gentle_target={chosen}\r\n");
+    let keyed = format!("Cookie: a=1; __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n");
     let request = |method: &str, path: &str, more: &str| {
         format!("{method} {path} HTTP/1.1\r\n{host}{keyed}{more}\r\n")
     };
@@ -2162,12 +2205,12 @@ fn the_gateway_keeps_a_connection_and_checks_every_request_on_it() {
     let other = free_port();
     let cookie = |key: &str, target: &str| {
         format!(
-            "GET /x HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={target}\r\n\r\n"
+            "GET /x HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={target}\r\n\r\n"
         )
     };
     for (bad, refused) in [
         (
-            format!("GET /x HTTP/1.1\r\n{host}Cookie: __gentle_target={chosen}\r\n\r\n"),
+            format!("GET /x HTTP/1.1\r\n{host}Cookie: __gentle_target_{gateway}={chosen}\r\n\r\n"),
             refusal(404, "not found"),
         ),
         (cookie(&wrong, &chosen), refusal(404, "not found")),
@@ -2177,11 +2220,11 @@ fn the_gateway_keeps_a_connection_and_checks_every_request_on_it() {
         ),
         (cookie(&key, &format!("this:{other}")), no_preview()),
         (
-            cookie(&key, &signed_target(&wrong, "this", other)),
+            cookie(&key, &signed_target(&wrong, gateway, "this", other)),
             no_preview(),
         ),
         (
-            cookie(&key, &signed_target(&key, "this", phone)),
+            cookie(&key, &signed_target(&key, gateway, "this", phone)),
             refusal(
                 403,
                 &format!("port {phone} can't be opened as a page: it is phone access's"),
@@ -2340,7 +2383,7 @@ fn the_gateway_answers_504_past_its_deadline_counted_from_the_whole_request() {
         }
     });
     let (phone, gateway) = (free_port(), free_port());
-    let _client = serve(
+    let client = serve(
         &scratch,
         phone,
         gateway,
@@ -2351,10 +2394,11 @@ fn the_gateway_answers_504_past_its_deadline_counted_from_the_whole_request() {
         )],
     );
     let key = key_of(&scratch);
+    open_page(&client, gateway, silent);
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
     let late = format!(
-        "GET /late HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
-        signed_target(&key, "this", silent)
+        "GET /late HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\r\n",
+        signed_target(&key, gateway, "this", silent)
     );
 
     let began = Instant::now();
@@ -2393,13 +2437,14 @@ fn the_gateway_answers_504_past_its_deadline_counted_from_the_whole_request() {
     );
 
     // An upload that takes longer than the deadline: answered.
+    open_page(&client, gateway, upstream.port);
     let mut socket = connect(gateway);
     socket
         .write_all(
             format!(
-                "POST /keepalive HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+                "POST /keepalive HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\
                  Content-Length: 10\r\nConnection: close\r\n\r\nhello",
-                signed_target(&key, "this", upstream.port)
+                signed_target(&key, gateway, "this", upstream.port)
             )
             .as_bytes(),
         )
@@ -2426,7 +2471,7 @@ fn the_gateway_answers_504_after_an_interim_answer_too() {
     };
     let (port, _heads, ended) = dev_server(move |path, _| interim(path).into());
     let gateway = free_port();
-    let _client = serve(
+    let client = serve(
         &scratch,
         free_port(),
         gateway,
@@ -2437,13 +2482,14 @@ fn the_gateway_answers_504_after_an_interim_answer_too() {
         )],
     );
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     for (at, path) in ["/hinted", "/continued"].into_iter().enumerate() {
         let answer = closed(
             gateway,
             format!(
                 "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-                 Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
-                signed_target(&key, "this", port)
+                 Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\r\n",
+                signed_target(&key, gateway, "this", port)
             )
             .as_bytes(),
         );
@@ -2504,14 +2550,15 @@ fn the_gateway_cuts_the_dev_server_when_a_body_can_t_be_passed_on() {
             });
         }
     });
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     let post = |path: &str| {
         format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\
              Transfer-Encoding: chunked\r\n\r\n",
-            signed_target(&key, "this", port)
+            signed_target(&key, gateway, "this", port)
         )
     };
     // The client keeps its connection open: only the refusal closes it.
@@ -2598,7 +2645,7 @@ fn the_gateway_lets_go_of_a_body_that_stops_coming() {
     let scratch = Scratch::new("gwstall");
     let (port, ended) = waiting_for_bodies();
     let gateway = free_port();
-    let _client = serve(
+    let client = serve(
         &scratch,
         free_port(),
         gateway,
@@ -2609,13 +2656,14 @@ fn the_gateway_lets_go_of_a_body_that_stops_coming() {
         )],
     );
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     let post = |path: &str, more: &str| {
         let mut socket = connect(gateway);
         write!(
             socket,
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\n{more}",
-            signed_target(&key, "this", port)
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n{more}",
+            signed_target(&key, gateway, "this", port)
         )
         .unwrap();
         socket
@@ -2694,7 +2742,7 @@ fn the_gateway_lets_a_body_that_keeps_coming_take_its_time() {
     let upstream = Upstream::start();
     let gateway = free_port();
     let idle = Duration::from_secs(2);
-    let _client = serve(
+    let client = serve(
         &scratch,
         free_port(),
         gateway,
@@ -2705,11 +2753,12 @@ fn the_gateway_lets_a_body_that_keeps_coming_take_its_time() {
         )],
     );
     let key = key_of(&scratch);
+    open_page(&client, gateway, upstream.port);
     let post = |port: u16, path: &str, framing: &str| {
         format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\n{framing}\r\n",
-            signed_target(&key, "this", port)
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n{framing}\r\n",
+            signed_target(&key, gateway, "this", port)
         )
     };
     let kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok";
@@ -2770,6 +2819,7 @@ fn the_gateway_lets_a_body_that_keeps_coming_take_its_time() {
             });
         }
     });
+    open_page(&client, gateway, slow);
     let mut socket = connect(gateway);
     let began = Instant::now();
     socket
@@ -2785,7 +2835,7 @@ fn the_gateway_lets_a_body_that_keeps_coming_take_its_time() {
 #[test]
 fn the_gateway_passes_a_slow_page_on_as_it_comes() {
     let scratch = Scratch::new("gwslow");
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
     // Sends a page's head and first part at once, the rest once released.
     let (listener, slow) = bind_free();
@@ -2827,9 +2877,9 @@ fn the_gateway_passes_a_slow_page_on_as_it_comes() {
     let page = |target: &str| {
         format!(
             "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\nSec-Fetch-Dest: document\r\n\
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\nSec-Fetch-Dest: document\r\n\
              Connection: close\r\n\r\n",
-            signed_target(&key, "this", slow)
+            signed_target(&key, gateway, "this", slow)
         )
     };
 
@@ -2838,6 +2888,7 @@ fn the_gateway_passes_a_slow_page_on_as_it_comes() {
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{:x}\r\n{first}\r\n",
         first.len()
     );
+    open_page(&client, gateway, slow);
     let mut socket = connect(gateway);
     socket.write_all(page("/slow").as_bytes()).unwrap();
     assert_eq!(read_exactly(&mut socket, begun.len()), begun);
@@ -2863,6 +2914,7 @@ fn the_gateway_takes_up_its_key_changed_in_place() {
     let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
     let up = upstream.port;
     let old = key_of(&scratch);
+    open_page(&client, gateway, up);
     let new: String = old.chars().rev().collect();
     assert_ne!(new, old);
     std::fs::write(key_file(&scratch), &new).unwrap();
@@ -2871,8 +2923,8 @@ fn the_gateway_takes_up_its_key_changed_in_place() {
             gateway,
             format!(
                 "GET /x HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-                 Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
-                signed_target(key, "this", up)
+                 Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\r\n",
+                signed_target(key, gateway, "this", up)
             )
             .as_bytes(),
         )
@@ -2891,7 +2943,8 @@ fn the_gateway_takes_up_its_key_changed_in_place() {
             enabled: true,
             port: gateway,
             on: true,
-            error: None
+            error: None,
+            left_out: Vec::new(),
         })
     );
     assert_eq!(key_of(&scratch), new);
@@ -2910,14 +2963,15 @@ fn the_gateway_takes_up_its_key_changed_in_place() {
 fn the_gateway_passes_an_answer_both_chunked_and_by_length_as_chunked_only() {
     let scratch = Scratch::new("gwboth");
     let upstream = Upstream::start();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let up = upstream.port;
     let key = key_of(&scratch);
-    let chosen = signed_target(&key, "this", up);
+    open_page(&client, gateway, up);
+    let chosen = signed_target(&key, gateway, "this", up);
     let request = |path: &str, more: &str| {
         format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={chosen}\r\n{more}\r\n"
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={chosen}\r\n{more}\r\n"
         )
     };
     let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
@@ -3018,12 +3072,13 @@ fn the_gateway_admits_every_request_on_a_kept_connection_anew() {
     let scratch = Scratch::new("gwanew");
     let upstream = Upstream::start();
     let (phone, gateway) = (free_port(), free_port());
-    let _client = serve(&scratch, phone, gateway, &[], &[]);
+    let client = serve(&scratch, phone, gateway, &[], &[]);
     let up = upstream.port;
     let key = key_of(&scratch);
+    open_page(&client, gateway, up);
     let cookie = format!(
-        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", up)
+        "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", up)
     );
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
     let owner = "Tailscale-User-Login: me@example.com\r\n";
@@ -3078,7 +3133,7 @@ fn the_gateway_admits_every_request_on_a_kept_connection_anew() {
 #[test]
 fn the_gateway_closes_when_answered_before_the_body_came() {
     let scratch = Scratch::new("gwearly");
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
     // Answers as soon as a head came, then keeps everything each of its
     // connections sends.
@@ -3104,11 +3159,12 @@ fn the_gateway_closes_when_answered_before_the_body_came() {
         }
     });
     let cookie = format!(
-        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", early)
+        "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", early)
     );
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
 
+    open_page(&client, gateway, early);
     let mut socket = connect(gateway);
     socket
         .write_all(
@@ -3221,8 +3277,9 @@ fn the_gateway_lets_no_browser_store_a_preview() {
         }
         .into()
     });
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     // The next request for `path`: another program of the machine may send
     // the dev server's port one of its own (`GET /`), which isn't ours.
     let asked = |path: &str| loop {
@@ -3238,8 +3295,8 @@ fn the_gateway_lets_no_browser_store_a_preview() {
             gateway,
             format!(
                 "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-                 Cookie: __gentle_key={key}; __gentle_target={}\r\n{more}\r\n",
-                signed_target(&key, "this", port)
+                 Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n{more}\r\n",
+                signed_target(&key, gateway, "this", port)
             )
             .as_bytes(),
         );
@@ -3348,15 +3405,16 @@ fn the_gateway_brings_a_dev_server_s_own_redirects_back_to_itself() {
         format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
             .into_bytes()
     });
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     for (at, (location, expected)) in cases.iter().enumerate() {
         let answer = closed(
             gateway,
             format!(
                 "GET /{at} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-                 Cookie: __gentle_key={key}; __gentle_target={}\r\nConnection: close\r\n\r\n",
-                signed_target(&key, "this", port)
+                 Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\nConnection: close\r\n\r\n",
+                signed_target(&key, gateway, "this", port)
             )
             .as_bytes(),
         );
@@ -3395,11 +3453,12 @@ fn the_gateway_drops_the_headers_a_connection_names() {
         }
         .into()
     });
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     let host = format!(
-        "Host: 127.0.0.1:{gateway}\r\nCookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", port)
+        "Host: 127.0.0.1:{gateway}\r\nCookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", port)
     );
     let answer = closed(
         gateway,
@@ -3456,14 +3515,15 @@ fn the_gateway_passes_an_answer_s_header_that_is_not_text() {
     let (port, _heads, _) = dev_server(|_, _| {
         b"HTTP/1.1 200 OK\r\nX-Label: a\xff\xfe\r\nContent-Length: 2\r\n\r\nok".to_vec()
     });
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     let answer = closed(
         gateway,
         format!(
             "GET / HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\nConnection: close\r\n\r\n",
-            signed_target(&key, "this", port)
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\nConnection: close\r\n\r\n",
+            signed_target(&key, gateway, "this", port)
         )
         .as_bytes(),
     );
@@ -3495,7 +3555,7 @@ fn the_gateway_lets_go_of_quiet_streams_their_clients_left() {
         .into_bytes()
     });
     let gateway = free_port();
-    let _client = serve(
+    let client = serve(
         &scratch,
         free_port(),
         gateway,
@@ -3506,13 +3566,14 @@ fn the_gateway_lets_go_of_quiet_streams_their_clients_left() {
         )],
     );
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     let open = |path: &str| {
         let mut socket = connect(gateway);
         write!(
             socket,
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\
-             Cookie: __gentle_key={key}; __gentle_target={}\r\n\r\n",
-            signed_target(&key, "this", port)
+             Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\r\n",
+            signed_target(&key, gateway, "this", port)
         )
         .unwrap();
         socket
@@ -3561,6 +3622,7 @@ fn phone_access_moved_off_the_gateway_s_port_lets_previews_serve_at_once() {
             port: gateway,
             on: true,
             error: None,
+            left_out: Vec::new(),
         })
     );
     let health = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
@@ -3605,15 +3667,16 @@ fn deaf_websockets() -> u16 {
 fn the_gateway_lets_go_of_websockets_their_clients_left() {
     let scratch = Scratch::new("gwwsleft");
     let port = deaf_websockets();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, port);
     let open = || {
         let mut socket = connect(gateway);
         write!(
             socket,
             "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nCookie: __gentle_key={key}; \
-             __gentle_target={}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-            signed_target(&key, "this", port)
+             __gentle_target_{gateway}={}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            signed_target(&key, gateway, "this", port)
         )
         .unwrap();
         let head = read_some(&mut socket, "\r\n\r\n");
@@ -3671,6 +3734,16 @@ fn phone_access_moved_onto_the_gateway_s_port_serves_at_once() {
     let scratch = Scratch::new("gwonto");
     let (phone, gateway) = (free_port(), free_port());
     let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    // Onto one of its other three: that one is left out, and the rest serve,
+    // until phone access leaves it.
+    for (port, left_out) in [(gateway + 1, vec![gateway + 1]), (phone, vec![])] {
+        client.send(&json!({"type": "web", "port": port})).unwrap();
+        let web = web_once(&client, Duration::from_secs(20), |web| web.port == port);
+        assert_eq!(web.error, None);
+        let links = web.gateway.unwrap();
+        let left: Vec<u16> = links.left_out.iter().map(|(port, _)| *port).collect();
+        assert_eq!((links.on, left), (true, left_out));
+    }
     client
         .send(&json!({"type": "web", "port": gateway}))
         .unwrap();
@@ -3686,6 +3759,7 @@ fn phone_access_moved_onto_the_gateway_s_port_serves_at_once() {
                 "port {gateway} is phone access's too: start the server with \
                  --web-gateway=PORT to give links another"
             )),
+            left_out: Vec::new(),
         })
     );
     let page = raw(
@@ -3879,8 +3953,8 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
     );
     let cookie = |key: &str| {
         format!(
-            "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-            signed_target(key, "this", up)
+            "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+            signed_target(key, gateway, "this", up)
         )
     };
     let page = |key: &str, login: &str| {
@@ -4021,9 +4095,9 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
         closed(
             gateway,
             format!(
-                "GET /keepalive HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+                "GET /keepalive HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n\
                  Connection: close\r\n\r\n",
-                signed_target(&key, "this", port)
+                signed_target(&key, gateway, "this", port)
             )
             .as_bytes(),
         )
@@ -4034,7 +4108,7 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
         assert_eq!(text(&page(port)), refusal(403, &why));
     };
     refused(phone, "it is phone access's");
-    refused(gateway, "it is the one links open through");
+    refused(gateway, "it is one of those links open through");
     let on_tailnet = "it is this server's own, for the tailnet";
     refused(tailnet, on_tailnet);
     let between_agents = "it is this server's own, for messages between agents";
@@ -4049,18 +4123,14 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
         status(&page(up)) == 403
     });
     refused(up, to_pair);
+    open_page(&client, gateway, pairing);
     assert_eq!(status(&page(pairing)), 502);
     client
         .send(&json!({"type": "host", "enabled": false, "address": "127.0.0.1", "port": pairing}))
         .unwrap();
     wait_for("the pairing port back", Duration::from_secs(10), || {
-        status(&page(up)) == 200
+        status(&page(up)) == 409
     });
-    while upstream
-        .heads
-        .recv_timeout(Duration::from_millis(500))
-        .is_ok()
-    {}
     assert_eq!(status(&open(&link_to(&client, up))), 303);
     assert_eq!(status(&page(up)), 200);
     upstream.next();
@@ -4218,16 +4288,16 @@ fn no_answer_to_open_leaves_a_page_at_the_address_with_the_code() {
         text(&opened),
         format!(
             "HTTP/1.1 303 See Other\r\nLocation: /\r\n\
-             Set-Cookie: __gentle_target={}; Path=/; HttpOnly; SameSite=Lax\r\n\
+             Set-Cookie: __gentle_target_{gateway}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
              Set-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax\r\n\
-             Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
+             Clear-Site-Data: \"storage\"\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n",
-            signed_target(&key, "this", nothing_there)
+            signed_target(&key, gateway, "this", nothing_there)
         )
     );
     let cookies = format!(
-        "{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", nothing_there)
+        "{host}Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", nothing_there)
     );
     let page = closed(gateway, &get("/", &cookies));
     let why = format!("nothing answers on port {nothing_there} of this machine");
@@ -4296,9 +4366,11 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
         let said = text(answer);
         assert_eq!(status(answer), 303, "{said}");
         assert!(said.contains("\r\nLocation: /docs?a=1#b\r\n"), "{said}");
-        let chosen = signed_target(&key, "this", up);
+        let chosen = signed_target(&key, gateway, "this", up);
         assert!(
-            said.contains(&format!("\r\nSet-Cookie: __gentle_target={chosen}; ")),
+            said.contains(&format!(
+                "\r\nSet-Cookie: __gentle_target_{gateway}={chosen}; "
+            )),
             "{said}"
         );
     };
@@ -4309,8 +4381,8 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
 
     let cookies = |key: &str, port: u16| {
         format!(
-            "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-            signed_target(key, "this", port)
+            "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+            signed_target(key, gateway, "this", port)
         )
     };
     let wrong: String = key.chars().rev().collect();
@@ -4319,8 +4391,8 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
         cookies(&key, other),
         cookies(&wrong, up),
         format!(
-            "Cookie: __gentle_target={}\r\n",
-            signed_target(&key, "this", up)
+            "Cookie: __gentle_target_{gateway}={}\r\n",
+            signed_target(&key, gateway, "this", up)
         ),
         format!("Cookie: __gentle_key={key}\r\n"),
     ] {
@@ -4372,7 +4444,9 @@ fn a_link_of_a_gateway_stopped_meanwhile_is_not_given() {
         ),
     )
     .unwrap();
-    client.send(&relay::page_link("late", up, "/")).unwrap();
+    client
+        .send(&relay::page_link("late", up, "/", None))
+        .unwrap();
     wait_for("asking Tailscale", Duration::from_secs(8), || {
         asked.exists()
     });
@@ -4411,8 +4485,18 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
         assert!(said.contains(why), "{said}");
     };
     refused(&["5173"], "no server runs here");
-    let usage = "usage: gentle-shell-server link PORT [PATH]";
-    for bad in [&[][..], &["x"], &["70000"], &["5173", "/a", "/b"]] {
+    let usage = "usage: gentle-shell-server link PORT [PATH] [--replace=PORT]";
+    for bad in [
+        &[][..],
+        &["x"],
+        &["70000"],
+        &["5173", "/a", "/b"],
+        &["5173", "--replace=x"],
+        &["5173", "--replace"],
+        &["5173", "--other=1"],
+        &["--replace=1"],
+        &["5173", "--replace=1", "--replace=2"],
+    ] {
         refused(bad, usage);
     }
     // Not text, which a path must be.
@@ -4447,7 +4531,7 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
 
     refused(
         &[&gateway.to_string()],
-        &format!("port {gateway} can't be opened as a page: it is the one links open through"),
+        &format!("port {gateway} can't be opened as a page: it is one of those links open through"),
     );
     refused(
         &[&up, "docs"],
@@ -4486,7 +4570,7 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
 #[test]
 fn a_page_s_answer_says_nothing_for_the_origin_the_others_share() {
     let scratch = Scratch::new("gwwide");
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
     let dropped = "NEL: {\"report_to\":\"x\",\"max_age\":9}\r\n\
          report-to: {\"group\":\"x\"}\r\nReporting-Endpoints: x=\"https://evil.example\"\r\n\
@@ -4520,9 +4604,10 @@ fn a_page_s_answer_says_nothing_for_the_origin_the_others_share() {
             );
         }
     });
+    open_page(&client, gateway, up);
     let cookies = format!(
-        "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-        signed_target(&key, "this", up)
+        "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+        signed_target(&key, gateway, "this", up)
     );
     for (more, last) in [
         (
@@ -4548,12 +4633,13 @@ fn a_page_s_answer_says_nothing_for_the_origin_the_others_share() {
 fn the_gateway_s_own_paths_with_repeated_slashes_never_reach_the_page() {
     let scratch = Scratch::new("gwslash");
     let upstream = Upstream::start();
-    let (_client, gateway) = serve_local(&scratch);
+    let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    open_page(&client, gateway, upstream.port);
     let get = |target: &str| {
         let cookies = format!(
-            "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
-            signed_target(&key, "this", upstream.port)
+            "Cookie: __gentle_key={key}; __gentle_target_{gateway}={}\r\n",
+            signed_target(&key, gateway, "this", upstream.port)
         );
         closed(
             gateway,
@@ -4575,4 +4661,558 @@ fn the_gateway_s_own_paths_with_repeated_slashes_never_reach_the_page() {
         assert_eq!(get(target), CLOSED_ANSWER, "{target}");
         assert!(upstream.next().starts_with(&format!("GET {target} ")));
     }
+}
+
+/// Have the stand-in `tailscale serve` publish each of `listeners`, in
+/// order, on 8444 and up ([`address`]).
+fn publish(scratch: &Scratch, listeners: &[u16]) {
+    let mut served = json!({"TCP": {}, "Web": {}});
+    for (at, listener) in listeners.iter().enumerate() {
+        let https = 8444 + at;
+        served["TCP"][https.to_string()] = json!({"HTTPS": true});
+        served["Web"][format!("box.tail1234.ts.net:{https}")] =
+            json!({"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{listener}")}}});
+    }
+    std::fs::write(scratch.0.join("serve.json"), served.to_string()).unwrap();
+}
+
+/// Where [`publish`] puts the listener `at` this place.
+fn address(at: u16) -> String {
+    format!("https://box.tail1234.ts.net:{}", 8444 + at)
+}
+
+/// The cookies a browser has once `listener` opened the page on `port`: the
+/// key's, and the listener's own, whose signature names all three.
+fn cookies_of(key: &str, listener: u16, port: u16) -> String {
+    format!(
+        "__gentle_key={key}; __gentle_target_{listener}={}",
+        signed_target(key, listener, "this", port)
+    )
+}
+
+/// `GET target` at `listener` with `more` headers: the whole answer.
+fn get_at(listener: u16, target: &str, more: &str) -> Vec<u8> {
+    let host = format!("Host: 127.0.0.1:{listener}\r\n");
+    closed(
+        listener,
+        format!("GET {target} HTTP/1.1\r\n{host}{more}Connection: close\r\n\r\n").as_bytes(),
+    )
+}
+
+/// Make a link to the page on `port` and open it at the address it names,
+/// of those [`publish`] gave the listeners from `gateway` up: which of them,
+/// and its answer.
+fn open_link(client: &Connection, gateway: u16, port: u16, more: &str) -> (u16, String) {
+    let url = ask_link(client, port, "/").expect("a link");
+    let (at, target) = (0..4)
+        .find_map(|at| Some((at, url.strip_prefix(&address(at))?)))
+        .expect(&url);
+    let answer = get_at(gateway + at, target, more);
+    assert_eq!(status(&answer), 303, "{}", text(&answer));
+    assert!(text(&answer).contains("\r\nLocation: /\r\n"));
+    (gateway + at, text(&answer))
+}
+
+/// What a client that asks for a link to `port` gets, whole, with `more` in
+/// what it asks.
+fn asked(client: &Connection, port: u16, more: Value) -> Value {
+    let mut ask = json!({"type": "page_link", "id": "whole", "port": port});
+    ask.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    client.send(&ask).unwrap();
+    loop {
+        let message = plain::first_message(client, Duration::from_secs(20)).expect("an answer");
+        if message["id"] == "whole" {
+            return message;
+        }
+    }
+}
+
+/// Links open through four listeners: the gateway's port and the next three.
+/// One another program holds, or a service of this machine, is left out and
+/// said, never published nor given a page, and the others serve; none of the
+/// four is a page. `phone-url` gives each a command of its own.
+#[test]
+fn four_listeners_serve_and_one_taken_is_left_out_and_said() {
+    let scratch = Scratch::new("gwfour");
+    let gateway = free_port();
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pairing = gateway + 3;
+    let host = json!({"enabled": false, "address": "127.0.0.1", "port": pairing});
+    std::fs::write(state.join("host.json"), host.to_string()).unwrap();
+    let taken = TcpListener::bind(("127.0.0.1", gateway + 2)).unwrap();
+    let client = serve(&scratch, free_port(), gateway, &["--web-local"], &[]);
+    for listener in [gateway, gateway + 1] {
+        assert_eq!(status(&get_at(listener, "/__gentle/health", "")), 200);
+    }
+    assert!(TcpStream::connect(("127.0.0.1", pairing)).is_err());
+    client.send(&relay::web(None)).unwrap();
+    let stands = links_of(&client);
+    assert_eq!(
+        (&stands["on"], &stands["error"]),
+        (&json!(true), &json!(null))
+    );
+    let left_out = stands["leftOut"].as_array().expect("which are left out");
+    let why = |at: usize| left_out[at]["why"].as_str().unwrap().to_string();
+    assert_eq!(left_out.len(), 2, "{stands}");
+    assert_eq!(left_out[0]["port"], gateway + 2);
+    let held = format!("could not listen on 127.0.0.1 port {}: ", gateway + 2);
+    assert!(why(0).starts_with(&held), "{stands}");
+    let own = format!("port {pairing} isn't used: it is this server's own, for devices that pair");
+    assert_eq!(left_out[1], json!({"port": pairing, "why": own}));
+
+    // None of the four is a page, serving or not.
+    for own in [gateway, gateway + 1, gateway + 2] {
+        assert_eq!(
+            ask_link(&client, own, "/"),
+            Err(format!(
+                "port {own} can't be opened as a page: it is one of those links open through"
+            ))
+        );
+    }
+
+    let phone_url = || {
+        let url = scratch
+            .command("phone-url")
+            .env("GENTLE_SHELL_TAILSCALE", scratch.0.join("tailscale"))
+            .output()
+            .unwrap();
+        assert!(url.status.success(), "{url:?}");
+        text(&url.stdout)
+    };
+    let not_used = format!(
+        "Not used for links: {}\nNot used for links: {own}\n",
+        why(0)
+    );
+    let command = |https: u16, port: u16| {
+        format!("  tailscale serve --bg --https={https} http://127.0.0.1:{port}\n")
+    };
+    let more = "To keep more than one page open at once, run this too for each more you want, up \
+                to 4 in all:\n";
+    std::fs::write(scratch.0.join("serve.json"), "{}").unwrap();
+    let printed = phone_url();
+    assert!(
+        printed.ends_with(&format!(
+            "\nFor links to this machine's pages (what your projects and agents serve), run this \
+             once too:\n{}{more}{}{not_used}",
+            command(8444, gateway),
+            command(8445, gateway + 1)
+        )),
+        "{printed}"
+    );
+    // The second alone published: the first's command takes another port.
+    publish(&scratch, &[gateway + 1]);
+    let printed = phone_url();
+    let open = |urls: &str| {
+        format!(
+            "\nLinks to this machine's pages open at {urls}. `gentle-shell-server link PORT \
+             [PATH]` makes one.\n"
+        )
+    };
+    assert!(
+        printed.ends_with(&format!(
+            "{}{more}{}{not_used}",
+            open(&address(0)),
+            command(8445, gateway)
+        )),
+        "{printed}"
+    );
+    // One left out is no address, though it is published.
+    publish(&scratch, &[gateway, gateway + 1, gateway + 2, gateway + 3]);
+    let printed = phone_url();
+    let both = open(&format!("{}, {}", address(0), address(1)));
+    assert!(printed.ends_with(&format!("{both}{not_used}")), "{printed}");
+    let (one, two, three) = (free_port(), free_port(), free_port());
+    assert_eq!(open_link(&client, gateway, one, "").0, gateway);
+    assert_eq!(open_link(&client, gateway, two, "").0, gateway + 1);
+    assert!(ask_link(&client, three, "/").is_err());
+    drop(taken);
+}
+
+/// Each page has an address of its own, the one it has already before a free
+/// one, on every device and across restarts: two open at once. Which is kept
+/// owner-only; it goes when who is let in changes, and can't be read, no
+/// page has one until its link is made again.
+#[test]
+fn a_page_keeps_its_address_until_it_cant_be_known() {
+    let scratch = Scratch::new("gwkeep");
+    let (one, two) = (Upstream::start(), Upstream::start());
+    let (client, gateway) = serve_local(&scratch);
+    publish(&scratch, &[gateway, gateway + 1]);
+    let key = key_of(&scratch);
+    assert_eq!(open_link(&client, gateway, one.port, "").0, gateway);
+    // Not opened yet, a link holds its address for its page all the same.
+    let first = ask_link(&client, two.port, "/").unwrap();
+    assert!(first.starts_with(&address(1)), "{first}");
+    assert_eq!(open_link(&client, gateway, two.port, "").0, gateway + 1);
+    assert_eq!(open_link(&client, gateway, one.port, "").0, gateway);
+    let both = || {
+        for (listener, page) in [(gateway, &one), (gateway + 1, &two)] {
+            let cookies = cookies_of(&key, listener, page.port);
+            let answer = get_at(listener, "/", &format!("Cookie: {cookies}\r\n"));
+            assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
+            page.next();
+        }
+    };
+    both();
+
+    let file = scratch.0.join("state/gateway-pages.json");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let restart = |client: Connection| {
+        drop(client);
+        assert!(scratch.command("stop").output().unwrap().status.success());
+        let started = scratch
+            .command("start")
+            .arg("--web-local")
+            .env("GENTLE_SHELL_TAILSCALE", scratch.0.join("tailscale"))
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::web(None)).unwrap();
+        assert_eq!(links_of(&client)["on"], true);
+        client
+    };
+    let client = restart(client);
+    both();
+    let kept = ask_link(&client, two.port, "/").unwrap();
+    assert!(kept.starts_with(&address(1)), "{kept}");
+
+    // Not one that can be read whole: none, never another's.
+    let saved = std::fs::read_to_string(&file).unwrap();
+    let mut client = client;
+    for broken in ["", "{}", &saved.replace(&two.port.to_string(), "70000")] {
+        std::fs::write(&file, broken).unwrap();
+        client = restart(client);
+        for (listener, page) in [(gateway, &one), (gateway + 1, &two)] {
+            let cookies = cookies_of(&key, listener, page.port);
+            let answer = get_at(listener, "/", &format!("Cookie: {cookies}\r\n"));
+            assert_eq!(text(&answer), no_preview(), "{broken}");
+        }
+    }
+    one.untouched();
+    // The first asked for has the first address now.
+    assert_eq!(open_link(&client, gateway, two.port, "").0, gateway);
+
+    // Another owner: nothing of it is left.
+    let other = json!({"identityHeader": "X-Auth-Email", "owner": "you@example.com",
+        "host": "phone.example.com", "gatewayHost": "a.example.com"});
+    client
+        .send(&json!({"type": "web", "proxy": other}))
+        .unwrap();
+    assert_eq!(links_of(&client)["on"], true);
+    let left: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(left["pages"], json!({}));
+}
+
+/// With one address published a page takes the last one's place; with more,
+/// all of them taken, a link isn't made: it says which pages are open and
+/// where, in words and as data, and the one named gives its address up, no
+/// other, and only once the new one is opened.
+#[test]
+fn a_page_takes_anothers_address_only_when_told_which() {
+    let scratch = Scratch::new("gwreplace");
+    let (one, two, three) = (Upstream::start(), Upstream::start(), Upstream::start());
+    let (client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let shows = |listener: u16, page: &Upstream| {
+        let cookies = cookies_of(&key, listener, page.port);
+        let answer = get_at(listener, "/", &format!("Cookie: {cookies}\r\n"));
+        if status(&answer) == 207 {
+            page.next();
+            return true;
+        }
+        assert_eq!(text(&answer), no_preview());
+        false
+    };
+    // One published: replaced, once the new one is opened.
+    publish(&scratch, &[gateway]);
+    open_link(&client, gateway, one.port, "");
+    let link = link_to(&client, two.port);
+    assert!(shows(gateway, &one));
+    assert_eq!(status(&get_at(gateway, &link, "")), 303);
+    assert!(shows(gateway, &two) && !shows(gateway, &one));
+
+    publish(&scratch, &[gateway, gateway + 1]);
+    assert_eq!(open_link(&client, gateway, one.port, "").0, gateway + 1);
+    let pages = json!([
+        {"port": two.port, "url": address(0)},
+        {"port": one.port, "url": address(1)},
+    ]);
+    let why = format!(
+        "every address links open at has a page:\n  port {} at {}\n  port {} at {}\nSay which one \
+         gives its address up: --replace={}, for one",
+        two.port,
+        address(0),
+        one.port,
+        address(1),
+        two.port
+    );
+    let refused = json!({"type": "error", "id": "whole", "message": why, "pages": pages});
+    assert_eq!(asked(&client, three.port, json!({})), refused);
+    // Not one of them.
+    let nobody = json!({"replace": gateway});
+    assert_eq!(asked(&client, three.port, nobody), refused);
+    let bad = asked(&client, three.port, json!({"replace": 70000}));
+    assert_eq!(bad["type"], "error", "{bad}");
+    assert!(shows(gateway, &two) && shows(gateway + 1, &one));
+
+    let link = |args: &[&str]| scratch.command("link").args(args).output().unwrap();
+    let port = three.port.to_string();
+    let output = link(&[&port]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(
+        text(&output.stderr),
+        format!("gentle-shell-server: {why}\n")
+    );
+    let output = link(&[&port, &format!("--replace={}", one.port)]);
+    assert!(output.status.success(), "{output:?}");
+    let url = text(&output.stdout);
+    let target = url.trim_end().strip_prefix(&address(1)).expect(&url);
+    // Until it is opened, that page stays, and the address is given to no
+    // third one.
+    assert!(shows(gateway + 1, &one));
+    let held = asked(&client, one.port, json!({}));
+    assert_eq!(held["pages"][1]["port"], three.port, "{held}");
+    assert_eq!(status(&get_at(gateway + 1, target, "")), 303);
+    assert!(shows(gateway + 1, &three));
+    assert!(!shows(gateway + 1, &one) && shows(gateway, &two));
+
+    // Told to give up an address whose link wasn't opened yet: that link
+    // opens nothing any more.
+    let of = |page: &Upstream, replace: &Upstream| {
+        let said = asked(&client, page.port, json!({"replace": replace.port}));
+        let url = said["url"].as_str().unwrap_or_else(|| panic!("{said}"));
+        url.strip_prefix(&address(1)).expect(url).to_string()
+    };
+    let given_up = of(&one, &three);
+    let last = of(&three, &one);
+    turned_away(&get_at(gateway + 1, &given_up, ""), "code");
+    assert_eq!(status(&get_at(gateway + 1, &last, "")), 303);
+    assert!(shows(gateway + 1, &three));
+}
+
+/// A link opens only at its own address, and a page's cookie only there:
+/// neither its value under another listener's name nor another's cookie
+/// reaches a page. The gateway's cookies of every listener stay its own,
+/// both ways.
+#[test]
+fn a_page_s_cookie_and_link_are_good_only_at_its_own_address() {
+    let scratch = Scratch::new("gwbound");
+    let (one, two) = (Upstream::start(), Upstream::start());
+    let (client, gateway) = serve_local(&scratch);
+    publish(&scratch, &[gateway, gateway + 1]);
+    let key = key_of(&scratch);
+    let next = gateway + 1;
+    open_link(&client, gateway, one.port, "");
+    let url = ask_link(&client, two.port, "/").unwrap();
+    let target = url.strip_prefix(&address(1)).expect(&url);
+    // Tried at the other address, it isn't spent.
+    turned_away(&get_at(gateway, target, ""), "code");
+    let opened = text(&get_at(next, target, ""));
+    let cookie = signed_target(&key, next, "this", two.port);
+    assert!(
+        opened.contains(&format!(
+            "\r\nSet-Cookie: __gentle_target_{next}={cookie}; Path=/; HttpOnly; SameSite=Lax\r\n"
+        )),
+        "{opened}"
+    );
+
+    let other = signed_target(&key, gateway, "this", one.port);
+    for (listener, cookies) in [
+        // The other's value, under this one's name.
+        (gateway, format!("__gentle_target_{gateway}={cookie}")),
+        (next, format!("__gentle_target_{next}={other}")),
+        // Only the other's cookie.
+        (gateway, format!("__gentle_target_{next}={cookie}")),
+        // Signed, but not the page this address has.
+        (
+            gateway,
+            format!(
+                "__gentle_target_{gateway}={}",
+                signed_target(&key, gateway, "this", two.port)
+            ),
+        ),
+    ] {
+        let headers = format!("Cookie: __gentle_key={key}; {cookies}\r\n");
+        assert_eq!(
+            text(&get_at(listener, "/", &headers)),
+            no_preview(),
+            "{cookies}"
+        );
+    }
+    one.untouched();
+
+    // The browser sends the cookies of all: the page sees none of them.
+    let all = format!(
+        "Cookie: a=1; {}; {}; __gentle_target_1=x\r\n",
+        cookies_of(&key, gateway, one.port),
+        cookies_of(&key, next, two.port)
+    );
+    for (listener, page) in [(gateway, &one), (next, &two)] {
+        assert_eq!(get_at(listener, "/", &all), CLOSED_ANSWER);
+        let asked = page.next();
+        assert!(asked.contains("\r\nCookie: a=1\r\n"), "{asked}");
+        assert!(!asked.contains("__gentle"), "{asked}");
+    }
+    // Nor does a page set one.
+    let set = "Set-Cookie: a=1\r\n";
+    let (setting, _, _) = dev_server(move |_, _| {
+        format!(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: __gentle_target_{next}=x\r\n{set}\
+             Set-Cookie: =__gentle_target_{gateway}=x\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+    publish(&scratch, &[gateway]);
+    open_link(&client, gateway, setting, "");
+    let cookies = format!("Cookie: {}\r\n", cookies_of(&key, gateway, setting));
+    assert_eq!(
+        text(&get_at(gateway, "/", &cookies)),
+        format!(
+            "HTTP/1.1 200 OK\r\n{set}Content-Length: 0\r\nCache-Control: no-store\r\n\
+             Connection: close\r\n\r\n"
+        )
+    );
+}
+
+/// A page at another address of the same host is the same site to the
+/// browser, which sends the cookies along: what it asks for here is refused,
+/// but for opening a page whole. A browser that doesn't say goes on.
+#[test]
+fn a_page_at_another_address_asks_nothing_of_this_one() {
+    let scratch = Scratch::new("gwsite");
+    let page = Upstream::start();
+    let (client, gateway) = serve_local(&scratch);
+    open_link(&client, gateway, page.port, "");
+    let cookies = cookies_of(&key_of(&scratch), gateway, page.port);
+    let get = |site: &str, mode: &str, dest: &str| {
+        let said = [
+            ("Sec-Fetch-Site", site),
+            ("Sec-Fetch-Mode", mode),
+            ("Sec-Fetch-Dest", dest),
+        ]
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect::<String>();
+        get_at(gateway, "/", &format!("Cookie: {cookies}\r\n{said}"))
+    };
+    for site in ["same-site", "cross-site"] {
+        for (mode, dest) in [
+            ("no-cors", "image"),
+            ("no-cors", "empty"),
+            ("cors", "empty"),
+            ("navigate", "iframe"),
+            ("navigate", ""),
+            ("websocket", "websocket"),
+            ("", "document"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                text(&get(site, mode, dest)),
+                refusal(403, "the gateway answers only its own pages"),
+                "{site} {mode} {dest}"
+            );
+        }
+    }
+    page.untouched();
+    for (site, mode, dest) in [
+        ("same-site", "navigate", "document"),
+        ("cross-site", "navigate", "document"),
+        ("same-origin", "cors", "empty"),
+        ("same-origin", "navigate", "iframe"),
+        ("none", "navigate", "document"),
+        ("", "", ""),
+    ] {
+        assert_eq!(get(site, mode, dest), CLOSED_ANSWER, "{site} {mode} {dest}");
+        page.next();
+    }
+}
+
+/// What the last page left in the browser at an address is cleared when
+/// another opens there, in each browser that had the last one, and never when
+/// the same page opens again.
+#[test]
+fn what_the_last_page_stored_is_cleared_when_another_takes_its_address() {
+    let scratch = Scratch::new("gwclear");
+    let (client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let (one, two) = (free_port(), free_port());
+    let clears = |port: u16, had: Option<u16>| {
+        let had = had.map_or(String::new(), |had| {
+            format!("Cookie: {}\r\n", cookies_of(&key, gateway, had))
+        });
+        let (_, answer) = open_link(&client, gateway, port, &had);
+        let clearing = answer.contains("\r\nClear-Site-Data: \"storage\"\r\n");
+        assert_eq!(clearing, answer.contains("Clear-Site-Data"), "{answer}");
+        clearing
+    };
+    clears(one, None);
+    assert!(!clears(one, Some(one)));
+    assert!(!clears(one, None));
+    assert!(clears(two, Some(one)));
+    assert!(!clears(two, Some(two)));
+    // Another browser, which had the first one.
+    assert!(clears(two, Some(one)));
+}
+
+/// Behind the owner's own proxy each address is a host name, in the order of
+/// the listeners, let in only at its own.
+#[test]
+fn each_address_has_a_host_name_of_its_own_behind_the_owners_proxy() {
+    let scratch = Scratch::new("gwhosts");
+    let gateway = free_port();
+    let client = serve(
+        &scratch,
+        free_port(),
+        gateway,
+        &[
+            "--web-identity-header=X-Auth-Email",
+            "--web-owner=me@example.com",
+            "--web-host=phone.example.com",
+            "--web-gateway-host=A.example.com,b.example.com",
+        ],
+        &[],
+    );
+    let (one, two) = (free_port(), free_port());
+    for (at, name, port) in [(0, "a", one), (1, "b", two)] {
+        let host = format!("https://{name}.example.com");
+        let url = ask_link(&client, port, "/").expect("a link");
+        let target = url.strip_prefix(&host).expect(&url);
+        let get = |target: &str, name: &str| {
+            closed(
+                gateway + at,
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: {name}.example.com\r\n\
+                     X-Auth-Email: me@example.com\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+        };
+        let other = if at == 0 { "b" } else { "a" };
+        assert_eq!(status(&get("/__gentle/health", other)), 403);
+        let opened = get(target, name);
+        assert_eq!(status(&opened), 303);
+        assert!(text(&opened).contains("; Secure\r\n"), "{}", text(&opened));
+    }
+    assert!(ask_link(&client, free_port(), "/").is_err());
+    let url = scratch.command("phone-url").output().unwrap();
+    let printed = text(&url.stdout);
+    assert!(
+        printed.ends_with(&format!(
+            "\nFor links to this machine's pages, forward https://a.example.com/ on your reverse \
+             proxy to http://127.0.0.1:{gateway}/ and https://b.example.com/ to \
+             http://127.0.0.1:{}/ too. They open at https://a.example.com/, \
+             https://b.example.com/ through your proxy; `gentle-shell-server link PORT [PATH]` \
+             makes one.\n",
+            gateway + 1
+        )),
+        "{printed}"
+    );
 }

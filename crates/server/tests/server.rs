@@ -11515,11 +11515,28 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
          Then open https://box.tail1234.ts.net/ on your phone, on the same tailnet, \
          signed in to Tailscale as this machine's owner.\n"
     );
-    let suggested = format!(
-        "For links to this machine's pages (what your projects and agents serve), run this once \
-         too:\n  \
-         tailscale serve --bg --https=8444 http://127.0.0.1:{gateway}\n"
-    );
+    // Then those of its other three listeners, each on another port.
+    let others = |https: u16| {
+        let commands: String = (0..3)
+            .map(|at| {
+                let (https, port) = (https + at, gateway + 1 + at);
+                format!("  tailscale serve --bg --https={https} http://127.0.0.1:{port}\n")
+            })
+            .collect();
+        format!(
+            "To keep more than one page open at once, run this too for each more you want, up \
+             to 4 in all:\n{commands}"
+        )
+    };
+    let suggest = |https: u16| {
+        format!(
+            "For links to this machine's pages (what your projects and agents serve), run this \
+             once too:\n  \
+             tailscale serve --bg --https={https} http://127.0.0.1:{gateway}\n{}",
+            others(https + 1)
+        )
+    };
+    let suggested = suggest(8444);
     std::fs::write(scratch.0.join("serve.json"), "{}").unwrap();
     let url = phone_url();
     assert!(url.status.success(), "{url:?}");
@@ -11577,10 +11594,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     std::fs::write(&serve, elsewhere.to_string()).unwrap();
     assert_eq!(
         said_by(phone_url()),
-        format!(
-            "{nameless_lines}{}",
-            suggested.replace("--https=8444", "--https=8445")
-        )
+        format!("{nameless_lines}{}", suggest(8445))
     );
     // Nor when Tailscale says nothing of itself, its CLI given by its path
     // or by its name on the PATH, or isn't there.
@@ -11637,7 +11651,8 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         format!(
             "{phone_lines}\
              Links to this machine's pages open at https://box.tail1234.ts.net:9443. \
-             `gentle-shell-server link PORT [PATH]` makes one.\n"
+             `gentle-shell-server link PORT [PATH]` makes one.\n{}",
+            others(8444)
         )
     );
     // Its suggested HTTPS port serving something else: the next one free,
@@ -11656,12 +11671,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     assert!(url.status.success(), "{url:?}");
     assert_eq!(
         String::from_utf8_lossy(&url.stdout),
-        format!(
-            "{phone_lines}\
-             For links to this machine's pages (what your projects and agents serve), run this once \
-             too:\n  \
-             tailscale serve --bg --https=8446 http://127.0.0.1:{gateway}\n"
-        )
+        format!("{phone_lines}{}", suggest(8446))
     );
     // A route to the gateway that isn't its alone: said, with no command,
     // since publishing it again would leave the rest there.
@@ -12855,6 +12865,7 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
         port: 47474,
         on: false,
         error: None,
+        left_out: Vec::new(),
     });
     let off = relay::WebStatus {
         on: true,

@@ -47,6 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
+use pi_rpc::remote::phone_serve::gateway_ports;
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
@@ -2314,6 +2315,11 @@ impl Server {
                 port: web.links.port,
                 on: web.gateway.is_some(),
                 error: web.gateway_error.clone(),
+                left_out: web
+                    .gateway
+                    .as_ref()
+                    .map(|gateway| gateway.left_out.clone())
+                    .unwrap_or_default(),
             }),
         }
         .to_json();
@@ -2468,7 +2474,10 @@ impl Server {
                     stale.stop();
                     eprintln!("phone access: stopped");
                 }
-                if let Some(gateway) = web.gateway.take_if(|gateway| gateway.port == port) {
+                if let Some(gateway) = web
+                    .gateway
+                    .take_if(|gateway| gateway.listeners.contains(&port))
+                {
                     gateway.stop();
                     eprintln!("preview gateway: stopped");
                 }
@@ -2494,9 +2503,9 @@ impl Server {
                         }
                     }
                 }
-                // Moved off the gateway's port, which takes it below.
+                // Moved off one of the gateway's ports, which takes it below.
                 match stale {
-                    Some(stale) if stale.port == web.links.port => {
+                    Some(stale) if gateway_ports(web.links.port).any(|port| port == stale.port) => {
                         stale.stop();
                         eprintln!("phone access: stopped");
                         None
@@ -2593,13 +2602,18 @@ impl Server {
     }
 
     /// The public address that opens `path` on what this machine serves on
-    /// `port`, once and within a minute ([`gateway::Gate::link`]); why there
-    /// is none.
-    fn page_link(&self, port: u16, path: &str) -> Result<String, String> {
-        let (gate, gateway, proxy) = {
+    /// `port`, once and within a minute, no address free in the place of the
+    /// page on `replace` ([`gateway::Gate::link`]); why there is none.
+    fn page_link(
+        &self,
+        port: u16,
+        path: &str,
+        replace: Option<u16>,
+    ) -> Result<String, gateway::NoLink> {
+        let (gate, listeners, proxy) = {
             let web = self.web.lock().unwrap();
             let Some(on) = &web.gateway else {
-                return Err(match &web.gateway_error {
+                let why = match &web.gateway_error {
                     Some(why) => {
                         format!("Links to this machine's pages are not available: {why}")
                     }
@@ -2607,13 +2621,14 @@ impl Server {
                              --web-gateway, or switch on Share links between my devices in \
                              Gentle Shell Desktop under Configuration > Remote access"
                         .into(),
-                });
+                };
+                return Err(why.into());
             };
-            (on.gate.clone(), on.port, on.proxy.clone())
+            (on.gate.clone(), on.listeners.clone(), on.proxy.clone())
         };
         // Out of the lock: Tailscale may take its time.
-        let link = gate.link(port, path, || {
-            crate::service::links_address(&proxy, gateway)
+        let link = gate.link(port, path, replace, || {
+            crate::service::links_addresses(&proxy, &listeners)
         });
         // Its links died with it if it was stopped meanwhile.
         let serving = &self.web.lock().unwrap().gateway;
@@ -2621,10 +2636,9 @@ impl Server {
             .as_ref()
             .is_some_and(|on| Arc::ptr_eq(&on.gate, &gate))
         {
-            return Err(
-                "how links are shared changed while this one was being made: ask for it again"
-                    .into(),
-            );
+            let why =
+                "how links are shared changed while this one was being made: ask for it again";
+            return Err(why.to_string().into());
         }
         link
     }
@@ -3633,13 +3647,18 @@ impl Server {
                 Ok(None)
             }
             // On a thread of its own: Tailscale is asked where it opens.
-            DeviceMessage::PageLink { id, port, path } => {
+            DeviceMessage::PageLink {
+                id,
+                port,
+                path,
+                replace,
+            } => {
                 only_here("get a link to this machine's pages")?;
                 let server = self.clone();
                 self.answer_apart(number, "page-link", move |_| {
-                    match server.page_link(port, &path) {
+                    match server.page_link(port, &path, replace) {
                         Ok(url) => wire::page_link_made(&id, &url),
-                        Err(why) => wire::error(&wire::page_link(&id, port, &path), &why),
+                        Err(no) => wire::page_link_refused(&id, &no.why, &no.pages),
                     }
                 })
                 .map(|()| None)
@@ -7161,7 +7180,9 @@ mod tests {
                     "message":"only a client on this machine may switch phone access"}),
                 "{via:?}"
             );
-            client.send(&wire::page_link("l1", 5173, "/")).unwrap();
+            client
+                .send(&wire::page_link("l1", 5173, "/", None))
+                .unwrap();
             assert_eq!(
                 plain::first_message(&client, HELLO_DEADLINE).unwrap(),
                 json!({"type":"error", "id":"l1", "message":

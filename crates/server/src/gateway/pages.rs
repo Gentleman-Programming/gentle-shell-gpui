@@ -1,0 +1,100 @@
+//! Which page each of the gateway's listeners has, kept owner-only in
+//! `<state>/gateway-pages.json`, so a page keeps its address on every device
+//! and across restarts, for whom it was: with another identity let in, or a
+//! file that can't be read whole, no listener has any.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use pi_rpc::remote::proxy::Identity;
+use serde_json::{Value, json};
+
+use super::Target;
+
+pub(super) struct Pages {
+    file: PathBuf,
+    whose: Identity,
+    /// By the listener's port.
+    on: BTreeMap<u16, Target>,
+}
+
+impl Pages {
+    /// The pages kept in `state` for `whose`; none, kept so, when what is
+    /// there isn't theirs or can't be read.
+    pub(super) fn load(state: &Path, whose: Identity) -> Self {
+        let file = state.join("gateway-pages.json");
+        let saved = std::fs::read_to_string(&file);
+        let mut pages = Self {
+            file,
+            whose,
+            on: BTreeMap::new(),
+        };
+        if matches!(&saved, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            return pages;
+        }
+        match saved.ok().and_then(|text| parse(&text, &pages.whose)) {
+            Some(on) => pages.on = on,
+            None => {
+                eprintln!(
+                    "preview gateway: which page each address has isn't known any more; \
+                     make their links again"
+                );
+                pages.save();
+            }
+        }
+        pages
+    }
+
+    /// The page `listener` has.
+    pub(super) fn get(&self, listener: u16) -> Option<&Target> {
+        self.on.get(&listener)
+    }
+
+    /// Give `listener` to `page`, which leaves any other it had; whether it
+    /// wasn't its already.
+    pub(super) fn put(&mut self, listener: u16, page: &Target) -> bool {
+        if self.get(listener) == Some(page) {
+            return false;
+        }
+        self.on.retain(|_, had| had != page);
+        self.on.insert(listener, page.clone());
+        self.save();
+        true
+    }
+
+    /// Not saved, the pages of before are there after a restart: the cookies
+    /// of those opened since don't agree with them, so they open nothing.
+    fn save(&self) {
+        let pages: serde_json::Map<String, Value> = self
+            .on
+            .iter()
+            .map(|(listener, page)| {
+                let page = json!({"machine": page.machine, "port": page.port});
+                (listener.to_string(), page)
+            })
+            .collect();
+        let text = json!({"identity": self.whose.to_json(), "pages": pages});
+        if let Err(error) = crate::saved::write_private(&self.file, &text.to_string()) {
+            eprintln!("preview gateway: could not save which page each address has: {error:#}");
+        }
+    }
+}
+
+/// The pages `text` keeps ([`Pages::save`]) when they are `whose`; all of
+/// them or none.
+fn parse(text: &str, whose: &Identity) -> Option<BTreeMap<u16, Target>> {
+    let saved: Value = serde_json::from_str(text).ok()?;
+    if Identity::from_json(&saved["identity"])? != *whose {
+        return None;
+    }
+    let pages = saved["pages"].as_object()?.iter();
+    pages
+        .map(|(listener, page)| {
+            let target = Target {
+                machine: page["machine"].as_str()?.to_string(),
+                port: u16::try_from(page["port"].as_u64()?).ok()?,
+            };
+            Some((listener.parse().ok()?, target))
+        })
+        .collect()
+}
