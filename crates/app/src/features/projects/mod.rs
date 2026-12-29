@@ -737,24 +737,30 @@ impl ProjectsView {
             return;
         };
         let title = node.name.clone();
-        let Some((text, images)) = self.store.as_ref().and_then(|store| {
+        let Some((text, images, files)) = self.store.as_ref().and_then(|store| {
             let note = store.note(id).ok()?;
             Some((
                 note.text,
                 note.images.into_iter().map(|image| image.data).collect(),
+                note.files
+                    .into_iter()
+                    .map(|file| (file.name, file.data))
+                    .collect(),
             ))
         }) else {
             return;
         };
         self.close_notes(cx);
-        let view = cx.new(|cx| NotesDialog::new(title, text, images, cx));
+        let view = cx.new(|cx| NotesDialog::new(title, text, images, files, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
             move |this, _, event: &NotesDialogEvent, window, cx| match event {
-                NotesDialogEvent::Save { text, images } => {
-                    this.save_notes(id, text.clone(), images.clone(), window, cx)
-                }
+                NotesDialogEvent::Save {
+                    text,
+                    images,
+                    files,
+                } => this.save_notes(id, text.clone(), images.clone(), files.clone(), window, cx),
                 NotesDialogEvent::Cancel => this.close_notes(cx),
                 NotesDialogEvent::OpenImage(bytes) => {
                     cx.emit(ProjectsEvent::OpenImage(bytes.clone()))
@@ -775,13 +781,14 @@ impl ProjectsView {
         id: i64,
         text: String,
         images: Vec<Vec<u8>>,
+        files: Vec<(String, Vec<u8>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        if let Err(error) = store.save_note(id, &text, &images) {
+        if let Err(error) = store.save_note(id, &text, &images, &files) {
             let reason =
                 language::text(cx, "projects.notes.save_failed").replace("{}", &error.to_string());
             window.push_notification(Notification::error(reason), cx);
@@ -1673,9 +1680,9 @@ mod tests {
     fn the_notes_chip_is_on_every_row_and_marked_only_where_a_note_is(cx: &mut TestAppContext) {
         let (store, ids) = seeded();
         let [alpha, backend, _, _] = ids;
-        store.save_note(backend, "Ship it", &[]).unwrap();
+        store.save_note(backend, "Ship it", &[], &[]).unwrap();
         // A blank note is no note.
-        store.save_note(alpha, "  \n", &[]).unwrap();
+        store.save_note(alpha, "  \n", &[], &[]).unwrap();
         let (view, cx) = opened(cx, store, ids);
         for id in ids {
             let selector: &'static str =
@@ -1720,10 +1727,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn saving_through_the_dialog_stores_the_files_and_reopening_shows_them(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, ids) = seeded();
+        let backend = ids[1];
+        let steps = ("steps.md".to_string(), b"one\ntwo\n".to_vec());
+        let (view, cx) = opened(cx, store, ids);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.run_until_parked();
+        // The prompt isn't driven: the file arrives as an import would.
+        cx.update(|window, cx| {
+            let dialog = view.read(cx).notes.as_ref().unwrap().view.clone();
+            dialog.update(cx, |dialog, cx| {
+                dialog.import_files(vec![steps.clone()], window, cx)
+            })
+        });
+        click(cx, "projects-notes-save");
+        assert!(
+            view.read_with(cx, |view, _| view.notes.is_none()),
+            "the dialog closed"
+        );
+        let files = view.read_with(cx, |view, _| {
+            view.store.as_ref().unwrap().note(backend).unwrap().files
+        });
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "steps.md");
+        assert_eq!(files[0].data, b"one\ntwo\n");
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.run_until_parked();
+        assert!(
+            bounds(cx, "projects-notes-file-0").is_some(),
+            "the saved file is drawn as a chip"
+        );
+        click(cx, "projects-notes-save");
+        let files = view.read_with(cx, |view, _| {
+            view.store.as_ref().unwrap().note(backend).unwrap().files
+        });
+        assert_eq!(files.len(), 1, "saving again keeps what was loaded");
+        assert_eq!(files[0].data, b"one\ntwo\n");
+    }
+
+    #[gpui::test]
     fn cancelling_the_dialog_leaves_the_store_unchanged(cx: &mut TestAppContext) {
         let (store, ids) = seeded();
         let backend = ids[1];
-        store.save_note(backend, "Kept", &[]).unwrap();
+        store.save_note(backend, "Kept", &[], &[]).unwrap();
         let (view, cx) = opened(cx, store, ids);
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
         cx.run_until_parked();

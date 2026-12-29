@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const MIGRATIONS: [(u64, &str); 2] = [
+const MIGRATIONS: [(u64, &str); 3] = [
     (
         1,
         "CREATE TABLE projects (
@@ -36,6 +36,16 @@ const MIGRATIONS: [(u64, &str); 2] = [
         note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
         kind TEXT NOT NULL,
+        data BLOB NOT NULL
+    );",
+    ),
+    (
+        3,
+        "CREATE TABLE note_files (
+        id INTEGER PRIMARY KEY,
+        note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL,
         data BLOB NOT NULL
     );",
     ),
@@ -74,6 +84,8 @@ pub enum Error {
     OtherProject,
     OwnSubtree,
     Image(String),
+    /// A file that can't be attached, by name.
+    File(String),
 }
 
 /// The status of a project or node, stored by name so a later state can be inserted.
@@ -116,6 +128,16 @@ impl Status {
 pub struct Note {
     pub text: String,
     pub images: Vec<Image>,
+    /// The text files attached to the note, in order.
+    pub files: Vec<File>,
+}
+
+/// A text file attached to a note, stored whole.
+#[derive(Debug, PartialEq, Eq)]
+pub struct File {
+    pub id: i64,
+    pub name: String,
+    pub data: Vec<u8>,
 }
 
 /// An image of a note, always stored as PNG (`kind` is `"png"`).
@@ -136,6 +158,9 @@ impl fmt::Display for Error {
             Self::OtherProject => write!(f, "a node can't move to another project"),
             Self::OwnSubtree => write!(f, "a node can't go under itself or its own subtree"),
             Self::Image(reason) => write!(f, "the image cannot be used: {reason}"),
+            Self::File(name) => {
+                write!(f, "{name} isn't a text file, so it can't be attached")
+            }
         }
     }
 }
@@ -420,6 +445,7 @@ impl Store {
             return Ok(Note {
                 text: String::new(),
                 images: Vec::new(),
+                files: Vec::new(),
             });
         };
         let images = self
@@ -436,7 +462,25 @@ impl Store {
                 })
             })?
             .collect::<Result<_, _>>()?;
-        Ok(Note { text, images })
+        let files = self
+            .conn
+            .prepare(
+                "SELECT id, name, data FROM note_files
+                 WHERE note_id = ?1 ORDER BY position, id",
+            )?
+            .query_map(params![id], |row| {
+                Ok(File {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    data: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Note {
+            text,
+            images,
+            files,
+        })
     }
 
     /// Whether a note worth marking is saved on `id`: text that isn't
@@ -460,13 +504,27 @@ impl Store {
         Ok(images != 0)
     }
 
-    /// Replaces the note; every image is re-encoded as PNG before anything is written.
-    pub fn save_note(&self, id: i64, text: &str, images: &[Vec<u8>]) -> Result<(), Error> {
+    /// Replaces the note, in one transaction: its text, every image (each
+    /// re-encoded as PNG before anything is written) and its files (`name`,
+    /// UTF-8 bytes) in the order given. A file that isn't UTF-8 is
+    /// [`Error::File`] and nothing is written.
+    pub fn save_note(
+        &self,
+        id: i64,
+        text: &str,
+        images: &[Vec<u8>],
+        files: &[(String, Vec<u8>)],
+    ) -> Result<(), Error> {
         self.depth_of(id).ok_or(Error::NotFound)?;
         let pngs = images
             .iter()
             .map(|data| to_png(data))
             .collect::<Result<Vec<_>, _>>()?;
+        for (name, data) in files {
+            if std::str::from_utf8(data).is_err() {
+                return Err(Error::File(name.clone()));
+            }
+        }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
         tx.execute(
@@ -478,6 +536,13 @@ impl Store {
                 "INSERT INTO note_images (note_id, position, kind, data)
                  VALUES (?1, ?2, 'png', ?3)",
                 params![id, position as i64, data],
+            )?;
+        }
+        for (position, (name, data)) in files.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO note_files (note_id, name, position, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, name, position as i64, data],
             )?;
         }
         tx.commit()?;
@@ -831,7 +896,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(tables, 2);
         assert!(store.tree().unwrap().is_empty());
         assert_eq!(store.add_project("P", None).unwrap(), 1);
@@ -864,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_database_is_migrated_to_v2_with_its_tree_intact() {
+    fn a_v1_database_is_migrated_to_v3_with_its_tree_intact() {
         let scratch = Scratch::new("v1");
         {
             let v1 = Connection::open(scratch.db()).unwrap();
@@ -886,7 +951,7 @@ mod tests {
         let store = Store::open(scratch.db()).unwrap();
         assert_eq!(
             rows(&store, "PRAGMA user_version"),
-            2,
+            3,
             "a database created with the v1 schema only"
         );
         assert_eq!(
@@ -943,7 +1008,7 @@ mod tests {
                 .write_to(&mut bmp, image::ImageFormat::Bmp)
                 .unwrap();
             store
-                .save_note(a, "Sketch\nsecond line", &[png(10), bmp.into_inner()])
+                .save_note(a, "Sketch\nsecond line", &[png(10), bmp.into_inner()], &[])
                 .unwrap();
             a
         };
@@ -970,11 +1035,11 @@ mod tests {
     fn an_undecodable_image_is_refused_and_writes_nothing() {
         let store = Store::in_memory().unwrap();
         let p = store.add_project("P", None).unwrap();
-        store.save_note(p, "Kept", &[png(1)]).unwrap();
+        store.save_note(p, "Kept", &[png(1)], &[]).unwrap();
         let before = store.note(p).unwrap();
 
         assert!(matches!(
-            store.save_note(p, "Replaced", &[png(2), b"not an image".to_vec()]),
+            store.save_note(p, "Replaced", &[png(2), b"not an image".to_vec()], &[]),
             Err(Error::Image(_))
         ));
         assert_eq!(store.note(p).unwrap().text, before.text);
@@ -993,7 +1058,7 @@ mod tests {
         let b = store.add_node(a, "b").unwrap();
         for id in [p, a, b, other] {
             store.set_status(id, Status::Finished).unwrap();
-            store.save_note(id, "n", &[png(1)]).unwrap();
+            store.save_note(id, "n", &[png(1)], &[]).unwrap();
         }
 
         store.delete(a).unwrap();
@@ -1015,14 +1080,149 @@ mod tests {
         assert_eq!(store.note(other).unwrap().images.len(), 1);
     }
 
+    /// A text file and its bytes to attach, under `name`.
+    fn text_file(name: &str, body: &str) -> (String, Vec<u8>) {
+        (name.to_string(), body.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn files_round_trip_in_order_with_name_and_bytes() {
+        let scratch = Scratch::new("files");
+        let a = {
+            let store = Store::open(scratch.db()).unwrap();
+            let p = store.add_project("P", None).unwrap();
+            let a = store.add_node(p, "a").unwrap();
+            store
+                .save_note(
+                    a,
+                    "Steps",
+                    &[png(1)],
+                    &[
+                        text_file("steps.md", "one\ntwo\n"),
+                        text_file("notes.txt", "café \u{1F600}"),
+                    ],
+                )
+                .unwrap();
+            a
+        };
+
+        let store = Store::open(scratch.db()).unwrap();
+        let note = store.note(a).unwrap();
+        assert_eq!(note.text, "Steps");
+        assert_eq!(note.images.len(), 1);
+        assert_eq!(note.files.len(), 2);
+        assert_eq!(note.files[0].name, "steps.md");
+        assert_eq!(note.files[0].data, b"one\ntwo\n");
+        assert_eq!(note.files[1].name, "notes.txt");
+        assert_eq!(note.files[1].data, "café \u{1F600}".as_bytes());
+        assert_ne!(note.files[0].id, note.files[1].id);
+        let positions: Vec<i64> = store
+            .conn
+            .prepare("SELECT position FROM note_files ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(positions, [0, 1]);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_files"), 2);
+
+        // Saving again replaces the list: one kept, one dropped.
+        store
+            .save_note(a, "Steps", &[], &[text_file("notes.txt", "again")])
+            .unwrap();
+        let note = store.note(a).unwrap();
+        assert_eq!(note.files.len(), 1);
+        assert_eq!(note.files[0].name, "notes.txt");
+        assert_eq!(note.files[0].data, b"again");
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_files"), 1);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_refused_and_writes_nothing() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        store
+            .save_note(p, "Kept", &[png(1)], &[text_file("old.md", "kept")])
+            .unwrap();
+        let before = store.note(p).unwrap();
+
+        assert!(matches!(
+            store.save_note(
+                p,
+                "Replaced",
+                &[png(2)],
+                &[text_file("fine.txt", "ok"), ("blob.bin".to_string(), vec![0xff, 0xfe])]
+            ),
+            Err(Error::File(name)) if name == "blob.bin"
+        ));
+        assert_eq!(store.note(p).unwrap(), before);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM notes"), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_files"), 1);
+    }
+
+    #[test]
+    fn a_v2_database_is_migrated_to_v3_with_its_note_and_images_intact() {
+        let scratch = Scratch::new("v2");
+        {
+            let v2 = Connection::open(scratch.db()).unwrap();
+            for (_, sql) in &MIGRATIONS[..2] {
+                v2.execute_batch(sql).unwrap();
+            }
+            v2.pragma_update(None, "user_version", 2).unwrap();
+            v2.execute_batch(
+                "INSERT INTO projects (id, name, folder, position) VALUES (4, 'P', NULL, 0);
+                 INSERT INTO notes (id, text) VALUES (4, 'Kept');
+                 INSERT INTO note_images (id, note_id, position, kind, data)
+                 VALUES (1, 4, 0, 'png', X'8950');",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(scratch.db()).unwrap();
+        assert_eq!(rows(&store, "PRAGMA user_version"), 3);
+        let note = store.note(4).unwrap();
+        assert_eq!(note.text, "Kept");
+        assert_eq!(note.images.len(), 1);
+        assert_eq!(note.images[0].data, [0x89, 0x50]);
+        assert!(note.files.is_empty(), "v2 knew no files");
+        store
+            .save_note(4, "Kept", &[], &[text_file("new.md", "after the step")])
+            .unwrap();
+        assert_eq!(store.note(4).unwrap().files[0].name, "new.md");
+    }
+
+    #[test]
+    fn deleting_a_node_removes_its_files() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        for id in [p, a] {
+            store
+                .save_note(id, "n", &[], &[text_file("n.md", "n")])
+                .unwrap();
+        }
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_files"), 2);
+
+        store.delete(a).unwrap();
+        assert_eq!(store.note(a).unwrap().files.len(), 0);
+        assert_eq!(store.note(p).unwrap().files.len(), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_files"), 1);
+
+        // Replacing the note drops its files with it.
+        store.save_note(p, "n", &[], &[]).unwrap();
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_files"), 0);
+    }
+
     #[test]
     fn a_blank_or_empty_note_saves_as_an_empty_note() {
         let store = Store::in_memory().unwrap();
         let p = store.add_project("P", None).unwrap();
-        store.save_note(p, "Kept", &[png(1)]).unwrap();
+        store.save_note(p, "Kept", &[png(1)], &[]).unwrap();
 
         for blank in ["   \n\t", ""] {
-            store.save_note(p, blank, &[]).unwrap();
+            store.save_note(p, blank, &[], &[]).unwrap();
             let note = store.note(p).unwrap();
             assert_eq!(note.text, blank);
             assert!(note.images.is_empty());
@@ -1037,12 +1237,12 @@ mod tests {
         let p = store.add_project("P", None).unwrap();
         let n = store.add_node(p, "n").unwrap();
         assert!(!store.has_note(p).unwrap());
-        store.save_note(p, "Ship it", &[]).unwrap();
+        store.save_note(p, "Ship it", &[], &[]).unwrap();
         assert!(store.has_note(p).unwrap());
         // A blank text alone is an empty note, as one never written.
-        store.save_note(p, "  \n", &[]).unwrap();
+        store.save_note(p, "  \n", &[], &[]).unwrap();
         assert!(!store.has_note(p).unwrap());
-        store.save_note(p, "", &[png(1)]).unwrap();
+        store.save_note(p, "", &[png(1)], &[]).unwrap();
         assert!(store.has_note(p).unwrap());
         assert!(!store.has_note(n).unwrap());
     }

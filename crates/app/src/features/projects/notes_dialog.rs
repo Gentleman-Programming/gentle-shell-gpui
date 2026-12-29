@@ -3,21 +3,25 @@
 //! delete it from the keyboard; right-click for a menu; a click zooms, a
 //! double-click asks the owner to open it), ways to add an image (a file
 //! prompt, the clipboard) and `Cancel` / `Save`. The dialog writes nothing
-//! itself: `Save` hands the text and the images to its owner
-//! ([`NotesDialogEvent::Save`]), and `Cancel` (also Escape) keeps nothing.
+//! itself: `Save` hands the text, the images and the attached files to its
+//! owner ([`NotesDialogEvent::Save`]), and `Cancel` (also Escape) keeps nothing.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Escape, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use gentle_core::attachments::human_size;
 
 use crate::features::session::attachments;
 use crate::shared::button::ActionButton;
@@ -70,8 +74,13 @@ actions!(projects_notes, [CopyImage, PasteImage, DeleteImage]);
 /// What the dialog tells its owner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NotesDialogEvent {
-    /// Save: the text as typed and the images still shown, in order.
-    Save { text: String, images: Vec<Vec<u8>> },
+    /// Save: the text as typed, the images still shown, in order, and the
+    /// files attached (`name`, bytes), in order.
+    Save {
+        text: String,
+        images: Vec<Vec<u8>>,
+        files: Vec<(String, Vec<u8>)>,
+    },
     /// Cancel or Escape: nothing is kept.
     Cancel,
     /// Open this image (PNG bytes) in the app's image viewer.
@@ -84,8 +93,12 @@ pub struct NotesDialog {
     /// The text before the first draw, until the text area exists.
     initial_text: String,
     images: Vec<Arc<Image>>,
+    /// The files attached, each as (`name`, bytes).
+    files: Vec<(String, Vec<u8>)>,
     /// The selected (zoomed) thumbnail; copy, cut and delete act on it.
     selected: Option<usize>,
+    /// The selected file chip; delete acts on it.
+    selected_file: Option<usize>,
     /// Created on the first draw: the kit's text area needs a window.
     input: Option<Entity<TextareaState>>,
     focus: FocusHandle,
@@ -109,14 +122,23 @@ impl EventEmitter<NotesDialogEvent> for NotesDialog {}
 
 impl NotesDialog {
     /// The dialog for a note: `title` is drawn in its title bar, `text`
-    /// fills the text area and each of `images` (PNG bytes) is a thumbnail.
+    /// fills the text area, each of `images` (PNG bytes) is a thumbnail and
+    /// each of `files` (`name`, bytes) a file chip.
     /// It opens centred over the window, blocking what is behind it.
-    pub fn new(title: String, text: String, images: Vec<Vec<u8>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        title: String,
+        text: String,
+        images: Vec<Vec<u8>>,
+        files: Vec<(String, Vec<u8>)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             title,
             initial_text: text,
             images: images.into_iter().map(Self::thumbnail).collect(),
+            files,
             selected: None,
+            selected_file: None,
             input: None,
             focus: cx.focus_handle(),
             offset: point(px(0.), px(0.)),
@@ -151,7 +173,8 @@ impl NotesDialog {
         cx.emit(NotesDialogEvent::Cancel);
     }
 
-    /// Hand the text and the images shown to the owner, who closes the dialog.
+    /// Hand the text, the images and the files shown to the owner, who
+    /// closes the dialog.
     fn save(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.text(cx);
         let images = self
@@ -159,7 +182,11 @@ impl NotesDialog {
             .iter()
             .map(|image| image.bytes.clone())
             .collect();
-        cx.emit(NotesDialogEvent::Save { text, images });
+        cx.emit(NotesDialogEvent::Save {
+            text,
+            images,
+            files: self.files.clone(),
+        });
     }
 
     /// Ask the owner to open the image at `index` in the image viewer.
@@ -185,9 +212,13 @@ impl NotesDialog {
         self.delete_selected(cx);
     }
 
-    /// Drop the selected thumbnail; nothing selected, nothing is dropped.
+    /// Drop the selected thumbnail or file chip; nothing selected, nothing
+    /// is dropped.
     pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(index) = self.selected.take() {
+        if let Some(index) = self.selected_file.take() {
+            self.files.remove(index);
+            cx.notify();
+        } else if let Some(index) = self.selected.take() {
             self.images.remove(index);
             cx.notify();
         }
@@ -197,6 +228,7 @@ impl NotesDialog {
     /// back from the text area as [`Self::toggle_selected`] does.
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(index);
+        self.selected_file = None;
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -209,6 +241,7 @@ impl NotesDialog {
             self.selected = None;
         } else if index < self.images.len() {
             self.selected = Some(index);
+            self.selected_file = None;
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -233,6 +266,67 @@ impl NotesDialog {
             });
         })
         .detach();
+    }
+
+    /// Ask for files; each chosen file is attached as it is. Cancelling the
+    /// prompt adds nothing.
+    fn import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(language::text(cx, "projects.notes.file_prompt").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let files = paths
+                    .iter()
+                    .filter_map(|path| {
+                        std::fs::read(path)
+                            .ok()
+                            .map(|bytes| (file_name(path), bytes))
+                    })
+                    .collect();
+                this.import_files(files, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Attach each of `files` (`name`, bytes) to the note. A file whose
+    /// bytes aren't UTF-8 text is skipped with a notice.
+    pub fn import_files(
+        &mut self,
+        files: Vec<(String, Vec<u8>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, skipped) = text_files(files);
+        for name in skipped {
+            let reason = language::text(cx, "projects.notes.file_skipped").replace("{}", &name);
+            window.push_notification(Notification::warning(reason), cx);
+        }
+        self.files.extend(text);
+        cx.notify();
+    }
+
+    /// Make `index` the selected file chip, taking the keyboard back from
+    /// the text area as [`Self::toggle_selected`] does.
+    fn select_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_file = Some(index);
+        self.selected = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Drop the file chip `index`.
+    fn remove_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_file = None;
+        self.files.remove(index);
+        cx.notify();
     }
 
     /// The clipboard's images become thumbnails; a clipboard without an
@@ -484,6 +578,86 @@ impl NotesDialog {
             .right_0()
     }
 
+    /// The attached files, wrapping: a chip each, with its name and size;
+    /// one selected. Nothing is drawn without files.
+    fn render_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.files.is_empty() {
+            return None;
+        }
+        let row = div()
+            .id("projects-notes-files")
+            .debug_selector(|| "projects-notes-files".into())
+            .w_full()
+            .flex_none()
+            .min_h_0()
+            .flex()
+            .flex_wrap()
+            .gap_2();
+        let mut chips = Vec::with_capacity(self.files.len());
+        for (index, (name, bytes)) in self.files.iter().enumerate() {
+            chips.push(self.render_file(index, name, bytes.len(), cx));
+        }
+        Some(row.children(chips).into_any_element())
+    }
+
+    /// One file's chip: its name and size, a click selects it, its × drops
+    /// it, and right-click offers Delete only.
+    fn render_file(
+        &self,
+        index: usize,
+        name: &str,
+        bytes: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
+        let selected = self.selected_file == Some(index);
+        h_flex()
+            .id(SharedString::from(format!("projects-notes-file-{index}")))
+            .debug_selector(move || format!("projects-notes-file-{index}"))
+            .flex_none()
+            .max_w_full()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(if selected {
+                ui::accent()
+            } else {
+                ui::border_strong()
+            })
+            .bg(ui::well())
+            .cursor(CursorStyle::PointingHand)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| this.select_file(index, window, cx)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.select_file(index, window, cx)))
+            .test_support()
+            .context_menu(move |menu, _, cx| file_menu(view.clone(), index, menu, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(12. / 16.))
+                    .text_color(ui::fg())
+                    .child(file_label(name, bytes)),
+            )
+            .child(
+                ActionButton::new(SharedString::from(format!(
+                    "projects-notes-remove-file-{index}"
+                )))
+                .debug_selector(move || format!("projects-notes-remove-file-{index}"))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::X))
+                .tooltip(language::text(cx, "projects.notes.remove_file"))
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_file(index, cx))),
+            )
+            .into_any_element()
+    }
+
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .w_full()
@@ -498,6 +672,14 @@ impl NotesDialog {
                     .icon(Icon::new(IconName::Image))
                     .label(language::text(cx, "projects.notes.add_image"))
                     .on_click(cx.listener(|this, _, window, cx| this.add_image(window, cx))),
+            )
+            .child(
+                ActionButton::new("projects-notes-import-file")
+                    .debug_selector(|| "projects-notes-import-file".into())
+                    .small()
+                    .icon(Icon::new(IconName::FileText))
+                    .label(language::text(cx, "projects.notes.import_file"))
+                    .on_click(cx.listener(|this, _, window, cx| this.import_file(window, cx))),
             )
             .child(
                 ActionButton::new("projects-notes-paste-image")
@@ -574,7 +756,7 @@ impl Render for NotesDialog {
             .input
             .as_ref()
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
-        let image_keys = self.selected.is_some() && !text_focused;
+        let item_keys = (self.selected.is_some() || self.selected_file.is_some()) && !text_focused;
         let measured = self.panel_bounds.clone();
         // The window bounds the panel: it opens no wider than the room left
         // around it, and a size asked for is kept within that room.
@@ -616,12 +798,13 @@ impl Render for NotesDialog {
                     .p_5()
                     .child(self.render_text())
                     .child(self.render_actions(cx))
-                    .child(self.render_thumbnails(cx)),
+                    .child(self.render_thumbnails(cx))
+                    .children(self.render_files(cx)),
             )
             .child(self.render_footer(cx))
             .child(self.render_handle(cx))
             .track_focus(&self.focus)
-            .key_context(if image_keys {
+            .key_context(if item_keys {
                 IMAGE_CONTEXT
             } else {
                 KEY_CONTEXT
@@ -703,6 +886,49 @@ fn image_menu(
             delete(this, window, cx)
         }),
     ))
+}
+
+/// `files` split into those whose bytes are UTF-8 text (kept, in order)
+/// and the names of the others.
+fn text_files(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
+    let mut kept = Vec::with_capacity(files.len());
+    let mut skipped = Vec::new();
+    for (name, bytes) in files {
+        if std::str::from_utf8(&bytes).is_ok() {
+            kept.push((name, bytes));
+        } else {
+            skipped.push(name);
+        }
+    }
+    (kept, skipped)
+}
+
+/// A file chip's text: its name and a human size.
+fn file_label(name: &str, bytes: usize) -> String {
+    format!("{name} ({})", human_size(bytes as u64))
+}
+
+/// How a file is named on its chip: its file name, or its whole path when
+/// it has none.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The right-click menu of the file chip `index`: Delete only.
+fn file_menu(view: WeakEntity<NotesDialog>, index: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
+    let view = view.clone();
+    menu.item(
+        PopupMenuItem::new(language::text(cx, "projects.notes.menu_delete"))
+            .icon(Icon::new(IconName::Trash))
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |this, cx| {
+                    this.select_file(index, window, cx);
+                    this.delete_selected(cx)
+                });
+            }),
+    )
 }
 
 fn copy(this: &mut NotesDialog, window: &mut Window, cx: &mut Context<NotesDialog>) {
@@ -792,7 +1018,7 @@ fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotesDialog, NotesDialogEvent, copied_images};
+    use super::{NotesDialog, NotesDialogEvent, copied_images, file_label, text_files};
     use gpui_kit::{
         Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point,
         px, size,
@@ -808,8 +1034,13 @@ mod tests {
         bytes
     }
 
+    /// A text file to attach, as an import hands it over.
+    fn text_file(name: &str, body: &str) -> (String, Vec<u8>) {
+        (name.to_string(), body.as_bytes().to_vec())
+    }
+
     /// Everything the dialog draws that these tests look for.
-    const DRAWN: [&str; 10] = [
+    const DRAWN: [&str; 11] = [
         "projects-notes",
         "projects-notes-title",
         "projects-notes-text",
@@ -817,6 +1048,7 @@ mod tests {
         "projects-notes-image-1",
         "projects-notes-remove-0",
         "projects-notes-add-image",
+        "projects-notes-import-file",
         "projects-notes-paste-image",
         "projects-notes-cancel",
         "projects-notes-save",
@@ -826,6 +1058,7 @@ mod tests {
     fn open<'a>(
         text: &str,
         images: Vec<Vec<u8>>,
+        files: Vec<(String, Vec<u8>)>,
         cx: &'a mut TestAppContext,
     ) -> (
         Entity<NotesDialog>,
@@ -837,7 +1070,7 @@ mod tests {
             super::bind_keys(cx);
         });
         let (view, cx) = cx.add_window_view(|_, cx| {
-            NotesDialog::new("Notes".to_string(), text.to_string(), images, cx)
+            NotesDialog::new("Notes".to_string(), text.to_string(), images, files, cx)
         });
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = events.clone();
@@ -876,7 +1109,7 @@ mod tests {
 
     #[gpui::test]
     fn the_dialog_draws_its_title_text_thumbnails_and_footer_buttons(cx: &mut TestAppContext) {
-        let (view, events, cx) = open("Ship it", vec![png(1), png(2)], cx);
+        let (view, events, cx) = open("Ship it", vec![png(1), png(2)], vec![], cx);
         for selector in DRAWN {
             let drawn = bounds(cx, selector);
             assert!(drawn.is_some(), "{selector} is drawn");
@@ -887,27 +1120,103 @@ mod tests {
 
     #[gpui::test]
     fn save_emits_the_text_and_the_images_it_was_given(cx: &mut TestAppContext) {
-        let (_view, events, cx) = open("First line", vec![png(3), png(4)], cx);
+        let (_view, events, cx) = open("First line", vec![png(3), png(4)], vec![], cx);
         click(cx, "projects-notes-save");
         assert_eq!(
             *events.borrow(),
             vec![NotesDialogEvent::Save {
                 text: "First line".to_string(),
                 images: vec![png(3), png(4)],
+                files: vec![],
             }]
         );
     }
 
     #[gpui::test]
+    fn an_imported_file_is_drawn_as_a_chip_with_its_name_and_size_and_save_emits_it(
+        cx: &mut TestAppContext,
+    ) {
+        let steps = text_file("steps.md", "one\ntwo\n");
+        let (view, events, cx) = open("", vec![], vec![steps.clone()], cx);
+        assert!(
+            bounds(cx, "projects-notes-file-0").is_some(),
+            "the chip is drawn"
+        );
+        assert!(bounds(cx, "projects-notes-remove-file-0").is_some());
+        let label = view.read_with(cx, |dialog, _| {
+            let (name, bytes) = &dialog.files[0];
+            file_label(name, bytes.len())
+        });
+        assert_eq!(label, "steps.md (8 B)");
+
+        click(cx, "projects-notes-save");
+        assert_eq!(
+            *events.borrow(),
+            vec![NotesDialogEvent::Save {
+                text: String::new(),
+                images: vec![],
+                files: vec![steps],
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn removing_a_file_drops_it_from_what_save_emits(cx: &mut TestAppContext) {
+        let (_view, events, cx) = open(
+            "",
+            vec![],
+            vec![text_file("a.txt", "a"), text_file("b.txt", "bb")],
+            cx,
+        );
+        click(cx, "projects-notes-remove-file-0");
+        assert!(bounds(cx, "projects-notes-file-1").is_none());
+        click(cx, "projects-notes-save");
+        assert_eq!(
+            *events.borrow(),
+            vec![NotesDialogEvent::Save {
+                text: String::new(),
+                images: vec![],
+                files: vec![text_file("b.txt", "bb")],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_skipped_and_the_kept_ones_stay_in_order() {
+        let (kept, skipped) = text_files(vec![
+            text_file("a.txt", "a"),
+            ("blob.bin".to_string(), vec![0xff, 0xfe]),
+            text_file("empty.md", ""),
+            ("wide.bin".to_string(), vec![0xc3, 0x28]),
+        ]);
+        assert_eq!(
+            kept,
+            vec![text_file("a.txt", "a"), text_file("empty.md", "")]
+        );
+        assert_eq!(skipped, ["blob.bin", "wide.bin"]);
+    }
+
+    #[gpui::test]
+    fn the_delete_key_drops_the_selected_file_and_leaves_the_rest(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open("keep", vec![png(1)], vec![text_file("ok.md", "fine")], cx);
+        click(cx, "projects-notes-file-0");
+        cx.simulate_keystrokes("delete");
+        cx.run_until_parked();
+        assert!(bounds(cx, "projects-notes-file-0").is_none());
+        // The image and the text stay.
+        assert!(bounds(cx, "projects-notes-image-0").is_some());
+        assert_eq!(view.read_with(cx, |dialog, cx| dialog.text(cx)), "keep");
+    }
+    #[gpui::test]
     fn cancel_emits_cancel_and_no_save(cx: &mut TestAppContext) {
-        let (_view, events, cx) = open("Keep nothing", vec![png(5)], cx);
+        let (_view, events, cx) = open("Keep nothing", vec![png(5)], vec![], cx);
         click(cx, "projects-notes-cancel");
         assert_eq!(*events.borrow(), vec![NotesDialogEvent::Cancel]);
     }
 
     #[gpui::test]
     fn removing_a_thumbnail_drops_that_image_from_what_save_emits(cx: &mut TestAppContext) {
-        let (_view, events, cx) = open("", vec![png(6), png(7), png(8)], cx);
+        let (_view, events, cx) = open("", vec![png(6), png(7), png(8)], vec![], cx);
         click(cx, "projects-notes-remove-1");
         assert!(bounds(cx, "projects-notes-image-2").is_none());
         click(cx, "projects-notes-save");
@@ -916,13 +1225,14 @@ mod tests {
             vec![NotesDialogEvent::Save {
                 text: String::new(),
                 images: vec![png(6), png(8)],
+                files: vec![],
             }]
         );
     }
 
     #[gpui::test]
     fn a_clicked_thumbnail_is_zoomed_and_a_second_click_restores_it(cx: &mut TestAppContext) {
-        let (_view, events, cx) = open("", vec![png(9)], cx);
+        let (_view, events, cx) = open("", vec![png(9)], vec![], cx);
         let small = bounds(cx, "projects-notes-image-0").unwrap().size.width;
         click(cx, "projects-notes-image-0");
         let zoomed = bounds(cx, "projects-notes-image-0").unwrap().size.width;
@@ -937,7 +1247,7 @@ mod tests {
 
     #[gpui::test]
     fn double_clicking_a_thumbnail_opens_that_image(cx: &mut TestAppContext) {
-        let (view, events, cx) = open("", vec![png(10), png(11)], cx);
+        let (view, events, cx) = open("", vec![png(10), png(11)], vec![], cx);
         click(cx, "projects-notes-image-0");
         cx.update(|_, cx| view.update(cx, |dialog, cx| dialog.open_image(1, cx)));
         assert_eq!(*events.borrow(), vec![NotesDialogEvent::OpenImage(png(11))]);
@@ -945,7 +1255,7 @@ mod tests {
 
     #[gpui::test]
     fn the_copy_key_puts_the_selected_image_on_the_clipboard(cx: &mut TestAppContext) {
-        let (view, events, cx) = open("text to keep", vec![png(12), png(13)], cx);
+        let (view, events, cx) = open("text to keep", vec![png(12), png(13)], vec![], cx);
         click(cx, "projects-notes-image-1");
         cx.update(|window, cx| view.update(cx, |dialog, cx| dialog.copy_selected(window, cx)));
         assert_eq!(clipboard_images(cx), vec![png(13)]);
@@ -966,7 +1276,7 @@ mod tests {
 
     #[gpui::test]
     fn delete_removes_the_selected_thumbnail_and_cut_copies_it_first(cx: &mut TestAppContext) {
-        let (view, events, cx) = open("", vec![png(14), png(15)], cx);
+        let (view, events, cx) = open("", vec![png(14), png(15)], vec![], cx);
         click(cx, "projects-notes-image-0");
         cx.update(|window, cx| view.update(cx, |dialog, cx| dialog.cut_selected(window, cx)));
         assert_eq!(clipboard_images(cx), vec![png(14)]);
@@ -980,13 +1290,14 @@ mod tests {
             vec![NotesDialogEvent::Save {
                 text: String::new(),
                 images: vec![],
+                files: vec![],
             }]
         );
     }
 
     #[gpui::test]
     fn enter_in_the_text_area_inserts_a_newline_and_escape_cancels(cx: &mut TestAppContext) {
-        let (view, events, cx) = open("one", vec![], cx);
+        let (view, events, cx) = open("one", vec![], vec![], cx);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(
@@ -1005,7 +1316,7 @@ mod tests {
 
     #[gpui::test]
     fn dragging_the_title_bar_moves_the_dialog(cx: &mut TestAppContext) {
-        let (_view, _events, cx) = open("", vec![], cx);
+        let (_view, _events, cx) = open("", vec![], vec![], cx);
         let before = bounds(cx, "projects-notes-title").expect("the title bar is drawn");
         let press = before.center();
         let moved = press + point(px(40.), px(24.));
@@ -1028,7 +1339,7 @@ mod tests {
 
     #[gpui::test]
     fn resizing_grows_the_dialog_its_text_area_and_the_zoomed_image(cx: &mut TestAppContext) {
-        let (view, _events, cx) = open("", vec![png(16)], cx);
+        let (view, _events, cx) = open("", vec![png(16)], vec![], cx);
         let text_before = bounds(cx, "projects-notes-text").unwrap().size.height;
         click(cx, "projects-notes-image-0");
         let image_before = bounds(cx, "projects-notes-image-0").unwrap().size.height;
@@ -1061,7 +1372,7 @@ mod tests {
 
     #[gpui::test]
     fn a_narrow_window_shrinks_the_dialog_inside_it(cx: &mut TestAppContext) {
-        let (view, _events, cx) = open("text", vec![png(1), png(2), png(3)], cx);
+        let (view, _events, cx) = open("text", vec![png(1), png(2), png(3)], vec![], cx);
         narrow(&view, cx, 320.);
         let window = bounds(cx, "projects-notes").unwrap();
         let panel = bounds(cx, "projects-notes-panel").unwrap();
@@ -1107,7 +1418,7 @@ mod tests {
 
     #[gpui::test]
     fn dragging_past_the_edge_keeps_the_dialog_inside_the_window(cx: &mut TestAppContext) {
-        let (view, _events, cx) = open("", vec![], cx);
+        let (view, _events, cx) = open("", vec![], vec![], cx);
         narrow(&view, cx, 320.);
         let window = bounds(cx, "projects-notes").unwrap();
         let before = bounds(cx, "projects-notes-panel").unwrap();
