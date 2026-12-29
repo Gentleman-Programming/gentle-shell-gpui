@@ -941,13 +941,15 @@ impl FileView {
         cx.notify();
     }
 
-    /// Recompute the dirty flag and line count from the buffer.
+    /// Recompute the dirty flag and line count from the buffer. While a save
+    /// is on its way it counts as dirty whatever it holds: what the file
+    /// will hold isn't known yet.
     fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
         let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
             return;
         };
         let buffer = editor.read(cx).text();
-        edit.dirty = edit.stamp.is_none() || *buffer != edit.saved;
+        edit.dirty = edit.saving || edit.stamp.is_none() || *buffer != edit.saved;
         self.meta.lines = Some(rope_lines(buffer));
         cx.notify();
     }
@@ -1032,6 +1034,7 @@ impl FileView {
                     if let Some(edit) = this.edit.as_mut() {
                         edit.saving = false;
                     }
+                    this.refresh_dirty(cx);
                     if let (Some(stamp), Some(read)) = (why.conflict, now) {
                         this.changed_there(stamp_of_there(stamp), read, window, cx);
                     }
@@ -3653,6 +3656,53 @@ Binary files a/logo.png and b/logo.png differ
             });
         });
         assert!(!there.exists());
+        let _ = fs::remove_dir_all(&here);
+    }
+
+    /// Undone to the saved text while a save is on its way, on a machine or
+    /// here, the file still counts as unsaved: what is being written differs
+    /// from the editor. The answer settles it: unsaved when it was written,
+    /// not when it wasn't.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_save_on_its_way_counts_as_unsaved(cx: &mut gpui_kit::TestAppContext) {
+        let here = temp_dir("save-on-its-way");
+        let (far, near) = (here.join("far.txt"), here.join("near.txt"));
+        for file in [&far, &near] {
+            fs::write(file, "one\n").unwrap();
+        }
+        let there = PathBuf::from(format!("/gs-viewer-on-its-way-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (view, cx, _heard, _kept) = file_on_machine(hello, &there, &here, "far.txt", cx);
+        let path = near.clone();
+        let local = cx.update(|window, cx| {
+            gpui_kit::AppContext::new(cx, |cx| super::FileView::open(path, window, cx))
+        });
+        cx.run_until_parked();
+        for (view, file) in [(&view, &far), (&local, &near)] {
+            for written in [true, false] {
+                type_over(view, "one\n", cx);
+                save_now(view, cx);
+                view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+                type_over(view, "two\n", cx);
+                if !written {
+                    // Neither machine nor here can save it any more.
+                    fs::remove_file(file).unwrap();
+                    fs::create_dir(file).unwrap();
+                }
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| view.save(&super::Save, window, cx))
+                });
+                type_over(view, "one\n", cx);
+                view.read_with(cx, |view, _| assert!(view.has_unsaved(), "on its way"));
+                cx.run_until_parked();
+                if written {
+                    assert_eq!(fs::read_to_string(file).unwrap(), "two\n");
+                }
+                view.read_with(cx, |view, _| assert_eq!(view.has_unsaved(), written));
+            }
+        }
         let _ = fs::remove_dir_all(&here);
     }
 
