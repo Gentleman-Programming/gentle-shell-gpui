@@ -1746,6 +1746,41 @@ mod tests {
         round_trip(&base, &seq);
     }
 
+    /// A participant added in the place of a removed one comes back on a full
+    /// diagram, with its message, and the agent is told of it.
+    #[test]
+    fn a_participant_added_in_the_room_of_a_removed_one_comes_back() {
+        let ids: Vec<String> = (0..MAX_PARTICIPANTS).map(|i| format!("p{i}")).collect();
+        let base = Sequence::parse(&json!({"participants": ids, "messages": [
+            {"id": "m1", "from": "p0", "to": "p1", "label": "a"}]}))
+        .unwrap();
+        let mut open = Edits::new(base.clone());
+        let mut participant = base.participants[2].clone();
+        (participant.id, participant.label) = ("new".into(), "New".into());
+        let mut message = base.messages[0].clone();
+        (message.id, message.to) = ("m2".into(), "new".into());
+        for change in [
+            Change::RemoveParticipant {
+                participant: "p2".into(),
+            },
+            Change::AddParticipant { participant },
+            Change::AddMessage { message, index: 0 },
+        ] {
+            open.edit(&change).unwrap();
+        }
+        let (_, lines) = open.summarize();
+        let mut kept = open.keep(1);
+        let mut back = Edits::new(base);
+        back.restore(&kept, false);
+        assert_eq!(back.working(), open.working());
+        kept.follow(2, open.working());
+        assert!(kept.is_over());
+        assert!(
+            lines.contains(&"added participant “New”".into()),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn self_calls_stay_on_one_lane() {
         let mut seq = sample();

@@ -423,10 +423,13 @@ impl Editable for Board {
 
     /// A column's cards, one moved into it at a time and then, when its own
     /// changed places, its whole order. A card's fields one at a time: the
-    /// agent may have made one and not the others.
+    /// agent may have made one and not the others. Removals first: a full
+    /// board has no room for a new card until then.
     fn steps(old: &Self, new: &Self) -> Vec<Change> {
         let (mut sim, mut steps) = (old.clone(), Vec::new());
-        for change in Self::diff(old, new) {
+        let mut changes = Self::diff(old, new);
+        changes.sort_by_key(|c| !matches!(c, Change::RemoveCard { .. }));
+        for change in changes {
             let mut ordered = false;
             if let Change::Order { column, cards } = &change {
                 for card in cards {
@@ -1120,6 +1123,53 @@ mod tests {
             assert_eq!(open.working(), &card(shown), "open, field {field}");
             assert_eq!(back.working(), &card(shown), "kept, field {field}");
             assert_eq!(back.changes().len(), 1);
+        }
+    }
+
+    /// A card added in the place of a removed one comes back on a full board,
+    /// and the agent is told of both.
+    #[test]
+    fn a_card_added_in_the_room_of_a_removed_one_comes_back() {
+        let ids =
+            |range: std::ops::Range<usize>| -> String { range.map(|i| format!("c{i} ")).collect() };
+        for (cards, agents) in [
+            (MAX_CARDS - 1, 0),
+            (MAX_CARDS, 0),
+            // Full only since the agent added one.
+            (MAX_CARDS - 1, 1),
+        ] {
+            let base = placed(&ids(0..cards), "", "");
+            let mut open = Edits::new(base.clone());
+            let mut card = base.cards[0].clone();
+            open.edit(&Change::RemoveCard { card: "c0".into() })
+                .unwrap();
+            card.id = "new".into();
+            open.edit(&Change::AddCard { card }).unwrap();
+            let (_, lines) = open.summarize();
+            // The agent moved a card meanwhile: it stays there.
+            let left = ids(1..cards - 1);
+            let (moved, added) = (format!("c{}", cards - 1), ["", "n"][agents]);
+            let now = placed(&format!("c0 {left}"), &moved, added);
+            let mut kept = open.keep(1);
+            open.rebase(now.clone());
+            kept.follow(2, &now);
+            let mut back = Edits::new(now);
+            back.restore(&kept, false);
+            for edits in [&open, &back] {
+                let shown = edits.working();
+                assert_eq!(
+                    shown.ids("todo"),
+                    placed(&format!("{left} new"), "", "").ids("todo")
+                );
+                assert_eq!(shown.ids("doing"), [moved.as_str()]);
+                assert_eq!(edits.pending(), 2, "{cards} {agents}");
+            }
+            // Once the agent has both, none is left.
+            kept.follow(3, open.working());
+            assert!(kept.is_over(), "{cards} {agents}");
+            for line in ["added “c0” to todo", "removed “c0”"] {
+                assert!(lines.iter().any(|l| l == line), "{cards}: {lines:?}");
+            }
         }
     }
 

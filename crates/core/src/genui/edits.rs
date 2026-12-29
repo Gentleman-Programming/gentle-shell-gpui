@@ -61,6 +61,16 @@ pub struct Kept<S> {
     pub sent: Vec<S>,
 }
 
+/// `changes` in the order `from` takes them: what a full spec refuses goes
+/// after the removals that make room for it.
+fn in_turn<S: Editable>(from: &S, changes: Vec<S::Change>) -> Vec<S::Change> {
+    let mut sim = from.clone();
+    let (mut taken, refused): (Vec<_>, Vec<_>) =
+        changes.into_iter().partition(|c| sim.apply(c).is_ok());
+    taken.extend(refused);
+    taken
+}
+
 impl<S: Editable> Kept<S> {
     /// `None` when `value` isn't one of this kind's.
     pub fn read(value: &Value, parse: impl Fn(&Value) -> Option<S>) -> Option<Self> {
@@ -97,7 +107,7 @@ impl<S: Editable> Kept<S> {
         self.sent.clear();
         self.version = version;
         let mut from = self.base.clone();
-        for step in S::steps(&from, &self.working) {
+        for step in in_turn(&from, S::steps(&from, &self.working)) {
             let mut done = self.base.clone();
             let change = S::onto(&step, &from, &done, false);
             if done.apply(&change).is_ok()
@@ -229,11 +239,18 @@ impl<S: Editable> Edits<S> {
 
     /// Make here what turns `old` into `new` ([`Editable::onto`]).
     fn replay(&mut self, old: &S, new: &S, over: bool) {
-        let mut from = old.clone();
+        let (mut from, mut refused) = (old.clone(), Vec::new());
         for step in S::steps(old, new) {
-            // An edit this version makes impossible is dropped.
-            let _ = self.edit(&S::onto(&step, &from, &self.working, over));
+            let change = S::onto(&step, &from, &self.working, over);
+            if self.edit(&change).is_err() {
+                refused.push(change);
+            }
             let _ = from.apply(&step);
+        }
+        // Again, now with the room the removals made; an edit this version
+        // makes impossible is dropped.
+        for change in refused {
+            let _ = self.edit(&change);
         }
     }
 
@@ -259,7 +276,7 @@ impl<S: Editable> Edits<S> {
         let mut state = self.base.clone();
         let mut values = Vec::new();
         let mut lines = Vec::new();
-        for change in self.changes() {
+        for change in in_turn(&self.base, self.changes()) {
             let before = state.clone();
             if state.apply(&change).is_err() {
                 continue;

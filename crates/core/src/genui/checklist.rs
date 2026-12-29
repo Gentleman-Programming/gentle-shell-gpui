@@ -1128,6 +1128,42 @@ mod tests {
         assert_eq!(plain, before);
     }
 
+    /// An item added in the place of a removed one comes back on a full list,
+    /// where the user put it, and the agent is told of both.
+    #[test]
+    fn an_item_added_in_the_room_of_a_removed_one_comes_back() {
+        let list = |count: usize| {
+            let items: Vec<String> = (0..count).map(|i| format!("i{i}")).collect();
+            Checklist::parse(&json!({ "items": items })).unwrap()
+        };
+        // Full from the start, or since the agent added the last one.
+        for count in [MAX_ITEMS, MAX_ITEMS - 1] {
+            let (base, now) = (list(count), list(MAX_ITEMS));
+            let mut open = Edits::new(base);
+            open.edit(&Change::Remove { item: "i5".into() }).unwrap();
+            let item = Item::new("new", "New");
+            open.edit(&Change::Add { item, parent: None }).unwrap();
+            let items = open.working().moved("new", None, 0);
+            let parent = None;
+            open.edit(&Change::Order { parent, items }).unwrap();
+            let (edited, (_, lines)) = (open.working().clone(), open.summarize());
+            let mut kept = open.keep(1);
+            let mut back = Edits::new(now.clone());
+            back.restore(&kept, false);
+            open.rebase(now);
+            assert_eq!(back.working(), open.working());
+            assert!(back.working().item("new").is_some(), "{count}");
+            assert!(back.working().item("i5").is_none(), "{count}");
+            if count == MAX_ITEMS {
+                assert_eq!(back.working(), &edited);
+            }
+            // Once the agent has both, none is left.
+            kept.follow(2, &edited);
+            assert!(kept.is_over(), "{count}");
+            assert!(lines.contains(&"added “New”".into()), "{lines:?}");
+        }
+    }
+
     #[test]
     fn a_run_settles_when_its_steps_are_through() {
         let run = |mode: &str, statuses: [&str; 2]| {
