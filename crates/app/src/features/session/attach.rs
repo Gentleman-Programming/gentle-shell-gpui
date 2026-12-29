@@ -125,8 +125,13 @@ impl Beside<'_> {
     /// Put pasted text `ix` (0-based) back into the text as plain text, where
     /// its chip was, and drop its card; later pastes shift down. The text to
     /// set, or `None` when there is no such paste.
+    /// A paste that isn't [`attachments::expandable`] stays a card.
     pub(crate) fn expand_pasted(&mut self, ix: usize, cx: &App) -> Option<String> {
-        if ix >= self.pasted.len() {
+        if !self
+            .pasted
+            .get(ix)
+            .is_some_and(|paste| attachments::expandable(&paste.text))
+        {
             return None;
         }
         let paste = self.pasted.remove(ix);

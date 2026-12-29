@@ -733,20 +733,25 @@ pub fn expand(text: &str, pasted: &[PastedText]) -> String {
     out
 }
 
-/// `text` with paste `n`'s token (the first one: the chip) replaced by
-/// `paste`, verbatim, and the later pastes' tokens renumbered down, as the
-/// paste leaves the strip. `paste` goes in as it is: tokens inside it are
-/// its own content and are not renumbered.
+/// Whether pasted `text` can go back into the composer as plain text: not
+/// when it holds a `[Pasted text #N]` or `[Image #N]` token, which the
+/// composer would then read as one of its own and send something else.
+pub fn expandable(text: &str) -> bool {
+    find_tokens(text, Kind::Pasted).is_empty() && find_tokens(text, Kind::Image).is_empty()
+}
+
+/// `text` with every token of paste `n` replaced by `paste`, verbatim, and
+/// the later pastes' tokens renumbered down, as the paste leaves the strip:
+/// what is sent stays the same. `paste` goes in as it is (see
+/// [`expandable`]).
 pub fn expand_token(text: &str, n: usize, paste: &str) -> String {
     let mut out = String::with_capacity(text.len() + paste.len());
     let mut last = 0;
-    let mut expanded = false;
     for (range, number) in find_tokens(text, Kind::Pasted) {
         out.push_str(&text[last..range.start]);
         last = range.end;
-        if number == n && !expanded {
+        if number == n {
             out.push_str(paste);
-            expanded = true;
         } else if number > n {
             out.push_str(&token(Kind::Pasted, number - 1));
         } else {
@@ -761,15 +766,23 @@ pub fn expand_token(text: &str, n: usize, paste: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Expanding paste 2 puts its text where its chip was, verbatim (a token
-    /// inside it stays as pasted), and the paste after it becomes #2; the
-    /// one before keeps its number.
+    /// Expanding paste 2 puts its text where its chip was, verbatim, and
+    /// the paste after it becomes #2; the one before keeps its number.
     #[test]
     fn expanding_a_paste_puts_its_text_back_and_renumbers_the_rest() {
         let text = "see [Pasted text #1] and [Pasted text #2] then [Pasted text #3] ";
         assert_eq!(
-            expand_token(text, 2, "a\nb [Pasted text #9]"),
-            "see [Pasted text #1] and a\nb [Pasted text #9] then [Pasted text #2] "
+            expand_token(text, 2, "a\nb"),
+            "see [Pasted text #1] and a\nb then [Pasted text #2] "
+        );
+        assert_eq!(
+            expand_token(
+                "[Pasted text #1] [Pasted text #1] [Pasted text #2]",
+                1,
+                "alpha"
+            ),
+            "alpha alpha [Pasted text #1]",
+            "every reference to the paste gets its text"
         );
         assert_eq!(expand_token("[Pasted text #1] ", 1, "x"), "x ");
         assert_eq!(
@@ -777,6 +790,16 @@ mod tests {
             "no chip here",
             "a paste whose chip is gone puts nothing back"
         );
+    }
+
+    /// A paste holding a composer token can't go back as plain text: the
+    /// composer would read it as one of its own.
+    #[test]
+    fn a_paste_holding_a_token_is_not_expandable() {
+        assert!(expandable("fn main() {}\n".repeat(7).as_str()));
+        assert!(!expandable("a [Pasted text #1] b"));
+        assert!(!expandable("see [Image #2]"));
+        assert!(expandable("a [Pasted text] b"), "not a token");
     }
 
     /// A file as a prompt names it; only its path matters to the block.

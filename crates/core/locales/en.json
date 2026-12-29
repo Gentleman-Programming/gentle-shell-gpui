@@ -1056,6 +1056,7 @@
   "session.composer.pasted_lines.one": "line",
   "session.composer.pasted_lines.other": "lines",
   "session.composer.open_pasted": "Show pasted text {}",
+  "session.composer.pasted_preview.holds_token": "It holds a [Pasted text #N] or [Image #N] of its own, which the composer would read as one of yours",
   "session.composer.pasted_preview.title": "Pasted text #{}",
   "session.composer.pasted_preview.expand": "Expand into text",
   "session.composer.remove": "Remove",

@@ -5,6 +5,7 @@ use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::session::SessionView;
@@ -27,6 +28,7 @@ impl SessionView {
         let title = language::text(cx, "session.composer.pasted_preview.title")
             .replace("{}", &(ix + 1).to_string());
         let lines = format!("{} {unit}", paste.lines);
+        let expandable = crate::features::session::attachments::expandable(&paste.text);
         Some(
             v_flex()
                 .id("pasted-preview")
@@ -76,6 +78,13 @@ impl SessionView {
                                             cx,
                                             "session.composer.pasted_preview.expand",
                                         ))
+                                        .disabled(!expandable)
+                                        .when(!expandable, |button| {
+                                            button.tooltip(language::text(
+                                                cx,
+                                                "session.composer.pasted_preview.holds_token",
+                                            ))
+                                        })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.expand_pasted(ix, window, cx);
                                         })),

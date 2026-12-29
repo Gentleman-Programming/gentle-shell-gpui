@@ -7043,6 +7043,27 @@ fn expanding_a_paste_puts_its_text_in_the_composer(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "pasted-preview"));
 }
 
+/// A paste holding a token of the composer's own stays a card: expanding it
+/// would change what is sent, so the button does nothing.
+#[gpui::test]
+fn a_paste_holding_a_token_is_not_expanded(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let pasted = format!("{}see [Pasted text #1]\n", "line\n".repeat(6));
+    let item = gpui_kit::ClipboardItem::new_string(pasted);
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    click(cx, "composer-pasted-0");
+    click(cx, "pasted-preview-expand");
+    assert_eq!(
+        composer_text(&view, cx),
+        "[Pasted text #1] ",
+        "the chip stays"
+    );
+    assert!(drawn(cx, "composer-pasted-0"), "and so does its card");
+}
+
 /// The × on a paste's card drops it without opening it.
 #[gpui::test]
 fn removing_a_paste_does_not_open_it(cx: &mut TestAppContext) {
