@@ -1,12 +1,19 @@
-//! Which TCP ports the processes of this machine listen on, where each
-//! process works and what it runs: `lsof` and `ps` on macOS and other Unix
-//! systems, `/proc` on Linux. A command line can hold secrets: it is read
-//! here and never logged.
+//! What this machine's processes listen on, which of its projects each
+//! works in and what it runs: `lsof` and `ps` say it on macOS and other Unix
+//! systems, `/proc` on Linux.
+//!
+//! - A project is the repository a session's folder is in, else that folder
+//!   ([`project_root`]); never the home folder nor one that holds it.
+//! - A command line can hold secrets: only a program's or a script's name
+//!   leaves this file ([`short_command`]), and nothing of it is logged.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde_json::Value;
 
 /// How long listing this machine's ports may take.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -20,6 +27,299 @@ struct Listener {
     port: u16,
     pid: Option<u32>,
     process: Option<String>,
+}
+
+/// Where a process works: its folder and its project, resolved.
+type Place = (PathBuf, PathBuf);
+
+/// The projects of session folders `folders` ([`project_root`]), once each;
+/// none without a `home` to keep out.
+fn project_roots(folders: Vec<PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let home = dunce::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut roots: Vec<PathBuf> = folders
+        .iter()
+        .filter_map(|folder| project_root(folder, &home))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// The project of session folder `folder`: the nearest folder, from it up,
+/// holding `.git` (a repository's, or a worktree's file), else the folder
+/// itself; resolved (its links followed). Never `home` (resolved) nor a
+/// folder that holds it, whose repository (of dotfiles, say) is no project.
+/// None when it isn't an absolute path to another folder that resolves.
+fn project_root(folder: &Path, home: &Path) -> Option<PathBuf> {
+    if !folder.is_absolute() {
+        return None;
+    }
+    let folder = dunce::canonicalize(folder)
+        .ok()
+        .filter(|dir| dir.is_dir() && !home.starts_with(dir))?;
+    let root = folder
+        .ancestors()
+        .take_while(|dir| !home.starts_with(dir))
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(&folder);
+    Some(root.to_path_buf())
+}
+
+/// Folder `dir`, resolved, and the nearest of `roots` (resolved) it is or is
+/// below, whole components only: `/a/app/web` is in `/a/app`, `/a/application`
+/// isn't. None for one that is in none, or doesn't resolve.
+fn project_of(dir: &Path, roots: &[PathBuf]) -> Option<Place> {
+    let dir = dunce::canonicalize(dir).ok()?;
+    let root = roots
+        .iter()
+        .filter(|root| dir.starts_with(root))
+        .max_by_key(|root| root.components().count())?
+        .clone();
+    Some((dir, root))
+}
+
+/// Whether a server is Engram's, the memory: its own program is `engram`
+/// (`engram.exe`), by its file's name, as its process's name `process`
+/// says, else its command line's first word. A project, a folder or an
+/// argument named engram isn't.
+fn is_engram(process: Option<&str>, args: &[String]) -> bool {
+    process
+        .or(args.first().map(String::as_str))
+        .is_some_and(|program| program_name(program).eq_ignore_ascii_case("engram"))
+}
+
+/// The interpreters whose script tells a server apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interpreter {
+    Node,
+    Bun,
+    Deno,
+    Python,
+}
+
+impl Interpreter {
+    /// Whether option `word` of this interpreter's (or of its `run`) takes
+    /// the word after it as its value (`node -r dotenv/config`, `deno run
+    /// --config deno.json`); not one written `--option=value`.
+    fn takes_value(self, word: &str) -> bool {
+        let options: &[&str] = match self {
+            Self::Node => &[
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "-C",
+                "--conditions",
+                "--env-file",
+                "--env-file-if-exists",
+                "--title",
+                "--input-type",
+                "--inspect-port",
+                "--debug-port",
+                "--watch-path",
+                "--redirect-warnings",
+                "--disable-warning",
+                "--diagnostic-dir",
+                "--report-dir",
+                "--icu-data-dir",
+                "--openssl-config",
+            ],
+            Self::Bun => &[
+                "-r",
+                "--preload",
+                "--cwd",
+                "-c",
+                "--config",
+                "--env-file",
+                "--tsconfig-override",
+                "-d",
+                "--define",
+                "-l",
+                "--loader",
+                "--main-fields",
+                "--extension-order",
+                "--jsx-factory",
+                "--jsx-fragment",
+                "--jsx-import-source",
+                "--jsx-runtime",
+                "--conditions",
+                "--port",
+                "-F",
+                "--filter",
+                "--shell",
+            ],
+            Self::Deno => &[
+                "-c",
+                "--config",
+                "--import-map",
+                "--lock",
+                "--cert",
+                "--location",
+                "--seed",
+                "-L",
+                "--log-level",
+                "--ext",
+            ],
+            Self::Python => &["-W", "-X", "--check-hash-based-pycs"],
+        };
+        options.contains(&word)
+    }
+
+    /// Whether option `word` gives this interpreter the code to run, so no
+    /// script's name follows, only code or its arguments (`node -e`,
+    /// `--eval=…`, `python -uc`, `-` for its input).
+    fn runs_inline(self, word: &str) -> bool {
+        let option = word.split('=').next().unwrap_or(word);
+        word == "-"
+            || match self {
+                Self::Node | Self::Bun => {
+                    matches!(option, "-e" | "--eval" | "-p" | "--print" | "-pe")
+                }
+                Self::Deno => false,
+                // Its short options come together, `-m`'s module too.
+                Self::Python => {
+                    !word.starts_with("--")
+                        && word
+                            .chars()
+                            .take_while(|letter| !"WX".contains(*letter))
+                            .any(|letter| "cm".contains(letter))
+                }
+            }
+    }
+
+    /// The interpreter program `name` is (`node`, `python3.12`…), if any.
+    fn of(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "node" | "nodejs" => Some(Self::Node),
+            "bun" => Some(Self::Bun),
+            "deno" => Some(Self::Deno),
+            _ => name
+                .strip_prefix("python")
+                .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                .then_some(Self::Python),
+        }
+    }
+}
+
+/// A program's name from how a command line names it: its file's, without
+/// `.exe`.
+fn program_name(word: &str) -> String {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    match name.len().checked_sub(4) {
+        Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(".exe") => {
+            name[..at].to_string()
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// The longest command, in characters.
+const COMMAND_CHARS: usize = 80;
+
+/// What a server's process runs, by its name alone, from its command line
+/// `args` and its process's name `process`: an interpreter's script or
+/// module (`vite`, `next`, `http.server`), else its program (`hugo`;
+/// `next-server`, when it renamed itself), else `process`. Never an argument
+/// nor code, which can hold secrets: what doesn't read as a file's name
+/// ([`is_name`]) is passed over.
+fn short_command(args: &[String], process: Option<&str>) -> Option<String> {
+    // Renamed, on Linux: one argument, its title.
+    let words = match args {
+        [title] => words_of(title),
+        args => args.to_vec(),
+    };
+    let program = words.first().map(|word| program_name(word));
+    let script = program
+        .as_deref()
+        .and_then(Interpreter::of)
+        .and_then(|interpreter| script(interpreter, &words[1..]));
+    [script, program, process.map(program_name)]
+        .into_iter()
+        .flatten()
+        .find(|name| is_name(name))
+        .map(|name| name.chars().take(COMMAND_CHARS).collect())
+}
+
+/// Whether `name` reads as a program's or a script's file name: not a URL's
+/// query, an assignment or a piece of code.
+fn is_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-+ ".contains(c))
+}
+
+/// The script `interpreter` runs from `rest`, its arguments: past the
+/// interpreter's options, with the value of each that takes one
+/// ([`Interpreter::takes_value`]), and its subcommand (`bun run`, `deno
+/// run`); a Python module (`-m http.server`). None when it runs code given
+/// inline.
+fn script(interpreter: Interpreter, rest: &[String]) -> Option<String> {
+    let mut words = rest.iter().map(String::as_str);
+    let mut subcommand = matches!(interpreter, Interpreter::Bun | Interpreter::Deno);
+    loop {
+        let word = words.next()?;
+        if interpreter == Interpreter::Python && word == "-m" {
+            return words.next().map(str::to_string);
+        }
+        if word.starts_with('-') {
+            if interpreter.runs_inline(word) {
+                return None;
+            }
+            if interpreter.takes_value(word) {
+                words.next()?;
+            }
+            continue;
+        }
+        if std::mem::take(&mut subcommand)
+            && matches!(word, "run" | "x" | "serve" | "task" | "start")
+        {
+            continue;
+        }
+        return Some(program_name(word));
+    }
+}
+
+/// The most of a `package.json` read for its name.
+const PACKAGE_WITHIN: u64 = 1024 * 1024;
+/// The longest project name, in characters.
+const NAME_CHARS: usize = 200;
+
+/// The project of a server working in `folder`, of project `root` (both
+/// resolved), by name: the `name` of the nearest `package.json` that has
+/// one, from `folder` up to `root`; else `root`'s own, never its path.
+fn project_name(folder: &Path, root: &Path) -> String {
+    folder
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .find_map(|dir| package_name(&dir.join("package.json")))
+        .unwrap_or_else(|| {
+            let name = root.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        })
+}
+
+/// The `name` of the `package.json` at `file`, trimmed; none when it has
+/// none, or isn't a file of JSON within [`PACKAGE_WITHIN`] bytes.
+fn package_name(file: &Path) -> Option<String> {
+    // Opening a pipe would wait for its writer.
+    if !file.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(PACKAGE_WITHIN)
+        .read_to_end(&mut text)
+        .ok()?;
+    let package = serde_json::from_slice::<Value>(&text).ok()?;
+    let name = package["name"].as_str()?.trim();
+    (!name.is_empty()).then(|| name.chars().take(NAME_CHARS).collect())
 }
 
 /// This machine's TCP listeners: `lsof`.
@@ -515,5 +815,302 @@ mod tests {
             vec!["next-server (v16.3.6)".to_string()]
         );
         assert_eq!(parse_cmdline(b""), Vec::<String>::new());
+    }
+
+    /// A fresh folder for a test, resolved; removed by the test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dunce::canonicalize(dir).unwrap()
+    }
+
+    #[test]
+    fn engram_is_told_by_its_own_program_not_by_a_mention() {
+        let serve = words("/opt/homebrew/bin/engram serve 7437");
+        assert!(is_engram(Some("engram"), &serve));
+        // Either one alone says it.
+        assert!(is_engram(None, &serve));
+        assert!(is_engram(Some("engram"), &[]));
+        assert!(is_engram(Some("engram.exe"), &[]));
+        assert!(is_engram(None, &words(r"C:\Tools\Engram.EXE serve")));
+        // Its path has a space, where `ps` cuts it.
+        assert!(is_engram(
+            Some("engram"),
+            &words("/Users/My Name/go/bin/engram serve")
+        ));
+        // A project, a folder or an argument named engram isn't it.
+        let vite = words("node /Users/me/engram/web/vite");
+        assert!(!is_engram(Some("node"), &vite));
+        assert!(!is_engram(None, &vite));
+        assert!(!is_engram(None, &words("node engram")));
+        assert!(!is_engram(None, &words("/Users/me/engram/bin/api serve")));
+        assert!(!is_engram(
+            Some("api"),
+            &words("/Users/me/engram web/bin/api")
+        ));
+        assert!(!is_engram(Some("engram-web"), &words("./engram-web")));
+        assert!(!is_engram(None, &[]));
+    }
+
+    /// `ps` joins the arguments with spaces: a path with some in it is taken
+    /// whole when it names a file, else cut at the first, as it came.
+    #[test]
+    fn a_path_with_spaces_is_whole_in_a_command_line_when_it_is_a_file() {
+        let dir = scratch("spaces");
+        let bin = dir.join("My App 2/node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for file in [bin.join("vite"), bin.join("engram"), dir.join("api")] {
+            std::fs::write(file, "").unwrap();
+        }
+        let (bin, dir) = (bin.to_str().unwrap(), dir.to_str().unwrap());
+        let out = format!(
+            "1 node {bin}/vite --port 5173\n\
+             2 {bin}/engram serve 7437\n\
+             3 node -r {bin}/vite {dir}/api start\n\
+             4 node {dir}/My App 2/gone.js dev\n\
+             5 node {dir}/My App 2 {bin}/vite\n\
+             6 node /{} {bin}/vite\n",
+            "x ".repeat(5_000)
+        );
+        let lines = parse_ps(&out);
+        let short = |pid: u32| short_command(&lines[&pid], None);
+        let commands = [1, 2, 3, 4, 5, 6].map(short);
+        let engram = is_engram(None, &lines[&2]);
+        let (first, fifth) = (lines[&1].clone(), lines[&5].clone());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Some("vite".into()),
+                Some("engram".into()),
+                Some("api".into()),
+                // No file: cut at its space, as `ps` leaves it.
+                Some("My".into()),
+                Some("My".into()),
+                Some("x".into()),
+            ]
+        );
+        assert!(engram);
+        assert_eq!(
+            first,
+            ["node", &format!("{bin}/vite"), "--port", "5173"].map(String::from)
+        );
+        // A folder is no file, and the path after it is another.
+        assert_eq!(
+            fifth,
+            [
+                "node",
+                &format!("{dir}/My"),
+                "App",
+                "2",
+                &format!("{bin}/vite")
+            ]
+            .map(String::from)
+        );
+    }
+
+    #[test]
+    fn a_session_folder_s_project_is_its_nearest_repository_else_itself() {
+        let dir = scratch("roots");
+        // The home folder is a repository of dotfiles.
+        let home = dir.join("me");
+        let (repo, inner) = (home.join("repo"), home.join("repo/vendor/inner"));
+        let (worktree, plain) = (dir.join("worktree"), home.join("plain/app"));
+        for folder in [
+            home.join(".git"),
+            repo.join(".git"),
+            repo.join("app/src"),
+            inner.join(".git"),
+            inner.join("lib"),
+            worktree.join("web"),
+            plain.clone(),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // A worktree's `.git` is a file.
+        std::fs::write(worktree.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        std::os::unix::fs::symlink(repo.join("app"), dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(&home, dir.join("to-home")).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let cases = [
+            (repo.join("app/src"), Some(&repo)),
+            (repo.clone(), Some(&repo)),
+            // Nested: the inner repository's own.
+            (inner.join("lib"), Some(&inner)),
+            (worktree.join("web"), Some(&worktree)),
+            // No repository but home's: the folder.
+            (plain.clone(), Some(&plain)),
+            // A link: where it leads.
+            (dir.join("link"), Some(&repo)),
+            // The home folder, and those that hold it.
+            (home.clone(), None),
+            (dir.join("to-home"), None),
+            (dir.clone(), None),
+            (PathBuf::from("/"), None),
+            (dir.join("gone"), None),
+            (dir.join("file"), None),
+            (PathBuf::from("relative/app"), None),
+        ];
+        let roots = cases
+            .clone()
+            .map(|(folder, _)| project_root(&folder, &home));
+        let folders = || vec![repo.join("app/src"), dir.join("link"), inner.join("lib")];
+        // A home reached by a link is resolved too.
+        let listed = project_roots(folders(), Some(&dir.join("to-home")));
+        let homeless = project_roots(folders(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for ((folder, expected), root) in cases.iter().zip(&roots) {
+            assert_eq!(root.as_ref(), *expected, "{}", folder.display());
+        }
+        assert_eq!(listed, [repo, inner]);
+        assert!(homeless.is_empty());
+    }
+
+    #[test]
+    fn a_folder_is_in_a_project_by_whole_components_once_resolved() {
+        let dir = scratch("inside");
+        let (app, inner) = (dir.join("a/app"), dir.join("a/app/vendor/inner"));
+        for folder in [app.join("web"), dir.join("a/application"), inner.join("x")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(app.join("web"), dir.join("link")).unwrap();
+        let roots = [app.clone(), inner.clone()];
+        let place = |folder: &Path| project_of(folder, &roots);
+        let answers = [
+            place(&app),
+            place(&dir.join("a/app/web/../web")),
+            place(&dir.join("link")),
+            // Nested: the innermost.
+            place(&inner.join("x")),
+            place(&dir.join("a/application")),
+            place(&dir.join("a")),
+            place(&app.join("gone")),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        let web = || Some((app.join("web"), app.clone()));
+        assert_eq!(
+            answers,
+            [
+                Some((app.clone(), app.clone())),
+                web(),
+                web(),
+                Some((inner.join("x"), inner.clone())),
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_server_s_command_is_its_script_or_its_program_by_name() {
+        for (line, process, expected) in [
+            // Renamed: its title's first word.
+            ("next-server (v16.3.6)", "node", "next-server"),
+            ("puma 6.4.2 (tcp://127.0.0.1:3000) [app]", "ruby", "puma"),
+            ("nginx: worker process", "nginx", "nginx"),
+            // An interpreter's: its script or module.
+            ("node /x/node_modules/.bin/vite", "node", "vite"),
+            ("node /x/next/dist/bin/next dev", "node", "next"),
+            ("python3 -m http.server 8000", "Python", "http.server"),
+            ("/usr/bin/python3.12 manage.py runserver", "", "manage.py"),
+            ("node --inspect server.js --port 3000", "", "server.js"),
+            ("bun run dev", "bun", "dev"),
+            ("deno run -A main.ts", "deno", "main.ts"),
+            ("node", "node", "node"),
+            // Options whose value comes apart: past their value.
+            ("node -r dotenv/config app.ts", "node", "app.ts"),
+            (
+                "node --import tsx --conditions dev server.ts",
+                "",
+                "server.ts",
+            ),
+            ("node --require=ts-node/register app.ts", "", "app.ts"),
+            ("deno run -c deno.json --allow-net main.ts", "", "main.ts"),
+            ("bun --cwd web run dev", "bun", "dev"),
+            ("python3 -W ignore manage.py runserver", "", "manage.py"),
+            ("python3 -X dev -m uvicorn app:main", "", "uvicorn"),
+            // Anything else: its program.
+            ("/usr/lib/jvm/bin/java -cp a.jar Main", "java", "java"),
+            ("/opt/homebrew/bin/hugo server -D", "hugo", "hugo"),
+        ] {
+            let process = Some(process).filter(|name| !name.is_empty());
+            let name = short_command(&words(line), process);
+            assert_eq!(name.as_deref(), Some(expected), "{line}");
+            // Linux gives a title as one argument.
+            let title = short_command(&[line.to_string()], process);
+            assert_eq!(title.as_deref(), Some(expected), "{line}");
+        }
+        assert_eq!(short_command(&[], Some("node")), Some("node".into()));
+        assert_eq!(short_command(&[], None), None);
+    }
+
+    /// A command line can hold secrets: no argument, code nor address of
+    /// one is ever its name.
+    #[test]
+    fn a_server_s_command_never_shows_what_else_its_line_says() {
+        for line in [
+            "node server.js hunter2",
+            "/srv/bin/api --token hunter2",
+            "api --token=hunter2",
+            "api: serving hunter2",
+            "API_TOKEN=hunter2 serve",
+            "/srv/worker https://box/hunter2",
+            "node -e serve('hunter2')",
+            "node --eval=const key = hunter2",
+            "node -pe hunter2",
+            "node - hunter2",
+            "bun exec hunter2",
+            "deno eval hunter2",
+            "deno run https://me:hunter2@box",
+            "deno run https://box/main.ts?token=hunter2",
+            "python3 -c hunter2",
+            "python3 -uc hunter2",
+            "python3 -mserve hunter2",
+            "python3 -m serve hunter2",
+        ] {
+            for args in [words(line), vec![line.to_string()]] {
+                let name = short_command(&args, Some("api"));
+                let told = name
+                    .as_deref()
+                    .is_some_and(|name| !name.contains("hunter2"));
+                assert!(told, "{line}: {name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_by_its_package_else_by_its_folder() {
+        let dir = scratch("names");
+        let (shop, plain) = (dir.join("shop"), dir.join("plain"));
+        for folder in [
+            "shop/apps/web/src",
+            "shop/apps/api",
+            "shop/ui",
+            "plain/server",
+        ] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for (file, text) in [
+            // Above the projects: not theirs.
+            ("package.json", r#"{"name":"outer"}"#),
+            ("shop/package.json", r#"{"name":"coffee-shop"}"#),
+            ("shop/apps/web/package.json", r#"{"name":"  @coffee/web "}"#),
+            ("shop/apps/api/package.json", "not json"),
+            ("shop/ui/package.json", r#"{"private":true}"#),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let names = [
+            project_name(&shop.join("apps/web/src"), &shop),
+            project_name(&shop.join("apps/api"), &shop),
+            project_name(&shop.join("ui"), &shop),
+            project_name(&shop, &shop),
+            project_name(&plain.join("server"), &plain),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        let shop = "coffee-shop";
+        assert_eq!(names, ["@coffee/web", shop, shop, shop, "plain"]);
     }
 }
