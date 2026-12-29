@@ -1,6 +1,6 @@
 //! Appearance's sections, one page each: Workspace (layout, composer, task
-//! list, language), Tool placement, Typography, Themes, Visual effects and
-//! Terminal (read only, from Gentle Shell's configuration).
+//! list, CPU and memory usage, language), Tool placement, Typography, Themes,
+//! Visual effects and Terminal (read only, from Gentle Shell's configuration).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::v_flex;
@@ -46,6 +46,7 @@ pub(super) fn render(
             .child(view.layout_section(cx))
             .child(view.input_style_section(cx))
             .child(view.todo_style_section(cx))
+            .child(view.resource_meter_section(cx))
             .child(view.language_section(cx)),
     })
 }

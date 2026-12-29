@@ -12,7 +12,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
 | [Build, test and preview](#build-test-and-preview) | Gentle Design, the in-app browser, devices, Maestro and architecture docs. |
-| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music and the water reminder. |
+| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, CPU and memory usage, music and the water reminder. |
 | [Known gaps](#known-gaps) | What is missing or not tested yet. |
 
 <p align="center">
@@ -782,6 +782,21 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 **Decorations** (Configuration › Appearance › Theme, for a theme with a backdrop): Hide drops the theme's sky, picture, scene and picture effects and keeps its colors; the scene stops, so it costs nothing. Show brings the same backdrop back. The choice applies to every theme and is kept across restarts (`themeDecorations` in `settings.json`).
 
 **Your own background** (Configuration › Appearance › Themes › Background): Image or Video picks a file (PNG, JPEG, GIF, WebP; MP4, MOV, M4V, and WebM where the system decodes it), or drop one on the Themes page; Theme goes back to the theme's own. It shows behind any theme, with **Animate the picture** (its waterfalls, leaves, sky and lamps are found in the image itself and move, under a slow camera; nothing to draw or mark), **Fit** (Cover, Contain, Center, Tile), a **Position** anchor, **Dim**, **Parallax** (the background drifts a little against the pointer for depth; 0 is off) and **Keep the theme's scene on top** (rain over your video, say). A video plays silently in a loop at the chosen **Speed**, follows the same rules as scenes (it rests behind other apps, after two minutes without input, with reduced motion or while saving power) and, with **Pause on battery**, holds its frame on battery. Videos are decoded by the system: AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux (with the codec's plugin installed, e.g. `gstreamer1.0-libav` for H.264). Saved as `customBackground` in `settings.json`. Themes can carry a video too (`video`, `fit`, `position`, `parallax`; see the GUIDE).
+
+</details>
+
+---
+
+### CPU and memory usage — What Gentle Shell takes of your computer
+
+Two figures in the title bar, for the whole of Gentle Shell on this computer: the app, its server, your agents with their subagents and everything they run, and your terminals. Off until you turn it on in Configuration › Appearance › Workspace › **CPU and memory usage**; each figure can be off by itself. A figure turns orange over half of the computer and red over three quarters; the tooltip says both in words.
+
+<details>
+<summary><kbd>More</kbd> <strong>What is counted, and when</strong></summary>
+
+<br>
+
+CPU is a share of all the cores together (0 to 100%). Memory is what Activity Monitor calls Memory on macOS, and the resident memory on Windows and Linux, where what several processes share counts in each of them; 1 GB is 1024 MB. Each process counts once. Not counted: agents on another machine or inside WSL, a VM or a container, what a program leaves running on its own after it ends, and on macOS the pages of the in-app browser, which the system runs in processes of its own. It measures every 5 seconds; while it is off, or the window is too narrow to show it, nothing is measured. Where there is little room the figures give way first and the icons stay. Saved in the app's `settings.json` (`resourceMeter`).
 
 </details>
 

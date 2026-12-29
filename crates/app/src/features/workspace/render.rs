@@ -3,6 +3,7 @@
 use super::*;
 use crate::features::browser::popover_open;
 use crate::features::command_center::{NEW_MENU, PROFILE_MENU, TARGET_MENU};
+use crate::features::resource_meter;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 
@@ -761,6 +762,12 @@ impl Render for Workspace {
                                     .debug_selector(|| "title-bar-actions".into())
                                     .flex_none()
                                     .gap_1()
+                                    .relative()
+                                    .children(resource_meter::probe(
+                                        resource_meter::Part::Actions,
+                                        &cx.entity(),
+                                        cx,
+                                    ))
                                     // Without this, Windows answers clicks on these
                                     // buttons as title-bar drags (HTCAPTION).
                                     .occlude()
@@ -824,6 +831,7 @@ impl Render for Workspace {
                                             )
                                         },
                                     )
+                                    .children(resource_meter::title_meter(&cx.entity(), window, cx))
                                     .when(title_utilities || self.music.read(cx).is_open(), |d| {
                                         d.children(crate::features::music::title_button(
                                             &self.music,
@@ -944,6 +952,11 @@ impl Render for Workspace {
                                         )
                                     }),
                             )
+                            .children(resource_meter::probe(
+                                resource_meter::Part::Bar,
+                                &cx.entity(),
+                                cx,
+                            ))
                             .when(self.overlay.is_some(), |bar| {
                                 bar.child(title_bar_cover(window, cx))
                             }),

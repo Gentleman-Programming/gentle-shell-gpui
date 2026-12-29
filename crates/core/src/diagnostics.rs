@@ -26,6 +26,8 @@ pub struct Process {
     pub cpu: f32,
     /// Resident memory in bytes.
     pub rss: u64,
+    /// When it started (Unix seconds): with its pid, which process it is.
+    pub started: u64,
 }
 
 /// The first line of a recording: the machine and build it came from.
@@ -655,6 +657,7 @@ mod tests {
             name: name.into(),
             cpu,
             rss: rss_mb * 1_048_576,
+            started: 0,
         }
     }
 

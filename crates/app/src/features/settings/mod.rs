@@ -41,6 +41,7 @@ mod pages;
 mod previews;
 mod reading_desk;
 mod remote;
+mod resource_meter;
 mod runs_on;
 mod services;
 mod shell_config;
