@@ -767,6 +767,7 @@ impl Workspace {
 
     /// Native pages sit above GPUI regardless of stage order. Walk the drawn
     /// cards front to back; their headers and bodies both cover lower pages.
+    /// A header's tooltip only takes its own place from the pages under it.
     pub(super) fn set_stages_covered(
         &self,
         covered: bool,
@@ -810,19 +811,22 @@ impl Workspace {
                 (2, 0)
             }
         });
-        let mut above: Vec<_> = drawn
+        let tooltips: Vec<_> = drawn
             .iter()
             .filter_map(|stage| stage.panel.read(cx).geometry.tooltip.get())
             .collect();
+        let mut above: Vec<Bounds<Pixels>> = Vec::new();
         for stage in drawn.into_iter().rev() {
             stage.panel.update(cx, |panel, cx| {
+                let page = panel.geometry.page.get();
+                let over = |rect: &&Bounds<Pixels>| page.is_some_and(|page| rect.intersects(&page));
                 let concealed = covered
                     || (maximized.is_none() && overlay.is_some() && !panel.responsive_floating())
-                    || panel
-                        .geometry
-                        .page
-                        .get()
-                        .is_some_and(|page| above.iter().any(|rect| rect.intersects(&page)));
+                    || above.iter().any(|rect| over(&rect));
+                let tooltips = tooltips.iter().filter(over).copied().collect();
+                panel
+                    .surface()
+                    .update(cx, |surface, _| surface.set_tooltips(tooltips));
                 panel.set_covered(concealed, cx);
                 if let Some(bounds) = panel.geometry.card.get() {
                     above.push(bounds);
@@ -2218,16 +2222,20 @@ mod tests {
             let geometry = panel.read(cx).geometry.clone();
             geometry.card.set(Some(rect(0., 0., 300., 180.)));
             geometry.page.set(Some(rect(5., 40., 290., 132.)));
-            for (tooltip, expected) in [(Some(rect(10., 28., 60., 22.)), true), (None, false)] {
+            // Over the page, beside it (still in the header), and gone.
+            for (tooltip, touches) in [
+                (Some(rect(10., 28., 60., 22.)), true),
+                (Some(rect(10., 4., 60., 22.)), false),
+                (None, false),
+            ] {
                 geometry.tooltip.set(tooltip);
                 workspace.update(cx, |w, cx| {
                     w.set_stages_covered(false, None, None, None, cx)
                 });
-                assert_eq!(
-                    panel.read(cx).surface().read(cx).is_covered(),
-                    expected,
-                    "only a drawn tooltip over the page should conceal it"
-                );
+                let surface = panel.read(cx).surface().read(cx);
+                assert!(!surface.is_covered(), "a tooltip never conceals the page");
+                let over: Vec<_> = tooltip.filter(|_| touches).into_iter().collect();
+                assert_eq!(surface.tooltips(), over, "only one over the page counts");
             }
         });
     }
@@ -2301,7 +2309,7 @@ mod tests {
         let (mut cx, panel, placements) = idle_page(cx);
         let under = |cx: &mut gpui_kit::VisualTestContext| {
             cx.run_until_parked();
-            panel.read_with(cx, |p, cx| p.surface().read(cx).under_toasts.clone())
+            panel.read_with(cx, |p, cx| p.surface().read(cx).under.clone())
         };
         let count = |cx: &mut gpui_kit::VisualTestContext| {
             cx.update(|window, cx| window.notifications(cx).len())
@@ -2391,13 +2399,47 @@ mod tests {
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
-        assert!(
-            panel.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()),
-            "tooltip covers the page"
+        let (covered, under) = panel.read_with(&cx, |p, cx| {
+            let surface = p.surface().read(cx);
+            (surface.is_covered(), surface.under.clone())
+        });
+        assert!(!covered, "the page isn't concealed for a tooltip");
+        assert_eq!(under.len(), 1, "the tooltip is over the page");
+        assert_eq!(
+            placements.get().1,
+            !cfg!(target_os = "windows"),
+            "clipped around it on Linux, under it on macOS, hidden on Windows"
         );
         let before = placements.get().0;
         cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
         assert_revealed_then_idle(&mut cx, &placements, before);
+        let under = panel.read_with(&cx, |p, cx| p.surface().read(cx).under.clone());
+        assert!(under.is_empty(), "the page is whole again");
+    }
+
+    /// The pointer goes into the page (a native view), which ends the mouse
+    /// moves: the page must not stay cut out around a stuck tooltip.
+    #[gpui::test]
+    fn browser_occlusion_idle_page_after_leaving_a_tooltip_into_it(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseExitEvent};
+        let (mut cx, panel, placements) = idle_page(cx);
+        let under = |cx: &gpui_kit::VisualTestContext| {
+            panel.read_with(cx, |p, cx| p.surface().read(cx).under.len())
+        };
+        let reload = cx.debug_bounds("Reload").unwrap();
+        cx.simulate_mouse_move(reload.center(), None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(under(&cx), 1, "the tooltip is over the page");
+        let before = placements.get().0;
+        let page = panel.read_with(&cx, |p, _| p.geometry.page.get().unwrap());
+        cx.simulate_event(MouseExitEvent {
+            position: page.center(),
+            ..Default::default()
+        });
+        assert_revealed_then_idle(&mut cx, &placements, before);
+        assert_eq!(under(&cx), 0, "the page is whole again");
     }
 
     #[gpui::test]
@@ -3394,8 +3436,9 @@ mod tests {
                 ws.open_web("about:blank#first".into(), None, true, window, cx);
                 ws.open_web("about:blank#second".into(), None, true, window, cx);
                 let page = ws.find_stage("2", cx).unwrap().1;
-                let surface = page.read(cx).surface().entity_id();
-                (page, surface)
+                let surface = page.read(cx).surface().clone();
+                surface.update(cx, |s, _| s.placements = Some(Placements::default()));
+                (page, surface.entity_id())
             })
         });
         let id = page.entity_id().as_u64();
@@ -3430,11 +3473,16 @@ mod tests {
                         .advance_clock(std::time::Duration::from_secs(2));
                     cx.run_until_parked();
                 };
+                let under = |cx: &VisualTestContext| {
+                    page.read_with(cx, |p, cx| p.surface().read(cx).under.len())
+                };
                 cx.simulate_mouse_move(after.center(), None, Modifiers::none());
                 settle_tip(&mut cx);
-                assert!(page.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
+                assert!(!page.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
+                assert_eq!(under(&cx), 1, "the cached page gives way to the tooltip");
                 cx.simulate_mouse_move(gpui_kit::point(px(0.), px(0.)), None, Modifiers::none());
                 settle_tip(&mut cx);
+                assert_eq!(under(&cx), 0, "the cached page is whole again");
                 assert!(!page.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
             }
             assert!(
