@@ -206,71 +206,141 @@ enum Interpreter {
 
 impl Interpreter {
     /// Whether option `word` of this interpreter's (or of its `run`) takes
-    /// the word after it as its value (`node -r dotenv/config`, `deno run
-    /// --config deno.json`); not one written `--option=value`.
-    fn takes_value(self, word: &str) -> bool {
-        let options: &[&str] = match self {
-            Self::Node => &[
-                "-r",
-                "--require",
-                "--import",
-                "--loader",
-                "--experimental-loader",
-                "-C",
-                "--conditions",
-                "--env-file",
-                "--env-file-if-exists",
-                "--title",
-                "--input-type",
-                "--inspect-port",
-                "--debug-port",
-                "--watch-path",
-                "--redirect-warnings",
-                "--disable-warning",
-                "--diagnostic-dir",
-                "--report-dir",
-                "--icu-data-dir",
-                "--openssl-config",
-            ],
-            Self::Bun => &[
-                "-r",
-                "--preload",
-                "--cwd",
-                "-c",
-                "--config",
-                "--env-file",
-                "--tsconfig-override",
-                "-d",
-                "--define",
-                "-l",
-                "--loader",
-                "--main-fields",
-                "--extension-order",
-                "--jsx-factory",
-                "--jsx-fragment",
-                "--jsx-import-source",
-                "--jsx-runtime",
-                "--conditions",
-                "--port",
-                "-F",
-                "--filter",
-                "--shell",
-            ],
-            Self::Deno => &[
-                "-c",
-                "--config",
-                "--import-map",
-                "--lock",
-                "--cert",
-                "--location",
-                "--seed",
-                "-L",
-                "--log-level",
-                "--ext",
-            ],
-            Self::Python => &["-W", "-X", "--check-hash-based-pycs"],
+    /// the word after it as its value (`node -r dotenv/config`, `deno serve
+    /// --port 8000`), not one written `--option=value`. None when that isn't
+    /// known, or its value is any text, whose spaces `ps` doesn't tell from
+    /// those between words: no word after it is surely the script.
+    fn takes_value(self, word: &str) -> Option<bool> {
+        // Its short options come together, the last with its value or not.
+        if self == Self::Python && !word.starts_with("--") {
+            let letters = word[1..].trim_start_matches(|c| "bBdEhiIOPqRsSuvVx?".contains(c));
+            return match letters {
+                "" => Some(false),
+                "W" | "X" => Some(true),
+                _ => letters.starts_with(['W', 'X']).then_some(false),
+            };
+        }
+        let (values, flags): (&[&str], &[&str]) = match self {
+            Self::Node => (
+                &[
+                    "-r",
+                    "--require",
+                    "--import",
+                    "--loader",
+                    "--experimental-loader",
+                    "-C",
+                    "--conditions",
+                    "--env-file",
+                    "--env-file-if-exists",
+                    "--input-type",
+                    "--inspect-port",
+                    "--debug-port",
+                    "--watch-path",
+                    "--redirect-warnings",
+                    "--disable-warning",
+                    "--diagnostic-dir",
+                    "--report-dir",
+                    "--icu-data-dir",
+                    "--openssl-config",
+                ],
+                &[
+                    "--inspect",
+                    "--inspect-brk",
+                    "--inspect-wait",
+                    "--watch",
+                    "--enable-source-maps",
+                    "--trace-warnings",
+                    "--trace-deprecation",
+                    "--trace-uncaught",
+                    "--pending-deprecation",
+                    "--throw-deprecation",
+                    "--preserve-symlinks",
+                    "--preserve-symlinks-main",
+                    "--experimental-strip-types",
+                    "--experimental-transform-types",
+                    "--expose-gc",
+                    "--use-system-ca",
+                ],
+            ),
+            Self::Bun => (
+                &[
+                    "-r",
+                    "--preload",
+                    "--cwd",
+                    "--env-file",
+                    "--tsconfig-override",
+                    "-l",
+                    "--loader",
+                    "--main-fields",
+                    "--extension-order",
+                    "--jsx-factory",
+                    "--jsx-fragment",
+                    "--jsx-import-source",
+                    "--jsx-runtime",
+                    "--conditions",
+                    "--port",
+                    "-F",
+                    "--filter",
+                    "--shell",
+                ],
+                &[
+                    "-b",
+                    "--bun",
+                    "--watch",
+                    "--hot",
+                    "--smol",
+                    "--silent",
+                    "--if-present",
+                    "--inspect",
+                    "--inspect-brk",
+                    "--inspect-wait",
+                ],
+            ),
+            Self::Deno => (
+                &[
+                    "-c",
+                    "--config",
+                    "--import-map",
+                    "--cert",
+                    "--location",
+                    "--seed",
+                    "-L",
+                    "--log-level",
+                    "--ext",
+                    "--port",
+                    "--host",
+                ],
+                &[
+                    "-A",
+                    "-q",
+                    "--quiet",
+                    "--check",
+                    "--watch",
+                    "--watch-hmr",
+                    "--cached-only",
+                    "--frozen",
+                    "--inspect",
+                    "--inspect-brk",
+                    "--inspect-wait",
+                    "--parallel",
+                ],
+            ),
+            Self::Python => (&["--check-hash-based-pycs"], &[]),
         };
-        options.contains(&word)
+        if values.contains(&word) {
+            return Some(true);
+        }
+        // Permissions take theirs with `=` only.
+        let permission = self == Self::Deno
+            && ["--allow-", "--deny-"]
+                .iter()
+                .any(|kind| word.starts_with(kind));
+        let alone = word == "--"
+            || word.contains('=')
+            || word.starts_with("--no-")
+            || permission
+            || flags.contains(&word);
+        alone.then_some(false)
     }
 
     /// Whether option `word` gives this interpreter the code to run, so no
@@ -362,7 +432,8 @@ fn is_name(name: &str) -> bool {
 /// interpreter's options, with the value of each that takes one
 /// ([`Interpreter::takes_value`]), and its subcommand (`bun run`, `deno
 /// run`); a Python module (`-m http.server`). None when it runs code given
-/// inline.
+/// inline, or past an option that may take the next word or not: that word
+/// could be a value.
 fn script(interpreter: Interpreter, rest: &[String]) -> Option<String> {
     let mut words = rest.iter().map(String::as_str);
     let mut subcommand = matches!(interpreter, Interpreter::Bun | Interpreter::Deno);
@@ -375,7 +446,7 @@ fn script(interpreter: Interpreter, rest: &[String]) -> Option<String> {
             if interpreter.runs_inline(word) {
                 return None;
             }
-            if interpreter.takes_value(word) {
+            if interpreter.takes_value(word)? {
                 words.next()?;
             }
             continue;
@@ -524,7 +595,7 @@ fn listeners() -> Result<Vec<Listener>, String> {
     let program = pi_rpc::find_program("lsof").unwrap_or_else(|| PathBuf::from("/usr/sbin/lsof"));
     let mut command = pi_rpc::command(&program);
     command
-        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pctn"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // It fails when nothing listens: what it printed says.
@@ -539,11 +610,13 @@ fn listeners() -> Result<Vec<Listener>, String> {
     proc_listeners(Path::new("/proc"))
 }
 
-/// The listeners `lsof -nP -iTCP -sTCP:LISTEN -F pcn` prints: `p<pid>` and
-/// `c<command>` for a process, then `n<address>:<port>` per listener.
+/// The listeners `lsof -nP -iTCP -sTCP:LISTEN -F pctn` prints: `p<pid>` and
+/// `c<command>` for a process, then `t<family>` and `n<address>:<port>` per
+/// listener, its address `*` for every one of that family.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_lsof(out: &str) -> Vec<Listener> {
     let (mut pid, mut process) = (None, None);
+    let mut every = Ipv4Addr::UNSPECIFIED.into();
     let mut found = Vec::new();
     for line in out.lines() {
         let Some(field) = line.chars().next() else {
@@ -556,12 +629,18 @@ fn parse_lsof(out: &str) -> Vec<Listener> {
                 process = None;
             }
             'c' => process = Some(value.to_string()).filter(|name| !name.is_empty()),
+            't' => {
+                every = match value {
+                    "IPv6" => Ipv6Addr::UNSPECIFIED.into(),
+                    _ => Ipv4Addr::UNSPECIFIED.into(),
+                }
+            }
             'n' => {
                 let Some((host, port)) = value.rsplit_once(':') else {
                     continue;
                 };
                 let address = match host {
-                    "*" => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                    "*" => Some(every),
                     host => host
                         .strip_prefix('[')
                         .and_then(|host| host.strip_suffix(']'))
@@ -869,15 +948,18 @@ pub(crate) mod tests {
 
     #[test]
     fn lsof_lists_each_process_listeners_by_address() {
-        let out = "p678\ncrapportd\nf11\nn*:62034\nf12\nn*:62034\n\
-                   p909\ncmoshi-hook\nf8\nn127.0.0.1:24543\n\
-                   p1200\ncnode\nf20\nn[::1]:5173\nf21\nn[::]:3000\nf22\nn192.168.1.4:8080\n\
-                   p1300\nclocalhost-only\nf3\nnlocalhost:9000\n";
+        // As `lsof -nP -iTCP -sTCP:LISTEN -F pctn` prints it on macOS: `*` for
+        // every address of either family.
+        let out = "p678\ncrapportd\nf11\ntIPv4\nn*:62034\nf12\ntIPv6\nn*:62034\n\
+                   p909\ncmoshi-hook\nf8\ntIPv4\nn127.0.0.1:24543\n\
+                   p1200\ncnode\nf20\ntIPv6\nn[::1]:5173\nf21\ntIPv6\nn[::]:3000\n\
+                   f22\ntIPv4\nn192.168.1.4:8080\n\
+                   p1300\nclocalhost-only\nf3\ntIPv4\nnlocalhost:9000\n";
         assert_eq!(
             parse_lsof(out),
             vec![
                 listener("0.0.0.0", 62034, Some(678), Some("rapportd")),
-                listener("0.0.0.0", 62034, Some(678), Some("rapportd")),
+                listener("::", 62034, Some(678), Some("rapportd")),
                 listener("127.0.0.1", 24543, Some(909), Some("moshi-hook")),
                 listener("::1", 5173, Some(1200), Some("node")),
                 listener("::", 3000, Some(1200), Some("node")),
@@ -885,6 +967,25 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(parse_lsof(""), vec![]);
+        // Two processes on every address of one port, one a family: the page
+        // is the one's on IPv4, which the gateway reaches first.
+        let both = "p20\ncpython\nf3\ntIPv6\nn*:5173\np10\ncvite\nf3\ntIPv4\nn*:5173\n";
+        let vite = listener("0.0.0.0", 5173, Some(10), Some("vite"));
+        assert_eq!(candidates(parse_lsof(both)), [vite]);
+    }
+
+    /// What this system's own tool says of a listener on every address of
+    /// each family.
+    #[test]
+    fn a_listener_on_every_address_is_told_by_its_family() {
+        for any in ["0.0.0.0", "::"] {
+            let bound = TcpListener::bind((any, 0)).unwrap();
+            let port = bound.local_addr().unwrap().port();
+            let own = Some(std::process::id());
+            let mut found = listeners().unwrap().into_iter();
+            let found = found.find(|found| (found.port, found.pid) == (port, own));
+            assert_eq!(found.unwrap().address, any.parse::<IpAddr>().unwrap());
+        }
     }
 
     #[test]
@@ -1458,6 +1559,17 @@ pub(crate) mod tests {
             ("bun --cwd web run dev", "bun", "dev"),
             ("python3 -W ignore manage.py runserver", "", "manage.py"),
             ("python3 -X dev -m uvicorn app:main", "", "uvicorn"),
+            ("python3 -uW ignore manage.py", "", "manage.py"),
+            ("deno serve --port 8000 main.ts", "deno", "main.ts"),
+            ("node --max-old-space-size=4096 server.js", "", "server.js"),
+            ("node --watch --no-warnings -- server.js", "", "server.js"),
+            // One that may or may not take the next word: its program.
+            ("deno serve --new-option 8000 main.ts", "deno", "deno"),
+            ("node --new-option 9000 app.ts", "node", "node"),
+            ("bun --new-option 9000 run dev", "bun", "bun"),
+            ("python3 -Z 9000 manage.py", "", "python3"),
+            // Its value may hold spaces, which `ps` doesn't tell apart.
+            ("node --title my server app.ts", "node", "node"),
             // Anything else: its program.
             ("/usr/lib/jvm/bin/java -cp a.jar Main", "java", "java"),
             ("/opt/homebrew/bin/hugo server -D", "hugo", "hugo"),
@@ -1492,6 +1604,13 @@ pub(crate) mod tests {
             "deno eval hunter2",
             "deno run https://me:hunter2@box",
             "deno run https://box/main.ts?token=hunter2",
+            "deno serve --port hunter2",
+            "deno serve --new-option hunter2 main.ts",
+            "node --new-option hunter2",
+            "node --title my hunter2 app.ts",
+            "bun --define KEY=my hunter2 run dev",
+            "python3 -uX hunter2",
+            "python3 --new-option hunter2",
             "python3 -c hunter2",
             "python3 -uc hunter2",
             "python3 -mserve hunter2",
