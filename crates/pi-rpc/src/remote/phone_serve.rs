@@ -1,6 +1,7 @@
 //! Bounded, read-only query of the local Tailscale Serve configuration, and
-//! the rule the server's `phone-url` reads the preview gateway's routes by
-//! ([`gateway_routes`]), with the HTTPS ports to publish them on.
+//! the rule the server's `phone-url` and the desktop app's settings read the
+//! preview gateway's routes by ([`gateway_routes`]), with the HTTPS ports to
+//! publish them on.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
@@ -9,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use super::proxy::WebProxy;
 
 const ARGS: [&str; 3] = ["serve", "status", "--json"];
 const NODE_ARGS: [&str; 3] = ["status", "--json", "--peers=false"];
@@ -240,6 +243,58 @@ impl GatewayRoute {
             "tailscale serve --bg --https={https} http://127.0.0.1:{gateway}"
         ))
     }
+}
+
+/// What there is to do for the preview gateway's `listeners` to be
+/// published, each where [`gateway_routes`] says.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GatewaySetup {
+    /// The URLs (no path) of those published already.
+    pub published: Vec<String>,
+    /// The command that is enough for links to open; none once one is
+    /// published, nor when none can be.
+    pub start: Option<String>,
+    /// The commands of the others, each only for one more page open at once.
+    pub more: Vec<String>,
+    /// The listeners reached by a route that isn't safe
+    /// ([`GatewayRoute::Unsafe`]).
+    pub unsafe_routes: Vec<u16>,
+    /// The HTTPS ports a foreground `tailscale serve` has
+    /// ([`GatewayRoute::Foreground`]).
+    pub foreground: Vec<u16>,
+}
+
+impl GatewaySetup {
+    pub fn new(listeners: &[u16], routes: &[GatewayRoute]) -> Self {
+        let mut setup = Self::default();
+        for (listener, route) in listeners.iter().zip(routes) {
+            match route {
+                GatewayRoute::Published { .. } => setup.published.extend(route.url()),
+                GatewayRoute::Missing { .. } => setup.more.extend(route.command(*listener)),
+                GatewayRoute::Foreground { https } => setup.foreground.push(*https),
+                GatewayRoute::Unsafe => setup.unsafe_routes.push(*listener),
+            }
+        }
+        if setup.published.is_empty() && !setup.more.is_empty() {
+            setup.start = Some(setup.more.remove(0));
+        }
+        setup
+    }
+}
+
+/// Whether `tailscale serve` can publish the preview gateway with phone
+/// access behind `proxy`: the gateway listens on loopback, has no public
+/// hosts of its own, and who asks is named by no other header than
+/// Tailscale's.
+pub fn serve_publishes_gateway(proxy: &WebProxy) -> bool {
+    proxy.gateway_hosts().is_empty()
+        && proxy
+            .bind
+            .is_none_or(|address| address.to_canonical().is_loopback())
+        && proxy
+            .identity_header
+            .as_ref()
+            .is_none_or(|header| header.eq_ignore_ascii_case("Tailscale-User-Login"))
 }
 
 /// Where the background `tailscale serve` configuration `status` (`tailscale
@@ -747,6 +802,108 @@ mod tests {
             gateway_routes(&status, &four, HOST),
             [published(8444), missing(8445), missing(8447), missing(8448)]
         );
+    }
+
+    /// The first that can be published is enough; once one is, the rest are
+    /// only for more pages. What is published, or can't safely be, gives no
+    /// command.
+    #[test]
+    fn the_setup_says_which_command_is_enough_and_which_are_for_more_pages() {
+        let four: Vec<u16> = gateway_ports(47474).collect();
+        let setup = |status: &Value| GatewaySetup::new(&four, &gateway_routes(status, &four, HOST));
+        let command = |https: u16, port: u16| {
+            format!("tailscale serve --bg --https={https} http://127.0.0.1:{port}")
+        };
+        // Only the phone's: its port is in no command.
+        let mut status = both();
+        status["TCP"].as_object_mut().unwrap().remove("8444");
+        status["Web"]
+            .as_object_mut()
+            .unwrap()
+            .remove("studio.example.ts.net:8444");
+        assert_eq!(
+            setup(&status),
+            GatewaySetup {
+                start: Some(command(8444, 47474)),
+                more: vec![
+                    command(8445, 47475),
+                    command(8446, 47476),
+                    command(8447, 47477)
+                ],
+                ..Default::default()
+            }
+        );
+        // One published, and 8445 serving something else.
+        let mut status = both();
+        status["TCP"]["8445"] = json!({"TCPForward": "127.0.0.1:22"});
+        assert_eq!(
+            setup(&status),
+            GatewaySetup {
+                published: vec!["https://studio.example.ts.net:8444".into()],
+                more: vec![
+                    command(8446, 47475),
+                    command(8447, 47476),
+                    command(8448, 47477)
+                ],
+                ..Default::default()
+            }
+        );
+        // The first can't be, so another is where to start.
+        let mut public = both();
+        public["AllowFunnel"] = json!({"studio.example.ts.net:8444": true});
+        let said = setup(&public);
+        assert_eq!(said.unsafe_routes, [47474]);
+        assert_eq!(said.start, Some(command(8445, 47475)));
+        assert_eq!(said.more.len(), 2);
+        let mut taken = both();
+        taken["Foreground"] = json!({"abc": {"TCP": {"8444": {"HTTPS": true}}}});
+        let said = setup(&taken);
+        assert_eq!((said.published, said.foreground), (vec![], vec![8444]));
+        // What can't be read gives no command.
+        assert_eq!(
+            setup(&json!([])),
+            GatewaySetup {
+                unsafe_routes: four.clone(),
+                ..Default::default()
+            }
+        );
+    }
+
+    /// As the server's `phone-url` says it, which gives no command there.
+    #[test]
+    fn serve_publishes_the_gateway_only_with_no_proxy_of_the_owners() {
+        let header = |name: &str| WebProxy {
+            identity_header: Some(name.into()),
+            owner: Some("me@example.com".into()),
+            ..Default::default()
+        };
+        let bound = |address: &str| WebProxy {
+            bind: Some(address.parse().unwrap()),
+            ..Default::default()
+        };
+        for proxy in [
+            WebProxy::default(),
+            header("tailscale-user-login"),
+            bound("127.0.0.1"),
+            bound("::1"),
+            // Phone access's public name says nothing of links.
+            WebProxy {
+                host: Some("phone.example.com".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(serve_publishes_gateway(&proxy), "{proxy:?}");
+        }
+        for proxy in [
+            header("Cf-Access-Authenticated-User-Email"),
+            bound("192.168.1.10"),
+            WebProxy {
+                gateway_host: Some("links.example.com".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(!serve_publishes_gateway(&proxy), "{proxy:?}");
+        }
     }
 
     /// Every HTTPS port that sends its root to a loopback port, phone

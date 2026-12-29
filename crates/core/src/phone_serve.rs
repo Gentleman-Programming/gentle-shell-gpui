@@ -14,12 +14,7 @@ pub fn diagnose_current_https_url(
     target: &str,
     node_status: &str,
 ) -> Result<String, ServeError> {
-    let node: Value = serde_json::from_str(node_status).map_err(|_| ServeError::Unsafe)?;
-    match node.get("BackendState").and_then(Value::as_str) {
-        Some("Stopped" | "NeedsLogin" | "NeedsMachineAuth") => return Err(ServeError::Unavailable),
-        Some("Running") => {}
-        _ => return Err(ServeError::Unsafe),
-    }
+    let node = connected_node(node_status)?;
     let host = node
         .pointer("/Self/DNSName")
         .and_then(Value::as_str)
@@ -168,6 +163,26 @@ fn verified_url(status: &str, target: &str, current_host: Option<&str>) -> Optio
     })
 }
 
+/// This node's MagicDNS name, without the trailing dot, from `tailscale
+/// status --json` (`node_status`) while Tailscale is connected; empty when it
+/// has none.
+pub fn node_name(node_status: &str) -> Result<String, ServeError> {
+    let node = connected_node(node_status)?;
+    let name = node.pointer("/Self/DNSName").and_then(Value::as_str);
+    Ok(name.unwrap_or_default().trim_end_matches('.').to_string())
+}
+
+/// `node_status` (`tailscale status --json`), while it says Tailscale is
+/// connected.
+fn connected_node(node_status: &str) -> Result<Value, ServeError> {
+    let node: Value = serde_json::from_str(node_status).map_err(|_| ServeError::Unsafe)?;
+    match node.get("BackendState").and_then(Value::as_str) {
+        Some("Stopped" | "NeedsLogin" | "NeedsMachineAuth") => Err(ServeError::Unavailable),
+        Some("Running") => Ok(node),
+        _ => Err(ServeError::Unsafe),
+    }
+}
+
 /// Whether the preview gateway's `/__gentle/health` answered as itself:
 /// 200 with `{"ok":true}`.
 pub fn gateway_health_ok(status: u16, body: &str) -> bool {
@@ -195,6 +210,30 @@ fn valid_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_node_s_name_is_read_only_while_tailscale_is_connected() {
+        let running =
+            |me: &str| format!(r#"{{"BackendState":"Running","Self":{{"DNSName":"{me}"}}}}"#);
+        assert_eq!(
+            node_name(&running("studio.example.ts.net.")),
+            Ok("studio.example.ts.net".into())
+        );
+        // Another control server's names, and a node without one.
+        assert_eq!(
+            node_name(&running("studio.tail.example.com.")),
+            Ok("studio.tail.example.com".into())
+        );
+        assert_eq!(node_name(&running("")), Ok(String::new()));
+        assert_eq!(node_name(r#"{"BackendState":"Running"}"#), Ok("".into()));
+        for state in ["Stopped", "NeedsLogin", "NeedsMachineAuth"] {
+            let node = format!(r#"{{"BackendState":"{state}"}}"#);
+            assert_eq!(node_name(&node), Err(ServeError::Unavailable), "{node}");
+        }
+        for node in ["{}", "not json", r#"{"BackendState":"Starting"}"#] {
+            assert_eq!(node_name(node), Err(ServeError::Unsafe), "{node}");
+        }
+    }
 
     #[test]
     fn the_gateway_health_answer_says_it_is_the_gateway() {
