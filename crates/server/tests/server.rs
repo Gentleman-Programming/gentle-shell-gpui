@@ -15464,3 +15464,54 @@ fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
     assert!(listed.contains(&json!(id)), "{listed:?}");
     assert!(listed.contains(&existing), "{listed:?}");
 }
+
+/// Issue #1856: with no user, `loginctl enable-linger` asks logind for the
+/// caller's session, and `install` may run outside any (a WSL2 shell, a
+/// multiplexer started at boot). `systemctl` and `loginctl` are stand-ins, so
+/// this never touches the machine's own service: this `loginctl` refuses as
+/// logind does there unless it's told the account.
+#[cfg(target_os = "linux")]
+#[test]
+fn install_enables_linger_for_its_account_outside_a_login_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("install-linger");
+    let bin = scratch.project().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, script) in [
+        (
+            "systemctl",
+            "#!/bin/sh\n[ \"$2\" = restart ] && exec \"$TEST_SERVER\" start\nexit 0\n",
+        ),
+        (
+            "loginctl",
+            "#!/bin/sh\n[ \"$1 $2\" = \"enable-linger $(id -u)\" ] && exit 0\n\
+             echo 'Could not enable linger: No such device or address' >&2\nexit 1\n",
+        ),
+    ] {
+        let file = bin.join(name);
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+
+    let output = scratch
+        .command("install")
+        .env("PATH", path)
+        .env("XDG_CONFIG_HOME", scratch.project().join("config"))
+        .env("TEST_SERVER", SERVER)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("the server runs now and at boot"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("enable-linger"), "{stdout}");
+    assert!(!stderr.contains("Could not enable linger"), "{stderr}");
+}
