@@ -946,3 +946,103 @@ fn a_state_read_answered_during_a_switch_that_fails_is_kept(cx: &mut TestAppCont
     assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
     assert_eq!(file(&view, cx), Some(PathBuf::from("a.jsonl")));
 }
+
+/// The kinds of the commands sent that name a conversation or say something
+/// in it, in order.
+fn told(played: &Played) -> Vec<String> {
+    let kinds = ["set_session_name", "prompt"];
+    played
+        .sent_of("request")
+        .iter()
+        .filter_map(|request| request["command"]["type"].as_str())
+        .filter(|kind| kinds.contains(kind))
+        .map(str::to_string)
+        .collect()
+}
+
+/// One reconnection with a message whose answer was lost and a name given
+/// while the connection was down: in the same conversation the name goes and
+/// the message comes back, never sent again; in another one the name goes
+/// nowhere, and the message comes back even when that one shows an equal one.
+#[gpui_kit::test]
+fn a_lost_message_and_a_waiting_rename_settle_in_one_reconnection(cx: &mut TestAppContext) {
+    let user = |text: &str| json!({"role": "user", "content": text});
+    for (id, messages, sent) in [
+        ("a", json!([user("hello")]), vec!["Plan A"]),
+        ("b", json!([user("other"), user("go")]), vec![]),
+    ] {
+        let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+        snap_of(&mut played, &view, cx, "a", json!([user("hello")]));
+        super::type_text(&view, cx, "go");
+        view.update_in(cx, |view, window, cx| view.submit(window, cx));
+        played.settle(&view, cx);
+        played.session.lost();
+        played.settle(&view, cx);
+        view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+        played.settle(&view, cx);
+        assert_eq!(told(&played), ["prompt"], "nothing takes the name yet");
+
+        played.reattach();
+        snap_of(&mut played, &view, cx, id, messages);
+        assert_eq!(renames(&played), sent, "in {id}");
+        assert_eq!(super::composer_text(&view, cx), "go", "in {id}");
+        let prompts = told(&played)
+            .iter()
+            .filter(|kind| *kind == "prompt")
+            .count();
+        assert_eq!(prompts, 1, "never sent again in {id}");
+        let shown = named(&view, cx);
+        assert_eq!(shown.as_deref() == Some("Plan A"), id == "a", "in {id}");
+    }
+}
+
+/// A name and a message that waited for the same snapshot go in that order, on
+/// a start and on a reconnection, each once: a message that is a command may
+/// open another conversation than the one the name is for.
+#[gpui_kit::test]
+fn a_waiting_rename_goes_before_a_waiting_message(cx: &mut TestAppContext) {
+    for starting in [true, false] {
+        let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+        if starting {
+            let up = BackendStatus::Ready(Link::Remote(played.session.clone()));
+            linked_to_server(&view, up, cx);
+        } else {
+            played.session.lost();
+            played.settle(&view, cx);
+        }
+        view.update(cx, |view, cx| {
+            view.rename("Plan A".into(), cx);
+            view.backend.pending_prompt = Some("go".into());
+            view.backend.prompt_for = view.conversation();
+        });
+        played.settle(&view, cx);
+        assert!(told(&played).is_empty(), "both wait for the snapshot");
+        if !starting {
+            played.reattach();
+        }
+        snapshot_again(&mut played, &view, cx);
+        assert_eq!(told(&played), ["set_session_name", "prompt"]);
+    }
+}
+
+/// The same with a process of the tab's own, which sends no snapshot.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_waiting_rename_goes_before_a_waiting_message_to_a_process(cx: &mut TestAppContext) {
+    let (view, cx) = super::tab(cx);
+    let backend = super::Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        let up = std::mem::replace(&mut view.backend.status, BackendStatus::Starting);
+        view.rename("Plan A".into(), cx);
+        view.backend.pending_prompt = Some("go".into());
+        view.backend.prompt_for = view.conversation();
+        view.backend.status = up;
+        view.workspace_linked(cx);
+    });
+    let mut read = backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "prompt")
+    });
+    read.retain(|command| matches!(command.as_str(), "set_session_name" | "prompt"));
+    assert_eq!(read, ["set_session_name", "prompt"]);
+    backend.stop(&view, cx);
+}
