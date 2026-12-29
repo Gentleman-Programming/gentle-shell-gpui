@@ -10064,3 +10064,63 @@ test('Command center: what was written for a new session waits, unsent, in the o
   v.go('#/');
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
 });
+
+test('the new-session screen chooses a WSL runtime inside the existing Windows machine', async (t) => {
+  const calls = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-wsl-start', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path.startsWith('api/browse?')) {
+      calls.push(path);
+      return answer({ path: path.includes('wsl%3A') ? '/home/test' : 'C:\\work', entries: [] });
+    }
+    if (path === 'api/open') { calls.push(JSON.parse(options.body)); return answer({ session: 'new' }); }
+    return assert.fail(path);
+  });
+  const native = { ...studio([]), id: 'this', name: 'Dell', os: 'windows' };
+  const wsl = { ...studio([]), id: 'wsl://Ubuntu', name: 'Ubuntu', host: false, os: 'linux', parentMachine: 'this', wslDistro: 'Ubuntu' };
+  sources[0].fire('machines', [native, wsl]);
+  go('#/machines');
+  await nextTurn();
+  const radios = () => byTag(root, 'BUTTON').filter(b => b.getAttribute('role') === 'radio');
+  assert.equal(radios().filter(b => b.getAttribute('data-key')?.startsWith('m-')).length, 1);
+  const runtime = radios().find(b => b.getAttribute('data-key') === 'runtime-wsl://Ubuntu');
+  assert.ok(runtime);
+  await runtime.click();
+  await nextTurn();
+  assert.ok(calls.some(c => typeof c === 'string' && c.includes('machine=wsl%3A%2F%2FUbuntu')));
+  const start = byTag(root, 'BUTTON').find(b => /^Start in /.test(b.textContent));
+  assert.ok(start);
+  await start.click();
+  assert.deepEqual(calls.at(-1), { machine: 'wsl://Ubuntu', cwd: '/home/test' });
+  assert.equal(location.hash, '#/s/wsl%3A%2F%2FUbuntu/new');
+});
+
+test('Settings counts WSL sessions on the Windows machine without adding a second machine row', async (t) => {
+  const native = { ...studio([{ id: 'same', title: 'Native', state: 'idle' }]), id: 'this', name: 'Dell', os: 'windows' };
+  const wsl = { ...studio([{ id: 'same', title: 'Linux', state: 'idle' }]), id: 'wsl://Ubuntu', name: 'Ubuntu', os: 'linux', host: false, parentMachine: 'this', wslDistro: 'Ubuntu' };
+  const env = await openSettings(t, {}, { machines: [native, wsl] });
+  const machineRows = ofClass(env.root, 'srow').filter(row => /Dell|Ubuntu/.test(textOf(row)));
+  assert.equal(machineRows.length, 1);
+  assert.match(textOf(machineRows[0]), /Dell.*2 sessions.*WSL · Ubuntu/);
+});
+
+test('Command center and Spaces group WSL under Windows while keeping colliding session routes', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-wsl-aggregate');
+  const native = boxed([doing('same', 'working', { title: 'Windows agent', cwd: 'C:\\work' })], { id: 'this', name: 'Dell', os: 'windows' });
+  const wsl = boxed([doing('same', 'working', { title: 'Ubuntu agent', cwd: '/home/test' })], {
+    id: 'wsl://Ubuntu', name: 'Ubuntu', os: 'linux', host: false, parentMachine: 'this', wslDistro: 'Ubuntu',
+  });
+  const remote = boxed([doing('same', 'working')], { id: 'ssh://other', name: 'Remote', host: false });
+  sources[0].fire('machines', [native, wsl, remote]);
+  assert.deepEqual(ofClass(root, 'fb').map(textOf), ['All', 'Dell', 'Remote']);
+  await buttonNamed(root, 'Dell').click();
+  assert.equal(classed(root, 'center-box').length, 1);
+  const rows = classed(root, 'center-row');
+  assert.deepEqual(rows.map((row) => row.getAttribute('data-key')), ['row-this\nsame', 'row-wsl://Ubuntu\nsame']);
+  assert.match(textOf(classed(root, 'center-box')[0]), /WSL · Ubuntu/);
+  go('#/spaces');
+  assert.equal(ofClass(root, 'space-machine').length, 1);
+  assert.ok(workspaceLinks(root).some(link => link.getAttribute('href').includes('wsl%3A%2F%2FUbuntu')));
+  go('#/s/wsl%3A%2F%2FUbuntu/same');
+  assert.equal(sources.at(-1).url, 'api/session?machine=wsl%3A%2F%2FUbuntu&session=same');
+});

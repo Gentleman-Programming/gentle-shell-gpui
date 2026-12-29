@@ -51,6 +51,48 @@ pub fn label(distro: &str) -> String {
     format!("wsl://{distro}")
 }
 
+/// The current Windows user's running WSL distributions, without starting
+/// any. `None` means the listing failed; callers must not infer a startable
+/// distro from a failed probe. Non-Windows hosts have no local WSL runtimes.
+pub fn running_distros() -> Option<Vec<String>> {
+    if !cfg!(windows) {
+        return Some(Vec::new());
+    }
+    let mut command = crate::command("wsl.exe");
+    command
+        .args(["--list", "--running", "--quiet"])
+        .env("WSL_UTF8", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let (ok, bytes) = crate::launch::output_bytes_within(&mut command, Duration::from_secs(5))?;
+    ok.then(|| running_names(&bytes))
+}
+
+fn running_names(bytes: &[u8]) -> Vec<String> {
+    let text = said(bytes);
+    let mut names: Vec<String> = Vec::new();
+    for name in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if !name.is_empty()
+            && !name.starts_with('-')
+            && !name.chars().any(char::is_control)
+            && !names.iter().any(|old| old.eq_ignore_ascii_case(name))
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// The phone host must not boot a stopped distro when listing or viewing
+/// sessions. Check at the time of each connection, rather than just once
+/// when discovered (the distro may have stopped since the last poll).
+pub fn connect_running(distro: &str) -> Result<(Connection, Value)> {
+    if !running_distros().is_some_and(|names| names.iter().any(|name| name == distro)) {
+        bail!("WSL {distro} is not running or could not be discovered");
+    }
+    connect(distro)
+}
+
 /// Connect to the server in WSL `distro`, with the server's `hello`.
 pub fn connect(distro: &str) -> Result<(Connection, Value)> {
     if distro.is_empty() || distro.starts_with('-') {
@@ -189,6 +231,23 @@ fn failure(distro: &str, said: &str, timed_out: bool) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_names_accepts_utf8_or_utf16_and_deduplicates() {
+        let text = "Ubuntu-24.04\r\nDebian test\nUbuntu-24.04\n-unsafe\n\n漢字\n";
+        let expected = vec!["Ubuntu-24.04", "Debian test", "漢字"];
+        assert_eq!(running_names(text.as_bytes()), expected);
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(running_names(&bytes), expected);
+        assert!(running_names(b"").is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn no_local_wsl_on_other_systems() {
+        assert_eq!(running_distros(), Some(Vec::new()));
+        assert!(connect_running("Ubuntu").is_err());
+    }
 
     #[test]
     fn the_bridge_runs_in_the_distro_without_a_login_shell() {
