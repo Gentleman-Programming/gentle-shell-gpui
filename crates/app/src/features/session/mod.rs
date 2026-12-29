@@ -191,7 +191,7 @@ pub enum SessionEvent {
 #[derive(PartialEq)]
 struct Chrome {
     title: String,
-    running: bool,
+    work: gentle_core::work::Work,
     /// Or a prompt is on its way to its turn: the Command center says so.
     busy: bool,
     needs_you: bool,
@@ -1023,6 +1023,35 @@ impl SessionView {
         self.transcript.running
     }
 
+    /// What is going on: the turn, active helpers, jobs that end on their
+    /// own and services left running, which alone are rest.
+    pub fn work(&self) -> gentle_core::work::Work {
+        // A gone backend leaves the older Shells' lists behind.
+        let alive = !matches!(
+            self.backend.status,
+            state::BackendStatus::Failed(_)
+                | state::BackendStatus::Exited(_)
+                | state::BackendStatus::FolderMissing
+        );
+        let (helpers, jobs, services) = if alive {
+            let helpers = self.helpers().iter().filter(|h| h.is_active()).count();
+            (helpers, self.running_jobs(false), self.running_jobs(true))
+        } else {
+            (0, 0, 0)
+        };
+        gentle_core::work::Work {
+            turn: self.is_running(),
+            helpers,
+            jobs,
+            services,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_working(&self) -> bool {
+        self.work().any()
+    }
+
     /// The last run that finished (settled, neither stopped by the person nor
     /// cut by the backend going away): its number, counting from 1, and its
     /// [`Self::conversation`]. What marks a tab as finished unseen (issue
@@ -1317,7 +1346,7 @@ impl SessionView {
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
             title: self.title(),
-            running: self.is_running(),
+            work: self.work(),
             busy: self.busy(),
             needs_you: self.needs_you() && !self.out_of_reach(cx),
             question: self.question().map(|question| question.id),

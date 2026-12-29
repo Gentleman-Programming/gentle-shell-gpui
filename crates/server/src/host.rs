@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use gentle_core::job_lifetime::JobLifetimes;
 use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
@@ -707,6 +708,9 @@ struct Session {
     background: std::collections::BTreeSet<String>,
     /// The subagent each `subagent_cancel` call under way stops, by call.
     cancels: HashMap<String, String>,
+    /// Which of its jobs stay up by design, from the commands that started
+    /// them.
+    lifetimes: JobLifetimes,
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
@@ -741,6 +745,8 @@ struct Session {
     /// Its conversation file, as `get_state` last said: what a restart
     /// resumes.
     session_file: Option<String>,
+    /// Whether it is listed idle with a server or watcher still running.
+    listed_background: bool,
     /// Brought back after a restart, and no run since.
     restored: bool,
     /// Its title is the name its agent gave it, which a prompt never
@@ -777,11 +783,20 @@ impl Session {
             Activity::Error
         } else if !self.questions.is_empty() {
             Activity::Waiting
-        } else if self.running || !self.background.is_empty() {
+        } else if self.running || self.background_loading() {
             Activity::Working
         } else {
             Activity::Idle
         }
+    }
+
+    /// Whether background work that ends on its own runs: not a server or
+    /// watcher, which still keeps the session from hibernating.
+    fn background_loading(&self) -> bool {
+        self.background.iter().any(|key| {
+            key.strip_prefix("job:")
+                .is_none_or(|id| !self.lifetimes.stays_up(id, ""))
+        })
     }
 
     /// Whether a turn or work it left in the background is under way, or
@@ -1392,6 +1407,7 @@ impl State {
                 restored: s.restored,
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
+                background: s.listed_background,
                 session_file: s.session_file.clone(),
                 // Its extras say it.
                 question: None,
@@ -1416,8 +1432,11 @@ impl State {
         let same = extras == session.extras;
         session.extras = extras;
         let now = session.current();
+        let background = now == Activity::Idle && !session.background.is_empty();
+        let changed = background != session.listed_background;
+        session.listed_background = background;
         if now == session.activity {
-            return !same;
+            return changed || !same;
         }
         session.activity = now;
         session.note_activity();
@@ -1653,6 +1672,7 @@ impl Server {
             running: false,
             background: Default::default(),
             cancels: Default::default(),
+            lifetimes: Default::default(),
             ended: None,
             stderr_tail: StderrTail::new(),
             exit_code: None,
@@ -1666,6 +1686,7 @@ impl Server {
             last_followed: Instant::now(),
             work: Work::default(),
             session_file: resume,
+            listed_background: false,
             // Nothing of it was interrupted: it was asleep.
             restored: false,
             named: false,
@@ -4381,6 +4402,7 @@ impl Server {
                 running: false,
                 background: Default::default(),
                 cancels: Default::default(),
+                lifetimes: Default::default(),
                 ended: None,
                 stderr_tail: StderrTail::new(),
                 exit_code: None,
@@ -4394,6 +4416,7 @@ impl Server {
                 last_followed: Instant::now(),
                 work,
                 session_file: start.resume,
+                listed_background: false,
                 restored: start.restored,
                 named: false,
                 images: Images::default(),
@@ -4561,6 +4584,7 @@ impl Server {
         session.running = false;
         session.background.clear();
         session.cancels.clear();
+        session.lifetimes.clear();
         session.told = Told::default();
         session.restored = false;
         session.stderr_tail = StderrTail::new();
@@ -4640,6 +4664,12 @@ impl Server {
                         session.sync_work();
                         let told = session.told.changed();
                         match event["type"].as_str() {
+                            Some("tool_execution_start") => session.lifetimes.started(&event),
+                            Some("tool_execution_end") => session.lifetimes.ended(&event),
+                            _ => {}
+                        }
+                        let held = session.background.len();
+                        match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
                                 // It runs again: no longer just restored.
@@ -4696,6 +4726,11 @@ impl Server {
                             }
                             _ if told => {}
                             _ => continue,
+                        }
+                        // A server ending changes no listed activity, yet the
+                        // quiet time before hibernating starts over.
+                        if session.background.len() < held {
+                            session.last_activity = Some(Instant::now());
                         }
                         if retitled {
                             state.persist(&self.saved_path());
@@ -4754,6 +4789,7 @@ impl Server {
                 session.running = false;
                 session.background.clear();
                 session.cancels.clear();
+                session.lifetimes.clear();
                 session.questions.clear();
                 session.told = Told::default();
                 state.refresh(id);
@@ -5752,6 +5788,85 @@ mod tests {
         // So does one waiting for an answer.
         assert!(!note_background(&mut background, &agent("waiting")));
         assert!(!background.is_empty());
+    }
+
+    #[test]
+    fn a_server_left_running_is_listed_idle_and_still_keeps_the_session_awake() {
+        for (command, listed) in [
+            ("python manage.py runserver", Activity::Idle),
+            ("pytest", Activity::Working),
+        ] {
+            let server = test_server(
+                &format!("stays-up-{}", listed.as_str()),
+                #[cfg(unix)]
+                None,
+            );
+            let (send, incoming) = async_channel::unbounded();
+            server.restore_hibernated(
+                &Saved {
+                    id: "work".into(),
+                    title: "work".into(),
+                    cwd: String::new(),
+                    session_file: None,
+                    launch: None,
+                    bot_id: None,
+                    hibernated: true,
+                    asleep_since: None,
+                },
+                PathBuf::new(),
+                None,
+            );
+            for event in [
+                json!({"type": "tool_execution_start", "toolCallId": "c1",
+                    "toolName": "bash_background", "args": {"command": command}}),
+                json!({"type": "tool_execution_end", "toolCallId": "c1",
+                    "toolName": "bash_background", "result": {"details": {"gentleJobs":
+                        {"jobId": "job-1", "status": "running"}}}}),
+            ] {
+                send.send_blocking(Incoming::Event(event)).unwrap();
+            }
+            // Closing the stream ends the agent; look before that clears it.
+            let seen = {
+                let server = server.clone();
+                std::thread::spawn(move || server.follow("work", 0, &incoming))
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = server.state.lock().unwrap();
+                if !state.sessions[0].background.is_empty() {
+                    let session = &state.sessions[0];
+                    assert_eq!(session.activity, listed, "{command}");
+                    assert_eq!(
+                        session.hibernate_refusal().as_deref(),
+                        Some("that session has background work running"),
+                        "{command}"
+                    );
+                    break;
+                }
+                drop(state);
+                assert!(Instant::now() < deadline, "{command}: no job listed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Its end starts the quiet time over, listed activity or not.
+            let ended = Instant::now();
+            send.send_blocking(Incoming::Event(
+                json!({"type": "message_end", "message": {"role": "custom", "details":
+                    {"gentleJobs": {"jobId": "job-1", "status": "exited"}}}}),
+            ))
+            .unwrap();
+            while server.state.lock().unwrap().sessions[0]
+                .last_activity
+                .is_none_or(|at| at < ended)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{command}: the end was not noted"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(send);
+            seen.join().unwrap();
+        }
     }
 
     #[test]

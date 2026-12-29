@@ -1415,6 +1415,8 @@ impl SessionView {
     /// frame). Another one, or none, replaces it, and the prompt history and
     /// task list go back to what they were before the file seeded them.
     pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
+        // A conversation already on screen from its file teaches them too.
+        self.activity.lifetimes.history(messages);
         self.conversation_read = true;
         match shown {
             Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
@@ -1445,6 +1447,7 @@ impl SessionView {
         if messages.is_empty() {
             return;
         }
+        self.activity.lifetimes.history(messages);
         self.transcript.load_messages(messages);
         if self.transcript.running {
             self.transcript.resume(messages);

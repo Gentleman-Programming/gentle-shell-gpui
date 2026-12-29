@@ -8,12 +8,13 @@ use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 use gentle_core::tab_attention::{TabStatus, tab_status};
+use gentle_core::work::Work;
 use gpui_kit::component::Selectable as _;
 
 impl Workspace {
     // ── Rendering ───────────────────────────────────────────────────────────
 
-    // The chrome reads each pane's `title`/`running` snapshot, never the
+    // The chrome reads each pane's `title`/`work` snapshot, never the
     // views themselves: see `Pane::title`.
     /// The task list a tab's ring shows: its first agent's that has one.
     pub(super) fn tab_todo(&self, tab: &Tab) -> Option<crate::features::session::TodoBrief> {
@@ -22,10 +23,13 @@ impl Workspace {
             .find_map(|id| self.panes.get(id).and_then(|p| p.todo.clone()))
     }
 
-    pub(super) fn tab_running(&self, tab: &Tab) -> bool {
+    /// What is going on in a tab's panes, together.
+    pub(super) fn tab_work(&self, tab: &Tab) -> Work {
         tab.leaves()
             .iter()
-            .any(|id| self.panes.get(id).is_some_and(|p| p.running))
+            .filter_map(|id| self.panes.get(id))
+            .map(|pane| pane.work)
+            .sum()
     }
 
     /// A pane's session is listed asleep on its own machine, local or remote.
@@ -82,7 +86,7 @@ impl Workspace {
     /// Pane `id`'s own state.
     pub(super) fn pane_status(&self, id: PaneId) -> Option<TabStatus> {
         let pane = self.panes.get(&id)?;
-        tab_status(pane.needs_you, pane.running, pane.done_unseen)
+        tab_status(pane.needs_you, pane.work.any(), pane.done_unseen)
     }
 
     /// What the panes of `tab` do. Those of a tab not built yet only say
@@ -316,7 +320,9 @@ impl Workspace {
                     .filter_map(|i| tabs.get(i).map(|tab| (i, tab)))
                     .map(|(i, tab)| {
                         let active = Some(i) == shown;
+                        let work = self.tab_work(tab);
                         let status = self.strip_status(tab, cx);
+                        let needs_you = status == Some(TabStatus::NeedsYou);
                         let failed = self.tab_failed(tab, cx);
                         let asleep = self.tab_asleep(tab, cx);
                         let focused = tab.focused();
@@ -441,6 +447,9 @@ impl Workspace {
                                         // an agent needs you, success when a run
                                         // ended unseen (issue #586).
                                         Some(TabStatus::NeedsYou) => div()
+                                            .debug_selector(|| {
+                                                format!("strip-tab-{}-needs-you", tab.id)
+                                            })
                                             .size(rems(7. / 16.))
                                             .rounded_full()
                                             .bg(ui::warning())
@@ -500,6 +509,11 @@ impl Workspace {
                                         .into_any_element(),
                                     None => {
                                         let title = title.clone();
+                                        let tip: SharedString = match sidebars::work_text(work, cx)
+                                        {
+                                            Some(what) => format!("{title} · {what}").into(),
+                                            None => title.clone(),
+                                        };
                                         div()
                                             .id(("tab-title", tab.id))
                                             .min_w_0()
@@ -509,15 +523,26 @@ impl Workspace {
                                             .whitespace_nowrap()
                                             .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                             .when(!self.popups_open(), |d| {
-                                                let title = title.clone();
                                                 d.tooltip(move |window, cx| {
-                                                    Tooltip::new(title.clone()).build(window, cx)
+                                                    Tooltip::new(tip.clone()).build(window, cx)
                                                 })
                                             })
                                             .child(title)
                                             .into_any_element()
                                     }
                                 },
+                            )
+                            .children(
+                                (!needs_you)
+                                    .then(|| {
+                                        sidebars::kind_marks(
+                                            work,
+                                            cx.reduce_motion(),
+                                            &format!("strip-tab-{}", tab.id),
+                                        )
+                                    })
+                                    .into_iter()
+                                    .flatten(),
                             )
                             .when_some(
                                 crate::features::session::todo_style::tab_progress(cx)
@@ -549,6 +574,7 @@ impl Workspace {
                                     .id(("close-tab", tab.id))
                                     .role(Role::Button)
                                     .aria_label(close_label.clone())
+                                    .flex_none()
                                     .size(rems(18. / 16.))
                                     .flex()
                                     .items_center()
@@ -1631,7 +1657,7 @@ pub(super) mod tests {
                     feed(&session, [started(), end()], &mut cx);
                 } else {
                     feed(&session, [started()], &mut cx);
-                    workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].running));
+                    workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].work.turn));
                     feed(&session, [end()], &mut cx);
                 }
                 if finished(&mut cx) != before {
@@ -2555,7 +2581,7 @@ done"#;
 
         // The agent was running; its run ends while the terminal tab shows.
         feed(&session, [started()], &mut cx);
-        workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].running));
+        workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].work.turn));
         feed(&session, [settled(false)], &mut cx);
         cx.run_until_parked();
         workspace.read_with(&cx, |ws, cx| {
@@ -2605,7 +2631,7 @@ done"#;
 
         // The shown agent was running; its run ends while it is on screen.
         feed(&session, [started()], &mut cx);
-        workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].running));
+        workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].work.turn));
         feed(&session, [settled(false)], &mut cx);
         cx.run_until_parked();
         cx.update(|window, _| {
@@ -2672,7 +2698,7 @@ done"#;
         });
         cx.run_until_parked();
         workspace.read_with(&cx, |ws, _| {
-            assert!(!ws.panes[&agent].running);
+            assert!(!ws.panes[&agent].work.turn);
             assert!(
                 ws.panes[&agent].done_unseen,
                 "a run that started and ended in one batch still ended unseen"
@@ -2855,7 +2881,7 @@ done"#;
             })
         });
         feed(&session, [started()], &mut cx);
-        workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].running));
+        workspace.read_with(&cx, |ws, _| assert!(ws.panes[&agent].work.turn));
         feed(&session, [settled(false)], &mut cx);
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -2913,7 +2939,10 @@ done"#;
                         session_file: None,
                         conversation: 0,
                         title: "Pane".into(),
-                        running,
+                        work: gentle_core::work::Work {
+                            turn: running,
+                            ..Default::default()
+                        },
                         needs_you,
                         asked: needs_you,
                         done_unseen,
@@ -4392,7 +4421,7 @@ exec /bin/cat >/dev/null
                             session_file: None,
                             conversation: 0,
                             title: "Terminal".into(),
-                            running: false,
+                            work: Default::default(),
                             needs_you: false,
                             asked: false,
                             done_unseen: false,

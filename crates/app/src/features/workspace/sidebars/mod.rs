@@ -8,6 +8,7 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::work::Work;
 use gentle_core::workspaces::{ProjectSection, project_sections};
 
 mod accordion;
@@ -17,6 +18,8 @@ mod keys;
 mod machine_spaces;
 mod machines;
 pub(super) mod parts;
+#[cfg(test)]
+mod work_tests;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
@@ -38,7 +41,7 @@ pub(super) struct TabEntry {
     /// Active, in the shown workspace: the tab on screen.
     pub shown: bool,
     pub pinned: bool,
-    pub running: bool,
+    pub work: Work,
     pub needs_you: bool,
     /// A run ended in a pane nobody has seen since (issue #586).
     pub done_unseen: bool,
@@ -61,7 +64,7 @@ impl TabEntry {
     pub fn tone(&self) -> Hsla {
         if self.needs_you {
             ui::warning()
-        } else if self.running {
+        } else if self.work.any() {
             ui::accent()
         } else if self.failed {
             ui::danger()
@@ -76,23 +79,22 @@ impl TabEntry {
         }
     }
 
-    /// The expanded navigator's inline loading, attention or failure
+    /// The expanded navigator's inline work, attention or failure
     /// indicator.
     pub fn status_dot(&self, reduce_motion: bool) -> Option<Div> {
         use gentle_core::tab_attention::{RowStatus, row_status};
-        match row_status(self.needs_you, self.running, self.failed, self.done_unseen) {
+        let row = format!("sidebar-tab-{}-{}", self.space, self.index);
+        // What the row says when nothing works; a failure outranks a success.
+        let rest = match row_status(false, false, self.failed, self.done_unseen) {
             Some(RowStatus::Failed) => Some(failed_agent_status()),
-            Some(RowStatus::Tab(_)) => expanded_agent_status(
-                self.running,
-                self.needs_you,
-                self.done_unseen,
-                reduce_motion,
-            ),
+            Some(RowStatus::Tab(_)) => expanded_agent_status(false, false, true, reduce_motion),
             None => self.asleep.then(asleep_agent_status),
-        }
+        };
+        work_status(self.work, self.needs_you, reduce_motion, &row, rest)
     }
 
-    pub fn tooltip(&self, cx: &App) -> SharedString {
+    /// The title and pane count, as a workspace's tile lists its tabs.
+    pub fn title_tooltip(&self, cx: &App) -> SharedString {
         if self.panes > 1 {
             format!(
                 "{} · {} {}",
@@ -103,6 +105,15 @@ impl TabEntry {
             .into()
         } else {
             self.title.clone()
+        }
+    }
+
+    /// The tab's own tooltip: what it runs too.
+    pub fn tooltip(&self, cx: &App) -> SharedString {
+        let tip = self.title_tooltip(cx);
+        match work_text(self.work, cx) {
+            Some(what) => format!("{tip} · {what}").into(),
+            None => tip,
         }
     }
 }
@@ -139,6 +150,115 @@ fn expanded_agent_status(
             ui::accent_icon(),
         )),
     })
+}
+
+/// A tab or split pane row's marks, one per kind, named `{row}-work-{kind}`.
+/// The amber dot replaces them all when you are needed; `rest` (stopped or
+/// asleep) shows while nothing works, beside any service.
+fn work_status(
+    work: Work,
+    needs_you: bool,
+    reduce_motion: bool,
+    row: &str,
+    rest: Option<Div>,
+) -> Option<Div> {
+    if needs_you {
+        let name = format!("{row}-needs-you");
+        return expanded_agent_status(false, true, false, reduce_motion)
+            .map(|dot| dot.debug_selector(|| name));
+    }
+    let rest = rest.filter(|_| !work.any()).map(|mark| {
+        let name = format!("{row}-rest");
+        // Wrapped, so the mark keeps its own selector.
+        h_flex().flex_none().child(mark).debug_selector(|| name)
+    });
+    if !work.any() && work.services == 0 {
+        return rest;
+    }
+    let turn = expanded_agent_status(work.turn, false, false, reduce_motion).map(|spinner| {
+        let name = format!("{row}-work-turn");
+        spinner.debug_selector(|| name)
+    });
+    // One line high and wrapping: in a full row the marks that don't fit drop
+    // to a line nobody sees, last ones first, and the tooltip still says them.
+    Some(
+        h_flex()
+            .min_w_0()
+            .h(rems(12. / 16.))
+            .flex_wrap()
+            .overflow_hidden()
+            .gap(rems(2. / 16.))
+            .children(rest)
+            .children(turn)
+            .children(kind_marks(work, reduce_motion, row)),
+    )
+}
+
+/// The helpers and jobs marks (the icons of the composer's Helpers and Jobs
+/// chips, breathing while they run) and the still one of a service.
+pub(super) fn kind_marks(work: Work, reduce_motion: bool, row: &str) -> Vec<Div> {
+    [
+        (work.helpers, IconName::Users, "helpers", true),
+        (work.jobs, IconName::Activity, "jobs", true),
+        (work.services, IconName::Radio, "services", false),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(_, icon, kind, pending)| {
+        let name = format!("{row}-work-{kind}");
+        let color = if pending {
+            ui::accent_icon()
+        } else {
+            ui::muted()
+        };
+        let mark = h_flex()
+            .flex_none()
+            .size(rems(12. / 16.))
+            .items_center()
+            .justify_center()
+            .child(Icon::new(icon).xsmall().text_color(color))
+            .debug_selector(|| name);
+        if pending && !reduce_motion {
+            ui::pulse(mark)
+        } else {
+            mark
+        }
+    })
+    .collect()
+}
+
+/// What runs, in words: `Working · 1 agent · 2 jobs · 1 service running`;
+/// nothing at rest with no service.
+pub(super) fn work_text(work: Work, cx: &App) -> Option<String> {
+    let counted = |count: usize, one: &'static str, other: &'static str| {
+        (count > 0).then(|| {
+            let unit = language::text(cx, if count == 1 { one } else { other });
+            format!("{count} {unit}")
+        })
+    };
+    let parts: Vec<String> = [
+        work.any()
+            .then(|| language::text(cx, "workspace.work.working")),
+        counted(
+            work.helpers,
+            "workspace.work.agents.one",
+            "workspace.work.agents.other",
+        ),
+        counted(
+            work.jobs,
+            "workspace.work.jobs.one",
+            "workspace.work.jobs.other",
+        ),
+        counted(
+            work.services,
+            "workspace.work.services.one",
+            "workspace.work.services.other",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// A faint moon in the same slot: the session sleeps, with no agent of its
@@ -579,7 +699,7 @@ impl Workspace {
                             kind: focused.map_or(PaneKind::Agent, |p| p.kind),
                             shown,
                             pinned: tab.pinned,
-                            running: false,
+                            work: Work::default(),
                             needs_you: saved
                                 .layout
                                 .leaves()
@@ -606,7 +726,7 @@ impl Workspace {
                                 .map_or(PaneKind::Agent, |p| p.item.kind),
                             shown,
                             pinned: tab.pinned,
-                            running: self.tab_running(tab),
+                            work: self.tab_work(tab),
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
@@ -707,6 +827,7 @@ impl Workspace {
         let row = row
             .role(Role::Tab)
             .aria_label(tab.title.clone())
+            .when_some(work_text(tab.work, cx), |d, what| d.aria_description(what))
             .aria_selected(tab.shown)
             .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
             .cursor_pointer()
@@ -795,7 +916,7 @@ impl Workspace {
 
     /// A tab's kind icon in its state's tone.
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        let color = if tab.running && !tab.needs_you {
+        let color = if tab.work.any() && !tab.needs_you {
             ui::accent_icon()
         } else {
             tab.tone()

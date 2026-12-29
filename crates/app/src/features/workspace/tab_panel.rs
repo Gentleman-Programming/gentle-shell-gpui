@@ -1641,7 +1641,7 @@ pub(super) mod tests {
                     session_file: None,
                     conversation: 0,
                     title: "notes.md".into(),
-                    running: false,
+                    work: Default::default(),
                     needs_you: false,
                     asked: false,
                     done_unseen: false,

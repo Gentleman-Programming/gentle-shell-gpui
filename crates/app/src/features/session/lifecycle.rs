@@ -500,6 +500,7 @@ impl SessionView {
         self.activity.agents = None;
         self.activity.jobs.clear();
         self.activity.job_commands.clear();
+        self.activity.lifetimes.clear();
         self.activity.phase = None;
         self.todo.apply(Vec::new());
         self.session_name = None;
@@ -1046,6 +1047,7 @@ impl SessionView {
         self.expanded.clear();
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();
+        self.activity.lifetimes.clear();
         self.activity.phase = None;
         self.session_name = None;
         self.restored_title = None;

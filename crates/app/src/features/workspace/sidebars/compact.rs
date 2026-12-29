@@ -105,7 +105,10 @@ impl Workspace {
                 space.tooltip(cx)
             } else {
                 std::iter::once(space.tooltip(cx).to_string())
-                    .chain(tabs.iter().map(|tab| format!("· {}", tab.tooltip(cx))))
+                    .chain(
+                        tabs.iter()
+                            .map(|tab| format!("· {}", tab.title_tooltip(cx))),
+                    )
                     .collect::<Vec<_>>()
                     .join("\n")
                     .into()
@@ -212,7 +215,7 @@ impl Workspace {
                                     Some(id),
                                     pane.title.clone(),
                                     pane.item.kind,
-                                    pane.running,
+                                    pane.work,
                                     pane.needs_you,
                                     pane.done_unseen,
                                 ))
@@ -225,16 +228,19 @@ impl Workspace {
                             .map(|pane| {
                                 let needs_you = saved_needs_you(pane, cx);
                                 let title = saved_title(pane, cx);
-                                (None, title, pane.kind, false, needs_you, false)
+                                (None, title, pane.kind, Default::default(), needs_you, false)
                             })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, running, needs_you, done_unseen)) in
+                    for (leaf, (pane, title, kind, work, needs_you, done_unseen)) in
                         entries.into_iter().enumerate()
                     {
                         use gentle_core::tab_attention::{TabStatus, tab_status};
                         number += 1;
+                        let work: gentle_core::work::Work = work;
+                        let running = work.any();
+                        let what = super::work_text(work, cx);
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
                         let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
                         let color = match tab_status(needs_you, running, done_unseen) {
@@ -246,13 +252,17 @@ impl Workspace {
                             None if selected => ui::fg(),
                             None => ui::muted(),
                         };
-                        let tip: SharedString =
-                            format!("{} · {} · {}", space.name, number, title).into();
+                        let mut tip = format!("{} · {} · {}", space.name, number, title);
+                        if let Some(what) = &what {
+                            tip = format!("{tip} · {what}");
+                        }
+                        let tip: SharedString = tip.into();
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
                                 .role(Role::Tab)
                                 .aria_label(title)
+                                .when_some(what, |d, what| d.aria_description(what))
                                 .aria_selected(selected)
                                 .relative()
                                 .when(leaf == 0, |d| {
@@ -338,7 +348,7 @@ impl Workspace {
                             .child(number.to_string()),
                     )
                     .children(compact_agent_status(
-                        tab.running,
+                        tab.work.any(),
                         tab.needs_you,
                         tab.done_unseen,
                         cx.reduce_motion(),

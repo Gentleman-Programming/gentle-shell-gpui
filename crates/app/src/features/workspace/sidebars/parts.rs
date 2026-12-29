@@ -215,12 +215,22 @@ impl Workspace {
                 )
             })
             .child(Self::tab_icon(tab))
-            .child(self.tab_title(
-                tab,
-                ui::SIDEBAR_TEXT_SIZE,
-                if tab.shown { ui::fg() } else { ui::muted() },
-                cx,
-            ))
+            .child(
+                // Some of the name stays when the row is full of marks.
+                h_flex()
+                    .flex_1()
+                    .min_w(rems(24. / 16.))
+                    .debug_selector({
+                        let (space, index) = (tab.space, tab.index);
+                        move || format!("sidebar-tab-title-{space}-{index}")
+                    })
+                    .child(self.tab_title(
+                        tab,
+                        ui::SIDEBAR_TEXT_SIZE,
+                        if tab.shown { ui::fg() } else { ui::muted() },
+                        cx,
+                    )),
+            )
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })
@@ -250,6 +260,10 @@ impl Workspace {
             .child(
                 div()
                     .id(("sidebar-close-tab", id))
+                    .debug_selector({
+                        let (space, index) = (tab.space, tab.index);
+                        move || format!("sidebar-close-tab-{space}-{index}")
+                    })
                     .role(Role::Button)
                     .aria_label(close_tip.clone())
                     .flex_none()
@@ -299,7 +313,7 @@ impl Workspace {
                         Some(id),
                         pane.title.clone(),
                         pane.item.kind,
-                        pane.running,
+                        pane.work,
                         pane.needs_you,
                         pane.done_unseen,
                     ))
@@ -312,7 +326,7 @@ impl Workspace {
                 .map(|pane| {
                     let needs_you = saved_needs_you(pane, cx);
                     let title = saved_title(pane, cx);
-                    (None, title, pane.kind, false, needs_you, false)
+                    (None, title, pane.kind, Default::default(), needs_you, false)
                 })
                 .collect(),
         };
@@ -320,7 +334,9 @@ impl Workspace {
             .into_iter()
             .enumerate()
             .map(
-                |(index, (pane, title, kind, running, needs_you, done_unseen))| {
+                |(index, (pane, title, kind, work, needs_you, done_unseen))| {
+                    let work: gentle_core::work::Work = work;
+                    let running = work.any();
                     use gentle_core::tab_attention::{TabStatus, tab_status};
                     let selected = entry.shown && pane.is_some() && pane == entry.pane;
                     let status = tab_status(needs_you, running, done_unseen);
@@ -334,12 +350,22 @@ impl Workspace {
                         Some(TabStatus::DoneUnseen) => ui::success(),
                         None => ui::muted(),
                     };
+                    let name = format!("sidebar-split-{tab_id}-{index}");
+                    let rest = if failed {
+                        Some(failed_agent_status())
+                    } else {
+                        let done = status == Some(TabStatus::DoneUnseen);
+                        expanded_agent_status(false, false, done, cx.reduce_motion())
+                    };
                     h_flex()
                         .id(SharedString::from(format!(
                             "sidebar-split-{tab_id}-{index}"
                         )))
                         .role(Role::Tab)
                         .aria_label(title.clone())
+                        .when_some(super::work_text(work, cx), |d, what| {
+                            d.aria_description(what)
+                        })
                         .aria_selected(selected)
                         .relative()
                         .h(rems(ROW / 16.))
@@ -360,16 +386,13 @@ impl Workspace {
                                 .text_color(ui::fg())
                                 .child(title),
                         )
-                        .children(if failed {
-                            Some(failed_agent_status())
-                        } else {
-                            expanded_agent_status(
-                                running,
-                                needs_you,
-                                status == Some(TabStatus::DoneUnseen),
-                                cx.reduce_motion(),
-                            )
-                        })
+                        .children(super::work_status(
+                            work,
+                            needs_you,
+                            cx.reduce_motion(),
+                            &name,
+                            rest,
+                        ))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(pane) = pane {
                                 this.reveal_pane(pane, window, cx);
