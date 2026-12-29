@@ -2849,10 +2849,11 @@ mod tests {
         // so the watch, about to look at it perhaps, ends though the client
         // says nothing.
         let (near, far) = pair();
-        let (watched, cuts, thread) = watching(far.try_clone().unwrap(), false, long);
+        let (watched, cuts, thread) = watching(far, false, long);
         std::thread::sleep(tick * 3);
         watched.over();
-        assert!(far.read_timeout().unwrap().is_some());
+        // Asked of its own handle: on Windows a clone doesn't share it.
+        assert!(watched.client.read_timeout().unwrap().is_some());
         thread.join().unwrap();
         drop(near);
         assert_eq!(cut(&cuts, &watched), (0, None));
