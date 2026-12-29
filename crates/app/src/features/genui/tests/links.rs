@@ -299,18 +299,34 @@ fn the_side_panel_leaves_out_the_expanded_surface(cx: &mut TestAppContext) {
         tool_item("list", "checklist", json!({"items": ["Two"]})),
     ];
     cx.update(|cx| {
+        let owner = cx.new(|_| Empty).entity_id();
         let mut genui = GenUi::default();
         genui.set_root(&root, cx);
         genui.sync(&items, 0, true, cx);
         genui.pin("plan", true, None, cx);
         genui.set_expanded(Some("plan".into()), cx);
-        assert!(genui.render_pinned(cx).is_none(), "an empty panel");
+        assert!(
+            genui
+                .render_pinned(owner, Place::Beside, px(16.), cx)
+                .is_none(),
+            "an empty panel"
+        );
         genui.set_expanded(None, cx);
-        assert!(genui.render_pinned(cx).is_some(), "back with its surface");
+        assert!(
+            genui
+                .render_pinned(owner, Place::Beside, px(16.), cx)
+                .is_some(),
+            "back with its surface"
+        );
 
         genui.pin("list", true, None, cx);
         genui.set_expanded(Some("list".into()), cx);
-        assert!(genui.render_pinned(cx).is_some(), "the other one stays");
+        assert!(
+            genui
+                .render_pinned(owner, Place::Beside, px(16.), cx)
+                .is_some(),
+            "the other one stays"
+        );
         assert_eq!(genui.pins(), ["plan", "list"], "both still pinned");
     });
     let _ = std::fs::remove_dir_all(root);
