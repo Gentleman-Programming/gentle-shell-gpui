@@ -7,6 +7,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 // Unix only, as this whole file is (`#![cfg(unix)]` above).
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -4351,6 +4352,49 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
     turned_away(&get(&link, ""), "code");
 }
 
+/// A link isn't given once the gateway it was asked of stopped serving while
+/// Tailscale said its address, even with another serving since: that one
+/// doesn't know it.
+#[test]
+fn a_link_of_a_gateway_stopped_meanwhile_is_not_given() {
+    let scratch = Scratch::new("gwgone");
+    let (client, _) = serve_local(&scratch);
+    let up = free_port();
+    link_to(&client, up);
+    let (asked, answer) = (scratch.0.join("asked"), scratch.0.join("answer"));
+    let dir = scratch.0.display();
+    // Saying what Serve publishes waits until told to.
+    std::fs::write(
+        scratch.0.join("tailscale"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = serve ]; then : > '{dir}/asked'\n\
+             while [ ! -e '{dir}/answer' ]; do sleep 0.05; done; fi\ncat '{dir}'/\"$1\".json\n"
+        ),
+    )
+    .unwrap();
+    client.send(&relay::page_link("late", up, "/")).unwrap();
+    wait_for("asking Tailscale", Duration::from_secs(8), || {
+        asked.exists()
+    });
+    client.send(&relay::share_links(false)).unwrap();
+    client.send(&relay::share_links(true)).unwrap();
+    assert_eq!(links_of(&client)["on"], false);
+    assert_eq!(links_of(&client)["on"], true);
+    std::fs::write(&answer, "").unwrap();
+    let said = loop {
+        let message = plain::first_message(&client, Duration::from_secs(20)).expect("an answer");
+        if message["id"] == "late" {
+            break message;
+        }
+    };
+    assert_eq!(
+        said,
+        json!({"type": "error", "id": "late", "message":
+            "how links are shared changed while this one was being made: ask for it again"})
+    );
+    link_to(&client, up);
+}
+
 /// `gentle-shell-server link PORT [PATH]` prints a link's address, or says
 /// why there is none: sharing is off, nothing publishes it, or its port is
 /// never a page's. Neither it, `phone-url`, `status` nor the server's log
@@ -4371,6 +4415,19 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
     for bad in [&[][..], &["x"], &["70000"], &["5173", "/a", "/b"]] {
         refused(bad, usage);
     }
+    // Not text, which a path must be.
+    let output = scratch
+        .command("link")
+        .arg("5173")
+        .arg(std::ffi::OsStr::from_bytes(b"/\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(
+        text(&output.stderr),
+        format!("gentle-shell-server: {usage}\n")
+    );
 
     let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
@@ -4428,7 +4485,7 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
 /// carries it (an interim one and an upgrade's too): the rest is.
 #[test]
 fn a_page_s_answer_says_nothing_for_the_origin_the_others_share() {
-    let scratch = Scratch::new("gworigin");
+    let scratch = Scratch::new("gwwide");
     let (_client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
     let dropped = "NEL: {\"report_to\":\"x\",\"max_age\":9}\r\n\
@@ -4438,8 +4495,11 @@ fn a_page_s_answer_says_nothing_for_the_origin_the_others_share() {
          Critical-CH: Sec-CH-UA-Model\r\nSecure-Session-Registration: (ES256);path=\"r\"\r\n\
          Sec-Session-Registration: (ES256);path=\"r\"\r\n\
          Set-Cookie: __gentle_key=; Max-Age=0; Path=/\r\n\
-         set-cookie:  __gentle_target =this:1; Path=/\r\n";
-    let kept = "Set-Cookie: a=__gentle_key=1\r\nSet-Cookie: x__gentle_key=1\r\n\
+         set-cookie:  __gentle_target =this:1; Path=/\r\n\
+         Set-Cookie: =__gentle_key=x; Path=/\r\n\
+         Set-Cookie:  =  __gentle_target = this:1 ; Path=/\r\n";
+    let kept = "Set-Cookie: =a=__gentle_key\r\n\
+         Set-Cookie: a=__gentle_key=1\r\nSet-Cookie: x__gentle_key=1\r\n\
          Content-Security-Policy: default-src 'self'; report-uri /r; report-to x\r\n\
          Service-Worker-Allowed: /\r\n";
     let (listener, up) = bind_free();

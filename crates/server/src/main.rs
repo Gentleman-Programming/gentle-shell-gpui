@@ -200,7 +200,11 @@ fn run(command: &str) -> anyhow::Result<()> {
         "status" => service::status(&paths),
         "phone-url" => service::phone_url(&paths),
         "link" => {
-            let given = arguments();
+            // A path may come as bytes that are no text.
+            let given = std::env::args_os().skip(2).map(|given| given.into_string());
+            let given: Vec<String> = given
+                .collect::<Result<_, _>>()
+                .map_err(|_| anyhow::anyhow!(LINK_USAGE))?;
             let (port, path) = match given.as_slice() {
                 [port] => (port, "/"),
                 [port, path] => (port, path.as_str()),

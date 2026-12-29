@@ -2612,9 +2612,21 @@ impl Server {
             (on.gate.clone(), on.port, on.proxy.clone())
         };
         // Out of the lock: Tailscale may take its time.
-        gate.link(port, path, || {
+        let link = gate.link(port, path, || {
             crate::service::links_address(&proxy, gateway)
-        })
+        });
+        // Its links died with it if it was stopped meanwhile.
+        let serving = &self.web.lock().unwrap().gateway;
+        if !serving
+            .as_ref()
+            .is_some_and(|on| Arc::ptr_eq(&on.gate, &gate))
+        {
+            return Err(
+                "how links are shared changed while this one was being made: ask for it again"
+                    .into(),
+            );
+        }
+        link
     }
 
     /// Which ports of this machine the gateway never opens besides phone

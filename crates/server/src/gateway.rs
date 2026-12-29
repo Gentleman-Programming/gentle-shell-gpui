@@ -14,7 +14,8 @@
 //! - `GET /__gentle/open?code=<code>`: open the link [`Gate::link`] made
 //!   with that code ([`Links`]: once, within [`LINK_LIFE`], only the preview
 //!   and path it was made for; nothing else in the address counts). It
-//!   chooses that preview, kept in the
+//!   chooses that preview, its whole port and for as long as the browser
+//!   keeps its cookies, not only that path nor that minute, kept in the
 //!   cookie [`COOKIE`] (`<machine>:<port>:<signature>`, signed with the
 //!   gateway's key: [`Target::cookie`]), keeps the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
@@ -145,7 +146,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
 use pi_rpc::remote::proxy::WebProxy;
@@ -630,13 +631,25 @@ impl Bound {
     }
 }
 
+/// A moment on both clocks: what the machine has been awake for, which is all
+/// `Instant` counts on some systems, and the time of day, which anyone may
+/// set.
+type Moment = (Instant, SystemTime);
+
+/// This moment.
+fn now() -> Moment {
+    (Instant::now(), SystemTime::now())
+}
+
 /// A link made to be opened once.
 struct Link {
     /// What names it: 64 hex digits (256 random bits).
     code: String,
     target: Target,
     path: String,
-    until: Instant,
+    /// It is late once either clock gets here: a time of day set back never
+    /// makes it last longer.
+    until: Moment,
     spent: bool,
 }
 
@@ -648,7 +661,7 @@ struct Links(Mutex<VecDeque<Link>>);
 
 impl Links {
     /// Keep a link to `path` on `target`, made `now`; its code.
-    fn make(&self, target: Target, path: &str, now: Instant) -> Result<String> {
+    fn make(&self, target: Target, path: &str, now: Moment) -> Result<String> {
         let code = crate::local::token()?;
         let mut links = self.0.lock().unwrap();
         if links.len() == LINKS {
@@ -658,7 +671,7 @@ impl Links {
             code: code.clone(),
             target,
             path: path.to_string(),
-            until: now + LINK_LIFE,
+            until: (now.0 + LINK_LIFE, now.1 + LINK_LIFE),
             spent: false,
         });
         Ok(code)
@@ -667,12 +680,13 @@ impl Links {
     /// What the link with `code` opens at `now`, which spends it: nothing
     /// when it was spent or is late, unless the browser already `has` its
     /// target.
-    fn open(&self, code: &str, now: Instant, has: Option<&Target>) -> Option<(Target, String)> {
+    fn open(&self, code: &str, now: Moment, has: Option<&Target>) -> Option<(Target, String)> {
         let mut links = self.0.lock().unwrap();
         let link = links
             .iter_mut()
             .find(|link| web::same_secret(code, &link.code))?;
-        let opens = !std::mem::replace(&mut link.spent, true) && now < link.until;
+        let in_time = now.0 < link.until.0 && now.1 < link.until.1;
+        let opens = !std::mem::replace(&mut link.spent, true) && in_time;
         (opens || has == Some(&link.target)).then(|| (link.target.clone(), link.path.clone()))
     }
 }
@@ -718,7 +732,7 @@ impl Gate {
         let address = address()?;
         let code = self
             .links
-            .make(target, path, Instant::now())
+            .make(target, path, now())
             .map_err(|error| format!("could not make a link: {error:#}"))?;
         Ok(format!("{address}{OPEN}?code={code}"))
     }
@@ -1527,7 +1541,7 @@ fn open(request: &Request, gate: &Gate) -> Result<(Target, String), Refused> {
         .flatten();
     let (target, path) = request
         .query("code")
-        .and_then(|code| gate.links.open(code, Instant::now(), has.as_ref()))
+        .and_then(|code| gate.links.open(code, now(), has.as_ref()))
         .ok_or((Reason::Code, "not found".to_string()))?;
     gate.previewable(&target)?;
     Ok((target, path))
@@ -2065,7 +2079,12 @@ impl AnswerHead {
 /// other previews or the gateway: [`ORIGIN_WIDE`], or it sets one of the
 /// gateway's own cookies, which would shut the browser out.
 fn beyond_its_page(name: &str, value: &[u8]) -> bool {
-    let cookie = value.split(|byte| b"=;".contains(byte)).next();
+    let pair = value.split(|byte| *byte == b';').next();
+    let pair = pair.unwrap_or_default().trim_ascii();
+    // One without a name (`=value`) is sent back as its value alone, which
+    // may read as another's name and value.
+    let pair = pair.strip_prefix(b"=").unwrap_or(pair);
+    let cookie = pair.split(|byte| *byte == b'=').next();
     let cookie = cookie.unwrap_or_default().trim_ascii();
     ORIGIN_WIDE.contains(&name)
         || (name == "set-cookie"
@@ -2651,7 +2670,7 @@ mod tests {
             port,
         };
         let links = Links::default();
-        let now = Instant::now();
+        let now = super::now();
         let make = |path: &str| links.make(target(5173), path, now).unwrap();
         let page = |path: &str| Some((target(5173), path.to_string()));
 
@@ -2663,11 +2682,20 @@ mod tests {
         assert_eq!(links.open(&once, now, Some(&target(5173))), page("/a"));
 
         let (last, late) = (make("/b"), make("/c"));
-        let end = now + Duration::from_secs(60);
-        let before = end - Duration::from_millis(1);
+        let minute = Duration::from_secs(60);
+        let end = (now.0 + minute, now.1 + minute);
+        let tick = Duration::from_millis(1);
+        let before = (end.0 - tick, end.1 - tick);
         assert_eq!(links.open(&last, before, None), page("/b"));
         assert_eq!(links.open(&late, end, None), None);
         assert_eq!(links.open(&late, end, Some(&target(5173))), page("/c"));
+
+        // Asleep, only the time of day goes on.
+        assert_eq!(links.open(&make("/e"), (now.0, end.1), None), None);
+        // Set back, it doesn't make the link last longer, nor end sooner.
+        let back = now.1 - minute;
+        assert_eq!(links.open(&make("/f"), (end.0, back), None), None);
+        assert_eq!(links.open(&make("/g"), (before.0, back), None), page("/g"));
 
         let made: Vec<String> = (0..65).map(|_| make("/d")).collect();
         assert_eq!(links.open(&made[0], now, Some(&target(5173))), None);

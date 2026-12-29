@@ -476,17 +476,25 @@ pub fn link(paths: &Paths, port: u16, path: &str) -> Result<()> {
     })?;
     let id = "link";
     connection.send(&relay::page_link(id, port, path))?;
+    let message = answer_to(&connection, id, LINK_DEADLINE)
+        .ok_or_else(|| anyhow!("the server did not make a link"))?;
+    let Some(url) = message["url"].as_str() else {
+        bail!("{}", message["message"].as_str().unwrap_or("no link"));
+    };
+    println!("{url}");
+    Ok(())
+}
+
+/// The message that answers `id`, within `deadline` whatever else comes
+/// meanwhile.
+fn answer_to(connection: &Connection, id: &str, deadline: Duration) -> Option<serde_json::Value> {
+    let until = Instant::now() + deadline;
     loop {
-        let message = plain::first_message(&connection, LINK_DEADLINE)
-            .ok_or_else(|| anyhow!("the server did not make a link"))?;
-        if message["id"] != id {
-            continue;
+        let left = until.saturating_duration_since(Instant::now());
+        let message = plain::first_message(connection, left)?;
+        if message["id"] == id {
+            return Some(message);
         }
-        let Some(url) = message["url"].as_str() else {
-            bail!("{}", message["message"].as_str().unwrap_or("no link"));
-        };
-        println!("{url}");
-        return Ok(());
     }
 }
 
@@ -1154,6 +1162,36 @@ mod tests {
         assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
         assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
         assert!(!with(&[]));
+    }
+
+    /// Messages for others don't give the answer more time, nor are taken for
+    /// it.
+    #[test]
+    fn an_answer_is_waited_for_once_whatever_else_comes() {
+        use pi_rpc::remote::Stream;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        let client = Connection::plain(Stream::Tcp(near), "test".into()).unwrap();
+        let server = Connection::plain(Stream::Tcp(far), "test".into()).unwrap();
+
+        server.send(&json!({"type": "hosting"})).unwrap();
+        server.send(&json!({"id": "link", "url": "u"})).unwrap();
+        let answer = answer_to(&client, "link", Duration::from_secs(10)).unwrap();
+        assert_eq!(answer["url"], "u");
+
+        // One every 50 ms for 3 s, then it closes.
+        let others = std::thread::spawn(move || {
+            for _ in 0..60 {
+                let _ = server.send(&json!({"type": "sessions"}));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let asked = Instant::now();
+        assert_eq!(answer_to(&client, "link", Duration::from_millis(300)), None);
+        let waited = asked.elapsed();
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        others.join().unwrap();
     }
 
     fn options() -> Options {
