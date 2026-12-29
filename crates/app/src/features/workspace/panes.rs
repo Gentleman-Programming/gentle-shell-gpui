@@ -2,6 +2,25 @@
 
 use super::*;
 use crate::shared::language;
+use gentle_core::pane_split::SplitPlan;
+
+/// A saved remote relay terminal leaf waiting for its attach reply.
+struct PendingRemoteTerminal {
+    /// Its position among `SavedTab::layout`'s leaves.
+    leaf: usize,
+    machine: String,
+    id: String,
+    /// The machine's name, as its current listing gave it.
+    name: String,
+}
+
+/// What the saved tab's remote leaves need before the tab can build.
+enum RemoteRestore {
+    /// A machine has not reported its session or terminal listing yet.
+    Waiting,
+    /// Every listing has arrived; these terminals still attach first.
+    Ready(Vec<PendingRemoteTerminal>),
+}
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
@@ -161,6 +180,31 @@ impl Workspace {
                 .terminal_view()
                 .and_then(|view| view.read(cx).shell_cwd())
                 .unwrap_or_else(|| pane.cwd.clone()),
+        }
+    }
+
+    /// What `pane` is, as far as what a split beside it opens goes
+    /// ([`gentle_core::pane_split::plan`]).
+    fn split_facts(&self, pane: &Pane, cx: &App) -> gentle_core::pane_split::SplitFacts {
+        use crate::features::remote;
+        use gentle_core::pane_split::{RemoteSession, SplitFacts};
+        SplitFacts {
+            kind: split_kind(pane.item.kind),
+            cwd: self.pane_cwd(pane, cx),
+            file: pane.path.clone(),
+            remote_terminal: pane
+                .terminal_view()
+                .is_some_and(|view| view.read(cx).is_remote()),
+            remote_file: pane.machine_folder(cx).is_some(),
+            remote_session: pane.session.as_ref().and_then(|session| {
+                let session = session.read(cx);
+                let at = session.remote_session()?;
+                Some(RemoteSession {
+                    machine: at.machine.clone(),
+                    folder: remote::session_cwd(at, cx)
+                        .map(|cwd| cwd.to_string_lossy().into_owned()),
+                })
+            }),
         }
     }
 
@@ -679,24 +723,19 @@ impl Workspace {
         })
     }
 
-    pub(super) fn show_relay_terminal(
+    /// The relay terminal pane for `connection` in `machine`, replacing a
+    /// detached pane `replace` of the same terminal when it can reattach.
+    /// It is not placed in a tab; the caller decides where it goes.
+    fn install_relay_terminal(
         &mut self,
         machine: String,
         title: SharedString,
         connection: crate::features::remote::RelayTerminal,
-        beside: Option<PaneId>,
+        replace: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> PaneId {
         use crate::features::terminal::{TerminalEvent, TerminalView};
-        let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
-        if let Some((id, terminal)) = existing
-            && !terminal.can_reattach()
-        {
-            self.reveal_pane(id, window, cx);
-            return;
-        }
-        let replace = existing.map(|(id, _)| id);
         // Attach replays recent output, so start with an empty emulator.
         let terminal =
             cx.new(|cx| TerminalView::new_remote(machine, title, connection, window, cx));
@@ -756,6 +795,47 @@ impl Workspace {
             .unwrap()
             ._subscriptions
             .push(subscription);
+        id
+    }
+
+    /// The pane for a relay terminal attached to restore a saved tab: the
+    /// live pane following it, the detached pane taking the new connection,
+    /// else a new pane built in place (not placed in a tab yet).
+    fn attach_relay_terminal_pane(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        if let Some((id, terminal)) = self.relay_terminal_pane(&machine, connection.id(), cx) {
+            if !terminal.can_reattach() {
+                return id;
+            }
+            return self.install_relay_terminal(machine, title, connection, Some(id), window, cx);
+        }
+        self.install_relay_terminal(machine, title, connection, None, window, cx)
+    }
+
+    pub(super) fn show_relay_terminal(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
+        if let Some((id, terminal)) = existing
+            && !terminal.can_reattach()
+        {
+            self.reveal_pane(id, window, cx);
+            return;
+        }
+        let replace = existing.map(|(id, _)| id);
+        let id = self.install_relay_terminal(machine, title, connection, replace, window, cx);
         if replace.is_some() {
             self.reveal_pane(id, window, cx);
             return;
@@ -856,15 +936,10 @@ impl Workspace {
             let Some(at) = session.read(cx).remote_session() else {
                 return Some(None);
             };
-            let start =
-                remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|machine| {
-                    machine
-                        .sessions
-                        .iter()
-                        .find(|session| session.id == at.session)
-                        .and_then(|session| session.cwd.clone())
-                        .unwrap_or_else(home)
-                });
+            let start = remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|_| {
+                remote::session_cwd(at, cx)
+                    .map_or_else(home, |cwd| cwd.to_string_lossy().into_owned())
+            });
             return Some(Some((at.machine.clone(), start)));
         }
         let relay = pane.terminal_view();
@@ -907,6 +982,57 @@ impl Workspace {
         }
     }
 
+    /// A saved remote leaf (`saved.remote`): the existing pane following
+    /// that machine's session or terminal, else a pane attached by the saved
+    /// id when the machine's current listing has it. Missing and not-yet-
+    /// listed ids return `None` here; [`Self::pending_remote_terminals`]
+    /// keeps a tab unbuilt while a listing hasn't arrived and
+    /// [`Self::retry_waiting_restores`] retries it once it does.
+    fn restore_remote_pane(
+        &mut self,
+        saved: &SavedPane,
+        remote: &SavedRemotePane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        use crate::features::remote::RemoteListing;
+        match (&saved.kind, &remote.target) {
+            (PaneKind::Agent, MachineItem::Session(session)) => {
+                if let Some(pane) = self.remote_session_pane(&remote.machine, session, cx) {
+                    return Some(pane);
+                }
+                let RemoteListing::Found(at) =
+                    crate::features::remote::session_listing(&remote.machine, session, cx)
+                else {
+                    return None;
+                };
+                let cwd = saved.cwd.clone();
+                let session_view =
+                    cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx));
+                if let Some(title) = saved.title.clone() {
+                    session_view.update(cx, |session, cx| {
+                        session.set_restored_title(Some(title), cx)
+                    });
+                }
+                Some(self.agent_pane(session_view, cwd, None, window, cx))
+            }
+            (PaneKind::Terminal, MachineItem::Terminal(terminal)) => {
+                if let Some((pane, view)) = self.relay_terminal_pane(&remote.machine, terminal, cx)
+                    && !view.can_reattach()
+                {
+                    return Some(pane);
+                }
+                match crate::features::remote::terminal_listing(&remote.machine, terminal, cx) {
+                    RemoteListing::Found(_) => self
+                        .relay_terminal_pane(&remote.machine, terminal, cx)
+                        .map(|(pane, _)| pane),
+                    RemoteListing::Waiting | RemoteListing::Missing => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Pane `saved` of workspace `space`, in the folder it was saved in.
     /// When that folder is gone, an agent keeps it and says so (see
     /// `BackendStatus::FolderMissing`): its conversation never resumes
@@ -920,6 +1046,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        if let Some(remote) = saved.remote.as_deref() {
+            return self.restore_remote_pane(saved, remote, window, cx);
+        }
         let root = self.spaces[space].root.clone();
         let opened_in = |cx: &mut Context<Self>, window: &mut Window| {
             if saved.cwd.is_dir() {
@@ -1040,35 +1169,208 @@ impl Workspace {
         self.push_pane_tab(pane, window, cx);
     }
 
-    /// Build tab `tab_index` of workspace `space_index` if it is still an
-    /// unbuilt placeholder.
-    pub(super) fn ensure_tab_built(
+    /// Classify the saved remote leaves of `saved` before building: a leaf
+    /// whose machine hasn't reported its listing yet makes the tab wait, and
+    /// listed relay terminals wait for their attach. Missing ids are left to
+    /// [`Self::restore_remote_pane`] to drop only that leaf.
+    fn pending_remote_terminals(&self, saved: &SavedTab, cx: &App) -> RemoteRestore {
+        use crate::features::remote::RemoteListing;
+        let mut pending = Vec::new();
+        for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
+            let Some(remote) = pane.remote.as_deref() else {
+                continue;
+            };
+            match (&pane.kind, &remote.target) {
+                (PaneKind::Agent, MachineItem::Session(session)) => {
+                    if self
+                        .remote_session_pane(&remote.machine, session, cx)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        crate::features::remote::session_listing(&remote.machine, session, cx),
+                        RemoteListing::Waiting
+                    ) {
+                        return RemoteRestore::Waiting;
+                    }
+                }
+                (PaneKind::Terminal, MachineItem::Terminal(id)) => {
+                    if let Some((_, terminal)) = self.relay_terminal_pane(&remote.machine, id, cx)
+                        && !terminal.can_reattach()
+                    {
+                        continue;
+                    }
+                    match crate::features::remote::terminal_listing(&remote.machine, id, cx) {
+                        RemoteListing::Waiting => return RemoteRestore::Waiting,
+                        RemoteListing::Missing => {}
+                        RemoteListing::Found(name) => pending.push(PendingRemoteTerminal {
+                            leaf,
+                            machine: remote.machine.clone(),
+                            id: id.clone(),
+                            name,
+                        }),
+                    }
+                }
+                _ => {}
+            }
+        }
+        RemoteRestore::Ready(pending)
+    }
+
+    /// Attach the waiting remote terminals of saved tab `tab_id` in
+    /// `space_id` by id, then finish building that tab when they answer.
+    fn spawn_remote_terminal_restore(
         &mut self,
-        space_index: usize,
+        space_id: u64,
+        tab_id: usize,
+        saved: SavedTab,
+        pending: Vec<PendingRemoteTerminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::{self, StartTerminal};
+
+        let unavailable = language::text(cx, "workspace.machines.terminal_unavailable");
+        let label = language::text(cx, "workspace.pane_kind.terminal");
+        cx.spawn_in(window, async move |this, cx| {
+            let mut attached = Vec::new();
+            for pending in pending {
+                let target = match cx.update(|_, cx| remote::terminal_target(&pending.machine, cx))
+                {
+                    Ok(Some(target)) => target,
+                    _ => continue,
+                };
+                let start = StartTerminal::Attach(pending.id.clone());
+                let result = remote::start_terminal(target, start, unavailable.clone(), cx).await;
+                match result {
+                    Ok(connection) => {
+                        let title = format!("{} · {label}", pending.name);
+                        attached.push((pending.leaf, pending.machine, connection, title));
+                    }
+                    Err(why) => {
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            window.push_notification(Notification::warning(format!("{why:#}")), cx);
+                        });
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_restored_remote_tab(space_id, tab_id, &saved, attached, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The saved remote terminals attached: build their panes and finish the
+    /// saved tab with them in their saved places.
+    fn finish_restored_remote_tab(
+        &mut self,
+        space_id: u64,
+        tab_id: usize,
+        saved: &SavedTab,
+        attached: Vec<(
+            usize,
+            String,
+            crate::features::remote::RelayTerminal,
+            String,
+        )>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space_index) = self.spaces.iter().position(|space| space.id == space_id) else {
+            return;
+        };
+        self.spaces[space_index].pending_restores.remove(&tab_id);
+        self.spaces[space_index].waiting_restores.remove(&tab_id);
+        let Some(tab_index) = self.spaces[space_index]
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if self.spaces[space_index].tabs[tab_index]
+            .state
+            .unbuilt()
+            .is_none()
+        {
+            return;
+        }
+        let mut prebuilt = HashMap::new();
+        for (leaf, machine, connection, title) in attached {
+            let pane =
+                self.attach_relay_terminal_pane(machine, title.into(), connection, window, cx);
+            prebuilt.insert(leaf, pane);
+        }
+        self.finish_tab_build(space_index, tab_index, saved, prebuilt, window, cx);
+        self.finish_restored_build(space_index, tab_index, window, cx);
+    }
+
+    /// Finish a restored tab's build: when it is the tab on screen, focus,
+    /// start its agents and select its machine; save and redraw either way.
+    fn finish_restored_build(
+        &mut self,
+        space: usize,
         tab_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let saved = self
-            .spaces
-            .get(space_index)
-            .and_then(|space| space.tabs.get(tab_index))
-            .and_then(|tab| tab.state.unbuilt())
-            .cloned();
-        let Some(saved) = saved else {
-            return;
-        };
+        let shown = self.current == space
+            && self.spaces[space].active == tab_index
+            && self
+                .spaces
+                .get(space)
+                .and_then(|space| space.tabs.get(tab_index))
+                .is_some_and(|tab| tab.is_built());
+        if shown {
+            self.focus_active(window, cx);
+            self.start_shown(window, cx);
+            self.selected_machine = self.spaces[space]
+                .tabs
+                .get(tab_index)
+                .and_then(|tab| self.tab_machine(&tab.state, cx));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Build the saved tab's `PaneTree` with its panes in place, keeping its
+    /// saved focus. A leaf `restore_pane_in_space` (or `prebuilt`) cannot
+    /// restore is dropped; a tab whose leaves are all gone is not shown.
+    fn finish_tab_build(
+        &mut self,
+        space_index: usize,
+        tab_index: usize,
+        saved: &SavedTab,
+        mut prebuilt: HashMap<usize, PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let leaves = saved.layout.leaves();
         let mut built = Vec::new();
+        let mut leaf_index = 0usize;
         let tree = saved.layout.filter_map(&mut |pane: &SavedPane| {
-            let id = self.restore_pane_in_space(space_index, pane, window, cx);
+            let index = leaf_index;
+            leaf_index += 1;
+            let id = prebuilt
+                .remove(&index)
+                .or_else(|| self.restore_pane_in_space(space_index, pane, window, cx));
             built.push(id);
             id
         });
         let Some(tree) = tree else {
             // Nothing could be restored; keep the workspace empty if this
             // was its last tab, rather than silently launching another agent.
+            let tab_id = self.spaces[space_index]
+                .tabs
+                .get(tab_index)
+                .map(|tab| tab.id);
             self.spaces[space_index].tabs.remove(tab_index);
+            if let Some(tab_id) = tab_id {
+                self.spaces[space_index].pending_restores.remove(&tab_id);
+                self.spaces[space_index].waiting_restores.remove(&tab_id);
+            }
             tab_panel::after_removal(&mut self.spaces[space_index], tab_index);
             self.prune_tab_selection(cx);
             return;
@@ -1095,6 +1397,121 @@ impl Workspace {
         }
     }
 
+    /// Build tab `tab_index` of workspace `space_index` if it is still an
+    /// unbuilt placeholder; `false` while it waits for a remote terminal to
+    /// attach or for a machine's listing to arrive.
+    pub(super) fn ensure_tab_built(
+        &mut self,
+        space_index: usize,
+        tab_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = self
+            .spaces
+            .get(space_index)
+            .and_then(|space| space.tabs.get(tab_index))
+            .and_then(|tab| tab.state.unbuilt())
+            .cloned();
+        let Some(saved) = saved else {
+            return true;
+        };
+        let tab_id = self.spaces[space_index].tabs[tab_index].id;
+        if self.spaces[space_index].pending_restores.contains(&tab_id) {
+            return false;
+        }
+        match self.pending_remote_terminals(&saved, cx) {
+            RemoteRestore::Waiting => {
+                self.spaces[space_index].waiting_restores.insert(tab_id);
+                if self.spaces[space_index].restore_watch.is_none() {
+                    let watch = cx.observe_global_in::<crate::features::remote::Remote>(
+                        window,
+                        |this, window, cx| this.retry_waiting_restores(window, cx),
+                    );
+                    self.spaces[space_index].restore_watch = Some(watch);
+                }
+                return false;
+            }
+            RemoteRestore::Ready(pending) => {
+                self.spaces[space_index].waiting_restores.remove(&tab_id);
+                if !pending.is_empty() {
+                    self.spaces[space_index].pending_restores.insert(tab_id);
+                    let space_id = self.spaces[space_index].id;
+                    self.spawn_remote_terminal_restore(
+                        space_id, tab_id, saved, pending, window, cx,
+                    );
+                    return false;
+                }
+            }
+        }
+        self.finish_tab_build(space_index, tab_index, &saved, HashMap::new(), window, cx);
+        true
+    }
+
+    /// Retry the tabs waiting for a machine's session or terminal listing
+    /// when `Remote` changes; called on the global's observer.
+    pub(super) fn retry_waiting_restores(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .spaces
+            .iter()
+            .all(|space| space.waiting_restores.is_empty())
+        {
+            return;
+        }
+        let waiting: Vec<(usize, usize)> = self
+            .spaces
+            .iter()
+            .enumerate()
+            .flat_map(|(space, entry)| {
+                entry
+                    .waiting_restores
+                    .iter()
+                    .copied()
+                    .map(move |tab_id| (space, tab_id))
+            })
+            .collect();
+        for (space, tab_id) in waiting {
+            if !self
+                .spaces
+                .get(space)
+                .is_some_and(|entry| entry.waiting_restores.contains(&tab_id))
+            {
+                continue;
+            }
+            let Some(index) = self
+                .spaces
+                .get(space)
+                .and_then(|entry| entry.tabs.iter().position(|tab| tab.id == tab_id))
+            else {
+                if let Some(entry) = self.spaces.get_mut(space) {
+                    entry.waiting_restores.remove(&tab_id);
+                }
+                continue;
+            };
+            let was_active = self.current == space && self.spaces[space].active == index;
+            self.spaces[space].waiting_restores.remove(&tab_id);
+            let built = self.ensure_tab_built(space, index, window, cx);
+            let after = self
+                .spaces
+                .get(space)
+                .and_then(|entry| entry.tabs.iter().position(|tab| tab.id == tab_id));
+            match (after, built) {
+                (Some(index), true) => self.finish_restored_build(space, index, window, cx),
+                (None, _) => {
+                    if was_active && self.current == space {
+                        let active = self.spaces[space].active;
+                        self.activate(active, window, cx);
+                    } else {
+                        self.prune_tab_selection(cx);
+                        self.schedule_save(cx);
+                        cx.notify();
+                    }
+                }
+                (Some(_), false) => {}
+            }
+        }
+    }
+
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let space_index = self.current;
         let Some(space) = self.space_mut() else {
@@ -1116,7 +1533,9 @@ impl Workspace {
             {
                 break;
             }
-            self.ensure_tab_built(space_index, active, window, cx);
+            if !self.ensure_tab_built(space_index, active, window, cx) {
+                break;
+            }
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
@@ -1269,8 +1688,11 @@ impl Workspace {
     }
 
     /// Split the focused pane: with `what`, that kind and target; otherwise
-    /// the focused pane's kind in its folder (or on its file). `before`
-    /// places the new pane before the focused one (left or above).
+    /// what [`gentle_core::pane_split::plan`] says the focused pane splits
+    /// into: its own kind in its folder (or on its file) here, a new agent
+    /// session on the machine whose session it follows — never one of this
+    /// computer's — and nothing for another machine's terminal or file.
+    /// `before` places the new pane before the focused one (left or above).
     pub(super) fn split(
         &mut self,
         axis: SplitAxis,
@@ -1294,42 +1716,111 @@ impl Workspace {
         let (kind, target) = match what {
             Some(what) => what,
             None => {
-                let pane = &self.panes[&focused];
-                // The relay terminal's workspace folder is only for tab
-                // placement; another machine's diff has no file here.
-                if pane
-                    .terminal_view()
-                    .is_some_and(|view| view.read(cx).is_remote())
-                    || pane.machine_folder(cx).is_some()
-                {
+                let Some(pane) = self.panes.get(&focused) else {
                     return;
+                };
+                match gentle_core::pane_split::plan(&self.split_facts(pane, cx)) {
+                    SplitPlan::Nothing => return,
+                    SplitPlan::Remote { machine, folder } => {
+                        self.open_remote_agent_beside(
+                            &machine,
+                            &folder,
+                            SplitPlace {
+                                pane: focused,
+                                axis,
+                                before,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    SplitPlan::Local { kind, target } => (pane_kind(kind), target),
                 }
-                // Browser pages aren't created by duplicating an existing stage.
-                let kind = if pane.item.kind == PaneKind::Browser {
-                    PaneKind::Agent
-                } else {
-                    pane.item.kind
-                };
-                let target = match (kind, &pane.path) {
-                    (PaneKind::File, Some(path)) => path.clone(),
-                    _ => self.pane_cwd(pane, cx),
-                };
-                (kind, target)
             }
         };
         let Some(pane) = self.new_pane(kind, target, None, None, window, cx) else {
             return;
         };
-        let room = self
-            .pane_sizes(window)
-            .into_iter()
-            .find(|(id, ..)| *id == focused)
-            .is_none_or(|(_, w, h)| fits_split(axis, w, h));
-        if !room {
+        if !self.has_split_room(focused, axis, window) {
             self.push_pane_tab(pane, window, cx);
             return;
         }
         self.split_built_pane(focused, pane, axis, before, window, cx);
+    }
+
+    /// Whether pane `pane` of the shown tab can be split along `axis` and
+    /// leave each side usable.
+    fn has_split_room(&self, pane: PaneId, axis: SplitAxis, window: &Window) -> bool {
+        self.tab().is_some_and(|tab| tab.state.contains(&pane))
+            && self
+                .pane_sizes(window)
+                .into_iter()
+                .find(|(id, ..)| *id == pane)
+                .is_none_or(|(_, w, h)| fits_split(axis, w, h))
+    }
+
+    /// A new agent session on the machine whose key is `machine`, in
+    /// `folder` there, `place`d in the shown tab (or a tab of its own when
+    /// that pane is gone or has no room): its machine starts it and answers
+    /// with the session the new pane follows, or with why it couldn't,
+    /// which shows.
+    fn open_remote_agent_beside(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote;
+        let answer = remote::start_session(machine, folder, cx);
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = match answer {
+                Ok(answer) => answer
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(remote::NOT_CONNECTED.to_string())),
+                Err(why) => Err(why),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(session) => this.show_remote_agent(&machine, &session, place, window, cx),
+                Err(why) => window.push_notification(Notification::warning(why), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A pane of the shown workspace following the session `session` of the
+    /// machine whose key is `machine`: `place`d beside a pane of the shown
+    /// tab while that pane is there and there is room, else as a tab of its
+    /// own. Its machine gone meanwhile says why instead.
+    fn show_remote_agent(
+        &mut self,
+        machine: &str,
+        session: &str,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = match crate::features::remote::session_ref(machine, session, cx) {
+            Ok(at) => at,
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        // The tab's own folder here: the new pane's session runs on its own
+        // machine, in the folder asked for there.
+        let cwd = self.root();
+        let session = cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx));
+        let pane = self.agent_pane(session, cwd, None, window, cx);
+        if self.has_split_room(place.pane, place.axis, window) {
+            self.split_built_pane(place.pane, pane, place.axis, place.before, window, cx);
+        } else {
+            self.push_pane_tab(pane, window, cx);
+        }
     }
 
     pub(super) fn split_built_pane(
@@ -2240,6 +2731,43 @@ impl Workspace {
     }
 }
 
+/// Where a split puts the pane it opens: beside `pane` of the shown tab
+/// along `axis`, before it when `before`.
+#[derive(Clone, Copy)]
+struct SplitPlace {
+    pane: PaneId,
+    axis: SplitAxis,
+    before: bool,
+}
+
+/// `kind` as a split's rule ([`gentle_core::pane_split`]) names it.
+fn split_kind(kind: PaneKind) -> gentle_core::pane_split::SplitKind {
+    use gentle_core::pane_split::SplitKind;
+    match kind {
+        PaneKind::Agent => SplitKind::Agent,
+        PaneKind::Browser => SplitKind::Browser,
+        PaneKind::Terminal => SplitKind::Terminal,
+        PaneKind::File => SplitKind::File,
+        PaneKind::History => SplitKind::History,
+        PaneKind::Canvas => SplitKind::Canvas,
+        PaneKind::Tower => SplitKind::Tower,
+    }
+}
+
+/// The pane kind a split's rule ([`gentle_core::pane_split`]) opens here.
+fn pane_kind(kind: gentle_core::pane_split::SplitKind) -> PaneKind {
+    use gentle_core::pane_split::SplitKind;
+    match kind {
+        SplitKind::Agent => PaneKind::Agent,
+        SplitKind::Browser => PaneKind::Browser,
+        SplitKind::Terminal => PaneKind::Terminal,
+        SplitKind::File => PaneKind::File,
+        SplitKind::History => PaneKind::History,
+        SplitKind::Canvas => PaneKind::Canvas,
+        SplitKind::Tower => PaneKind::Tower,
+    }
+}
+
 /// The agents of a tab closed before it was built, never attached, end in
 /// this machine's server as a built tab's would (`SessionView::close_agent`).
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
@@ -2685,6 +3213,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    remote: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2948,6 +3477,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            remote: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2975,6 +3505,7 @@ mod tests {
             session: Some(conversation),
             served: None,
             title: None,
+            remote: None,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
