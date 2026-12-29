@@ -4173,7 +4173,13 @@ impl Server {
         // The exit of the agent it just lost is neither its failure
         // nor its end: its follower is of a generation it left.
         session.generation += 1;
-        session.work = Work::default();
+        // Until it ended it may still be on the one it was going to: an `open`
+        // of that one has to wait for it.
+        let switch = session.work.switch.take().filter(|_| process.is_some());
+        session.work = Work {
+            switch,
+            ..Work::default()
+        };
         // What it did, if anything, ends with its agent.
         session.running = false;
         session.background.clear();
@@ -4192,6 +4198,9 @@ impl Server {
         eprintln!("session {id}: hibernated");
         // Before a wake may start another agent on the same conversation.
         end(&process);
+        if let Some(session) = self.state.lock().unwrap().session(id) {
+            session.work.switch = None;
+        }
     }
 
     /// Delete the files sent to session `id`, unless the server still has it:
@@ -4368,6 +4377,8 @@ impl Server {
             // it may be on another conversation than the one asked for.
             let idle = leaving || session.current() == Activity::Idle;
             if files && idle && session.awake() && session.available() {
+                // Its window doesn't end while its agent does.
+                self.renew_close(session);
                 self.sleep(state, id);
                 continue;
             }
@@ -4385,11 +4396,7 @@ impl Server {
                 }
                 // Closed with `undo`: undone when the client attaches, which
                 // it has the whole window again to do.
-                if let Some((close, window)) = &mut session.closed {
-                    let (pending, cancelled) = mpsc::channel();
-                    *close = pending;
-                    self.close_later(id, cancelled, *window);
-                }
+                self.renew_close(session);
                 given = Some(id.clone());
                 if moves {
                     state.refresh(id);
@@ -5190,6 +5197,16 @@ impl Server {
         drop(state);
         self.ask_unfollowed();
         Ok(Some(wire::detached(session, "the client detached")))
+    }
+
+    /// Start the window of `session`'s close again, if it was closed with
+    /// `undo`.
+    fn renew_close(self: &Arc<Self>, session: &mut Session) {
+        if let Some((close, window)) = &mut session.closed {
+            let (pending, cancelled) = mpsc::channel();
+            *close = pending;
+            self.close_later(&session.id, cancelled, *window);
+        }
     }
 
     /// Stop session `id`'s agent once `after` passes, unless its close was

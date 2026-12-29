@@ -13716,6 +13716,53 @@ fn files_sent_to_a_session_on_its_way_elsewhere_outlive_an_open() {
     }
 }
 
+/// The one it goes to, opened while an open of the one it leaves ends its
+/// agent, waits for it: no second agent starts on that file meanwhile.
+#[test]
+fn a_target_opened_while_the_leaving_agent_ends_waits_for_it() {
+    let launch = relay::Launch::default();
+    for files in [true, false] {
+        let scratch = Scratch::new(&format!("onel{}", u8::from(files)));
+        std::fs::write(scratch.0.join("project/slow-stop"), "").unwrap();
+        let left = leaving(&scratch, 3);
+        if files {
+            attached(&left.client, &left.session);
+            saved_file(&left.client, &left.session);
+            detached(&left.client, &left.session);
+        }
+        let old = agent_pids(&scratch)[0].clone();
+        let (one, two) = (scratch.client(), scratch.client());
+        open_file(&one, &left.project, &launch, &left.file);
+        // Past what an open waits for the answer: it is ending.
+        std::thread::sleep(Duration::from_millis(1_300));
+        opened_file(&two, &left.project, &launch, &left.to);
+        assert!(!running(&old), "files: {files}, two agents");
+        next(&one, "opened");
+    }
+}
+
+/// The window of its close ends while an open puts it to sleep.
+#[test]
+fn a_close_window_that_ends_while_it_is_put_to_sleep_keeps_the_files() {
+    let scratch = Scratch::new("onew");
+    std::fs::write(scratch.0.join("project/slow-stop"), "").unwrap();
+    let (client, project, file) = conversation_project(&scratch);
+    let session = opened_file(&client, &project, &relay::Launch::default(), &file);
+    attached(&client, &session);
+    let sent = saved_file(&client, &session);
+    waiting_for_its_file(&scratch);
+    client.send(&relay::close_undoable(&session, 4)).unwrap();
+    let since = std::time::Instant::now();
+    detached(&client, &session);
+    // Late enough for the window to end within the second the agent takes, and
+    // early enough for a slow machine to ask before.
+    std::thread::sleep(Duration::from_millis(3_200).saturating_sub(since.elapsed()));
+    let again = opened_file(&client, &project, &chosen_launch(), &file);
+    attached(&client, &again);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(sent.exists(), "the files sent to it are gone");
+}
+
 /// Two sessions on a conversation, from before there was one agent for each:
 /// the one that isn't given ends, or sleeps when files sent to it would go
 /// with it, so one agent is left.
