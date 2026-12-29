@@ -100,6 +100,11 @@ fn the_island_opens_the_board_at_the_side(cx: &mut TestAppContext) {
     assert!(drawn(cx, "genui-card-ship"));
     assert!(!drawn(cx, "genui-item-a"));
 
+    // The list would stay at the side of the expanded board.
+    view.update(cx, |view, cx| {
+        view.genui.pin("list", false, None, cx);
+        cx.notify();
+    });
     // Expanded over the conversation, back, asked about and unpinned.
     click(cx, "genui-panel-expand");
     assert!(!drawn(cx, "todo-island-board"), "over the conversation");
@@ -112,6 +117,10 @@ fn the_island_opens_the_board_at_the_side(cx: &mut TestAppContext) {
         composer_text(&view, cx),
         "About the card “Ship” (ship) in the “Todos” board (app:todo-board): "
     );
+    view.update(cx, |view, cx| {
+        view.genui.pin("list", true, None, cx);
+        cx.notify();
+    });
     click(cx, "genui-unpin-app:todo-board");
     assert!(!drawn(cx, "genui-pinned-tab-app:todo-board"));
     assert!(drawn(cx, "genui-pinned-tab-list"));
