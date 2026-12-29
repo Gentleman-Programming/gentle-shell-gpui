@@ -135,6 +135,8 @@ pub(super) struct AddCard {
 pub(super) struct KanbanState {
     pub edits: Edits<Board>,
     pub selected: Option<String>,
+    /// The selected card's details show: a click opens them, a drag doesn't.
+    details: bool,
     pub drag: Option<CardDrag>,
     pub editor: Option<CardEditor>,
     pub adding: Option<AddCard>,
@@ -147,6 +149,7 @@ impl KanbanState {
         Self {
             edits: Edits::new(board),
             selected: None,
+            details: false,
             drag: None,
             editor: None,
             adding: None,
@@ -250,6 +253,7 @@ impl PanelView {
             if s.selected != id {
                 s.editor = None;
             }
+            s.details = id.is_some();
             s.selected = id;
         }
         cx.notify();
@@ -444,6 +448,7 @@ impl PanelView {
         });
         if let Some(s) = state(self) {
             s.selected = Some(id.to_string());
+            s.details = true;
             s.editor = Some(CardEditor {
                 card: id.to_string(),
                 title,
@@ -674,6 +679,8 @@ impl PanelView {
             self.glides.shift(&drag.card, held, to);
         }
         if let Some(s) = state(self) {
+            // An edit of it under way stays in sight.
+            s.details = s.editor.as_ref().is_some_and(|e| e.card == drag.card);
             s.selected = Some(drag.card);
         }
         self.dispatch_started(cx);
@@ -753,7 +760,7 @@ impl PanelView {
                                             "genui-column-starts-{}",
                                             column.id
                                         )))
-                                        .text_color(ui::accent())
+                                        .text_color(ui::accent_icon())
                                         .child(Icon::new(IconName::Bot).xsmall())
                                         .tooltip(move |window, cx| {
                                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())
@@ -1044,7 +1051,7 @@ impl PanelView {
     /// top-right corner.
     fn render_card_details(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.kanban()?;
-        if s.drag.as_ref().is_some_and(|d| d.moved) {
+        if !s.details || s.drag.as_ref().is_some_and(|d| d.moved) {
             return None;
         }
         let board = s.edits.working();
@@ -1053,6 +1060,7 @@ impl PanelView {
             .column(&card.column)
             .map_or(card.column.clone(), |c| c.label.clone());
         let panel = ui::island(cx)
+            .debug_selector(|| "genui-card-details".into())
             .absolute()
             .top_2()
             .right_2()

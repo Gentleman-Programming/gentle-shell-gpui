@@ -274,7 +274,11 @@ pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Act
         .debug_selector(|| "genui-pin".into())
         .ghost()
         .xsmall()
-        .text_color(if pinned { ui::accent() } else { ui::muted() })
+        .text_color(if pinned {
+            ui::accent_icon()
+        } else {
+            ui::muted()
+        })
         .icon(Icon::new(if pinned {
             IconName::PinOff
         } else {
