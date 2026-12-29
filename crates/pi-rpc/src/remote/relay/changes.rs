@@ -159,6 +159,14 @@ pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
         return std::os::unix::fs::symlink(fs::read_link(from)?, to);
     }
     if meta.is_dir() {
+        // Never more open than the original, and its owner can write in it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            let mode = meta.permissions().mode() & 0o777 | 0o700;
+            fs::DirBuilder::new().mode(mode).create(to)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
@@ -521,6 +529,35 @@ mod tests {
             assert_eq!(mode(&to).unwrap(), own);
             assert_eq!(fs::metadata(&to).unwrap().len(), 64 << 20);
             fs::remove_file(&to).unwrap();
+        }
+    }
+
+    /// A copied folder is never more open than the original, whose files may
+    /// count on it; its owner can always write into the copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_folder_is_never_more_open_than_the_original() {
+        let scratch = Scratch::new("private-folder");
+        let plain = scratch.0.join("plain");
+        fs::create_dir(&plain).unwrap();
+        let usual = mode(&plain).unwrap();
+        for own in [0o700, 0o750, 0o755, 0o500] {
+            let from = scratch.0.join(format!("{own:o}"));
+            fs::create_dir_all(from.join("inner")).unwrap();
+            fs::write(from.join("inner/a"), "a").unwrap();
+            for folder in [&from.join("inner"), &from] {
+                set_mode(folder, own);
+            }
+            let to = scratch.0.join(format!("{own:o} copy"));
+            copy_all(&from, &to).unwrap();
+            assert_eq!(fs::read_to_string(to.join("inner/a")).unwrap(), "a");
+            for folder in [&to.join("inner"), &to] {
+                assert_eq!(mode(folder).unwrap(), own & usual | 0o700, "{own:o}");
+            }
+            // So the scratch folder can be removed.
+            for folder in [&from, &from.join("inner")] {
+                set_mode(folder, 0o700);
+            }
         }
     }
 
