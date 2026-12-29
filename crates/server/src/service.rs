@@ -36,6 +36,10 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// How long the server may take to answer a client here.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long the server may take to make a link: it asks Tailscale twice, each
+/// up to 10 s.
+const LINK_DEADLINE: Duration = Duration::from_secs(30);
+
 /// What an SSH session sets to say "you are inside me". The server outlives
 /// whatever started it, which is often `stdio` run over SSH by another
 /// machine's Desktop, so it never keeps them: its sessions, local ones
@@ -406,7 +410,8 @@ pub fn status(paths: &Paths) -> Result<()> {
 /// command with the secret prefix, then the address to open on it; with a
 /// public host set, where the proxy forwards to and `https://<host>/<prefix>/`),
 /// or why it can't; then, while links are shared, where they open once
-/// `tailscale serve` publishes the gateway, else the command that does, or
+/// `tailscale serve` publishes the gateway (and `link`, which makes them),
+/// else the command that does, or
 /// why there is none: it doesn't serve, its route is unsafe, or what
 /// `tailscale serve` publishes can't be read; behind the owner's own proxy,
 /// what to forward ([`proxied_links`]). It fails when no server answers, and
@@ -448,32 +453,78 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         Some(gateway) if let Some(text) = proxied_links(&web.proxy, gateway.port) => {
             println!("{text}");
         }
-        Some(gateway) => match published_gateway(gateway.port) {
-            // No command: it could replace what already uses its port.
-            Err(error) => println!(
-                "Links to this machine's pages are not available: what Tailscale Serve publishes \
-                 on this machine can't be read ({error:#}), so neither their address nor a free HTTPS port for \
-                 them is known. Check Tailscale (`tailscale status`, `tailscale serve status`), \
-                 then run `gentle-shell-server phone-url` again."
+        Some(gateway) => match links_address(&web.proxy, gateway.port) {
+            Ok(url) => println!(
+                "Links to this machine's pages open at {url}. `gentle-shell-server link PORT \
+                 [PATH]` makes one."
             ),
-            Ok(route) => match (route.url(), route.command(gateway.port)) {
-                (Some(url), _) => println!("Links to this machine's pages open at {url}."),
-                (None, Some(command)) => println!(
-                    "For links to this machine's pages (what your projects and agents serve), \
-                     run this once too:\n  {command}"
-                ),
-                (None, None) => println!(
-                    "Links to this machine's pages are not available: Tailscale Serve reaches \
-                     the gateway they open through by a route that isn't its alone over private HTTPS (another path on its port, \
-                     plain HTTP, Funnel or a foreground `tailscale serve`), or its configuration \
-                     can't be read. Look for it in `tailscale serve status`, turn it off \
-                     (`tailscale serve --https=<port> off`), then run `gentle-shell-server \
-                     phone-url` again."
-                ),
-            },
+            Err(why) => println!("{why}"),
         },
     }
     Ok(())
+}
+
+/// `link`: the address that opens `path` on what this machine serves on
+/// `port`, on another device of its owner's, once and within a minute; or
+/// why there is none. It fails when no server answers, and never starts one.
+pub fn link(paths: &Paths, port: u16, path: &str) -> Result<()> {
+    let connection = connect(paths).map_err(|error| {
+        anyhow!(
+            "no server runs here ({error:#}); `gentle-shell-server start --web --web-gateway` \
+             starts one that shares links"
+        )
+    })?;
+    let id = "link";
+    connection.send(&relay::page_link(id, port, path))?;
+    loop {
+        let message = plain::first_message(&connection, LINK_DEADLINE)
+            .ok_or_else(|| anyhow!("the server did not make a link"))?;
+        if message["id"] != id {
+            continue;
+        }
+        let Some(url) = message["url"].as_str() else {
+            bail!("{}", message["message"].as_str().unwrap_or("no link"));
+        };
+        println!("{url}");
+        return Ok(());
+    }
+}
+
+/// Where links open for the owner's other devices, the gateway on `port`
+/// behind `proxy`: its public host for links, else where `tailscale serve`
+/// publishes it; without either, what to do for it.
+pub(crate) fn links_address(proxy: &WebProxy, port: u16) -> Result<String, String> {
+    if let Some(host) = &proxy.gateway_host {
+        return Ok(format!("https://{host}"));
+    }
+    if let Some(needs) = proxied_links(proxy, port) {
+        return Err(needs);
+    }
+    // No command: it could replace what already uses its port.
+    let route = published_gateway(port).map_err(|error| {
+        format!(
+            "Links to this machine's pages are not available: what Tailscale Serve publishes \
+             on this machine can't be read ({error:#}), so neither their address nor a free HTTPS port for \
+             them is known. Check Tailscale (`tailscale status`, `tailscale serve status`), \
+             then run `gentle-shell-server phone-url` again."
+        )
+    })?;
+    match (route.url(), route.command(port)) {
+        (Some(url), _) => Ok(url),
+        (None, Some(command)) => Err(format!(
+            "For links to this machine's pages (what your projects and agents serve), \
+             run this once too:\n  {command}"
+        )),
+        (None, None) => Err(
+            "Links to this machine's pages are not available: Tailscale Serve reaches \
+             the gateway they open through by a route that isn't its alone over private HTTPS (another path on its port, \
+             plain HTTP, Funnel or a foreground `tailscale serve`), or its configuration \
+             can't be read. Look for it in `tailscale serve status`, turn it off \
+             (`tailscale serve --https=<port> off`), then run `gentle-shell-server \
+             phone-url` again."
+                .into(),
+        ),
+    }
 }
 
 /// What `phone-url` says of links behind the owner's own `proxy`, the gateway
@@ -500,7 +551,8 @@ fn proxied_links(proxy: &WebProxy, port: u16) -> Option<String> {
     ));
     Some(format!(
         "For links to this machine's pages, forward https://{host}/ on your reverse proxy to \
-         http://{behind}/ too. They open at https://{host}/ through your proxy."
+         http://{behind}/ too. They open at https://{host}/ through your proxy; \
+         `gentle-shell-server link PORT [PATH]` makes one."
     ))
 }
 
@@ -1718,7 +1770,7 @@ mod tests {
             Some(format!(
                 "For links to this machine's pages, forward https://links.example.com/ on your \
                  reverse proxy to http://{to}/ too. They open at https://links.example.com/ \
-                 through your proxy."
+                 through your proxy; `gentle-shell-server link PORT [PATH]` makes one."
             ))
         };
         let own = named("X-Email", Some("links.example.com"));

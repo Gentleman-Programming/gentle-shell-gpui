@@ -2592,6 +2592,31 @@ impl Server {
         None
     }
 
+    /// The public address that opens `path` on what this machine serves on
+    /// `port`, once and within a minute ([`gateway::Gate::link`]); why there
+    /// is none.
+    fn page_link(&self, port: u16, path: &str) -> Result<String, String> {
+        let (gate, gateway, proxy) = {
+            let web = self.web.lock().unwrap();
+            let Some(on) = &web.gateway else {
+                return Err(match &web.gateway_error {
+                    Some(why) => {
+                        format!("Links to this machine's pages are not available: {why}")
+                    }
+                    None => "links aren't shared from this machine: start its server with \
+                             --web-gateway, or switch on Share links between my devices in \
+                             Gentle Shell Desktop under Configuration > Remote access"
+                        .into(),
+                });
+            };
+            (on.gate.clone(), on.port, on.proxy.clone())
+        };
+        // Out of the lock: Tailscale may take its time.
+        gate.link(port, path, || {
+            crate::service::links_address(&proxy, gateway)
+        })
+    }
+
     /// Which ports of this machine the gateway never opens besides phone
     /// access's and its own ([`own_port`]), asked at each request: another
     /// may be one since.
@@ -3594,6 +3619,19 @@ impl Server {
                 // Every local client hears the `hosting` that follows.
                 self.change_web(enabled, port, proxy, links);
                 Ok(None)
+            }
+            // On a thread of its own: Tailscale is asked where it opens.
+            DeviceMessage::PageLink { id, port, path } => {
+                only_here("get a link to this machine's pages")?;
+                let server = self.clone();
+                self.answer_apart(number, "page-link", move |_| {
+                    match server.page_link(port, &path) {
+                        Ok(url) => wire::page_link_made(&id, &url),
+                        Err(why) => wire::error(&wire::page_link(&id, port, &path), &why),
+                    }
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not make a link: {error}")))
             }
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
@@ -7085,7 +7123,8 @@ mod tests {
         }
     }
 
-    /// Phone access's proxy settings are this machine's programs' alone: a
+    /// Phone access's proxy settings, and links to this machine's pages, are
+    /// this machine's programs' alone: a
     /// paired device or anyone over the tailnet, the owner included, is
     /// refused and nothing changes or is saved.
     #[cfg(unix)]
@@ -7108,6 +7147,13 @@ mod tests {
                 plain::first_message(&client, HELLO_DEADLINE).unwrap(),
                 json!({"type":"error", "id":"w1",
                     "message":"only a client on this machine may switch phone access"}),
+                "{via:?}"
+            );
+            client.send(&wire::page_link("l1", 5173, "/")).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"l1", "message":
+                    "only a client on this machine may get a link to this machine's pages"}),
                 "{via:?}"
             );
             drop(client);

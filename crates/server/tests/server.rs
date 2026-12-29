@@ -11636,7 +11636,8 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         String::from_utf8_lossy(&url.stdout),
         format!(
             "{phone_lines}\
-             Links to this machine's pages open at https://box.tail1234.ts.net:9443.\n"
+             Links to this machine's pages open at https://box.tail1234.ts.net:9443. \
+             `gentle-shell-server link PORT [PATH]` makes one.\n"
         )
     );
     // Its suggested HTTPS port serving something else: the next one free,

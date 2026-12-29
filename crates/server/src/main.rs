@@ -26,6 +26,7 @@
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
 //! gentle-shell-server phone-url          how the phone reaches this machine and its pages
+//! gentle-shell-server link PORT [PATH]   a link to a page this machine serves
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -86,6 +87,11 @@ Commands:
              this machine's pages open, or what to do to publish them, or
              why they aren't available; or why the phone can't reach this
              machine
+  link PORT [PATH]
+             Print a link that opens, on another device of yours, what this
+             machine serves on PORT (at PATH, / by default); it opens once,
+             within a minute; or why there is none: links aren't shared or
+             published, or the port is one of this machine's own services
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -150,6 +156,8 @@ Desktop under Configuration > Remote access > Machines with ssh://user@host,
 or tailscale://host with --tailnet.
 ";
 
+const LINK_USAGE: &str = "usage: gentle-shell-server link PORT [PATH]";
+
 fn main() -> ExitCode {
     let command = std::env::args().nth(1).unwrap_or_default();
     let result = match command.as_str() {
@@ -191,6 +199,16 @@ fn run(command: &str) -> anyhow::Result<()> {
         "stop" => service::stop(&paths),
         "status" => service::status(&paths),
         "phone-url" => service::phone_url(&paths),
+        "link" => {
+            let given = arguments();
+            let (port, path) = match given.as_slice() {
+                [port] => (port, "/"),
+                [port, path] => (port, path.as_str()),
+                _ => anyhow::bail!(LINK_USAGE),
+            };
+            let port = port.parse().map_err(|_| anyhow::anyhow!(LINK_USAGE))?;
+            service::link(&paths, port, path)
+        }
         "stdio" => bridge::stdio(&paths),
         "list" => match arguments().as_slice() {
             [] => service::list(&paths, false),

@@ -196,6 +196,10 @@
 //!   answered `hosting`, whose `web` is [`WebStatus`], with how the preview
 //!   gateway beside it stands (`gateway`: `{"enabled","port","on","error"}`,
 //!   [`GatewayStatus`]; left out by servers from before it).
+//!   `{"type":"page_link","id":"…","port":5173,"path":"/docs"}` (`path`
+//!   optional, `/` without it) makes a link that opens that page once,
+//!   within a minute, answered `page_link` with its `url`, or `error` with
+//!   why there is none.
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -696,6 +700,12 @@ pub enum DeviceMessage {
         reach: String,
     },
     Devices,
+    /// Make a link to `path` on what this machine serves on `port`.
+    PageLink {
+        id: String,
+        port: u16,
+        path: String,
+    },
     Revoke {
         key: String,
     },
@@ -2376,6 +2386,17 @@ impl DeviceMessage {
                     Some(on) => Some(on.as_bool().ok_or("shareLinks must be true or false")?),
                 },
             },
+            "page_link" => Self::PageLink {
+                id: id(message, "id")?,
+                port: message["port"]
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .ok_or("port must be a port number")?,
+                path: match &message["path"] {
+                    Value::Null => "/".into(),
+                    path => path.as_str().ok_or("path must be text")?.to_string(),
+                },
+            },
             "make_host" => Self::MakeHost {
                 machines: machine_entries(message)?,
             },
@@ -3118,6 +3139,12 @@ pub fn share_links(on: bool) -> Value {
     json!({"type": "web", "shareLinks": on})
 }
 
+/// `page_link`, to a server: make a link to `path` on what its machine
+/// serves on `port`.
+pub fn page_link(id: &str, port: u16, path: &str) -> Value {
+    json!({"type": "page_link", "id": id, "port": port, "path": path})
+}
+
 /// `notify`, to a server: how its notification channels stand.
 pub fn notify() -> Value {
     json!({"type": "notify"})
@@ -3296,6 +3323,11 @@ pub fn parse_machine_list(message: &Value) -> Option<MachineList> {
 /// `pairing`, from a server: the link for `pair` `id`.
 pub fn pairing(id: &str, link: &str) -> Value {
     json!({"type": "pairing", "id": id, "link": link})
+}
+
+/// `page_link`, from a server: the address of the link asked for as `id`.
+pub fn page_link_made(id: &str, url: &str) -> Value {
+    json!({"type": "page_link", "id": id, "url": url})
 }
 
 /// `devices`, from a server: its paired devices, oldest first.
@@ -3895,6 +3927,16 @@ mod tests {
                 }) if read == on
             ));
         }
+        // A link to a page, at its root unless told.
+        for (asked, at) in [
+            (page_link("l1", 5173, "/docs"), "/docs"),
+            (json!({"type": "page_link", "id": "l1", "port": 5173}), "/"),
+        ] {
+            assert!(matches!(
+                DeviceMessage::parse(&asked),
+                Ok(DeviceMessage::PageLink { id, port: 5173, path }) if id == "l1" && path == at
+            ));
+        }
         // Behind the owner's own proxy, checked as it is read.
         let proxy = super::super::proxy::WebProxy {
             identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
@@ -3921,6 +3963,10 @@ mod tests {
             json!({"type": "web", "port": 0}),
             json!({"type": "web", "port": 70000}),
             json!({"type": "web", "shareLinks": 1}),
+            json!({"type": "page_link", "port": 5173}),
+            json!({"type": "page_link", "id": "l1"}),
+            json!({"type": "page_link", "id": "l1", "port": 70000}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "path": 1}),
         ] {
             assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
         }
