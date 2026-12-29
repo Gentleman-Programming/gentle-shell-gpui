@@ -763,10 +763,21 @@ pub fn expansion(text: &str, n: usize, pasted: &[PastedText]) -> Option<String> 
         let t = t.trim_start();
         t.starts_with('!') || t.starts_with('/')
     };
-    // As sending reads them: trimmed, then expanded (and the agent never
-    // sees the whitespace at the ends).
+    // As sending reads them: trimmed, then expanded. Whitespace at the ends
+    // of the whole message is left out of the comparison: sending trims it
+    // from anything typed, and copied text nearly always ends in a newline.
     let same = expand(text.trim(), pasted).trim() == expand(out.trim(), &rest).trim();
-    (same && command(text) == command(&out)).then_some(out)
+    // No token appears where the paste meets its chip's neighbours, not even
+    // one that names no paste yet (the next one attached would fill it):
+    // only the paste's own tokens go.
+    let count = |t: &str, kind| find_tokens(t, kind).len();
+    let own = find_tokens(text, Kind::Pasted)
+        .iter()
+        .filter(|&&(_, number)| number == n)
+        .count();
+    let tokens_kept = count(&out, Kind::Pasted) + own == count(text, Kind::Pasted)
+        && count(&out, Kind::Image) == count(text, Kind::Image);
+    (same && tokens_kept && command(text) == command(&out)).then_some(out)
 }
 
 /// `text` with every token of paste `n` (of `count` attached) replaced by
@@ -868,6 +879,12 @@ mod tests {
         assert_eq!(
             expansion("[Pasted text #1] literal [Pasted text #9]", 1, &pasted[..1]).as_deref(),
             Some(format!("{lines} literal [Pasted text #9]").as_str())
+        );
+        let ahead = [paste(&format!("{lines}x[Pasted text #")), pasted[1].clone()];
+        assert_eq!(
+            expansion("[Pasted text #1]2] [Pasted text #2]", 1, &ahead),
+            None,
+            "a token that names no paste yet is still a new token"
         );
         assert_eq!(expansion(text, 3, &pasted), None, "no such paste");
     }
