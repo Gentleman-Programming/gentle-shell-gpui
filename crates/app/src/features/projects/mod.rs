@@ -3,9 +3,11 @@
 //! follow the Files tree's: chevron, indentation, icon, truncated label,
 //! hover and selection, and an inline name field for adding and renaming.
 
+pub mod notes_dialog;
 mod store;
-pub use store::Store;
+pub use store::{Status, Store};
 
+use notes_dialog::{NotesDialog, NotesDialogEvent};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -13,8 +15,9 @@ use gentle_core::projects::{self, Project};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -58,6 +61,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum ProjectsEvent {
     /// Open a project's folder in the workspace ("Open folder").
     OpenFolder(PathBuf),
+    /// Show this image of a note (PNG bytes) in the workspace's image pane.
+    OpenImage(Vec<u8>),
 }
 
 /// What the inline name field edits: a node's name, or a new node under
@@ -88,6 +93,10 @@ enum Item {
 struct Row {
     item: Item,
     depth: usize,
+    /// The node's status; `None` when none is set (or it is the draft).
+    status: Option<Status>,
+    /// Whether a note worth marking is saved on the node.
+    has_note: bool,
 }
 
 impl Row {
@@ -97,6 +106,12 @@ impl Row {
             Item::Draft { .. } => None,
         }
     }
+}
+
+/// The Notes dialog open over the pane.
+struct Notes {
+    view: Entity<NotesDialog>,
+    _subscription: Subscription,
 }
 
 pub struct ProjectsView {
@@ -111,6 +126,7 @@ pub struct ProjectsView {
     /// The visible tree, flattened; rebuilt when the tree or expansion change.
     rows: Vec<Row>,
     editing: Option<Editing>,
+    notes: Option<Notes>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -133,6 +149,7 @@ impl ProjectsView {
             selected: None,
             rows: Vec::new(),
             editing: None,
+            notes: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
         };
@@ -170,6 +187,8 @@ impl ProjectsView {
         let draft = |depth, is_project| Row {
             item: Item::Draft { is_project },
             depth,
+            status: None,
+            has_note: false,
         };
         let mut rows = Vec::new();
         if new == Some(None) {
@@ -185,6 +204,8 @@ impl ProjectsView {
             rows.push(Row {
                 item: Item::Node(node),
                 depth,
+                status: None,
+                has_note: false,
             });
             if new == Some(Some(id)) {
                 pending = Some(depth + 1);
@@ -192,6 +213,16 @@ impl ProjectsView {
         }
         if let Some(at) = pending {
             rows.push(draft(at, false));
+        }
+        // Each node's status and whether it has a note, read with the tree.
+        if let Some(store) = self.store.as_ref() {
+            for row in &mut rows {
+                let Some(id) = row.id() else {
+                    continue;
+                };
+                row.status = store.status(id).ok().flatten();
+                row.has_note = store.has_note(id).unwrap_or(false);
+            }
         }
         self.rows = rows;
     }
@@ -374,6 +405,86 @@ impl ProjectsView {
             return;
         }
         self.reload(cx);
+    }
+
+    /// Set the status of the node `id` (a status dot's click); a failed
+    /// write changes nothing.
+    pub fn set_status(&mut self, id: i64, status: Status, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if store.set_status(id, status).is_err() {
+            return;
+        }
+        self.reload(cx);
+    }
+
+    /// The Notes dialog of the visible node `id`, over the pane, showing its
+    /// saved note; it replaces one already open.
+    pub fn open_notes(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self.row_of(id) else {
+            return;
+        };
+        let title = node.name.clone();
+        let Some((text, images)) = self.store.as_ref().and_then(|store| {
+            let note = store.note(id).ok()?;
+            Some((
+                note.text,
+                note.images.into_iter().map(|image| image.data).collect(),
+            ))
+        }) else {
+            return;
+        };
+        self.close_notes(cx);
+        let view = cx.new(|cx| NotesDialog::new(title, text, images, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &NotesDialogEvent, window, cx| match event {
+                NotesDialogEvent::Save { text, images } => {
+                    this.save_notes(id, text.clone(), images.clone(), window, cx)
+                }
+                NotesDialogEvent::Cancel => this.close_notes(cx),
+                NotesDialogEvent::OpenImage(bytes) => {
+                    cx.emit(ProjectsEvent::OpenImage(bytes.clone()))
+                }
+            },
+        );
+        self.notes = Some(Notes {
+            view,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Save what the dialog hands over as the note of `id`, then close it. A
+    /// failed save says why and keeps the dialog open.
+    fn save_notes(
+        &mut self,
+        id: i64,
+        text: String,
+        images: Vec<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if let Err(error) = store.save_note(id, &text, &images) {
+            let reason =
+                language::text(cx, "projects.notes.save_failed").replace("{}", &error.to_string());
+            window.push_notification(Notification::error(reason), cx);
+            return;
+        }
+        self.close_notes(cx);
+        self.reload(cx);
+    }
+
+    /// Close the Notes dialog, keeping nothing of what was typed.
+    fn close_notes(&mut self, cx: &mut Context<Self>) {
+        if self.notes.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// The folder picker for the selected project, as the Files header's
@@ -623,6 +734,7 @@ impl ProjectsView {
         }
         let menu_id = id;
         shell
+            .child(self.render_status(id, row.status, cx))
             .child(
                 div()
                     .flex_1()
@@ -646,6 +758,67 @@ impl ProjectsView {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_row(id, event.click_count(), window, cx)
             }))
+            .child(self.render_notes(id, row.has_note, cx))
+    }
+
+    /// The four status dots of the node `id`: a radio group, the set one
+    /// filled; a click sets that status.
+    fn render_status(&self, id: i64, status: Option<Status>, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .id(SharedString::from(format!("projects-status-group-{id}")))
+            .role(Role::RadioGroup)
+            .flex_none()
+            .gap(px(3.))
+            .children(Status::all().map(|candidate| {
+                let set = status == Some(candidate);
+                let name = status_key(candidate);
+                div()
+                    .id(SharedString::from(format!(
+                        "projects-status-{id}-{}",
+                        candidate.as_str()
+                    )))
+                    .debug_selector(move || format!("projects-status-{id}-{}", candidate.as_str()))
+                    .role(Role::RadioButton)
+                    .aria_toggled(if set { Toggled::True } else { Toggled::False })
+                    .size(rems(11. / 16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| status_tooltip(name, window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_status(id, candidate, cx)))
+                    .child(
+                        div()
+                            .size(rems(7. / 16.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if set { ui::accent() } else { ui::muted() })
+                            .when(set, |dot| dot.bg(ui::accent())),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// The row's Notes chip, marked (accented) when the node has a note; it
+    /// opens the note's dialog.
+    fn render_notes(&self, id: i64, has_note: bool, cx: &mut Context<Self>) -> AnyElement {
+        let key = if has_note {
+            "projects.notes.has_note"
+        } else {
+            "projects.notes.open"
+        };
+        div()
+            .id(SharedString::from(format!("projects-notes-chip-{id}")))
+            .debug_selector(move || format!("projects-notes-chip-{id}"))
+            .flex_none()
+            .cursor_pointer()
+            .tooltip(move |window, cx| ui::tooltip(language::text(cx, key)).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_notes(id, window, cx)))
+            .child(ui::chip(
+                language::text(cx, "projects.notes.open"),
+                if has_note { ui::accent() } else { ui::muted() },
+            ))
+            .into_any_element()
     }
 
     /// The inline name field of the edit in progress.
@@ -777,9 +950,35 @@ impl Render for ProjectsView {
         v_flex()
             .size_full()
             .min_h_0()
+            .relative()
             .child(header)
             .child(self.render_tree(cx))
+            // Over the pane: the Notes dialog of the row it was opened from.
+            .children(self.notes.as_ref().map(|notes| notes.view.clone()))
             .into_any_element()
+    }
+}
+
+/// The tooltip of a status dot: its status's name, as the Files tree's
+/// header buttons show theirs.
+fn status_tooltip(key: &'static str, window: &mut Window, cx: &mut App) -> AnyView {
+    #[cfg(test)]
+    TOOLTIPS_BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ui::tooltip(language::text(cx, key)).build(window, cx)
+}
+
+/// How many status tooltips the tree was asked to build (tests: one per
+/// dot the pointer rests on).
+#[cfg(test)]
+static TOOLTIPS_BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The tooltip key of each status dot.
+fn status_key(status: Status) -> &'static str {
+    match status {
+        Status::NotStarted => "projects.status.not_started",
+        Status::InProgress => "projects.status.in_progress",
+        Status::Finished => "projects.status.finished",
+        Status::Cancelled => "projects.status.cancelled",
     }
 }
 
@@ -823,11 +1022,15 @@ fn empty_state(icon: IconName, text: String) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, ProjectsEvent, ProjectsView, Store};
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use super::{Item, ProjectsEvent, ProjectsView, Status, Store, TOOLTIPS_BUILT};
+    use gpui_kit::{
+        ClipboardItem, Entity, Image, ImageFormat, Modifiers, TestAppContext, VisualTestContext,
+    };
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// A store with `Alpha` (folder `/tmp/alpha`), whose node `Backend` holds
     /// `API`, and `Beta` without a folder: (project, node, node, project) ids.
@@ -998,8 +1201,9 @@ mod tests {
         let seen = opened.clone();
         cx.update(|_, cx| {
             cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
-                let ProjectsEvent::OpenFolder(path) = event;
-                seen.borrow_mut().push(path.clone());
+                if let ProjectsEvent::OpenFolder(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
             })
             .detach();
         });
@@ -1034,8 +1238,9 @@ mod tests {
         let seen = opened.clone();
         cx.update(|_, cx| {
             cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
-                let ProjectsEvent::OpenFolder(path) = event;
-                seen.borrow_mut().push(path.clone());
+                if let ProjectsEvent::OpenFolder(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
             })
             .detach();
         });
@@ -1054,5 +1259,250 @@ mod tests {
         cx.update(|_, cx| {
             view.read_with(cx, |view, _| assert!(view.editing.is_none()));
         });
+    }
+
+    // ── Status and notes ──────────────────────────────────────────────────
+
+    /// Click what is drawn as `selector`.
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let Some(at) = bounds(cx, selector) else {
+            panic!("nothing is drawn as {selector}");
+        };
+        cx.simulate_click(at.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// The pane over the seeded store, `Alpha` expanded down to `API`.
+    fn opened(
+        cx: &mut TestAppContext,
+        store: Store,
+        [alpha, backend, _, _]: [i64; 4],
+    ) -> (Entity<ProjectsView>, &mut VisualTestContext) {
+        let (view, cx) = host(cx, Some(store));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(alpha, cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(backend, cx)));
+        assert_eq!(rows(&view, cx), ["Alpha", "Backend", "API", "Beta"]);
+        (view, cx)
+    }
+
+    fn marked(view: &Entity<ProjectsView>, cx: &mut VisualTestContext) -> Vec<bool> {
+        view.read_with(cx, |view, _| {
+            view.rows.iter().map(|row| row.has_note).collect()
+        })
+    }
+
+    #[gpui::test]
+    fn clicking_the_second_dot_sets_in_progress_and_it_survives_a_reload(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let backend = ids[1];
+        let (view, cx) = opened(cx, store, ids);
+        // Four empty dots per row: nothing is set.
+        for status in Status::all() {
+            let selector: &'static str = Box::leak(
+                format!("projects-status-{backend}-{}", status.as_str()).into_boxed_str(),
+            );
+            assert!(bounds(cx, selector).is_some(), "{selector} is drawn");
+        }
+        assert_eq!(view.read_with(cx, |view, _| view.rows[1].status), None);
+        click(cx, "projects-status-2-InProgress");
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .store
+                .as_ref()
+                .unwrap()
+                .status(backend)
+                .unwrap()),
+            Some(Status::InProgress)
+        );
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.rows[1].status),
+            Some(Status::InProgress)
+        );
+        // The other rows keep theirs.
+        assert_eq!(view.read_with(cx, |view, _| view.rows[0].status), None);
+    }
+
+    #[gpui::test]
+    fn the_notes_chip_is_on_every_row_and_marked_only_where_a_note_is(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let [alpha, backend, _, _] = ids;
+        store.save_note(backend, "Ship it", &[]).unwrap();
+        // A blank note is no note.
+        store.save_note(alpha, "  \n", &[]).unwrap();
+        let (view, cx) = opened(cx, store, ids);
+        for id in ids {
+            let selector: &'static str =
+                Box::leak(format!("projects-notes-chip-{id}").into_boxed_str());
+            assert!(bounds(cx, selector).is_some(), "{selector} is drawn");
+        }
+        assert_eq!(marked(&view, cx), [false, true, false, false]);
+    }
+
+    #[gpui::test]
+    fn saving_through_the_dialog_stores_the_note_and_closes_it(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let backend = ids[1];
+        let (view, cx) = opened(cx, store, ids);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.run_until_parked();
+        assert!(
+            bounds(cx, "projects-notes").is_some(),
+            "the dialog is drawn over the pane"
+        );
+        // The text area has the keyboard: typing goes into the note (a
+        // simulated space carries no character, so a single word).
+        cx.simulate_keystrokes("shipit");
+        cx.run_until_parked();
+        click(cx, "projects-notes-save");
+        assert!(
+            view.read_with(cx, |view, _| view.notes.is_none()),
+            "the dialog closed"
+        );
+        let note = view.read_with(cx, |view, _| {
+            view.store.as_ref().unwrap().note(backend).unwrap()
+        });
+        assert_eq!(note.text, "shipit");
+        assert_eq!(marked(&view, cx), [false, true, false, false]);
+        // Reopening shows what was saved.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |view, cx| {
+            view.notes.as_ref().unwrap().view.read(cx).text(cx)
+        });
+        assert_eq!(shown, "shipit");
+    }
+
+    #[gpui::test]
+    fn cancelling_the_dialog_leaves_the_store_unchanged(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let backend = ids[1];
+        store.save_note(backend, "Kept", &[]).unwrap();
+        let (view, cx) = opened(cx, store, ids);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("andmore");
+        cx.run_until_parked();
+        click(cx, "projects-notes-cancel");
+        assert!(view.read_with(cx, |view, _| view.notes.is_none()));
+
+        let note = view.read_with(cx, |view, _| {
+            view.store.as_ref().unwrap().note(backend).unwrap()
+        });
+        assert_eq!(note.text, "Kept");
+    }
+
+    /// The header of a PNG and a byte that differs per image, as the dialog's
+    /// own tests use; nothing decodes it here.
+    fn png(fill: u8) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(std::iter::repeat_n(fill, 16));
+        bytes
+    }
+
+    #[gpui::test]
+    fn an_image_asked_by_the_dialog_reaches_the_workspace(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let backend = ids[1];
+        let (view, cx) = opened(cx, store, ids);
+        let asked: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+        let seen = asked.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
+                if let ProjectsEvent::OpenImage(bytes) = event {
+                    seen.borrow_mut().push(bytes.clone());
+                }
+            })
+            .detach();
+        });
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.run_until_parked();
+        // An image pasted into the dialog, asked for as a double-click does.
+        let image = Arc::new(Image::from_bytes(ImageFormat::Png, png(21)));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+        click(cx, "projects-notes-paste-image");
+        assert!(
+            bounds(cx, "projects-notes-image-0").is_some(),
+            "the pasted image shows"
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let dialog = view.notes.as_ref().unwrap().view.clone();
+                dialog.update(cx, |dialog, cx| dialog.open_image(0, cx));
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), vec![png(21)]);
+    }
+
+    #[gpui::test]
+    fn a_narrow_sidebar_still_draws_the_notes_chip(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let (view, cx) = opened(cx, store, ids);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(220.), gpui_kit::px(600.)));
+        cx.run_until_parked();
+        // Redrawn as the platform would after the resize.
+        cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        assert_eq!(
+            cx.update(|window, _| window.viewport_size().width),
+            gpui_kit::px(220.),
+            "the window is 220 px wide"
+        );
+        for id in ids {
+            let chip: &'static str =
+                Box::leak(format!("projects-notes-chip-{id}").into_boxed_str());
+            let row: &'static str = Box::leak(
+                format!(
+                    "projects-row-{}",
+                    rows(&view, cx)[ids.iter().position(|row| *row == id).unwrap()]
+                )
+                .into_boxed_str(),
+            );
+            let chip = bounds(cx, chip).unwrap_or_else(|| panic!("{chip} is drawn"));
+            let row = bounds(cx, row).expect("the row is drawn");
+            assert!(
+                chip.right() <= row.right() && chip.left() >= row.left(),
+                "{chip:?} stays inside its row {row:?}"
+            );
+            assert!(chip.size.width > gpui_kit::px(0.));
+        }
+    }
+
+    #[gpui::test]
+    fn each_status_dot_builds_its_own_tooltip_on_hover(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let backend = ids[1];
+        let (_view, cx) = opened(cx, store, ids);
+        // Each dot is bound to its own status's key, and the four differ.
+        let keys = Status::all().map(super::status_key);
+        let labels: Vec<String> = keys
+            .iter()
+            .map(|key| cx.update(|_, cx| crate::shared::language::text(cx, key)))
+            .collect();
+        assert_eq!(labels.len(), 4);
+        for (i, label) in labels.iter().enumerate() {
+            assert!(!label.is_empty(), "{label:?} for {}", keys[i]);
+            assert!(!labels[..i].contains(label), "{label:?} twice");
+        }
+        let away = bounds(cx, "projects-row-Beta").unwrap().origin;
+        for (status, label) in Status::all().into_iter().zip(labels) {
+            let selector: &'static str = Box::leak(
+                format!("projects-status-{backend}-{}", status.as_str()).into_boxed_str(),
+            );
+            let at = bounds(cx, selector).unwrap().center();
+            let before = TOOLTIPS_BUILT.load(std::sync::atomic::Ordering::SeqCst);
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.background_executor
+                .advance_clock(Duration::from_millis(1_000));
+            cx.run_until_parked();
+            assert_eq!(
+                TOOLTIPS_BUILT.load(std::sync::atomic::Ordering::SeqCst),
+                before + 1,
+                "resting on {selector} builds its tooltip ({label})"
+            );
+            // Off the dots, the next hover starts from nothing.
+            cx.simulate_mouse_move(away, None, Modifiers::default());
+            cx.run_until_parked();
+        }
     }
 }

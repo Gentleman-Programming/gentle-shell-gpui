@@ -64,7 +64,9 @@ impl Workspace {
     }
 
     /// Build the Projects pane over the app's data directory, once; its
-    /// "Open folder" shows the workspace of that folder ([`Self::show_folder`]).
+    /// "Open folder" shows the workspace of that folder ([`Self::show_folder`]),
+    /// and an image asked from a note opens in a file pane
+    /// ([`notes_image_path`]).
     pub(super) fn ensure_sidebar_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_projects.is_some() {
             return;
@@ -73,12 +75,37 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ProjectsEvent, window, cx| {
-                let ProjectsEvent::OpenFolder(folder) = event;
-                this.show_folder(folder.clone(), window, cx);
+            |this, _, event: &ProjectsEvent, window, cx| match event {
+                ProjectsEvent::OpenFolder(folder) => {
+                    this.show_folder(folder.clone(), window, cx);
+                }
+                // The image pane shows files: the note's image becomes one.
+                ProjectsEvent::OpenImage(bytes) => match Self::notes_image_path(bytes.clone()) {
+                    Ok(path) => this.open_file(path, window, cx),
+                    Err(error) => {
+                        let reason = language::text(cx, "projects.notes.image_open_failed")
+                            .replace("{}", &error.to_string());
+                        window.push_notification(Notification::error(reason), cx);
+                    }
+                },
             },
         );
         self.sidebar_projects = Some((view, subscription));
+    }
+
+    /// `bytes` (a note's image, PNG) as a file the image pane can show: under
+    /// the OS temp directory, a new one per image (a pane keeps its file).
+    fn notes_image_path(bytes: Vec<u8>) -> std::io::Result<PathBuf> {
+        let dir =
+            std::env::temp_dir().join(format!("gentle-shell-note-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let name = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        let path = dir.join(format!("note-{name}.png"));
+        std::fs::write(&path, bytes)?;
+        Ok(path)
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1717,10 +1744,14 @@ mod memory_follow_tests {
 
 #[cfg(test)]
 mod projects_dock_tests {
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::rc::Rc;
 
-    use super::super::{LayoutTool, render::tests::drawn_workspaces, tab_panel::tests::space_with};
+    use super::super::{
+        Invisible, LayoutTool, render::tests::drawn_workspaces, tab_panel::tests::space_with,
+    };
     use crate::features::projects::ProjectsEvent;
+    use crate::shared::pane::{PaneFactories, PaneKind};
 
     /// Projects takes the right dock like the other docked tools, and its
     /// "Open folder" shows the workspace of that folder, created when
@@ -1763,5 +1794,51 @@ mod projects_dock_tests {
             LayoutTool::Projects
         );
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// An image a note asks for opens as a file in the image pane: its bytes
+    /// written under the OS temp directory and shown by that path.
+    #[gpui_kit::test]
+    fn an_image_from_a_note_opens_as_a_file_pane(cx: &mut TestAppContext) {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // A stand-in file pane, as the pane tests install.
+                let factories = PaneFactories::get(cx);
+                cx.set_global(PaneFactories {
+                    file: Some(Rc::new(|_, _, cx| crate::shared::pane::PaneItem {
+                        kind: PaneKind::File,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "note.png".into()),
+                        unsaved: Some(Rc::new(|_| false)),
+                    })),
+                    ..factories
+                });
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                let view = ws
+                    .sidebar_projects
+                    .as_ref()
+                    .map(|(view, _)| view.clone())
+                    .unwrap();
+                view.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenImage(PNG.to_vec())));
+            })
+        });
+        cx.run_until_parked();
+        let shown = workspace.read_with(&cx, |ws, _| {
+            ws.panes
+                .values()
+                .filter(|pane| pane.item.kind == PaneKind::File)
+                .filter_map(|pane| pane.path.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown.len(), 1, "one file pane shows the image");
+        assert_eq!(
+            shown[0].extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert_eq!(std::fs::read(&shown[0]).unwrap(), PNG);
+        std::fs::remove_file(&shown[0]).ok();
     }
 }

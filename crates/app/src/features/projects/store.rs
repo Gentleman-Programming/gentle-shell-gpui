@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
 use rusqlite::{Connection, OptionalExtension, params};
 
-const MIGRATIONS: [(u64, &str); 1] = [(
-    1,
-    "CREATE TABLE projects (
+const MIGRATIONS: [(u64, &str); 2] = [
+    (
+        1,
+        "CREATE TABLE projects (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
         folder TEXT,
@@ -20,7 +22,32 @@ const MIGRATIONS: [(u64, &str); 1] = [(
         name TEXT NOT NULL,
         position INTEGER NOT NULL
     );",
-)];
+    ),
+    (
+        2,
+        "ALTER TABLE projects ADD COLUMN status TEXT;
+    ALTER TABLE nodes ADD COLUMN status TEXT;
+    CREATE TABLE notes (
+        id INTEGER PRIMARY KEY,
+        text TEXT NOT NULL
+    );
+    CREATE TABLE note_images (
+        id INTEGER PRIMARY KEY,
+        note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        data BLOB NOT NULL
+    );",
+    ),
+];
+
+const DELETE_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(id) AS (
+        SELECT ?1
+        UNION ALL
+        SELECT nodes.id FROM nodes, subtree
+        WHERE nodes.project_id = subtree.id OR nodes.parent_id = subtree.id
+    )
+    DELETE FROM notes WHERE id IN (SELECT id FROM subtree)";
 
 const NEXT_PROJECT_POSITION: &str = "SELECT COALESCE(MAX(position) + 1, 0) FROM projects";
 const NEXT_FREE_ID: &str =
@@ -36,6 +63,57 @@ pub enum Error {
     Depth,
     Name,
     NotFound,
+    Image(String),
+}
+
+/// The status of a project or node, stored by name so a later state can be inserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    NotStarted,
+    InProgress,
+    Finished,
+    Cancelled,
+}
+
+impl Status {
+    pub fn all() -> [Self; 4] {
+        [
+            Self::NotStarted,
+            Self::InProgress,
+            Self::Finished,
+            Self::Cancelled,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotStarted => "NotStarted",
+            Self::InProgress => "InProgress",
+            Self::Finished => "Finished",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::all()
+            .into_iter()
+            .find(|status| status.as_str() == name)
+    }
+}
+
+/// A note saved on a project or node; `text` is empty when nothing is saved.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Note {
+    pub text: String,
+    pub images: Vec<Image>,
+}
+
+/// An image of a note, always stored as PNG (`kind` is `"png"`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Image {
+    pub id: i64,
+    pub data: Vec<u8>,
+    pub kind: String,
 }
 
 impl fmt::Display for Error {
@@ -45,6 +123,7 @@ impl fmt::Display for Error {
             Self::Depth => write!(f, "a node at depth {MAX_DEPTH} cannot hold children"),
             Self::Name => write!(f, "the name is blank"),
             Self::NotFound => write!(f, "the node does not exist"),
+            Self::Image(reason) => write!(f, "the image cannot be used: {reason}"),
         }
     }
 }
@@ -133,11 +212,16 @@ impl Store {
         let position: i64 = self
             .conn
             .query_row(NEXT_PROJECT_POSITION, [], |row| row.get(0))?;
-        self.conn.execute(
-            "INSERT INTO projects (name, folder, position) VALUES (?1, ?2, ?3)",
-            params![name, folder, position],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        // Projects and nodes share one id space, as `add_node` does.
+        let id: i64 = self.conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
+        debug_assert_eq!(
+            self.conn.execute(
+                "INSERT INTO projects (id, name, folder, position) VALUES (?1, ?2, ?3, ?4)",
+                params![id, name, folder, position],
+            )?,
+            1
+        );
+        Ok(id)
     }
 
     pub fn add_node(&self, parent: i64, name: &str) -> Result<i64, Error> {
@@ -196,16 +280,118 @@ impl Store {
     }
 
     pub fn delete(&self, id: i64) -> Result<(), Error> {
-        if self
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(DELETE_SUBTREE_NOTES, params![id])?;
+        if tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])? == 0 {
+            not_found_if_empty(tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn status(&self, id: i64) -> Result<Option<Status>, Error> {
+        let name: Option<String> = self
             .conn
-            .execute("DELETE FROM nodes WHERE id = ?1", params![id])?
-            == 0
+            .query_row(
+                "SELECT status FROM nodes WHERE id = ?1
+                 UNION ALL
+                 SELECT status FROM projects WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        Ok(name.as_deref().and_then(Status::parse))
+    }
+
+    pub fn set_status(&self, id: i64, status: Status) -> Result<(), Error> {
+        let name = status.as_str();
+        if self.conn.execute(
+            "UPDATE nodes SET status = ?1 WHERE id = ?2",
+            params![name, id],
+        )? == 0
+            && self.conn.execute(
+                "UPDATE projects SET status = ?1 WHERE id = ?2",
+                params![name, id],
+            )? == 0
         {
-            not_found_if_empty(
-                self.conn
-                    .execute("DELETE FROM projects WHERE id = ?1", params![id])?,
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn note(&self, id: i64) -> Result<Note, Error> {
+        let text: Option<String> = self
+            .conn
+            .query_row("SELECT text FROM notes WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(text) = text else {
+            return Ok(Note {
+                text: String::new(),
+                images: Vec::new(),
+            });
+        };
+        let images = self
+            .conn
+            .prepare(
+                "SELECT id, data, kind FROM note_images
+                 WHERE note_id = ?1 ORDER BY position, id",
+            )?
+            .query_map(params![id], |row| {
+                Ok(Image {
+                    id: row.get(0)?,
+                    data: row.get(1)?,
+                    kind: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Note { text, images })
+    }
+
+    /// Whether a note worth marking is saved on `id`: text that isn't
+    /// blank, or an image. Without reading the images.
+    pub fn has_note(&self, id: i64) -> Result<bool, Error> {
+        let text: Option<String> = self
+            .conn
+            .query_row("SELECT text FROM notes WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        // Blank by Rust's rules (spaces, tabs, newlines), not only spaces.
+        if text.is_some_and(|text| !text.trim().is_empty()) {
+            return Ok(true);
+        }
+        let images: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_images WHERE note_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(images != 0)
+    }
+
+    /// Replaces the note; every image is re-encoded as PNG before anything is written.
+    pub fn save_note(&self, id: i64, text: &str, images: &[Vec<u8>]) -> Result<(), Error> {
+        self.depth_of(id).ok_or(Error::NotFound)?;
+        let pngs = images
+            .iter()
+            .map(|data| to_png(data))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        tx.execute(
+            "INSERT INTO notes (id, text) VALUES (?1, ?2)",
+            params![id, text],
+        )?;
+        for (position, data) in pngs.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO note_images (note_id, position, kind, data)
+                 VALUES (?1, ?2, 'png', ?3)",
+                params![id, position as i64, data],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -248,6 +434,15 @@ fn not_found_if_empty(changed: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn to_png(data: &[u8]) -> Result<Vec<u8>, Error> {
+    let decoded = image::load_from_memory(data).map_err(|e| Error::Image(e.to_string()))?;
+    let mut png = Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| Error::Image(e.to_string()))?;
+    Ok(png.into_inner())
+}
+
 fn checked_name(raw: &str) -> Result<&str, Error> {
     projects::valid_name(raw).ok_or(Error::Name)
 }
@@ -282,6 +477,7 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use image::GenericImageView;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -520,10 +716,220 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         assert_eq!(tables, 2);
         assert!(store.tree().unwrap().is_empty());
         assert_eq!(store.add_project("P", None).unwrap(), 1);
+    }
+
+    fn png(red: u8) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 0, 0, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    fn rows(store: &Store, sql: &str) -> i64 {
+        store.conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_project_created_after_nodes_gets_an_id_of_its_own() {
+        let store = Store::in_memory().unwrap();
+        let first = store.add_project("First", None).unwrap();
+        let node = store.add_node(first, "Task").unwrap();
+        let second = store.add_project("Second", None).unwrap();
+        assert_ne!(second, node);
+        assert_eq!(store.tree().unwrap().len(), 2);
+        assert!(store.rename(second, "Renamed").is_ok());
+        let tree = store.tree().unwrap();
+        assert_eq!(tree[1].name, "Renamed");
+        assert_eq!(tree[0].children[0].name, "Task");
+    }
+
+    #[test]
+    fn a_v1_database_is_migrated_to_v2_with_its_tree_intact() {
+        let scratch = Scratch::new("v1");
+        {
+            let v1 = Connection::open(scratch.db()).unwrap();
+            v1.execute_batch(MIGRATIONS[0].1).unwrap();
+            v1.pragma_update(None, "user_version", 1).unwrap();
+            v1.execute(
+                "INSERT INTO projects (id, name, folder, position) VALUES (4, 'P', NULL, 0)",
+                [],
+            )
+            .unwrap();
+            v1.execute(
+                "INSERT INTO nodes (id, project_id, parent_id, name, position)
+                 VALUES (7, 4, NULL, 'a', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(scratch.db()).unwrap();
+        assert_eq!(
+            rows(&store, "PRAGMA user_version"),
+            2,
+            "a database created with the v1 schema only"
+        );
+        assert_eq!(
+            store.tree().unwrap(),
+            vec![project(4, "P", None, vec![leaf(7, "a")])]
+        );
+        assert_eq!(store.status(4).unwrap(), None);
+        assert_eq!(store.note(7).unwrap().text, "");
+        assert_eq!(store.add_node(7, "b").unwrap(), 8);
+    }
+
+    #[test]
+    fn status_round_trips_every_value_and_starts_unset() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        assert_eq!(store.status(p).unwrap(), None);
+        assert_eq!(store.status(a).unwrap(), None);
+
+        for status in Status::all() {
+            assert_eq!(Status::parse(status.as_str()), Some(status));
+            store.set_status(p, status).unwrap();
+            store.set_status(a, status).unwrap();
+            assert_eq!(store.status(p).unwrap(), Some(status));
+            assert_eq!(store.status(a).unwrap(), Some(status));
+        }
+        let stored: String = store
+            .conn
+            .query_row(
+                "SELECT status FROM nodes WHERE id = ?1",
+                params![a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "Cancelled");
+        assert!(matches!(
+            store.set_status(42, Status::InProgress),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn note_round_trips_text_and_images_as_png() {
+        let scratch = Scratch::new("note");
+        let id = {
+            let store = Store::open(scratch.db()).unwrap();
+            let p = store.add_project("P", None).unwrap();
+            let a = store.add_node(p, "a").unwrap();
+            assert_eq!(store.note(a).unwrap().text, "");
+            assert!(store.note(a).unwrap().images.is_empty());
+
+            let mut bmp = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+                .write_to(&mut bmp, image::ImageFormat::Bmp)
+                .unwrap();
+            store
+                .save_note(a, "Sketch\nsecond line", &[png(10), bmp.into_inner()])
+                .unwrap();
+            a
+        };
+
+        let store = Store::open(scratch.db()).unwrap();
+        let note = store.note(id).unwrap();
+        assert_eq!(note.text, "Sketch\nsecond line");
+        assert_eq!(note.images.len(), 2);
+        assert_eq!(note.images[0].kind, "png");
+        assert_eq!(note.images[1].kind, "png");
+        assert_ne!(note.images[0].id, note.images[1].id);
+        for (image, red) in note.images.iter().zip([10, 0]) {
+            let decoded = image::load_from_memory(&image.data).unwrap();
+            assert_eq!(decoded.width(), 2);
+            assert_eq!(
+                decoded.get_pixel(0, 0).0,
+                [red, u8::from(red == 0) * 255, 0, 255]
+            );
+        }
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 2);
+    }
+
+    #[test]
+    fn an_undecodable_image_is_refused_and_writes_nothing() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        store.save_note(p, "Kept", &[png(1)]).unwrap();
+        let before = store.note(p).unwrap();
+
+        assert!(matches!(
+            store.save_note(p, "Replaced", &[png(2), b"not an image".to_vec()]),
+            Err(Error::Image(_))
+        ));
+        assert_eq!(store.note(p).unwrap().text, before.text);
+        assert_eq!(store.note(p).unwrap().images.len(), 1);
+        assert_eq!(store.note(p).unwrap().images[0].data, png(1));
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM notes"), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 1);
+    }
+
+    #[test]
+    fn deleting_a_node_removes_its_note_images_and_status() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let other = store.add_project("Other", None).unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        let b = store.add_node(a, "b").unwrap();
+        for id in [p, a, b, other] {
+            store.set_status(id, Status::Finished).unwrap();
+            store.save_note(id, "n", &[png(1)]).unwrap();
+        }
+
+        store.delete(a).unwrap();
+        for id in [a, b] {
+            assert!(matches!(store.status(id), Err(Error::NotFound)));
+            assert_eq!(store.note(id).unwrap().images.len(), 0);
+        }
+        assert_eq!(store.status(p).unwrap(), Some(Status::Finished));
+        assert_eq!(store.note(p).unwrap().images.len(), 1);
+        assert_eq!(store.note(other).unwrap().images.len(), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM notes"), 2);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 2);
+
+        store.delete(p).unwrap();
+        assert!(matches!(store.status(p), Err(Error::NotFound)));
+        assert_eq!(store.note(p).unwrap().images.len(), 0);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM notes"), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 1);
+        assert_eq!(store.note(other).unwrap().images.len(), 1);
+    }
+
+    #[test]
+    fn a_blank_or_empty_note_saves_as_an_empty_note() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        store.save_note(p, "Kept", &[png(1)]).unwrap();
+
+        for blank in ["   \n\t", ""] {
+            store.save_note(p, blank, &[]).unwrap();
+            let note = store.note(p).unwrap();
+            assert_eq!(note.text, blank);
+            assert!(note.images.is_empty());
+        }
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM notes"), 1);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 0);
+    }
+
+    #[test]
+    fn a_note_is_marked_by_its_text_or_an_image_only() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let n = store.add_node(p, "n").unwrap();
+        assert!(!store.has_note(p).unwrap());
+        store.save_note(p, "Ship it", &[]).unwrap();
+        assert!(store.has_note(p).unwrap());
+        // A blank text alone is an empty note, as one never written.
+        store.save_note(p, "  \n", &[]).unwrap();
+        assert!(!store.has_note(p).unwrap());
+        store.save_note(p, "", &[png(1)]).unwrap();
+        assert!(store.has_note(p).unwrap());
+        assert!(!store.has_note(n).unwrap());
     }
 
     #[test]
