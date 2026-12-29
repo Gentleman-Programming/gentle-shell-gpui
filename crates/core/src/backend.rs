@@ -280,9 +280,12 @@ pub fn distros_of_machines(machines: &[&str]) -> Vec<String> {
 /// `\\wsl$\<distro>\<rest>`, either slash, also in the verbatim form
 /// Windows canonicalizes it to (`\\?\UNC\wsl.localhost\…`).
 fn wsl_share(path: &str) -> Option<(&str, &str)> {
-    let rest = path
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| path.strip_prefix("//?/UNC/"))
+    // The verbatim prefix with any mix of slashes, as `paths::normalize` reads it.
+    let verbatim = path
+        .split_at_checked(r"\\?\UNC\".len())
+        .filter(|(prefix, _)| prefix.replace('\\', "/") == "//?/UNC/")
+        .map(|(_, rest)| rest);
+    let rest = verbatim
         .or_else(|| path.strip_prefix(r"\\"))
         .or_else(|| path.strip_prefix("//"))?;
     let (host, rest) = rest.split_once(['\\', '/'])?;

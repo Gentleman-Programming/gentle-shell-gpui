@@ -1049,10 +1049,20 @@ mod tests {
             place(r"\\wsl.localhost\Ubuntu\home\ana\Repo\src", &roots),
             Placement::Workspace(0)
         );
-        // Verbatim, with either slash, on either side.
-        let (share, verbatim) = (r"\\wsl$\Ubuntu\home\ana", "//?/UNC/wsl$/Ubuntu/home/ana");
-        for (cwd, root) in [(share, verbatim), (verbatim, share)] {
-            assert_eq!(place(cwd, &[root]), Placement::Workspace(0), "{cwd}");
+        // Verbatim, with either slash or both, on either side.
+        let share = r"\\wsl$\Ubuntu\home\ana";
+        for verbatim in [
+            "//?/UNC/wsl$/Ubuntu/home/ana",
+            r"\\?\UNC/wsl$\Ubuntu\home\ana",
+            r"\\?/UNC\wsl$\Ubuntu\home\ana",
+        ] {
+            for (cwd, root) in [(share, verbatim), (verbatim, share)] {
+                assert_eq!(
+                    place(cwd, &[root]),
+                    Placement::Workspace(0),
+                    "{cwd} in {root}"
+                );
+            }
         }
         let distro = [r"\\wsl$\ubuntu\"];
         assert_eq!(
