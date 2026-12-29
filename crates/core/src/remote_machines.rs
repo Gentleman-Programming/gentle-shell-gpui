@@ -60,13 +60,14 @@ impl Machine {
     }
 
     /// The server inside this computer's WSL distro `distro`, which runs the
-    /// agents of the tabs there: never saved, reached with `wsl.exe`.
+    /// agents of the tabs there: never saved, reached with `wsl.exe`. Its key
+    /// is one however the distro's name is spelled, which has no case.
     pub fn in_wsl(distro: &str) -> Self {
         Self {
-            name: format!("{distro} (WSL)"),
+            name: format!("{distro}{WSL_SUFFIX}"),
             host: String::new(),
             port: 0,
-            fingerprint: format!("{WSL_SCHEME}{distro}"),
+            fingerprint: format!("{WSL_SCHEME}{}", distro.to_ascii_lowercase()),
         }
     }
 
@@ -76,11 +77,12 @@ impl Machine {
     }
 
     /// Its distro, when it is the server inside one of this computer's WSL
-    /// distros ([`Machine::in_wsl`]).
+    /// distros ([`Machine::in_wsl`]), as its name spells it.
     pub fn wsl(&self) -> Option<&str> {
         self.fingerprint
             .strip_prefix(WSL_SCHEME)
             .filter(|distro| !distro.is_empty())
+            .map(|distro| self.name.strip_suffix(WSL_SUFFIX).unwrap_or(distro))
     }
 
     /// Whether the app adds it itself, never saved nor shared: this
@@ -131,9 +133,12 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
-/// How a WSL distro's server's key starts ([`Machine::in_wsl`]), as
-/// `pi_rpc::remote::wsl::label` names its connection.
+/// How a WSL distro's server's key starts ([`Machine::in_wsl`]), before the
+/// distro's name in lowercase.
 pub const WSL_SCHEME: &str = "wsl://";
+
+/// What follows the distro in its server's name ([`Machine::in_wsl`]).
+const WSL_SUFFIX: &str = " (WSL)";
 
 /// Whether `machine` lists under the sidebar's Machines: every machine but
 /// this one and a WSL distro's server, whose sessions list under Workspaces
@@ -161,7 +166,7 @@ pub enum Placement {
 /// server lists them) lists, in their order: as the tab that holds it when
 /// its id is in `open`, else detached under the workspace whose root
 /// (`roots`, by index) holds its folder. `ignore_case`: the file system
-/// doesn't tell `Repo` from `repo` apart.
+/// doesn't tell `Repo` from `repo` apart; a WSL distro's always does.
 pub fn place_sessions(
     sessions: &[(&str, Option<&str>)],
     open: &[&str],
@@ -186,7 +191,7 @@ pub fn place_sessions(
             roots
                 .iter()
                 .enumerate()
-                .filter(|(_, root)| crate::paths::within(&cwd, root, ignore_case))
+                .filter(|(_, root)| crate::backend::within(&cwd, root, ignore_case))
                 // The deepest; the first of equal ones.
                 .rev()
                 .max_by_key(|(_, root)| crate::paths::normalize(root).len())
@@ -210,6 +215,125 @@ pub fn host_folder(machine: &Machine, cwd: &str) -> String {
         .host_path(cwd),
         None => cwd.to_string(),
     }
+}
+
+/// Where the person put one of another machine's rows (a session or a
+/// shell) by dragging it, whatever folder it runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// Under that machine's workspace at this index.
+    Workspace(usize),
+    /// In the machine's own list, after its workspaces.
+    Machine,
+}
+
+/// `placed` ([`place_sessions`], by folder) with each row the person put
+/// somewhere by hand (`pins`, by index; none, or past its end: not put
+/// anywhere) listed there instead: a pin wins over the folder.
+pub fn pin_placements(placed: Vec<Placement>, pins: &[Option<Pin>]) -> Vec<Placement> {
+    placed
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, placement)| match pins.get(index).copied().flatten() {
+                Some(Pin::Workspace(at)) => Placement::Workspace(at),
+                Some(Pin::Machine) => Placement::Elsewhere,
+                None => placement,
+            },
+        )
+        .collect()
+}
+
+/// A folder of another machine, as the sidebar groups its sessions: the
+/// key sessions running in it share, the path its row's tooltip says, and
+/// the name the row itself shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// The path as its own machine spells it.
+    pub path: String,
+    /// What sessions of that folder compare by.
+    pub key: String,
+    /// Its last component: what its row says.
+    pub name: String,
+}
+
+/// Whether a machine's folders compare without case: its own file system,
+/// told by the system its server's `hello` names (`"windows"`, `"macos"`,
+/// `"linux"`, as [`std::env::consts::OS`] spells them). Nothing said: as
+/// this computer's file system does.
+pub fn ignore_case(os: Option<&str>) -> bool {
+    match os {
+        Some("windows") | Some("macos") => true,
+        Some(_) => false,
+        None => cfg!(any(windows, target_os = "macos")),
+    }
+}
+
+/// The folder `cwd` names on its own machine (`None` when it names none a
+/// row could show, as a bare root does). `ignore_case`: the file system
+/// doesn't tell `Repo` from `repo` apart ([`ignore_case`]).
+pub fn folder(cwd: &str, ignore_case: bool) -> Option<Folder> {
+    let path = crate::paths::normalize(cwd);
+    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let key = if ignore_case {
+        path.to_lowercase()
+    } else {
+        path.clone()
+    };
+    Some(Folder { path, key, name })
+}
+
+/// A machine's sessions running in one folder, and that folder's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderGroup<T> {
+    pub folder: Folder,
+    pub sessions: Vec<T>,
+}
+
+/// The tone a folded folder's row shows for its sessions: the most urgent
+/// one any of them is in — a failure, then someone waiting, then work
+/// going, then one asleep — so folding never hides that state.
+pub fn folder_tone(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
+    tones.into_iter().min_by_key(|tone| match tone {
+        Tone::Error => 0,
+        Tone::Waiting => 1,
+        Tone::Working => 2,
+        Tone::Asleep => 3,
+        Tone::Quiet => 4,
+    })
+}
+
+/// `sessions` (each one's folder, as its server lists it, with what the
+/// caller lists) grouped by that folder, in the order the folders first
+/// appear. The ones whose server didn't say where they run — or whose
+/// folder has no name to show — come back separately, in their order, for
+/// the caller to list flat.
+pub fn group_by_folder<T>(
+    sessions: Vec<(Option<String>, T)>,
+    ignore_case: bool,
+) -> (Vec<FolderGroup<T>>, Vec<T>) {
+    let mut groups: Vec<FolderGroup<T>> = Vec::new();
+    let mut loose = Vec::new();
+    for (cwd, session) in sessions {
+        let Some(folder) = cwd.as_deref().and_then(|cwd| folder(cwd, ignore_case)) else {
+            loose.push(session);
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|group| group.folder.key == folder.key)
+        {
+            Some(group) => group.sessions.push(session),
+            None => groups.push(FolderGroup {
+                folder,
+                sessions: vec![session],
+            }),
+        }
+    }
+    (groups, loose)
 }
 
 /// Whether a machine's row offers Make host: making it the machine that
@@ -816,6 +940,36 @@ mod tests {
         );
     }
 
+    /// Another machine's sessions list under the innermost of its own
+    /// workspaces holding their folder, its case and whole names counting;
+    /// one outside them all, or that doesn't say where it runs, stays in the
+    /// machine's own list.
+    #[test]
+    fn a_machine_session_lists_under_the_innermost_machine_workspace_holding_it() {
+        let roots = ["/a/b", "/a/b/c", "/srv"];
+        let sessions = [
+            ("inside", Some("/a/b/src")),
+            ("root", Some("/a/b")),
+            ("nested", Some("/a/b/c/d")),
+            ("sibling", Some("/a/bc")),
+            ("case", Some("/A/b/src")),
+            ("outside", Some("/tmp")),
+            ("unsaid", None),
+        ];
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, false),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+            ]
+        );
+    }
+
     #[test]
     fn a_wsl_distro_s_session_lists_under_the_workspace_holding_its_folder_here() {
         let wsl = Machine::in_wsl("Ubuntu");
@@ -876,6 +1030,51 @@ mod tests {
         );
     }
 
+    /// Inside a distro `Repo` and `repo` are two folders, whichever alias
+    /// each root is spelled with and also where this computer ignores case;
+    /// the distro's own name has none. A drive's folders still ignore it.
+    #[test]
+    fn a_distro_s_folders_differ_by_case_and_its_name_does_not() {
+        let place =
+            |cwd: &str, roots: &[&str]| place_sessions(&[("s", Some(cwd))], &[], roots, true)[0];
+        let roots = [
+            r"\\wsl$\Ubuntu\home\ana\Repo",
+            r"\\wsl.localhost\Ubuntu\home\ana\repo",
+        ];
+        assert_eq!(
+            place(r"\\wsl.localhost\Ubuntu\home\ana\repo\src", &roots),
+            Placement::Workspace(1)
+        );
+        assert_eq!(
+            place(r"\\wsl.localhost\Ubuntu\home\ana\Repo\src", &roots),
+            Placement::Workspace(0)
+        );
+        // Verbatim, with either slash or both, on either side.
+        let share = r"\\wsl$\Ubuntu\home\ana";
+        for verbatim in [
+            "//?/UNC/wsl$/Ubuntu/home/ana",
+            r"\\?\UNC/wsl$\Ubuntu\home\ana",
+            r"\\?/UNC\wsl$\Ubuntu\home\ana",
+        ] {
+            for (cwd, root) in [(share, verbatim), (verbatim, share)] {
+                assert_eq!(
+                    place(cwd, &[root]),
+                    Placement::Workspace(0),
+                    "{cwd} in {root}"
+                );
+            }
+        }
+        let distro = [r"\\wsl$\ubuntu\"];
+        assert_eq!(
+            place(r"\\wsl.localhost\Ubuntu\home\ana", &distro),
+            Placement::Workspace(0)
+        );
+        assert_eq!(
+            place(r"c:\work\Site", &[r"C:\Work"]),
+            Placement::Workspace(0)
+        );
+    }
+
     /// Other roots hold sessions as before: a share that isn't WSL's and a
     /// drive, whole names only.
     #[test]
@@ -915,14 +1114,58 @@ mod tests {
         );
     }
 
+    /// A row put under a workspace by hand lists there, whatever folder it
+    /// runs in; one put back on its machine lists in the machine's own
+    /// list, even inside a workspace's folder.
+    #[test]
+    fn a_row_placed_by_hand_wins_over_its_folder() {
+        let sessions = [
+            ("a", Some("/srv/app")),
+            ("b", Some("/srv/other")),
+            ("c", None),
+        ];
+        let roots = ["/srv/app", "/srv/web"];
+        let placed = place_sessions(&sessions, &[], &roots, false);
+        let pins = [
+            Some(Pin::Machine),
+            Some(Pin::Workspace(1)),
+            Some(Pin::Workspace(0)),
+        ];
+        assert_eq!(
+            pin_placements(placed, &pins),
+            [
+                Placement::Elsewhere,
+                Placement::Workspace(1),
+                Placement::Workspace(0),
+            ]
+        );
+    }
+
+    /// Unpinned, a row lists by its folder again, as before.
+    #[test]
+    fn an_unpinned_row_lists_by_its_folder() {
+        let sessions = [("a", Some("/srv/app")), ("b", Some("/srv/other"))];
+        let roots = ["/srv/app"];
+        let placed = place_sessions(&sessions, &[], &roots, false);
+        assert_eq!(
+            pin_placements(placed.clone(), &[None, None]),
+            [Placement::Workspace(0), Placement::Elsewhere]
+        );
+        // Fewer pins than rows: the rest by folder.
+        assert_eq!(pin_placements(placed.clone(), &[]), placed);
+    }
+
     #[test]
     fn a_wsl_distro_s_server_is_an_implicit_machine_named_by_its_distro() {
         let wsl = Machine::in_wsl("Ubuntu-24.04");
-        // The same key `pi_rpc::remote::wsl::label` gives its connection.
-        assert_eq!(wsl.fingerprint, "wsl://Ubuntu-24.04");
+        assert_eq!(wsl.fingerprint, "wsl://ubuntu-24.04");
+        // One server however the distro's name is spelled, shown as it was.
+        let lower = Machine::in_wsl("ubuntu-24.04");
+        assert_eq!(lower.fingerprint, wsl.fingerprint);
+        assert_eq!(lower.wsl(), Some("ubuntu-24.04"));
         assert_eq!(wsl.name, "Ubuntu-24.04 (WSL)");
         assert_eq!(wsl.wsl(), Some("Ubuntu-24.04"));
-        assert_eq!(wsl.address(), "wsl://Ubuntu-24.04");
+        assert_eq!(wsl.address(), "wsl://ubuntu-24.04");
         // Its server starts the distro's tabs, as this machine's does.
         assert!(wsl.is_server() && wsl.is_implicit() && !wsl.is_this_machine());
         assert!(wsl.ssh().is_none() && wsl.tailnet().is_none());
@@ -1011,7 +1254,7 @@ mod tests {
             Machine::in_wsl("Ubuntu"),
             vps.clone(),
         ];
-        assert_eq!(moved_host(&list, "wsl://Ubuntu", None), None);
+        assert_eq!(moved_host(&list, "wsl://ubuntu", None), None);
         // A saved machine is still found where the host moved.
         assert_eq!(moved_host(&list, "ssh://me@vps", None), Some(&vps));
     }
@@ -1453,5 +1696,119 @@ mod tests {
             "This machine's gentle-shell-server didn't answer within 15 s. It starts when none \
              runs; Try again asks it again."
         );
+    }
+
+    #[test]
+    fn another_machine_s_sessions_group_by_the_folder_they_run_in() {
+        let sessions = vec![
+            (Some("/code/app".to_string()), "first"),
+            (Some("/code/other".to_string()), "elsewhere"),
+            (Some("/code/app/".to_string()), "second"),
+        ];
+        let (groups, loose) = group_by_folder(sessions, false);
+        // Two folders, the first one it met first, each session listed once.
+        assert!(loose.is_empty());
+        assert_eq!(
+            groups,
+            [
+                FolderGroup {
+                    folder: Folder {
+                        path: "/code/app".into(),
+                        key: "/code/app".into(),
+                        name: "app".into(),
+                    },
+                    sessions: vec!["first", "second"],
+                },
+                FolderGroup {
+                    folder: Folder {
+                        path: "/code/other".into(),
+                        key: "/code/other".into(),
+                        name: "other".into(),
+                    },
+                    sessions: vec!["elsewhere"],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn two_folders_with_one_name_never_merge() {
+        // Another machine's folders are its own: the same name, or the same
+        // folder spelled in another case, is another group where the file
+        // system tells them apart.
+        let sessions = vec![
+            (Some("/code/app".to_string()), "a"),
+            (Some("/srv/app".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(sessions, false);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].folder.name, "app");
+
+        let sessions = vec![
+            (Some(r"C:\Work\Site".to_string()), "a"),
+            (Some("c:/work/site".to_string()), "b"),
+        ];
+        let (groups, loose) = group_by_folder(sessions.clone(), false);
+        assert_eq!(groups.len(), 2);
+        assert!(loose.is_empty());
+        let (groups, _) = group_by_folder(sessions, true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].folder.name, "Site");
+    }
+
+    #[test]
+    fn a_machine_s_own_os_decides_whether_its_folders_compare_without_case() {
+        // A Windows server's `C:\Work` and `c:\work` are one folder, seen
+        // from a Linux client too; a Linux server keeps `/srv/App` and
+        // `/srv/app` apart, seen from a macOS client too.
+        let windows = vec![
+            (Some(r"C:\Work\Site".to_string()), "a"),
+            (Some("c:/work/site".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(windows, ignore_case(Some("windows")));
+        assert_eq!(groups.len(), 1);
+        assert!(ignore_case(Some("macos")));
+        assert!(!ignore_case(Some("linux")));
+        let linux = vec![
+            (Some("/srv/App".to_string()), "a"),
+            (Some("/srv/app".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(linux, ignore_case(Some("linux")));
+        assert_eq!(groups.len(), 2);
+        // Nothing said: as this computer's file system does.
+        assert_eq!(ignore_case(None), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[test]
+    fn a_folded_folder_shows_the_most_urgent_tone_of_its_sessions() {
+        assert_eq!(folder_tone([]), None);
+        assert_eq!(folder_tone([Tone::Quiet, Tone::Asleep]), Some(Tone::Asleep));
+        assert_eq!(
+            folder_tone([Tone::Asleep, Tone::Working, Tone::Quiet]),
+            Some(Tone::Working)
+        );
+        assert_eq!(
+            folder_tone([Tone::Working, Tone::Waiting, Tone::Asleep]),
+            Some(Tone::Waiting)
+        );
+        assert_eq!(
+            folder_tone([Tone::Waiting, Tone::Error, Tone::Working]),
+            Some(Tone::Error)
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_folder_lists_flat_where_it_always_did() {
+        let sessions = vec![
+            (None, "unknown"),
+            (Some("/code/app".to_string()), "grouped"),
+            (Some("/".to_string()), "root"),
+        ];
+        let (groups, loose) = group_by_folder(sessions, false);
+        // No row can show a bare root's name: it stays flat with the one
+        // whose server didn't say.
+        assert_eq!(loose, ["unknown", "root"]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sessions, ["grouped"]);
     }
 }
