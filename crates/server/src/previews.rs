@@ -49,6 +49,11 @@ const FOLDER_LATE: &str = "a folder here doesn't answer (on a network mount that
 /// The folders being asked, by every search.
 static FOLDERS: Folders = Folders(Mutex::new(BTreeSet::new()));
 
+/// The locale `lsof` and `ps` run in, over any the server has (one started
+/// by launchd has none): in another they escape names that aren't ASCII.
+#[cfg(not(target_os = "linux"))]
+const UTF8: (&str, &str) = ("LC_ALL", "en_US.UTF-8");
+
 /// A TCP listener of this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Listener {
@@ -691,6 +696,7 @@ fn listeners() -> Result<Vec<Listener>, String> {
     let mut command = pi_rpc::command(&program);
     command
         .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pctn"])
+        .env(UTF8.0, UTF8.1)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // It fails when nothing listens: what it printed says.
@@ -891,6 +897,7 @@ fn process_cwds(pids: &[u32]) -> Result<HashMap<u32, PathBuf>, String> {
     let mut command = pi_rpc::command(&program);
     command
         .args(["-a", "-p", &list, "-d", "cwd", "-Fpn"])
+        .env(UTF8.0, UTF8.1)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // It fails when one of them can't be read: what it printed says.
@@ -944,6 +951,7 @@ fn command_lines(pids: &[u32]) -> HashMap<u32, Vec<String>> {
     // `-ww`: whole lines, whatever `COLUMNS` says.
     command
         .args(["-ww", "-o", "pid=,command=", "-p", &list])
+        .env(UTF8.0, UTF8.1)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // It fails when one of them is gone: what it printed says.
@@ -1529,6 +1537,51 @@ pub(crate) mod tests {
         assert_eq!((at_home.pages, at_home.why), (vec![], None));
         let odd = |server: &DevServer| vec![classifying(server.port)];
         assert_eq!(asked, [odd(&web), odd(&closes), vec![], vec![], vec![]]);
+    }
+
+    /// In the C locale, as launchd starts the server, `lsof` and `ps` would
+    /// write what isn't ASCII some other way: this test again, in it.
+    #[test]
+    fn accents_in_a_project_and_a_command_are_read_in_the_c_locale() {
+        const CHILD: &str = "GSS_C_LOCALE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "accents_in_a_project_and_a_command_are_read_in_the_c_locale";
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([&format!("previews::tests::{name}"), "--exact"])
+                .env(CHILD, "1")
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = scratch("accents");
+        let project = dir.join("home/cafetería ñandú");
+        std::fs::create_dir_all(&project).unwrap();
+        let (own, program) = (std::env::current_exe().unwrap(), dir.join("menú"));
+        if std::fs::hard_link(&own, &program).is_err() {
+            std::fs::copy(&own, &program).unwrap();
+        }
+        let server = DevServer::start(&program, &project, &dir, true);
+        let pid = server.child.id();
+        let cwds = process_cwds(&[pid]).unwrap();
+        let lines = command_lines(&[pid]);
+        let found = servers(vec![project.clone()], &dir.join("home"), |_| true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Each tool on its own, so neither hides the other.
+        let command = short_command(&lines[&pid], None);
+        assert_eq!(
+            (cwds.get(&pid), command.as_deref()),
+            (Some(&project), Some("menú"))
+        );
+        let page = Page {
+            project: "cafetería ñandú".into(),
+            command: Some("menú".into()),
+            port: server.port,
+        };
+        assert_eq!((found.pages, found.why), (vec![page], None));
     }
 
     #[test]
