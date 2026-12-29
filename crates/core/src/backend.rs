@@ -223,15 +223,18 @@ pub fn distros_in_use(saved: &Backend, roots: &[&str]) -> Vec<String> {
     let mut distros: Vec<String> = Vec::new();
     let folders = roots.iter().filter_map(|root| Backend::for_folder(root));
     for backend in std::iter::once(saved.clone()).chain(folders) {
-        if let Backend::Wsl { distro } = backend
-            && !distros
-                .iter()
-                .any(|seen| seen.eq_ignore_ascii_case(&distro))
-        {
-            distros.push(distro);
+        if let Backend::Wsl { distro } = backend {
+            add_distro(&mut distros, &distro);
         }
     }
     distros
+}
+
+/// Add `distro` to `distros` unless it is there, however it is spelled.
+fn add_distro(distros: &mut Vec<String>, distro: &str) {
+    if !distros.iter().any(|seen| seen.eq_ignore_ascii_case(distro)) {
+        distros.push(distro.to_string());
+    }
 }
 
 /// `path` with a WSL distro's share spelled as [`Backend::host_path`]
@@ -260,14 +263,17 @@ pub(crate) fn within(path: &str, folder: &str, ignore_case: bool) -> bool {
 }
 
 /// The WSL distros whose servers are the machines `machines` name
-/// (`wsl://<distro>`), in order.
+/// (`wsl://<distro>`), each once, in order.
 pub fn distros_of_machines(machines: &[&str]) -> Vec<String> {
-    machines
-        .iter()
-        .filter_map(|machine| machine.strip_prefix(crate::remote_machines::WSL_SCHEME))
-        .filter(|distro| !distro.is_empty())
-        .map(str::to_string)
-        .collect()
+    let mut distros = Vec::new();
+    for machine in machines {
+        if let Some(distro) = machine.strip_prefix(crate::remote_machines::WSL_SCHEME)
+            && !distro.is_empty()
+        {
+            add_distro(&mut distros, distro);
+        }
+    }
+    distros
 }
 
 /// `(distro, rest)` of `\\wsl.localhost\<distro>\<rest>` or
@@ -600,6 +606,9 @@ mod tests {
             "wsl://Debian",
         ];
         assert_eq!(distros_of_machines(&machines), ["Ubuntu", "Debian"]);
+        // Each once, however a key spells it.
+        let twice = ["wsl://ubuntu", "wsl://Ubuntu", "wsl://Debian"];
+        assert_eq!(distros_of_machines(&twice), ["ubuntu", "Debian"]);
     }
 
     #[test]
