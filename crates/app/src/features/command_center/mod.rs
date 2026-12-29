@@ -906,7 +906,8 @@ impl CommandCenter {
         let (tab, _) = self.agents.iter().find(|(_, agent)| {
             agent.upgrade().is_some_and(|agent| {
                 let agent = agent.read(cx);
-                let served = agent.served().map(|id| (THIS_MACHINE, id));
+                let on = agent.served_machine();
+                let served = agent.served().map(|id| (on.as_str(), id));
                 let at = agent.remote_session();
                 let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
                 served.or(at) == Some((machine, session))

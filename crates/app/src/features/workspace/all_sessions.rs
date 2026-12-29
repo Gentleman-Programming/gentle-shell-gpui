@@ -100,7 +100,8 @@ impl Workspace {
             Found::Built { agent, .. } => {
                 let agent = agent.read(cx);
                 let at = agent.remote_session().map(|at| at.machine.as_str());
-                let at = agent.served().map(|_| THIS_MACHINE).or(at);
+                let served = agent.served().map(|_| agent.served_machine());
+                let at = served.as_deref().or(at);
                 // Its own address, not whichever this computer is reached by.
                 let cut = machines.iter().any(|machine| {
                     Some(machine.saved.fingerprint.as_str()) == at
@@ -146,7 +147,8 @@ impl Workspace {
                             {
                                 continue;
                             }
-                            let served = session.served().map(|id| (THIS_MACHINE, id));
+                            let on = session.served_machine();
+                            let served = session.served().map(|id| (on.as_str(), id));
                             let at = session.remote_session();
                             let follows = at.map(|at| match at.machine.as_str() {
                                 machine if ours(machine) => (THIS_MACHINE, at.session.as_str()),
@@ -484,7 +486,8 @@ fn listed_works(session: &SessionView, cx: &App) -> Option<bool> {
     }
     let far = session.remote_session();
     let far = far.map(|at| (at.machine.as_str(), at.session.as_str()));
-    let (machine, id) = session.served().map(|id| (THIS_MACHINE, id)).or(far)?;
+    let on = session.served_machine();
+    let (machine, id) = session.served().map(|id| (on.as_str(), id)).or(far)?;
     let machine = lists(machine, cx).filter(|machine| machine.sessions_known())?;
     let info = machine.sessions.iter().find(|info| info.id == id)?;
     Some(listed_state(machine, info).0 == SessionState::Working)
@@ -715,6 +718,39 @@ pub(super) mod tests {
             let keys: Vec<_> = found.map(|entry| entry.key).collect();
             let tab = |tab| SessionKey::Saved { tab, leaf: 0 };
             assert_eq!(keys, [SessionKey::Pane(open), tab(12), tab(21)]);
+        });
+    }
+
+    /// A tab whose agent a WSL distro's server runs is that server's session:
+    /// listed once, in its tab, and closed there.
+    #[gpui_kit::test]
+    fn a_wsl_tab_is_its_distro_s_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let (_dir, ..) = serve(Vec::new(), Vec::new(), &mut cx);
+        let wsl = SavedMachine::in_wsl("Ubuntu");
+        let (app, _server) = pair();
+        cx.update(|_, cx| {
+            let one = vec![listed("one", Activity::Waiting, None)];
+            remote::serve_machine(wsl.clone(), app, &plain::hello(), one, cx)
+        });
+        let pane = act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_by_key(&SessionKey::Saved { tab: 11, leaf: 0 }, window, cx);
+            let distro = "Ubuntu".into();
+            ws.active_session().unwrap().update(cx, |agent, _| {
+                agent.set_backend(gentle_core::backend::Backend::Wsl { distro });
+                agent.follow_served(Some("one".into()));
+            });
+            ws.focused_pane().unwrap()
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            let found = ws.all_sessions(cx).0.into_iter();
+            let keys: Vec<_> = found.map(|entry| entry.key).collect();
+            let tab = |tab| SessionKey::Saved { tab, leaf: 0 };
+            assert_eq!(keys, [SessionKey::Pane(pane), tab(12), tab(21)]);
+            assert_eq!(
+                ws.session_at(&SessionKey::Pane(pane), cx),
+                Some((wsl.fingerprint.clone(), "one".into()))
+            );
         });
     }
 

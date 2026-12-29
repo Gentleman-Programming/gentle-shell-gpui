@@ -5,7 +5,6 @@
 use std::time::Instant;
 
 use gentle_core::command_center::tell_sites_apart;
-use gentle_core::remote_machines::THIS_MACHINE;
 
 use super::view::TITLE_ITEM;
 use super::*;
@@ -810,7 +809,7 @@ impl Workspace {
                     let agent = agent.read(cx);
                     let served = agent
                         .served()
-                        .map(|id| (THIS_MACHINE.to_owned(), id.to_owned()));
+                        .map(|id| (agent.served_machine(), id.to_owned()));
                     let at = agent.remote_session();
                     served.or(at.map(|at| (at.machine.clone(), at.session.clone())))
                 }),

@@ -184,10 +184,10 @@ pub(crate) fn still_allowed(cx: &App) -> Vec<String> {
 }
 
 /// The switch of the machine whose key is `fingerprint`; `None` for this
-/// computer and for one that has none. This same computer, reached another
+/// computer, its WSL distros and one that has none. This same computer, reached another
 /// way, has it only while a link of before is still to be turned off.
 pub(crate) fn row(fingerprint: &str, cx: &App) -> Option<Row> {
-    let there = found(fingerprint, cx).filter(|machine| !machine.saved.is_this_machine())?;
+    let there = found(fingerprint, cx).filter(|machine| !machine.saved.is_implicit())?;
     let here = found(THIS_MACHINE, cx)?;
     let known = &cx.global::<Remote>().machines.agents;
     let kept = known.get(fingerprint).cloned().unwrap_or_default();
@@ -401,7 +401,7 @@ fn moved(of: &str, at: IpAddr, cx: &mut App) {
     };
     let machines = &cx.global::<Remote>().machines;
     let others = machines.list.iter().map(|other| &other.saved);
-    let others = others.filter(|other| !other.is_this_machine());
+    let others = others.filter(|other| !other.is_implicit());
     let others: Vec<String> = others
         .map(|other| other.fingerprint.clone())
         .filter(|other| of == THIS_MACHINE || of == other)
@@ -898,7 +898,7 @@ fn mend(cx: &mut App) {
     };
     let machines = remote.machines.list.iter();
     let halfway: Vec<String> = machines
-        .filter(|machine| !machine.saved.is_this_machine() && idle(&machine.agents))
+        .filter(|machine| !machine.saved.is_implicit() && idle(&machine.agents))
         .map(|machine| machine.saved.fingerprint.clone())
         .filter(|there| wrong(there, cx) && owing(there, cx).is_empty())
         .collect();

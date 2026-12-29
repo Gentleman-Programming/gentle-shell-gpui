@@ -131,7 +131,7 @@ impl Workspace {
 
     /// The machine whose server runs the session `key`, and its id there;
     /// none for an agent of the app's own.
-    fn session_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
+    pub(super) fn session_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
         let here = |id: &str| (THIS_MACHINE.to_owned(), id.to_owned());
         match key {
             SessionKey::Pane(pane) => {
@@ -140,7 +140,7 @@ impl Workspace {
                 let far = agent.remote_session();
                 let far = far.map(|at| (at.machine.clone(), at.session.clone()));
                 let served = agent.served().filter(|_| agent.follows_a_server());
-                far.or_else(|| served.map(here))
+                far.or_else(|| Some((agent.served_machine(), served?.to_owned())))
             }
             SessionKey::Saved { tab, leaf } => {
                 let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
