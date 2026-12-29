@@ -157,7 +157,17 @@ impl Workspace {
         let cwd = cwd.map_or_else(|| self.root(), PathBuf::from);
         let session = if served {
             let file = file.map(PathBuf::from);
-            cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, file, window, cx))
+            let backend = crate::features::backend::for_tab(&cwd);
+            cx.new(|cx| {
+                let mut session =
+                    SessionView::new_served(cwd.clone(), at.session, file, window, cx);
+                // Its agent stays this computer's server's though new tabs
+                // there run in a WSL distro.
+                if let gentle_core::backend::Backend::Wsl { .. } = backend {
+                    session.set_fork_backend(gentle_core::backend::Backend::Local);
+                }
+                session
+            })
         } else {
             // An assignment is already bound to this exact server session.
             // Use the ordinary attach path even on this machine: a local

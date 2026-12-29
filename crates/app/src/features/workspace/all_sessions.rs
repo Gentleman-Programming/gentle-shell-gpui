@@ -754,6 +754,25 @@ pub(super) mod tests {
         });
     }
 
+    /// One of this computer's that no tab has, in a folder where new tabs run
+    /// in a WSL distro, opens in its own server, not the distro's.
+    #[gpui_kit::test]
+    fn this_computer_s_session_opens_here_from_a_wsl_folder(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let cwd = Some(r"\\wsl.localhost\Ubuntu\home\ana");
+        let one = vec![listed("one", Activity::Idle, cwd)];
+        let (_dir, ..) = serve(one, Vec::new(), &mut cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let key = SessionKey::Detached {
+                machine: THIS_MACHINE.into(),
+                session: "one".into(),
+            };
+            ws.open_behind(&key, window, cx);
+            assert!(ws.remote_session_pane(THIS_MACHINE, "one", cx).is_some());
+            assert!(ws.all_sessions(cx).0.iter().all(|entry| entry.key != key));
+        });
+    }
+
     /// The Command center's list, as a screen reader hears it.
     fn rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
         act(workspace, cx, |_, _, cx| cx.notify());
