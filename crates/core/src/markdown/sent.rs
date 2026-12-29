@@ -574,5 +574,24 @@ mod tests {
                 ),
             ]
         );
+        let Node::Root(banner_root) =
+            markdown::to_mdast(&rendered_banner, &options).expect("rendered banner should parse")
+        else {
+            panic!("expected root node for rendered banner");
+        };
+        let banner_break_counts: Vec<usize> = banner_root
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                Node::Heading(h) => Some(
+                    h.children
+                        .iter()
+                        .filter(|child| matches!(child, Node::Break(_)))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(banner_break_counts, vec![2, 2]);
     }
 }
