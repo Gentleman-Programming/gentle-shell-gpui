@@ -13615,33 +13615,43 @@ fn saved_sessions(scratch: &Scratch) -> String {
 }
 
 /// Its files are named in the conversation by their path, so the session that
-/// keeps them goes on, where the conversation is opened now.
+/// keeps them goes on, where the conversation is opened now, asleep or idle:
+/// its agent couldn't start again in a folder that is gone.
 #[test]
-fn a_sleeping_conversation_with_files_opens_after_its_folder_moved() {
-    let scratch = Scratch::new("onef");
-    let client = scratch.client();
-    let root = std::fs::canonicalize(&scratch.0).unwrap();
-    let (old, new) = (root.join("old"), root.join("new"));
-    std::fs::create_dir_all(&old).unwrap();
-    let file = root.join("conversation.jsonl");
-    std::fs::write(&file, "").unwrap();
-    std::fs::write(old.join("own-file"), file.to_str().unwrap()).unwrap();
-    let launch = relay::Launch::default();
-    let session = opened_file(&client, &old, &launch, &file);
-    attached(&client, &session);
-    let sent = saved_file(&client, &session);
-    waiting_for_its_file(&scratch);
-    quiet();
-    hibernated(&client, &session);
-    detached(&client, &session);
-    std::fs::rename(&old, &new).unwrap();
-    let again = opened_file(&client, &new, &launch, &file);
-    attached(&client, &again);
-    assert!(sent.exists(), "the files sent to it are gone");
+fn a_conversation_with_files_opens_after_its_folder_moved() {
+    for asleep in [true, false] {
+        let scratch = Scratch::new("onef");
+        let client = scratch.client();
+        let root = std::fs::canonicalize(&scratch.0).unwrap();
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        let file = root.join("conversation.jsonl");
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(old.join("own-file"), file.to_str().unwrap()).unwrap();
+        let launch = relay::Launch::default();
+        let session = opened_file(&client, &old, &launch, &file);
+        attached(&client, &session);
+        let sent = saved_file(&client, &session);
+        waiting_for_its_file(&scratch);
+        quiet();
+        if asleep {
+            hibernated(&client, &session);
+        }
+        detached(&client, &session);
+        std::fs::rename(&old, &new).unwrap();
+        let again = opened_file(&client, &new, &launch, &file);
+        // A server that stops now brings it back there.
+        let saved = saved_sessions(&scratch);
+        assert!(saved.contains(new.to_str().unwrap()), "{saved}");
+        assert!(!saved.contains(old.to_str().unwrap()), "{saved}");
+        attached(&client, &again);
+        assert!(sent.exists(), "the files sent to it are gone");
+    }
 }
 
 /// Two sessions on a conversation, from before there was one agent for each:
-/// the one that isn't given ends, unless files sent to it would go with it.
+/// the one that isn't given ends, or sleeps when files sent to it would go
+/// with it, so one agent is left.
 #[test]
 fn files_sent_to_a_doubled_session_outlive_an_open() {
     let scratch = Scratch::new("onef2");
@@ -13652,14 +13662,17 @@ fn files_sent_to_a_doubled_session_outlive_an_open() {
     attached(&first, &a);
     let b = opened_file(&second, &project, &launch, &file);
     attached(&second, &b);
-    let sent = saved_file(&second, &b);
+    let sent = [saved_file(&first, &a), saved_file(&second, &b)];
     waiting_for_its_file(&scratch);
     detached(&first, &a);
     detached(&second, &b);
     quiet();
-    opened_file(&first, &project, &launch, &file);
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(sent.exists(), "the files sent to it are gone");
+    let given = opened_file(&first, &project, &launch, &file);
+    let other = if given == a { &b } else { &a };
+    entry_where(&second, other, |entry| entry["hibernated"] == true);
+    for sent in sent {
+        assert!(sent.exists(), "the files sent to one are gone");
+    }
 }
 
 /// Wait for its conversation file to be saved before it goes to sleep.
