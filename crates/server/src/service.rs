@@ -514,7 +514,7 @@ fn links_text(proxy: &WebProxy, listeners: &[u16]) -> String {
 
 /// `link`: the address that opens `path` on what this machine serves on
 /// `port`, on another device of its owner's, once and within a minute, in the
-/// place of the page on `replace` when every address has one; or
+/// place of the page on `replace` when given; or
 /// why there is none. It fails when no server answers, and never starts one.
 pub fn link(paths: &Paths, port: u16, path: &str, replace: Option<u16>) -> Result<()> {
     let connection = connect(paths).map_err(|error| {

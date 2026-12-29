@@ -2602,8 +2602,8 @@ impl Server {
     }
 
     /// The public address that opens `path` on what this machine serves on
-    /// `port`, once and within a minute, no address free in the place of the
-    /// page on `replace` ([`gateway::Gate::link`]); why there is none.
+    /// `port`, once and within a minute, in the place of the page on
+    /// `replace` when given ([`gateway::Gate::link`]); why there is none.
     fn page_link(
         &self,
         port: u16,

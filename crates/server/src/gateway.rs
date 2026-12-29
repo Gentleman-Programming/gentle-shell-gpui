@@ -21,11 +21,15 @@
 //!   chooses it, its whole port and for as long as the browser
 //!   keeps its cookies, not only that path nor that minute, kept in the
 //!   listener's cookie [`COOKIE`] (`<machine>:<port>:<signature>`, signed with
-//!   the gateway's key: [`Target::cookie`]), has the browser clear what
-//!   another preview stored there (`Clear-Site-Data: "storage"`), keeps the key in the cookie
+//!   the gateway's key: [`Target::cookie`]), keeps the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
-//!   and 303 to the path. A request that isn't let in, can't be read or
-//!   isn't a `GET` doesn't spend the code; one that is does, also when its
+//!   and 303 to the path; or, when another preview had the listener, or this
+//!   browser had one there, 200 with a page that has the browser clear what
+//!   that one stored (`Clear-Site-Data: "storage"`, which WebKit ignores on
+//!   a redirect) and goes on to the path in its own place in the history
+//!   ([`go_on`]). A request that isn't let in, can't be read, isn't a `GET`
+//!   or another origin's page makes before anyone opens it (`Sec-Purpose`)
+//!   doesn't spend the code; one that is does, also when its
 //!   port, checked again then, is refused. Spent or late, it still takes the
 //!   browser that has the cookies of that same preview to its page, which
 //!   they open already. Refused for
@@ -103,14 +107,15 @@
 //! gets 403, a WebSocket's too; so does one the browser says another origin
 //! made (`Sec-Fetch-Site`), a page at another listener's address too, which is
 //! the same site and gets its cookies sent, but for a whole page opened from
-//! there. Never previewed (403): port 0, phone
+//! there, not loaded ahead (`Sec-Purpose`). Never previewed (403): port 0, phone
 //! access's port and the gateway's own four, so it never forwards to itself or
 //! around phone access's prefix. A machine other than this one
 //! ([`crate::hub::THIS`]) gets 404, before anything is forwarded. A proxy's
 //! request (another host's URL, `CONNECT`, `*`) and a header value that
 //! isn't UTF-8 get 400.
 //!
-//! Limits: [`CONNECTIONS`] at once, apart from phone access's: one more
+//! Limits: [`CONNECTIONS`] at once on each of its ports, apart from phone
+//! access's, so a page that uses up its own leaves the others theirs: one more
 //! gets 503 with `Retry-After: 1` and is closed (past [`REFUSING`] such
 //! answers under way, closed at once), and the server's log says so once
 //! for each burst, which ends only once a connection is taken with at most
@@ -410,7 +415,8 @@ const LINK_LIFE: Duration = Duration::from_secs(60);
 /// oldest.
 const LINKS: usize = 64;
 
-/// The most connections served at once, spliced ones included.
+/// The most connections each of its ports serves at once, spliced ones
+/// included.
 const CONNECTIONS: usize = 128;
 
 /// The most connections past [`CONNECTIONS`] being told so (503) at once;
@@ -647,8 +653,6 @@ impl Bound {
                 body_idle: limit("BODY", BODY_IDLE),
             })
         };
-        let open = Arc::new(AtomicUsize::new(0));
-        let busy = Arc::new(Busy::default());
         let mut running = Running {
             port: self.port,
             listeners: Vec::new(),
@@ -673,6 +677,8 @@ impl Bound {
             }
             running.listeners.push(port);
             let gate = gate(port);
+            let open = Arc::new(AtomicUsize::new(0));
+            let busy = Arc::new(Busy::default());
             for listener in listeners {
                 let (gate, stop, open, busy, spliced) = (
                     gate.clone(),
@@ -797,11 +803,11 @@ struct Book {
 
 impl Book {
     /// Which of the `published` addresses, each its listener's, a link to
-    /// `target` opens at: the one that page has, else a free one; else the
-    /// only one there is, or that of the page on `replace`, whose link, not
-    /// opened yet, opens nothing any more. An address is held for a page from
-    /// when its link is made, for as long as that would open. None: why, and
-    /// the pages that have them.
+    /// `target` opens at: that of the page on `replace`, whose link, not
+    /// opened yet, opens nothing any more; none given, the one `target` has,
+    /// else a free one, else the only one there is. An address is held for a
+    /// page from when its link is made, for as long as that would open. None:
+    /// why, and the pages that have them when every one is.
     fn place(
         &mut self,
         target: &Target,
@@ -817,18 +823,32 @@ impl Book {
             })
             .collect();
         let find = |wanted: Option<&Target>| has.iter().position(|page| page.as_ref() == wanted);
-        if let Some(at) = find(Some(target)).or_else(|| find(None)) {
-            return Ok(at);
-        }
-        if published.len() == 1 {
-            return Ok(0);
-        }
-        let mut ports = has.iter().flatten().map(|page| page.port);
-        if let Some(at) = replace.and_then(|replace| ports.position(|port| port == replace)) {
+        let its_own = find(Some(target));
+        if let Some(replace) = replace {
+            if let Some(at) = its_own {
+                let (port, address) = (target.port, &published[at].1);
+                let why = format!(
+                    "the page on port {port} has an address already, {address}: leave --replace out"
+                );
+                return Err(why.into());
+            }
+            let on = |page: &Option<Target>| page.as_ref().is_some_and(|page| page.port == replace);
+            let at = has.iter().position(on).ok_or_else(|| {
+                format!(
+                    "no address links open at has a page on port {replace} to replace: leave \
+                     --replace out"
+                )
+            })?;
             let listener = published[at].0;
             let links = &mut self.links.0;
             links.retain(|link| link.listener != listener || link.spent);
             return Ok(at);
+        }
+        if let Some(at) = its_own.or_else(|| find(None)) {
+            return Ok(at);
+        }
+        if published.len() == 1 {
+            return Ok(0);
         }
         let pages = has.iter().flatten().zip(published);
         Err(NoLink::full(
@@ -1692,7 +1712,7 @@ fn answer(
         Some("open") => match open(request, gate) {
             Ok(opened) => {
                 let secure = gate.scheme(request) == "https";
-                let _ = see_other(client, &opened, gate.port, &gate.key, secure);
+                let _ = go_on(client, &opened, gate.port, &gate.key, secure);
             }
             Err(refused) => turn_away(client, &request.target, refused),
         },
@@ -1745,6 +1765,10 @@ struct Opened {
 /// that page's from then on; a link spent or late only takes the browser to
 /// the page while it still is.
 fn open(request: &Request, gate: &Gate) -> Result<Opened, Refused> {
+    if from_elsewhere(request) && ahead(request) {
+        let why = "the gateway answers only its own pages";
+        return Err((Reason::NotLetIn, why.to_string()));
+    }
     let has = gate
         .keyed(request)
         .then(|| Target::of(request, gate.port, &gate.key))
@@ -1778,11 +1802,13 @@ fn on_the_preview(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-/// 303 to the path of what was `opened` at `listener`, its target kept in
-/// [`COOKIE`] and the gateway's `key` in [`KEY_COOKIE`], sent back only over
-/// HTTPS when `secure`. What another page stored there is cleared, but the
-/// cookies: those are the whole host's.
-fn see_other(
+/// Take the browser to the path of what was `opened` at `listener`, its
+/// target kept in [`COOKIE`] and the gateway's `key` in [`KEY_COOKIE`], sent
+/// back only over HTTPS when `secure`: with a 303, or, when what another page
+/// stored there is to be cleared (but the cookies: those are the whole
+/// host's), with a page that goes on at once, taking its own place in the
+/// history, since WebKit clears nothing on a redirect.
+fn go_on(
     stream: &mut impl Write,
     opened: &Opened,
     listener: u16,
@@ -1790,38 +1816,65 @@ fn see_other(
     secure: bool,
 ) -> std::io::Result<()> {
     let secure = if secure { "; Secure" } else { "" };
-    let clear = if opened.clear {
-        "Clear-Site-Data: \"storage\"\r\n"
+    let (first, page) = if opened.clear {
+        let path = opened
+            .path
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        (
+            "200 OK\r\nClear-Site-Data: \"storage\"\r\nContent-Type: text/html; charset=utf-8"
+                .to_string(),
+            format!("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url={path}\">"),
+        )
     } else {
-        ""
+        let to = format!("303 See Other\r\nLocation: {}", opened.path);
+        (to, String::new())
     };
-    let head = format!(
-        "HTTP/1.1 303 See Other\r\nLocation: {}\r\n\
+    let answer = format!(
+        "HTTP/1.1 {first}\r\n\
          Set-Cookie: {}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
-         Set-Cookie: {KEY_COOKIE}={key}; Path=/; HttpOnly; SameSite=Lax{secure}\r\n{clear}\
-         Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        opened.path,
+         Set-Cookie: {KEY_COOKIE}={key}; Path=/; HttpOnly; SameSite=Lax{secure}\r\n\
+         Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
         cookie_name(listener),
-        opened.target.cookie(listener, key)
+        opened.target.cookie(listener, key),
+        page.len()
     );
-    stream.write_all(head.as_bytes())?;
+    stream.write_all(answer.as_bytes())?;
     stream.flush()
+}
+
+/// Whether `request`'s header `name` says `wanted`.
+fn says(request: &Request, name: &str, wanted: &str) -> bool {
+    let said = request.header(name);
+    said.is_some_and(|said| said.trim().eq_ignore_ascii_case(wanted))
+}
+
+/// Whether the browser says a page of another origin made `request`.
+fn from_elsewhere(request: &Request) -> bool {
+    ["same-site", "cross-site"]
+        .iter()
+        .any(|site| says(request, "sec-fetch-site", site))
+}
+
+/// Whether the browser loads what `request` asks for before anyone opens it
+/// (a prefetch, a prerender).
+fn ahead(request: &Request) -> bool {
+    request.header("sec-purpose").is_some()
 }
 
 /// Whether `request`, when it names an `Origin`, comes from a page of the
 /// gateway itself as the browser sees it: `scheme` ([`Gate::scheme`]) and
 /// its `Host`. Nor, when the browser says so (`Sec-Fetch-*`), from a page of
 /// another origin, which another listener's is, on the same site: only a
-/// whole page opened from there is let in.
+/// whole page opened from there is let in, not one loaded ahead ([`ahead`]).
 fn same_origin(request: &Request, scheme: &str) -> Result<(), String> {
     let refused = || Err("the gateway answers only its own pages".to_string());
-    let says = |name: &str, wanted: &str| {
-        let said = request.header(name);
-        said.is_some_and(|said| said.trim().eq_ignore_ascii_case(wanted))
-    };
-    let elsewhere = ["same-site", "cross-site"].map(|site| says("sec-fetch-site", site));
-    let opens = says("sec-fetch-mode", "navigate") && says("sec-fetch-dest", "document");
-    if elsewhere.contains(&true) && !opens {
+    let opens = says(request, "sec-fetch-mode", "navigate")
+        && says(request, "sec-fetch-dest", "document")
+        && !ahead(request);
+    if from_elsewhere(request) && !opens {
         return refused();
     }
     let Some(origin) = request.header("origin") else {

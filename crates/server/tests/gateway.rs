@@ -254,7 +254,7 @@ fn open_page(client: &Connection, gateway: u16, port: u16) {
              Tailscale-User-Login: me@example.com\r\n\r\n"
         ),
     );
-    assert_eq!(status(&answer), 303, "{}", text(&answer));
+    assert_eq!(goes_to(&answer), "/");
 }
 
 /// Where the server keeps the gateway's key.
@@ -557,6 +557,33 @@ fn refusal(status: u16, why: &str) -> String {
     )
 }
 
+/// Where `answer`, which opens a page, takes the browser: a redirect, or, with
+/// something to clear there first, a page of the gateway's own that goes on.
+fn goes_to(answer: &[u8]) -> String {
+    let said = text(answer);
+    let (head, body) = said.split_once("\r\n\r\n").unwrap();
+    if status(answer) == 303 {
+        assert!(!said.contains("Clear-Site-Data"), "{said}");
+        assert_eq!(body, "", "{said}");
+        let to = head.split_once("\r\nLocation: ").expect(&said).1;
+        return to.split("\r\n").next().unwrap().to_string();
+    }
+    assert_eq!(status(answer), 200, "{said}");
+    for header in [
+        "Clear-Site-Data: \"storage\"",
+        "Content-Type: text/html; charset=utf-8",
+        "Referrer-Policy: no-referrer",
+        "Cache-Control: no-store",
+        &format!("Content-Length: {}", body.len()),
+    ] {
+        assert!(head.contains(&format!("\r\n{header}")), "{header}: {said}");
+    }
+    body.strip_prefix("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=")
+        .and_then(|rest| rest.strip_suffix("\">"))
+        .expect(&said)
+        .to_string()
+}
+
 /// Why `/__gentle/open` turned a link away, in `answer`: always a redirect to
 /// the page that says so for `code`, off the address that carries a code,
 /// which nothing in it repeats, with nothing set nor stored.
@@ -677,8 +704,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     assert_eq!(body(&answer), r#"{"ok":true}"#);
     let answer = get(&link_to(&client, up), owner);
     let said = text(&answer);
-    assert_eq!(status(&answer), 303, "{said}");
-    assert!(said.contains("\r\nLocation: /\r\n"), "{said}");
+    assert_eq!(goes_to(&answer), "/");
     assert!(
         said.contains(&format!(
             "\r\nSet-Cookie: __gentle_target_{gateway}={chosen}; Path=/; HttpOnly; SameSite=Lax\r\n"
@@ -1245,6 +1271,23 @@ fn the_gateway_caps_its_connections() {
     }
 }
 
+/// Each listener has a cap of its own: a page that uses up its address's
+/// leaves the others theirs.
+#[test]
+fn a_page_with_every_connection_of_its_address_leaves_the_others_theirs() {
+    let scratch = Scratch::new("gwcaps");
+    let (_client, gateway) = serve_local(&scratch);
+    let health = |listener: u16| status(&get_at(listener, "/__gentle/health", ""));
+    let _held: Vec<TcpStream> = (0..128)
+        .map(|_| TcpStream::connect(("127.0.0.1", gateway)).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(health(gateway), 503);
+    for listener in gateway + 1..gateway + 4 {
+        assert_eq!(health(listener), 200, "{listener}");
+    }
+}
+
 /// A request the dev server never answers is let go once its client
 /// leaves: the dev server's connection is closed and the gateway's slot
 /// freed, so 128 such requests left behind keep no other out.
@@ -1770,7 +1813,7 @@ fn the_gateway_lets_in_only_with_its_key() {
     not_found(&get("/__gentle/open", ""), "nothing asked");
     let answer = get(&link_to(&client, up), "");
     let said = text(&answer);
-    assert_eq!(status(&answer), 303, "{said}");
+    assert_eq!(goes_to(&answer), "/");
     assert!(
         said.contains(&format!(
             "\r\nSet-Cookie: __gentle_target_{gateway}={}; Path=/; HttpOnly; SameSite=Lax\r\n",
@@ -3943,7 +3986,7 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
     }
     // Who isn't let in doesn't spend it.
     let opened = open(&first, owner);
-    assert_eq!(status(&opened), 303, "{}", text(&opened));
+    assert_eq!(goes_to(&opened), "/");
     assert!(
         text(&opened).contains(&format!(
             "\r\nSet-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax; Secure\r\n"
@@ -4035,7 +4078,7 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
     turned_away(&open(&before, you), "code");
     let after = link();
     turned_away(&open(&after, owner), "not-let-in");
-    assert_eq!(status(&open(&after, you)), 303);
+    assert_eq!(goes_to(&open(&after, you)), "/");
     assert_eq!(status(&closed(gateway, page(&key, you).as_bytes())), 404);
     upstream.untouched();
 
@@ -4131,7 +4174,7 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
     wait_for("the pairing port back", Duration::from_secs(10), || {
         status(&page(up)) == 409
     });
-    assert_eq!(status(&open(&link_to(&client, up))), 303);
+    assert_eq!(goes_to(&open(&link_to(&client, up))), "/");
     assert_eq!(status(&page(up)), 200);
     upstream.next();
 
@@ -4287,11 +4330,13 @@ fn no_answer_to_open_leaves_a_page_at_the_address_with_the_code() {
     assert_eq!(
         text(&opened),
         format!(
-            "HTTP/1.1 303 See Other\r\nLocation: /\r\n\
+            "HTTP/1.1 200 OK\r\nClear-Site-Data: \"storage\"\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
              Set-Cookie: __gentle_target_{gateway}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
              Set-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax\r\n\
-             Clear-Site-Data: \"storage\"\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n",
+             Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
+             Content-Length: 60\r\nConnection: close\r\n\r\n\
+             <!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/\">",
             signed_target(&key, gateway, "this", nothing_there)
         )
     );
@@ -4364,8 +4409,7 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
     assert_ne!(link, link_on(&client, up, "/docs?a=1#b"));
     let opened = |answer: &[u8]| {
         let said = text(answer);
-        assert_eq!(status(answer), 303, "{said}");
-        assert!(said.contains("\r\nLocation: /docs?a=1#b\r\n"), "{said}");
+        assert_eq!(goes_to(answer), "/docs?a=1#b");
         let chosen = signed_target(&key, gateway, "this", up);
         assert!(
             said.contains(&format!(
@@ -4524,8 +4568,8 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
         .and_then(|target| target.strip_suffix('\n'))
         .expect(&url);
     let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
-    let answer = text(&closed(gateway, request.as_bytes()));
-    assert!(answer.contains("\r\nLocation: /docs?a=1\r\n"), "{answer}");
+    let answer = closed(gateway, request.as_bytes());
+    assert_eq!(goes_to(&answer), "/docs?a=1");
     let answer = closed(gateway, request.as_bytes());
     turned_away(&answer, "code");
 
@@ -4708,8 +4752,7 @@ fn open_link(client: &Connection, gateway: u16, port: u16, more: &str) -> (u16, 
         .find_map(|at| Some((at, url.strip_prefix(&address(at))?)))
         .expect(&url);
     let answer = get_at(gateway + at, target, more);
-    assert_eq!(status(&answer), 303, "{}", text(&answer));
-    assert!(text(&answer).contains("\r\nLocation: /\r\n"));
+    assert_eq!(goes_to(&answer), "/");
     (gateway + at, text(&answer))
 }
 
@@ -4934,7 +4977,7 @@ fn a_page_takes_anothers_address_only_when_told_which() {
     open_link(&client, gateway, one.port, "");
     let link = link_to(&client, two.port);
     assert!(shows(gateway, &one));
-    assert_eq!(status(&get_at(gateway, &link, "")), 303);
+    assert_eq!(goes_to(&get_at(gateway, &link, "")), "/");
     assert!(shows(gateway, &two) && !shows(gateway, &one));
 
     publish(&scratch, &[gateway, gateway + 1]);
@@ -4954,9 +4997,6 @@ fn a_page_takes_anothers_address_only_when_told_which() {
     );
     let refused = json!({"type": "error", "id": "whole", "message": why, "pages": pages});
     assert_eq!(asked(&client, three.port, json!({})), refused);
-    // Not one of them.
-    let nobody = json!({"replace": gateway});
-    assert_eq!(asked(&client, three.port, nobody), refused);
     let bad = asked(&client, three.port, json!({"replace": 70000}));
     assert_eq!(bad["type"], "error", "{bad}");
     assert!(shows(gateway, &two) && shows(gateway + 1, &one));
@@ -4979,7 +5019,7 @@ fn a_page_takes_anothers_address_only_when_told_which() {
     assert!(shows(gateway + 1, &one));
     let held = asked(&client, one.port, json!({}));
     assert_eq!(held["pages"][1]["port"], three.port, "{held}");
-    assert_eq!(status(&get_at(gateway + 1, target, "")), 303);
+    assert_eq!(goes_to(&get_at(gateway + 1, target, "")), "/");
     assert!(shows(gateway + 1, &three));
     assert!(!shows(gateway + 1, &one) && shows(gateway, &two));
 
@@ -4993,8 +5033,68 @@ fn a_page_takes_anothers_address_only_when_told_which() {
     let given_up = of(&one, &three);
     let last = of(&three, &one);
     turned_away(&get_at(gateway + 1, &given_up, ""), "code");
-    assert_eq!(status(&get_at(gateway + 1, &last, "")), 303);
+    assert_eq!(goes_to(&get_at(gateway + 1, &last, "")), "/");
     assert!(shows(gateway + 1, &three));
+}
+
+/// The page named to give its address up does, with another free too; when
+/// none of them is on that port, or the page asked for has an address
+/// already, there is no link, and it is said.
+#[test]
+fn a_page_named_to_give_its_address_up_is_never_passed_over() {
+    let scratch = Scratch::new("gwnamed");
+    let (client, gateway) = serve_local(&scratch);
+    let (one, two, three, nobody) = (free_port(), free_port(), free_port(), free_port());
+    let replacing = |port: u16, replace: u16| {
+        let mut said = asked(&client, port, json!({"replace": replace}));
+        said["url"].take().as_str().map_or_else(
+            || {
+                assert_eq!(said["pages"], Value::Null, "{said}");
+                Err(said["message"].as_str().unwrap().to_string())
+            },
+            |url| Ok(url.to_string()),
+        )
+    };
+    let none = |port: u16| {
+        Err(format!(
+            "no address links open at has a page on port {port} to replace: leave --replace out"
+        ))
+    };
+    publish(&scratch, &[gateway, gateway + 1]);
+    // None has one yet.
+    assert_eq!(replacing(one, nobody), none(nobody));
+    open_link(&client, gateway, one, "");
+    assert_eq!(replacing(two, nobody), none(nobody));
+    let url = replacing(two, one).unwrap();
+    let target = url.strip_prefix(&address(0)).expect(&url);
+    assert_eq!(goes_to(&get_at(gateway, target, "")), "/");
+    // The other one stayed free.
+    assert_eq!(open_link(&client, gateway, one, "").0, gateway + 1);
+
+    let has = Err(format!(
+        "the page on port {one} has an address already, {}: leave --replace out",
+        address(1)
+    ));
+    assert_eq!(replacing(one, two), has);
+    assert_eq!(replacing(one, one), has);
+    assert_eq!(replacing(one, nobody), has);
+    let output = scratch
+        .command("link")
+        .args([three.to_string(), format!("--replace={nobody}")])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(
+        text(&output.stderr),
+        format!("gentle-shell-server: {}\n", none(nobody).unwrap_err())
+    );
+
+    // With only one published, too.
+    publish(&scratch, &[gateway]);
+    assert_eq!(replacing(three, one), none(one));
+    let url = replacing(three, two).unwrap();
+    assert!(url.starts_with(&address(0)), "{url}");
 }
 
 /// A link opens only at its own address, and a page's cookie only there:
@@ -5133,6 +5233,37 @@ fn a_page_at_another_address_asks_nothing_of_this_one() {
         assert_eq!(get(site, mode, dest), CLOSED_ANSWER, "{site} {mode} {dest}");
         page.next();
     }
+
+    // Nor does it load a whole page before anyone opens it: a link it has
+    // isn't spent so.
+    let ahead = |target: &str, site: &str, purpose: &str| {
+        let said = format!(
+            "Sec-Fetch-Site: {site}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\
+             Sec-Purpose: {purpose}\r\n"
+        );
+        get_at(gateway, target, &format!("Cookie: {cookies}\r\n{said}"))
+    };
+    let link = link_to(&client, page.port);
+    for site in ["same-site", "cross-site"] {
+        for purpose in ["prefetch", "prefetch;prerender"] {
+            assert_eq!(
+                text(&ahead("/", site, purpose)),
+                refusal(403, "the gateway answers only its own pages"),
+                "{site} {purpose}"
+            );
+            assert_eq!(
+                turned_away(&ahead(&link, site, purpose), "not-let-in"),
+                "the gateway answers only its own pages"
+            );
+        }
+    }
+    page.untouched();
+    for site in ["same-origin", "none"] {
+        assert_eq!(ahead("/", site, "prefetch"), CLOSED_ANSWER, "{site}");
+        page.next();
+    }
+    // Unspent: it opens, without the cookies that would open it anyway.
+    assert_eq!(goes_to(&get_at(gateway, &link, "")), "/");
 }
 
 /// What the last page left in the browser at an address is cleared when
@@ -5149,7 +5280,8 @@ fn what_the_last_page_stored_is_cleared_when_another_takes_its_address() {
             format!("Cookie: {}\r\n", cookies_of(&key, gateway, had))
         });
         let (_, answer) = open_link(&client, gateway, port, &had);
-        let clearing = answer.contains("\r\nClear-Site-Data: \"storage\"\r\n");
+        // Never on a redirect, where WebKit passes it over.
+        let clearing = answer.starts_with("HTTP/1.1 200 ");
         assert_eq!(clearing, answer.contains("Clear-Site-Data"), "{answer}");
         clearing
     };
@@ -5160,6 +5292,18 @@ fn what_the_last_page_stored_is_cleared_when_another_takes_its_address() {
     assert!(!clears(two, Some(two)));
     // Another browser, which had the first one.
     assert!(clears(two, Some(one)));
+
+    // Whatever the path has is only the address that page goes on to; the
+    // link opened again goes there with a redirect, nothing to clear.
+    let path = "/ñ<b>&amp;?a=\"'&b=1;url=/x#é";
+    let link = link_on(&client, one, path);
+    assert_eq!(
+        goes_to(&get_at(gateway, &link, "")),
+        "/ñ&lt;b&gt;&amp;amp;?a=&quot;'&amp;b=1;url=/x#é"
+    );
+    let had = format!("Cookie: {}\r\n", cookies_of(&key, gateway, one));
+    let again = get_at(gateway, &link, &had);
+    assert_eq!((status(&again), goes_to(&again)), (303, path.to_string()));
 }
 
 /// Behind the owner's own proxy each address is a host name, in the order of
@@ -5198,7 +5342,7 @@ fn each_address_has_a_host_name_of_its_own_behind_the_owners_proxy() {
         let other = if at == 0 { "b" } else { "a" };
         assert_eq!(status(&get("/__gentle/health", other)), 403);
         let opened = get(target, name);
-        assert_eq!(status(&opened), 303);
+        assert_eq!(goes_to(&opened), "/");
         assert!(text(&opened).contains("; Secure\r\n"), "{}", text(&opened));
     }
     assert!(ask_link(&client, free_port(), "/").is_err());

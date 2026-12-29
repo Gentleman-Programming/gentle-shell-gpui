@@ -203,7 +203,8 @@
 //!   why there is none; when that is that every address has a page already,
 //!   with those too, `"pages":[{"port":3000,"url":"https://…"}]`
 //!   ([`OpenPage`]), one of whose ports, as `"replace"` when asked again,
-//!   gives its address up.
+//!   gives its address up (`error` when none of them is on it, or the page
+//!   asked for has an address already).
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -705,7 +706,7 @@ pub enum DeviceMessage {
     },
     Devices,
     /// Make a link to `path` on what this machine serves on `port`, in the
-    /// place of the page on `replace` when no address is free.
+    /// place of the page on `replace` when given.
     PageLink {
         id: String,
         port: u16,
@@ -3173,7 +3174,7 @@ pub fn share_links(on: bool) -> Value {
 }
 
 /// `page_link`, to a server: make a link to `path` on what its machine
-/// serves on `port`; no address free, in the place of the page on `replace`.
+/// serves on `port`, in the place of the page on `replace` when given.
 pub fn page_link(id: &str, port: u16, path: &str, replace: Option<u16>) -> Value {
     let mut link = json!({"type": "page_link", "id": id, "port": port, "path": path});
     if let Some(replace) = replace {
