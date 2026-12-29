@@ -20,8 +20,14 @@ fn context_indicator_follows_general_settings(cx: &mut TestAppContext) {
         act(&home.workspace, &mut home.cx, |ws, window, cx| {
             ws.open_settings(window, cx);
         });
-        home.click("settings-nav-general-command-center");
-        home.click("settings-command-center-context");
+        assert!(!home.shows("settings-nav-general-command-center"));
+        if visible {
+            home.types("command center");
+            home.keys("tab space");
+        } else {
+            home.click("settings-nav-general-shell");
+            home.click("settings-command-center-context");
+        }
         home.keys("escape");
         assert!(home.shows("command-center-card-0"));
         assert_eq!(home.shows("command-center-meter-0"), visible);

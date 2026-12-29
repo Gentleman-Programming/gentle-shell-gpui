@@ -122,7 +122,6 @@ pub(super) enum SettingsPage {
     GeneralShell,
     GeneralBackend,
     GeneralWorkspaces,
-    GeneralCommandCenter,
     GeneralDiagnostics,
     GeneralFeedback,
     AppearanceWorkspace,
@@ -167,11 +166,10 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 33] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
-        Self::GeneralCommandCenter,
         Self::GeneralDiagnostics,
         Self::GeneralFeedback,
         Self::AppearanceWorkspace,
@@ -212,7 +210,7 @@ impl SettingsPage {
                 "settings-nav-general-shell",
                 "settings.nav.general.shell",
                 "settings.nav.general.shell.description",
-                "gentle shell home setup requirements agent directory configuration launcher path environment initial status doctor dev binary assets routing",
+                "gentle shell home setup requirements agent directory configuration launcher path environment initial status doctor dev binary assets routing command center context window indicator ring",
             ),
             Self::GeneralBackend => (
                 C::General,
@@ -227,13 +225,6 @@ impl SettingsPage {
                 "settings.nav.general.workspaces",
                 "settings.nav.general.workspaces.description",
                 "workspace workspaces close closing last tab keep ask",
-            ),
-            Self::GeneralCommandCenter => (
-                C::General,
-                "settings-nav-general-command-center",
-                "command_center.name",
-                "settings.nav.general.command_center.description",
-                "command center context window indicator ring",
             ),
             Self::GeneralDiagnostics => (
                 C::General,
@@ -486,7 +477,7 @@ impl SettingsPage {
     /// text for a key, so a page is found in the language it is drawn in.
     pub fn matches_query(self, query: &str, text: &dyn Fn(&'static str) -> String) -> bool {
         let info = self.info();
-        let searchable = format!(
+        let mut searchable = format!(
             "{} {} {} {}",
             text(info.category.label()),
             text(info.label),
@@ -494,6 +485,10 @@ impl SettingsPage {
             info.keywords
         )
         .to_lowercase();
+        if self == Self::GeneralShell {
+            searchable.push(' ');
+            searchable.push_str(&text("settings.general.command_center.context").to_lowercase());
+        }
 
         query
             .split_whitespace()
@@ -923,6 +918,23 @@ mod tests {
             ("engram version", SettingsPage::UpdatesTools),
         ] {
             assert_eq!(first(query), Some(owner), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn command_center_search_lands_on_gentle_shell() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        for language in ["en", "es"] {
+            let text = |key| catalog.text(language, key).to_string();
+            for query in [
+                text("command_center.name"),
+                text("settings.general.command_center.context"),
+            ] {
+                let first = SettingsPage::ALL
+                    .into_iter()
+                    .find(|page| page.matches_query(&query, &text));
+                assert_eq!(first, Some(SettingsPage::GeneralShell), "{query}");
+            }
         }
     }
 
