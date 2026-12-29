@@ -4,7 +4,8 @@
 //! other machines reach it by), its pairing code, the device asking to pair
 //! and its paired devices, and whether it is reachable from the tailnet,
 //! with its tailnet address as a QR, and while it is the host, Phone
-//! access with the `tailscale serve` command and Notifications (the Web Push
+//! access with the `tailscale serve` command, sharing links with those that
+//! publish the addresses they open at, and Notifications (the Web Push
 //! phones and ntfy, each with a test). Each machine may be made the host,
 //! which keeps the machine list every computer shares. Listening, pairing,
 //! revoking, keeping machines connected and the host are
@@ -22,7 +23,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use pi_rpc::remote::phone_serve::ProbeError;
+use pi_rpc::remote::phone_serve::{
+    GatewaySetup, ProbeError, gateway_routes, probe_diagnosed, serve_publishes_gateway,
+};
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting, WebStatus};
 
@@ -199,7 +202,8 @@ fn phone_error_key(error: &PhoneError) -> &'static str {
 }
 
 /// The last check of a route to `target`, which finds a `T` (its URL) or
-/// fails with `E`.
+/// fails with `E`: phone access's link ([`PhoneChecks`]), or what Serve
+/// publishes of links ([`LinksSetup`]).
 struct RouteChecks<E, T = String> {
     generation: u64,
     probe: Option<RouteProbe<E, T>>,
@@ -427,9 +431,143 @@ fn links_status(web: &WebStatus, cx: &App) -> Option<Div> {
     }
 }
 
+/// What Serve publishes of links and what is left to publish, or why that
+/// couldn't be read.
+type LinksSetup = Result<GatewaySetup, PhoneError>;
+
+/// How `status` (`tailscale serve status --json`) publishes the gateway's
+/// `listeners` on the node `node_status` says this is, by the server's own
+/// rule ([`gateway_routes`]).
+fn links_setup(
+    status: &str,
+    listeners: &[u16],
+    node_status: &str,
+) -> Result<GatewaySetup, ServeError> {
+    let host = gentle_core::phone_serve::node_name(node_status)?;
+    let status: serde_json::Value = serde_json::from_str(status).map_err(|_| ServeError::Unsafe)?;
+    let routes = gateway_routes(&status, listeners, &host);
+    Ok(GatewaySetup::new(listeners, &routes))
+}
+
+/// [`links_setup`] now. Blocks (it runs `tailscale`, which only reads): call
+/// from a background executor.
+fn read_links_setup(listeners: &[u16]) -> LinksSetup {
+    probe_diagnosed(|status, node| links_setup(status, listeners, node))
+}
+
+/// The ports links open through on this machine, the host, while they are on.
+fn links_listeners(cx: &App) -> Option<(&WebStatus, &[u16])> {
+    let state = remote::get(cx).filter(|state| state.host() == Some(THIS_MACHINE))?;
+    let web = state.web()?;
+    let gateway = web.gateway.as_ref()?;
+    (gateway.on && !gateway.ports.is_empty()).then_some((web, gateway.ports.as_slice()))
+}
+
+/// Those `tailscale serve` can publish: none behind the owner's own proxy.
+fn links_to_serve(cx: &App) -> Option<Vec<u16>> {
+    let (web, listeners) = links_listeners(cx)?;
+    serve_publishes_gateway(&web.proxy).then(|| listeners.to_vec())
+}
+
+/// What a check of links is of: the gateway on `listeners`.
+fn links_target(listeners: &[u16]) -> String {
+    format!("{listeners:?}")
+}
+
+/// A `tailscale serve` command, whole, with Copy: beside it, or under it when
+/// there is no room.
+fn links_command(index: usize, command: &str, cx: &App) -> Div {
+    let command = command.to_string();
+    let shown = format!("remote-links-command:{command}");
+    let copied = language::text(cx, "session.view.copied");
+    h_flex()
+        .w_full()
+        .gap_2()
+        .flex_wrap()
+        .child(
+            div()
+                .debug_selector(|| shown)
+                .flex_1()
+                .min_w(rems(160. / 16.))
+                .p_2()
+                .rounded_md()
+                .bg(ui::well())
+                .text_size(ui::code_rems(12.))
+                .font_family(ui::mono())
+                .text_color(ui::fg())
+                .child(command.clone()),
+        )
+        .child(
+            Button::new(("remote-links-copy", index))
+                .debug_selector(move || format!("remote-links-copy-{index}"))
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Copy))
+                .label(language::text(cx, "settings.remote.web.copy"))
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                    window.push_notification(Notification::success(copied.clone()), cx);
+                }),
+        )
+}
+
+/// The addresses links open at, as `setup` has them: those published, the
+/// command that is enough to start, the ones only for more pages, and what
+/// can't be published.
+fn links_addresses(setup: &GatewaySetup, cx: &App) -> Div {
+    let step = |key| {
+        div()
+            .text_xs()
+            .text_color(ui::muted())
+            .child(language::text(cx, key))
+    };
+    let commands = setup.start.iter().chain(&setup.more);
+    let mut commands = commands
+        .enumerate()
+        .map(|(index, command)| links_command(index, command, cx));
+    let start = setup.start.as_ref().and_then(|_| commands.next());
+    let more: Vec<Div> = commands.collect();
+    let ports = |ports: &[u16]| {
+        let ports: Vec<String> = ports.iter().map(ToString::to_string).collect();
+        ports.join(", ")
+    };
+    v_flex()
+        .gap_2()
+        .children(setup.published.iter().map(|url| {
+            status_line(
+                IconName::Globe,
+                ui::muted(),
+                language::text(cx, "settings.remote.web.links.published").replace("{url}", url),
+            )
+        }))
+        .when(!setup.unsafe_routes.is_empty(), |rows| {
+            rows.child(error_notice(
+                language::text(cx, "settings.remote.web.links.unsafe_route")
+                    .replace("{ports}", &ports(&setup.unsafe_routes)),
+            ))
+        })
+        .when(!setup.foreground.is_empty(), |rows| {
+            rows.child(error_notice(
+                language::text(cx, "settings.remote.web.links.foreground")
+                    .replace("{ports}", &ports(&setup.foreground)),
+            ))
+        })
+        .when_some(start, |rows, start| {
+            rows.child(step("settings.remote.web.links.start"))
+                .child(start)
+        })
+        .when(!more.is_empty(), |rows| {
+            rows.child(step("settings.remote.web.links.more"))
+                .children(more)
+        })
+}
+
 pub(super) struct RemoteUi {
     phone_checks: PhoneChecks,
     phone_task: Option<Task<()>>,
+    /// What Serve publishes of links: read once that shows.
+    links_setup: RouteChecks<PhoneError, GatewaySetup>,
+    links_task: Option<Task<()>>,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
     /// Why the text in each field was refused; the setting kept its value.
@@ -643,6 +781,12 @@ impl RemoteUi {
                     this.remote.phone_task = None;
                     cx.notify();
                 }
+                let links = links_to_serve(cx).map(|listeners| links_target(&listeners));
+                let read = this.remote.links_setup.invalidate_unless(links.as_deref());
+                if read {
+                    this.remote.links_task = None;
+                    cx.notify();
+                }
                 this.show_web_proxy(window, cx);
             }),
         );
@@ -664,6 +808,8 @@ impl RemoteUi {
             seen_ntfy_url: None,
             phone_checks: PhoneChecks::default(),
             phone_task: None,
+            links_setup: RouteChecks::default(),
+            links_task: None,
             proxy,
             proxy_refused: None,
             seen_proxy: said,
@@ -1299,8 +1445,8 @@ impl SettingsView {
     }
 
     /// Sharing links between the owner's devices, under Phone access, which
-    /// it needs: the switch and how it stands. Only on the host, and with a
-    /// server that has it.
+    /// it needs: the switch, how it stands and, while links are on, how to
+    /// publish them. Only on the host, and with a server that has it.
     fn remote_links_row(&self, cx: &mut Context<Self>) -> Option<Div> {
         let state = remote::get(cx).filter(|state| state.host() == Some(THIS_MACHINE))?;
         let web = state.web()?;
@@ -1335,8 +1481,81 @@ impl SettingsView {
                         .text_xs()
                         .text_color(ui::faint())
                         .child(language::text(cx, "settings.remote.web.links.switch_hint")),
-                ),
+                )
+                .children(self.remote_links_publishing(cx)),
         )
+    }
+
+    /// While links are on, what publishes them: the `tailscale serve`
+    /// commands left to run ([`links_addresses`]), once Serve's configuration
+    /// was read.
+    /// Behind the owner's own proxy, what that one forwards.
+    fn remote_links_publishing(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let muted = |text: String| div().pt_2().text_xs().text_color(ui::muted()).child(text);
+        let (web, listeners) = links_listeners(cx)?;
+        if !serve_publishes_gateway(&web.proxy) {
+            let key = if web.proxy.gateway_hosts().is_empty() {
+                "settings.remote.web.links.proxy_needs_host"
+            } else {
+                "settings.remote.web.links.proxy"
+            };
+            let first = listeners[0].to_string();
+            return Some(
+                muted(language::text(cx, key).replace("{port}", &first))
+                    .debug_selector(|| "remote-links-proxy".into()),
+            );
+        }
+        let target = links_target(listeners);
+        let setup = self
+            .remote
+            .links_setup
+            .for_target(&target)
+            .map(|probe| &probe.result);
+        let Some(Some(setup)) = setup else {
+            // Read once shown: this draws again when it comes.
+            if setup.is_none() {
+                let view = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |this, cx| this.read_links(cx));
+                });
+            }
+            return Some(muted(language::text(
+                cx,
+                "settings.remote.web.links.reading",
+            )));
+        };
+        let addresses = match setup {
+            Ok(setup) => links_addresses(setup, cx),
+            Err(error) => error_notice(
+                language::text(cx, "settings.remote.web.links.unread")
+                    .replace("{why}", &language::text(cx, phone_error_key(error))),
+            ),
+        };
+        Some(v_flex().pt_2().child(addresses))
+    }
+
+    /// Read, in the background, what Serve publishes of links; once while
+    /// this screen is open.
+    fn read_links(&mut self, cx: &mut Context<Self>) {
+        let Some(listeners) = links_to_serve(cx) else {
+            return;
+        };
+        let target = links_target(&listeners);
+        if self.remote.links_setup.for_target(&target).is_some() {
+            return;
+        }
+        let generation = self.remote.links_setup.start(target.clone());
+        self.remote.links_task = Some(cx.spawn(async move |this, cx| {
+            let setup = cx
+                .background_executor()
+                .spawn(async move { read_links_setup(&listeners) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.remote.links_setup.complete(&target, generation, setup) {
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// "Behind your own proxy": the fields of phone access's proxy
@@ -2489,5 +2708,283 @@ mod previews_tests {
             diagnose_current_https_url(&without_gateway_routes(&status, 47475), PHONE, NODE),
             Err(ServeError::Unsafe)
         );
+    }
+}
+
+#[cfg(test)]
+mod links_tests {
+    use super::{GatewaySetup, links_setup};
+    use gentle_core::phone_serve::ServeError;
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, Modifiers, Render, TestAppContext,
+        VisualTestContext, Window, px, size,
+    };
+
+    const NODE: &str = r#"{"BackendState":"Running","Self":{"DNSName":"studio.example.ts.net."}}"#;
+    const URL: &str = "https://studio.example.ts.net:8444";
+
+    pub(super) fn command(https: u16, port: u16) -> String {
+        format!("tailscale serve --bg --https={https} http://127.0.0.1:{port}")
+    }
+
+    /// GPUI's test selectors need a static lifetime.
+    pub(super) fn shows(cx: &mut VisualTestContext, selector: String) -> bool {
+        cx.debug_bounds(selector.leak()).is_some()
+    }
+
+    #[test]
+    fn links_are_set_up_only_from_a_configuration_that_could_be_read() {
+        let ports = [47474, 47475];
+        let setup = links_setup("{}", &ports, NODE).unwrap();
+        assert_eq!(setup.start, Some(command(8444, 47474)));
+        assert_eq!(setup.more, [command(8445, 47475)]);
+        assert_eq!(
+            links_setup("{}", &ports, r#"{"BackendState":"NeedsLogin"}"#),
+            Err(ServeError::Unavailable)
+        );
+        assert_eq!(links_setup("{}", &ports, "{}"), Err(ServeError::Unsafe));
+        assert_eq!(
+            links_setup("not json", &ports, NODE),
+            Err(ServeError::Unsafe)
+        );
+    }
+
+    struct Addresses(GatewaySetup);
+
+    impl Render for Addresses {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::links_addresses(&self.0, cx)
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        setup: GatewaySetup,
+    ) -> (gpui_kit::Entity<Addresses>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::language::use_for_test("en", cx);
+        });
+        // Copy says so in a notification, which the window's root shows.
+        let mut card = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Addresses(setup));
+            card = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        (card.unwrap(), cx)
+    }
+
+    fn all_four() -> GatewaySetup {
+        GatewaySetup {
+            start: Some(command(8444, 47474)),
+            more: vec![
+                command(8445, 47475),
+                command(8446, 47476),
+                command(8447, 47477),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn each_command_copies_its_own_and_fits_at_interface_sizes(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx, all_four());
+        for (index, https) in (8444..=8447).enumerate() {
+            let copy = format!("remote-links-copy-{index}").leak();
+            let copy = cx.debug_bounds(copy).unwrap().center();
+            cx.simulate_click(copy, Modifiers::none());
+            cx.run_until_parked();
+            let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(copied, Some(command(https, https + 39030)));
+        }
+        for width in [320., 960.] {
+            for rem in [12.8, 16., 24.] {
+                cx.simulate_resize(size(px(width), px(900.)));
+                cx.update(|window, _| window.set_rem_size(px(rem)));
+                cx.run_until_parked();
+                let shown = format!("remote-links-command:{}", command(8444, 47474)).leak();
+                for part in [shown, "remote-links-copy-0"] {
+                    let part = cx.debug_bounds(part).unwrap();
+                    assert!(part.origin.x >= px(0.), "{width} {rem}");
+                    assert!(part.right() <= px(width), "{width} {rem}");
+                }
+            }
+        }
+    }
+
+    /// Published, an address is told as such, with no command to run again.
+    #[gpui::test]
+    fn a_published_address_says_how_it_stands_instead_of_its_command(cx: &mut TestAppContext) {
+        let (_, cx) = open(
+            cx,
+            GatewaySetup {
+                published: vec![URL.into()],
+                more: vec![command(8445, 47475)],
+                ..Default::default()
+            },
+        );
+        let said = |cx: &mut VisualTestContext, text: String| {
+            shows(cx, format!("remote-error-detail:{text}"))
+        };
+        assert!(said(cx, format!("Published at {URL}")));
+        assert!(shows(
+            cx,
+            format!("remote-links-command:{}", command(8445, 47475))
+        ));
+        assert!(!shows(
+            cx,
+            format!("remote-links-command:{}", command(8444, 47474))
+        ));
+    }
+}
+
+/// Apart: [`settings_capture_window`](crate::features::workspace) is Unix's.
+#[cfg(all(test, unix))]
+mod links_screen_tests {
+    use super::links_tests::{command, shows};
+    use serde_json::json;
+
+    /// Remote access reads Serve's configuration once links are on and show,
+    /// in the background and changing nothing. What can't be read, and the owner's own proxy, give no
+    /// command. `tailscale` is a stand-in.
+    #[gpui::test]
+    fn the_commands_follow_what_serve_publishes(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::remote;
+        use crate::features::workspace::{isolate_test_homes, settings_capture_window};
+        use gpui_kit::{VisualTestContext, px, size};
+        use std::os::unix::fs::PermissionsExt as _;
+        if isolate_test_homes(
+            "features::settings::remote::links_screen_tests::the_commands_follow_what_serve_publishes",
+        ) {
+            return;
+        }
+        let dir = crate::TestDir::new();
+        let file = |name: &str| dir.0.join(name);
+        let program = file("tailscale");
+        let at = dir.0.display();
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$*\" >> '{at}/asked'\n/bin/cat '{at}'/\"$1\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: this process runs this test alone, which has started nothing
+        // that reads the environment yet.
+        unsafe { std::env::set_var("GENTLE_SHELL_TAILSCALE", &program) };
+        std::fs::write(
+            file("status"),
+            r#"{"BackendState":"Running","Self":{"DNSName":"studio.example.ts.net."}}"#,
+        )
+        .unwrap();
+        let serve = |status: serde_json::Value| {
+            std::fs::write(file("serve"), status.to_string()).unwrap();
+        };
+        let asked = || {
+            let asked = std::fs::read_to_string(file("asked")).unwrap_or_default();
+            asked.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        fn draw(cx: &mut VisualTestContext) {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        }
+        let shown = |cx: &mut VisualTestContext| {
+            let mut shown = Vec::new();
+            for https in 8444..=8449 {
+                for port in 47474..=47477 {
+                    if shows(cx, format!("remote-links-command:{}", command(https, port))) {
+                        shown.push((https, port));
+                    }
+                }
+            }
+            shown
+        };
+        let hosting = |on: bool, proxy: serde_json::Value| {
+            json!({"type": "hosting", "web": {"on": true, "port": 47472, "error": null,
+                "prefix": "p", "proxy": proxy, "gateway": {"enabled": on, "port": 47474,
+                "on": on, "error": null, "ports": if on { vec![47474, 47475, 47476, 47477] }
+                else { vec![] }}}})
+        };
+
+        let (settings, mut cx) = settings_capture_window(cx);
+        let cx = &mut cx;
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.update(|_, cx| {
+            crate::shared::language::use_for_test("en", cx);
+            remote::load(None, None, false, cx);
+            remote::host_here(cx);
+            assert!(remote::heard_from_this_machine(
+                &hosting(false, json!({})),
+                cx
+            ));
+            settings.update(cx, |this, cx| this.show_remote_access(cx));
+        });
+        draw(cx);
+        assert!(asked().is_empty(), "links are off");
+
+        serve(json!({}));
+        let hear = |cx: &mut VisualTestContext, message: serde_json::Value| {
+            cx.update(|_, cx| remote::heard_from_this_machine(&message, cx));
+            draw(cx);
+        };
+        hear(cx, hosting(true, json!({})));
+        let four = [(8444, 47474), (8445, 47475), (8446, 47476), (8447, 47477)];
+        assert_eq!(shown(cx), four);
+        let once = ["status --json --peers=false", "serve status --json"];
+        assert_eq!(asked(), [once[0], once[1], once[0]]);
+        hear(cx, hosting(true, json!({})));
+        settings.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        assert_eq!(asked().len(), 3, "read once, however often drawn");
+
+        // 8444 serves something else since.
+        serve(
+            json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"studio.example.ts.net:8444":
+            {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}),
+        );
+        // Off and on: read again.
+        let again = |cx: &mut VisualTestContext| {
+            hear(cx, hosting(false, json!({})));
+            hear(cx, hosting(true, json!({})));
+        };
+        again(cx);
+        let next = [(8445, 47474), (8446, 47475), (8447, 47476), (8448, 47477)];
+        assert_eq!(shown(cx), next);
+        std::fs::remove_file(file("serve")).unwrap();
+        again(cx);
+        assert_eq!(shown(cx), []);
+        assert!(shows(
+            cx,
+            "remote-error-detail:Could not check Tailscale Serve. Check that Tailscale is \
+             available, then try again. The commands that publish links show here once Serve’s \
+             configuration can be read, since they could replace what a port already serves."
+                .into()
+        ));
+
+        // The first one published.
+        serve(
+            json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"studio.example.ts.net:8444":
+            {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}}}}),
+        );
+        again(cx);
+        assert_eq!(shown(cx), four[1..].to_vec());
+        assert!(shows(
+            cx,
+            "remote-error-detail:Published at https://studio.example.ts.net:8444".into()
+        ));
+
+        let reads = asked();
+        assert!(reads.iter().all(|args| once.contains(&args.as_str())));
+        hear(
+            cx,
+            hosting(true, json!({"gatewayHost": "links.example.com"})),
+        );
+        assert_eq!(shown(cx), []);
+        assert!(shows(cx, "remote-links-proxy".into()));
+        assert_eq!(asked(), reads, "nothing of Serve's is read behind a proxy");
     }
 }
