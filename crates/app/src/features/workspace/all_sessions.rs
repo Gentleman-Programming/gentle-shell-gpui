@@ -7,6 +7,7 @@ use gentle_core::command_center::{SessionEntry, SessionState, Site, session_stat
 use gentle_core::remote_machines::{THIS_MACHINE, Tone};
 use pi_rpc::remote::relay::SessionInfo;
 
+use super::panes::saved_owner;
 use super::*;
 use crate::features::remote;
 use crate::features::session::command_center::{SubagentState, listed_failure};
@@ -164,7 +165,7 @@ impl Workspace {
                             if pane.kind != PaneKind::Agent {
                                 continue;
                             }
-                            let at = pane.served.clone().map(|id| (THIS_MACHINE.into(), id));
+                            let at = pane.served.clone().map(|id| (saved_owner(&pane), id));
                             let tab = tab.id;
                             let saved = Found::Saved {
                                 tab,
@@ -457,8 +458,8 @@ fn other_folders(cx: &App) -> Site {
 }
 
 /// What the session of `pane`, saved in a tab not built yet, does and since
-/// when it asks, as this computer's server last listed it. With nothing going
-/// on there, its last turn isn't known until its tab is opened.
+/// when it asks, as its server last listed it. With nothing going on
+/// there, its last turn isn't known until its tab is opened.
 fn saved_state(pane: &SavedPane, cx: &App) -> (SessionState, Option<u64>) {
     match listed_here(pane, cx).map(|(machine, info)| listed_state(machine, info)) {
         None | Some((SessionState::Idle, _)) => (SessionState::Unopened, None),
@@ -466,13 +467,18 @@ fn saved_state(pane: &SavedPane, cx: &App) -> (SessionState, Option<u64>) {
     }
 }
 
-/// The session of `pane` as this computer's server last listed it.
+/// The session of `pane` as its server, this computer's or a WSL distro's,
+/// last listed it.
 fn listed_here<'a>(
     pane: &SavedPane,
     cx: &'a App,
 ) -> Option<(&'a remote::Machine, &'a SessionInfo)> {
     let id = pane.served.as_deref()?;
-    let machine = remote::this_computer(cx)?;
+    let owner = saved_owner(pane);
+    let machine = match owner == THIS_MACHINE {
+        true => remote::this_computer(cx)?,
+        false => lists(&owner, cx)?,
+    };
     let info = machine.sessions.iter().find(|info| info.id == id)?;
     Some((machine, info))
 }
@@ -751,6 +757,77 @@ pub(super) mod tests {
                 ws.session_at(&SessionKey::Pane(pane), cx),
                 Some((wsl.fingerprint.clone(), "one".into()))
             );
+        });
+    }
+
+    /// The server of the WSL distro `Ubuntu` lists `sessions`. The connection
+    /// is its end.
+    pub(in super::super) fn serve_wsl(
+        sessions: Vec<SessionInfo>,
+        cx: &mut VisualTestContext,
+    ) -> (String, Connection) {
+        let wsl = SavedMachine::in_wsl("Ubuntu");
+        let key = wsl.fingerprint.clone();
+        let (app, server) = pair();
+        cx.update(|_, cx| remote::serve_machine(wsl, app, &plain::hello(), sessions, cx));
+        (key, server)
+    }
+
+    /// The same for a tab not built yet: it says what the distro's server
+    /// lists, not what this computer's does of one with the same id.
+    #[gpui_kit::test]
+    fn a_saved_wsl_tab_is_its_distro_s_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let here = vec![listed("one", Activity::Working, None)];
+        let (_dir, ..) = serve(here, Vec::new(), &mut cx);
+        let there = vec![listed("one", Activity::Waiting, None)];
+        let (wsl, _server) = serve_wsl(there, &mut cx);
+        act(&workspace, &mut cx, |ws, _, _| {
+            change_saved(ws, 11, |pane| {
+                pane.served = Some("one".into());
+                pane.machine = Some(wsl.clone());
+            })
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            use SessionState::{NeedsYou, Unopened, Working};
+            let found = ws.all_sessions(cx).0.into_iter();
+            let found: Vec<_> = found.map(|entry| (entry.key, entry.state)).collect();
+            let tab = |tab| SessionKey::Saved { tab, leaf: 0 };
+            let loose = SessionKey::Detached {
+                machine: THIS_MACHINE.into(),
+                session: "one".into(),
+            };
+            assert_eq!(
+                found,
+                [
+                    (tab(11), NeedsYou),
+                    (tab(12), Unopened),
+                    (tab(21), Unopened),
+                    (loose, Working)
+                ]
+            );
+        });
+    }
+
+    /// A tab not built yet has the sleep mark its distro's server says.
+    #[gpui_kit::test]
+    fn a_saved_wsl_tab_sleeps_as_its_distro_says(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let (_dir, ..) = serve(Vec::new(), Vec::new(), &mut cx);
+        let asleep = SessionInfo {
+            hibernated: true,
+            ..listed("off", Activity::Idle, None)
+        };
+        let (wsl, _server) = serve_wsl(vec![asleep], &mut cx);
+        act(&workspace, &mut cx, |ws, _, _| {
+            change_saved(ws, 11, |pane| {
+                pane.served = Some("off".into());
+                pane.machine = Some(wsl);
+            })
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            let asleep = |tab: usize| ws.tab_asleep(&ws.spaces[0].tabs[tab], cx);
+            assert_eq!((asleep(0), asleep(1)), (true, false));
         });
     }
 

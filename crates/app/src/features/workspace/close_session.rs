@@ -11,6 +11,7 @@ use pi_rpc::remote::relay::UNDO_CLOSE_SECS;
 
 use super::all_sessions::{lists, machine_key, session_ref};
 use super::closed::{Closed, Slot};
+use super::panes::saved_owner;
 use super::*;
 use crate::features::remote::{self, CloseOutcome};
 use crate::features::session::command_center::Loaded;
@@ -132,7 +133,6 @@ impl Workspace {
     /// The machine whose server runs the session `key`, and its id there;
     /// none for an agent of the app's own.
     pub(super) fn session_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
-        let here = |id: &str| (THIS_MACHINE.to_owned(), id.to_owned());
         match key {
             SessionKey::Pane(pane) => {
                 let agent = self.pane_agent(*pane, cx)?;
@@ -146,7 +146,8 @@ impl Workspace {
                 let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
                 let tab = tabs.find(|found| found.id == *tab)?;
                 let panes = tab.state.unbuilt()?.layout.leaves();
-                panes.get(*leaf)?.served.as_deref().map(here)
+                let pane = panes.get(*leaf)?;
+                Some((saved_owner(pane), pane.served.clone()?))
             }
             SessionKey::Detached { machine, session } => Some((machine.clone(), session.clone())),
         }
@@ -205,6 +206,7 @@ impl Workspace {
                     session: file.map(PathBuf::from),
                     title: Some(at.title.clone()),
                     served: Some(at.session),
+                    machine: Some(at.machine),
                 }),
                 false => Slot::Remote(at),
             };

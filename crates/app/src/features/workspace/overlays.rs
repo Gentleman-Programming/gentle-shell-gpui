@@ -2636,6 +2636,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        machine: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     // Set as its start would, before showing it starts it.

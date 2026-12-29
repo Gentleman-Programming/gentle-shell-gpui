@@ -3004,12 +3004,12 @@ mod tests {
     fn an_unbuilt_tab_closed_ends_its_agent_on_the_machine_it_was_saved_on(
         cx: &mut TestAppContext,
     ) {
-        let owner = Some("wsl://Ubuntu".to_string());
+        let owner = Some("wsl://ubuntu".to_string());
         closing_unbuilt_ends_s1_in_ubuntu(PathBuf::from("/home/shop"), owner, cx);
     }
 
     /// Closes an unbuilt tab whose agent pane in `cwd`, saved on `machine`,
-    /// follows `s1`, while `wsl://Ubuntu` isn't connected yet: once it is,
+    /// follows `s1`, while `wsl://ubuntu` isn't connected yet: once it is,
     /// that server is asked to close `s1`.
     #[cfg(unix)]
     fn closing_unbuilt_ends_s1_in_ubuntu(
@@ -3110,7 +3110,7 @@ mod tests {
             session: None,
             title: None,
             served: Some("s1".into()),
-            machine: Some("wsl://Ubuntu".into()),
+            machine: Some("wsl://ubuntu".into()),
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -3118,7 +3118,7 @@ mod tests {
                 .restore_pane_in_space(0, &saved, window, cx)
                 .unwrap();
             let session = workspace.panes[&id].session.clone().unwrap();
-            assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
+            assert_eq!(session.read(cx).served_machine(), "wsl://ubuntu");
             assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
         });
     }
@@ -3174,7 +3174,7 @@ mod tests {
                 .restore_pane_in_space(0, &saved, window, cx)
                 .unwrap();
             let session = workspace.panes[&id].session.clone().unwrap();
-            assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
+            assert_eq!(session.read(cx).served_machine(), "wsl://ubuntu");
         });
     }
 

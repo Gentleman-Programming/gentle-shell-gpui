@@ -788,7 +788,8 @@ impl Workspace {
         let served = unbuilt.flat_map(|(tab, panes)| {
             let panes = panes.into_iter().enumerate();
             panes.filter_map(move |(leaf, pane)| {
-                Some((SessionKey::Saved { tab, leaf }, pane.served?))
+                let at = (panes::saved_owner(&pane), pane.served?);
+                Some((SessionKey::Saved { tab, leaf }, at))
             })
         });
         let served = served.collect();
@@ -1043,6 +1044,7 @@ pub(super) mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,
