@@ -144,7 +144,11 @@ pub fn paste_destination(
     let shown = disk
         .file_name(source)
         .ok_or_else(|| format!("{} {}", words.cant_paste, source.display()))?;
-    let dest = disk.join(dir, &shown);
+    let dest = match (disk, source.file_name()) {
+        // `shown` is lossy: a name here may not be UTF-8.
+        (Disk::Here, Some(name)) => dir.join(name),
+        _ => disk.join(dir, &shown),
+    };
     if source_is_dir && disk.inside(dir, source) {
         return Err(format!(
             "{} “{shown}” {}",
@@ -441,6 +445,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A name that isn't UTF-8 is only shown lossily: pasted where it is,
+    /// it stays, and elsewhere it keeps its own bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_is_pasted_as_it_is() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        let source = Path::new("/r/src").join(name);
+        let paste = |dir: &str, mode| {
+            paste_destination(
+                Disk::Here,
+                &source,
+                false,
+                Path::new(dir),
+                mode,
+                &words(),
+                taken(&[]),
+            )
+        };
+        assert_eq!(paste("/r/src", ClipMode::Cut), Ok(None));
+        for mode in [ClipMode::Cut, ClipMode::Copy] {
+            assert_eq!(
+                paste("/r/docs", mode),
+                Ok(Some(Path::new("/r/docs").join(name)))
+            );
+        }
     }
 
     #[test]
