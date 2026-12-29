@@ -169,6 +169,27 @@ impl Workspace {
             .into();
         let tone = machines::folder_tone(rows.iter().filter_map(|row| row.tone));
         let done = rows.iter().any(|row| row.done);
+        // The tile has no room for a name: its field floats beside it.
+        let rename = self.renaming_machine_space(&space).then(|| {
+            div().absolute().top_0().left(rems(TILE_WIDTH / 16.)).child(
+                deferred(
+                    anchored().snap_to_window_with_margin(px(8.)).child(
+                        h_flex()
+                            .debug_selector(move || format!("compact-machine-rename-{m}-{w}"))
+                            .occlude()
+                            .ml_2()
+                            .w(rems(220. / 16.))
+                            .p_1()
+                            .rounded_md()
+                            .bg(ui::popover_bg())
+                            .border_1()
+                            .border_color(ui::border())
+                            .child(self.machine_space_rename_input(cx)),
+                    ),
+                )
+                .with_priority(1),
+            )
+        });
         let (machine, root) = (space.machine, space.root);
         let tile = h_flex()
             .id(SharedString::from(format!(
@@ -197,7 +218,7 @@ impl Workspace {
             })
             .hover(|d| d.bg(ui::surface_hover()))
             .cursor_pointer()
-            .when(!self.popups_open(), |d| {
+            .when(rename.is_none() && !self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .on_click({
@@ -212,6 +233,7 @@ impl Workspace {
                 })
             })
             .child(mark.glyph(11., 2, color))
+            .children(rename)
             .when(!open, |d| {
                 d.children(compact_agent_status(
                     tone == Some(Tone::Working),

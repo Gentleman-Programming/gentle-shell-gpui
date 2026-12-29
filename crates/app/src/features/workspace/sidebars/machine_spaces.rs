@@ -969,11 +969,7 @@ impl Workspace {
         (connected, open, bare): (bool, bool, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let renaming = self
-            .machine_spaces
-            .rename
-            .as_ref()
-            .is_some_and(|rename| rename.machine == space.machine && rename.root == space.root);
+        let renaming = self.renaming_machine_space(&space);
         let tip: SharedString = format!("{} · {}", space.name, space.root).into();
         let fold_label =
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
@@ -1448,7 +1444,15 @@ impl Workspace {
         }
     }
 
-    fn machine_space_rename_input(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether `space`'s name is being edited.
+    pub(super) fn renaming_machine_space(&self, space: &SavedMachineWorkspace) -> bool {
+        self.machine_spaces
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.machine == space.machine && rename.root == space.root)
+    }
+
+    pub(super) fn machine_space_rename_input(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(rename) = self.machine_spaces.rename.as_ref() else {
             return div().into_any_element();
         };
@@ -2280,8 +2284,18 @@ mod tests {
     /// Right-click `box`'s first workspace: its menu opens, and these
     /// `keys` pick in it.
     fn pick_from_menu(workspace: &Entity<Workspace>, keys: &str, cx: &mut VisualTestContext) {
+        pick_from_menu_of("machine-workspace-0-0", workspace, keys, cx);
+    }
+
+    /// [`pick_from_menu`], over what `selector` names.
+    fn pick_from_menu_of(
+        selector: &'static str,
+        workspace: &Entity<Workspace>,
+        keys: &str,
+        cx: &mut VisualTestContext,
+    ) {
         draw(cx);
-        let row = cx.debug_bounds("machine-workspace-0-0").unwrap().center();
+        let row = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_down(
             row,
             gpui_kit::MouseButton::Right,
@@ -3039,6 +3053,36 @@ mod tests {
             cx.debug_bounds("machine-workspace-no-sessions-0-1")
                 .is_none()
         );
+    }
+
+    /// Rename in a compact tile's menu shows its field beside the tile:
+    /// Enter applies what was typed, Escape puts the old name back.
+    #[gpui_kit::test]
+    fn renaming_from_the_compact_rail_shows_its_field(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _received) = compact_rail(cx, "rail-rename");
+        for (typed, key) in [("web", "enter"), ("docs", "escape")] {
+            pick_from_menu_of(
+                "compact-machine-workspace-0-0",
+                &workspace,
+                "down enter",
+                &mut cx,
+            );
+            let tile = cx.debug_bounds("compact-machine-workspace-0-0").unwrap();
+            let field = cx
+                .debug_bounds("compact-machine-rename-0-0")
+                .expect("no name field");
+            assert!(field.left() >= tile.right());
+            assert!(field.size.width > tile.size.width);
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes(key);
+            draw(&mut cx);
+            assert!(cx.debug_bounds("compact-machine-rename-0-0").is_none());
+            workspace.read_with(&cx, |ws, _| {
+                assert_eq!(ws.machine_spaces.list[0].name, "web");
+                assert!(ws.machine_spaces.list[0].sidebar_expanded);
+                assert!(ws.sidebar_compact());
+            });
+        }
     }
 
     /// Picking a folder that already is one of the machine's workspaces
