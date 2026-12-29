@@ -21,8 +21,9 @@ pub trait Editable: Clone + PartialEq {
     fn steps(old: &Self, new: &Self) -> Vec<Self::Change> {
         Self::diff(old, new)
     }
-    /// What the step `change`, made on `from`, is on `now`, another version.
-    fn onto(change: &Self::Change, _from: &Self, _now: &Self) -> Self::Change {
+    /// What the step `change`, made on `from`, is on `now`, another version;
+    /// with `over`, one with older edits of the user's, which `change` wins.
+    fn onto(change: &Self::Change, _from: &Self, _now: &Self, _over: bool) -> Self::Change {
         change.clone()
     }
     /// The change as the JSON the agent reads (`{"op": …}`).
@@ -98,9 +99,9 @@ impl<S: Editable> Kept<S> {
         let mut from = self.base.clone();
         for step in S::steps(&from, &self.working) {
             let mut done = self.base.clone();
-            let change = S::onto(&step, &from, &done);
+            let change = S::onto(&step, &from, &done, false);
             if done.apply(&change).is_ok()
-                && Self::has(now, &S::onto(&step, &from, now), &done, &change)
+                && Self::has(now, &S::onto(&step, &from, now, false), &done, &change)
             {
                 self.base = done;
             }
@@ -215,21 +216,24 @@ impl<S: Editable> Edits<S> {
     /// Put `kept` back: replayed as [`Self::rebase`] does, one undo step
     /// each, in place of the ones here or, with `under`, under them.
     pub fn restore(&mut self, kept: &Kept<S>, under: bool) {
-        let (newer, sent) = match under {
-            true => (self.changes(), std::mem::take(&mut self.sent)),
-            false => Default::default(),
-        };
-        self.sent = kept.sent.iter().cloned().chain(sent).collect();
-        self.working = self.base.clone();
+        let newer = std::mem::replace(&mut self.working, self.base.clone());
+        let sent = std::mem::take(&mut self.sent);
+        self.sent = kept.sent.clone();
         self.undo.clear();
-        let mut from = kept.base.clone();
-        for step in S::steps(&from, &kept.working) {
-            // An edit this version makes impossible is dropped.
-            let _ = self.edit(&S::onto(&step, &from, &self.working));
-            let _ = from.apply(&step);
+        self.replay(&kept.base, &kept.working, false);
+        if under {
+            self.sent.extend(sent);
+            self.replay(&self.base.clone(), &newer, true);
         }
-        for change in &newer {
-            let _ = self.edit(change);
+    }
+
+    /// Make here what turns `old` into `new` ([`Editable::onto`]).
+    fn replay(&mut self, old: &S, new: &S, over: bool) {
+        let mut from = old.clone();
+        for step in S::steps(old, new) {
+            // An edit this version makes impossible is dropped.
+            let _ = self.edit(&S::onto(&step, &from, &self.working, over));
+            let _ = from.apply(&step);
         }
     }
 
