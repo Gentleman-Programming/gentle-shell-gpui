@@ -87,6 +87,7 @@ pub mod todo_view;
 pub mod tools;
 pub mod tower;
 pub mod transcript;
+pub mod turn_summary;
 pub mod typing_kisses;
 pub mod usage;
 pub mod version;

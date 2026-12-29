@@ -9380,6 +9380,90 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
     );
 }
 
+/// gentle-shell's end-of-run TPS summary is the agent's own output: it lands
+/// verbatim in the conversation as one info notice, with neither a toast,
+/// a row behind the bell, nor a running command's result card; a plain info
+/// notify still adds nothing to the conversation.
+#[gpui::test]
+fn a_turn_summary_notify_lands_in_the_conversation_verbatim(cx: &mut TestAppContext) {
+    use gentle_core::transcript::NoticeLevel;
+    use pi_rpc::Incoming;
+
+    use super::SessionEvent;
+
+    let (view, cx) = rooted_tab(cx);
+    let shown: Rc<RefCell<Vec<NoticeLevel>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen = shown.clone();
+    let _bell = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event, _| {
+            if let SessionEvent::Notice { level, .. } = event {
+                seen.borrow_mut().push(*level);
+            }
+        })
+    });
+    let notify = |id: &str, message: &str, level: &str| {
+        Incoming::Ui(UiRequest {
+            id: id.into(),
+            timeout: None,
+            method: UiMethod::Notify {
+                message: message.into(),
+                notify_type: Some(level.into()),
+            },
+        })
+    };
+    let deliver = |cx: &mut VisualTestContext, incoming: Incoming| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([incoming], window, cx);
+        });
+        cx.run_until_parked();
+    };
+
+    // A `/` command is running: the summary must not land in its card.
+    view.update(cx, |view, _| {
+        view.capture = Some(super::builtins::Capture::new(1, "/gentle:doctor"));
+    });
+
+    let summary = "TPS 29.5 tok/s. out 1,025, in 1,750, cache r/w 4,100/50, total 6,925, 2.5s · 2026-12-27 07:49";
+    deliver(cx, notify("tps-1", summary, "info"));
+    assert!(shown.borrow().is_empty(), "the summary is worth no toast");
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.transcript.items.len(),
+            1,
+            "exactly one conversation entry"
+        );
+        assert!(
+            matches!(
+                view.transcript.items.last(),
+                Some(gentle_core::transcript::Item::Notice {
+                    level: NoticeLevel::Info,
+                    text,
+                }) if text == summary
+            ),
+            "the summary is shown verbatim"
+        );
+        assert!(
+            view.capture
+                .as_ref()
+                .expect("the command runs")
+                .notices
+                .is_empty(),
+            "and gathers no result card"
+        );
+    });
+
+    // A plain info notify still interrupts nothing and lands nowhere.
+    deliver(cx, notify("ui-2", "all good", "info"));
+    assert!(shown.borrow().is_empty());
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.transcript.items.len(),
+            1,
+            "the conversation keeps only the summary"
+        );
+    });
+}
+
 /// A plain click in the transcript (not a drag, not a link or button, no
 /// text selection) hands focus back to the composer, so typing after
 /// clicking the conversation keeps going where the person writes. Selecting

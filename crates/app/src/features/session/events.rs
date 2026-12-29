@@ -388,6 +388,13 @@ impl SessionView {
                     Some(NotifyTarget::Web(url)) => cx.emit(SessionEvent::AgentWeb(url)),
                     None => {}
                 }
+                // The gentle-shell TPS extension's end-of-run summary is the
+                // agent's own output: verbatim in the conversation, with
+                // neither a toast nor a running command's result card.
+                if gentle_core::turn_summary::is_turn_summary(&message) {
+                    self.transcript.notice(NoticeLevel::Info, message.clone());
+                    return;
+                }
                 let error = level == NoticeLevel::Error;
                 // Usage warnings repeat every turn: keep them as a composer chip.
                 if !error && let Some((percent, window_key)) = view::parse_rate_limit(&message) {
