@@ -429,12 +429,13 @@ fn a_session_only_listed_closes_with_undo(cx: &mut TestAppContext) {
 }
 
 /// One of a WSL distro closes on the distro's server, and the notice brings it
-/// back in a tab whose agent that server runs, as one of this computer's.
+/// back in a tab whose agent that server runs, as one of this computer's,
+/// though its folder is a Windows one.
 #[gpui::test]
 fn a_wsl_session_only_listed_comes_back_served(cx: &mut TestAppContext) {
     let mut home = Home::pair(cx);
     let _served = serve(Vec::new(), Vec::new(), &mut home.cx);
-    let far = [listed("far", Activity::Idle, Some("/home/ana/api"))];
+    let far = [listed("far", Activity::Idle, Some("/mnt/c/Work"))];
     let (wsl, _) = serve_wsl(far.to_vec(), &mut home.cx);
     let mut hello = plain::hello();
     hello["closeUndo"] = json!(true);
@@ -454,8 +455,7 @@ fn a_wsl_session_only_listed_comes_back_served(cx: &mut TestAppContext) {
         assert!(agent.read(cx).remote_session().is_none(), "only follows it");
         let back = ws.saved_pane(pane, cx).unwrap();
         assert_eq!((back.served, back.machine), (Some("far".into()), Some(wsl)));
-        let folder = r"\\wsl.localhost\Ubuntu\home\ana\api";
-        assert_eq!(back.cwd, PathBuf::from(folder));
+        assert_eq!(back.cwd, PathBuf::from(r"C:\Work"));
     });
 }
 
