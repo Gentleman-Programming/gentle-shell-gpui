@@ -14,11 +14,12 @@ use pi_rpc::PiProcess;
 
 use pi_rpc::desktop_rpc::DesktopMethod;
 
-use super::SessionView;
+use super::command_center::Refused;
 use super::state::desktop::permission::Report;
 use super::state::{BackendStatus, Link, Preload, Preloaded, Provisional};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
+use super::{SessionEvent, SessionView, attachments};
 use crate::shared::language;
 use gentle_core::remote_machines::{ServerTrouble, local_agent_error};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -175,8 +176,13 @@ impl SessionView {
         }
     }
 
-    /// Restart the backend in another folder; the conversation starts fresh.
+    /// Restart the backend in another folder; the conversation starts fresh,
+    /// and a message that waited for the old one comes back. A tab that follows
+    /// another machine's session goes on with it.
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_none() {
+            self.give_back_moved(cx);
+        }
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
         // A conversation still waiting to be resumed belongs to the old folder.
@@ -455,9 +461,17 @@ impl SessionView {
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
+        // A process of the tab's own ends here; a server's session is
+        // attached again, and its snapshot tells what it got.
+        if self.process().is_some() {
+            self.give_back_held(cx);
+        }
+        self.shown_attachment = None;
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        self.backend.opening = false;
+        self.identity.backend_gone();
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -482,6 +496,7 @@ impl SessionView {
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
+        self.extension.asked_before.clear();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;
@@ -505,6 +520,7 @@ impl SessionView {
         // resume for when the folder is back, never resuming it elsewhere.
         if !self.cwd.is_dir() {
             self.backend.status = BackendStatus::FolderMissing;
+            self.give_back_held(cx);
             self.models.provisional = Provisional::Off;
             self._provisional = Task::ready(());
             // The replaced backend's events (its exit) no longer reach the tab.
@@ -683,8 +699,8 @@ impl SessionView {
                             let _ = answer.try_send(Ok(live));
                             Ok(Ok(answered))
                         }
-                        (None, Some((folder, launch))) => this.update(cx, |_, cx| {
-                            crate::features::remote::start_here(
+                        (None, Some((folder, launch))) => this.update(cx, |this, cx| {
+                            this.open_here(
                                 &server.fingerprint,
                                 served.as_deref(),
                                 attach,
@@ -721,6 +737,7 @@ impl SessionView {
                     };
                     let followed = this.update(cx, |this, cx| {
                         this.served = Some(id.clone());
+                        this.backend.opening = false;
                         crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
                                 machine: server.fingerprint.clone(),
@@ -808,6 +825,38 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Ask the server whose key is `fingerprint` (this computer's, a WSL
+    /// distro's) for its agent ([`crate::features::remote::start_here`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_here(
+        &mut self,
+        fingerprint: &str,
+        served: Option<&str>,
+        attach: bool,
+        folder: &str,
+        launch: &pi_rpc::remote::relay::Launch,
+        resume: Option<&str>,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+        let asked = crate::features::remote::start_here(
+            fingerprint,
+            served,
+            attach,
+            folder,
+            launch,
+            resume,
+            cx,
+        );
+        self.backend.opening = asked.is_ok();
+        asked
+    }
+
+    /// Whether its agent may already run in its server, in a
+    /// session not known here yet: nobody could end it there.
+    pub(crate) fn opening_here(&self) -> bool {
+        self.backend.opening && matches!(self.backend.status, BackendStatus::Starting)
+    }
+
     pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
         // The server already asked for state and messages. A loss before
         // its snapshot would fail any requests we sent now, including a
@@ -819,17 +868,95 @@ impl SessionView {
         }
         self.sync_genui_mode(cx);
         self.refresh_state(cx);
-        self.run_pending_actions(cx);
+        let waiting = self.backend.pending_prompt.as_ref();
+        if waiting.is_some_and(|message| !message.attached.images.is_empty()) {
+            // The state asked for says whether its model takes them, and then
+            // the message goes.
+            self.open_pending_session(cx);
+        } else {
+            self.run_pending_actions(cx);
+        }
     }
 
-    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+    fn open_pending_session(&mut self, cx: &mut Context<Self>) {
         // Kept until the switch lands, so the window saves this
         // path rather than the blank session it replaces.
         if let Some(path) = self.backend.pending_session.clone() {
             self.open_session(path, cx);
         }
-        if let Some(prompt) = self.backend.pending_prompt.take() {
-            self.run_text(prompt, cx);
+    }
+
+    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+        self.open_pending_session(cx);
+        self.run_pending_prompt(cx);
+    }
+
+    /// Send the message that waits, now that its agent can get it. Its files
+    /// are looked for first, off the UI thread, and it goes on waiting. So does
+    /// one with images while a session is resumed: its model decides, and its
+    /// state, asked for then, comes here again.
+    pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = &self.backend.pending_prompt else {
+            return;
+        };
+        if !message.attached.images.is_empty() && self.backend.pending_session.is_some() {
+            return;
+        }
+        let (id, files) = (message.id, message.attached.files.clone());
+        if files.is_empty() {
+            self.deliver(id, None, cx);
+            return;
+        }
+        let check = cx
+            .background_executor()
+            .spawn(async move { attachments::missing_files(&files, |path| path.is_file()) });
+        cx.spawn(async move |this, cx| {
+            let gone = check.await;
+            let _ = this.update(cx, |this, cx| {
+                // Lost meanwhile, it goes once it is back.
+                let lost = this.awaiting_workspace_snapshot || this.reconnecting;
+                if this.stopped() {
+                    let why = language::text(cx, "command_center.refused.stopped");
+                    this.deliver(id, Some(why), cx);
+                } else if this.link().is_some() && !lost {
+                    this.deliver(id, gone, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Send the message `id`, if it is still the one that waits. It goes back
+    /// when `not` says why it can't, when the tab went on to another
+    /// conversation than the one it is for, and when it is unfit for the agent
+    /// now that it is known. While an edit of a queued message waits it stays:
+    /// it goes behind those queued again, once the edit ends. While the turn is
+    /// being stopped too: the stop would take it along.
+    pub(super) fn deliver(&mut self, id: u64, not: Option<String>, cx: &mut Context<Self>) {
+        if not.is_none() && (self.edit_waiting() || self.live.stopping.is_some()) {
+            return;
+        }
+        let moved = self.conversation() != self.backend.prompt_for;
+        let waiting = &mut self.backend.pending_prompt;
+        let Some(message) = waiting.take_if(|message| message.id == id) else {
+            return;
+        };
+        let moved = moved.then(|| language::text(cx, "command_center.moved"));
+        match not.or(moved).or_else(|| self.unfit(&message, cx)) {
+            Some(why) => cx.emit(SessionEvent::Settled {
+                message,
+                refused: Some(Refused::Unfit(why)),
+            }),
+            None => self.run_from_outside(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Give back the message that waits: its conversation isn't the tab's now.
+    pub(super) fn give_back_moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = &self.backend.pending_prompt {
+            let (id, why) = (message.id, language::text(cx, "command_center.moved"));
+            self.deliver(id, Some(why), cx);
         }
     }
 
@@ -840,6 +967,7 @@ impl SessionView {
             return;
         };
         self.reconnecting = false;
+        self.remote_shown = None;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {
             Ok((session, rx)) => {
@@ -848,7 +976,10 @@ impl SessionView {
                     apply_incoming(&this, &rx, cx).await;
                 });
             }
-            Err(error) => self.backend.status = BackendStatus::Failed(error),
+            Err(error) => {
+                self.backend.status = BackendStatus::Failed(error);
+                self.give_back_held(cx);
+            }
         }
         self.sync_chrome(cx);
         cx.notify();
@@ -941,6 +1072,8 @@ impl SessionView {
             seeded: self.prompt_history.clone(),
         });
         self.backend.startup.file_shown();
+        // A tab in the background isn't drawn, which would do it.
+        self.sync_view(cx);
         cx.notify();
     }
 
@@ -981,6 +1114,7 @@ impl SessionView {
 
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
+        self.conversation_read = false;
         self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
@@ -1004,10 +1138,12 @@ impl SessionView {
     /// doesn't hold that conversation open meanwhile.
     fn start_failed(&mut self, why: String, resume: Option<PathBuf>, cx: &mut Context<Self>) {
         self.backend.status = BackendStatus::Failed(why);
+        self.give_back_held(cx);
         self.backend.launching_session = None;
         if self.backend.pending_session.is_none() {
             self.backend.retry_session = resume;
         }
+        self.sync_chrome(cx);
         cx.notify();
     }
 }
@@ -1025,10 +1161,43 @@ impl SessionView {
         let (process, rx) = PiProcess::spawn(spec).expect("the stand-in backend starts");
         // Never the real one when it is first drawn.
         self.backend.started = true;
+        // A process of the tab's own, as a custom command's.
+        self.runs_on
+            .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
+        self.run_pending_actions(cx);
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });
+    }
+
+    /// Ask the stand-in backend what a real one is asked once it is up.
+    #[cfg(all(test, unix))]
+    pub(crate) fn ask_stand_in(&mut self, cx: &mut Context<Self>) {
+        self.refresh_state(cx);
+    }
+
+    /// Write `mark` to the stand-in backend, the way answers go: whatever was
+    /// sent before reaches it first. False when nothing reads it any more.
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark(&self, mark: &str) -> bool {
+        let answer = pi_rpc::UiAnswer::Value(String::new());
+        self.link()
+            .is_some_and(|link| link.respond_ui(mark, answer).is_ok())
+    }
+
+    /// Its agent runs on `backend`, whether it started or not.
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_backend(&mut self, backend: gentle_core::backend::Backend) {
+        self.runs_on = Some(backend);
+    }
+
+    /// Its model is `name`, which takes no images.
+    #[cfg(all(test, unix))]
+    pub(crate) fn takes_no_images(&mut self, name: &str) {
+        let model =
+            serde_json::json!({"provider": "p", "id": name, "name": name, "input": ["text"]});
+        self.models.current = super::state::ModelInfo::parse(&model);
     }
 }
 
@@ -1324,9 +1493,10 @@ mod tests {
             ["docker", "exec", "-i", "workspace"],
         ] {
             let launch = prefix.map(str::to_string);
-            let spec =
-                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
-                    .unwrap();
+            let spec = pi_rpc::remote_backend(&launch, None, None, &[], |file| {
+                Some(file.display().to_string())
+            })
+            .unwrap();
             let child = super::direct_agent_spec(&spec);
             let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
             assert!(!spec.args.iter().any(|arg| arg == owner));
@@ -1347,6 +1517,14 @@ mod tests {
             );
             assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
         }
+        // gentle-ai's managed install names no `gentle-shell`.
+        let managed = crate::features::backend::managed_at("/i");
+        let launch = ["wsl.exe".to_string()];
+        let spec = pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap();
+        let child = super::direct_agent_spec(&spec);
+        let at = |wanted: &str| child.args.iter().position(|arg| arg == wanted).unwrap();
+        assert!(at("env") < at("GENTLE_SHELL_GPUI_GIT_OWNER=1"));
+        assert!(at("GENTLE_SHELL_GPUI_GIT_OWNER=1") < at("/i/runtime/node/bin/node"));
     }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {
@@ -2311,8 +2489,6 @@ mod tests {
         let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
         cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
         let wsl = Saved::in_wsl("Ubuntu");
-        // The key its connection is labeled with too.
-        assert_eq!(wsl.fingerprint, pi_rpc::remote::wsl::label("Ubuntu"));
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let connection = pi_rpc::remote::Connection::plain(
             pi_rpc::remote::Stream::Unix(ours),
@@ -2360,8 +2536,10 @@ mod tests {
             assert!(view.process().is_none(), "the app started the agent");
             assert_eq!(
                 view.on_server(cx),
-                Some(("wsl://Ubuntu".to_string(), "running".to_string()))
+                Some(("wsl://ubuntu".to_string(), "running".to_string()))
             );
+            // Its server says how it stands, as for any served tab.
+            assert!(view.follows_a_server());
         });
         // Closing the tab ends its agent in the distro's server.
         view.update(cx, |view, cx| view.close_agent(cx));

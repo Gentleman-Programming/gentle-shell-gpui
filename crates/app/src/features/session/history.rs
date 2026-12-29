@@ -2,11 +2,14 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::{HashSet, VecDeque};
 
+use gentle_core::notices::{self, Mark};
+use gentle_core::resources::Resource;
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::command_center::{points_to, said};
 use super::{SessionView, state::Link};
 use crate::shared::language;
 
@@ -208,6 +211,9 @@ pub(super) struct History {
     stale_generations: HashSet<String>,
     pending_generations: HashSet<String>,
     manual_retry: bool,
+    // The epoch of the renewal a retry click started: only its reply takes
+    // the host's projection with fewer rows than the tab counted.
+    retry_asked: Option<u64>,
     // None for local sessions and known legacy/truncated snapshots.
     checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
@@ -215,6 +221,13 @@ pub(super) struct History {
     // When the newest page leaves the window the event reducer keeps going
     // here, not in the older rows the reader is looking at.
     detached: Option<Transcript>,
+    // What was last said before it, what that pointed to and what it told of
+    // the messages between sessions: from the oldest page read since, the one
+    // that starts at `told_from`.
+    told_from: u64,
+    last_said: Option<String>,
+    points: Vec<Resource>,
+    marks: Vec<Mark>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
 }
@@ -301,6 +314,7 @@ impl History {
 
     fn project(&mut self, side: Side, page: Page, transcript: &mut Transcript) -> isize {
         let old_len = self.projected;
+        let covered = self.pages.front().map(|page| page.bounds.start);
         let mut removed = None;
         // Byte length is not a valid reverse cursor (UTF-8 boundaries).
         // Older hosts without historyLast only provide offset zero.
@@ -355,6 +369,11 @@ impl History {
         let at_end = latest.bounds.after.is_none()
             && latest.fragment.as_ref().is_none_or(|f| f.next.is_none());
         if at_end {
+            // Its open calls wait still, as on the live end.
+            let live = self.detached.as_ref().unwrap_or(transcript);
+            if live.running && live.running_tools() > 0 {
+                projection.resume(&messages);
+            }
             let prior = if let Some(live) = self.detached.take() {
                 *transcript = live;
                 0
@@ -365,13 +384,81 @@ impl History {
         } else {
             if self.detached.is_none() {
                 let mut live = std::mem::take(transcript);
+                // What the live end keeps is read there, as it changes.
+                let goes = &live.items[..old_len.min(live.items.len())];
+                self.last_said = None;
+                self.points.clear();
+                self.marks.clear();
+                self.told_from = covered.unwrap_or(u64::MAX);
+                self.tells(goes);
                 live.replace_history(old_len, Transcript::default());
                 self.detached = Some(live);
+            }
+            let oldest = &self.pages[0];
+            if oldest.bounds.start < self.told_from {
+                self.told_from = oldest.bounds.start;
+                // Its items are the first ones, with the results that came in
+                // the next pages.
+                let mut alone = Transcript::default();
+                alone.load_window(&oldest.messages, true);
+                self.tells(&projection.items[..alone.items.len()]);
             }
             projection.running = self.detached.as_ref().unwrap().running;
             *transcript = projection;
         }
         delta
+    }
+
+    /// Keep what `older` items, from before the ones known, tell.
+    fn tells(&mut self, older: &[Item]) {
+        if self.last_said.is_none() {
+            self.last_said = older.iter().rev().find_map(said).map(str::to_string);
+        }
+        self.points.splice(..0, older.iter().flat_map(points_to));
+        // The result of a call may have told it, from the page after.
+        let known = |mark: &Mark| match mark {
+            Mark::Sent(sent) => self.marks.iter().any(|mark| match mark {
+                Mark::Sent(known) => known.call == sent.call,
+                _ => false,
+            }),
+            _ => false,
+        };
+        let marks = older.iter().flat_map(notices::marks);
+        let marks: Vec<_> = marks.filter(|mark| !known(mark)).collect();
+        self.marks.splice(..0, marks);
+    }
+
+    /// Whether the rows on screen are older pages, not the live end.
+    pub(super) fn is_detached(&self) -> bool {
+        self.detached.is_some()
+    }
+
+    /// What the pages the live end was left without point to, while the rows on
+    /// screen are older ones.
+    pub(super) fn points(&self) -> &[Resource] {
+        match self.is_detached() {
+            true => &self.points,
+            false => &[],
+        }
+    }
+
+    /// The same of what they tell of the messages between sessions.
+    pub(super) fn marks(&self) -> &[Mark] {
+        match self.is_detached() {
+            true => &self.marks,
+            false => &[],
+        }
+    }
+
+    /// What was last said in the pages the live end was left without, while
+    /// the rows on screen are older ones.
+    pub(super) fn last_said(&self) -> Option<&str> {
+        self.last_said.as_deref().filter(|_| self.is_detached())
+    }
+
+    /// The live end, while the rows on screen are older pages.
+    pub(super) fn live(&self) -> Option<&Transcript> {
+        self.detached.as_ref()
     }
 
     pub(super) fn detached(&mut self) -> Option<&mut Transcript> {
@@ -448,6 +535,7 @@ impl SessionView {
         data: &Value,
         messages: &[Value],
         page: Option<&Page>,
+        asked: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if data["omittedMessages"].as_u64().unwrap_or_default() > 0
@@ -486,14 +574,21 @@ impl SessionView {
             .saturating_add(live as u64);
         match page {
             Some(page) => {
+                // Compaction and retried attempts drop rows from the host's
+                // projection, so the bound would reject every renewal.
                 page.bounds.after.is_none()
-                    && page.bounds.total >= minimum
+                    && (asked || page.bounds.total >= minimum)
                     && self
                         .history
                         .pages
                         .back()
                         .is_none_or(|old| old.bounds.generation != page.bounds.generation)
             }
+            // A host that shrank to one page sends it unversioned; a retry
+            // takes it whether or not the tab is paged, and installing it
+            // clears any paged window. Longer unversioned replies come from
+            // legacy hosts and keep the replay check below.
+            None if asked && data["historyPage"].is_null() && messages.len() <= PAGE_SIZE => true,
             None if self.history.pages.is_empty() && data["historyPage"].is_null() => {
                 // Hidden records can mask missing rows. Consume matches in order,
                 // including the initial snapshot, so duplicates count only once.
@@ -515,6 +610,7 @@ impl SessionView {
         data: Option<&Value>,
         cx: &mut Context<Self>,
     ) {
+        let asked = self.history.retry_asked.take() == Some(self.history.epoch);
         let Some((data, messages)) = data.and_then(|d| Some((d, d["messages"].as_array()?))) else {
             self.renewal_status(cx);
             return;
@@ -524,7 +620,7 @@ impl SessionView {
                 .pending_generations
                 .insert(page.bounds.generation.clone());
         }
-        if !self.accept_checkpoint(data, messages, page.as_ref(), cx) {
+        if !self.accept_checkpoint(data, messages, page.as_ref(), asked, cx) {
             if self.history.renewing_tail() {
                 self.renewal_status(cx);
             }
@@ -602,7 +698,12 @@ impl SessionView {
             self.fetch_history(side, fetch, cx);
         } else if self.history.renewing_tail() && self.history.status.is_some() {
             self.history.manual_retry = false;
+            let epoch = self.history.epoch;
             self.bound_live_history(cx);
+            // A running turn or a renewal in flight starts nothing to grant.
+            if self.history.epoch != epoch {
+                self.history.retry_asked = Some(self.history.epoch);
+            }
         }
     }
 
