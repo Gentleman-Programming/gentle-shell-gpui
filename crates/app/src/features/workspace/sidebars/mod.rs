@@ -13,6 +13,7 @@ use gentle_core::workspaces::{ProjectSection, project_sections};
 mod accordion;
 mod bots;
 mod compact;
+mod compact_machines;
 mod keys;
 mod machine_spaces;
 mod machines;

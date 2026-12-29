@@ -710,7 +710,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_machine_space(
+        &mut self,
+        machine: &str,
+        root: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.machine_spaces.position(machine, root) {
             let space = &mut self.machine_spaces.list[index];
             space.sidebar_expanded = !space.sidebar_expanded;
@@ -719,34 +724,24 @@ impl Workspace {
         }
     }
 
-    /// Under machine `saved` (row `ix`), its workspaces, each with what of
-    /// `listing` (sessions and shells) runs inside its folder, and what
-    /// none holds, for the machine's own list. While searching (`query`,
-    /// and the machine's name doesn't match: `!machine_found`), a workspace
-    /// whose name matches shows with all it holds, another with its rows
-    /// that match, if any does; the machine's own list keeps those too.
-    pub(super) fn machine_space_rows(
+    /// `machine`'s workspaces, in their order, each with what of `listing`
+    /// runs inside its folder, and what none holds.
+    pub(super) fn split_by_machine_space(
         &self,
-        ix: usize,
-        saved: &SavedMachine,
-        connection: &MachineState,
+        machine: &str,
         listing: MachineList,
-        (query, machine_found): (&str, bool),
-        cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, MachineList) {
+        cx: &App,
+    ) -> (Vec<(SavedMachineWorkspace, MachineList)>, MachineList) {
         let spaces: Vec<SavedMachineWorkspace> = self
             .machine_spaces
             .list
             .iter()
-            .filter(|space| space.machine == saved.fingerprint)
+            .filter(|space| space.machine == machine)
             .cloned()
             .collect();
-        let found =
-            |text: &str| query.is_empty() || machine_found || text.to_lowercase().contains(query);
         if spaces.is_empty() {
-            return (Vec::new(), listing.matching(found));
+            return (Vec::new(), listing);
         }
-        let machine = saved.fingerprint.as_str();
         let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
         let (open_placed, detached_placed) =
             self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
@@ -772,11 +767,32 @@ impl Workspace {
                 _ => flat.detached.push(shell),
             }
         }
+        (spaces.into_iter().zip(nested).collect(), flat)
+    }
+
+    /// Under machine `saved` (row `ix`), its workspaces, each with what of
+    /// `listing` (sessions and shells) runs inside its folder, and what
+    /// none holds, for the machine's own list. While searching (`query`,
+    /// and the machine's name doesn't match: `!machine_found`), a workspace
+    /// whose name matches shows with all it holds, another with its rows
+    /// that match, if any does; the machine's own list keeps those too.
+    pub(super) fn machine_space_rows(
+        &self,
+        ix: usize,
+        saved: &SavedMachine,
+        connection: &MachineState,
+        listing: MachineList,
+        (query, machine_found): (&str, bool),
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, MachineList) {
+        let found =
+            |text: &str| query.is_empty() || machine_found || text.to_lowercase().contains(query);
+        let machine = saved.fingerprint.as_str();
+        let (spaces, flat) = self.split_by_machine_space(machine, listing, cx);
         let connected = *connection == MachineState::Connected;
         let known = listed_machine(machine, cx).is_some_and(|entry| entry.inventory_known());
         let rows = spaces
             .into_iter()
-            .zip(nested)
             .enumerate()
             .filter_map(|(w, (space, inside))| {
                 let inside = if found(&space.name) {
@@ -953,11 +969,7 @@ impl Workspace {
         (connected, open, bare): (bool, bool, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let renaming = self
-            .machine_spaces
-            .rename
-            .as_ref()
-            .is_some_and(|rename| rename.machine == space.machine && rename.root == space.root);
+        let renaming = self.renaming_machine_space(&space);
         let tip: SharedString = format!("{} · {}", space.name, space.root).into();
         let fold_label =
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
@@ -1171,7 +1183,7 @@ impl Workspace {
     /// New terminal, offered while the machine offers terminals, opens one
     /// there in that folder; Continue last session attaches to the latest
     /// session listed under it, and is greyed while none is.
-    fn open_machine_space_add_menu(
+    pub(super) fn open_machine_space_add_menu(
         &mut self,
         machine: &str,
         root: &str,
@@ -1269,7 +1281,7 @@ impl Workspace {
     /// Delete only forgets it here, at once: it loses nothing on the
     /// machine, so it asks nothing (a local one's closes its tabs, and
     /// asks).
-    fn open_machine_space_menu(
+    pub(super) fn open_machine_space_menu(
         &mut self,
         machine: &str,
         root: &str,
@@ -1432,7 +1444,15 @@ impl Workspace {
         }
     }
 
-    fn machine_space_rename_input(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether `space`'s name is being edited.
+    pub(super) fn renaming_machine_space(&self, space: &SavedMachineWorkspace) -> bool {
+        self.machine_spaces
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.machine == space.machine && rename.root == space.root)
+    }
+
+    pub(super) fn machine_space_rename_input(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(rename) = self.machine_spaces.rename.as_ref() else {
             return div().into_any_element();
         };
@@ -2070,6 +2090,111 @@ mod tests {
         assert!(before.iter().all(|message| message["type"] != "open"));
     }
 
+    /// `box` with the workspace `/srv/app` holding `inside`, and `outside`
+    /// in no workspace, on the compact rail.
+    fn compact_rail(cx: &mut TestAppContext, name: &str) -> Served {
+        let sessions = vec![
+            listed("inside", Some("/srv/app/src")),
+            listed("outside", Some("/srv/other")),
+        ];
+        let (workspace, mut cx, saved, scratch, received) = served(cx, name, sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.set_sidebar_compact(true, cx);
+            })
+        });
+        draw(&mut cx);
+        (workspace, cx, saved, scratch, received)
+    }
+
+    /// The compact rail shows a machine's workspaces after this computer's,
+    /// each with what runs in it; the machine's other sessions stay in the
+    /// expanded sidebar.
+    #[gpui_kit::test]
+    fn the_compact_rail_shows_machine_workspaces(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, _saved, _scratch, _received) = compact_rail(cx, "rail");
+        let local = cx.debug_bounds("compact-workspace-0").unwrap();
+        let tile = cx.debug_bounds("compact-machine-workspace-0-0").unwrap();
+        assert!(local.bottom() < tile.top());
+        assert_eq!(local.size, tile.size);
+        assert!(cx.debug_bounds("compact-machine-session-0-0-0").is_some());
+        assert!(cx.debug_bounds("compact-machine-session-0-0-1").is_none());
+    }
+
+    /// A click on its tile folds it as the expanded sidebar does, with the
+    /// same saved fold.
+    #[gpui_kit::test]
+    fn a_click_on_the_compact_tile_folds_the_machine_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _received) = compact_rail(cx, "rail-fold");
+        for open in [false, true] {
+            let tile = cx.debug_bounds("compact-machine-workspace-0-0").unwrap();
+            cx.simulate_click(tile.center(), gpui_kit::Modifiers::none());
+            draw(&mut cx);
+            assert_eq!(
+                workspace.read_with(&cx, |ws, _| ws.machine_spaces.list[0].sidebar_expanded),
+                open
+            );
+            assert_eq!(
+                cx.debug_bounds("compact-machine-session-0-0-0").is_some(),
+                open
+            );
+        }
+    }
+
+    /// A click on one of its sessions attaches to it on its machine.
+    #[gpui_kit::test]
+    fn a_click_on_a_compact_machine_session_opens_it(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, _saved, _scratch, received) = compact_rail(cx, "rail-open");
+        let row = cx.debug_bounds("compact-machine-session-0-0-0").unwrap();
+        cx.simulate_click(row.center(), gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        let (attach, before) = sent(&received, "attach");
+        assert_eq!(attach["session"], "inside");
+        assert!(before.iter().all(|message| message["type"] != "open"));
+    }
+
+    /// A machine folded in the expanded sidebar shows none of its
+    /// workspaces in the rail.
+    #[gpui_kit::test]
+    fn a_folded_machine_leaves_the_compact_rail(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = compact_rail(cx, "rail-machine");
+        assert!(cx.debug_bounds("compact-machine-workspace-0-0").is_some());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.fold_machines(std::slice::from_ref(&saved.fingerprint), true, cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("compact-machine-workspace-0-0").is_none());
+        assert!(cx.debug_bounds("compact-machine-session-0-0-0").is_none());
+    }
+
+    /// An empty workspace offers its `+` in the rail only while its machine
+    /// is connected; its tile stays.
+    #[gpui_kit::test]
+    fn the_compact_plus_goes_with_its_machine(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "rail-away", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.set_sidebar_compact(true, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("compact-machine-new-session-0-0").is_some());
+        cx.update(|_, cx| {
+            remote::set_machine_state(
+                &saved.fingerprint,
+                remote::MachineState::Unreachable("gone".into()),
+                cx,
+            )
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("compact-machine-workspace-0-0").is_some());
+        assert!(cx.debug_bounds("compact-machine-new-session-0-0").is_none());
+    }
+
     /// Continue last session attaches to the session listed under the
     /// workspace whose activity began last: not one of a workspace nested
     /// in it, nor one outside it. Without terminals, New terminal isn't
@@ -2159,8 +2284,18 @@ mod tests {
     /// Right-click `box`'s first workspace: its menu opens, and these
     /// `keys` pick in it.
     fn pick_from_menu(workspace: &Entity<Workspace>, keys: &str, cx: &mut VisualTestContext) {
+        pick_from_menu_of("machine-workspace-0-0", workspace, keys, cx);
+    }
+
+    /// [`pick_from_menu`], over what `selector` names.
+    fn pick_from_menu_of(
+        selector: &'static str,
+        workspace: &Entity<Workspace>,
+        keys: &str,
+        cx: &mut VisualTestContext,
+    ) {
         draw(cx);
-        let row = cx.debug_bounds("machine-workspace-0-0").unwrap().center();
+        let row = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_down(
             row,
             gpui_kit::MouseButton::Right,
@@ -2918,6 +3053,36 @@ mod tests {
             cx.debug_bounds("machine-workspace-no-sessions-0-1")
                 .is_none()
         );
+    }
+
+    /// Rename in a compact tile's menu shows its field beside the tile:
+    /// Enter applies what was typed, Escape puts the old name back.
+    #[gpui_kit::test]
+    fn renaming_from_the_compact_rail_shows_its_field(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _received) = compact_rail(cx, "rail-rename");
+        for (typed, key) in [("web", "enter"), ("docs", "escape")] {
+            pick_from_menu_of(
+                "compact-machine-workspace-0-0",
+                &workspace,
+                "down enter",
+                &mut cx,
+            );
+            let tile = cx.debug_bounds("compact-machine-workspace-0-0").unwrap();
+            let field = cx
+                .debug_bounds("compact-machine-rename-0-0")
+                .expect("no name field");
+            assert!(field.left() >= tile.right());
+            assert!(field.size.width > tile.size.width);
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes(key);
+            draw(&mut cx);
+            assert!(cx.debug_bounds("compact-machine-rename-0-0").is_none());
+            workspace.read_with(&cx, |ws, _| {
+                assert_eq!(ws.machine_spaces.list[0].name, "web");
+                assert!(ws.machine_spaces.list[0].sidebar_expanded);
+                assert!(ws.sidebar_compact());
+            });
+        }
     }
 
     /// Picking a folder that already is one of the machine's workspaces
