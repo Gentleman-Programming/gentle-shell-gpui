@@ -5,7 +5,28 @@
 //! port is typed by hand, as it can be anywhere.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// How long a search may take: whoever asked is told so then. Reading a
+/// folder of a network mount that is gone may never end.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(30);
+/// The most searches running at once, those past [`SEARCH_DEADLINE`]
+/// included: with so many stuck, no other begins until one ends.
+const SEARCHES: usize = 4;
+
+/// Why there are none once a search's time is up.
+const LATE: &str = "looking for pages took too long: a folder or a program here doesn't answer. \
+                    Try again, or type the port by hand";
+/// Why there are none while [`SEARCHES`] are stuck.
+const STUCK: &str = "earlier searches for pages are still waiting for a folder or a program here \
+                     that doesn't answer: type the port by hand";
+/// Why there are none after a search that panicked, or couldn't start.
+const FAILED: &str = "the search for pages failed: try again";
+/// Why none is looked for without a home folder, which no project is.
+#[cfg(unix)]
+const HOMELESS: &str = "this account's home folder isn't known (HOME), so its projects' pages \
+                        can't be told apart";
 
 /// Why Windows lists none.
 #[cfg(not(unix))]
@@ -22,7 +43,8 @@ pub struct Page {
     pub port: u16,
 }
 
-/// The pages found, by port; none, and why, when they couldn't be looked for.
+/// The pages found, by port, and why some may be missing, or all are: it
+/// names no folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub pages: Vec<Page>,
@@ -37,74 +59,143 @@ impl Found {
             why: Some(why.into()),
         }
     }
-}
 
-/// Look for the pages of the projects in session folders `folders`, on ports
-/// the gateway `opens`: any other is neither asked nor listed.
-#[cfg(unix)]
-pub fn search(folders: impl FnOnce() -> Vec<PathBuf>, opens: impl Fn(u16) -> bool) -> Found {
-    match crate::previews::servers(folders(), crate::paths::home().as_deref(), opens) {
-        Ok(pages) => Found { pages, why: None },
-        Err(why) => Found::none(why),
+    /// These, `why` besides what they already say, if any.
+    pub fn and_why(mut self, why: Option<&str>) -> Self {
+        if let Some(why) = why {
+            self.why = Some(match self.why {
+                Some(said) => format!("{said}; {why}"),
+                None => why.to_string(),
+            });
+        }
+        self
     }
 }
 
+/// Look for the pages of the projects in session folders `folders`, on ports
+/// the gateway `opens`: any other is neither asked nor listed. `home` is this
+/// account's home folder.
+#[cfg(unix)]
+pub fn search(
+    folders: impl FnOnce() -> Vec<PathBuf>,
+    home: Option<PathBuf>,
+    opens: impl Fn(u16) -> bool,
+) -> Found {
+    let Some(home) = home else {
+        return Found::none(HOMELESS);
+    };
+    crate::previews::servers(folders(), &home, opens)
+}
+
 #[cfg(not(unix))]
-pub fn search(_folders: impl FnOnce() -> Vec<PathBuf>, _opens: impl Fn(u16) -> bool) -> Found {
+pub fn search(
+    _folders: impl FnOnce() -> Vec<PathBuf>,
+    _home: Option<PathBuf>,
+    _opens: impl Fn(u16) -> bool,
+) -> Found {
     Found::none(BY_HAND)
 }
 
 /// The search under way, if any: whoever asks meanwhile gets what it finds.
-#[derive(Default)]
+/// Nobody waits past its deadline; the next one to ask then begins another.
 pub struct Search {
-    /// Who waits for it; none while nothing is looked for.
-    waiting: Mutex<Option<Vec<mpsc::Sender<Found>>>>,
+    /// [`SEARCH_DEADLINE`].
+    deadline: Duration,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    under_way: Option<UnderWay>,
+    /// Searches running, also those nobody waits for any more.
+    running: usize,
+    /// Searches begun: the last one's number.
+    begun: u64,
+}
+
+struct UnderWay {
+    number: u64,
+    until: Instant,
+    /// Who waits for it.
+    waiting: Vec<mpsc::Sender<Found>>,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            deadline: SEARCH_DEADLINE,
+            state: Mutex::default(),
+        }
+    }
 }
 
 impl Search {
-    /// What `search` finds, or what the one under way does. Nothing is locked
-    /// while it looks.
-    pub fn shared(&self, search: impl FnOnce() -> Found) -> Found {
-        let under_way = {
-            let mut waiting = self.waiting.lock().unwrap();
-            match waiting.as_mut() {
-                Some(waiting) => {
-                    let (tell, told) = mpsc::channel();
-                    waiting.push(tell);
-                    Some(told)
+    /// What `search` finds, or what the one under way does; none, and why,
+    /// at its deadline. It runs on a thread of its own, with nothing locked.
+    pub fn shared(self: &Arc<Self>, search: impl FnOnce() -> Found + Send + 'static) -> Found {
+        let now = Instant::now();
+        let (tell, told) = mpsc::channel();
+        let (until, begins) = {
+            let state = &mut *self.state.lock().unwrap();
+            match state.under_way.as_mut().filter(|on| now < on.until) {
+                Some(on) => {
+                    on.waiting.push(tell);
+                    (on.until, None)
                 }
+                None if state.running >= SEARCHES => return Found::none(STUCK),
                 None => {
-                    *waiting = Some(Vec::new());
-                    None
+                    state.running += 1;
+                    state.begun += 1;
+                    let (number, until) = (state.begun, now + self.deadline);
+                    state.under_way = Some(UnderWay {
+                        number,
+                        until,
+                        waiting: vec![tell],
+                    });
+                    (until, Some(number))
                 }
             }
         };
-        if let Some(told) = under_way {
-            // Nothing is told only when that search panicked.
-            return told
-                .recv()
-                .unwrap_or_else(|_| Found::none("the search for pages failed: try again"));
+        if let Some(number) = begins {
+            let ending = Ending {
+                search: self.clone(),
+                number,
+                found: None,
+            };
+            // Not started, its end comes at once.
+            let _ = std::thread::Builder::new()
+                .name("find-pages".into())
+                .spawn(move || {
+                    let mut ending = ending;
+                    ending.found = Some(search());
+                });
         }
-        let mut ending = Ending {
-            search: self,
-            found: None,
-        };
-        ending.found.insert(search()).clone()
+        match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(found) => found,
+            Err(mpsc::RecvTimeoutError::Timeout) => Found::none(LATE),
+            // It ended with nothing to tell.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Found::none(FAILED),
+        }
     }
 }
 
 /// The end of a search, when dropped: who waited is told what it `found`, or
 /// left waiting no more when it panicked.
-struct Ending<'a> {
-    search: &'a Search,
+struct Ending {
+    search: Arc<Search>,
+    number: u64,
     found: Option<Found>,
 }
 
-impl Drop for Ending<'_> {
+impl Drop for Ending {
     fn drop(&mut self) {
-        let waiting = self.search.waiting.lock().unwrap().take();
-        if let Some(found) = &self.found {
-            for waiting in waiting.into_iter().flatten() {
+        let mut state = self.search.state.lock().unwrap();
+        state.running -= 1;
+        // Another may have begun past its deadline.
+        let own = state.under_way.take_if(|on| on.number == self.number);
+        drop(state);
+        if let (Some(own), Some(found)) = (own, &self.found) {
+            for waiting in own.waiting {
                 let _ = waiting.send(found.clone());
             }
         }
@@ -113,9 +204,7 @@ impl Drop for Ending<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -140,10 +229,14 @@ mod tests {
         std::thread::spawn(move || search.shared(look))
     }
 
-    /// Wait until `count` ask while another's search is under way.
+    /// Wait until `count` wait for the search under way.
     fn wait_for(search: &Search, count: usize) {
         let until = Instant::now() + Duration::from_secs(10);
-        while search.waiting.lock().unwrap().as_ref().map(Vec::len) != Some(count) {
+        let waiting = || {
+            let state = search.state.lock().unwrap();
+            state.under_way.as_ref().map(|on| on.waiting.len())
+        };
+        while waiting() != Some(count) {
             assert!(Instant::now() < until, "{count} never waited");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -163,7 +256,7 @@ mod tests {
             })
         };
         // Its lock is free while it looks, so others can ask.
-        wait_for(&search, 0);
+        wait_for(&search, 1);
         let others = [0; 3].map(|_| {
             let looked = looked.clone();
             ask(&search, move || {
@@ -171,7 +264,7 @@ mod tests {
                 found(1)
             })
         });
-        wait_for(&search, 3);
+        wait_for(&search, 4);
         go_on.send(()).unwrap();
         assert_eq!(first.join().unwrap(), found(5173));
         for other in others {
@@ -190,14 +283,69 @@ mod tests {
             let _ = held.recv_timeout(Duration::from_secs(20));
             panic!("on purpose");
         });
-        wait_for(&search, 0);
-        let other = ask(&search, || found(1));
         wait_for(&search, 1);
+        let other = ask(&search, || found(1));
+        wait_for(&search, 2);
         drop(go_on);
-        assert!(first.join().is_err());
-        let told = other.join().unwrap();
-        assert_eq!(told, Found::none("the search for pages failed: try again"));
+        for asked in [first, other] {
+            assert_eq!(asked.join().unwrap(), Found::none(FAILED));
+        }
         assert_eq!(search.shared(|| found(3000)), found(3000));
+    }
+
+    /// A search that never ends holds nobody past its deadline, whoever
+    /// began it, nor the searches after it; so many stuck at once, no more
+    /// begin until one ends.
+    #[test]
+    fn a_stuck_search_holds_nobody_and_so_many_stuck_begin_no_more() {
+        let search = Arc::new(Search {
+            deadline: Duration::from_millis(300),
+            state: Mutex::default(),
+        });
+        let (go_on, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let looked = Arc::new(AtomicUsize::new(0));
+        let stuck = || {
+            let (held, looked) = (held.clone(), looked.clone());
+            move || {
+                looked.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                found(1)
+            }
+        };
+        let began = Instant::now();
+        let first = ask(&search, stuck());
+        wait_for(&search, 1);
+        let other = ask(&search, stuck());
+        for asked in [first, other] {
+            assert_eq!(asked.join().unwrap(), Found::none(LATE));
+        }
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+        // The next one looks again, with that one still stuck.
+        assert_eq!(search.shared(|| found(3000)), found(3000));
+        for _ in 1..SEARCHES {
+            assert_eq!(search.shared(stuck()), Found::none(LATE));
+        }
+        assert_eq!(search.shared(|| found(3000)), Found::none(STUCK));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_eq!(looked.load(Ordering::SeqCst), SEARCHES);
+        // One ends: what it found late is nobody's, and another may begin.
+        go_on.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while search.state.lock().unwrap().running == SEARCHES {
+            assert!(Instant::now() < until, "it never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(search.shared(|| found(3000)), found(3000));
+        drop(go_on);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_home_folder_none_is_looked_for_and_it_is_said() {
+        let folders = || -> Vec<PathBuf> { panic!("asked for the sessions' folders") };
+        let opens = |_: u16| -> bool { panic!("looked at a port") };
+        assert_eq!(search(folders, None, opens), Found::none(HOMELESS));
     }
 
     /// Windows says no process's folder, so nothing there tells a project's
@@ -207,6 +355,6 @@ mod tests {
     fn on_windows_nothing_is_looked_for_and_the_port_is_typed_by_hand() {
         let folders = || -> Vec<PathBuf> { panic!("asked for the sessions' folders") };
         let opens = |_: u16| -> bool { panic!("looked at a port") };
-        assert_eq!(search(folders, opens), Found::none(BY_HAND));
+        assert_eq!(search(folders, None, opens), Found::none(BY_HAND));
     }
 }

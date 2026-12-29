@@ -987,6 +987,14 @@ impl Gate {
         self.previewable(&target).is_ok()
     }
 
+    /// Whether every port is refused now, as which one the desktop app's
+    /// device hub has can't be read ([`Reason::DevicesUnread`]).
+    pub fn opens_none(&self) -> bool {
+        // A service's own port gives its own reason: of these, at most three
+        // are one's (the tailnet's, the agents' and the pairing host's).
+        (1..=4).any(|port| matches!((self.own)(port), Some((Reason::DevicesUnread, _))))
+    }
+
     /// Whether `target` may be previewed; why not.
     fn previewable(&self, target: &Target) -> Result<(), Refused> {
         let own = match target.port {

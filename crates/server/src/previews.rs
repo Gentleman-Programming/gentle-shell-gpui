@@ -14,16 +14,16 @@
 //! - A command line can hold secrets: only a program's or a script's name
 //!   leaves this file ([`short_command`]), and nothing of it is logged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::pages_found::Page;
+use crate::pages_found::{Found, Page};
 
 /// How long telling whether a port speaks HTTP may take in all: to
 /// connect, ask, and get the start of its answer.
@@ -34,6 +34,20 @@ const PROBES_AT_ONCE: usize = 16;
 /// How long listing this machine's ports may take.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 const LIST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the folders asked at once ([`Folders`]) may take.
+const FOLDERS_DEADLINE: Duration = Duration::from_secs(2);
+/// The most folders asked at once.
+const FOLDERS_AT_ONCE: usize = 16;
+/// The most folders that may be left unanswered: with so many, no other is
+/// asked until one answers.
+const FOLDERS_STUCK: usize = 64;
+/// Why pages may be missing when a folder doesn't answer.
+const FOLDER_LATE: &str = "a folder here doesn't answer (on a network mount that is gone, say), \
+                           so the pages of its project may be missing";
+
+/// The folders being asked, by every search.
+static FOLDERS: Folders = Folders(Mutex::new(BTreeSet::new()));
 
 /// A TCP listener of this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,21 +61,37 @@ struct Listener {
 
 /// The web servers of the projects in session folders `folders`, by port,
 /// on ports the gateway `opens`: no other is asked anything. `home` is this
-/// account's home folder. Why they couldn't be read.
-pub fn servers(
-    folders: Vec<PathBuf>,
-    home: Option<&Path>,
-    opens: impl Fn(u16) -> bool,
-) -> Result<Vec<Page>, String> {
-    let roots = project_roots(folders, home);
-    if roots.is_empty() {
-        return Ok(Vec::new());
+/// account's home folder. Why they couldn't be read, or some may be missing.
+pub fn servers(folders: Vec<PathBuf>, home: &Path, opens: impl Fn(u16) -> bool) -> Found {
+    let (roots, mut late) = project_roots(folders, home);
+    let pages = if roots.is_empty() {
+        Ok(Vec::new())
+    } else {
+        servers_in(roots, opens, &mut late)
+    };
+    match pages {
+        Ok(pages) => Found { pages, why: None },
+        Err(why) => Found::none(why),
     }
+    .and_why(late.then_some(FOLDER_LATE))
+}
+
+/// [`servers`] of the projects `roots`; `late` once a folder didn't answer.
+fn servers_in(
+    roots: Vec<PathBuf>,
+    opens: impl Fn(u16) -> bool,
+    late: &mut bool,
+) -> Result<Vec<Page>, String> {
     let mut found = candidates(listeners()?);
     let cwds = process_cwds(&pids_of(&found))?;
-    let places: HashMap<u32, Place> = cwds
+    let (in_projects, some_late) =
+        FOLDERS.ask(cwds.values().cloned(), FOLDERS_DEADLINE, move |cwd| {
+            project_of(cwd, &roots)
+        });
+    *late |= some_late;
+    let places: HashMap<u32, &Place> = cwds
         .iter()
-        .filter_map(|(pid, cwd)| Some((*pid, project_of(cwd, &roots)?)))
+        .filter_map(|(pid, cwd)| Some((*pid, in_projects.get(cwd)?)))
         .collect();
     found.retain(|found| found.pid.is_some_and(|pid| places.contains_key(&pid)));
     found.retain(|found| opens(found.port));
@@ -80,6 +110,76 @@ pub fn servers(
         })
     });
     Ok(pages.collect())
+}
+
+/// Asks folders things that may never be answered (one on a network mount
+/// that is gone), each on a thread of its own: those still being asked, none
+/// of which is asked again meanwhile, [`FOLDERS_STUCK`] at most.
+struct Folders(Mutex<BTreeSet<PathBuf>>);
+
+impl Folders {
+    /// What `ask` says of each of `folders` that has an answer,
+    /// [`FOLDERS_AT_ONCE`] of them within `deadline`, and whether one gave
+    /// none in time.
+    fn ask<T: Send + 'static>(
+        &'static self,
+        folders: impl IntoIterator<Item = PathBuf>,
+        deadline: Duration,
+        ask: impl Fn(&Path) -> Option<T> + Send + Sync + 'static,
+    ) -> (HashMap<PathBuf, T>, bool) {
+        let folders: Vec<PathBuf> = BTreeSet::from_iter(folders).into_iter().collect();
+        let ask = Arc::new(ask);
+        let (mut answers, mut late) = (HashMap::new(), false);
+        for folders in folders.chunks(FOLDERS_AT_ONCE) {
+            let (tell, told) = mpsc::channel();
+            for folder in folders {
+                {
+                    let mut asked = self.0.lock().unwrap();
+                    if asked.len() >= FOLDERS_STUCK || !asked.insert(folder.clone()) {
+                        late = true;
+                        continue;
+                    }
+                }
+                let asking = Asking(self, folder.clone());
+                let (ask, tell) = (ask.clone(), tell.clone());
+                // Not started, it is asked no more, and gives no answer.
+                late |= std::thread::Builder::new()
+                    .name("find-pages-folder".into())
+                    .spawn(move || {
+                        let answer = ask(&asking.1);
+                        let folder = asking.1.clone();
+                        drop(asking);
+                        let _ = tell.send((folder, answer));
+                    })
+                    .is_err();
+            }
+            drop(tell);
+            let until = Instant::now() + deadline;
+            loop {
+                match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok((folder, Some(answer))) => {
+                        answers.insert(folder, answer);
+                    }
+                    Ok((_, None)) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        late = true;
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        (answers, late)
+    }
+}
+
+/// A folder being asked, until dropped.
+struct Asking(&'static Folders, PathBuf);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().remove(&self.1);
+    }
 }
 
 /// Of `found`, the listeners the gateway reaches, one per port, by port:
@@ -136,20 +236,15 @@ fn addresses(listener: &Listener) -> Vec<SocketAddr> {
 /// Where a process works: its folder and its project, resolved.
 type Place = (PathBuf, PathBuf);
 
-/// The projects of session folders `folders` ([`project_root`]), once each;
-/// none without a `home` to keep out.
-fn project_roots(folders: Vec<PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
-    let Some(home) = home else {
-        return Vec::new();
-    };
+/// The projects of session folders `folders` ([`project_root`]), once each,
+/// with `home` kept out; whether a folder didn't answer in time.
+fn project_roots(folders: Vec<PathBuf>, home: &Path) -> (Vec<PathBuf>, bool) {
     let home = dunce::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let mut roots: Vec<PathBuf> = folders
-        .iter()
-        .filter_map(|folder| project_root(folder, &home))
-        .collect();
-    roots.sort();
-    roots.dedup();
-    roots
+    let (roots, late) = FOLDERS.ask(folders, FOLDERS_DEADLINE, move |folder| {
+        project_root(folder, &home)
+    });
+    let roots: BTreeSet<PathBuf> = roots.into_values().collect();
+    (roots.into_iter().collect(), late)
 }
 
 /// The project of session folder `folder`: the nearest folder, from it up,
@@ -1419,21 +1514,19 @@ pub(crate) mod tests {
 
         let home = dir.join("home");
         let opens = |port| port != refused.port;
-        let listed = servers(vec![shop.join("web")], Some(&home), opens);
+        let listed = servers(vec![shop.join("web")], &home, opens);
         // A session in the home folder itself brings in none of them.
-        let at_home = servers(vec![home.clone(), dir.clone()], Some(&home), opens);
+        let at_home = servers(vec![home.clone(), dir.clone()], &home, opens);
         let asked = [&web, &closes, &refused, &memory, &outside].map(DevServer::asked);
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(
-            listed,
-            Ok(vec![Page {
-                project: "coffee-shop".into(),
-                command: Some(program.file_name().unwrap().to_str().unwrap().into()),
-                port: web.port,
-            }])
-        );
-        assert_eq!(at_home, Ok(Vec::new()));
+        let page = Page {
+            project: "coffee-shop".into(),
+            command: Some(program.file_name().unwrap().to_str().unwrap().into()),
+            port: web.port,
+        };
+        assert_eq!((listed.pages, listed.why), (vec![page], None));
+        assert_eq!((at_home.pages, at_home.why), (vec![], None));
         let odd = |server: &DevServer| vec![classifying(server.port)];
         assert_eq!(asked, [odd(&web), odd(&closes), vec![], vec![], vec![]]);
     }
@@ -1485,14 +1578,72 @@ pub(crate) mod tests {
             .map(|(folder, _)| project_root(&folder, &home));
         let folders = || vec![repo.join("app/src"), dir.join("link"), inner.join("lib")];
         // A home reached by a link is resolved too.
-        let listed = project_roots(folders(), Some(&dir.join("to-home")));
-        let homeless = project_roots(folders(), None);
+        let listed = project_roots(folders(), &dir.join("to-home"));
         std::fs::remove_dir_all(&dir).unwrap();
         for ((folder, expected), root) in cases.iter().zip(&roots) {
             assert_eq!(root.as_ref(), *expected, "{}", folder.display());
         }
-        assert_eq!(listed, [repo, inner]);
-        assert!(homeless.is_empty());
+        assert_eq!(listed, (vec![repo, inner], false));
+    }
+
+    /// A folder that never answers holds nobody past the deadline: the others
+    /// are told, and it isn't asked again until it answers; with so many like
+    /// it, no other is asked.
+    #[test]
+    fn a_folder_that_never_answers_is_left_out_and_not_asked_again() {
+        let folders: &Folders = Box::leak(Box::new(Folders(Mutex::default())));
+        let deadline = Duration::from_millis(200);
+        let (go_on, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let ask = |names: Vec<String>| {
+            let (held, asked) = (held.clone(), asked.clone());
+            let began = Instant::now();
+            let names = names.into_iter().map(PathBuf::from);
+            let (answers, late) = folders.ask(names, deadline, move |folder| {
+                asked.lock().unwrap().push(folder.to_path_buf());
+                if folder.starts_with("gone") {
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                (!folder.starts_with("none")).then_some(())
+            });
+            assert!(began.elapsed() < Duration::from_secs(5));
+            let mut answers: Vec<_> = answers.into_keys().collect();
+            answers.sort();
+            (answers, late)
+        };
+        let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let here = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            ask(named(&["a", "none", "b", "a"])),
+            (here(&["a", "b"]), false)
+        );
+        assert_eq!(ask(named(&["gone/0", "a"])), (here(&["a"]), true));
+        assert_eq!(ask(named(&["gone/0", "b"])), (here(&["b"]), true));
+        let times = |folder: &str| {
+            let asked = asked.lock().unwrap();
+            asked
+                .iter()
+                .filter(|one| **one == Path::new(folder))
+                .count()
+        };
+        assert_eq!(times("gone/0"), 1);
+        let more = (0..FOLDERS_STUCK + 5).map(|at| format!("gone/{at}"));
+        assert_eq!(ask(more.collect()), (vec![], true));
+        assert_eq!(folders.0.lock().unwrap().len(), FOLDERS_STUCK);
+        assert_eq!(ask(named(&["c"])), (vec![], true));
+        assert_eq!(times("c"), 0);
+        // They answer at last.
+        drop(go_on);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !folders.0.lock().unwrap().is_empty() {
+            assert!(Instant::now() < until, "they never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            ask(named(&["c", "gone/0"])),
+            (here(&["c", "gone/0"]), false)
+        );
     }
 
     #[test]

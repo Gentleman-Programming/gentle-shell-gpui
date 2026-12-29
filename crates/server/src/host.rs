@@ -222,6 +222,14 @@ const NOT_HOST: &str = "this machine isn't the host: make it the host to serve p
 /// machine steps down or the server stops.
 const WEB_RETRY: Duration = Duration::from_secs(30);
 
+/// Why pages may be missing while the saved sessions can't be read.
+const SAVED_UNREAD: &str = "the saved sessions (sessions.json) can't be read, so the pages of \
+                            their projects may be missing";
+
+/// Why there are no pages while the gateway refuses every port.
+const HUB_UNREAD: &str = "which port the desktop app's device hub has can't be read \
+                          (devices/hub.json in the app's data), so no port is opened";
+
 /// How many of a session's records may wait for one client. One that falls
 /// this far behind is dropped: its connection closes.
 const BACKLOG: usize = 256;
@@ -754,7 +762,7 @@ pub(crate) struct Server {
     /// Its agents and other machines' writing to each other.
     pub(crate) intercom: crate::intercom::Intercom,
     /// The search for its projects' pages, while one is under way.
-    pages: pages_found::Search,
+    pages: Arc<pages_found::Search>,
     // Drop last: detached client workers and other fields may still write.
     _ownership: Option<Arc<std::fs::File>>,
 }
@@ -2658,14 +2666,15 @@ impl Server {
 
     /// The pages the projects of this machine's sessions serve, on ports the
     /// gateway opens now ([`gateway::Gate::opens`]); none, and why, while it
-    /// doesn't serve or when they can't be looked for. Ask from a thread that
-    /// may wait: it runs programs and asks ports, once for everyone who asks
-    /// meanwhile, with nothing locked.
+    /// doesn't serve, opens no port or when they can't be looked for; why some
+    /// may be missing. Ask from a thread that may wait, within a deadline: it
+    /// runs programs and asks ports, once for everyone who asks meanwhile,
+    /// with nothing locked.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "phone access's GET /api/pages is to ask for them")
     )]
-    pub(crate) fn find_pages(&self) -> Found {
+    pub(crate) fn find_pages(self: &Arc<Self>) -> Found {
         let gate = {
             let web = self.web.lock().unwrap();
             match &web.gateway {
@@ -2673,18 +2682,31 @@ impl Server {
                 None => return Found::none(web.no_links()),
             }
         };
-        let opens = |port| gate.opens(port);
-        let search = || pages_found::search(|| self.session_folders(), opens);
+        let (server, opening) = (Arc::downgrade(self), gate.clone());
+        let search = move || {
+            let Some(server) = server.upgrade() else {
+                return Found::none("this server is stopping");
+            };
+            let (folders, unread) = server.session_folders();
+            // It may take its time, or never end: the server isn't its to keep.
+            drop(server);
+            let opens = |port| opening.opens(port);
+            pages_found::search(|| folders, paths::home(), opens).and_why(unread)
+        };
         let mut found = self.pages.shared(search);
         // The search may be another's, begun when the gateway opened others.
-        found.pages.retain(|page| opens(page.port));
+        found.pages.retain(|page| gate.opens(page.port));
+        if gate.opens_none() {
+            return Found::none(HUB_UNREAD);
+        }
         found
     }
 
     /// The folders of this server's sessions: those listed (asleep or
     /// stopped too), the bot sessions kept to resume, and those saved to
-    /// come back after a restart (`sessions.json`).
-    fn session_folders(&self) -> Vec<PathBuf> {
+    /// come back after a restart (`sessions.json`); why those saved aren't
+    /// there, when that can't be read.
+    fn session_folders(&self) -> (Vec<PathBuf>, Option<&'static str>) {
         let mut folders: Vec<PathBuf> = {
             let state = self.state.lock().unwrap();
             let parked = state.parked_bots.iter();
@@ -2695,10 +2717,13 @@ impl Server {
                 .chain(parked.map(|(saved, _)| PathBuf::from(&saved.cwd)))
                 .collect()
         };
-        if let Ok(saved) = saved::read(&self.saved_path()) {
-            folders.extend(saved.into_iter().map(|entry| PathBuf::from(entry.cwd)));
+        match saved::read(&self.saved_path()) {
+            Ok(saved) => {
+                folders.extend(saved.into_iter().map(|entry| PathBuf::from(entry.cwd)));
+                (folders, None)
+            }
+            Err(_) => (folders, Some(SAVED_UNREAD)),
         }
-        folders
     }
 
     /// Which ports of this machine the gateway never opens besides phone
@@ -6451,6 +6476,8 @@ mod tests {
         assert!(off.why.unwrap().starts_with("links aren't shared"));
 
         let taken = own.port;
+        let unread = Arc::new(AtomicBool::new(false));
+        let is_unread = unread.clone();
         let gateway = (0..20)
             .find_map(|_| {
                 let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -6464,27 +6491,44 @@ mod tests {
                 false,
                 &WebProxy::default(),
                 Box::new(move |port| {
-                    (port == taken).then(|| (Reason::Tailnet, "for the tailnet".into()))
+                    if port == taken {
+                        return Some((Reason::Tailnet, "for the tailnet".into()));
+                    }
+                    let unread = is_unread.load(Ordering::SeqCst);
+                    unread.then(|| (Reason::DevicesUnread, "it can't be told".into()))
                 }),
             )
             .unwrap();
         server.web.lock().unwrap().gateway = Some(gateway);
         let found = server.find_pages();
+        std::fs::write(server.saved_path(), "{not json").unwrap();
+        let unsaved = server.find_pages();
+        unread.store(true, Ordering::SeqCst);
+        let refused = server.find_pages();
         let gateway = server.web.lock().unwrap().gateway.take().unwrap();
         gateway.stop();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(found.why, None);
-        let mut found: Vec<_> = found
-            .pages
-            .into_iter()
-            .map(|page| (page.project, page.port))
-            .collect();
-        found.sort();
+        let named = |found: &Found| {
+            let pages = found.pages.iter();
+            let mut pages: Vec<_> = pages
+                .map(|page| (page.project.clone(), page.port))
+                .collect();
+            pages.sort();
+            pages
+        };
         let [listed, parked, saved, _nobody] = &servers;
         let expected = [("listed", listed), ("parked", parked), ("saved", saved)]
             .map(|(name, server)| (name.to_string(), server.port));
-        assert_eq!(found, expected);
+        assert_eq!(named(&found), expected);
+        assert_eq!(found.why, None);
+        // Without the saved ones, those of the sessions here, and it is said.
+        assert_eq!(named(&unsaved), expected[..2]);
+        let why = unsaved.why.expect("why some may be missing");
+        assert!(why.contains("(sessions.json) can't be read"), "{why}");
+        assert_eq!(refused.pages, []);
+        let why = refused.why.expect("why every port is refused");
+        assert!(why.contains("(devices/hub.json"), "{why}");
     }
 
     const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
