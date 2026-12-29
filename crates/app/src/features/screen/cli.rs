@@ -1,7 +1,9 @@
 //! Running one `gentle-screen` op: the launched-apps list, finding windows,
 //! scaling captures, the input rule, and the JSON answer.
 
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -78,9 +80,10 @@ fn answer(op: Op) -> Result<Value, Value> {
                     "gentle-screen only quits apps it launched",
                 ));
             }
+            // Before it ends: its children are found through it.
+            let saved = launched.forget(pid);
             stop(pid);
-            launched.pids.retain(|p| *p != pid);
-            launched.save();
+            saved.map_err(|e| error("failed", format!("couldn't save that {pid} quit: {e}")))?;
             Ok(ok(json!({ "quit": pid })))
         }
         Op::Plan { window, steps } => plan(&launched, window, &steps),
@@ -390,8 +393,18 @@ fn launch(
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
-    launched.pids.push(pid);
-    launched.save();
+    let unsaved = |e: io::Error| {
+        let program = &command[0];
+        error(
+            "failed",
+            format!("{program} started (pid {pid}) but input may not reach it: {e}"),
+        )
+    };
+    // Not the list `update` reloads: a window of an app that another command
+    // is launching meanwhile isn't this one's.
+    let mut known = launched.pids.clone();
+    known.push(pid);
+    launched.update(|pids| pids.push(pid)).map_err(unsaved)?;
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
         // Checked every 50 ms: a new window shows up within a frame or two
@@ -404,11 +417,11 @@ fn launch(
         // of it, or (when the command hands off, `open -a`) from `app`.
         let found = list.into_iter().find(|w| {
             !before.contains(&w.id)
-                && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
+                && (may_drive(w.pid, &known, native::parent)
+                    || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
-            launched.keep(w.pid);
-            launched.save();
+            launched.keep(pid, w.pid).map_err(unsaved)?;
             return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
         }
     }
@@ -478,6 +491,7 @@ fn stop(pid: u32) {
 /// The processes `launch` started (`<data dir>/screen/launched.json`),
 /// the only ones input may reach.
 struct Launched {
+    path: Option<PathBuf>,
     pids: Vec<u32>,
 }
 
@@ -490,32 +504,59 @@ impl Launched {
         )
     }
 
-    /// The list, without processes that ended.
     fn load() -> Self {
-        let pids: Vec<u32> = Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let path = Self::path();
+        let pids = path.as_deref().and_then(|p| Self::read(p).ok());
         Self {
-            pids: pids.into_iter().filter(|p| native::alive(*p)).collect(),
+            path,
+            pids: pids.unwrap_or_default(),
         }
     }
 
-    fn save(&self) {
-        let Some(path) = Self::path() else { return };
+    /// The saved list, without processes that ended.
+    fn read(path: &Path) -> io::Result<Vec<u32>> {
+        let saved = match fs::read(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            saved => saved?,
+        };
+        let pids: Vec<u32> = serde_json::from_slice(&saved).unwrap_or_default();
+        Ok(pids.into_iter().filter(|p| native::alive(*p)).collect())
+    }
+
+    /// Change the list as it is saved now, not as this command read it:
+    /// `launch` waits for its window while other commands save theirs.
+    fn update(&mut self, change: impl FnOnce(&mut Vec<u32>)) -> io::Result<()> {
+        let path = self.path.as_deref().ok_or(io::ErrorKind::NotFound)?;
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
-        let _ = std::fs::write(path, serde_json::to_string(&self.pids).unwrap_or_default());
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        self.pids = Self::read(path)?;
+        change(&mut self.pids);
+        fs::write(path, serde_json::to_string(&self.pids)?)
     }
 
     /// Remember the process of the window `launch` found, also when it is
     /// already allowed as a child: the command that started it may exit
-    /// (Windows 11's `notepad.exe` does), and `load` drops ended processes.
-    fn keep(&mut self, pid: u32) {
-        if !self.pids.contains(&pid) {
-            self.pids.push(pid);
-        }
+    /// (Windows 11's `notepad.exe` does), and `read` drops ended processes.
+    /// Not when `quit` took a `launcher` still running off the list meanwhile.
+    fn keep(&mut self, launcher: u32, window: u32) -> io::Result<()> {
+        self.update(|pids| {
+            let quit = !pids.contains(&launcher) && native::alive(launcher);
+            if !quit && !pids.contains(&window) {
+                pids.push(window);
+            }
+        })
+    }
+
+    /// Take `pid` off the list, and the windows' processes it started.
+    fn forget(&mut self, pid: u32) -> io::Result<()> {
+        self.update(|pids| pids.retain(|p| !may_drive(*p, &[pid], native::parent)))
     }
 
     fn allows(&self, pid: u32) -> bool {
@@ -527,20 +568,117 @@ impl Launched {
 mod tests {
     use super::*;
 
+    /// A list in its own temporary folder. This process stands for the
+    /// window's, its parent for the command that started it.
+    struct Fixture {
+        dir: PathBuf,
+        launcher: u32,
+        window: u32,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let window = std::process::id();
+            let dir = std::env::temp_dir().join(format!("gsg-screen-{name}-{window}"));
+            fs::create_dir_all(&dir).unwrap();
+            let launcher = native::parent(window).expect("the test runner");
+            Self {
+                dir,
+                launcher,
+                window,
+            }
+        }
+
+        /// What one more command reads.
+        fn load(&self) -> Launched {
+            let path = self.dir.join("launched.json");
+            Launched {
+                pids: Launched::read(&path).unwrap_or_default(),
+                path: Some(path),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn a_launched_window_stays_drivable_after_its_launcher_exits() {
-        // This process stands for the window's, its parent for the command
-        // that started it and exits (Windows 11's `notepad.exe` stub).
-        let window = std::process::id();
-        let launcher = native::parent(window).expect("the test runner");
-        let mut launched = Launched {
-            pids: vec![launcher],
-        };
-        assert!(launched.allows(window));
-        launched.keep(window);
-        // The next command loads the list without the launcher.
-        launched.pids.retain(|pid| *pid != launcher);
-        assert!(launched.allows(window));
-        assert!(!launched.allows(launcher));
+        let test = Fixture::new("handoff");
+        // No process has this pid, as after Windows 11's `notepad.exe` stub
+        // exits.
+        let exited = u32::MAX;
+        let mut launched = test.load();
+        launched.update(|pids| pids.push(exited)).unwrap();
+        // Another command saves the list, without the launcher.
+        test.load().update(|_| {}).unwrap();
+        launched.keep(exited, test.window).unwrap();
+        assert_eq!(test.load().pids, [test.window]);
+    }
+
+    #[test]
+    fn a_change_waits_for_the_command_that_holds_the_list() {
+        let test = Fixture::new("lock");
+        let lock = File::create(test.dir.join("launched.lock")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| test.load().update(|pids| pids.push(test.window)));
+            // Time for a change that doesn't wait to read the list too early.
+            std::thread::sleep(Duration::from_millis(100));
+            let saved = format!("[{}]", test.launcher);
+            fs::write(test.dir.join("launched.json"), saved).unwrap();
+            drop(lock);
+            change.join().unwrap().unwrap();
+        });
+        assert_eq!(test.load().pids, [test.launcher, test.window]);
+    }
+
+    #[test]
+    fn a_damaged_list_is_replaced() {
+        let test = Fixture::new("damaged");
+        fs::write(test.dir.join("launched.json"), b"\xff\xfe[").unwrap();
+        test.load().update(|pids| pids.push(test.window)).unwrap();
+        assert_eq!(test.load().pids, [test.window]);
+    }
+
+    #[test]
+    fn launches_that_overlap_keep_each_others_processes() {
+        let test = Fixture::new("overlap");
+        let (mut first, mut second) = (test.load(), test.load());
+        first.update(|pids| pids.push(test.launcher)).unwrap();
+        second.update(|pids| pids.push(test.window)).unwrap();
+        assert_eq!(test.load().pids, [test.launcher, test.window]);
+    }
+
+    #[test]
+    fn quitting_the_launcher_takes_its_window_off_the_list() {
+        let test = Fixture::new("quit");
+        let mut launched = test.load();
+        launched.update(|pids| pids.push(test.launcher)).unwrap();
+        launched.keep(test.launcher, test.window).unwrap();
+        test.load().forget(test.launcher).unwrap();
+        assert!(!test.load().allows(test.window));
+    }
+
+    #[test]
+    fn a_window_found_after_its_launcher_quit_stays_off_the_list() {
+        let test = Fixture::new("late");
+        let mut waiting = test.load();
+        waiting.update(|pids| pids.push(test.launcher)).unwrap();
+        test.load().forget(test.launcher).unwrap();
+        waiting.keep(test.launcher, test.window).unwrap();
+        assert!(!waiting.allows(test.window));
+        assert!(test.load().pids.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error() {
+        let test = Fixture::new("unread");
+        // A folder where the file goes fails on every OS.
+        fs::create_dir(test.dir.join("launched.json")).unwrap();
+        assert!(test.load().keep(test.launcher, test.window).is_err());
     }
 }
