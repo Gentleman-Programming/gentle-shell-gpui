@@ -451,4 +451,25 @@ mod tests {
         let expected = "# Heading  \n    one\n    two\n";
         assert_eq!(sent_message(source), expected);
     }
+
+    #[test]
+    fn setext_underline_after_paragraph_parses_without_panicking() {
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_text = true;
+        options.constructs.math_flow = true;
+
+        for source in [
+            "--------------------------------\nBase: APP-DB-1\nConexion: EXITOSA\nTablas: 25\n--------------------------------\n--------------------------------\nBase: APP_DB_2\nConexion: EXITOSA\nTablas: 25\n--------------------------------",
+            "a\n---\n---\nb\n---",
+            "a\n===\n---\nb\n===",
+            "a\n---\n---\n---\nb\n---",
+        ] {
+            assert!(markdown::to_mdast(source, &options).is_ok(), "{source:?}");
+            let rendered = sent_message(source);
+            assert!(
+                markdown::to_mdast(&rendered, &options).is_ok(),
+                "{rendered:?}"
+            );
+        }
+    }
 }
