@@ -1378,6 +1378,38 @@ fn a_page_with_more_modules_than_connections_loads_whole() {
     );
 }
 
+/// What left while it waited its turn is let go when that comes: what it
+/// asked for, cancelled by then, never reaches the page's server.
+#[test]
+fn a_request_given_up_while_it_waits_never_reaches_the_page() {
+    let scratch = Scratch::new("gwgone");
+    let (client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let upstream = Upstream::start();
+    let up = upstream.port;
+    open_page(&client, gateway, up);
+    let ask = |line: &str, body: &str| {
+        let mut socket = connect(gateway);
+        let request = format!(
+            "{line} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nCookie: {}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            cookies_of(&key, gateway, up),
+            body.len()
+        );
+        socket.write_all(request.as_bytes()).unwrap();
+        socket
+    };
+    let held = Held::open(gateway, 128);
+    std::thread::sleep(Duration::from_millis(500));
+    drop(ask("GET /gone", ""));
+    drop(ask("POST /gone", "hi"));
+    let _stays = ask("GET /stays", "");
+    drop(held);
+    let reached = upstream.next();
+    assert!(reached.starts_with("GET /stays "), "{reached}");
+    upstream.untouched();
+}
+
 /// Each listener has a cap of its own, and a line of its own for what waits
 /// past it: a page that uses up both at its address leaves the others theirs,
 /// and phone access and stopping go on as ever. Past the line, 503 at once.

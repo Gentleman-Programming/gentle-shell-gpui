@@ -1311,6 +1311,19 @@ fn nothing_yet(error: &std::io::Error) -> bool {
     )
 }
 
+/// Whether `client` left already, or sends no more, as [`watch`] tells it:
+/// what it sent and nobody read yet keeps it there.
+fn gone(client: &TcpStream) -> bool {
+    if client.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let left = match client.peek(&mut [0u8; 1]) {
+        Ok(came) => came == 0,
+        Err(error) => !nothing_yet(&error),
+    };
+    client.set_nonblocking(false).is_err() || left
+}
+
 /// Watch `watched`'s client until its answer is all passed on: once it
 /// leaves (its connection closed, or no more to send from it: a client that
 /// half-closes meanwhile is taken as gone, as a closed one can't be told
@@ -2045,6 +2058,10 @@ fn proxy(
             return Next::Close(None);
         }
     };
+    // Given up while it waited its turn: a cancelled POST must not arrive late.
+    if gone(client) {
+        return Next::Close(None);
+    }
     let preview = match gate.reach(&target) {
         Ok(preview) => preview,
         Err(error) => {
