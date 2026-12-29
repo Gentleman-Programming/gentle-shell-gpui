@@ -54,6 +54,19 @@ fn three() -> Value {
     ])
 }
 
+#[gpui::test]
+fn context_is_not_offered_on_a_subagent(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.context(THREE);
+    home.agents_say(THREE, three());
+    home.click("command-center-agent-2-0");
+    home.says("Compare the parsers");
+    home.quiet_about("76%");
+    assert!(!home.shows("context-compact-control"));
+    assert!(!home.shows("command-center-meter-2-0"));
+    assert!(home.sent(THREE, 0).is_empty());
+}
+
 /// A click on a subagent chooses it, for the map, the menu and the field, and
 /// its panel tells what it is about. Its session is a click away.
 #[gpui::test]

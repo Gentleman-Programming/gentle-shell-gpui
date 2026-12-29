@@ -572,6 +572,21 @@ impl SessionView {
         Loaded::Loading
     }
 
+    /// Compact is not a send: never attach, start, or wake a session for it.
+    pub(super) fn can_manage_context(&self, cx: &App) -> bool {
+        self.usage.context_visible(self.backend.is_ready())
+            && self.usage.context_percent.is_some()
+            && !self.usage.compacting
+            && self.backend.is_ready()
+            && self.asks_on_its_own()
+            && !self.listed_asleep(cx)
+            && !self.out_of_reach(cx)
+            && !self.conversation_due()
+            && self.conversation() == self.conversation_shown()
+            && !self.fork_pending
+            && !self.edit_waiting()
+    }
+
     /// Bring its conversation, as showing its tab does: its agent starts
     /// unless a server runs it already, and one asleep wakes.
     pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {

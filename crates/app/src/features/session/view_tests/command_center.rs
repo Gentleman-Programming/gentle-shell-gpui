@@ -84,6 +84,14 @@ impl SessionView {
         notices.collect()
     }
 
+    pub(crate) fn known_context(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.usage.context_window = Some(200000);
+        self.usage.context_tokens = Some(152000);
+        self.usage.auto_compaction = Some(false);
+        self.apply_stats(Ok(json!({"contextUsage": {"percent": 76}})), cx);
+        cx.notify();
+    }
+
     /// Give the tab a session feed that asks nothing yet.
     pub(crate) fn open_feed(&mut self) {
         let probe = self.desktop.ready(true).sends.remove(0);

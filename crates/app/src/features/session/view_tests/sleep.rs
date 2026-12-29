@@ -747,6 +747,18 @@ fn read_from_outside(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
 }
 
 #[gpui_kit::test]
+fn command_center_context_cannot_wake_a_sleeping_session(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(true)], cx);
+    frame(&view, false, cx);
+    view.update(cx, |view, cx| {
+        view.known_context(cx);
+        assert!(!view.can_manage_context(cx));
+    });
+    played.settle(&view, cx);
+    assert!(played.sent.is_empty(), "compact asked {:?}", played.sent);
+}
+
+#[gpui_kit::test]
 fn a_session_read_from_outside_stays_asleep_until_a_message(cx: &mut TestAppContext) {
     let (view, mut played, cx) = tab(vec![listed(true)], cx);
     frame(&view, false, cx);
