@@ -5054,7 +5054,10 @@ mod tests {
         drawn(cx, "file-tree-files");
         let near = shown(cx);
         assert!(far.1 != file.1 && file.1 != near.1 && near.1 != far.1);
-        let make = |name: &str, shown: usize, cx: &mut VisualTestContext| {
+        // A field is left only in the window in front.
+        cx.update(|window, _| window.activate_window());
+        // Named with Enter, or by leaving the field as another tab shows.
+        let make = |name: &str, enter: bool, shown: usize, cx: &mut VisualTestContext| {
             cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(far.0, window, cx)));
             drawn(cx, "file-tree-files");
             cx.update(|window, cx| {
@@ -5064,18 +5067,25 @@ mod tests {
             drawn(cx, "file-tree-files");
             cx.simulate_input(name);
             let before = workspace.read_with(cx, |ws, _| ws.panes.len());
-            cx.update(|window, cx| {
-                window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx)
-            });
+            if enter {
+                cx.update(|window, cx| {
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx)
+                });
+            }
             assert!(!here.join(name).exists(), "not asked there yet");
             cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(shown, window, cx)));
-            drawn(cx, "file-tree-files");
+            // The field is left as the tab draws, and asks there then.
+            for _ in 0..2 {
+                drawn(cx, "file-tree-files");
+            }
             assert!(here.join(name).is_file(), "made there");
             workspace.read_with(cx, |ws, _| ws.panes.len() - before)
         };
-        assert_eq!(make("one.txt", file.0, cx), 0, "in this computer's tab");
-        assert_eq!(make("two.txt", near.0, cx), 0, "in the other session's tab");
-        assert_eq!(make("three.txt", far.0, cx), 1, "in its own");
+        assert_eq!(make("one.txt", true, file.0, cx), 0, "in this computer's");
+        for (name, enter) in [("two.txt", true), ("left.txt", false)] {
+            assert_eq!(make(name, enter, near.0, cx), 0, "{name}: in the other's");
+        }
+        assert_eq!(make("three.txt", true, far.0, cx), 1, "in its own");
     }
 
     /// Whether the window draws `selector` now.

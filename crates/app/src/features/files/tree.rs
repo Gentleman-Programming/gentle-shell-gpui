@@ -193,6 +193,9 @@ enum EditTarget {
 struct Editing {
     target: EditTarget,
     input: Entity<InputState>,
+    /// The tab it was asked in ([`FileTreeView::asking_tab`]): leaving for
+    /// another one commits the name too.
+    tab: Option<usize>,
     _subscription: Subscription,
 }
 
@@ -1937,6 +1940,7 @@ impl FileTreeView {
         self.editing = Some(Editing {
             target,
             input,
+            tab: self.asking_tab(cx),
             _subscription: subscription,
         });
         self.rebuild_rows();
@@ -2044,7 +2048,7 @@ impl FileTreeView {
                     }
                 };
                 let created = path.clone();
-                let tab = self.asking_tab(cx);
+                let tab = editing.tab;
                 let could_not_create = language::text(cx, "files.tree.could_not_create");
                 let disk = self.disk();
                 self.run(
