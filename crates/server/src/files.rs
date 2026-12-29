@@ -270,7 +270,7 @@ fn first_bytes(reader: impl Read, said: u64, limit: u64) -> std::io::Result<(Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{change, first_bytes, read, write, write_then};
+    use super::{change, first_bytes, read, write};
     use pi_rpc::remote::relay::{FsChange, FsStamp};
     use std::fs;
 
@@ -395,7 +395,7 @@ mod tests {
             len: file.len,
             modified: file.modified,
         };
-        let refused = write_then(&link, b"mine", read_as, || {
+        let refused = super::write_then(&link, b"mine", read_as, || {
             fs::write(dir.at("one.txt"), "the agent's").unwrap();
             fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(dir.at("two.txt"), &link).unwrap();
