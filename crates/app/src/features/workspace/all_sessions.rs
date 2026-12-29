@@ -4,7 +4,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 
 use gentle_core::command_center::{SessionEntry, SessionState, Site, session_state, tell_apart};
-use gentle_core::remote_machines::{THIS_MACHINE, Tone};
+use gentle_core::remote_machines::{THIS_MACHINE, Tone, host_folder};
 use pi_rpc::remote::relay::SessionInfo;
 
 use super::panes::saved_owner;
@@ -179,12 +179,14 @@ impl Workspace {
                 }
             }
         }
-        // This computer's own sessions wait for its server to be back.
+        // This computer's own sessions, and a WSL distro's, wait for their
+        // server to be back.
         let here = remote::this_computer(cx)
             .filter(|machine| machine.state == remote::MachineState::Connected);
-        let others = machines
-            .iter()
-            .filter(|machine| !machine.is_this_computer());
+        let others = machines.iter().filter(|machine| {
+            let connected = machine.state == remote::MachineState::Connected;
+            !machine.is_this_computer() && (connected || !machine.saved.is_implicit())
+        });
         for machine in here.into_iter().chain(others) {
             for info in &machine.sessions {
                 let at = (machine_key(machine).to_owned(), info.id.clone());
@@ -221,9 +223,9 @@ impl Workspace {
                 })
             }
             Found::Detached { machine, info } => {
-                let here = machine.is_this_computer();
+                let here = lists_here(machine);
                 let workspace = if here {
-                    self.workspace_holding(info.cwd.as_deref())
+                    self.workspace_listing(machine, info)
                         .map(|index| space_site(&self.spaces[index]))
                 } else {
                     self.machine_session_place(machine, info, cx)
@@ -269,8 +271,9 @@ impl Workspace {
             machines.find(|m| m.saved.fingerprint == at.machine)
         });
         // Another machine's session lists under that machine, not here; one
-        // of this computer followed by another address lists here.
-        let away = far.filter(|_| !machine.is_some_and(remote::Machine::is_this_computer));
+        // of this computer followed by another address, or of a WSL distro,
+        // lists here.
+        let away = far.filter(|_| !machine.is_some_and(lists_here));
         let unreached = session.out_of_reach(cx);
         let question = session.question().filter(|_| !unreached);
         let listed_works = listed_works(session, cx);
@@ -306,8 +309,9 @@ impl Workspace {
                 None => {
                     // Its tab may be in any workspace.
                     let listed = far.and_then(|at| {
-                        let info = machine?.sessions.iter().find(|s| s.id == at.session)?;
-                        self.workspace_holding(info.cwd.as_deref())
+                        let machine = machine?;
+                        let info = machine.sessions.iter().find(|s| s.id == at.session)?;
+                        self.workspace_listing(machine, info)
                     });
                     space_site(listed.map_or(space, |index| &self.spaces[index]))
                 }
@@ -332,6 +336,14 @@ impl Workspace {
             since: question.and_then(|question| question.since),
             about: Vec::new(),
         })
+    }
+
+    /// The workspace whose folder holds that of `info`, which `machine`, this
+    /// computer or a WSL distro, lists.
+    fn workspace_listing(&self, machine: &remote::Machine, info: &SessionInfo) -> Option<usize> {
+        let cwd = info.cwd.as_ref();
+        let cwd = cwd.map(|cwd| host_folder(&machine.saved, cwd));
+        self.workspace_holding(cwd.as_deref())
     }
 
     /// Show the session `key` names: the tab that has it, else a new one
@@ -388,6 +400,12 @@ impl Workspace {
             }
         }
     }
+}
+
+/// Whether the sessions of `machine` are this computer's to the user: its
+/// own, or a WSL distro's.
+pub(super) fn lists_here(machine: &remote::Machine) -> bool {
+    machine.is_this_computer() || machine.saved.is_implicit()
 }
 
 /// The key of the sessions of `machine`: this computer has one, by whichever
@@ -838,6 +856,99 @@ pub(super) mod tests {
         rows.sort_by_key(|row| row["element_id"].as_str().unwrap().to_owned());
         let label = |row: &Value| row["aria"]["label"].as_str().unwrap().to_owned();
         rows.iter().map(label).collect()
+    }
+
+    /// Workspace B is in the share of the WSL distro, whose server lists
+    /// `loose` in a folder of it and `stray` in no workspace's: with the
+    /// distro's key.
+    fn loose_in_wsl(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> (Served, String, Connection) {
+        let served = serve(Vec::new(), Vec::new(), cx);
+        let there = vec![
+            listed("loose", Activity::Waiting, Some("/home/ana/api/src")),
+            listed("stray", Activity::Working, Some("/srv/other")),
+        ];
+        let (wsl, server) = serve_wsl(there, cx);
+        act(workspace, cx, |ws, _, _| {
+            ws.spaces[1].root = r"\\wsl.localhost\Ubuntu\home\ana\api".into()
+        });
+        (served, wsl, server)
+    }
+
+    /// Those of a WSL distro that no tab has are this computer's to the user,
+    /// as in the sidebar: in the workspace that holds their folder. Like this
+    /// computer's own, they wait for their server to be connected.
+    #[gpui_kit::test]
+    fn a_wsl_session_without_a_tab_lists_as_this_computer_s(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let (_served, wsl, _server) = loose_in_wsl(&workspace, &mut cx);
+        let detached = |ws: &Workspace, cx: &gpui_kit::App| {
+            let found = ws.all_sessions(cx).0.into_iter();
+            let found = found.filter(|e| matches!(e.key, SessionKey::Detached { .. }));
+            let found = found.map(|e| (e.key, e.machine, e.workspace.name, e.state));
+            found.collect::<Vec<_>>()
+        };
+        workspace.read_with(&cx, |ws, cx| {
+            let key = |session: &str| SessionKey::Detached {
+                machine: wsl.clone(),
+                session: session.into(),
+            };
+            let other = language::text(cx, "workspace.sidebar.other_folders");
+            assert_eq!(
+                detached(ws, cx),
+                [
+                    (key("loose"), None, "B".into(), SessionState::NeedsYou),
+                    (key("stray"), None, other, SessionState::Working),
+                ]
+            );
+        });
+        cx.update(|_, cx| remote::set_machine_state(&wsl, remote::MachineState::Connecting, cx));
+        workspace.read_with(&cx, |ws, cx| assert_eq!(detached(ws, cx), []));
+    }
+
+    /// So is one that a tab only follows, as an assignment's does.
+    #[gpui_kit::test]
+    fn a_tab_that_follows_a_wsl_session_lists_as_this_computer_s(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let (_served, wsl, _server) = loose_in_wsl(&workspace, &mut cx);
+        let pane = act(&workspace, &mut cx, |ws, window, cx| {
+            let at = super::session_ref(&wsl, "loose", cx).unwrap();
+            ws.open_relay_session(at, true, window, cx);
+            ws.focused_pane().unwrap()
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            let mut found = ws.all_sessions(cx).0.into_iter();
+            let found = found.find(|e| e.key == SessionKey::Pane(pane)).unwrap();
+            assert_eq!((found.machine, found.workspace.name), (None, "B".into()));
+        });
+    }
+
+    /// Loaded from the Command center, it gets a tab like the ones started
+    /// there, behind what is shown: its agent stays the distro's server's.
+    #[gpui_kit::test]
+    fn a_wsl_session_opens_behind_in_a_served_tab(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let (_served, wsl, _server) = loose_in_wsl(&workspace, &mut cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let loose = SessionKey::Detached {
+                machine: wsl.clone(),
+                session: "loose".into(),
+            };
+            let shown = ws.current;
+            ws.open_behind(&loose, window, cx);
+            assert_eq!(ws.current, shown);
+            let pane = ws.remote_session_pane(&wsl, "loose", cx).unwrap();
+            assert_eq!(ws.spaces[1].tabs.last().unwrap().leaves(), [pane]);
+            let folder = r"\\wsl.localhost\Ubuntu\home\ana\api\src";
+            assert_eq!(ws.panes[&pane].cwd, std::path::PathBuf::from(folder));
+            let agent = ws.pane_agent(pane, cx).unwrap();
+            let agent = agent.read(cx);
+            assert_eq!(agent.served(), Some("loose"));
+            assert_eq!(agent.served_machine(), wsl);
+            assert!(agent.remote_session().is_none());
+        });
     }
 
     /// A tab attached to its session: the questions `waiting` there come

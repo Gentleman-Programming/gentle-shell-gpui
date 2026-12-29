@@ -4,7 +4,7 @@ use super::*;
 
 /// The machine whose key is `machine`, when it is this one or a WSL
 /// distro's server.
-fn implicit_machine<'a>(
+pub(super) fn implicit_machine<'a>(
     machine: &str,
     cx: &'a App,
 ) -> Option<&'a crate::features::remote::Machine> {

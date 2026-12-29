@@ -830,7 +830,7 @@ impl Workspace {
             };
             now.extend(at.filter(|(machine, _)| names.contains(machine)));
         }
-        let others = machines.iter().filter(|m| !m.is_this_computer());
+        let others = machines.iter().filter(|m| !all_sessions::lists_here(m));
         let mut others: Vec<_> = others.map(all_sessions::machine_site).collect();
         tell_sites_apart(others.iter_mut().collect());
         view.update(cx, |view, cx| {

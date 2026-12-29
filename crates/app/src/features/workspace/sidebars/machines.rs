@@ -4462,13 +4462,13 @@ mod tests {
                 detached,
                 [
                     (
-                        "wsl://Ubuntu".to_string(),
+                        "wsl://ubuntu".to_string(),
                         "loose".to_string(),
                         Placement::Workspace(0),
                         Some(r"\\wsl.localhost\Ubuntu\home\ana\api\src".to_string()),
                     ),
                     (
-                        "wsl://Ubuntu".to_string(),
+                        "wsl://ubuntu".to_string(),
                         "stray".to_string(),
                         Placement::Elsewhere,
                         Some(r"\\wsl.localhost\Ubuntu\srv\other".to_string()),
@@ -4500,7 +4500,7 @@ mod tests {
         ];
         let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, Vec::new(), sessions);
         let at = |session: &str| SessionRef {
-            machine: "wsl://Ubuntu".into(),
+            machine: "wsl://ubuntu".into(),
             machine_name: "Ubuntu (WSL)".into(),
             session: session.into(),
             title: session.into(),
@@ -4517,7 +4517,7 @@ mod tests {
                 let session = ws.panes[&pane].session.clone().unwrap();
                 let session = session.read(cx);
                 assert_eq!(session.served(), Some("loose"));
-                assert_eq!(session.served_machine(), "wsl://Ubuntu");
+                assert_eq!(session.served_machine(), "wsl://ubuntu");
                 assert!(session.remote_session().is_none());
                 // Held by its tab now: no longer detached.
                 let detached: Vec<_> = ws
@@ -4532,7 +4532,7 @@ mod tests {
                 let pane = ws.focused_pane().unwrap();
                 assert_eq!(ws.panes[&pane].cwd, std::path::PathBuf::from(r"C:\Work"));
                 let session = ws.panes[&pane].session.clone().unwrap();
-                assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
+                assert_eq!(session.read(cx).served_machine(), "wsl://ubuntu");
                 assert!(ws.detached_sessions(cx).is_empty());
             })
         });
@@ -4565,7 +4565,7 @@ mod tests {
                 let unbuilt = &ws.spaces[0].tabs[0];
                 assert!(ws.tab_asleep(unbuilt, cx), "the unbuilt WSL tab is asleep");
                 let at = SessionRef {
-                    machine: "wsl://Ubuntu".into(),
+                    machine: "wsl://ubuntu".into(),
                     machine_name: "Ubuntu (WSL)".into(),
                     session: "open".into(),
                     title: "open".into(),
@@ -4597,7 +4597,7 @@ mod tests {
         if let TabState::Unbuilt(saved) = &mut tab.state
             && let PaneTree::Leaf(pane) = &mut saved.layout
         {
-            pane.machine = Some("wsl://Ubuntu".into());
+            pane.machine = Some("wsl://ubuntu".into());
         }
         let sessions = vec![SessionInfo {
             hibernated: true,
@@ -4634,7 +4634,7 @@ mod tests {
                 .unwrap()
                 .machines()
                 .iter()
-                .any(|machine| machine.saved.fingerprint == "wsl://Debian")
+                .any(|machine| machine.saved.fingerprint == "wsl://debian")
         });
         assert!(listed, "the distro's server is followed");
     }
@@ -4663,7 +4663,7 @@ mod tests {
                     session: None,
                     title: Some("s1".into()),
                     served: Some("s1".into()),
-                    machine: Some("wsl://Ubuntu".into()),
+                    machine: Some("wsl://ubuntu".into()),
                 }),
                 pinned: false,
                 focused: 0,
@@ -4679,7 +4679,7 @@ mod tests {
                 .unwrap()
                 .machines()
                 .iter()
-                .any(|machine| machine.saved.fingerprint == "wsl://Ubuntu")
+                .any(|machine| machine.saved.fingerprint == "wsl://ubuntu")
         });
         assert!(listed, "the saved owner's distro's server is followed");
     }
@@ -4706,7 +4706,7 @@ mod tests {
                 .unwrap()
                 .machines()
                 .iter()
-                .any(|machine| machine.saved.fingerprint == "wsl://Ubuntu")
+                .any(|machine| machine.saved.fingerprint == "wsl://ubuntu")
         });
         assert!(listed, "the launch folder's distro's server is followed");
     }

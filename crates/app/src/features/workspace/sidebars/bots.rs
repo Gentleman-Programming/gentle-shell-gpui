@@ -2263,7 +2263,7 @@ mod tests {
         );
     }
 
-    const WSL: &str = "wsl://Ubuntu";
+    const WSL: &str = "wsl://ubuntu";
 
     fn title(cx: &mut VisualTestContext, target: &str) -> String {
         cx.update(|_, cx| Workspace::bots_title(target, cx))

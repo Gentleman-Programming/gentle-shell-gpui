@@ -9,6 +9,7 @@ use gentle_core::remote_machines::THIS_MACHINE;
 use gentle_core::remote_tab_close::RemoteTabClose;
 use pi_rpc::remote::relay::UNDO_CLOSE_SECS;
 
+use super::actions::implicit_machine;
 use super::all_sessions::{lists, machine_key, session_ref};
 use super::closed::{Closed, Slot};
 use super::panes::saved_owner;
@@ -198,7 +199,7 @@ impl Workspace {
         let back = listed.clone().filter(|_| undo).map(|at| {
             let (cwd, file) = self.listed_place(&at, cx);
             let space = self.workspace_holding(cwd.as_deref());
-            let slot = match at.machine == THIS_MACHINE {
+            let slot = match implicit_machine(&at.machine, cx).is_some() {
                 true => Slot::Closed(SavedPane {
                     kind: PaneKind::Agent,
                     cwd: cwd.map_or_else(|| self.root(), PathBuf::from),
