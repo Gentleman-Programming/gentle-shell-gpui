@@ -171,16 +171,23 @@ impl Workspace {
         let cwd = cwd.map_or_else(|| self.root(), PathBuf::from);
         let session = if served {
             let file = file.map(PathBuf::from);
-            let distro = implicit_machine(&at.machine, cx)
-                .and_then(|machine| machine.saved.wsl())
-                .map(str::to_string);
+            // Its agent stays its server's whatever backend new tabs there use:
+            // a distro's (a session in `/mnt/c/…`), or this computer's.
+            let distro = implicit_machine(&at.machine, cx).and_then(|m| m.saved.wsl());
+            let runs_on = match (distro, crate::features::backend::for_tab(&cwd)) {
+                (Some(distro), _) => Some(gentle_core::backend::Backend::Wsl {
+                    distro: distro.to_string(),
+                }),
+                (None, gentle_core::backend::Backend::Wsl { .. }) => {
+                    Some(gentle_core::backend::Backend::Local)
+                }
+                (None, _) => None,
+            };
             cx.new(|cx| {
                 let mut session =
                     SessionView::new_served(cwd.clone(), at.session, file, window, cx);
-                // Its agent stays the distro's server's whatever backend
-                // new tabs use (a session in `/mnt/c/…`).
-                if let Some(distro) = distro {
-                    session.set_fork_backend(gentle_core::backend::Backend::Wsl { distro });
+                if let Some(backend) = runs_on {
+                    session.set_fork_backend(backend);
                 }
                 session
             })
