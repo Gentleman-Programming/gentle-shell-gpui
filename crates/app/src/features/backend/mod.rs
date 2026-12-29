@@ -6,6 +6,7 @@
 
 pub mod engram;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,24 +173,55 @@ struct Shell {
 static SHELLS: LazyLock<Probed<Backend, Shell>> = LazyLock::new(Probed::new);
 
 /// The `gentle-shell` of `choice`, asked once per backend for tab starts and
-/// Settings ([`forget_paths`] asks again).
+/// Settings ([`forget_paths`] asks again). An answer missing a run that never
+/// came back isn't kept ([`ask_shell`]): the next caller asks again.
 fn shell(choice: &Backend) -> Shell {
-    SHELLS.get_or_probe(choice, || {
-        let path = gentle_shell_path(choice);
-        // A Windows install seen through interop isn't the backend's.
-        let managed = path
-            .as_deref()
-            .filter(|path| !backend::is_windows_file(path))
-            .and_then(|path| {
-                pi_rpc::ManagedInstall::in_backend(path, |script, args| {
-                    let args = [&["-c", script, "sh"], args].concat();
-                    run(choice, "sh", &args)
-                        .filter(|(ok, _)| *ok)
-                        .map(|(_, out)| out)
-                })
-            });
-        Shell { path, managed }
+    ask_shell(choice).0
+}
+
+/// [`shell`], and whether its answer is kept: `choice` answered all it was
+/// asked, and a `gentle-shell` not found was looked for on its login PATH.
+fn ask_shell(choice: &Backend) -> (Shell, bool) {
+    SHELLS.ask(choice, || {
+        let (shell, answered) = find_shell(|args| run(choice, "sh", args));
+        // Not found without the login PATH (the first probe of a cold distro,
+        // the likeliest to time out) says nothing of `~/.local/bin`: both are
+        // asked again. Only here: every other [`run`] keeps the unknown PATH
+        // instead of waiting for a hanging rc file each time.
+        if shell.path.is_none() && login_path(choice).is_none() {
+            PATHS.forget_one(choice);
+            return (shell, false);
+        }
+        (shell, answered)
     })
+}
+
+/// The `gentle-shell` of the backend where `run` runs `sh` (its arguments:
+/// whether it succeeded and its output, `None` without an answer), and
+/// whether every run answered.
+fn find_shell(run: impl Fn(&[&str]) -> Option<(bool, String)>) -> (Shell, bool) {
+    let answered = Cell::new(true);
+    let ask = |args: &[&str]| {
+        let answer = run(args);
+        answered.set(answered.get() && answer.is_some());
+        succeeded(answer)
+    };
+    let path = shell_on_path(ask);
+    // A Windows install seen through interop isn't the backend's.
+    let managed = path
+        .as_deref()
+        .filter(|path| !backend::is_windows_file(path))
+        .and_then(|path| {
+            pi_rpc::ManagedInstall::in_backend(path, |script, args| {
+                ask(&[&["-c", script, "sh"], args].concat())
+            })
+        });
+    (Shell { path, managed }, answered.get())
+}
+
+/// The output of a run that answered and succeeded.
+fn succeeded(answer: Option<(bool, String)>) -> Option<String> {
+    answer.filter(|(ok, _)| *ok).map(|(_, out)| out)
 }
 
 /// Where `gentle-shell` is in `choice` ([`shell`]).
@@ -598,21 +630,24 @@ static HOMES_OF: Mutex<Option<Backend>> = Mutex::new(None);
 /// manages that install ([`managed_install`]).
 pub fn sync_homes() {
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
-    sync_homes_now();
+    sync_homes_now(saved(), crate::features::setup::launcher_home);
 }
 
-/// [`sync_homes`], with [`SYNCING`] held by the caller.
-fn sync_homes_now() {
-    let choice = saved();
-    let home = match choice {
-        Backend::Local => None,
-        // Its homes are known without running it.
-        _ if managed_install(&choice).is_some() => None,
-        _ => crate::features::setup::launcher_home(),
+/// [`sync_homes`] to `choice`, with [`SYNCING`] held by the caller;
+/// `launcher_home` is the agent dir its `gentle-shell --version` names.
+fn sync_homes_now(choice: Backend, launcher_home: impl FnOnce() -> Option<String>) {
+    let (home, answered) = match choice {
+        Backend::Local => (None, true),
+        _ => match ask_shell(&choice) {
+            // Its homes are known without running it.
+            (shell, answered) if shell.managed.is_some() => (None, answered),
+            (_, answered) => (launcher_home(), answered),
+        },
     };
     use_home(&choice, home.as_deref());
+    // Homes read without an answer may be wrong: [`ensure_homes`] asks again.
     if let Ok(mut synced) = SYNCED.lock() {
-        *synced = Some(choice);
+        *synced = answered.then_some(choice);
     }
 }
 
@@ -622,8 +657,9 @@ fn sync_homes_now() {
 pub fn ensure_homes() {
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let current = SYNCED.lock().ok().and_then(|synced| synced.clone());
-    if current.as_ref() != Some(&saved()) {
-        sync_homes_now();
+    let choice = saved();
+    if current.as_ref() != Some(&choice) {
+        sync_homes_now(choice, crate::features::setup::launcher_home);
     }
 }
 
@@ -685,7 +721,8 @@ fn homes_there(
     home.map(|dir| pi_rpc::backend_homes(choice.host_path(dir).into()))
 }
 
-/// Each backend's login PATH, asked once and kept.
+/// Each backend's login PATH, asked once and kept, unknown too (except by
+/// [`ask_shell`]).
 static PATHS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::new);
 
 /// Ask the login PATHs (and what they find) again: something was
@@ -795,9 +832,14 @@ fn run_in(choice: &Backend, argv: &[String]) -> Option<(bool, String)> {
 /// Where `gentle-shell` is on `choice`'s login PATH; in WSL it may be a
 /// Windows install seen through interop ([`backend::is_windows_file`]).
 pub fn gentle_shell_path(choice: &Backend) -> Option<String> {
-    run(choice, "sh", &["-c", "command -v gentle-shell"])
-        .filter(|(ok, _)| *ok)
-        .map(|(_, out)| out.trim().to_string())
+    shell_on_path(|args| succeeded(run(choice, "sh", args)))
+}
+
+/// [`gentle_shell_path`], asked through `ask` (`sh`'s arguments: its output
+/// when it succeeded).
+fn shell_on_path(ask: impl FnOnce(&[&str]) -> Option<String>) -> Option<String> {
+    ask(&["-c", "command -v gentle-shell"])
+        .map(|out| out.trim().to_string())
         .filter(|path| !path.is_empty())
 }
 
@@ -852,8 +894,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
     /// `key`'s kept answer, else `probe`'s (kept). Blocking only while
     /// another caller probes the same key.
     fn get_or_probe(&self, key: &K, probe: impl FnOnce() -> V) -> V {
+        self.ask(key, || (probe(), true)).0
+    }
+
+    /// [`Probed::get_or_probe`] for a `probe` that also says whether it was
+    /// answered: an unanswered one is returned but not kept, so the next
+    /// caller (or one waiting for it now) asks again.
+    fn ask(&self, key: &K, probe: impl FnOnce() -> (V, bool)) -> (V, bool) {
         if let Some(known) = self.known().get(key) {
-            return known.clone();
+            return (known.clone(), true);
         }
         let slot = self
             .probing
@@ -864,15 +913,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
             .clone();
         let _one = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = self.known().get(key) {
-            return known.clone();
+            return (known.clone(), true);
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        let found = probe();
+        let (found, answered) = probe();
         let mut known = self.known();
-        if self.generation.load(Ordering::SeqCst) == generation {
+        if answered && self.generation.load(Ordering::SeqCst) == generation {
             known.insert(key.clone(), found.clone());
         }
-        found
+        (found, answered)
     }
 
     /// Ask `key` again next time; a probe in flight now (of any key) isn't
@@ -899,18 +948,25 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
 #[cfg(test)]
 pub(crate) fn managed_at(root: &str) -> pi_rpc::ManagedInstall {
     pi_rpc::ManagedInstall::in_backend("/bin/gentle-shell", |_, args| {
-        Some(match args {
-            ["/bin/gentle-shell"] => {
-                format!("exec '{root}/supervisor' shell launch '{root}' gentle-shell")
-            }
-            [_] => format!(
-                r#"{root}
-{{"Schema":"gentle-shell-user-install/v1","Destination":"{root}","Mode":"separate"}}"#
-            ),
-            _ => String::new(),
-        })
+        Some(managed_answer(root, args))
     })
     .unwrap()
+}
+
+/// What the scripts that recognize [`managed_at`]'s install print, given
+/// `args`.
+#[cfg(test)]
+fn managed_answer(root: &str, args: &[&str]) -> String {
+    match args {
+        ["/bin/gentle-shell"] => {
+            format!("exec '{root}/supervisor' shell launch '{root}' gentle-shell")
+        }
+        [_] => format!(
+            r#"{root}
+{{"Schema":"gentle-shell-user-install/v1","Destination":"{root}","Mode":"separate"}}"#
+        ),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -987,6 +1043,111 @@ mod tests {
             homes_there(&command, None, Some("/home/ana/.pi/agent")).map(|homes| homes.agent),
             Some("/home/ana/.pi/agent".into())
         );
+    }
+
+    /// The runs that look for a managed `gentle-shell`: where it is, then the
+    /// three that recognize it.
+    const RUNS: usize = 4;
+
+    /// Look for a managed `gentle-shell` through `cache`, with `broken` as
+    /// the answer of run number `at`: what was found, whether it was
+    /// answered, and how many runs it took.
+    fn look(
+        cache: &Probed<String, Shell>,
+        at: usize,
+        broken: Option<(bool, String)>,
+    ) -> (Shell, bool, usize) {
+        let runs = Cell::new(0);
+        let (shell, answered) = cache.ask(&"Ubuntu".to_string(), || {
+            find_shell(|args| {
+                let run = runs.replace(runs.get() + 1);
+                if run == at {
+                    return broken.clone();
+                }
+                Some((
+                    true,
+                    match args {
+                        ["-c", _] => "/bin/gentle-shell\n".to_string(),
+                        ["-c", _, "sh", args @ ..] => managed_answer(ROOT, args),
+                        _ => panic!("unexpected run {args:?}"),
+                    },
+                ))
+            })
+        });
+        (shell, answered, runs.get())
+    }
+
+    #[test]
+    fn a_shell_whose_probe_went_unanswered_is_asked_again_then_kept() {
+        for silent in 0..RUNS {
+            let cache = Probed::new();
+            let (first, answered, _) = look(&cache, silent, None);
+            assert_eq!((first.managed, answered), (None, false), "run {silent}");
+            // This call's result still has the path it did find.
+            assert_eq!(first.path.is_some(), silent > 0, "run {silent}");
+            let (again, answered, runs) = look(&cache, RUNS, None);
+            assert_eq!(again.managed, Some(managed_at(ROOT)), "run {silent}");
+            assert_eq!((answered, runs), (true, RUNS), "run {silent}");
+            let (kept, answered, runs) = look(&cache, RUNS, None);
+            assert_eq!(kept.managed, Some(managed_at(ROOT)), "run {silent}");
+            assert_eq!((answered, runs), (true, 0), "run {silent}");
+        }
+    }
+
+    #[test]
+    fn an_answered_no_is_asked_once() {
+        for no in 0..RUNS {
+            let cache = Probed::new();
+            let (first, answered, runs) = look(&cache, no, Some((false, String::new())));
+            assert_eq!((first.managed, answered), (None, true), "run {no}");
+            assert_eq!(runs, no + 1);
+            let (kept, _, runs) = look(&cache, RUNS, None);
+            assert_eq!((kept.managed, runs), (None, 0), "run {no}");
+            assert_eq!(kept.path, first.path, "run {no}");
+        }
+    }
+
+    /// A backend that answers every run with a failure, on any computer:
+    /// `git` has no `sh` command. `name` keeps its entries apart.
+    fn refusing(name: &str) -> Backend {
+        Backend::Command {
+            prefix: vec!["git".into(), "-c".into(), format!("probe.test={name}")],
+        }
+    }
+
+    #[test]
+    fn a_shell_not_found_without_a_login_path_is_asked_again_with_both() {
+        let choice = refusing("no-login-path");
+        let (found, answered) = ask_shell(&choice);
+        assert_eq!((found.path, answered), (None, false));
+        // The login PATH is asked again, and answers this time.
+        assert_eq!(
+            PATHS
+                .get_or_probe(&choice, || Some("/usr/bin".into()))
+                .as_deref(),
+            Some("/usr/bin")
+        );
+        // So is the shell: with a login PATH, not found is an answer, kept.
+        let (found, answered) = ask_shell(&choice);
+        assert_eq!((found.path, answered), (None, true));
+        let kept = SHELLS.get_or_probe(&choice, || panic!("kept"));
+        assert_eq!(kept.path, None);
+    }
+
+    #[test]
+    fn homes_are_synced_only_once_the_shell_answered() {
+        let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+        let synced = || SYNCED.lock().unwrap().clone();
+        let answers = refusing("homes");
+        PATHS.get_or_probe(&answers, || Some("/usr/bin".into()));
+        sync_homes_now(answers.clone(), || None);
+        assert_eq!(synced(), Some(answers));
+        // Nor does the backend synced before stay: the homes moved on.
+        let silent = Backend::Command {
+            prefix: vec!["gentle-shell-gpui-no-such-program".into()],
+        };
+        sync_homes_now(silent, || None);
+        assert_eq!(synced(), None);
     }
 
     #[test]
