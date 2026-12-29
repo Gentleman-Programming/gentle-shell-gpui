@@ -3664,6 +3664,75 @@ pub(super) mod launcher_tests {
         assert_eq!(open["cwd"], there.join("fresh").to_string_lossy().as_ref());
     }
 
+    /// A folder made there is no longer opened once another one is asked
+    /// for in the picker before the machine answers: the picker stays, on
+    /// the folder asked for last.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_folder_answered_after_moving_on_opens_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::InputEvent as _;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-picker-moved-on-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(here.join("old/deep")).unwrap();
+        let there = std::path::PathBuf::from(format!("/gs-moved-on-{}/home", std::process::id()));
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["files"] = true.into();
+        hello["fileWrites"] = true.into();
+        let (mut cx, sent) = machine_picker(cx, &scratch, hello, &there, &here);
+        let cx = &mut cx;
+        let count = |sent: &Sent, kind: &str| {
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|m| m["type"] == kind).count()
+        };
+        // Into `old`, where a new folder is named.
+        cx.simulate_keystrokes("right");
+        redraw_until(cx, |_| count(&sent, "browse") == 2);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(new_folder_key());
+        redraw_until(cx, |cx| {
+            cx.debug_bounds("explorer-new-folder-name").is_some()
+        });
+        cx.simulate_input("fresh");
+        redraw_until(cx, |cx| cx.debug_bounds("explorer-up").is_some());
+        let up = cx.debug_bounds("explorer-up").unwrap().center();
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+            let (button, modifiers) = (gpui_kit::MouseButton::Left, Default::default());
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: up,
+                    modifiers,
+                    button,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: up,
+                    modifiers,
+                    button,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        redraw_until(cx, |cx| {
+            here.join("old/fresh").is_dir() && cx.debug_bounds("explorer-new-folder-name").is_none()
+        });
+        cx.run_until_parked();
+        assert_eq!(count(&sent, "open"), 0, "an agent started in it");
+        assert_eq!(count(&sent, "browse"), 3, "went back to its folder");
+        assert!(cx.debug_bounds("explorer").is_some(), "the picker stays");
+    }
+
     /// A machine whose server doesn't change its files keeps today's picker:
     /// no New folder button, hint or key.
     #[cfg(unix)]
@@ -4909,11 +4978,13 @@ mod tests {
             crate::features::files::init(cx);
             remote::load(Some(store), Some(dir), false, cx);
             let fingerprint = saved.fingerprint.clone();
-            remote::serve_machine(saved, connection, &hello, vec![listed("far", session)], cx);
+            let sessions = ["far", "near"].map(|name| listed(name, session)).to_vec();
+            remote::serve_machine(saved, connection, &hello, sessions, cx);
             remote::run_over(&fingerprint, played, cx);
             let tree = gpui_kit::AppContext::new(cx, |cx| {
                 crate::features::files::FileTreeView::new(root.clone(), window, cx)
             });
+            tree.update(cx, |tree, cx| tree.set_workspace(workspace.downgrade(), cx));
             workspace.update(cx, |ws, cx| {
                 ws.set_sidebar(tree.clone(), window, cx);
                 ws.sidebar_visible = true;
@@ -4924,6 +4995,87 @@ mod tests {
         });
         cx.run_until_parked();
         (workspace, cx, tree, at)
+    }
+
+    /// A file made on a machine opens in the tab it was asked from, and in
+    /// no other: not in one of this computer, nor in one that shows the same
+    /// folder there.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_file_answered_in_another_tab_opens_nothing(cx: &mut TestAppContext) {
+        use crate::features::files::NewFile;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-new-file-tab-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        let there =
+            std::path::PathBuf::from(format!("/gs-new-file-tab-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (workspace, mut cx, tree, at) =
+            remote_files_tab(cx, &scratch, hello, (&there, &here, &there));
+        let cx = &mut cx;
+        let local = scratch.0.join("app/local.txt");
+        std::fs::write(&local, "local").unwrap();
+        let shown = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, _| (ws.space().unwrap().active, ws.shown_tab()))
+        };
+        let far = shown(cx);
+        cx.update(|window, cx| {
+            let view = gpui_kit::AppContext::new(cx, |cx| {
+                crate::features::files::FileView::open(local.clone(), window, cx)
+            });
+            workspace.update(cx, |ws, cx| {
+                let item = crate::shared::pane::PaneItem {
+                    kind: PaneKind::File,
+                    focus: gpui_kit::Focusable::focus_handle(&view, cx),
+                    view: view.into(),
+                    title: std::rc::Rc::new(|_| "local.txt".into()),
+                    unsaved: None,
+                };
+                let pane = ws.file_pane(item, local, cx);
+                ws.push_pane_tab(pane, window, cx);
+            })
+        });
+        drawn(cx, "file-tree-files");
+        let file = shown(cx);
+        let session = SessionRef {
+            session: "near".into(),
+            ..at
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(session), window, cx)
+            })
+        });
+        drawn(cx, "file-tree-files");
+        let near = shown(cx);
+        assert!(far.1 != file.1 && file.1 != near.1 && near.1 != far.1);
+        let make = |name: &str, shown: usize, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(far.0, window, cx)));
+            drawn(cx, "file-tree-files");
+            cx.update(|window, cx| {
+                tree.update(cx, |tree, cx| tree.focus_files(window, cx));
+                window.dispatch_action(Box::new(NewFile), cx);
+            });
+            drawn(cx, "file-tree-files");
+            cx.simulate_input(name);
+            let before = workspace.read_with(cx, |ws, _| ws.panes.len());
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx)
+            });
+            assert!(!here.join(name).exists(), "not asked there yet");
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(shown, window, cx)));
+            drawn(cx, "file-tree-files");
+            assert!(here.join(name).is_file(), "made there");
+            workspace.read_with(cx, |ws, _| ws.panes.len() - before)
+        };
+        assert_eq!(make("one.txt", file.0, cx), 0, "in this computer's tab");
+        assert_eq!(make("two.txt", near.0, cx), 0, "in the other session's tab");
+        assert_eq!(make("three.txt", far.0, cx), 1, "in its own");
     }
 
     /// Whether the window draws `selector` now.

@@ -666,7 +666,8 @@ impl ExplorerView {
     }
 
     /// ↵ on the name: the machine makes that folder in the one shown, off
-    /// the UI thread; then it is listed, selected, and opened (or chosen).
+    /// the UI thread; then it is listed, selected, and opened (or chosen),
+    /// unless another folder was asked for meanwhile: that one stays.
     /// A name that isn't one, or one the machine refuses, says why and
     /// stays typed.
     fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -688,6 +689,7 @@ impl ExplorerView {
             }
         };
         let dir = self.dir.clone();
+        let asked = self.asked.clone();
         let path = gentle_core::remote_path::join(&remote_path(&dir), &name);
         let change = FsChange::Create {
             path: path.clone(),
@@ -701,6 +703,9 @@ impl ExplorerView {
             let _ = this.update_in(cx, |this, window, cx| match made {
                 Ok(()) => {
                     this.stop_naming(window, cx);
+                    if this.dir != dir || this.asked != asked {
+                        return;
+                    }
                     this.load(dir, Some(name), window, cx);
                     let made = PathBuf::from(path);
                     if this.pick {
@@ -1343,6 +1348,7 @@ impl Render for ExplorerView {
                     .border_color(ui::border())
                     .child(
                         ActionButton::new("explorer-up")
+                            .debug_selector(|| "explorer-up".into())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::ArrowUp))

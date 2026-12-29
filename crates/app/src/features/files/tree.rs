@@ -1588,15 +1588,18 @@ impl FileTreeView {
                 _ => None,
             }
         });
-        self.run(
+        let failed = move |path: &Path, e: String| {
+            format!(
+                "{could_not_move} “{}” {to_trash}: {e}",
+                file_name(disk, path)
+            )
+        };
+        let left_there = failed.clone();
+        self.run_from(
+            self.there.clone(),
             vec![parent],
             move || {
-                let failed = |e: String| {
-                    format!(
-                        "{could_not_move} “{}” {to_trash}: {e}",
-                        file_name(disk, &path)
-                    )
-                };
+                let failed = |e: String| failed(&path, e);
                 // `Some((runner, why))`: the machine `runner` reaches has no
                 // trash for it, and it is still there.
                 let Some(runner) = writer else {
@@ -1622,6 +1625,8 @@ impl FileTreeView {
                 }
                 None => this.deleted(&path, next, cx),
             },
+            // Asked about only over its own files: it stays there.
+            move |(path, no_trash)| no_trash.map(|(_, why)| left_there(&path, why)),
             window,
             cx,
         );
@@ -1663,9 +1668,15 @@ impl FileTreeView {
             .replace("{reason}", &why);
         let delete = language::text(cx, "files.tree.delete_for_good");
         let this = cx.entity().downgrade();
+        let there = self.there.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, path, runner, next) =
-                (this.clone(), path.clone(), runner.clone(), next.clone());
+            let (this, there, path, runner, next) = (
+                this.clone(),
+                there.clone(),
+                path.clone(),
+                runner.clone(),
+                next.clone(),
+            );
             alert
                 .title(title.clone())
                 .description(description.clone())
@@ -1673,20 +1684,24 @@ impl FileTreeView {
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    let (path, runner, next) = (path.clone(), runner.clone(), next.clone());
+                    let (there, path, runner, next) =
+                        (there.clone(), path.clone(), runner.clone(), next.clone());
                     let _ = this.update(cx, |this, cx| {
-                        this.delete_for_good(path, is_dir, runner, next, window, cx)
+                        this.delete_for_good(there, path, is_dir, runner, next, window, cx)
                     });
                     true
                 })
         });
     }
 
-    /// Delete `path`, on the machine `runner` reaches, for good: only while
+    /// Delete `path`, of the folder `there` Files listed when it was asked
+    /// about, on the machine `runner` reaches, for good: only while
     /// it is still there as the folder (`is_dir`) or file it was when Move
     /// to Trash was asked, however long the prompt stayed open.
+    #[allow(clippy::too_many_arguments)]
     fn delete_for_good(
         &mut self,
+        there: Option<Folder>,
         path: PathBuf,
         is_dir: bool,
         runner: Runner,
@@ -1697,7 +1712,8 @@ impl FileTreeView {
         let could_not_delete = language::text(cx, "files.tree.could_not_delete");
         let changed = language::text(cx, "files.tree.changed_before_delete");
         let parent = parent_of(Disk::There, &path);
-        self.run(
+        self.run_from(
+            there,
             vec![parent.clone()],
             move || {
                 let name = file_name(Disk::There, &path);
@@ -1712,7 +1728,7 @@ impl FileTreeView {
                     return Err(failed(changed));
                 }
                 let delete = FsChange::Delete {
-                    path: there(&path),
+                    path: self::there(&path),
                     permanent: true,
                 };
                 runner
@@ -1721,13 +1737,16 @@ impl FileTreeView {
                     .map_err(|refused| failed(refused.message))
             },
             move |this, path, _, cx| this.deleted(&path, next, cx),
+            |_| None,
             window,
             cx,
         );
     }
 
     /// Run a filesystem `job` off the UI thread, then re-list `dirs` and
-    /// re-read git status. Failures show as a warning toast.
+    /// re-read git status. Failures show as a warning toast. The rest is
+    /// only for the folder it was asked from: once Files lists another
+    /// machine's, or this computer's again, its paths aren't the tree's.
     fn run<T: Send + 'static>(
         &mut self,
         dirs: Vec<PathBuf>,
@@ -1736,18 +1755,52 @@ impl FileTreeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let there = self.there.clone();
+        self.run_from(there, dirs, job, done, |_| None, window, cx);
+    }
+
+    /// [`Self::run`], asked while Files listed `there`; `left` gives the
+    /// warning to show, if any, when it lists another folder by then.
+    #[allow(clippy::too_many_arguments)]
+    fn run_from<T: Send + 'static>(
+        &mut self,
+        there: Option<Folder>,
+        dirs: Vec<PathBuf>,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        left: impl FnOnce(T) -> Option<String> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(value) => done(this, value, window, cx),
-                    Err(message) => window.push_notification(Notification::warning(message), cx),
+                let here = this.there == there;
+                let warning = match result {
+                    Ok(value) if here => {
+                        done(this, value, window, cx);
+                        None
+                    }
+                    Ok(value) => left(value),
+                    Err(message) => Some(message),
+                };
+                if let Some(message) = warning {
+                    window.push_notification(Notification::warning(message), cx);
                 }
-                this.reload_dirs(dirs, cx);
-                this.refresh_git(cx);
+                if here {
+                    this.reload_dirs(dirs, cx);
+                    this.refresh_git(cx);
+                }
             });
         })
         .detach();
+    }
+
+    /// The window's tab on screen, when Files lists another machine's
+    /// folder: what a file made there opens in, and no other.
+    fn asking_tab(&self, cx: &App) -> Option<usize> {
+        self.there.as_ref()?;
+        self.workspace.as_ref()?.upgrade()?.read(cx).shown_tab()
     }
 
     /// `from` now lives at `to`: open folders, the selection and the
@@ -1991,6 +2044,7 @@ impl FileTreeView {
                     }
                 };
                 let created = path.clone();
+                let tab = self.asking_tab(cx);
                 let could_not_create = language::text(cx, "files.tree.could_not_create");
                 let disk = self.disk();
                 self.run(
@@ -2027,7 +2081,7 @@ impl FileTreeView {
                             }
                         }
                         this.selected = Some(path.clone());
-                        if !is_dir {
+                        if !is_dir && this.asking_tab(cx) == tab {
                             // Read on its machine when it was made there.
                             this.open_file(path, window, cx);
                         }
@@ -4205,6 +4259,176 @@ mod remote_tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&here);
+    }
+
+    /// A change on another machine answered once Files lists this computer
+    /// again is still made there, but nothing of it comes here: no file
+    /// opens, though this computer has one at that path, no question is
+    /// asked, and the selection, the open folders and the clipboard stay.
+    /// A trash that failed says so.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_change_answered_after_leaving_its_machine_touches_nothing_here(cx: &mut TestAppContext) {
+        let here = scratch("left-there");
+        std::fs::create_dir_all(here.join("docs")).unwrap();
+        for name in ["rename.md", "twice.md", "cut.md", "trash.md"] {
+            std::fs::write(here.join(name), "there").unwrap();
+        }
+        // The machine's folder path is also one of this computer's, with
+        // files by the names the changes make.
+        let there = scratch("left-same-path");
+        for name in ["made.md", "renamed.md", "twice copy.md"] {
+            std::fs::write(there.join(name), "here").unwrap();
+        }
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let opened: Rc<RefCell<usize>> = Rc::default();
+        let (there_opened, here_opened) = (opened.clone(), opened.clone());
+        cx.update(|cx| {
+            cx.on_action(move |_: &OpenFile, _| *there_opened.borrow_mut() += 1);
+        });
+        let OnMachine {
+            tree, folder, cx, ..
+        } = on_machine(hello, &there, &here, "left", cx);
+        cx.update(|_, cx| {
+            cx.subscribe(&tree, move |_, _: &FileTreeEvent, _| {
+                *here_opened.borrow_mut() += 1
+            })
+            .detach();
+        });
+        let before_here = contents(&there);
+        let typed = |name: &'static str| {
+            move |t: &mut FileTreeView,
+                  w: &mut gpui_kit::Window,
+                  cx: &mut gpui_kit::Context<FileTreeView>| {
+                let input = t.editing.as_ref().expect("a name field").input.clone();
+                input.update(cx, |state, cx| state.set_value(name, w, cx));
+                t.finish_edit(true, w, cx);
+            }
+        };
+        type Asks<'a> = Box<
+            dyn Fn(&mut FileTreeView, &mut gpui_kit::Window, &mut gpui_kit::Context<FileTreeView>)
+                + 'a,
+        >;
+        let docs = folder.join("docs");
+        let asks: [(&str, Asks, bool); 5] = [
+            (
+                "docs",
+                Box::new(|t, w, cx| {
+                    t.new_file(&NewFile, w, cx);
+                    typed("made.md")(t, w, cx);
+                }),
+                false,
+            ),
+            (
+                "rename.md",
+                Box::new(|t, w, cx| {
+                    t.rename(&Rename, w, cx);
+                    typed("renamed.md")(t, w, cx);
+                }),
+                false,
+            ),
+            (
+                "twice.md",
+                Box::new(|t, w, cx| t.duplicate(&Duplicate, w, cx)),
+                false,
+            ),
+            (
+                "cut.md",
+                Box::new(|t, w, cx| {
+                    t.cut(&CutEntry, w, cx);
+                    t.selected = Some(docs.clone());
+                    t.paste(&PasteEntry, w, cx);
+                }),
+                false,
+            ),
+            (
+                "trash.md",
+                Box::new(|t, w, cx| t.move_to_trash(&MoveToTrash, w, cx)),
+                true,
+            ),
+        ];
+        for (name, ask, says) in asks {
+            tree.update(cx, |tree, cx| tree.follow_files(Some(folder.clone()), cx));
+            cx.run_until_parked();
+            let toasts = cx.update(|window, cx| window.notifications(cx).len());
+            cx.update(|window, cx| {
+                tree.update(cx, |tree, cx| {
+                    tree.selected = Some(folder.join(name));
+                    ask(tree, window, cx);
+                    // Another tab shows before the machine answers.
+                    tree.follow_files(None, cx);
+                    tree.clipboard = Some((there.join("cut.md"), super::ClipMode::Copy));
+                })
+            });
+            cx.run_until_parked();
+            tree.read_with(cx, |tree, _| {
+                assert_eq!(tree.selected, None, "{name}");
+                assert!(tree.expanded.is_empty(), "{name}");
+                assert_eq!(
+                    tree.clipboard,
+                    Some((there.join("cut.md"), super::ClipMode::Copy)),
+                    "{name}"
+                );
+            });
+            assert_eq!(*opened.borrow(), 0, "{name}: opened");
+            assert!(
+                !cx.update(|window, cx| window.has_active_dialog(cx)),
+                "{name}"
+            );
+            assert_eq!(
+                cx.update(|window, cx| window.notifications(cx).len()),
+                toasts + usize::from(says),
+                "{name}"
+            );
+        }
+        let expected = [
+            "",
+            "docs",
+            "docs/cut.md",
+            "docs/made.md",
+            "renamed.md",
+            "trash.md",
+            "twice copy.md",
+            "twice.md",
+        ];
+        assert_eq!(contents(&here), expected.map(PathBuf::from));
+        assert_eq!(contents(&there), before_here, "changed here");
+        for dir in [here, there] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A delete for good confirmed once Files lists this computer again is
+    /// made on its machine, and the tree here keeps what it had.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_delete_for_good_confirmed_after_leaving_touches_nothing_here(cx: &mut TestAppContext) {
+        let here = scratch("left-delete-there");
+        std::fs::write(here.join("old.log"), "there").unwrap();
+        let there = scratch("left-delete-same-path");
+        std::fs::write(there.join("old.log"), "here").unwrap();
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let OnMachine {
+            tree, folder, cx, ..
+        } = on_machine(hello, &there, &here, "left-delete", cx);
+        let trash: Act = |t, w, cx| t.move_to_trash(&MoveToTrash, w, cx);
+        act_on(&tree, Some(folder.join("old.log")), trash, cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let kept = there.join("old.log");
+        tree.update(cx, |tree, cx| {
+            tree.follow_files(None, cx);
+            tree.selected = Some(kept.clone());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!here.join("old.log").exists(), "deleted there");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "here");
+        tree.read_with(cx, |tree, _| assert_eq!(tree.selected, Some(kept.clone())));
+        for dir in [here, there] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// The name field opened by `act` (on `notes.md`) on a machine that
