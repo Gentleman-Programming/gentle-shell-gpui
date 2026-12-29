@@ -17,7 +17,7 @@ const KIT: &str = include_str!("kit.js");
 
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
-/// How long one frame of the scene may compute.
+/// How long one frame of the scene may compute ([`work_time`]).
 const FRAME_BUDGET: Duration = Duration::from_millis(500);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
@@ -175,6 +175,9 @@ struct Latest {
     /// between ([`Scene::tweened`]).
     earlier: Vec<Arc<Frame>>,
     fresh: bool,
+    /// The last frame [`Scene::frame`] counted as shown, where the window
+    /// shows each as it comes and doesn't move between them.
+    shown: Option<Arc<Frame>>,
 }
 
 impl Latest {
@@ -352,19 +355,28 @@ impl Scene {
 
     /// The latest frame, if any. The first call after a new frame, once the
     /// pace allows, counts as showing it: a moving scene starts its next
-    /// frame then. A window that redraws sooner for its own reasons shows
-    /// the frame early but doesn't hurry the next one, so the scene never
-    /// draws faster than its pace.
+    /// frame then. A window that redraws sooner for its own reasons (streamed
+    /// text, a figure that changed) still shows the frame before it: the new
+    /// one shown at once would stay for almost two, a jump and then a stop.
     pub fn frame(&self) -> Option<Arc<Frame>> {
         let mut latest = self.shared.latest.lock().unwrap();
         if latest.fresh {
             let mut shown = self.shared.shown.lock().unwrap();
             if shown.elapsed() >= self.shared.gap() {
                 latest.fresh = false;
+                let tween = self.shared.tween.lock().unwrap().is_some();
+                let direct = !latest.ticking(tween);
+                latest.shown = latest.frame.clone().filter(|_| direct);
                 *shown = Instant::now();
                 if self.shared.moving.load(Ordering::Relaxed) {
                     self.wake();
                 }
+            } else if self.shared.moving.load(Ordering::Relaxed)
+                && let (Some(on_screen), Some(before)) = (&latest.shown, latest.earlier.last())
+                && Arc::ptr_eq(on_screen, before)
+                && latest.frame.as_ref().is_some_and(|f| f.size == before.size)
+            {
+                return Some(before.clone());
             }
         }
         latest.frame.clone()
@@ -498,13 +510,37 @@ fn js_error(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
     err.to_string()
 }
 
+/// The time this thread has worked, to tell what a frame costs. On a machine
+/// with more to do than cores a thread also waits for its turn, up to hundreds
+/// of milliseconds: that costs nothing, and counted as work it left a cheap
+/// scene at a frame every few seconds, or cut its frames off until it stopped.
+/// Windows counts a thread's work in steps too long for one frame (16 ms), so
+/// it goes by the clock there.
+fn work_time() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: it only fills in `time`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } == 0 {
+            let part = |n| u64::try_from(n).unwrap_or(0);
+            return Duration::from_secs(part(time.tv_sec))
+                + Duration::from_nanos(part(time.tv_nsec));
+        }
+    }
+    static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    EPOCH.elapsed()
+}
+
 /// A scene loaded in its own QuickJS runtime, ready to draw frames.
 pub struct Engine {
     // `context` before `runtime`: a context must go before its runtime.
     context: Context,
     _runtime: Runtime,
-    epoch: Instant,
-    /// Milliseconds since `epoch` after which running JS is cut off.
+    /// The [`work_time`], in milliseconds, after which running JS is cut off.
+    /// Each call into the scene sets it, on the thread that makes it.
     deadline: Arc<AtomicU64>,
     cell: f32,
     rosefall: bool,
@@ -515,17 +551,15 @@ impl Engine {
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(1 << 20);
-        let epoch = Instant::now();
         let deadline = Arc::new(AtomicU64::new(u64::MAX));
         let limit = deadline.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            epoch.elapsed().as_millis() as u64 > limit.load(Ordering::Relaxed)
+            work_time().as_millis() as u64 > limit.load(Ordering::Relaxed)
         })));
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         let engine = Self {
             context,
             _runtime: runtime,
-            epoch,
             deadline,
             cell,
             // Include identical copies shipped with imported themes, not
@@ -560,10 +594,8 @@ impl Engine {
     }
 
     fn arm(&self, budget: Duration) {
-        self.deadline.store(
-            (self.epoch.elapsed() + budget).as_millis() as u64,
-            Ordering::Relaxed,
-        );
+        self.deadline
+            .store((work_time() + budget).as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Hands the scene what it reads of the conversation (`g.app`).
@@ -640,6 +672,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         #[cfg(test)]
         shared.turns.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
+        let worked = work_time();
         let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
         let previous = Duration::from_micros(shared.interval.load(Ordering::Relaxed));
@@ -730,7 +763,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 (false, false)
             }
         };
-        let spent = started.elapsed();
+        let spent = work_time().saturating_sub(worked);
         cost = if cost.is_zero() {
             spent
         } else {
@@ -1413,6 +1446,75 @@ mod tests {
         });
     }
 
+    /// Redraws of the window for something else (a figure in the title bar,
+    /// a caret, streamed text) leave the scene's frames where they were due:
+    /// showing the next one at once left it on screen for almost two.
+    #[test]
+    fn a_window_redrawn_for_something_else_keeps_the_frames_even() {
+        let scene = small_scene(Pace {
+            period: Duration::from_millis(400),
+            share: 1.,
+        });
+        let fresh = || scene.shared.latest.lock().unwrap().fresh;
+        scene.set_moving(true);
+        scene.set_size(300., 200.);
+        wait_until("the first frame is shown", || {
+            scene.frame().is_some() && !fresh()
+        });
+        let shown = scene.frame().unwrap();
+        wait_until("the next frame is ready", fresh);
+        let early = scene.frame().unwrap();
+        // Where this thread was held up past the gap there is nothing early.
+        if scene.shared.shown.lock().unwrap().elapsed() < scene.shared.gap() {
+            assert!(Arc::ptr_eq(&early, &shown), "shown before it was due");
+        }
+        wait_until("the next frame is shown when due", || {
+            !Arc::ptr_eq(&scene.frame().unwrap(), &shown)
+        });
+        assert!(scene.shared.shown.lock().unwrap().elapsed() < scene.shared.gap());
+
+        // One for another size, or of a scene holding still, doesn't wait.
+        wait_until("another frame is ready", fresh);
+        scene.set_size(640., 480.);
+        wait_until("a frame for the new size", || {
+            let latest = scene.shared.latest.lock().unwrap();
+            latest
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.size == (640., 480.))
+        });
+        assert_eq!(scene.frame().unwrap().size, (640., 480.));
+        wait_until("one more is ready", fresh);
+        scene.set_moving(false);
+        let latest = scene.shared.latest.lock().unwrap().frame.clone().unwrap();
+        assert!(Arc::ptr_eq(&scene.frame().unwrap(), &latest));
+    }
+
+    /// A machine with more to do than cores keeps the scene's thread waiting
+    /// for its turn: that is no work of the scene's, so it neither slows it
+    /// down nor cuts its frame off.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_a_core_costs_a_scene_nothing() {
+        let before = work_time();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(work_time() - before < Duration::from_millis(100));
+
+        let engine = Engine::new(
+            "SCENES.x = { draw(g) { for (let i = 0; i < 2e5; i++); g.rect(0, 0, 1, 1, '#fff') } }",
+            COLORS,
+            22.,
+        )
+        .unwrap();
+        engine.arm(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(400));
+        let ran = engine.context.with(|ctx| {
+            ctx.eval::<u32, _>("let n = 0; for (let i = 0; i < 2e5; i++) n++; n")
+                .map_err(|e| js_error(&ctx, e))
+        });
+        assert_eq!(ran, Ok(200_000));
+    }
+
     #[test]
     fn a_direct_frame_notifies_the_window_only_after_publishing_its_new_gap() {
         let scene = small_scene(Pace {
@@ -1482,6 +1584,8 @@ mod tests {
         assert!(scene.ready.is_empty());
         assert!(Arc::ptr_eq(&pending, &scene.frame().unwrap()));
         wait_until("direct drawing resumes", || scene.ready.try_recv().is_ok());
+        // The window shows it once it is due ([`Ready::next`] says when).
+        std::thread::sleep(scene.shared.gap());
         assert!(!Arc::ptr_eq(&pending, &scene.frame().unwrap()));
     }
 
