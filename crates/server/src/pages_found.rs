@@ -98,9 +98,8 @@ pub fn search(
 
 /// The search under way, if any: whoever asks meanwhile gets what it finds.
 /// Nobody waits past its deadline; the next one to ask then begins another.
+#[derive(Default)]
 pub struct Search {
-    /// [`SEARCH_DEADLINE`].
-    deadline: Duration,
     state: Mutex<State>,
 }
 
@@ -120,19 +119,19 @@ struct UnderWay {
     waiting: Vec<mpsc::Sender<Found>>,
 }
 
-impl Default for Search {
-    fn default() -> Self {
-        Self {
-            deadline: SEARCH_DEADLINE,
-            state: Mutex::default(),
-        }
-    }
-}
-
 impl Search {
     /// What `search` finds, or what the one under way does; none, and why,
     /// at its deadline. It runs on a thread of its own, with nothing locked.
     pub fn shared(self: &Arc<Self>, search: impl FnOnce() -> Found + Send + 'static) -> Found {
+        self.within(SEARCH_DEADLINE, search)
+    }
+
+    /// [`Self::shared`], waiting `deadline` at most.
+    fn within(
+        self: &Arc<Self>,
+        deadline: Duration,
+        search: impl FnOnce() -> Found + Send + 'static,
+    ) -> Found {
         let now = Instant::now();
         let (tell, told) = mpsc::channel();
         let (until, begins) = {
@@ -140,13 +139,13 @@ impl Search {
             match state.under_way.as_mut().filter(|on| now < on.until) {
                 Some(on) => {
                     on.waiting.push(tell);
-                    (on.until, None)
+                    (on.until.min(now + deadline), None)
                 }
                 None if state.running >= SEARCHES => return Found::none(STUCK),
                 None => {
                     state.running += 1;
                     state.begun += 1;
-                    let (number, until) = (state.begun, now + self.deadline);
+                    let (number, until) = (state.begun, now + deadline);
                     state.under_way = Some(UnderWay {
                         number,
                         until,
@@ -295,13 +294,12 @@ mod tests {
 
     /// A search that never ends holds nobody past its deadline, whoever
     /// began it, nor the searches after it; so many stuck at once, no more
-    /// begin until one ends.
+    /// begin until one ends. Those stuck end only when told, and the others
+    /// have the whole deadline, so a busy machine changes nothing.
     #[test]
     fn a_stuck_search_holds_nobody_and_so_many_stuck_begin_no_more() {
-        let search = Arc::new(Search {
-            deadline: Duration::from_millis(300),
-            state: Mutex::default(),
-        });
+        const SOON: Duration = Duration::from_millis(20);
+        let search = Arc::new(Search::default());
         let (go_on, held) = mpsc::channel::<()>();
         let held = Arc::new(Mutex::new(held));
         let looked = Arc::new(AtomicUsize::new(0));
@@ -309,35 +307,39 @@ mod tests {
             let (held, looked) = (held.clone(), looked.clone());
             move || {
                 looked.fetch_add(1, Ordering::SeqCst);
-                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                let _ = held.lock().unwrap().recv();
                 found(1)
             }
         };
-        let began = Instant::now();
+        let running = |count: usize| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while search.state.lock().unwrap().running != count {
+                assert!(Instant::now() < until, "never {count} running");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Who shares one under way waits for its own deadline at most.
         let first = ask(&search, stuck());
         wait_for(&search, 1);
-        let other = ask(&search, stuck());
-        for asked in [first, other] {
-            assert_eq!(asked.join().unwrap(), Found::none(LATE));
-        }
-        assert_eq!(looked.load(Ordering::SeqCst), 1);
-        // The next one looks again, with that one still stuck.
-        assert_eq!(search.shared(|| found(3000)), found(3000));
-        for _ in 1..SEARCHES {
-            assert_eq!(search.shared(stuck()), Found::none(LATE));
+        let shared = search.within(SOON, || panic!("it began another"));
+        assert_eq!(shared, Found::none(LATE));
+        go_on.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), found(1));
+        running(0);
+        for _ in 0..SEARCHES {
+            // The next one looks again, with those before still stuck.
+            assert_eq!(search.shared(|| found(3000)), found(3000));
+            assert_eq!(search.within(SOON, stuck()), Found::none(LATE));
         }
         assert_eq!(search.shared(|| found(3000)), Found::none(STUCK));
-        assert!(began.elapsed() < Duration::from_secs(10));
-        assert_eq!(looked.load(Ordering::SeqCst), SEARCHES);
         // One ends: what it found late is nobody's, and another may begin.
         go_on.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        while search.state.lock().unwrap().running == SEARCHES {
-            assert!(Instant::now() < until, "it never ended");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        running(SEARCHES - 1);
         assert_eq!(search.shared(|| found(3000)), found(3000));
+        // Told to end, each has looked once.
         drop(go_on);
+        running(0);
+        assert_eq!(looked.load(Ordering::SeqCst), 1 + SEARCHES);
     }
 
     #[cfg(unix)]

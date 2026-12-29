@@ -14,7 +14,7 @@
 //! - A command line can hold secrets: only a program's or a script's name
 //!   leaves this file ([`short_command`]), and nothing of it is logged.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ const FOLDER_LATE: &str = "a folder here doesn't answer (on a network mount that
                            so the pages of its project may be missing";
 
 /// The folders being asked, by every search.
-static FOLDERS: Folders = Folders(Mutex::new(BTreeSet::new()));
+static FOLDERS: Folders = Folders(Mutex::new(BTreeMap::new()));
 
 /// The locale `lsof` and `ps` run in, over any the server has (one started
 /// by launchd has none): in another they escape names that aren't ASCII.
@@ -120,12 +120,20 @@ fn servers_in(
 /// Asks folders things that may never be answered (one on a network mount
 /// that is gone), each on a thread of its own: those still being asked, none
 /// of which is asked again meanwhile, [`FOLDERS_STUCK`] at most.
-struct Folders(Mutex<BTreeSet<PathBuf>>);
+struct Folders(Mutex<BTreeMap<PathBuf, Asked>>);
+
+/// How a folder is being asked.
+struct Asked {
+    since: Instant,
+    /// Dropped with it: who waits to ask it, or another, is told so.
+    waiting: Vec<mpsc::Sender<()>>,
+}
 
 impl Folders {
     /// What `ask` says of each of `folders` that has an answer,
-    /// [`FOLDERS_AT_ONCE`] of them within `deadline`, and whether one gave
-    /// none in time.
+    /// [`FOLDERS_AT_ONCE`] of them within `deadline`, once those another
+    /// search asks are free ([`Self::begin`]), and whether one gave none in
+    /// time.
     fn ask<T: Send + 'static>(
         &'static self,
         folders: impl IntoIterator<Item = PathBuf>,
@@ -138,14 +146,10 @@ impl Folders {
         for folders in folders.chunks(FOLDERS_AT_ONCE) {
             let (tell, told) = mpsc::channel();
             for folder in folders {
-                {
-                    let mut asked = self.0.lock().unwrap();
-                    if asked.len() >= FOLDERS_STUCK || !asked.insert(folder.clone()) {
-                        late = true;
-                        continue;
-                    }
-                }
-                let asking = Asking(self, folder.clone());
+                let Some(asking) = self.begin(folder, deadline) else {
+                    late = true;
+                    continue;
+                };
                 let (ask, tell) = (ask.clone(), tell.clone());
                 // Not started, it is asked no more, and gives no answer.
                 late |= std::thread::Builder::new()
@@ -176,6 +180,37 @@ impl Folders {
         }
         (answers, late)
     }
+
+    /// Begin asking `folder`, once no other search asks it: what that one
+    /// hears may be another thing. None when it has had its `deadline` to
+    /// answer that one, or so many haven't answered that no other is asked.
+    fn begin(&'static self, folder: &Path, deadline: Duration) -> Option<Asking> {
+        loop {
+            let (free, left) = {
+                let mut asked = self.0.lock().unwrap();
+                let before = if asked.len() < FOLDERS_STUCK || asked.contains_key(folder) {
+                    asked.get_mut(folder)
+                } else {
+                    // Any may still answer: the last asked has the longest.
+                    asked.values_mut().max_by_key(|one| one.since)
+                };
+                let Some(before) = before else {
+                    let (since, waiting) = (Instant::now(), Vec::new());
+                    asked.insert(folder.to_path_buf(), Asked { since, waiting });
+                    return Some(Asking(self, folder.to_path_buf()));
+                };
+                let left = deadline.saturating_sub(before.since.elapsed());
+                if left.is_zero() {
+                    return None;
+                }
+                let (tell, free) = mpsc::channel();
+                before.waiting.push(tell);
+                (free, left)
+            };
+            // Free or late, seen on looking again.
+            let _ = free.recv_timeout(left);
+        }
+    }
 }
 
 /// A folder being asked, until dropped.
@@ -192,7 +227,7 @@ impl Drop for Asking {
 /// none known), the first listed of those alike.
 fn candidates(found: Vec<Listener>) -> Vec<Listener> {
     use std::collections::btree_map::Entry;
-    let mut by_port: std::collections::BTreeMap<u16, Listener> = Default::default();
+    let mut by_port: BTreeMap<u16, Listener> = Default::default();
     for listener in found {
         if reached_first(listener.address).is_none() {
             continue;
@@ -308,8 +343,9 @@ impl Interpreter {
     /// Whether option `word` of this interpreter's (or of its `run`) takes
     /// the word after it as its value (`node -r dotenv/config`, `deno serve
     /// --port 8000`), not one written `--option=value`. None when that isn't
-    /// known, or its value is any text, whose spaces `ps` doesn't tell from
-    /// those between words: no word after it is surely the script.
+    /// known, or its value, after its `=` too, is any text, whose spaces
+    /// `ps` doesn't tell from those between words: no word after it is surely
+    /// the script.
     fn takes_value(self, word: &str) -> Option<bool> {
         // Its short options come together, the last with its value or not.
         if self == Self::Python && !word.starts_with("--") {
@@ -319,6 +355,9 @@ impl Interpreter {
                 "W" | "X" => Some(true),
                 _ => letters.starts_with(['W', 'X']).then_some(false),
             };
+        }
+        if let Some((option, value)) = word.split_once('=') {
+            return is_whole(option, value).then_some(false);
         }
         let (values, flags): (&[&str], &[&str]) = match self {
             Self::Node => (
@@ -435,11 +474,8 @@ impl Interpreter {
             && ["--allow-", "--deny-"]
                 .iter()
                 .any(|kind| word.starts_with(kind));
-        let alone = word == "--"
-            || word.contains('=')
-            || word.starts_with("--no-")
-            || permission
-            || flags.contains(&word);
+        let alone =
+            word == "--" || word.starts_with("--no-") || permission || flags.contains(&word);
         alone.then_some(false)
     }
 
@@ -477,6 +513,23 @@ impl Interpreter {
                 .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
                 .then_some(Self::Python),
         }
+    }
+}
+
+/// Whether `value`, up to the first space of what follows `option=`, is all of
+/// it: numbers, addresses or a package's name have none, any other may.
+fn is_whole(option: &str, value: &str) -> bool {
+    match option {
+        "--max-old-space-size"
+        | "--inspect"
+        | "--inspect-brk"
+        | "--inspect-wait"
+        | "--inspect-port"
+        | "--port"
+        | "--allow-net" => true,
+        // A path or a URL of a script instead may.
+        "--require" | "--import" => !value.starts_with(['.', '/']) && !value.contains(':'),
+        _ => false,
     }
 }
 
@@ -1699,6 +1752,36 @@ pub(crate) mod tests {
         );
     }
 
+    /// A folder another search is asking isn't one that doesn't answer: its
+    /// answer is waited for, whatever each asks of it.
+    #[test]
+    fn a_folder_another_search_is_asking_is_waited_for() {
+        let folders: &Folders = Box::leak(Box::new(Folders(Mutex::default())));
+        let deadline = Duration::from_secs(20);
+        let shop = || [PathBuf::from("shop")];
+        let (go_on, held) = mpsc::channel::<()>();
+        let (tell, begun) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let first = std::thread::spawn(move || {
+            folders.ask(shop(), deadline, move |_| {
+                let _ = tell.send(());
+                let _ = held.lock().unwrap().recv();
+                Some("root")
+            })
+        });
+        begun.recv().unwrap();
+        let other = std::thread::spawn(move || folders.ask(shop(), deadline, |_| Some(5173)));
+        // Time for it to find the folder being asked: with less, it only
+        // finds it free.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(go_on);
+        let [folder] = shop();
+        let expected = (HashMap::from([(folder.clone(), "root")]), false);
+        assert_eq!(first.join().unwrap(), expected);
+        let expected = (HashMap::from([(folder, 5173)]), false);
+        assert_eq!(other.join().unwrap(), expected);
+    }
+
     #[test]
     fn a_folder_is_in_a_project_by_whole_components_once_resolved() {
         let dir = scratch("inside");
@@ -1774,6 +1857,11 @@ pub(crate) mod tests {
             ("python3 -Z 9000 manage.py", "", "python3"),
             // Its value may hold spaces, which `ps` doesn't tell apart.
             ("node --title my server app.ts", "node", "node"),
+            ("node --title=my server app.ts", "node", "node"),
+            ("bun --define=KEY=my server run dev", "bun", "bun"),
+            // One that never does.
+            ("node --inspect=0.0.0.0:9229 app.ts", "node", "app.ts"),
+            ("deno run --allow-net=box:80 main.ts", "deno", "main.ts"),
             // Anything else: its program.
             ("/usr/lib/jvm/bin/java -cp a.jar Main", "java", "java"),
             ("/opt/homebrew/bin/hugo server -D", "hugo", "hugo"),
@@ -1812,6 +1900,16 @@ pub(crate) mod tests {
             "deno serve --new-option hunter2 main.ts",
             "node --new-option hunter2",
             "node --title my hunter2 app.ts",
+            // `ps` doesn't say where a value ends, after its `=` either.
+            "node --title=my hunter2 app.ts",
+            "node --title=my hunter2",
+            "node --env-file=./my hunter2 app.ts",
+            "node --require=./my hunter2 app.ts",
+            "node --import=file:///my hunter2 app.ts",
+            "node --max-old-space-size=4096 --title=my hunter2 app.ts",
+            "bun --define=KEY=my hunter2 run dev",
+            "bun run --define=KEY=my hunter2 dev",
+            "deno run --allow-read=./my hunter2 main.ts",
             "bun --define KEY=my hunter2 run dev",
             "python3 -uX hunter2",
             "python3 --new-option hunter2",
