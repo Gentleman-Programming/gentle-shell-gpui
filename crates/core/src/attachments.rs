@@ -733,9 +733,51 @@ pub fn expand(text: &str, pasted: &[PastedText]) -> String {
     out
 }
 
+/// `text` with paste `n`'s token (the first one: the chip) replaced by
+/// `paste`, verbatim, and the later pastes' tokens renumbered down, as the
+/// paste leaves the strip. `paste` goes in as it is: tokens inside it are
+/// its own content and are not renumbered.
+pub fn expand_token(text: &str, n: usize, paste: &str) -> String {
+    let mut out = String::with_capacity(text.len() + paste.len());
+    let mut last = 0;
+    let mut expanded = false;
+    for (range, number) in find_tokens(text, Kind::Pasted) {
+        out.push_str(&text[last..range.start]);
+        last = range.end;
+        if number == n && !expanded {
+            out.push_str(paste);
+            expanded = true;
+        } else if number > n {
+            out.push_str(&token(Kind::Pasted, number - 1));
+        } else {
+            out.push_str(&text[range]);
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expanding paste 2 puts its text where its chip was, verbatim (a token
+    /// inside it stays as pasted), and the paste after it becomes #2; the
+    /// one before keeps its number.
+    #[test]
+    fn expanding_a_paste_puts_its_text_back_and_renumbers_the_rest() {
+        let text = "see [Pasted text #1] and [Pasted text #2] then [Pasted text #3] ";
+        assert_eq!(
+            expand_token(text, 2, "a\nb [Pasted text #9]"),
+            "see [Pasted text #1] and a\nb [Pasted text #9] then [Pasted text #2] "
+        );
+        assert_eq!(expand_token("[Pasted text #1] ", 1, "x"), "x ");
+        assert_eq!(
+            expand_token("no chip here", 1, "x"),
+            "no chip here",
+            "a paste whose chip is gone puts nothing back"
+        );
+    }
 
     /// A file as a prompt names it; only its path matters to the block.
     fn file(path: &str) -> AttachedFile {

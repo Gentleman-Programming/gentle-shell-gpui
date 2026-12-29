@@ -122,6 +122,18 @@ impl Beside<'_> {
         Some(attachments::remove_token(&text, kind, ix + 1))
     }
 
+    /// Put pasted text `ix` (0-based) back into the text as plain text, where
+    /// its chip was, and drop its card; later pastes shift down. The text to
+    /// set, or `None` when there is no such paste.
+    pub(crate) fn expand_pasted(&mut self, ix: usize, cx: &App) -> Option<String> {
+        if ix >= self.pasted.len() {
+            return None;
+        }
+        let paste = self.pasted.remove(ix);
+        let text = self.input.read(cx).value();
+        Some(attachments::expand_token(&text, ix + 1, &paste.text))
+    }
+
     /// After an edit: drop the pastes and images whose token left the text
     /// (deleted, cut, typed over) and renumber the rest, as removing their
     /// cards would. The text and the cursor to set, when some went.

@@ -951,6 +951,8 @@ impl SessionView {
     }
 
     fn remove_with_token(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
+        // The pastes may be renumbered: the one shown may not be there.
+        self.live.pasted_preview = None;
         if let Some(text) = self.beside().remove(tile, cx) {
             let end = text.len();
             self.set_composer_text(text, end, window, cx);
@@ -958,9 +960,39 @@ impl SessionView {
         }
     }
 
+    /// Show pasted text `index` (0-based) whole over the composer. Always
+    /// opens: pressing the card already closed the panel as a click outside
+    /// it, so toggling would only make it blink.
+    pub(super) fn open_pasted_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.pasted.len() {
+            if self.live.pasted_preview != Some(index) {
+                self.live.pasted_scroll = ScrollHandle::default();
+            }
+            self.live.pasted_preview = Some(index);
+            cx.notify();
+        }
+    }
+
+    /// Put pasted text `index` (0-based) back in the composer as plain text,
+    /// where its chip was, and drop its card ([`Beside::expand_pasted`]).
+    pub(super) fn expand_pasted(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live.pasted_preview = None;
+        if let Some(text) = self.beside().expand_pasted(index, cx) {
+            let end = text.len();
+            self.set_composer_text(text, end, window, cx);
+        }
+        cx.notify();
+    }
+
     /// After an edit: what lost its token goes ([`Beside::sync`]).
     pub(super) fn sync_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((text, cursor)) = self.beside().sync(cx) {
+            self.live.pasted_preview = None;
             self.set_composer_text(text, cursor, window, cx);
             cx.notify();
         }

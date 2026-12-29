@@ -698,8 +698,14 @@ impl SessionView {
         let weak = cx.entity().downgrade();
         let attachments = attach_strip(
             (&self.attachments, &self.files, &self.pasted),
-            Some(Rc::new(move |tile, window: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |this, cx| this.remove_tile(tile, window, cx));
+            Some(Rc::new({
+                let weak = weak.clone();
+                move |tile, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |this, cx| this.remove_tile(tile, window, cx));
+                }
+            })),
+            Some(Rc::new(move |ix, _: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |this, cx| this.open_pasted_preview(ix, cx));
             })),
             cx,
         );
@@ -933,6 +939,7 @@ impl SessionView {
             })
             .gap_1p5()
             .children(self.render_history_picker(cx))
+            .children(self.render_pasted_preview(cx))
             .children(self.render_slash_menu(cx))
             .children(self.render_dialog(cx))
             .children(self.render_review_confirm(cx))

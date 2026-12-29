@@ -22,9 +22,10 @@ use crate::shared::language;
 use gentle_core::transcript::{UserImage, image_key};
 
 pub use gentle_core::attachments::{
-    AttachedFile, Kind, PastedText, Rejection, chip_text, expand, file_name, find_tokens,
-    human_size, is_long_paste, missing_files, needs_lead, present, rejection_warning, remove_token,
-    renumber, save_file_command, shift, split_files, summary, token, unprintable, with_files,
+    AttachedFile, Kind, PastedText, Rejection, chip_text, expand, expand_token, file_name,
+    find_tokens, human_size, is_long_paste, missing_files, needs_lead, present, rejection_warning,
+    remove_token, renumber, save_file_command, shift, split_files, summary, token, unprintable,
+    with_files,
 };
 
 /// Largest image accepted, before base64.

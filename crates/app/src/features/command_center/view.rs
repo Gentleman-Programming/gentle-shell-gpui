@@ -161,7 +161,7 @@ fn ring(color: Hsla) -> Vec<BoxShadow> {
 
 /// The tiles of what goes with a message, as over a session's composer.
 fn strip(of: &Attached, remove: Option<Remove>, cx: &App) -> Option<Div> {
-    attach_strip((&of.images, &of.files, &of.pasted), remove, cx)
+    attach_strip((&of.images, &of.files, &of.pasted), remove, None, cx)
 }
 
 /// A button Tab reaches, with a line around it that is seen at a glance.
