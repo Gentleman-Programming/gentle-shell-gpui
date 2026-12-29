@@ -406,7 +406,9 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 /// would keep the endpoint.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
-    if local::connect(paths).is_ok() {
+    // On Windows the entry is written first and the server stopped after, so a
+    // denied registry write leaves the running server alone.
+    if !cfg!(windows) && local::connect(paths).is_ok() {
         stop(paths)?;
     }
     paths.create()?;
@@ -713,18 +715,96 @@ fn plist_text(args: &[String], log: &Path, path: Option<&str>) -> String {
 
 fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     let line = run_line(exe, &options.args());
-    run(
-        "reg",
-        &[
-            "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f",
-        ],
+    let query = ["query", RUN_KEY, "/v", RUN_VALUE];
+    let out = Command::new("reg")
+        .args(query)
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run reg to read the current sign-in entry")?;
+    // `reg query` exits 1 when the value does not exist.
+    // `previous`: `None` is absent, `Some(None)` is present but not captured.
+    let previous = match out.status.code() {
+        Some(0) => Some(parse_run_entry(&out.stdout, RUN_VALUE)?),
+        Some(1) => None,
+        _ => bail!(
+            "could not read the current sign-in entry: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    };
+    replace_then_register(
+        || stop(paths),
+        || start(paths, options),
+        || {
+            run(
+                "reg",
+                &[
+                    "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f",
+                ],
+            )
+        },
+        || match &previous {
+            Some(None) => bail!("the previous entry could not be captured; the new one was kept"),
+            Some(Some((kind, data))) => run(
+                "reg",
+                &[
+                    "add", RUN_KEY, "/v", RUN_VALUE, "/t", kind, "/d", data, "/f",
+                ],
+            ),
+            None => run("reg", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]),
+        },
     )?;
-    // A running server keeps its old binary and options: replace it, as
-    // systemd's restart and launchd's bootout and bootstrap do.
-    stop(paths)?;
-    start(paths, options)?;
     println!("installed; the server runs now and when you sign in to Windows");
     Ok(())
+}
+
+/// The previous `Run` value as `reg query` printed it: its type and data, or
+/// `None` when its text is not ASCII and cannot be captured exactly.
+fn parse_run_entry(out: &[u8], name: &str) -> Result<Option<(String, String)>> {
+    let start = out
+        .windows(name.len())
+        .position(|w| w == name.as_bytes())
+        .ok_or_else(|| anyhow!("unexpected reg query output"))?;
+    let line = &out[start + name.len()..];
+    let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = line
+        .strip_prefix(b"    ")
+        .ok_or_else(|| anyhow!("unexpected reg query output"))?;
+    let kind_end = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
+    let (kind, data) = line.split_at(kind_end);
+    let kind = String::from_utf8_lossy(kind).into_owned();
+    if kind != "REG_SZ" && kind != "REG_EXPAND_SZ" {
+        bail!("the existing sign-in entry is a {kind}, which install cannot keep");
+    }
+    // reg prints OEM-encoded text; only ASCII is certain to round-trip.
+    let data = data.strip_prefix(b"    ").unwrap_or(data);
+    if !data.is_ascii() {
+        return Ok(None);
+    }
+    Ok(Some((kind, String::from_utf8_lossy(data).into_owned())))
+}
+
+/// The entry goes first, so a denied write leaves the running server alone;
+/// if the replacement fails or `start` reports `false`, `restore` undoes it.
+fn replace_then_register(
+    stop: impl FnOnce() -> Result<()>,
+    start: impl FnOnce() -> Result<bool>,
+    register: impl FnOnce() -> Result<()>,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    register()?;
+    let err = match stop().and_then(|()| start()) {
+        Ok(true) => return Ok(()),
+        Ok(false) => anyhow!(
+            "another server started while installing; stop it and run install again \
+             so the installed binary and options apply"
+        ),
+        Err(err) => err,
+    };
+    Err(match restore() {
+        Ok(()) => err,
+        Err(e) => err.context(format!("could not restore the entry: {e:#}")),
+    })
 }
 
 fn uninstall_run_key() -> Option<String> {
@@ -786,6 +866,101 @@ mod tests {
         assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
         assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
         assert!(!with(&[]));
+    }
+
+    #[test]
+    fn the_sign_in_entry_is_written_after_the_replacement_runs() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        replace_then_register(
+            || {
+                steps.borrow_mut().push("stop");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("start");
+                Ok(true)
+            },
+            || {
+                steps.borrow_mut().push("register");
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), ["register", "stop", "start"]);
+    }
+
+    #[test]
+    fn a_refused_install_leaves_the_previous_sign_in_entry_alone() {
+        let registered = std::cell::Cell::new(false);
+        let register = || {
+            registered.set(true);
+            Ok(())
+        };
+
+        let err = replace_then_register(|| Ok(()), || Ok(false), || Ok(()), register).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another server started while installing"),
+            "unexpected error: {err:#}"
+        );
+        assert!(registered.replace(false), "restored");
+
+        let err = replace_then_register(
+            || Ok(()),
+            || Err(anyhow!("could not start the server")),
+            || Ok(()),
+            register,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("could not start"));
+        assert!(registered.replace(false), "restored");
+
+        let started = std::cell::Cell::new(false);
+        let err = replace_then_register(
+            || Err(anyhow!("the server did not stop")),
+            || {
+                started.set(true);
+                Ok(true)
+            },
+            || Ok(()),
+            register,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("did not stop"));
+        assert!(!started.get(), "stop failed");
+        assert!(registered.replace(false), "restored");
+    }
+
+    fn entry(out: &str) -> Result<(String, String)> {
+        let got = parse_run_entry(out.as_bytes(), "Gentle Shell Server")?;
+        Ok(got.expect("ASCII data is captured"))
+    }
+
+    #[test]
+    fn the_previous_run_value_keeps_its_type_and_exact_data() {
+        let head = "\r\nHKEY_CURRENT_USER\\Software\\Run\r\n    Gentle Shell Server    ";
+        let got = entry(&format!("{head}REG_SZ    C:\\a b\\x.exe  start \r\n\r\n")).unwrap();
+        assert_eq!(got, ("REG_SZ".into(), "C:\\a b\\x.exe  start ".into()));
+        let got = entry(&format!("{head}REG_EXPAND_SZ    %APPDATA%\\x.exe\r\n\r\n")).unwrap();
+        assert_eq!(got, ("REG_EXPAND_SZ".into(), "%APPDATA%\\x.exe".into()));
+        let got = entry(&format!("{head}REG_SZ    \r\n\r\n")).unwrap();
+        assert_eq!(got, ("REG_SZ".into(), String::new()));
+    }
+
+    #[test]
+    fn a_non_ascii_run_value_does_not_stop_the_install() {
+        let got = parse_run_entry(
+            b"    Gentle Shell Server    REG_SZ    C:\\Usu\xa0rios\\x.exe\r\n",
+            "Gentle Shell Server",
+        );
+        assert_eq!(got.unwrap(), None);
+    }
+
+    #[test]
+    fn a_run_value_that_cannot_be_kept_as_it_is_is_an_error() {
+        let head = "\r\n    Gentle Shell Server    ";
+        assert!(entry(&format!("{head}REG_BINARY    0102\r\n")).is_err());
+        assert!(entry("nothing useful").is_err());
     }
 
     fn options() -> Options {
