@@ -49,6 +49,7 @@ pub mod local;
 mod pairing;
 pub mod phone_serve;
 pub mod plain;
+pub mod proxy;
 pub mod relay;
 mod session;
 pub mod ssh;
@@ -56,15 +57,19 @@ pub mod tailnet;
 #[cfg(test)]
 mod tests;
 mod tls;
+pub mod wsl;
 
 pub use client::{Unreachable, connect, pair};
 pub use connection::{Connection, Stream};
 pub use devices::Device;
 pub use exec::Execs;
-pub use host::{Host, Listener, PairingRequest};
+pub use host::{Host, Listener, PairingRequest, close_port};
 pub use identity::Identity;
 pub use pairing::{CODE_LIFETIME, CONFIRM_LIFETIME, PairingLink};
-pub use session::{RECONNECTING, RECORD_DROPPED, RESOLVED, RemoteSession, SNAPSHOT};
+pub use session::{
+    AGENT_REPLACED, RECONNECTING, RECORD_DROPPED, RESOLVED, RemoteSession, RequestTooLarge,
+    SNAPSHOT,
+};
 
 use std::io::Write as _;
 use std::path::Path;

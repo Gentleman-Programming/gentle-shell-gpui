@@ -29,6 +29,7 @@ use std::rc::Rc;
 use gentle_core::remote_host::RemoteHost;
 use gentle_core::remote_machines::TailnetAddress;
 use gpui_kit::*;
+use pi_rpc::remote::proxy::{Net, WebProxy};
 use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
 use pi_rpc::remote::{Device, PairingRequest};
 use serde_json::Value;
@@ -53,16 +54,18 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
-pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
-    refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
-    request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
-    set_idle_timeout, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
-    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+    SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
+    refresh_assignments, refresh_bots, refresh_sweep_settings, refresh_terminals,
+    refuse_bot_delete, request_assignment_run, request_bot_daily, request_bot_delete,
+    retry_first_host, set_sweep_setting, shell_focused, shell_wrote, start_new_assignment,
+    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+};
+pub(crate) use machines::{
+    CloseOutcome, activation, after_close, ask_session, listed_session, this_computer,
 };
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
@@ -71,7 +74,7 @@ pub use machines::{
     opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
     serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
 };
-pub(crate) use machines::{ask_session, listed_session, this_computer};
+pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
@@ -599,6 +602,72 @@ pub fn set_tailnet(on: bool, cx: &mut App) {
 /// changes.
 pub fn set_web(on: bool, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web(Some(on)), cx);
+}
+
+/// Put phone access behind the owner's own proxy as `proxy` says (the
+/// default: back on `tailscale serve`); the server validates it, keeps it
+/// across restarts and answers `hosting`. The caller has validated it
+/// ([`web_proxy_from_text`]). Not connected, nothing changes.
+pub fn set_web_proxy(proxy: WebProxy, cx: &mut App) {
+    let _ = machines::tell_this_machine(&wire::web_proxy(&proxy), cx);
+}
+
+/// Phone access's proxy settings from the text of their fields: an empty
+/// field is no value, the proxies are split by commas, and the result is
+/// checked like the server will ([`WebProxy::validate`]). The error is the
+/// model's own message.
+pub fn web_proxy_from_text(
+    bind: &str,
+    trusted: &str,
+    identity_header: &str,
+    owner: &str,
+    host: &str,
+) -> Result<WebProxy, String> {
+    let text = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+    let bind = text(bind)
+        .map(|bind| {
+            bind.parse()
+                .map_err(|_| format!("{bind}: not an IP address"))
+        })
+        .transpose()?;
+    let trusted = trusted
+        .split(',')
+        .filter_map(text)
+        .map(|net| net.parse::<Net>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let proxy = WebProxy {
+        bind,
+        trusted,
+        identity_header: text(identity_header),
+        owner: text(owner),
+        host: text(host).map(|host| host.to_ascii_lowercase()),
+    };
+    proxy.validate()?;
+    Ok(proxy)
+}
+
+/// Where phone access listens while it serves, for `tailscale serve`: the
+/// bind address (`127.0.0.1` by default, IPv6 bracketed) and port, then
+/// the secret path, without a trailing slash.
+pub fn web_serve_target(web: &wire::WebStatus) -> String {
+    let address = match web.proxy.bind {
+        None => "127.0.0.1".to_string(),
+        Some(std::net::IpAddr::V6(bind)) => format!("[{bind}]"),
+        Some(bind) => bind.to_string(),
+    };
+    format!("http://{address}:{}/{}", web.port, web.prefix)
+}
+
+/// The address the proxy must forward to while phone access serves:
+/// [`web_serve_target`] with a trailing slash.
+pub fn web_forward_url(web: &wire::WebStatus) -> String {
+    format!("{}/", web_serve_target(web))
+}
+
+/// The address the proxy serves it at, when it has a public host.
+pub fn web_public_url(web: &wire::WebStatus) -> Option<String> {
+    let host = web.proxy.host.as_ref()?;
+    Some(format!("https://{host}/{}/", web.prefix))
 }
 
 /// Ask this machine's server how its notification channels stand (how
