@@ -85,6 +85,16 @@ fn modified(meta: &std::fs::Metadata) -> Option<u64> {
 /// than a read reads whole ([`FS_READ_LIMIT`]) was never read whole, and
 /// isn't saved.
 pub fn write(path: &str, data: &[u8], expect: FsStamp) -> Result<FsStamp, FsWriteRefusal> {
+    write_then(path, data, expect, || ())
+}
+
+/// [`write`], doing `written` once `data` is written, before the last look.
+fn write_then(
+    path: &str,
+    data: &[u8],
+    expect: FsStamp,
+    written: impl FnOnce(),
+) -> Result<FsStamp, FsWriteRefusal> {
     let failed = |error: std::io::Error| FsWriteRefusal {
         message: format!("{path}: {error}"),
         conflict: None,
@@ -95,12 +105,22 @@ pub fn write(path: &str, data: &[u8], expect: FsStamp) -> Result<FsStamp, FsWrit
             conflict: None,
         });
     }
+    let no = |message| FsWriteRefusal {
+        message,
+        conflict: None,
+    };
+    // The file looked at is the one replaced, wherever a symlink on the way
+    // points by then.
+    let resolved = || std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
+    let target = resolved();
     let stamp_now = || -> Result<FsStamp, FsWriteRefusal> {
         let meta = std::fs::metadata(path).map_err(failed)?;
-        regular(path, &meta).map_err(|message| FsWriteRefusal {
-            message,
-            conflict: None,
-        })?;
+        if resolved() != target {
+            return Err(no(format!(
+                "{path} leads to another file since it was read"
+            )));
+        }
+        regular(path, &meta).map_err(no)?;
         Ok(FsStamp {
             len: meta.len(),
             modified: modified(&meta),
@@ -117,8 +137,12 @@ pub fn write(path: &str, data: &[u8], expect: FsStamp) -> Result<FsStamp, FsWrit
     // Why the last look said no, kept for the answer.
     let mut late = None;
     let saved = changes::atomic_write_if(
-        Path::new(path),
-        |out| out.write_all(data),
+        &target,
+        |out| {
+            out.write_all(data)?;
+            written();
+            Ok(())
+        },
         || match stamp_now() {
             Ok(now) if now == expect => Ok(()),
             Ok(now) => {
@@ -246,7 +270,7 @@ fn first_bytes(reader: impl Read, said: u64, limit: u64) -> std::io::Result<(Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{change, first_bytes, read, write};
+    use super::{change, first_bytes, read, write, write_then};
     use pi_rpc::remote::relay::{FsChange, FsStamp};
     use std::fs;
 
@@ -348,6 +372,49 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+    }
+
+    /// A symlink pointed elsewhere while its file is saved: the file it led
+    /// to, written meanwhile, isn't taken for the one it leads to now, and
+    /// neither is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_moved_during_a_save_replaces_nothing() {
+        let dir = Scratch::new("write-link-moved");
+        let link = dir.at("link.txt");
+        for name in ["one.txt", "two.txt"] {
+            fs::write(dir.at(name), "old").unwrap();
+        }
+        let at = fs::metadata(dir.at("one.txt")).unwrap().modified().unwrap();
+        let two = fs::File::options().write(true).open(dir.at("two.txt"));
+        two.unwrap().set_modified(at).unwrap();
+        std::os::unix::fs::symlink(dir.at("one.txt"), &link).unwrap();
+        let file = read(&link, 0).unwrap();
+        let read_as = FsStamp {
+            len: file.len,
+            modified: file.modified,
+        };
+        let refused = write_then(&link, b"mine", read_as, || {
+            fs::write(dir.at("one.txt"), "the agent's").unwrap();
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir.at("two.txt"), &link).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(
+            refused.message,
+            format!("{link} leads to another file since it was read")
+        );
+        assert_eq!(refused.conflict, None);
+        assert_eq!(
+            fs::read_to_string(dir.at("one.txt")).unwrap(),
+            "the agent's"
+        );
+        assert_eq!(fs::read_to_string(dir.at("two.txt")).unwrap(), "old");
+        assert_eq!(
+            fs::read_dir(&dir.0).unwrap().count(),
+            3,
+            "nothing left over"
         );
     }
 
