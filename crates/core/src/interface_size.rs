@@ -5,7 +5,7 @@
 //! lands on the next multiple of the step.
 
 /// Smallest size, in percent.
-pub const MIN: u16 = 80;
+pub const MIN: u16 = 50;
 /// Largest size, in percent.
 pub const MAX: u16 = 150;
 /// The app as designed.
@@ -55,7 +55,10 @@ mod tests {
         assert_eq!(bigger(MAX), MAX);
         assert_eq!(smaller(MIN), MIN);
         assert_eq!(bigger(140), MAX);
-        assert_eq!(smaller(90), MIN);
+        assert_eq!(smaller(90), 80);
+        assert_eq!(smaller(60), 50);
+        assert_eq!(smaller(50), 50);
+        assert_eq!(bigger(50), 60);
     }
 
     #[test]
@@ -76,6 +79,8 @@ mod tests {
         assert_eq!(from_factor(0.), None);
         assert_eq!(from_factor(f64::NAN), None);
         assert_eq!(factor(150), 1.5);
-        assert_eq!(factor(10), 0.8);
+        assert_eq!(from_factor(0.5), Some(50));
+        assert_eq!(factor(50), 0.5);
+        assert_eq!(factor(10), 0.5);
     }
 }
