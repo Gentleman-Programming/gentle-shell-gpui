@@ -23,6 +23,7 @@ pub mod notices;
 pub mod onboarding;
 pub mod palette;
 pub mod profiles;
+pub mod projects;
 pub mod providers;
 pub mod remote;
 pub mod review;

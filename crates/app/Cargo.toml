@@ -67,6 +67,10 @@ qrcode = { version = "0.14", default-features = false }
 # the app and every process under it. The version another dependency
 # already locks; only process data, read on one thread.
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+# Project manager: one SQLite file per app data dir (nodes, later states,
+# notes and images). `bundled` compiles SQLite itself, so no system library
+# is needed on macOS, Windows or Linux.
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # UI tests drive real views in headless windows (GPUI's `TestAppContext`):
 # the generative UI diagram's and panels' pointer and keyboard. Only GPUI's
