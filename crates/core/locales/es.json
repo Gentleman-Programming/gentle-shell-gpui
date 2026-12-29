@@ -545,7 +545,7 @@
   "settings.remote.web.links.switch_hint": "Abre en tus otros dispositivos las páginas que tus agentes y proyectos sirven en esta máquina. Solo entras tú, como en el acceso desde el teléfono, y nunca a los puertos de los servicios propios de esta máquina. Cada dirección que publicas mantiene una página abierta, hasta 4.",
   "settings.remote.web.links.needs_phone": "Necesita el acceso desde el teléfono: actívalo primero.",
   "settings.remote.web.links.not_serving": "Los enlaces no se abren: {}",
-  "settings.remote.web.links.serving": "Los enlaces están activados. Se abren en tus otros dispositivos cuando los publicas, como se explica abajo.",
+  "settings.remote.web.links.serving": "Los enlaces están activados. Se abren en tus otros dispositivos en cada dirección que publicas.",
   "settings.remote.web.links.reading": "Leyendo la configuración de Serve de Tailscale…",
   "settings.remote.web.links.start": "Para abrir enlaces en tus otros dispositivos, copia este comando y ejecútalo una vez en una terminal de este equipo. Con una dirección basta para empezar.",
   "settings.remote.web.links.more": "Opcional: ejecuta uno de estos por cada página más que quieras tener abierta a la vez.",

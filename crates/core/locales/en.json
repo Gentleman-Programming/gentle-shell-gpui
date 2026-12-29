@@ -545,7 +545,7 @@
   "settings.remote.web.links.switch_hint": "Open on your other devices the pages your agents and projects serve on this machine. Only you get in, as in Phone access, and never to the ports of this machine's own services. Each address you publish keeps one page open, up to 4.",
   "settings.remote.web.links.needs_phone": "It needs Phone access: switch it on first.",
   "settings.remote.web.links.not_serving": "Links don't open: {}",
-  "settings.remote.web.links.serving": "Links are on. They open on your other devices once you publish them, as explained below.",
+  "settings.remote.web.links.serving": "Links are on. They open on your other devices at each address you publish.",
   "settings.remote.web.links.reading": "Reading Tailscale’s Serve configuration…",
   "settings.remote.web.links.start": "To open links on your other devices, copy this command and run it once in a terminal on this computer. One address is enough to start.",
   "settings.remote.web.links.more": "Optional: run one of these for each more page you want open at the same time.",

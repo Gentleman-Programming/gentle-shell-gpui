@@ -1635,7 +1635,7 @@ impl SettingsView {
         };
         let button = Button::new("remote-check-links")
             .debug_selector(|| "remote-check-links".into())
-            .ghost()
+            .primary()
             .small()
             .disabled(checking)
             .label(language::text(
@@ -1652,10 +1652,13 @@ impl SettingsView {
                 .pt_2()
                 .gap_2()
                 .child(addresses)
-                .child(muted(language::text(
-                    cx,
-                    "settings.remote.web.links.check_hint",
-                )))
+                // Only where it could be read are there commands to run.
+                .when(setup.is_ok(), |rows| {
+                    rows.child(muted(language::text(
+                        cx,
+                        "settings.remote.web.links.check_hint",
+                    )))
+                })
                 .child(h_flex().flex_wrap().child(button)),
         )
     }
