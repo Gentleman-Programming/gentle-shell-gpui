@@ -76,7 +76,10 @@ use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::Tokenizer;
-use crate::util::{constant::TAB_SIZE, skip};
+use crate::util::{
+    constant::{TAB_SIZE, THEMATIC_BREAK_MARKER_COUNT_MIN},
+    skip,
+};
 use alloc::vec;
 
 /// At start of heading (setext) underline.
@@ -220,8 +223,34 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             heading_exit.name = Name::HeadingSetext;
             tokenizer.map.add(exit + 1, 0, vec![heading_exit]);
         } else {
+            let seq_enter = skip::to(
+                &tokenizer.events,
+                enter + 1,
+                &[Name::HeadingSetextUnderlineSequence],
+            );
+            let seq_exit = skip::to(
+                &tokenizer.events,
+                seq_enter + 1,
+                &[Name::HeadingSetextUnderlineSequence],
+            );
+            let is_thematic_break = tokenizer.parse_state.options.constructs.thematic_break
+                && seq_enter < exit
+                && seq_exit < exit
+                && {
+                    let start = tokenizer.events[seq_enter].point.index;
+                    let end = tokenizer.events[seq_exit].point.index;
+                    end - start >= THEMATIC_BREAK_MARKER_COUNT_MIN
+                        && tokenizer.parse_state.bytes[start] == b'-'
+                };
+
+            if is_thematic_break {
+                tokenizer.events[enter].name = Name::ThematicBreak;
+                tokenizer.events[exit].name = Name::ThematicBreak;
+                tokenizer.events[seq_enter].name = Name::ThematicBreakSequence;
+                tokenizer.events[seq_exit].name = Name::ThematicBreakSequence;
+            }
             // There’s a following paragraph, move this underline inside it.
-            if exit + 3 < tokenizer.events.len()
+            else if exit + 3 < tokenizer.events.len()
                 && tokenizer.events[exit + 1].name == Name::LineEnding
                 && tokenizer.events[exit + 3].name == Name::Paragraph
             {
