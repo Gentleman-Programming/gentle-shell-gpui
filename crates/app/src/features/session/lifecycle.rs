@@ -2480,8 +2480,6 @@ mod tests {
         let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
         cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
         let wsl = Saved::in_wsl("Ubuntu");
-        // The key its connection is labeled with too.
-        assert_eq!(wsl.fingerprint, pi_rpc::remote::wsl::label("Ubuntu"));
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let connection = pi_rpc::remote::Connection::plain(
             pi_rpc::remote::Stream::Unix(ours),
@@ -2529,7 +2527,7 @@ mod tests {
             assert!(view.process().is_none(), "the app started the agent");
             assert_eq!(
                 view.on_server(cx),
-                Some(("wsl://Ubuntu".to_string(), "running".to_string()))
+                Some(("wsl://ubuntu".to_string(), "running".to_string()))
             );
             // Its server says how it stands, as for any served tab.
             assert!(view.follows_a_server());

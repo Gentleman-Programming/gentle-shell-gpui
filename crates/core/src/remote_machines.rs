@@ -60,13 +60,14 @@ impl Machine {
     }
 
     /// The server inside this computer's WSL distro `distro`, which runs the
-    /// agents of the tabs there: never saved, reached with `wsl.exe`.
+    /// agents of the tabs there: never saved, reached with `wsl.exe`. Its key
+    /// is one however the distro's name is spelled, which has no case.
     pub fn in_wsl(distro: &str) -> Self {
         Self {
-            name: format!("{distro} (WSL)"),
+            name: format!("{distro}{WSL_SUFFIX}"),
             host: String::new(),
             port: 0,
-            fingerprint: format!("{WSL_SCHEME}{distro}"),
+            fingerprint: format!("{WSL_SCHEME}{}", distro.to_ascii_lowercase()),
         }
     }
 
@@ -76,11 +77,12 @@ impl Machine {
     }
 
     /// Its distro, when it is the server inside one of this computer's WSL
-    /// distros ([`Machine::in_wsl`]).
+    /// distros ([`Machine::in_wsl`]), as its name spells it.
     pub fn wsl(&self) -> Option<&str> {
         self.fingerprint
             .strip_prefix(WSL_SCHEME)
             .filter(|distro| !distro.is_empty())
+            .map(|distro| self.name.strip_suffix(WSL_SUFFIX).unwrap_or(distro))
     }
 
     /// Whether the app adds it itself, never saved nor shared: this
@@ -131,9 +133,12 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
-/// How a WSL distro's server's key starts ([`Machine::in_wsl`]), as
-/// `pi_rpc::remote::wsl::label` names its connection.
+/// How a WSL distro's server's key starts ([`Machine::in_wsl`]), before the
+/// distro's name in lowercase.
 pub const WSL_SCHEME: &str = "wsl://";
+
+/// What follows the distro in its server's name ([`Machine::in_wsl`]).
+const WSL_SUFFIX: &str = " (WSL)";
 
 /// Whether `machine` lists under the sidebar's Machines: every machine but
 /// this one and a WSL distro's server, whose sessions list under Workspaces
@@ -1138,11 +1143,14 @@ mod tests {
     #[test]
     fn a_wsl_distro_s_server_is_an_implicit_machine_named_by_its_distro() {
         let wsl = Machine::in_wsl("Ubuntu-24.04");
-        // The same key `pi_rpc::remote::wsl::label` gives its connection.
-        assert_eq!(wsl.fingerprint, "wsl://Ubuntu-24.04");
+        assert_eq!(wsl.fingerprint, "wsl://ubuntu-24.04");
+        // One server however the distro's name is spelled, shown as it was.
+        let lower = Machine::in_wsl("ubuntu-24.04");
+        assert_eq!(lower.fingerprint, wsl.fingerprint);
+        assert_eq!(lower.wsl(), Some("ubuntu-24.04"));
         assert_eq!(wsl.name, "Ubuntu-24.04 (WSL)");
         assert_eq!(wsl.wsl(), Some("Ubuntu-24.04"));
-        assert_eq!(wsl.address(), "wsl://Ubuntu-24.04");
+        assert_eq!(wsl.address(), "wsl://ubuntu-24.04");
         // Its server starts the distro's tabs, as this machine's does.
         assert!(wsl.is_server() && wsl.is_implicit() && !wsl.is_this_machine());
         assert!(wsl.ssh().is_none() && wsl.tailnet().is_none());
@@ -1231,7 +1239,7 @@ mod tests {
             Machine::in_wsl("Ubuntu"),
             vps.clone(),
         ];
-        assert_eq!(moved_host(&list, "wsl://Ubuntu", None), None);
+        assert_eq!(moved_host(&list, "wsl://ubuntu", None), None);
         // A saved machine is still found where the host moved.
         assert_eq!(moved_host(&list, "ssh://me@vps", None), Some(&vps));
     }
